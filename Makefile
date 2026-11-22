@@ -3,6 +3,21 @@
 
 PYTHON ?= python3
 
+.PHONY: mcp-tasks-mvp
+mcp-tasks-mvp: ## Verify isolated MCP stdio/Tasks fake-CI experiment (no live services)
+	cargo fmt --manifest-path examples/mcp-tasks-mvp/Cargo.toml -- --check
+	RUSTFLAGS="-D warnings" cargo test --manifest-path examples/mcp-tasks-mvp/Cargo.toml --locked
+
+.PHONY: mcp-tasks-wait-mvp
+mcp-tasks-wait-mvp: mcp-tasks-mvp ## Verify fake CI -> real Holon WaitFor -> original work item
+	RUSTFLAGS="-D warnings" cargo build --manifest-path examples/mcp-tasks-mvp/Cargo.toml --locked --bins --target-dir examples/mcp-tasks-mvp/target
+	HOLON_MCP_TASKS_MVP_BIN_DIR="$(abspath examples/mcp-tasks-mvp/target/debug)" RUSTFLAGS="-D warnings" cargo test --locked --test mcp_tasks_wait_bridge -- --ignored --test-threads=1
+
+.PHONY: mcp-events-wait-mvp
+mcp-events-wait-mvp: mcp-tasks-mvp ## Verify event profile -> durable inbox -> existing external WaitFor
+	RUSTFLAGS="-D warnings" cargo build --manifest-path examples/mcp-tasks-mvp/Cargo.toml --locked --bins --target-dir examples/mcp-tasks-mvp/target
+	HOLON_MCP_TASKS_MVP_BIN_DIR="$(abspath examples/mcp-tasks-mvp/target/debug)" RUSTFLAGS="-D warnings" cargo test --locked --test mcp_events_wait_bridge -- --ignored --test-threads=1
+
 validate-agent-templates: ## Validate checked-in agent templates without Rust (Python 3.11+)
 	$(PYTHON) scripts/validate-agent-templates-test.py
 	$(PYTHON) scripts/validate-agent-templates.py
