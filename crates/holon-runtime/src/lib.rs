@@ -38,6 +38,7 @@ pub mod daemon;
 pub(crate) mod decision_telemetry;
 pub mod deletion;
 pub mod diagnostics;
+pub mod event_inbox;
 pub use holon_observability::{diagnostics_store, observability, openmetrics, otlp_exporter};
 pub mod domain;
 pub mod fd_limit;

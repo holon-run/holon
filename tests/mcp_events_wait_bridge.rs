@@ -175,6 +175,7 @@ impl AgentProvider for WaitProvider {
             provider_message_id: None,
             provider_request_id: None,
             request_diagnostics: None,
+            material: Default::default(),
         })
     }
 }
@@ -394,4 +395,146 @@ fn failure_event_after_wait_preserves_payload_and_owner() -> Result<()> {
 #[ignore = "build stdio fixture with make mcp-events-wait-mvp"]
 fn cancelled_binding_ignores_late_event_and_duplicate() -> Result<()> {
     run(Case::Cancel)
+}
+
+#[test]
+fn standard_poll_event_received_before_wait_resumes_original_work_item() -> Result<()> {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(standard_poll_wait())
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn standard_poll_wait() -> Result<()> {
+    use holon::event_inbox::{mcp::Plugin, Binding, Inbox as RuntimeInbox};
+    use tokio::process::Command;
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source.json");
+    let db = dir.path().join("event-inbox.sqlite");
+    std::fs::write(&source, "[]")?;
+    let owner = "default/test-incarnation";
+    let handle = "event-inbox:example-issues";
+    let installation = "example-issues";
+    let mut cmd = Command::new("python3");
+    cmd.env_clear()
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mcp_events/poll_plugin.py"
+        ))
+        .arg(&source);
+    let mut plugin = Plugin::connect(installation.into(), cmd).await?;
+    let mut inbox = RuntimeInbox::open(&db)?;
+    inbox.bind(
+        handle,
+        &Binding {
+            owner: owner.into(),
+            installation: installation.into(),
+            name: "issue.opened".into(),
+            arguments: serde_json::from_value(json!({"repo":"example/project"}))?,
+        },
+    )?;
+    ensure!(plugin.poll(&mut inbox, owner, handle).await?.inserted == 0);
+    std::fs::write(
+        &source,
+        serde_json::to_vec(&json!([{
+            "eventId":"sample-issue-42","name":"issue.opened",
+            "timestamp":"2026-11-22T16:00:00Z",
+            "data":{"repo":"example/project","number":42}
+        }]))?,
+    )?;
+    ensure!(plugin.poll(&mut inbox, owner, handle).await?.inserted == 1);
+    drop(plugin);
+    drop(inbox);
+
+    let provider = Arc::new(WaitProvider {
+        calls: AtomicUsize::new(0),
+        start: Notify::new(),
+        handle: handle.into(),
+        owner: Mutex::new(None),
+        received: Mutex::new(String::new()),
+    });
+    let config = TestConfigBuilder::new().build();
+    let host = RuntimeHost::new_with_provider(config.config().clone(), provider.clone())?;
+    let result = async {
+        attach_default_workspace(&host).await?;
+        let runtime = host.default_runtime().await?;
+        let ingress = runtime
+            .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
+            .await?;
+        let work = runtime
+            .create_work_item(
+                "Wait for MCP Events poll delivery".into(),
+                None,
+                None,
+                Vec::new(),
+            )
+            .await?;
+        *provider.owner.lock().await = Some(work.id.clone());
+        runtime.pick_work_item(work.id.clone()).await?;
+        provider.start.notify_one();
+        eventually_for(BUDGET, || {
+            Ok(runtime
+                .storage()
+                .latest_wait_conditions_for_agent("default")?
+                .iter()
+                .any(|wait| {
+                    wait.work_item_id.as_deref() == Some(&work.id)
+                        && wait.status == WaitConditionStatus::Active
+                }))
+        })
+        .await?;
+        ensure!(
+            provider.calls.load(Ordering::SeqCst) == 1,
+            "model polled during wait"
+        );
+
+        let inbox = RuntimeInbox::open(&db)?;
+        let pending = inbox.pending_notifications(owner, handle)?;
+        ensure!(pending.len() == 1 && pending[0].event.event_id == "sample-issue-42");
+        let position = pending[0].position;
+        // Test host adapter only. The plugin supplies neither the routing
+        // capability nor a wait ID; the wake carries a receipt, not event data.
+        runtime
+            .submit_wake_hint(WakeHint {
+                agent_id: "default".into(),
+                reason: "MCP Events inbox receipt pending".into(),
+                description: None,
+                source: Some("mcp-events-poll-test".into()),
+                scope: None,
+                external_trigger_id: Some(ingress.external_trigger_id),
+                resource: Some(handle.into()),
+                body: Some(MessageBody::Json {
+                    value: json!({"inbox_position":position}),
+                }),
+                content_type: Some("application/json".into()),
+                correlation_id: None,
+                causation_id: None,
+            })
+            .await?;
+        inbox.mark_notified(owner, handle, position)?;
+        eventually_for(BUDGET, || {
+            Ok(runtime
+                .storage()
+                .read_recent_turns(20)?
+                .iter()
+                .any(|turn| turn.completed_work_item_ids.contains(&work.id)))
+        })
+        .await?;
+        ensure!(provider.received.lock().await.contains("inbox_position"));
+        ensure!(!inbox.list(owner, handle, 0)?[0].consumed);
+        inbox.ack(owner, handle, position)?;
+        ensure!(inbox.list(owner, handle, 0)?[0].consumed);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let shutdown = host.shutdown().await;
+    result?;
+    shutdown
 }

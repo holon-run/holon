@@ -191,6 +191,7 @@ impl AgentProvider for WaitProvider {
             provider_message_id: None,
             provider_request_id: None,
             request_diagnostics: None,
+            material: Default::default(),
         })
     }
 }

@@ -18,6 +18,10 @@ mcp-events-wait-mvp: mcp-tasks-mvp ## Verify event profile -> durable inbox -> e
 	RUSTFLAGS="-D warnings" cargo build --manifest-path examples/mcp-tasks-mvp/Cargo.toml --locked --bins --target-dir examples/mcp-tasks-mvp/target
 	HOLON_MCP_TASKS_MVP_BIN_DIR="$(abspath examples/mcp-tasks-mvp/target/debug)" RUSTFLAGS="-D warnings" cargo test --locked --test mcp_events_wait_bridge -- --ignored --test-threads=1
 
+.PHONY: mcp-event-inbox-mvp
+mcp-event-inbox-mvp: ## Verify MCP Events Beta over local stdio with the Holon inbox
+	cargo test --locked --test mcp_event_inbox --test mcp_events_wait_bridge
+
 validate-agent-templates: ## Validate checked-in agent templates without Rust (Python 3.11+)
 	$(PYTHON) scripts/validate-agent-templates-test.py
 	$(PYTHON) scripts/validate-agent-templates.py

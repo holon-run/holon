@@ -56,6 +56,18 @@ Use a dedicated Events webhook receiver, **not** the generic agent wake callback
 
 ## Migration and verification boundary
 
+The poll-only worktree MVP speaks MCP `2026-07-28` over local stdio:
+`server/discover` → paged `events/list` → `events/poll`. A replayable test
+plugin exposes `issue.opened` for one concrete repository. The host supplies a
+preapproved binding and opens one specific plugin installation; overlap never
+causes fallback. The host checks the advertised event name and delivery mode,
+and the fixture validates its arguments. Generic JSON Schema validation,
+credential/install management, catalog change handling while connected, and
+other delivery modes are outside this slice.
+
+Use `make mcp-event-inbox-mvp` (Python 3 required for the local fixture).
+The fixture is not a GitHub integration and does not contact external services.
+
 The [stdio fixture](../../examples/mcp-tasks-mvp/src/events.rs), [host matcher](../../examples/mcp-tasks-mvp/src/event_host.rs) and [RuntimeHost bridge tests](../../tests/mcp_events_wait_bridge.rs) exercise the **superseded** `holon.events/0.1` tools profile. Its `ensure/read/ack` and the previously proposed `0.2` declaration are not extension methods. Keep it as evidence for exact matching and late-result fences, not as a compatibility requirement or an adapter that implements SEP-3415. The [Tasks experiment](mcp-tasks-protocol-mvp.md) remains independent.
 
 Historical baseline (2026-11-08): `make mcp-events-wait-mvp` passed 10 stdio, 5 inbox and 3 RuntimeHost bridge tests; the Tasks regression passed 9 protocol and 4 bridge tests. Production acceptance requires new tests against the pinned Events schema: discovery with/without capability, denied repo, ambiguous pair with no network action, explicit binding, callback-free delivery without `events/subscribe`, webhook challenge/renewal/duplicate and refused commit, replay vs gap, and the [host inbox acceptance cases](holon-event-inbox.md#acceptance-cases). Start with one advertised callback-free mode and a fixture; certify other modes independently before enabling them. This draft does not authorize installation, live subscriptions or migration of AgentInbox users.

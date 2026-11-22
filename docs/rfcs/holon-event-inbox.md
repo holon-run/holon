@@ -69,6 +69,14 @@ Register the wait and check retained entries under one serialization boundary wi
 
 ## Acceptance cases
 
+The worktree MVP implements the host-owned store for replayable poll sources:
+binding checks, cursor and delivery transaction, deduplication, pending
+notification records, and explicit local acknowledgement. A test-only adapter
+uses an inbox position to drive the existing external `WaitFor` on a real
+runtime. It does not add an agent tool, register a poll loop in the daemon,
+or make inbox notification and scheduler admission one transaction. The normal
+daemon and CLI do not expose this slice yet.
+
 | Scenario | Required observation |
 | --- | --- |
 | Agent offline, no wait; several issues open | Separate entries survive restart; at most one pending coalesced hint for the batch; read twice returns the same unacknowledged IDs. |
