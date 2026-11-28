@@ -2721,6 +2721,22 @@ def execution_binding_work_item(attempt: dict[str, Any], agent_id: str) -> str |
     return (agent_attribution(attempt.get("binding", {}), agent_id) or {}).get("work_item_id")
 
 
+def execution_binding_retains_interaction(
+    binding: dict[str, Any], agent_id: str
+) -> bool:
+    attribution = agent_attribution(binding, agent_id)
+    if attribution is not None:
+        return "interaction_id" in attribution
+    return binding.get("kind") in {"agent_lifecycle", "conversation"}
+
+
+def execution_binding_retains_work_item(binding: dict[str, Any], agent_id: str) -> bool:
+    attribution = agent_attribution(binding, agent_id)
+    if attribution is not None:
+        return "work_item_id" in attribution
+    return binding.get("kind") == "work_item"
+
+
 def execution_binding_interaction(attempt: dict[str, Any], agent_id: str) -> str | None:
     attribution = agent_attribution(attempt.get("binding", {}), agent_id)
     if attribution is None or "work_item_id" in attribution:
@@ -3832,30 +3848,34 @@ def run_runtime_upgrade_interrupted_schema47_case(
             for row in old_live["execution_protocol_attempts"]
             if row["lifecycle_state"] == "open"
         ]
-        prompt_binding = {
-            row["agent_id"]: json.loads(row["payload_json"]).get("binding")
+        bindings = [
+            (row["agent_id"], json.loads(row["payload_json"]).get("binding", {}))
             for row in matching
-        }
-        binding_kinds = {
-            json.loads(row["payload_json"]).get("binding", {}).get("kind")
-            for row in matching
-        }
-        matching_agents = {row["agent_id"] for row in matching}
-        # Previous releases since v0.35.0 bind HTTP-control operator prompts
-        # to their conversation interaction instead of the bare agent
-        # lifecycle, so accept either binding for the interrupted prompt.
+        ]
+        prompt_binding = dict(bindings)
+        matching_agents = {agent_id for agent_id, _ in bindings}
+        # Canonical execution bindings carry replay attribution in the unified
+        # agent shape; legacy previous images may still emit the old kinds.
         if (
-            "work_item" in binding_kinds
-            and binding_kinds & {"agent_lifecycle", "conversation"}
-            and {lifecycle_agent, work_item_agent}.issubset(matching_agents)
+            {lifecycle_agent, work_item_agent}.issubset(matching_agents)
+            and any(
+                agent_id == lifecycle_agent
+                and execution_binding_retains_interaction(binding, agent_id)
+                for agent_id, binding in bindings
+            )
+            and any(
+                agent_id == work_item_agent
+                and execution_binding_retains_work_item(binding, agent_id)
+                for agent_id, binding in bindings
+            )
         ):
             break
         matching = []
         time.sleep(0.5)
     require(
         matching,
-        "previous image did not retain open agent-lifecycle/conversation and "
-        f"WorkItem attempts: {prompt_binding}",
+        "previous image did not retain open conversation/lifecycle and "
+        f"WorkItem attempts with matching attribution: {prompt_binding}",
     )
     harness.crash()
     prompt_thread.join(timeout=35)

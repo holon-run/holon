@@ -3837,6 +3837,55 @@ class DockerE2ERunnerTests(unittest.TestCase):
                 conversation_message_ids={"message-create"},
             )
 
+    def test_schema47_binding_retention_accepts_unified_and_legacy_shapes(
+        self,
+    ) -> None:
+        self.assertTrue(
+            runner.execution_binding_retains_interaction(
+                agent_binding("main", interaction_id="interaction-1"), "main"
+            )
+        )
+        self.assertFalse(
+            runner.execution_binding_retains_interaction(
+                agent_binding("main", work_item_id="work-1"), "main"
+            )
+        )
+        self.assertFalse(
+            runner.execution_binding_retains_interaction(
+                agent_binding("other", interaction_id="interaction-1"), "main"
+            )
+        )
+        self.assertTrue(
+            runner.execution_binding_retains_work_item(
+                agent_binding("worker", work_item_id="work-1"), "worker"
+            )
+        )
+        self.assertFalse(
+            runner.execution_binding_retains_work_item(
+                agent_binding("worker", interaction_id="interaction-1"), "worker"
+            )
+        )
+        self.assertFalse(
+            runner.execution_binding_retains_work_item(
+                agent_binding("main", work_item_id="work-1"), "worker"
+            )
+        )
+        self.assertTrue(
+            runner.execution_binding_retains_interaction(
+                {"kind": "conversation", "interaction_id": "legacy"}, "main"
+            )
+        )
+        self.assertTrue(
+            runner.execution_binding_retains_interaction(
+                {"kind": "agent_lifecycle", "agent_id": "main"}, "main"
+            )
+        )
+        self.assertTrue(
+            runner.execution_binding_retains_work_item(
+                {"kind": "work_item", "work_item_id": "legacy"}, "worker"
+            )
+        )
+
     def test_lifecycle_wait_adoption_accepts_exact_conversation_owner(self) -> None:
         snapshot = {
             "turn_records": [
