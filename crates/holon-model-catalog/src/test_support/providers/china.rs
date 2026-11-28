@@ -312,6 +312,28 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
         "glm-5.4",
         None,
     ));
+    // 2026-11-29: the Coding Plan and Agent Plan model tables plus the
+    // official Agent Plan client configuration now agree on Kimi K2.8
+    // Preview's exact limits (context 1024000, output 128000), so both
+    // subscription routes record them. GLM-5.4 keeps its narrower 2026-11-26
+    // coding-only contract because its client configuration still conflicts
+    // with the plan tables.
+    for (legacy_provider, endpoint) in [
+        ("volcengine-coding", "coding"),
+        ("volcengine-agent", "plan"),
+    ] {
+        definitions.push(BuiltInModelRouteDefinition {
+            legacy_provider: provider_id(legacy_provider),
+            model_ref: ModelRef::new(provider_id("volcengine"), "kimi-k2.8-preview"),
+            endpoint: ProviderEndpointId::parse(endpoint).expect("valid endpoint"),
+            policy: BuiltInModelRoutePolicy {
+                context_window_tokens: Some(Some(1_024_000)),
+                default_max_output_tokens: Some(None),
+                max_output_tokens_upper_limit: Some(Some(128_000)),
+                ..BuiltInModelRoutePolicy::default()
+            },
+        });
+    }
     // Append admissions without changing the existing preferred plan model.
     for model in ["qwen4-max"] {
         let mut definition = route_definition(
@@ -1728,6 +1750,46 @@ fn volcengine_glm54_scopes_plan_and_coding_contracts() {
         let coding_policy = resolve(&coding);
         assert_eq!(coding_policy.context_window_tokens, Some(1_024_000));
         assert_eq!(coding_policy.max_output_tokens_upper_limit, Some(131_072));
+    }
+}
+
+#[test]
+fn volcengine_kimi_k28_preview_scopes_subscription_contracts() {
+    for catalog in [
+        BuiltInModelCatalog::from_legacy_definitions(),
+        BuiltInModelCatalog::new(),
+    ] {
+        let resolve = |route: &ModelRouteRef| {
+            catalog
+                .try_resolve_route_policy(
+                    route,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    None,
+                    &ContextConfig::default(),
+                    8_192,
+                )
+                .unwrap()
+        };
+        // Model-level metadata stays conservative; only the subscription
+        // routes carry the 2026-11-29 reviewed limits.
+        let metadata = catalog
+            .get(&ModelRef::parse("volcengine/kimi-k2.8-preview").unwrap())
+            .unwrap();
+        assert_eq!(metadata.context_window_tokens, None);
+        assert_eq!(metadata.max_output_tokens_upper_limit, None);
+
+        for endpoint in ["coding", "plan"] {
+            let route =
+                ModelRouteRef::parse(&format!("volcengine@{endpoint}/kimi-k2.8-preview")).unwrap();
+            assert!(catalog.get_route(&route).is_some(), "{}", route.as_string());
+            let policy = resolve(&route);
+            assert_eq!(policy.context_window_tokens, Some(1_024_000));
+            assert_eq!(policy.max_output_tokens_upper_limit, Some(128_000));
+        }
+
+        let api = ModelRouteRef::parse("volcengine@default/kimi-k2.8-preview").unwrap();
+        assert!(catalog.get_route(&api).is_none(), "{}", api.as_string());
     }
 }
 

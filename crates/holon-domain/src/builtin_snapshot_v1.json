@@ -5900,6 +5900,69 @@
       "source": "conservative_builtin"
     },
     {
+      "model_ref": "tencent-tokenhub/hy-mt3-lite",
+      "display_name": "Hy-MT3-Lite",
+      "description": "Holon conservative built-in metadata for the Tencent TokenHub hy-mt3-lite model.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "tencent-tokenhub/hy-mt3-plus",
+      "display_name": "Hy-MT3-Plus",
+      "description": "Holon conservative built-in metadata for the Tencent TokenHub hy-mt3-plus model.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
+      "model_ref": "tencent-tokenhub/hy-mt3-pro",
+      "display_name": "Hy-MT3-Pro",
+      "description": "Holon conservative built-in metadata for the Tencent TokenHub hy-mt3-pro model.",
+      "context_window_tokens": null,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": null,
+      "default_max_output_tokens": null,
+      "max_output_tokens_upper_limit": null,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": false,
+        "interactive_exec": false
+      },
+      "source": "conservative_builtin"
+    },
+    {
       "model_ref": "tencent-tokenhub/hy-role",
       "display_name": "Hy-Role",
       "description": "Holon conservative built-in metadata for the Tencent TokenHub hy-role model.",
@@ -12836,6 +12899,36 @@
       }
     },
     {
+      "route_ref": "tencent-tokenhub@default/hy-mt3-lite",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/hy-mt3-plus",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/hy-mt3-pro",
+      "policy": {
+        "display_name": null,
+        "description": null,
+        "effective_context_window_percent": null,
+        "capabilities": {},
+        "reasoning_effort_options": null
+      }
+    },
+    {
       "route_ref": "tencent-tokenhub@default/hy-role",
       "policy": {
         "display_name": null,
@@ -14210,7 +14303,10 @@
       "policy": {
         "display_name": null,
         "description": null,
+        "context_window_tokens": 1024000,
         "effective_context_window_percent": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": 128000,
         "capabilities": {},
         "reasoning_effort_options": null
       }
@@ -14500,7 +14596,10 @@
       "policy": {
         "display_name": null,
         "description": null,
+        "context_window_tokens": 1024000,
         "effective_context_window_percent": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": 128000,
         "capabilities": {},
         "reasoning_effort_options": null
       }
@@ -15416,6 +15515,10 @@
     {
       "alias": "volcengine-coding/glm-5.4",
       "target": "volcengine/glm-5.4"
+    },
+    {
+      "alias": "volcengine-coding/kimi-k2.8-preview",
+      "target": "volcengine/kimi-k2.8-preview"
     },
     {
       "alias": "volcengine-image-openai/doubao-seedream-5.0-lite",
@@ -16862,6 +16965,18 @@
     {
       "model_ref": "tencent-tokenhub/hy-mt2-pro",
       "route_ref": "tencent-tokenhub@default/hy-mt2-pro"
+    },
+    {
+      "model_ref": "tencent-tokenhub/hy-mt3-lite",
+      "route_ref": "tencent-tokenhub@default/hy-mt3-lite"
+    },
+    {
+      "model_ref": "tencent-tokenhub/hy-mt3-plus",
+      "route_ref": "tencent-tokenhub@default/hy-mt3-plus"
+    },
+    {
+      "model_ref": "tencent-tokenhub/hy-mt3-pro",
+      "route_ref": "tencent-tokenhub@default/hy-mt3-pro"
     },
     {
       "model_ref": "tencent-tokenhub/hy-role",

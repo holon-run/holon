@@ -16,6 +16,13 @@ pub const TENCENT_TOKENHUB_MODELS: &[TencentTokenHubModelSpec] = &[
     ("hy-mt2-pro", "Hy-MT2-Pro", None, None, false, false),
     ("hy-mt2-plus", "Hy-MT2-Plus", None, None, false, false),
     ("hy-mt2-lite", "Hy-MT2-Lite", None, None, false, false),
+    // 2026-11-29: Hy-MT3 succeeds Hy-MT2 as first-class translation model
+    // IDs with Hy-MT2 kept as compatibility aliases; Chat-only protocol
+    // eligibility and the "8k/4k/4k" abbreviated limits follow the same
+    // review boundaries as Hy-MT2.
+    ("hy-mt3-pro", "Hy-MT3-Pro", None, None, false, false),
+    ("hy-mt3-plus", "Hy-MT3-Plus", None, None, false, false),
+    ("hy-mt3-lite", "Hy-MT3-Lite", None, None, false, false),
     (
         "hunyuan-role-latest",
         "Hy-Role-Latest",

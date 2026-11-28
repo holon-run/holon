@@ -5,6 +5,71 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-11-29
+
+The November 29 Beijing cycle pinned the live `models.dev` payload
+(`550dbcd731a6f…`) and drafted eight new supplement candidates plus three
+removals. Three retirements were executed, two Volcengine subscription routes
+gained exact limits, and three Tencent TokenHub translation routes were
+admitted.
+
+Retired with official evidence (the pages state a deprecated model answers
+until its retirement date and a retired model no longer does):
+
+- `mistral/labs-leanstral-1-5-1`: the [Leanstral 1.5 page](https://docs.mistral.ai/models/leanstral-1-5.md)
+  marks the model Deprecated with deprecation 2026-09-29 and retirement
+  2026-09-30 (elapsed), no replacement, 256K context. The models overview
+  lists no surviving leanstral ID, and no upstream node exists for the ID.
+- `mistral/glm-5-2` and `mistral/zai-glm-5-2`: the [GLM 5.2 page](https://docs.mistral.ai/models/zai-glm-5-2.md)
+  binds `v5.2`, `zai-glm-5-2`, and `glm-5-2` to one model, Deprecated with
+  deprecation 2026-09-29 and retirement 2026-10-31 (elapsed), replacement
+  `zai-glm-5-3` (already routed). The upstream snapshot still carries the two
+  deprecated nodes; elapsed official retirement controls over lagging
+  aggregator nodes.
+
+Adopted:
+
+- `volcengine@coding/kimi-k2.8-preview` and `volcengine@plan/kimi-k2.8-preview`:
+  the [Coding Plan table](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview.md)
+  and [Agent Plan table](https://ark.volcengine.com/region:cn-beijing/docs/agent-plan-personal-plan-overview.md)
+  both list Kimi K2.8 Preview with 1024K context and 128K maximum output, and
+  the [Agent Plan client configuration](https://ark.volcengine.com/region:cn-beijing/docs/agent-plan-personal-opencode.md)
+  pins the exact integers `context: 1024000` and `output: 128000`. Both
+  subscription routes therefore record **1024000** context and **128000**
+  output ceiling, resolving the earlier boundary where the client showed
+  65536 while the plan pages showed 128K. GLM-5.4 keeps its narrower
+  2026-11-26 coding-only contract because its client configuration (output
+  65536) still conflicts with the plan tables.
+- `tencent-tokenhub@default/hy-mt3-{lite,plus,pro}`: the
+  [protocol matrix](https://cloud.tencent.com/document/product/1823/130079)
+  marks the three Hy-MT3 IDs Chat-only (Responses and Anthropic ❌) with
+  Hy-MT2 kept as compatibility aliases, and the [language-model table](https://cloud.tencent.com/document/product/1823/130051)
+  lists them as first-class translation models. The published 8k/4k/4k
+  units stay abbreviated without exact integers, so capacities remain
+  unknown; the routes mirror the existing Hy-MT2 Chat-only treatment.
+
+Not adopted:
+
+- `tencent-tokenhub/mimo-v2.5-pro` re-admission: TokenHub announcement 2494
+  retired the ID on 2026-10-20 and nothing re-admits it; the model tables and
+  protocol matrix have listed it since before the retirement, and the newly
+  appeared upstream node is aggregator drift, not a Tencent contract.
+- `volcengine/doubao-embedding-vision`: a plan-table embedding/vision row is
+  not a chat route; the prior boundary stands.
+- Fireworks pricing rows for `inkling-2-small`, `inkling-2-mini`,
+  `hy4-flash`, and `qwen4-max`: pricing plus app links without a changelog
+  entry, per-model page, or capability/limit data is not an admission
+  contract; the main site stays unreachable.
+- The drafted `macaron-v1.1` international series, OpenAI `gpt-6*` healthcare
+  variants (still absent from the public model index), and Volcengine
+  internal dated identifiers remain deferred as in the previous cycle.
+
+The refreshed `models.dev` snapshot, artifact, and refresh summary are sampled
+evidence for this review and are not part of the patch; only reviewed catalog
+entries and their ledgers are committed. The supplement records the sampled
+payload revision in `upstream_revision` so the review stays traceable to the
+payload it read.
+
 ## Incremental review: 2026-11-28
 
 The November 28 Beijing cycle refreshed the live `models.dev` payload and

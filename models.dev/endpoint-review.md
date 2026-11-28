@@ -9,6 +9,42 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-11-29 incremental review
+
+The November 29 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `550dbcd731a6f…`, 6,865,153 bytes), refreshed every special-endpoint
+group (A: China region and plan endpoints, B: international vendors and
+aggregators), and resolved each drafted candidate against official endpoint
+sources. Direct HTTPS to `docs.mistral.ai` still resets, so the Mistral
+evidence was captured through a reader channel. No credentials were read and
+no paid inference was called.
+
+| Route | Decision |
+|---|---|
+| `mistral@default/labs-leanstral-1-5-1` | Removed: the official [Leanstral 1.5 page](https://docs.mistral.ai/models/leanstral-1-5.md) marks the model deprecated 2026-09-29 with retirement 2026-09-30 (elapsed) and no replacement; the [models overview](https://docs.mistral.ai/models.md) lists no surviving leanstral ID. |
+| `mistral@default/glm-5-2`, `mistral@default/zai-glm-5-2` | Removed: one official [GLM 5.2 page](https://docs.mistral.ai/models/zai-glm-5-2.md) binds both API IDs (`v5.2`, `zai-glm-5-2`, `glm-5-2`), deprecated 2026-09-29 with retirement 2026-10-31 (elapsed); the replacement `zai-glm-5-3` is already routed and unchanged. |
+| `volcengine@coding/kimi-k2.8-preview`, `volcengine@plan/kimi-k2.8-preview` | Limits recorded: the [Coding Plan table](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview.md), the [Agent Plan table](https://ark.volcengine.com/region:cn-beijing/docs/agent-plan-personal-plan-overview.md), and the [Agent Plan client configuration](https://ark.volcengine.com/region:cn-beijing/docs/agent-plan-personal-opencode.md) now agree on 1024K context and 128K maximum output; the client configuration pins the exact integers 1024000/128000 behind the tables' abbreviated units, so both subscription routes record context 1024000 and output ceiling 128000. The default API route stays unlisted. |
+| `tencent-tokenhub@default/hy-mt3-pro`, `…/hy-mt3-plus`, `…/hy-mt3-lite` | Added (Chat-only): the [protocol matrix](https://cloud.tencent.com/document/product/1823/130079) lists the Hy-MT3 IDs with Chat ✅ / Responses ❌ / Anthropic ❌ while keeping Hy-MT2 as compatibility aliases, and the [model tables](https://cloud.tencent.com/document/product/1823/130051) publish them as first-class translation models. The 8k/4k/4k units stay abbreviated without exact integers, so capacities remain unknown and no Messages or Responses route is inferred. |
+| `tencent-tokenhub@*/mimo-v2.5-pro` | Not re-admitted: TokenHub retired its copy on 2026-10-20 (announcement 2494) and no re-admission announcement exists; the model tables and protocol matrix have listed the ID continuously since before the retirement, and the new upstream node is aggregator drift, not a Tencent contract. |
+| `volcengine@coding/doubao-embedding-vision` | Deferred: an embedding/vision plan-table row is not a chat route; the prior boundary that plan-page embedding entries do not generate chat routes stands (the Agent Plan row was already deferred the same way). |
+| `fireworks@default/accounts/fireworks/models/{inkling-2-small,inkling-2-mini,hy4-flash,qwen4-max}` | Deferred: official pricing-table rows with app model links, but no changelog entry, no per-model documentation page (docs.fireworks.ai/models/* stays 404), no capability/limit data, and the app site is unreachable from this environment; pricing alone is not an admission contract. |
+| `volcengine@coding/glm-5.4`, `volcengine@plan/glm-5.4` | Unchanged: the 2026-11-26 coding-only 1024K/128K contract stays, because the Agent Plan client configuration still conflicts with the plan tables for GLM-5.4 (output 65536 versus 128K). |
+| `dashscope@coding-plan-intl/{qwen3.7-plus,qwen3.6-plus,qwen3.5-plus,kimi-k2.5}` | Confirmed, no change: the international plan page's new "(supports image understanding)" notes match the already-recorded `image_input` facts; `glm-5` and `MiniMax-M2.5` stay text-only. |
+
+Non-route observations recorded for traceability: the Volcengine capability
+table dropped prefix/session cache annotations for `glm-5-3-flash-260828` and
+added "Messages API + Session cache" rows for the deepseek-v4.1-flash family
+(no ledger cache fields exist, so no route change); the Responses API
+reference added `tool_search`, tool namespaces, function `defer_loading`, and
+removed the `item_reference` input element (protocol-level contract, no route
+change); Tencent's DeepSeek web-search billing reverted to free from
+2026-11-18 12:00 Beijing time; Volcengine added a 500-request-per-month free
+search quota; the public catalog JSON removed five nodes
+(`doubao-seedance-1-0-pro`, `…lite-t2v`, `…lite-i2v`, `doubao-seed-2-0-code`,
+`deepseek-v4-pro`) — none hit a current route and index absence is not
+retirement evidence; the new upstream provider `tencent-token-plan-intl` has
+no covered official source and remains a coverage gap.
+
 ## 2026-11-28 incremental review
 
 The November 28 Beijing cycle re-fetched the live `models.dev` payload and
