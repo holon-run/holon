@@ -44,7 +44,14 @@ use holon_domain::model_values::tencent_tokenhub::{
 };
 
 #[cfg(test)]
-const TENCENT_TOKENHUB_CHAT_ONLY_MODEL_IDS: &[&str] = &["hy-mt2-pro", "hy-mt2-plus", "hy-mt2-lite"];
+const TENCENT_TOKENHUB_CHAT_ONLY_MODEL_IDS: &[&str] = &[
+    "hy-mt2-pro",
+    "hy-mt2-plus",
+    "hy-mt2-lite",
+    "hy-mt3-pro",
+    "hy-mt3-plus",
+    "hy-mt3-lite",
+];
 
 // Reviewed independently of Chat/Messages: the protocol matrix excludes
 // several models and marks GLM-5.2 as compatibility mode.

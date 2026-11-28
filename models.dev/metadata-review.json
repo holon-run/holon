@@ -15673,164 +15673,6 @@
       "review": null
     },
     {
-      "route_ref": "mistral@default/glm-5-2",
-      "facts": {
-        "context_window_tokens": 1048576,
-        "default_max_output_tokens": 131072,
-        "max_output_tokens_upper_limit": 131072,
-        "prompt_budget_estimated_tokens": 996147,
-        "runtime_max_output_tokens": 131072,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": [
-          "none",
-          "high",
-          "max"
-        ]
-      },
-      "inputs": {
-        "model": {
-          "auto_compact_token_limit": 996147,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          },
-          "context_window_tokens": 1048576,
-          "default_max_output_tokens": 131072,
-          "default_verbosity": null,
-          "effective_context_window_percent": 95,
-          "max_output_tokens_upper_limit": 131072,
-          "reasoning_effort_options": [
-            "none",
-            "high",
-            "max"
-          ],
-          "tool_output_truncation_estimated_tokens": 2500
-        },
-        "route": {
-          "capabilities": {},
-          "effective_context_window_percent": null,
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "model_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "model_builtin",
-            "prompt_budget_estimated_tokens": "derived",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "model_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "model_builtin"
-          }
-        }
-      },
-      "context_status": "known",
-      "output_status": "known",
-      "review": null
-    },
-    {
-      "route_ref": "mistral@default/labs-leanstral-1-5-1",
-      "facts": {
-        "context_window_tokens": 262144,
-        "default_max_output_tokens": 128000,
-        "max_output_tokens_upper_limit": 128000,
-        "prompt_budget_estimated_tokens": 249036,
-        "runtime_max_output_tokens": 128000,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": true,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": [
-          "none",
-          "high"
-        ]
-      },
-      "inputs": {
-        "model": {
-          "auto_compact_token_limit": 249036,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": true,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          },
-          "context_window_tokens": 262144,
-          "default_max_output_tokens": 128000,
-          "default_verbosity": null,
-          "effective_context_window_percent": 95,
-          "max_output_tokens_upper_limit": 128000,
-          "reasoning_effort_options": [
-            "none",
-            "high"
-          ],
-          "tool_output_truncation_estimated_tokens": 2500
-        },
-        "route": {
-          "capabilities": {},
-          "effective_context_window_percent": null,
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "model_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "model_builtin",
-            "prompt_budget_estimated_tokens": "derived",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "model_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "model_builtin"
-          }
-        }
-      },
-      "context_status": "known",
-      "output_status": "known",
-      "review": null
-    },
-    {
       "route_ref": "mistral@default/mistral-large-4",
       "facts": {
         "context_window_tokens": 1048576,
@@ -16116,86 +15958,6 @@
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
             "reasoning_effort_options": "derived"
-          }
-        }
-      },
-      "context_status": "known",
-      "output_status": "known",
-      "review": null
-    },
-    {
-      "route_ref": "mistral@default/zai-glm-5-2",
-      "facts": {
-        "context_window_tokens": 1048576,
-        "default_max_output_tokens": 131072,
-        "max_output_tokens_upper_limit": 131072,
-        "prompt_budget_estimated_tokens": 996147,
-        "runtime_max_output_tokens": 131072,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": [
-          "none",
-          "high",
-          "max"
-        ]
-      },
-      "inputs": {
-        "model": {
-          "auto_compact_token_limit": 996147,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          },
-          "context_window_tokens": 1048576,
-          "default_max_output_tokens": 131072,
-          "default_verbosity": null,
-          "effective_context_window_percent": 95,
-          "max_output_tokens_upper_limit": 131072,
-          "reasoning_effort_options": [
-            "none",
-            "high",
-            "max"
-          ],
-          "tool_output_truncation_estimated_tokens": 2500
-        },
-        "route": {
-          "capabilities": {},
-          "effective_context_window_percent": null,
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "model_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "model_builtin",
-            "prompt_budget_estimated_tokens": "derived",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "model_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "model_builtin"
           }
         }
       },
@@ -35700,6 +35462,249 @@
       }
     },
     {
+      "route_ref": "tencent-tokenhub@default/hy-mt3-lite",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "auto_compact_token_limit": null,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          },
+          "context_window_tokens": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "effective_context_window_percent": 95,
+          "max_output_tokens_upper_limit": null,
+          "tool_output_truncation_estimated_tokens": 2500
+        },
+        "route": {
+          "capabilities": {},
+          "effective_context_window_percent": null,
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-11-29",
+        "reason": "Tencent TokenHub lists Hy-MT3-Lite as a first-class translation model ID with Hy-MT2-Lite kept as a compatibility alias, Chat-only in the protocol matrix. The published 8k/4k/4k units stay abbreviated without exact integers, so capacities remain unknown and no Messages or Responses route is inferred.",
+        "recheck": "Recheck the TokenHub protocol matrix and language-model table when either changes; record exact integer limits if published.",
+        "evidence": [
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/hy-mt3-plus",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "auto_compact_token_limit": null,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          },
+          "context_window_tokens": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "effective_context_window_percent": 95,
+          "max_output_tokens_upper_limit": null,
+          "tool_output_truncation_estimated_tokens": 2500
+        },
+        "route": {
+          "capabilities": {},
+          "effective_context_window_percent": null,
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-11-29",
+        "reason": "Tencent TokenHub lists Hy-MT3-Plus as a first-class translation model ID with Hy-MT2-Plus kept as a compatibility alias, Chat-only in the protocol matrix. The published 8k/4k/4k units stay abbreviated without exact integers, so capacities remain unknown and no Messages or Responses route is inferred.",
+        "recheck": "Recheck the TokenHub protocol matrix and language-model table when either changes; record exact integer limits if published.",
+        "evidence": [
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
+      "route_ref": "tencent-tokenhub@default/hy-mt3-pro",
+      "facts": {
+        "context_window_tokens": null,
+        "default_max_output_tokens": null,
+        "max_output_tokens_upper_limit": null,
+        "prompt_budget_estimated_tokens": 128000,
+        "runtime_max_output_tokens": 8192,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": false,
+          "image_generation": false,
+          "supports_reasoning": false,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "auto_compact_token_limit": null,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": false,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": false
+          },
+          "context_window_tokens": null,
+          "default_max_output_tokens": null,
+          "default_verbosity": null,
+          "effective_context_window_percent": 95,
+          "max_output_tokens_upper_limit": null,
+          "tool_output_truncation_estimated_tokens": 2500
+        },
+        "route": {
+          "capabilities": {},
+          "effective_context_window_percent": null,
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "derived",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "derived",
+            "prompt_budget_estimated_tokens": "runtime_default",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "runtime_default",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "derived",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
+          }
+        }
+      },
+      "context_status": "unknown",
+      "output_status": "unknown",
+      "review": {
+        "owner": "holon-model-provider",
+        "reviewed_at": "2026-11-29",
+        "reason": "Tencent TokenHub lists Hy-MT3-Pro as a first-class translation model ID with Hy-MT2-Pro kept as a compatibility alias, Chat-only in the protocol matrix. The published 8k/4k/4k units stay abbreviated without exact integers, so capacities remain unknown and no Messages or Responses route is inferred.",
+        "recheck": "Recheck the TokenHub protocol matrix and language-model table when either changes; record exact integer limits if published.",
+        "evidence": [
+          "models.dev/metadata-evidence.md",
+          "models.dev/endpoint-review.md",
+          "crates/holon-model-catalog/data/endpoint-mappings.json"
+        ]
+      }
+    },
+    {
       "route_ref": "tencent-tokenhub@default/hy-role",
       "facts": {
         "context_window_tokens": null,
@@ -45679,10 +45684,10 @@
     {
       "route_ref": "volcengine@coding/kimi-k2.8-preview",
       "facts": {
-        "context_window_tokens": null,
+        "context_window_tokens": 1024000,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
+        "max_output_tokens_upper_limit": 128000,
+        "prompt_budget_estimated_tokens": 972800,
         "runtime_max_output_tokens": 8192,
         "capabilities": {
           "agent_turn": true,
@@ -45720,23 +45725,26 @@
         },
         "route": {
           "capabilities": {},
+          "context_window_tokens": 1024000,
+          "default_max_output_tokens": null,
           "effective_context_window_percent": null,
+          "max_output_tokens_upper_limit": 128000,
           "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
             "display_name": "model_builtin",
             "description": "model_builtin",
-            "context_window_tokens": "derived",
+            "context_window_tokens": "route_builtin",
             "effective_context_window_percent": "model_builtin",
             "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "runtime_default",
+            "prompt_budget_estimated_tokens": "derived",
             "compaction_trigger_estimated_tokens": "derived",
             "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "runtime_default",
+            "runtime_max_output_tokens": "route_builtin",
             "verbosity": "derived",
             "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "derived",
+            "max_output_tokens_upper_limit": "route_builtin",
             "agent_turn": "model_builtin",
             "parallel_tool_calls": "model_builtin",
             "image_input": "model_builtin",
@@ -45747,13 +45755,13 @@
           }
         }
       },
-      "context_status": "unknown",
-      "output_status": "unknown",
+      "context_status": "known",
+      "output_status": "known",
       "review": {
         "owner": "holon-model-provider",
-        "reviewed_at": "2026-10-25",
-        "reason": "volcengine@coding/kimi-k2.8-preview: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
-        "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
+        "reviewed_at": "2026-11-29",
+        "reason": "Volcengine Coding Plan and Agent Plan model tables plus the official Agent Plan client configuration now agree on Kimi K2.8 Preview limits: context 1024K and maximum output 128K, with the client configuration pinning the exact integers 1024000/128000 behind the abbreviated table units. Only these two subscription routes receive the limits; the default API route stays unlisted.",
+        "recheck": "Recheck both plan tables and the client configuration at the next Volcengine documentation update; the earlier 1024K output claim is superseded.",
         "evidence": [
           "models.dev/metadata-evidence.md",
           "models.dev/endpoint-review.md",
@@ -49253,10 +49261,10 @@
     {
       "route_ref": "volcengine@plan/kimi-k2.8-preview",
       "facts": {
-        "context_window_tokens": null,
+        "context_window_tokens": 1024000,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
+        "max_output_tokens_upper_limit": 128000,
+        "prompt_budget_estimated_tokens": 972800,
         "runtime_max_output_tokens": 8192,
         "capabilities": {
           "agent_turn": true,
@@ -49294,23 +49302,26 @@
         },
         "route": {
           "capabilities": {},
+          "context_window_tokens": 1024000,
+          "default_max_output_tokens": null,
           "effective_context_window_percent": null,
+          "max_output_tokens_upper_limit": 128000,
           "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
             "display_name": "model_builtin",
             "description": "model_builtin",
-            "context_window_tokens": "derived",
+            "context_window_tokens": "route_builtin",
             "effective_context_window_percent": "model_builtin",
             "auto_compact_token_limit": "derived",
-            "prompt_budget_estimated_tokens": "runtime_default",
+            "prompt_budget_estimated_tokens": "derived",
             "compaction_trigger_estimated_tokens": "derived",
             "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "runtime_default",
+            "runtime_max_output_tokens": "route_builtin",
             "verbosity": "derived",
             "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "derived",
+            "max_output_tokens_upper_limit": "route_builtin",
             "agent_turn": "model_builtin",
             "parallel_tool_calls": "model_builtin",
             "image_input": "model_builtin",
@@ -49321,13 +49332,13 @@
           }
         }
       },
-      "context_status": "unknown",
-      "output_status": "unknown",
+      "context_status": "known",
+      "output_status": "known",
       "review": {
         "owner": "holon-model-provider",
-        "reviewed_at": "2026-10-25",
-        "reason": "volcengine@plan/kimi-k2.8-preview: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
-        "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
+        "reviewed_at": "2026-11-29",
+        "reason": "Volcengine Coding Plan and Agent Plan model tables plus the official Agent Plan client configuration now agree on Kimi K2.8 Preview limits: context 1024K and maximum output 128K, with the client configuration pinning the exact integers 1024000/128000 behind the abbreviated table units. Only these two subscription routes receive the limits; the default API route stays unlisted.",
+        "recheck": "Recheck both plan tables and the client configuration at the next Volcengine documentation update; the earlier 1024K output claim is superseded.",
         "evidence": [
           "models.dev/metadata-evidence.md",
           "models.dev/endpoint-review.md",

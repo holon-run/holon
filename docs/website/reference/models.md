@@ -254,13 +254,10 @@ and capabilities.
 | `minimax-cn` | `MiniMax-M3.1-Flash` | `minimax-cn/MiniMax-M3.1-Flash` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax-cn` | `MiniMax-M3.1-Flash-Preview` | `minimax-cn/MiniMax-M3.1-Flash-Preview` | 1000000 | — | ✅ | ✅ |
 | `mistral` | `codestral-latest` | `mistral/codestral-latest` | 128000 | 4096 | — | — |
-| `mistral` | `glm-5-2` | `mistral/glm-5-2` | 1048576 | 131072 | ✅ | — |
-| `mistral` | `labs-leanstral-1-5-1` | `mistral/labs-leanstral-1-5-1` | 262144 | 128000 | ✅ | ✅ |
 | `mistral` | `mistral-large-4` | `mistral/mistral-large-4` | 1048576 | 262144 | ✅ | ✅ |
 | `mistral` | `mistral-large-latest` | `mistral/mistral-large-latest` | 256000 | 16384 | — | ✅ |
 | `mistral` | `mistral-medium-latest` | `mistral/mistral-medium-latest` | 256000 | 8192 | ✅ | ✅ |
 | `mistral` | `mistral-small-latest` | `mistral/mistral-small-latest` | 256000 | 16384 | — | ✅ |
-| `mistral` | `zai-glm-5-2` | `mistral/zai-glm-5-2` | 1048576 | 131072 | ✅ | — |
 | `mistral` | `zai-glm-5-3` | `mistral/zai-glm-5-3` | 1048576 | 131072 | ✅ | — |
 | `mistral` | `zai-glm-5-3-flash` | `mistral/zai-glm-5-3-flash` | 1048576 | 131072 | ✅ | ✅ |
 | `moonshot` | `kimi-k2.6` | `moonshot/kimi-k2.6` | 262144 | 262144 | ✅ | ✅ |
@@ -411,6 +408,9 @@ and capabilities.
 | `tencent-tokenhub` | `hy-mt2-lite` | `tencent-tokenhub/hy-mt2-lite` | — | — | — | — |
 | `tencent-tokenhub` | `hy-mt2-plus` | `tencent-tokenhub/hy-mt2-plus` | — | — | — | — |
 | `tencent-tokenhub` | `hy-mt2-pro` | `tencent-tokenhub/hy-mt2-pro` | — | — | — | — |
+| `tencent-tokenhub` | `hy-mt3-lite` | `tencent-tokenhub/hy-mt3-lite` | — | — | — | — |
+| `tencent-tokenhub` | `hy-mt3-plus` | `tencent-tokenhub/hy-mt3-plus` | — | — | — | — |
+| `tencent-tokenhub` | `hy-mt3-pro` | `tencent-tokenhub/hy-mt3-pro` | — | — | — | — |
 | `tencent-tokenhub` | `hy-role` | `tencent-tokenhub/hy-role` | — | — | — | — |
 | `tencent-tokenhub` | `hy-vision-2.0-instruct` | `tencent-tokenhub/hy-vision-2.0-instruct` | — | — | — | ✅ |
 | `tencent-tokenhub` | `hy3` | `tencent-tokenhub/hy3` | 256000 | 128000 | ✅ | — |
