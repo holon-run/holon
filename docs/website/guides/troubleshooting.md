@@ -119,6 +119,17 @@ qualified writer`, answered their wakes with 503, and held their queued
 inputs. v0.62.0 repairs the drifted evidence during startup: upgrade
 directly to v0.62.0 or later and restart the daemon.
 
+### Gemini turns fail with HTTP 400 on mixed Google Search and function tools
+
+Before v0.63.0, when an agent's web search used Gemini's native search and a
+turn also carried function tools, the first request failed with HTTP 400
+(`Please enable tool_config.include_server_side_tool_invocations to use
+Built-in tools with Function calling.`). The runtime recorded the attempt as
+`contract_error` and finished the turn on a fallback model, so tasks still
+completed while the Gemini route kept failing. v0.63.0 sends the required
+opt-in automatically when both tool kinds are present: upgrade to
+v0.63.0-beta.20261129 or later, no configuration change needed.
+
 ### "No available model" or credential errors
 
 ```bash
