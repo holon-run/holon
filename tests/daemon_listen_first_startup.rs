@@ -289,6 +289,39 @@ impl Fixture {
         let value = response.json().unwrap_or(Value::Null);
         Ok((status, value))
     }
+
+    /// Probe a control path over the unix socket with raw HTTP/1.1.
+    ///
+    /// The unix control surface is trusted local admission: readiness and
+    /// status probes carry no bearer token, so during the listen-first
+    /// startup window they must observe the same structured Starting state
+    /// `daemon status` reports instead of a 401 (#4713).
+    fn probe_json_unix(&self, path: &str) -> Result<(u16, Value), String> {
+        use std::os::unix::net::UnixStream;
+        let mut stream =
+            UnixStream::connect(self.path("run/control.sock")).map_err(|e| e.to_string())?;
+        let request = format!("GET {path} HTTP/1.1\r\nHost: holon\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|error| error.to_string())?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|error| error.to_string())?;
+        let text = String::from_utf8_lossy(&raw);
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or_default();
+        let value = serde_json::from_str(body).unwrap_or(Value::Null);
+        Ok((status, value))
+    }
 }
 
 impl Drop for Fixture {
@@ -489,6 +522,42 @@ fn listen_first_status_reports_startup_field_while_recovering() {
 
     fixture.spawn_serve();
     let starting = wait_for_starting_health(&mut fixture);
+    // The unix control socket serves the pre-recovery probe router with the
+    // unix transport flavor: `daemon status` probes readiness over it without
+    // a bearer token, so it must answer the structured Starting state there
+    // instead of rejecting the probe with a 401 (#4713).
+    let unix_deadline = Instant::now() + STARTUP_PROBE_BUDGET;
+    loop {
+        fixture.assert_alive();
+        match fixture.probe_json_unix("/api/control/runtime/readiness") {
+            Ok((200, body)) => {
+                assert_eq!(body["ok"], true, "unix readiness body: {body}");
+                assert!(
+                    body["startup"]["phase"]
+                        .as_str()
+                        .is_some_and(|phase| phase != "ready"),
+                    "unix readiness must report the starting phase: {body}"
+                );
+                break;
+            }
+            Ok((status, body)) => panic!(
+                "unix readiness probe must answer 200 while starting, got {status}: {body}\n{}",
+                fixture.diagnostics()
+            ),
+            Err(error) => {
+                // The unix socket binds right after the primary listener; keep
+                // polling until the control surface accepts the probe.
+                if Instant::now() >= unix_deadline {
+                    panic!(
+                        "unix readiness probe never answered within {:?} (last error: {error})\n{}",
+                        STARTUP_PROBE_BUDGET,
+                        fixture.diagnostics()
+                    );
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     // `/health` answered the pre-recovery probe router with a structured
     // starting phase. The full control status endpoint only becomes reachable
     // after the router swap, so it must report the same structured startup

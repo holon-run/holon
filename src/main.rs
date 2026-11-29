@@ -1573,6 +1573,23 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             // The probe router needs only config and the runtime-service handle;
             // constructing this state never mutates or activates the host.
             let probe_state = tcp_state.clone();
+            // #4713: the unix control surface keeps the unix transport flavor
+            // for both the pre-recovery probe router and the post-swap full
+            // router. `authorize_control` grants unix control traffic trusted
+            // local admission, so the unauthenticated readiness/status probes
+            // `daemon status` sends during the startup window must answer with
+            // the structured Starting state instead of a 401. The advertised
+            // address and the localhost alias are one daemon-wide HTTP state:
+            // one-time pairing tickets are minted over loopback and redeemed
+            // from the advertised LAN or Tailscale address, so both surfaces
+            // serve the same state instead of a per-listener copy.
+            #[cfg(unix)]
+            let unix_state = AppState::for_unix_with_runtime_service(
+                host.clone(),
+                Some(runtime_service.clone()),
+            )
+            .share_listener_state_from(&tcp_state)
+            .with_web_dist(web_dist.clone());
 
             #[cfg(unix)]
             let unix_server = {
@@ -1587,7 +1604,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
                 // control route can mutate the host before startup recovery
                 // finishes.
                 let unix_router =
-                    http::startup_swap_router(probe_state.clone(), unix_router_swap.clone());
+                    http::startup_swap_router(unix_state.clone(), unix_router_swap.clone());
                 tokio::spawn(http::serve_unix(
                     unix_listener,
                     unix_router,
@@ -1600,12 +1617,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             let unix_server = ();
             drop(registration_lock);
 
-            // The advertised address and the localhost alias are one daemon-wide HTTP
-            // state: one-time pairing tickets are minted over loopback and redeemed from
-            // the advertised LAN or Tailscale address, so both sockets must serve the
-            // same state instead of a per-listener copy.
             let projection_owner = tcp_state.clone();
-            let unix_state = tcp_state.clone();
             let tcp_router = startup.observe_sync("router", || Ok(http::router(tcp_state)))?;
             let tcp_server_task = tokio::spawn(holon_server::serve_tcp(
                 listener,
@@ -1650,14 +1662,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             // router on the already-bound listeners.
             router_swap.install(tcp_router.clone());
             #[cfg(unix)]
-            unix_router_swap.install(http::router(
-                AppState::for_unix_with_runtime_service(
-                    host.clone(),
-                    Some(runtime_service.clone()),
-                )
-                .share_listener_state_from(&unix_state)
-                .with_web_dist(web_dist.clone()),
-            ));
+            unix_router_swap.install(http::router(unix_state));
             Ok((
                 host,
                 diagnostics_writer,

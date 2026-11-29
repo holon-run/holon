@@ -709,11 +709,12 @@ fn startup_phase_logs_preserve_serving_order_and_daemon_handoff_correlation() {
         &[
             "storage_prepare",
             "host_init",
+            "bind",
+            "bind_unix",
+            "router",
             "durable_reconcile",
             "candidate_discovery",
             "default_activation",
-            "bind",
-            "router",
             "serving_ready",
         ],
     );
@@ -736,11 +737,12 @@ fn startup_phase_logs_preserve_serving_order_and_daemon_handoff_correlation() {
         &daemon_log,
         &[
             "host_init",
+            "bind",
+            "bind_unix",
+            "router",
             "durable_reconcile",
             "candidate_discovery",
             "default_activation",
-            "bind",
-            "router",
             "serving_ready",
         ],
     );

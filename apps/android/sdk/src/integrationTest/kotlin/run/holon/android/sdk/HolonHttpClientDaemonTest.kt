@@ -44,6 +44,11 @@ class HolonHttpClientDaemonTest {
 
         try {
             val address = awaitDaemonAddress(process, log)
+            // Listen-first binds the socket before startup recovery finishes,
+            // so the listening line alone does not mean business routes are
+            // live yet. Wait for /health to report healthy before issuing the
+            // agent create (#4713 startup-window contract).
+            awaitDaemonHealth(address, process, log)
             val createMain =
                 URI("http://$address/api/control/agents/main/create")
                     .toURL()
@@ -253,6 +258,46 @@ class HolonHttpClientDaemonTest {
             Thread.sleep(100)
         }
         throw AssertionError("Holon daemon did not bind; daemon log tail:\n${daemonLogTail(log)}")
+    }
+
+    private fun awaitDaemonHealth(
+        address: String,
+        process: Process,
+        log: Path,
+    ) {
+        val deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos()
+        var lastFailure: Exception? = null
+        while (System.nanoTime() < deadline) {
+            check(process.isAlive) {
+                "Holon daemon exited before becoming healthy; daemon log tail:\n${daemonLogTail(log)}"
+            }
+            try {
+                val health =
+                    URI("http://$address/health")
+                        .toURL()
+                        .openConnection() as HttpURLConnection
+                try {
+                    health.connectTimeout = 2_000
+                    health.readTimeout = 2_000
+                    if (health.responseCode == HttpURLConnection.HTTP_OK &&
+                        health.inputStream.bufferedReader().use { it.readText() }
+                            .contains("\"healthy\":true")
+                    ) {
+                        return
+                    }
+                } finally {
+                    health.disconnect()
+                }
+            } catch (failure: Exception) {
+                lastFailure = failure
+            }
+            Thread.sleep(100)
+        }
+        throw AssertionError(
+            "Holon daemon did not become healthy; last failure: " +
+                (lastFailure?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: "<none>") +
+                "\ndaemon log tail:\n${daemonLogTail(log)}",
+        )
     }
 
     private fun <T> awaitDaemon(
