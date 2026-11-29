@@ -105,7 +105,7 @@ brew install holon
 holon --help
 ```
 
-Or install the npm meta package (Node.js 18+):
+Or install the npm meta package (Node.js 18+, available starting with `v0.63.0` stable; use Homebrew or GitHub Releases binaries before then):
 
 ```bash
 npm i -g @holon-run/holon
@@ -119,7 +119,7 @@ codes, and signals straight to the binary. Upgrade with
 `npm i -g @holon-run/holon@latest`. Linux requires glibc 2.35 or newer;
 musl (Alpine) and linux-arm64 builds are not published yet.
 
-A one-command installer is also available (Linux amd64, macOS amd64/arm64):
+A one-command installer is also available (Linux amd64, macOS amd64/arm64, available starting with `v0.63.0` stable; use Homebrew or GitHub Releases binaries before then):
 
 ```bash
 curl -fsSL https://get.holon.run/install.sh | sh
@@ -249,7 +249,7 @@ For more detailed explanations, see [Concepts](docs/website/concepts/).
 ## Status and compatibility
 
 Holon is under active development. The current recommended release is
-[`v0.61.1`](https://github.com/holon-run/holon/releases/tag/v0.61.1).
+[`v0.62.0`](https://github.com/holon-run/holon/releases/tag/v0.62.0).
 
 The current project focus remains the Rust runtime: agent lifecycle, queues,
 WaitFor/wake, tasks, WorkItems, trust boundaries, local workspaces, and

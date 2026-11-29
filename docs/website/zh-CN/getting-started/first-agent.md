@@ -34,7 +34,11 @@ brew tap holon-run/tap
 brew install holon
 ```
 
+<a id="option-b-one-command-installer"></a>
+
 ### 方式 B：一键安装脚本（`install.sh`，自 v0.63.0 稳定版起提供）
+
+> 仅在 `v0.63.0` 稳定版及之后可用；发布前请使用[方式 A（Homebrew）](#option-a-homebrew-recommended)或[方式 D（直接下载二进制）](#option-d-direct-binary-download)。
 
 ```bash
 curl -fsSL https://get.holon.run/install.sh | sh
@@ -42,7 +46,11 @@ curl -fsSL https://get.holon.run/install.sh | sh
 
 支持 Linux amd64 与 macOS（Intel 与 Apple Silicon），自 `v0.63.0` 稳定版起随正式发布提供（`https://github.com/holon-run/holon/releases/latest/download/install.sh` 也可直接获取同一脚本）。脚本会下载最新稳定版压缩包、校验 SHA-256，并在无需 `sudo` 的情况下将 `holon` 安装到 `~/.local/bin`。如需更改安装目录，可传入 `--prefix <dir>` 或设置 `HOLON_INSTALL_DIR`；设置 `HOLON_DOWNLOAD_BASE` 可指向镜像地址；传入 `--version vX.Y.Z` 可固定版本。在未安装 Homebrew cask 的 macOS 上，交互式运行还会询问是否顺带安装 `Holon.app`（可通过 `--yes` 或 `--no-app` 控制）。
 
+<a id="option-c-npm"></a>
+
 ### 方式 C：npm 安装（`@holon-run/holon`，自 v0.63.0 稳定版起提供）
+
+> 仅在 `v0.63.0` 稳定版及之后可用；发布前请使用[方式 A（Homebrew）](#option-a-homebrew-recommended)或[方式 D（直接下载二进制）](#option-d-direct-binary-download)。
 
 需要 Node.js 18 或更高版本：
 
@@ -52,13 +60,13 @@ npm i -g @holon-run/holon
 
 自 `v0.63.0` 稳定版起发布。npm 通过 `optionalDependencies` 选择对应的平台二进制包（`@holon-run/holon-darwin-arm64`、`@holon-run/holon-darwin-x64` 或 `@holon-run/holon-linux-x64-gnu`），安装阶段不执行脚本也不额外下载文件。Linux 需要 glibc 2.35 或更高版本；暂不支持 musl（Alpine）、Linux arm64 与 Windows。
 
-<a id="option-b-direct-binary-download"></a>
+<a id="option-d-direct-binary-download"></a>
 
 ### 方式 D：直接下载二进制
 
 从 [GitHub Releases](https://github.com/holon-run/holon/releases/latest) 下载适用于 Linux amd64、macOS amd64 或 macOS arm64 的二进制文件，按需添加执行权限后放入系统的 `PATH` 路径中。macOS 13 及以上用户也可在同一发布页下载 `Holon-<version>.dmg`。菜单栏应用与 CLI 共用同一个守护进程，并可将内置 CLI 安装到 `~/.local/bin`，不会覆盖已有安装。
 
-<a id="option-c-build-from-source"></a>
+<a id="option-e-build-from-source"></a>
 
 ### 方式 E：源码编译
 
@@ -73,6 +81,8 @@ holon --help
 ```
 
 若提示找不到命令，请在继续前检查并修正你的 `PATH` 环境变量。
+
+<a id="update-channels"></a>
 
 ### 更新渠道
 
