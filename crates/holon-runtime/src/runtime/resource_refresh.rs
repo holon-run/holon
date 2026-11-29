@@ -26,8 +26,8 @@ pub(super) struct RuntimeResources {
     refresh_lock: Arc<Mutex<()>>,
     refresh_in_flight: AtomicBool,
     refresh_finished: Notify,
-    observer: StdMutex<Option<tokio::task::JoinHandle<()>>>,
-    observer_drain: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    observer: StdMutex<Option<super::join_once::JoinOnce<()>>>,
+    observer_drain: Mutex<Option<super::join_once::JoinOnce<()>>>,
     closing: Notify,
     retry_owner: AtomicBool,
     last_failure: StdMutex<Option<RefreshFailure>>,
@@ -439,7 +439,7 @@ impl RuntimeHandle {
         }
         let weak = Arc::downgrade(&self.inner);
         let notify = self.inner.resources.notify.clone();
-        *observer = Some(tokio::spawn(async move {
+        *observer = Some(super::join_once::JoinOnce::new(tokio::spawn(async move {
             loop {
                 let Some(inner) = weak.upgrade() else {
                     return;
@@ -477,7 +477,7 @@ impl RuntimeHandle {
                 }
                 notify.notified().await;
             }
-        }));
+        })));
         Ok(())
     }
     pub(super) fn quiesce_resource_refresh(

@@ -473,6 +473,13 @@ impl AppConfig {
         self.home_dir.join("diagnostics.sqlite")
     }
 
+    /// Panic reports are plain files next to the diagnostics database: they
+    /// must be writable while the process is unwinding a panic, without
+    /// depending on the diagnostics writer thread or SQLite locks.
+    pub fn panic_report_dir(&self) -> PathBuf {
+        self.home_dir.join("diagnostics").join("panics")
+    }
+
     pub fn diagnostics_writer_config(
         &self,
     ) -> Result<crate::diagnostics_store::DiagnosticsWriterConfig> {

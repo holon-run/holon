@@ -5,3 +5,4 @@ pub mod diagnostics_store;
 pub mod observability;
 pub mod openmetrics;
 pub mod otlp_exporter;
+pub mod panic_report;

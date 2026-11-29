@@ -69,7 +69,7 @@ impl JoinOutcome {
 }
 #[derive(Default)]
 struct JoinSlot {
-    handle: Option<JoinHandle<()>>,
+    handle: Option<super::join_once::JoinOnce<()>>,
     outcome: Option<JoinOutcome>,
 }
 
@@ -268,7 +268,7 @@ impl ControlJoinLease {
             slot.handle.is_none() && slot.outcome.is_none(),
             "control lease attached twice"
         );
-        slot.handle = Some(handle);
+        slot.handle = Some(super::join_once::JoinOnce::new(handle));
         drop(slot);
         if self.cancel_requested.load(Ordering::Acquire) {
             self.cancel();
@@ -333,7 +333,7 @@ impl ControlJoinLease {
         let Some(handle) = slot.handle.as_mut().filter(|handle| handle.is_finished()) else {
             return false;
         };
-        let Some(result) = poll_finished(handle) else {
+        let Some(result) = handle.poll_finished() else {
             return false;
         };
         slot.handle.take();
@@ -368,14 +368,6 @@ impl ControlJoinLease {
             self.record_joined();
         }
         result
-    }
-}
-
-fn poll_finished<T>(handle: &mut JoinHandle<T>) -> Option<Result<T, tokio::task::JoinError>> {
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    match Pin::new(handle).poll(&mut context) {
-        std::task::Poll::Ready(result) => Some(result),
-        std::task::Poll::Pending => None,
     }
 }
 
@@ -519,7 +511,7 @@ fn preparation_key(key: &ControlKey) -> PreparationKey {
 }
 
 struct CompletionWorker {
-    handle: Option<JoinHandle<Result<()>>>,
+    handle: Option<super::join_once::JoinOnce<Result<()>>>,
     failure: Option<String>,
     original_plan_finished: Option<Arc<AtomicBool>>,
 }
@@ -529,7 +521,7 @@ impl CompletionWorker {
         original_plan_finished: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
-            handle: Some(handle),
+            handle: Some(super::join_once::JoinOnce::new(handle)),
             failure: None,
             original_plan_finished,
         }
@@ -546,7 +538,7 @@ impl CompletionWorker {
         let Some(handle) = self.handle.as_mut().filter(|handle| handle.is_finished()) else {
             return false;
         };
-        let Some(result) = poll_finished(handle) else {
+        let Some(result) = handle.poll_finished() else {
             return false;
         };
         self.handle.take();

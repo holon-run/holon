@@ -102,7 +102,7 @@ pub(super) struct RunningCommand {
     process: Box<dyn RunningProcess>,
     process_responsibility: Option<std::sync::Arc<OriginalManagedProcess>>,
     output_rx: mpsc::Receiver<OutputChunk>,
-    reader_handles: Vec<JoinHandle<()>>,
+    reader_handles: Vec<super::join_once::JoinOnce<()>>,
     trace: Option<RunningCommandTrace>,
 }
 
@@ -2008,9 +2008,13 @@ impl RuntimeHandle {
             .ok_or_else(|| anyhow!("failed to capture command stdout"))?;
         let (tx, rx) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
         let stdout_handle = tokio::spawn(read_output(stdout, OutputStream::Stdout, tx.clone()));
-        let mut reader_handles = vec![stdout_handle];
+        let mut reader_handles = vec![super::join_once::JoinOnce::new(stdout_handle)];
         if let Some(stderr) = process.take_stderr() {
-            reader_handles.push(tokio::spawn(read_output(stderr, OutputStream::Stderr, tx)));
+            reader_handles.push(super::join_once::JoinOnce::new(tokio::spawn(read_output(
+                stderr,
+                OutputStream::Stderr,
+                tx,
+            ))));
         }
 
         Ok(RunningCommand {

@@ -69,6 +69,7 @@ pub(crate) mod input_consumption;
 pub mod input_evidence_budget;
 mod input_preparation;
 pub(crate) mod input_recovery;
+pub(crate) mod join_once;
 mod lifecycle;
 pub(crate) mod live_input_consumption;
 mod media;
@@ -905,8 +906,8 @@ struct RuntimeInner {
     #[cfg(test)]
     last_child_deletion_rejections_for_test: StdMutex<HashMap<String, String>>,
     task_stop_effects: task_stop_effects::TaskStopEffectRegistry,
-    owned_task_handles: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
-    owned_task_drain: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    owned_task_handles: StdMutex<Vec<join_once::JoinOnce<()>>>,
+    owned_task_drain: Mutex<Vec<join_once::JoinOnce<()>>>,
     control_cancellations: control_cancellation::ControlCancellationRegistry,
     mutation_tasks: StdMutex<state_mutation::OwnedMutationTasks>,
     task_queries: task_queries::TaskQueryRegistry,
