@@ -150,6 +150,7 @@ jobs:
       rust_test_shards: ${{ steps.rust-selection.outputs.rust_test_shards }}
       template_validation: ${{ steps.filter.outputs.template_validation }}
       beta_smoke_scripts: ${{ steps.filter.outputs.beta_smoke_scripts }}
+      install_script: ${{ steps.filter.outputs.install_script }}
       conversation_sdk: ${{ steps.filter.outputs.conversation_sdk }}
       web: ${{ steps.filter.outputs.web }}
       android: ${{ steps.filter.outputs.android }}
@@ -208,6 +209,10 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'scripts/beta-real-lib-*.sh'
               - 'scripts/test-beta-real-lib-smoke-*.sh'
+            install_script:
+              - '.github/workflows/ci.yml'
+              - 'install.sh'
+              - 'scripts/test-install.sh'
             conversation_sdk:
               - 'packages/conversation-sdk/**'
               - '.github/workflows/ci.yml'
@@ -838,6 +843,26 @@ jobs:
 
       - name: Test startup port wait
         run: bash scripts/test-beta-real-lib-smoke-startup-wait.sh
+
+  install-script:
+    name: Install script
+    needs: changes
+    if: github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.install_script == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure shellcheck
+        run: command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
+
+      - name: Run shellcheck
+        run: |
+          shellcheck --version | head -3
+          shellcheck install.sh scripts/test-install.sh
+
+      - name: Test install.sh against a stub release directory
+        run: bash scripts/test-install.sh
 
   rust-lint:
 

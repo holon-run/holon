@@ -937,6 +937,17 @@ jobs:
             echo "[smoke: pending]"
           } > beta-release-notes.md
 
+      - name: Stage install script as a release asset
+        if: ${{ !contains(github.ref_name, '-beta.') }}
+        run: |
+          set -euo pipefail
+          # The install script and its sha256 are published as release assets
+          # so get.holon.run (and any HOLON_DOWNLOAD_BASE mirror) can host the
+          # exact script shipped with each stable release. Beta trains do not
+          # publish the installer channel.
+          cp install.sh dist-artifacts/install.sh
+          shasum -a 256 dist-artifacts/install.sh > dist-artifacts/install.sh.sha256
+
       - name: Publish GitHub release
         if: ${{ !contains(github.ref_name, '-beta.') }}
         uses: softprops/action-gh-release@v2
@@ -953,6 +964,8 @@ jobs:
             dist-artifacts/*android*.sha256
             dist-artifacts/appcast.xml
             dist-artifacts/checksums.txt
+            dist-artifacts/install.sh
+            dist-artifacts/install.sh.sha256
 
       - name: Resume check for an existing beta prerelease
         if: ${{ contains(github.ref_name, '-beta.') }}

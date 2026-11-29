@@ -119,6 +119,21 @@ codes, and signals straight to the binary. Upgrade with
 `npm i -g @holon-run/holon@latest`. Linux requires glibc 2.35 or newer;
 musl (Alpine) and linux-arm64 builds are not published yet.
 
+A one-command installer is also available (Linux amd64, macOS amd64/arm64):
+
+```bash
+curl -fsSL https://get.holon.run/install.sh | sh
+```
+
+The installer downloads the latest stable release, verifies the archive
+sha256, and installs `holon` into `~/.local/bin` without sudo (`--prefix <dir>`
+or `HOLON_INSTALL_DIR` overrides; a PATH hint is printed when needed). The
+same script is attached to every stable release, so
+`https://github.com/holon-run/holon/releases/latest/download/install.sh`
+serves it as well. Set `HOLON_DOWNLOAD_BASE` to a mirror of the release
+download layout. Run `install.sh --help` for `--version`, `--dry-run`, and
+the macOS app options.
+
 You can also download prebuilt binaries for Linux amd64, macOS amd64, and macOS
 arm64 from [GitHub Releases](https://github.com/holon-run/holon/releases/latest).
 The Linux amd64 binary supports Ubuntu 22.04 or newer (glibc 2.35 or newer).
@@ -128,6 +143,19 @@ universal `Holon-<version>.dmg` from the same release page. The native menu
 bar app controls the same daemon as the CLI, supports
 launch at login, and can install its bundled CLI into `~/.local/bin` without
 overwriting another installation.
+
+### Update channels
+
+CLI and app updates belong to the channel that installed them and never
+overwrite each other:
+
+- Package-manager installs (Homebrew, npm) update through the same package
+  manager (`brew upgrade holon`, `npm i -g @holon-run/holon@latest`).
+- `install.sh` installs update by re-running the installer (latest stable by
+  default; pin with `--version vX.Y.Z`).
+- `Holon.app` updates itself via Sparkle and bundles its own runtime under
+  `Contents/Resources/bin/holon`; CLI updates never touch it, so the app and
+  the CLI can report different versions while controlling the same daemon.
 
 The examples below assume `holon` is installed on `PATH`.
 
