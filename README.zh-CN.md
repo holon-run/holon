@@ -95,6 +95,19 @@ npm 通过 `optionalDependencies` 自动选择当前平台的二进制包
 `npm i -g @holon-run/holon@latest`。Linux 需要 glibc 2.35 或更新版本；
 musl（Alpine）与 linux-arm64 构建暂未发布。
 
+也可以使用一条命令安装最新稳定版（Linux amd64、macOS amd64/arm64）：
+
+```bash
+curl -fsSL https://get.holon.run/install.sh | sh
+```
+
+安装脚本会下载最新稳定版 release、校验归档 sha256，并把 `holon` 安装到
+`~/.local/bin`（无需 sudo；可用 `--prefix <dir>` 或 `HOLON_INSTALL_DIR`
+覆盖，PATH 缺失时会给出提示）。脚本本身也附加在每个稳定 release 的资产
+中，因此 `https://github.com/holon-run/holon/releases/latest/download/install.sh`
+同样可用。`HOLON_DOWNLOAD_BASE` 可指向镜像下载布局；`--version`、
+`--dry-run` 与 macOS 应用相关选项见 `install.sh --help`。
+
 也可以从 [GitHub Releases](https://github.com/holon-run/holon/releases/latest)
 下载 Linux amd64、macOS amd64 和 macOS arm64 预编译二进制。
 Linux amd64 二进制支持 Ubuntu 22.04 或更新版本（glibc 2.35 或更新版本）。
@@ -102,6 +115,18 @@ Linux amd64 二进制支持 Ubuntu 22.04 或更新版本（glibc 2.35 或更新�
 macOS 13 或更新版本的用户也可以从同一发布页面安装
 `Holon-<version>.dmg`。原生菜单栏应用与 CLI 控制同一个 daemon，支持登录时
 启动，并可将内置 CLI 安装到 `~/.local/bin`，不会覆盖其他安装来源。
+
+### 更新渠道
+
+CLI 与应用的更新归属各自的安装渠道，互不覆盖：
+
+- 包管理器安装的 CLI（Homebrew、npm）通过同一包管理器升级
+  （`brew upgrade holon`、`npm i -g @holon-run/holon@latest`）。
+- `install.sh` 安装的 CLI 通过重新运行脚本更新（默认最新稳定版，可用
+  `--version vX.Y.Z` 固定版本）。
+- `Holon.app` 通过 Sparkle 自更新，自带运行时位于
+  `Contents/Resources/bin/holon`；CLI 更新不会触碰它，因此应用与 CLI 的
+  版本可能不一致，但两者控制的是同一个 daemon。
 
 下文示例假设 `holon` 已在 `PATH` 中。
 
