@@ -38,17 +38,46 @@ brew tap holon-run/tap
 brew install holon
 ```
 
-<a id="option-b-direct-binary-download"></a>
+<a id="option-b-one-command-installer"></a>
 
-### Option B: Direct binary download
+### Option B: One-command installer (`install.sh`, starting with v0.63.0 stable)
 
-Download the binary for your operating system and architecture from
+> Available only starting with `v0.63.0` stable. Before that release ships, use [Option A (Homebrew)](#option-a-homebrew-recommended) or [Option D (Direct binary download)](#option-d-direct-binary-download).
+
+```bash
+curl -fsSL https://get.holon.run/install.sh | sh
+```
+
+Supports Linux amd64 and macOS (Intel and Apple Silicon), starting with the `v0.63.0` stable release (`https://github.com/holon-run/holon/releases/latest/download/install.sh` serves the same script). It downloads the latest stable archive, checks its SHA-256 checksum, and installs `holon` into `~/.local/bin` without `sudo`. Pass `--prefix <dir>` or set `HOLON_INSTALL_DIR` to change the target directory, set `HOLON_DOWNLOAD_BASE` to use a mirror, or pass `--version vX.Y.Z` to pin a release. On macOS without the Homebrew cask, an interactive run also offers to install `Holon.app` (`--yes` and `--no-app` control this prompt).
+
+<a id="option-c-npm"></a>
+
+### Option C: npm (`@holon-run/holon`, starting with v0.63.0 stable)
+
+> Available only starting with `v0.63.0` stable. Before that release ships, use [Option A (Homebrew)](#option-a-homebrew-recommended) or [Option D (Direct binary download)](#option-d-direct-binary-download).
+
+Requires Node.js 18 or newer:
+
+```bash
+npm i -g @holon-run/holon
+```
+
+Available starting with the `v0.63.0` stable release. npm installs the matching platform binary package (`@holon-run/holon-darwin-arm64`, `@holon-run/holon-darwin-x64`, or `@holon-run/holon-linux-x64-gnu`) through `optionalDependencies` without install-time scripts or extra downloads. Linux requires glibc 2.35 or newer; musl (Alpine), Linux arm64, and Windows are not supported yet.
+
+<a id="option-d-direct-binary-download"></a>
+
+### Option D: Direct binary download
+
+Download the Linux amd64, macOS amd64, or macOS arm64 binary from
 [GitHub Releases](https://github.com/holon-run/holon/releases/latest), make it
-executable if needed, and place it on your `PATH`.
+executable if needed, and place it on your `PATH`. On macOS 13 or later, you
+can also install `Holon-<version>.dmg` from the same release page. The menu
+bar app controls the same daemon and can install its bundled CLI into
+`~/.local/bin` without overwriting an existing installation.
 
-<a id="option-c-build-from-source"></a>
+<a id="option-e-build-from-source"></a>
 
-### Option C: Build from source
+### Option E: Build from source
 
 If you are changing Holon itself, follow the
 [local build workflow](../maintainers/local-runtime.md).
@@ -62,6 +91,16 @@ holon --help
 ```
 
 If the command is missing, fix your `PATH` before continuing.
+
+<a id="update-channels"></a>
+
+### Update channels
+
+Each install method updates within its own channel and does not overwrite another channel's files:
+
+- **Homebrew and npm**: update with `brew upgrade holon` or `npm i -g @holon-run/holon@latest`.
+- **`install.sh`**: re-run the installer for the latest stable release, or pass `--version vX.Y.Z` to pin a version.
+- **`Holon.app` (macOS)**: updates itself via Sparkle against stable releases using the runtime bundled inside `Contents/Resources/bin/holon`. CLI updates never modify the app bundle, so the app and the CLI can report different versions while talking to the same daemon.
 
 <a id="step-5-configure-models"></a>
 <a id="recommended-quick-setup-with-holon-onboard"></a>

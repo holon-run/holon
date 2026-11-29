@@ -68,7 +68,7 @@ If you plan to modify or contribute to Holon itself:
 
 ## Requirements
 
-- Holon installed on `PATH` (Homebrew or direct binary; see the walkthrough below)
+- Holon installed on `PATH` (Homebrew or direct binary; `install.sh` and npm become available starting with `v0.63.0` stable; see the walkthrough below)
 - Access to a supported model provider and its required credentials
 
 ## Community & feedback
