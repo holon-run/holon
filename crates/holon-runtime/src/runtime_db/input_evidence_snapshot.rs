@@ -101,6 +101,9 @@ pub(crate) mod maintenance;
 #[path = "input_evidence_legacy_recovery.rs"]
 pub(crate) mod legacy_recovery;
 
+#[path = "input_evidence_refreeze.rs"]
+pub(crate) mod refreeze;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum InputEvidenceSnapshotError {
     #[error("input evidence scope is retired")]
@@ -1551,6 +1554,7 @@ impl InputQualificationPlan {
     }
 }
 
+#[derive(Debug)]
 struct ObservedInputQualification {
     fingerprint: Fingerprint,
     digest: String,
