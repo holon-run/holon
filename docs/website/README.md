@@ -26,7 +26,7 @@ order: 1
 </div>
 <div class="home-client-pills">
 <a class="home-pill" href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS · App Store ↗</a>
-<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.61.1/holon-android-v0.61.1.apk">Android APK ↗</a>
+<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.62.0/holon-android-v0.62.0.apk">Android APK ↗</a>
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS Menu Bar (.dmg) ↗</a>
 </div>
 <p class="home-mobile__links"><a href="https://testflight.apple.com/join/XkTfN12S">iOS beta via TestFlight ↗</a> · <a href="/concepts/architecture-comparison">Architecture comparison →</a> · <a href="/assets/lite-paper/holon-lite-paper-en.pdf" type="application/pdf" hreflang="en" aria-label="Read the Holon lite paper in English (PDF)">Lite paper (PDF) ↗</a></p>
@@ -102,7 +102,7 @@ order: 1
 </ul>
 <div class="home-mobile-stage__links">
 <a href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS App Store ↗</a>
-<a href="https://github.com/holon-run/holon/releases/download/v0.61.1/holon-android-v0.61.1.apk">Android APK ↗</a>
+<a href="https://github.com/holon-run/holon/releases/download/v0.62.0/holon-android-v0.62.0.apk">Android APK ↗</a>
 <a href="/guides/connect-ios-client">iOS pairing guide →</a>
 </div>
 </div>
@@ -127,7 +127,7 @@ Install Holon, then run `holon onboard` to configure a model provider and `holon
 
 Open `http://localhost:7878` or run `holon tui` to create your first assistant and assign a task.
 
-<p class="home-start__boundary">Recommended release: <a href="https://github.com/holon-run/holon/releases/tag/v0.61.1">v0.61.1</a></p>
+<p class="home-start__boundary">Recommended release: <a href="https://github.com/holon-run/holon/releases/tag/v0.62.0">v0.62.0</a></p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="/getting-started/">Setup guide · all platforms</a>

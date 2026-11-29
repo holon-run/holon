@@ -109,6 +109,7 @@ already submitted to the runtime is unaffected.
 - **Daily Navigation & Task Previews:** Jump across daily activity streams, inspect active background task status cards, and view live child-agent previews directly from the mobile timeline.
 - **Brief-First Summaries:** Prominently highlights completion briefs, active work items, and checklist progress so you can track outcomes without scrolling through full execution traces.
 - **Collapsed Background Activity:** In-progress and queued background messages collapse automatically, keeping the active conversation clean.
+- **Live Model Activity:** While a turn runs, turn details show active model requests (route, status, duration, and failure reason) and automatic model switches when fallback routes take over.
 - **Model Selection:** View and override the active model for any agent directly from the mobile interface.
   Unavailable or unconfigured model options are filtered automatically so only callable candidates appear in the picker.
 - **System Share Sheet Integration:** Share text, links, or documents from other Android apps directly into an agent's input composer.

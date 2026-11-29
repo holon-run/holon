@@ -87,7 +87,7 @@ Wait for a new completion brief. Check that the request was sent to the selected
 runtime rather than left in a local sending queue.
 
 - **Searchable Agent Roster:** The main screen lists accessible agents with real-time status and activity summaries. Filter agents by recent activity, reply state, or name.
-- **Result-First Timeline:** Conversations display operator requests alongside final Markdown completion briefs. Detailed execution traces and tool outputs collapse into expandable turn rows so you can review deliverables without scrolling through internal logs.
+- **Result-First Timeline:** Conversations pair your requests with final Markdown completion briefs. Expandable turn rows show live model requests (route, status, duration, and failure category), automatic model switches when fallback triggers, and collapsed execution traces and tool outputs so you can inspect progress without digging through raw logs.
 - **Background Task Visibility:** Ongoing background runs and child-agent invocations appear as compact status cards that reflect current execution state.
 - **Model Selection & Stopping:** Inspect or override the active model route directly from the conversation composer. You can also stop an active run with one tap.
 - **In-App Browser:** Local App routes and web links open inside the app and
