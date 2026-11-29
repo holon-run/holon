@@ -9332,6 +9332,33 @@ impl EvidenceRepository<'_> {
     }
 }
 
+fn turn_record_lacks_terminal_tx(tx: &Transaction<'_>, turn_id: &str) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let lacks: Option<bool> = tx
+        .query_row(
+            "SELECT terminal_kind IS NULL FROM turn_records WHERE turn_id = ?1",
+            [turn_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(lacks.unwrap_or(true))
+}
+
 pub(crate) fn upsert_turn_record_tx(tx: &Transaction<'_>, record: &TurnRecord) -> Result<()> {
-    holon_storage::turn::upsert_turn_record_tx(tx, record, &super::conversation::REVISION_WRITES)
+    // #4675: terminalization rewrites the turn body in place; refresh the
+    // frozen input-evidence proofs in the same transaction so read-time
+    // qualification does not fail closed on the finished turn. The refreeze
+    // only runs on the terminal-absent-to-present edge and byte-verifies the
+    // pre-terminalization shape, so replays and other rewrites stay as-is.
+    let terminalizing =
+        record.terminal.is_some() && turn_record_lacks_terminal_tx(tx, &record.turn_id)?;
+    holon_storage::turn::upsert_turn_record_tx(tx, record, &super::conversation::REVISION_WRITES)?;
+    if terminalizing {
+        super::input_evidence_snapshot::refreeze::refreeze_turn_terminalization_tx(
+            tx,
+            &record.agent_id,
+            &record.turn_id,
+        )?;
+    }
+    Ok(())
 }

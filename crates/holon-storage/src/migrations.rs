@@ -4702,6 +4702,17 @@ CREATE INDEX IF NOT EXISTS idx_usage_attempts_model_day ON usage_attempts(model_
         // re-freezes the drifted fingerprints. Table DDL is unchanged.
         sql: "",
     },
+    Migration {
+        version: 124,
+        name: "repair_turn_terminal_and_work_execution_input_evidence",
+        // #4675: Turn terminalization (and the #4699 work-item
+        // source-revision repair tool before its in-transaction refreeze)
+        // rewrote canonical payloads without refreshing frozen
+        // input-evidence fingerprints. The hook below re-freezes drifted
+        // rows with family-separated, byte-verified predicates. Table DDL
+        // is unchanged.
+        sql: "",
+    },
 ];
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {
@@ -5185,6 +5196,9 @@ fn apply_migration_transaction(
     }
     if migration.name == "repair_retired_destructive_operation_turn_fingerprints" {
         repair_retired_destructive_operation_turn_fingerprints(transaction)?;
+    }
+    if migration.name == "repair_turn_terminal_and_work_execution_input_evidence" {
+        repair_turn_terminal_and_work_execution_input_evidence(transaction)?;
     }
     if migration.name == "strict_runtime_sequences" {
         migrate_runtime_sequences(transaction)?;
@@ -6351,6 +6365,906 @@ fn repair_turn_fingerprints_seed_recovery(
                 pending.record_id
             ])?;
             counters.repaired_seed_recovery += 1;
+        }
+    }
+}
+
+/// v124: re-freeze input-evidence fingerprints drifted by (a) Turn
+/// terminalization writes (#4675) and (b) the work-item source-revision
+/// repair tool's historical payload rewrites (#4699, before the tool learned
+/// to refreeze within its own transaction).
+///
+/// The two repair predicates are family-separated and explicitly
+/// enumerated. Turn rows repair only when the stored body carries
+/// `$.terminal` and stripping that key reproduces the frozen digest
+/// byte-for-byte with every non-body fingerprint field still matching the
+/// row. WorkExecution rows repair only when a durable
+/// `work_item_source_revision_reconciled` audit record lets the migration
+/// rebuild the exact pre-repair payload — the same single-field rewrite the
+/// tool applied — and the stored fingerprint matches that reconstruction.
+/// Drift matching neither predicate is counted and left unchanged instead
+/// of being silently legalized, mirroring v123's fail-closed posture.
+fn repair_turn_terminal_and_work_execution_input_evidence(
+    transaction: &Transaction<'_>,
+) -> Result<()> {
+    let mut counters = TerminalAndRepairToolFingerprintRepairCounters::default();
+    if table_exists_tx(transaction, "turn_records")? {
+        if table_exists_tx(transaction, "input_evidence_current")? {
+            repair_terminal_turn_fingerprints_current(transaction, &mut counters)?;
+        }
+        if table_exists_tx(transaction, "input_evidence_eligibility")? {
+            repair_terminal_turn_fingerprints_eligibility(transaction, &mut counters)?;
+        }
+        if table_exists_tx(transaction, "input_evidence_seed_recovery_current")? {
+            repair_terminal_turn_fingerprints_seed_recovery(transaction, &mut counters)?;
+        }
+    }
+    if table_exists_tx(transaction, "execution_protocol_work_items")? {
+        if table_exists_tx(transaction, "input_evidence_current")? {
+            repair_repair_tool_work_execution_fingerprints_current(transaction, &mut counters)?;
+        }
+        if table_exists_tx(transaction, "input_evidence_eligibility")? {
+            repair_repair_tool_work_execution_fingerprints_eligibility(transaction, &mut counters)?;
+        }
+        if table_exists_tx(transaction, "input_evidence_seed_recovery_current")? {
+            repair_repair_tool_work_execution_fingerprints_seed_recovery(
+                transaction,
+                &mut counters,
+            )?;
+        }
+    }
+    counters.report(transaction)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct TerminalAndRepairToolFingerprintRepairCounters {
+    repaired_terminal_turn_current: u64,
+    repaired_terminal_turn_eligibility: u64,
+    repaired_terminal_turn_seed_recovery: u64,
+    repaired_repair_tool_work_execution_current: u64,
+    repaired_repair_tool_work_execution_eligibility: u64,
+    repaired_repair_tool_work_execution_seed_recovery: u64,
+    non_v124_current: u64,
+    non_v124_eligibility: u64,
+    non_v124_seed_recovery: u64,
+}
+
+impl TerminalAndRepairToolFingerprintRepairCounters {
+    fn report(&self, transaction: &Transaction<'_>) -> Result<()> {
+        let drifted =
+            self.non_v124_current + self.non_v124_eligibility + self.non_v124_seed_recovery;
+        if drifted > 0 {
+            tracing::warn!(
+                non_v124_current = self.non_v124_current,
+                non_v124_eligibility = self.non_v124_eligibility,
+                non_v124_seed_recovery = self.non_v124_seed_recovery,
+                "input-evidence drift matches neither the v124 terminal nor the repair-tool predicate; rows were left unchanged for diagnosis"
+            );
+        }
+        tracing::info!(
+            repaired_terminal_turn_current = self.repaired_terminal_turn_current,
+            repaired_terminal_turn_eligibility = self.repaired_terminal_turn_eligibility,
+            repaired_terminal_turn_seed_recovery = self.repaired_terminal_turn_seed_recovery,
+            repaired_repair_tool_work_execution_current =
+                self.repaired_repair_tool_work_execution_current,
+            repaired_repair_tool_work_execution_eligibility =
+                self.repaired_repair_tool_work_execution_eligibility,
+            repaired_repair_tool_work_execution_seed_recovery =
+                self.repaired_repair_tool_work_execution_seed_recovery,
+            non_v124_total = drifted,
+            "re-froze Turn terminalization and repair-tool input-evidence fingerprints"
+        );
+        if !table_exists_tx(transaction, "runtime_metadata")? {
+            return Ok(());
+        }
+        let report = serde_json::json!({
+            "repaired_terminal_turn": {
+                "input_evidence_current": self.repaired_terminal_turn_current,
+                "input_evidence_eligibility": self.repaired_terminal_turn_eligibility,
+                "input_evidence_seed_recovery_current": self.repaired_terminal_turn_seed_recovery,
+            },
+            "repaired_repair_tool_work_execution": {
+                "input_evidence_current": self.repaired_repair_tool_work_execution_current,
+                "input_evidence_eligibility": self.repaired_repair_tool_work_execution_eligibility,
+                "input_evidence_seed_recovery_current":
+                    self.repaired_repair_tool_work_execution_seed_recovery,
+            },
+            "non_v124": {
+                "input_evidence_current": self.non_v124_current,
+                "input_evidence_eligibility": self.non_v124_eligibility,
+                "input_evidence_seed_recovery_current": self.non_v124_seed_recovery,
+            },
+        })
+        .to_string();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        transaction.execute(
+            "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+             VALUES ('repair_turn_terminal_and_work_execution_input_evidence', ?1, ?2, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![report, now],
+        )?;
+        Ok(())
+    }
+}
+
+enum TerminalTurnFingerprintDrift {
+    Repair {
+        payload_bytes: i64,
+        payload_digest: String,
+    },
+    NotAttributable,
+}
+
+/// Classify one drifted Turn fingerprint row against the terminalization
+/// shape: the stored body must carry `$.terminal`, stripping that key must
+/// reproduce the frozen digest byte-for-byte, and every non-body
+/// fingerprint field must still match the row.
+fn classify_terminal_turn_fingerprint_drift(
+    fingerprint_json: &str,
+    frozen_digest: Option<&str>,
+    turn_index: i64,
+    created_at: &str,
+    owner_kind: Option<&str>,
+    owner_id: Option<&str>,
+    payload: &str,
+    stripped: Option<&str>,
+) -> Result<TerminalTurnFingerprintDrift> {
+    let (Some(stripped), Some(frozen_digest)) = (stripped, frozen_digest) else {
+        return Ok(TerminalTurnFingerprintDrift::NotAttributable);
+    };
+    if bytes_sha256_hex(stripped.as_bytes()) != frozen_digest {
+        return Ok(TerminalTurnFingerprintDrift::NotAttributable);
+    }
+    let Ok(stored) = serde_json::from_str::<serde_json::Value>(fingerprint_json) else {
+        return Ok(TerminalTurnFingerprintDrift::NotAttributable);
+    };
+    if !turn_fingerprint_metadata_matches(&stored, turn_index, created_at, owner_kind, owner_id) {
+        return Ok(TerminalTurnFingerprintDrift::NotAttributable);
+    }
+    Ok(TerminalTurnFingerprintDrift::Repair {
+        payload_bytes: i64::try_from(payload.len()).context("turn payload exceeds i64")?,
+        payload_digest: bytes_sha256_hex(payload.as_bytes()),
+    })
+}
+
+fn repair_terminal_turn_fingerprints_current(
+    transaction: &Transaction<'_>,
+    counters: &mut TerminalAndRepairToolFingerprintRepairCounters,
+) -> Result<()> {
+    let mut scan = transaction.prepare(
+        "SELECT c.agent_id, c.identity_incarnation, c.record_id, c.fingerprint_json,
+                c.content_digest,
+                r.turn_index, r.created_at, r.owner_kind, r.owner_id, r.payload_json,
+                CASE WHEN json_valid(r.payload_json)
+                          AND json_extract(r.payload_json, '$.terminal') IS NOT NULL
+                     THEN json_remove(r.payload_json, '$.terminal') END
+         FROM input_evidence_current c
+         JOIN turn_records r
+           ON r.agent_id = c.agent_id AND r.turn_id = c.record_id
+         WHERE c.family = 'turn' AND c.availability = 'present'
+           AND (c.agent_id, c.identity_incarnation, c.record_id) > (?1, ?2, ?3)
+           AND CASE WHEN json_valid(c.fingerprint_json)
+               THEN COALESCE(json_extract(c.fingerprint_json, '$.payload_bytes'), -1)
+                    <> length(CAST(r.payload_json AS BLOB))
+               ELSE 1 END
+         ORDER BY c.agent_id, c.identity_incarnation, c.record_id
+         LIMIT 128",
+    )?;
+    let mut repair = transaction.prepare(
+        "UPDATE input_evidence_current
+         SET content_digest = ?1,
+             fingerprint_json = json_remove(
+               json_set(fingerprint_json, '$.payload_bytes', ?2),
+               '$.frozen_payload_digest')
+         WHERE agent_id = ?3 AND identity_incarnation = ?4
+           AND family = 'turn' AND record_id = ?5",
+    )?;
+    struct CurrentRepair {
+        agent_id: String,
+        identity_incarnation: i64,
+        record_id: String,
+        payload_bytes: i64,
+        payload_digest: String,
+    }
+    let mut cursor = (String::new(), 0_i64, String::new());
+    loop {
+        let mut repairs = Vec::new();
+        let mut rows = scan.query(params![cursor.0, cursor.1, cursor.2])?;
+        let mut advanced = false;
+        while let Some(row) = rows.next()? {
+            cursor = (row.get(0)?, row.get(1)?, row.get(2)?);
+            advanced = true;
+            let drift = classify_terminal_turn_fingerprint_drift(
+                &row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?.as_deref(),
+                row.get(5)?,
+                &row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?.as_deref(),
+                row.get::<_, Option<String>>(8)?.as_deref(),
+                &row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?.as_deref(),
+            )?;
+            match drift {
+                TerminalTurnFingerprintDrift::Repair {
+                    payload_bytes,
+                    payload_digest,
+                } => repairs.push(CurrentRepair {
+                    agent_id: cursor.0.clone(),
+                    identity_incarnation: cursor.1,
+                    record_id: cursor.2.clone(),
+                    payload_bytes,
+                    payload_digest,
+                }),
+                TerminalTurnFingerprintDrift::NotAttributable => {
+                    counters.non_v124_current += 1;
+                    tracing::warn!(
+                        agent_id = %cursor.0,
+                        turn_id = %cursor.2,
+                        "input_evidence_current Turn fingerprint drift is not attributable to terminalization; leaving the row unchanged"
+                    );
+                }
+            }
+        }
+        drop(rows);
+        if !advanced {
+            return Ok(());
+        }
+        for pending in repairs {
+            repair.execute(params![
+                pending.payload_digest,
+                pending.payload_bytes,
+                pending.agent_id,
+                pending.identity_incarnation,
+                pending.record_id
+            ])?;
+            counters.repaired_terminal_turn_current += 1;
+        }
+    }
+}
+
+fn repair_terminal_turn_fingerprints_eligibility(
+    transaction: &Transaction<'_>,
+    counters: &mut TerminalAndRepairToolFingerprintRepairCounters,
+) -> Result<()> {
+    let mut scan = transaction.prepare(
+        "SELECT e.seed_id, e.capture_phase, e.record_id, e.fingerprint_json,
+                json_extract(e.fingerprint_json, '$.frozen_payload_digest'),
+                r.turn_index, r.created_at, r.owner_kind, r.owner_id, r.payload_json,
+                CASE WHEN json_valid(r.payload_json)
+                          AND json_extract(r.payload_json, '$.terminal') IS NOT NULL
+                     THEN json_remove(r.payload_json, '$.terminal') END
+         FROM input_evidence_eligibility e
+         JOIN episode_continuity_seeds s ON s.seed_id = e.seed_id
+         JOIN turn_records r
+           ON r.agent_id = s.agent_id AND r.turn_id = e.record_id
+         WHERE e.family = 'turn'
+           AND (e.seed_id, e.capture_phase, e.record_id) > (?1, ?2, ?3)
+           AND CASE WHEN json_valid(e.fingerprint_json)
+               THEN COALESCE(json_extract(e.fingerprint_json, '$.payload_bytes'), -1)
+                    <> length(CAST(r.payload_json AS BLOB))
+               ELSE 1 END
+         ORDER BY e.seed_id, e.capture_phase, e.record_id
+         LIMIT 128",
+    )?;
+    let mut repair = transaction.prepare(
+        "UPDATE input_evidence_eligibility
+         SET fingerprint_json = json_set(
+               fingerprint_json,
+               '$.payload_bytes', ?1,
+               '$.frozen_payload_digest', ?2)
+         WHERE seed_id = ?3 AND capture_phase = ?4
+           AND family = 'turn' AND record_id = ?5",
+    )?;
+    struct EligibilityRepair {
+        seed_id: String,
+        capture_phase: String,
+        record_id: String,
+        payload_bytes: i64,
+        payload_digest: String,
+    }
+    let mut cursor = (String::new(), String::new(), String::new());
+    loop {
+        let mut repairs = Vec::new();
+        let mut rows = scan.query(params![cursor.0, cursor.1, cursor.2])?;
+        let mut advanced = false;
+        while let Some(row) = rows.next()? {
+            cursor = (row.get(0)?, row.get(1)?, row.get(2)?);
+            advanced = true;
+            let drift = classify_terminal_turn_fingerprint_drift(
+                &row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?.as_deref(),
+                row.get(5)?,
+                &row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?.as_deref(),
+                row.get::<_, Option<String>>(8)?.as_deref(),
+                &row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?.as_deref(),
+            )?;
+            match drift {
+                TerminalTurnFingerprintDrift::Repair {
+                    payload_bytes,
+                    payload_digest,
+                } => repairs.push(EligibilityRepair {
+                    seed_id: cursor.0.clone(),
+                    capture_phase: cursor.1.clone(),
+                    record_id: cursor.2.clone(),
+                    payload_bytes,
+                    payload_digest,
+                }),
+                TerminalTurnFingerprintDrift::NotAttributable => {
+                    counters.non_v124_eligibility += 1;
+                    tracing::warn!(
+                        seed_id = %cursor.0,
+                        turn_id = %cursor.2,
+                        "input_evidence_eligibility Turn fingerprint drift is not attributable to terminalization; leaving the row unchanged"
+                    );
+                }
+            }
+        }
+        drop(rows);
+        if !advanced {
+            return Ok(());
+        }
+        for pending in repairs {
+            repair.execute(params![
+                pending.payload_bytes,
+                pending.payload_digest,
+                pending.seed_id,
+                pending.capture_phase,
+                pending.record_id
+            ])?;
+            counters.repaired_terminal_turn_eligibility += 1;
+        }
+    }
+}
+
+fn repair_terminal_turn_fingerprints_seed_recovery(
+    transaction: &Transaction<'_>,
+    counters: &mut TerminalAndRepairToolFingerprintRepairCounters,
+) -> Result<()> {
+    let mut scan = transaction.prepare(
+        "SELECT n.seed_id, n.record_id, n.fingerprint_json,
+                json_extract(n.fingerprint_json, '$.frozen_payload_digest'),
+                r.turn_index, r.created_at, r.owner_kind, r.owner_id, r.payload_json,
+                CASE WHEN json_valid(r.payload_json)
+                          AND json_extract(r.payload_json, '$.terminal') IS NOT NULL
+                     THEN json_remove(r.payload_json, '$.terminal') END
+         FROM input_evidence_seed_recovery_current n
+         JOIN episode_continuity_seeds s ON s.seed_id = n.seed_id
+         JOIN turn_records r
+           ON r.agent_id = s.agent_id AND r.turn_id = n.record_id
+         WHERE n.family = 'turn'
+           AND (n.seed_id, n.record_id) > (?1, ?2)
+           AND CASE WHEN json_valid(n.fingerprint_json)
+               THEN COALESCE(json_extract(n.fingerprint_json, '$.payload_bytes'), -1)
+                    <> length(CAST(r.payload_json AS BLOB))
+               ELSE 1 END
+         ORDER BY n.seed_id, n.record_id
+         LIMIT 128",
+    )?;
+    let mut repair = transaction.prepare(
+        "UPDATE input_evidence_seed_recovery_current
+         SET fingerprint_json = json_set(
+               fingerprint_json,
+               '$.payload_bytes', ?1,
+               '$.frozen_payload_digest', ?2)
+         WHERE seed_id = ?3 AND family = 'turn' AND record_id = ?4",
+    )?;
+    struct SeedRecoveryRepair {
+        seed_id: String,
+        record_id: String,
+        payload_bytes: i64,
+        payload_digest: String,
+    }
+    let mut cursor = (String::new(), String::new());
+    loop {
+        let mut repairs = Vec::new();
+        let mut rows = scan.query(params![cursor.0, cursor.1])?;
+        let mut advanced = false;
+        while let Some(row) = rows.next()? {
+            cursor = (row.get(0)?, row.get(1)?);
+            advanced = true;
+            let drift = classify_terminal_turn_fingerprint_drift(
+                &row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?.as_deref(),
+                row.get(4)?,
+                &row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?.as_deref(),
+                row.get::<_, Option<String>>(7)?.as_deref(),
+                &row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?.as_deref(),
+            )?;
+            match drift {
+                TerminalTurnFingerprintDrift::Repair {
+                    payload_bytes,
+                    payload_digest,
+                } => repairs.push(SeedRecoveryRepair {
+                    seed_id: cursor.0.clone(),
+                    record_id: cursor.1.clone(),
+                    payload_bytes,
+                    payload_digest,
+                }),
+                TerminalTurnFingerprintDrift::NotAttributable => {
+                    counters.non_v124_seed_recovery += 1;
+                    tracing::warn!(
+                        seed_id = %cursor.0,
+                        turn_id = %cursor.1,
+                        "input_evidence_seed_recovery_current Turn fingerprint drift is not attributable to terminalization; leaving the row unchanged"
+                    );
+                }
+            }
+        }
+        drop(rows);
+        if !advanced {
+            return Ok(());
+        }
+        for pending in repairs {
+            repair.execute(params![
+                pending.payload_bytes,
+                pending.payload_digest,
+                pending.seed_id,
+                pending.record_id
+            ])?;
+            counters.repaired_terminal_turn_seed_recovery += 1;
+        }
+    }
+}
+
+/// The WorkExecution fingerprint shape admission recomputes, mirroring
+/// `runtime_db::input_evidence_snapshot::fingerprint_on` for family
+/// `work_execution` (and the v119 migration's reconstruction).
+fn repair_tool_work_execution_fingerprint(
+    revision: i64,
+    generation: i64,
+    lifecycle: &str,
+    payload: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "content_hash": null,
+        "sequence": null,
+        "turn_index": null,
+        "created_at": "",
+        "owner_kind": null,
+        "owner_id": null,
+        "revision_marker": format!("{revision}:{generation}:{lifecycle}"),
+        "payload_bytes": payload.len(),
+        "related_turn_id": null,
+    })
+}
+
+/// The durable `work_item_source_revision_reconciled` audit record pins the
+/// exact (pre-repair, post-repair) revision pair the tool applied. Only the
+/// record whose post-repair revision matches the current row counts: any
+/// later state changes make the stored fingerprint unattributable here.
+fn repair_reconcile_revision_pair_tx(
+    transaction: &Transaction<'_>,
+    agent_id: &str,
+    work_item_id: &str,
+    current_revision: i64,
+) -> Result<Option<(i64, i64)>> {
+    use rusqlite::OptionalExtension;
+    if !table_exists_tx(transaction, "audit_events")? {
+        return Ok(None);
+    }
+    Ok(transaction
+        .query_row(
+            "SELECT json_extract(data_json, '$.data.source_revision'),
+                    json_extract(data_json, '$.data.durable_revision')
+             FROM audit_events
+             WHERE agent_id = ?1 AND kind = 'work_item_source_revision_reconciled'
+               AND json_extract(data_json, '$.data.work_item_id') = ?2
+               AND json_extract(data_json, '$.data.durable_revision') = ?3
+             ORDER BY event_seq DESC
+             LIMIT 1",
+            params![agent_id, work_item_id, current_revision],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?)
+}
+
+/// Reproduce the pre-repair payload: the tool's rewrite substitutes exactly
+/// the `$.source_revision` value, so substituting the audit record's old
+/// value back reproduces the pre-repair bytes (SQLite re-serializes the
+/// serde-encoded document compactly, byte-identical to the tool's own
+/// rewrite). Rows the shape cannot verify stay unattributable.
+fn repair_tool_pre_repair_payload_tx(
+    transaction: &Transaction<'_>,
+    payload: &str,
+    old_revision: i64,
+) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let rewritten: Option<Option<String>> = transaction
+        .query_row(
+            "SELECT CASE WHEN json_valid(?2) THEN json_set(?2, '$.source_revision', ?1) END",
+            params![old_revision, payload],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(rewritten.flatten())
+}
+
+/// Rebuild the repair tool's pre-rewrite proof from durable state, v119
+/// semantics: the audit record pins the revision pair, the re-substituted
+/// payload reproduces the frozen bytes, and the caller compares the stored
+/// fingerprint against this reconstruction byte-for-byte.
+fn rebuild_repair_tool_pre_repair_proof_tx(
+    transaction: &Transaction<'_>,
+    agent_id: &str,
+    work_item_id: &str,
+    source_revision: i64,
+    generation: i64,
+    lifecycle_state: &str,
+    payload: &str,
+) -> Result<Option<(serde_json::Value, String)>> {
+    let Some((old_revision, _)) =
+        repair_reconcile_revision_pair_tx(transaction, agent_id, work_item_id, source_revision)?
+    else {
+        return Ok(None);
+    };
+    let Some(pre_payload) = repair_tool_pre_repair_payload_tx(transaction, payload, old_revision)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        repair_tool_work_execution_fingerprint(
+            old_revision,
+            generation,
+            lifecycle_state,
+            &pre_payload,
+        ),
+        bytes_sha256_hex(pre_payload.as_bytes()),
+    )))
+}
+
+fn repair_repair_tool_work_execution_fingerprints_current(
+    transaction: &Transaction<'_>,
+    counters: &mut TerminalAndRepairToolFingerprintRepairCounters,
+) -> Result<()> {
+    // Candidate gate: payload-length drift, or a frozen revision_marker
+    // that no longer describes the row. The repair tool's rewrite changes
+    // only `$.source_revision`, so same-digit rewrites (1->2) keep the byte
+    // length and only the marker exposes them; rows passing the gate are
+    // still byte-verified in Rust before any update.
+    let mut scan = transaction.prepare(
+        "SELECT c.agent_id, c.identity_incarnation, c.record_id,
+                c.fingerprint_json, c.content_digest,
+                w.source_revision, w.generation, w.lifecycle_state, w.payload_json
+         FROM input_evidence_current c
+         JOIN execution_protocol_work_items w
+           ON w.agent_id = c.agent_id AND w.work_item_id = c.record_id
+         WHERE c.family = 'work_execution' AND c.availability = 'present'
+           AND (c.agent_id, c.identity_incarnation, c.record_id) > (?1, ?2, ?3)
+           AND CASE WHEN json_valid(c.fingerprint_json)
+               THEN COALESCE(json_extract(c.fingerprint_json, '$.payload_bytes'), -1)
+                    <> length(CAST(w.payload_json AS BLOB))
+                    OR json_extract(c.fingerprint_json, '$.revision_marker')
+                       IS NOT (w.source_revision || ':' || w.generation || ':'
+                               || w.lifecycle_state)
+               ELSE 1 END
+         ORDER BY c.agent_id, c.identity_incarnation, c.record_id
+         LIMIT 128",
+    )?;
+    let mut repair = transaction.prepare(
+        "UPDATE input_evidence_current
+         SET fingerprint_json = ?4, content_digest = ?5
+         WHERE agent_id = ?1 AND identity_incarnation = ?2
+           AND family = 'work_execution' AND record_id = ?3
+           AND availability = 'present'
+           AND fingerprint_json = ?6 AND content_digest = ?7",
+    )?;
+    struct CurrentRepair {
+        agent_id: String,
+        identity_incarnation: i64,
+        record_id: String,
+        new_fingerprint_json: String,
+        new_digest: String,
+        stored_fingerprint_json: String,
+        pre_repair_digest: String,
+    }
+    let mut cursor = (String::new(), 0_i64, String::new());
+    loop {
+        let mut repairs = Vec::new();
+        let mut rows = scan.query(params![cursor.0, cursor.1, cursor.2])?;
+        let mut advanced = false;
+        while let Some(row) = rows.next()? {
+            cursor = (row.get(0)?, row.get(1)?, row.get(2)?);
+            advanced = true;
+            let agent_id: String = cursor.0.clone();
+            let stored_fingerprint_json: String = row.get(3)?;
+            let stored_digest: Option<String> = row.get(4)?;
+            let source_revision: i64 = row.get(5)?;
+            let generation: i64 = row.get(6)?;
+            let lifecycle_state: String = row.get(7)?;
+            let payload: String = row.get(8)?;
+            let pre_repair = rebuild_repair_tool_pre_repair_proof_tx(
+                transaction,
+                &agent_id,
+                &cursor.2,
+                source_revision,
+                generation,
+                &lifecycle_state,
+                &payload,
+            )?;
+            let (Some((pre_fingerprint, pre_digest)), Ok(stored)) = (
+                pre_repair,
+                serde_json::from_str::<serde_json::Value>(&stored_fingerprint_json),
+            ) else {
+                counters.non_v124_current += 1;
+                tracing::warn!(
+                    agent_id = %cursor.0,
+                    work_item_id = %cursor.2,
+                    "input_evidence_current WorkExecution fingerprint drift is not attributable to the source-revision repair tool; leaving the row unchanged"
+                );
+                continue;
+            };
+            if stored != pre_fingerprint || stored_digest.as_deref() != Some(pre_digest.as_str()) {
+                counters.non_v124_current += 1;
+                tracing::warn!(
+                    agent_id = %cursor.0,
+                    work_item_id = %cursor.2,
+                    "input_evidence_current WorkExecution fingerprint does not byte-match the reconstructed pre-repair proof; leaving the row unchanged"
+                );
+                continue;
+            }
+            repairs.push(CurrentRepair {
+                agent_id,
+                identity_incarnation: cursor.1,
+                record_id: cursor.2.clone(),
+                new_fingerprint_json: repair_tool_work_execution_fingerprint(
+                    source_revision,
+                    generation,
+                    &lifecycle_state,
+                    &payload,
+                )
+                .to_string(),
+                new_digest: bytes_sha256_hex(payload.as_bytes()),
+                stored_fingerprint_json,
+                pre_repair_digest: pre_digest,
+            });
+        }
+        drop(rows);
+        if !advanced {
+            return Ok(());
+        }
+        for pending in repairs {
+            repair.execute(params![
+                pending.agent_id,
+                pending.identity_incarnation,
+                pending.record_id,
+                pending.new_fingerprint_json,
+                pending.new_digest,
+                pending.stored_fingerprint_json,
+                pending.pre_repair_digest
+            ])?;
+            counters.repaired_repair_tool_work_execution_current += 1;
+        }
+    }
+}
+
+fn repair_repair_tool_work_execution_fingerprints_eligibility(
+    transaction: &Transaction<'_>,
+    counters: &mut TerminalAndRepairToolFingerprintRepairCounters,
+) -> Result<()> {
+    let mut scan = transaction.prepare(
+        "SELECT e.seed_id, e.capture_phase, e.record_id, e.fingerprint_json,
+                s.agent_id,
+                w.source_revision, w.generation, w.lifecycle_state, w.payload_json
+         FROM input_evidence_eligibility e
+         JOIN episode_continuity_seeds s ON s.seed_id = e.seed_id
+         JOIN execution_protocol_work_items w
+           ON w.agent_id = s.agent_id AND w.work_item_id = e.record_id
+         WHERE e.family = 'work_execution'
+           AND (e.seed_id, e.capture_phase, e.record_id) > (?1, ?2, ?3)
+           AND CASE WHEN json_valid(e.fingerprint_json)
+               THEN COALESCE(json_extract(e.fingerprint_json, '$.payload_bytes'), -1)
+                    <> length(CAST(w.payload_json AS BLOB))
+                    OR json_extract(e.fingerprint_json, '$.revision_marker')
+                       IS NOT (w.source_revision || ':' || w.generation || ':'
+                               || w.lifecycle_state)
+               ELSE 1 END
+         ORDER BY e.seed_id, e.capture_phase, e.record_id
+         LIMIT 128",
+    )?;
+    let mut repair = transaction.prepare(
+        "UPDATE input_evidence_eligibility
+         SET fingerprint_json = ?4
+         WHERE seed_id = ?1 AND capture_phase = ?2
+           AND family = 'work_execution' AND record_id = ?3
+           AND fingerprint_json = ?5",
+    )?;
+    struct EligibilityRepair {
+        seed_id: String,
+        capture_phase: String,
+        record_id: String,
+        new_fingerprint_json: String,
+        stored_fingerprint_json: String,
+    }
+    let mut cursor = (String::new(), String::new(), String::new());
+    loop {
+        let mut repairs = Vec::new();
+        let mut rows = scan.query(params![cursor.0, cursor.1, cursor.2])?;
+        let mut advanced = false;
+        while let Some(row) = rows.next()? {
+            cursor = (row.get(0)?, row.get(1)?, row.get(2)?);
+            advanced = true;
+            let agent_id: String = row.get(4)?;
+            let stored_fingerprint_json: String = row.get(3)?;
+            let source_revision: i64 = row.get(5)?;
+            let generation: i64 = row.get(6)?;
+            let lifecycle_state: String = row.get(7)?;
+            let payload: String = row.get(8)?;
+            let pre_repair = rebuild_repair_tool_pre_repair_proof_tx(
+                transaction,
+                &agent_id,
+                &cursor.2,
+                source_revision,
+                generation,
+                &lifecycle_state,
+                &payload,
+            )?;
+            let (Some((mut pre_fingerprint, pre_digest)), Ok(stored)) = (
+                pre_repair,
+                serde_json::from_str::<serde_json::Value>(&stored_fingerprint_json),
+            ) else {
+                counters.non_v124_eligibility += 1;
+                tracing::warn!(
+                    seed_id = %cursor.0,
+                    work_item_id = %cursor.2,
+                    "input_evidence_eligibility WorkExecution fingerprint drift is not attributable to the source-revision repair tool; leaving the row unchanged"
+                );
+                continue;
+            };
+            pre_fingerprint["frozen_payload_digest"] = serde_json::json!(pre_digest);
+            if stored != pre_fingerprint {
+                counters.non_v124_eligibility += 1;
+                tracing::warn!(
+                    seed_id = %cursor.0,
+                    work_item_id = %cursor.2,
+                    "input_evidence_eligibility WorkExecution fingerprint does not byte-match the reconstructed pre-repair proof; leaving the row unchanged"
+                );
+                continue;
+            }
+            let mut post_fingerprint = repair_tool_work_execution_fingerprint(
+                source_revision,
+                generation,
+                &lifecycle_state,
+                &payload,
+            );
+            post_fingerprint["frozen_payload_digest"] =
+                serde_json::json!(bytes_sha256_hex(payload.as_bytes()));
+            repairs.push(EligibilityRepair {
+                seed_id: cursor.0.clone(),
+                capture_phase: cursor.1.clone(),
+                record_id: cursor.2.clone(),
+                new_fingerprint_json: post_fingerprint.to_string(),
+                stored_fingerprint_json,
+            });
+        }
+        drop(rows);
+        if !advanced {
+            return Ok(());
+        }
+        for pending in repairs {
+            repair.execute(params![
+                pending.seed_id,
+                pending.capture_phase,
+                pending.record_id,
+                pending.new_fingerprint_json,
+                pending.stored_fingerprint_json
+            ])?;
+            counters.repaired_repair_tool_work_execution_eligibility += 1;
+        }
+    }
+}
+
+fn repair_repair_tool_work_execution_fingerprints_seed_recovery(
+    transaction: &Transaction<'_>,
+    counters: &mut TerminalAndRepairToolFingerprintRepairCounters,
+) -> Result<()> {
+    let mut scan = transaction.prepare(
+        "SELECT n.seed_id, n.record_id, n.fingerprint_json, s.agent_id,
+                w.source_revision, w.generation, w.lifecycle_state, w.payload_json
+         FROM input_evidence_seed_recovery_current n
+         JOIN episode_continuity_seeds s ON s.seed_id = n.seed_id
+         JOIN execution_protocol_work_items w
+           ON w.agent_id = s.agent_id AND w.work_item_id = n.record_id
+         WHERE n.family = 'work_execution'
+           AND (n.seed_id, n.record_id) > (?1, ?2)
+           AND CASE WHEN json_valid(n.fingerprint_json)
+               THEN COALESCE(json_extract(n.fingerprint_json, '$.payload_bytes'), -1)
+                    <> length(CAST(w.payload_json AS BLOB))
+                    OR json_extract(n.fingerprint_json, '$.revision_marker')
+                       IS NOT (w.source_revision || ':' || w.generation || ':'
+                               || w.lifecycle_state)
+               ELSE 1 END
+         ORDER BY n.seed_id, n.record_id
+         LIMIT 128",
+    )?;
+    let mut repair = transaction.prepare(
+        "UPDATE input_evidence_seed_recovery_current
+         SET fingerprint_json = ?3
+         WHERE seed_id = ?1 AND family = 'work_execution' AND record_id = ?2
+           AND fingerprint_json = ?4",
+    )?;
+    struct SeedRecoveryRepair {
+        seed_id: String,
+        record_id: String,
+        new_fingerprint_json: String,
+        stored_fingerprint_json: String,
+    }
+    let mut cursor = (String::new(), String::new());
+    loop {
+        let mut repairs = Vec::new();
+        let mut rows = scan.query(params![cursor.0, cursor.1])?;
+        let mut advanced = false;
+        while let Some(row) = rows.next()? {
+            cursor = (row.get(0)?, row.get(1)?);
+            advanced = true;
+            let agent_id: String = row.get(3)?;
+            let stored_fingerprint_json: String = row.get(2)?;
+            let source_revision: i64 = row.get(4)?;
+            let generation: i64 = row.get(5)?;
+            let lifecycle_state: String = row.get(6)?;
+            let payload: String = row.get(7)?;
+            let pre_repair = rebuild_repair_tool_pre_repair_proof_tx(
+                transaction,
+                &agent_id,
+                &cursor.1,
+                source_revision,
+                generation,
+                &lifecycle_state,
+                &payload,
+            )?;
+            let (Some((mut pre_fingerprint, pre_digest)), Ok(stored)) = (
+                pre_repair,
+                serde_json::from_str::<serde_json::Value>(&stored_fingerprint_json),
+            ) else {
+                counters.non_v124_seed_recovery += 1;
+                tracing::warn!(
+                    seed_id = %cursor.0,
+                    work_item_id = %cursor.1,
+                    "input_evidence_seed_recovery_current WorkExecution fingerprint drift is not attributable to the source-revision repair tool; leaving the row unchanged"
+                );
+                continue;
+            };
+            pre_fingerprint["frozen_payload_digest"] = serde_json::json!(pre_digest);
+            if stored != pre_fingerprint {
+                counters.non_v124_seed_recovery += 1;
+                tracing::warn!(
+                    seed_id = %cursor.0,
+                    work_item_id = %cursor.1,
+                    "input_evidence_seed_recovery_current WorkExecution fingerprint does not byte-match the reconstructed pre-repair proof; leaving the row unchanged"
+                );
+                continue;
+            }
+            let mut post_fingerprint = repair_tool_work_execution_fingerprint(
+                source_revision,
+                generation,
+                &lifecycle_state,
+                &payload,
+            );
+            post_fingerprint["frozen_payload_digest"] =
+                serde_json::json!(bytes_sha256_hex(payload.as_bytes()));
+            repairs.push(SeedRecoveryRepair {
+                seed_id: cursor.0.clone(),
+                record_id: cursor.1.clone(),
+                new_fingerprint_json: post_fingerprint.to_string(),
+                stored_fingerprint_json,
+            });
+        }
+        drop(rows);
+        if !advanced {
+            return Ok(());
+        }
+        for pending in repairs {
+            repair.execute(params![
+                pending.seed_id,
+                pending.record_id,
+                pending.new_fingerprint_json,
+                pending.stored_fingerprint_json
+            ])?;
+            counters.repaired_repair_tool_work_execution_seed_recovery += 1;
         }
     }
 }
