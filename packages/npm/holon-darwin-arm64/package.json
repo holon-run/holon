@@ -1,0 +1,21 @@
+{
+  "name": "@holon-run/holon-darwin-arm64",
+  "version": "0.63.0",
+  "description": "Holon runtime binary for macOS arm64 (Apple Silicon)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/holon-run/holon.git",
+    "directory": "packages/npm/holon-darwin-arm64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin",
+    "agent_templates"
+  ]
+}

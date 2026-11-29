@@ -10,7 +10,9 @@ native clients. Keep the codebase small, explicit, and easy to reason about.
 - `tests/`: Rust integration tests and shared test support.
 - `builtin_templates/`: runtime-managed agent templates.
 - `agent_templates/`: checked-in role templates and their agent guidance.
-- `packages/`: shared API, App, conversation, and native-client SDK/wire packages.
+- `packages/`: shared API, App, conversation, and native-client SDK/wire
+  packages; `packages/npm/` holds the published `@holon-run` npm
+  distribution (meta package plus platform binary packages).
 - `web-gui/`: web client and OpenAPI generation/check tooling.
 - `apps/`: native Android, iOS, and macOS clients.
 - `benchmark/` and `benchmarks/`: benchmark harness, fixtures, suites, and task manifests.

@@ -1,0 +1,21 @@
+{
+  "name": "@holon-run/holon-darwin-x64",
+  "version": "0.63.0",
+  "description": "Holon runtime binary for macOS x64 (Intel)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/holon-run/holon.git",
+    "directory": "packages/npm/holon-darwin-x64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin",
+    "agent_templates"
+  ]
+}

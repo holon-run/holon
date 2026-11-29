@@ -32,6 +32,12 @@ Holon 提供两种交互方式：**TUI**（终端）和 **Web GUI**（浏览器�
 brew tap holon-run/tap && brew install holon
 ```
 
+或使用 npm 安装（Node.js 18+）：
+
+```bash
+npm i -g @holon-run/holon
+```
+
 或从 [GitHub Releases](https://github.com/holon-run/holon/releases/latest) 下载预编译二进制。
 
 ### 2. 配置 Provider
@@ -68,13 +74,26 @@ holon tui
 
 ## 安装
 
-Holon 通过预编译二进制和容器镜像分发。
+Holon 通过预编译二进制、npm 包和容器镜像分发。
 
 ```bash
 brew tap holon-run/tap
 brew install holon
 holon --help
 ```
+
+也可以安装 npm 元包（Node.js 18+）：
+
+```bash
+npm i -g @holon-run/holon
+```
+
+npm 通过 `optionalDependencies` 自动选择当前平台的二进制包
+（`@holon-run/holon-darwin-arm64`、`@holon-run/holon-darwin-x64` 或
+`@holon-run/holon-linux-x64-gnu`），无安装期脚本、无下载动作；
+启动器将 argv、stdio、退出码与信号原样透传给二进制。升级使用
+`npm i -g @holon-run/holon@latest`。Linux 需要 glibc 2.35 或更新版本；
+musl（Alpine）与 linux-arm64 构建暂未发布。
 
 也可以从 [GitHub Releases](https://github.com/holon-run/holon/releases/latest)
 下载 Linux amd64、macOS amd64 和 macOS arm64 预编译二进制。

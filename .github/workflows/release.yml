@@ -1008,6 +1008,112 @@ jobs:
           git commit -m "Update Holon formula for ${GITHUB_REF_NAME}"
           git push origin main
 
+  npm:
+    name: Publish npm platform packages
+    runs-on: ubuntu-latest
+    needs:
+      - build
+      - e2e-gate
+    # Independent channel: this job needs only the built release artifacts,
+    # so an npm publish failure cannot block the GitHub Release / Homebrew /
+    # DMG chain (the release job does not need this job), and a GitHub
+    # Release failure does not block npm either. Beta trains never publish
+    # npm: stable tags publish the meta and platform packages at `latest`.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.e2e-gate.result == 'success' && !contains(github.ref_name, '-beta.') }}
+    permissions:
+      contents: read
+      # npm trusted publishing: exchange the GitHub Actions OIDC identity for
+      # a short-lived registry token (no stored npm secrets).
+      id-token: write
+    steps:
+      - name: Check out release ref
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Validate stable version and stamp npm package versions
+        run: |
+          set -euo pipefail
+          crate_version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$crate_version" != "$tag_version" ]; then
+            echo "Cargo.toml version ($crate_version) must match stable tag version ($tag_version)." >&2
+            exit 1
+          fi
+          node packages/npm/scripts/stamp-version.mjs "$tag_version"
+
+      - name: Materialize platform binaries from release archives
+        run: |
+          set -euo pipefail
+          materialize() {
+            asset="$1"; pkg_dir="$2"
+            tmpdir="$(mktemp -d)"
+            tar -xzf "dist-artifacts/${asset}.tar.gz" -C "$tmpdir"
+            test -f "$tmpdir/holon"
+            mkdir -p "$pkg_dir/bin" "$pkg_dir/agent_templates"
+            cp "$tmpdir/holon" "$pkg_dir/bin/holon"
+            chmod 0755 "$pkg_dir/bin/holon"
+            cp -R "$tmpdir/agent_templates/github-solver" "$pkg_dir/agent_templates/"
+          }
+          materialize holon-linux-amd64 packages/npm/holon-linux-x64-gnu
+          materialize holon-darwin-amd64 packages/npm/holon-darwin-x64
+          materialize holon-darwin-arm64 packages/npm/holon-darwin-arm64
+          test -x packages/npm/holon-linux-x64-gnu/bin/holon
+          test -x packages/npm/holon-darwin-x64/bin/holon
+          test -x packages/npm/holon-darwin-arm64/bin/holon
+
+      - name: Verify npm package shapes and scope allowlist
+        run: |
+          set -euo pipefail
+          node packages/npm/scripts/verify-packages.mjs "${GITHUB_REF_NAME#v}"
+
+      - name: Publish platform packages and the meta package
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          publish() {
+            pkg_dir="$1"; pkg_name="$2"
+            if npm view "${pkg_name}@${version}" version >/dev/null 2>&1; then
+              echo "${pkg_name}@${version} is already on the registry; skipping (idempotent re-run)."
+              return 0
+            fi
+            (cd "$pkg_dir" && npm publish --provenance --access public)
+          }
+          # Platform packages first so the meta package's optionalDependencies
+          # resolve on the registry from the moment the meta package appears.
+          publish packages/npm/holon-darwin-arm64 @holon-run/holon-darwin-arm64
+          publish packages/npm/holon-darwin-x64 @holon-run/holon-darwin-x64
+          publish packages/npm/holon-linux-x64-gnu @holon-run/holon-linux-x64-gnu
+          publish packages/npm/holon @holon-run/holon
+
+      - name: Verify the published npm release
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          npm view "@holon-run/holon@${version}" version
+          latest="$(npm view @holon-run/holon dist-tags.latest)"
+          if [ "$latest" != "$version" ]; then
+            echo "npm dist-tag latest is ${latest}; expected ${version}." >&2
+            exit 1
+          fi
+          attestations="$(npm view "@holon-run/holon@${version}" attestations --json || true)"
+          if [ -z "$attestations" ] || [ "$attestations" = "null" ]; then
+            echo "::warning::no provenance attestations visible for @holon-run/holon@${version}"
+          else
+            echo "provenance attestations: ${attestations}"
+          fi
+
   smoke:
     name: Smoke published release
     needs: release
