@@ -6,6 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import run.holon.android.sdk.HolonConversationActivity
 import run.holon.android.sdk.HolonConversationDetail
 
 /** Main-thread single flight for the open turn. Stream commits cannot postpone or cancel its read. */
@@ -38,31 +39,43 @@ internal class TurnDetailRefresh(private val scope: CoroutineScope) {
     }
 }
 
-/** Follow the fresh snapshot's cursor chain until it covers the previously displayed range. */
-internal suspend fun refreshPagedActivityDetail(
-    tail: HolonConversationDetail,
-    previous: HolonConversationDetail,
-    readBefore: suspend (String) -> HolonConversationDetail?,
-): HolonConversationDetail? {
-    val oldestDisplayed = previous.activities.asSequence().filter { it.eventSeq != null }.minWithOrNull(activityOrder)
-        ?: return null
-    val windows = mutableListOf(tail.activities)
-    val seen = hashSetOf<String>()
-    var page = tail
-    var coverage = tail
-    while (page.hasMore) {
-        val oldestInPage = page.activities.asSequence().filter { it.eventSeq != null }.minWithOrNull(activityOrder)
-        if (oldestInPage != null && activityOrder.compare(oldestInPage, oldestDisplayed) <= 0) break
-        val cursor = page.nextBeforeCursor?.takeIf(seen::add) ?: return null
-        page = readBefore(cursor)?.takeIf { it.eventLogEpoch == tail.eventLogEpoch } ?: return null
-        windows += page.activities
-        if (page.coverageKind != "complete") coverage = page
-    }
-    return tail.copy(
-        activities = mergeModelActivityPage(previous.activities, mergeActivityWindows(windows), keepOlder = false),
-        coverageKind = coverage.coverageKind,
-        coverageReason = coverage.coverageReason,
-        hasMore = page.hasMore,
-        nextBeforeCursor = page.nextBeforeCursor,
+/** The new cursor chain is authoritative; old rows stay visible while it catches up. */
+internal data class ActivityPageRepair(
+    val fresh: HolonConversationDetail,
+    private val previous: List<HolonConversationActivity>,
+    private val usedCursors: Set<String> = emptySet(),
+) {
+    private val oldestFresh = fresh.activities.filter { it.eventSeq != null }.minWithOrNull(activityOrder)
+    private val oldestPrevious = previous.filter { it.eventSeq != null }.minWithOrNull(activityOrder)
+    val covered = !fresh.hasMore || oldestPrevious == null ||
+        (oldestFresh != null && activityOrder.compare(oldestFresh, oldestPrevious) <= 0)
+
+    val cursor: String? = fresh.nextBeforeCursor?.takeIf { !covered && it !in usedCursors }
+    fun display(): HolonConversationDetail = fresh.copy(
+        activities = mergeModelActivityPage(previous, fresh.activities, keepOlder = !covered),
+        nextBeforeCursor = if (covered) fresh.nextBeforeCursor else cursor,
     )
+
+    fun append(before: String, page: HolonConversationDetail): ActivityPageRepair? {
+        if (before != cursor || page.eventLogEpoch != fresh.eventLogEpoch) return null
+        return copy(
+            fresh = fresh.copy(
+                activities = mergeActivityWindows(listOf(fresh.activities, page.activities)),
+                coverageKind = if (page.coverageKind == "complete") fresh.coverageKind else page.coverageKind,
+                coverageReason = page.coverageReason ?: fresh.coverageReason,
+                hasMore = page.hasMore,
+                nextBeforeCursor = page.nextBeforeCursor,
+            ),
+            usedCursors = usedCursors + before,
+        )
+    }
+
+    fun updateTail(tail: HolonConversationDetail): ActivityPageRepair {
+        val freshIds = fresh.activities.mapTo(hashSetOf(), HolonConversationActivity::id)
+        return if (tail.hasMore && tail.eventLogEpoch == fresh.eventLogEpoch && tail.activities.any { it.id in freshIds }) {
+            copy(fresh = fresh.copy(
+                activities = mergeModelActivityPage(fresh.activities, tail.activities, keepOlder = true),
+            ))
+        } else ActivityPageRepair(tail, display().activities)
+    }
 }

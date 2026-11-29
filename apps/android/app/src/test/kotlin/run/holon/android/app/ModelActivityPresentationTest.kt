@@ -1,6 +1,5 @@
 package run.holon.android.app
 
-import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -155,21 +154,23 @@ class ModelActivityPresentationTest {
         assertEquals(listOf(earlierAtSameSequence, tool), rebuilt)
     }
 
-    @Test fun `a sliding tail refresh covers the loaded range and keeps the inline preview newest`() = runTest {
+    @Test fun `a sliding tail publishes immediately and repair preserves rows until it refreshes their revisions`() {
         val started = request("model:105", 105, 1, "in_flight")
         val settled = request("model:105", 105, 2, "succeeded", duration = 5)
         val previous = detail((21L..200).map { if (it == 105L) started else tool(it) }, "stale-before-21")
         val tail = detail((111L..210).map(::tool), "before-111")
-        val pages = mapOf(
-            "before-111" to detail((31L..110).map { if (it == 105L) settled else tool(it) }, "before-31"),
-            "before-31" to detail((1L..30).map(::tool), null),
-        )
-        val cursors = mutableListOf<String>()
-        val refreshed = requireNotNull(refreshPagedActivityDetail(tail, previous) { cursor ->
-            cursors += cursor
-            pages.getValue(cursor)
-        })
-        assertEquals(listOf("before-111", "before-31"), cursors)
+        val repair = ActivityPageRepair(tail, previous.activities)
+        assertFalse(repair.covered)
+        assertEquals("before-111", repair.display().nextBeforeCursor)
+        assertEquals((205L..210).toList(), repair.display().activities.takeLast(6).map { it.eventSeq })
+        assertEquals(started, repair.display().activities.single { it.id == started.id })
+        val advanced = requireNotNull(repair.append("before-111",
+            detail((31L..110).map { if (it == 105L) settled else tool(it) }, "before-31")))
+        assertEquals("before-31", advanced.cursor)
+        assertEquals(settled, advanced.display().activities.single { it.id == started.id })
+        val done = requireNotNull(advanced.append("before-31", detail((1L..30).map(::tool), null)))
+        assertTrue(done.covered)
+        val refreshed = done.display()
         assertEquals((1L..210).toList(), refreshed.activities.map { it.eventSeq })
         assertEquals(settled, refreshed.activities.single { it.id == started.id })
         assertEquals((205L..210).toList(), refreshed.activities.takeLast(6).map { it.eventSeq })
@@ -177,17 +178,20 @@ class ModelActivityPresentationTest {
         assertNull(refreshed.nextBeforeCursor)
     }
 
-    @Test fun `paged refresh returns the current deepest cursor or rejects a different epoch`() = runTest {
+    @Test fun `paged refresh retains progress across overlapping tails and rejects stale pages`() {
         val previous = detail(listOf(tool(21), tool(80), tool(105)), "old")
         val tail = detail(listOf(tool(111), tool(210)), "fresh")
         val older = detail(listOf(tool(10), tool(105)), "fresh-deepest")
-        val refreshed = requireNotNull(refreshPagedActivityDetail(tail, previous) { before ->
-            assertEquals("fresh", before)
-            older
-        })
+        val repair = ActivityPageRepair(tail, previous.activities)
+        val moved = repair.updateTail(detail(listOf(tool(210), tool(211)), "new-tail"))
+        assertNull(moved.append("new-tail", older))
+        assertNull(moved.append("fresh", older.copy(eventLogEpoch = "new-epoch")))
+        assertEquals("fresh", moved.display().nextBeforeCursor)
+        assertTrue(moved.display().activities.containsAll(previous.activities))
+        val refreshed = requireNotNull(moved.append("fresh", older)).display()
         assertTrue(refreshed.hasMore)
         assertEquals("fresh-deepest", refreshed.nextBeforeCursor)
-        assertNull(refreshPagedActivityDetail(tail, previous) { older.copy(eventLogEpoch = "new-epoch") })
+        assertTrue(tool(211) in refreshed.activities)
     }
 
     private fun detail(rows: List<HolonConversationActivity>, next: String?) = HolonConversationDetail(

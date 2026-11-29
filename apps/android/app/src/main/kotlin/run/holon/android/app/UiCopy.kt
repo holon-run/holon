@@ -332,6 +332,7 @@ internal object UiCopy {
         加载更多工作记录|Load more work items
         加载更早记录|Load earlier history
         加载更早过程|Load earlier activity
+        当前与较早过程之间可能还有未加载的记录。|Some activity between the newest and earlier records may not be loaded yet.
         协议|Protocol
         协议：holon-control/1|Protocol: holon-control/1
         原始记录|Raw record

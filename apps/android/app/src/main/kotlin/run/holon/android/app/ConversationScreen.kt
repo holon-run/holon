@@ -959,6 +959,13 @@ internal fun TurnDetailScreen(state: HolonUiState, viewModel: ConversationAction
                 item(key = "input:${input.messageId}") { TaskResultProcessRow(input, input.createdAt ?: turn.startedAt) { task -> viewModel.openTask(task); viewModel.loadTaskOutput() } }
             }
             detail?.let {
+                if (state.activityPageRepair != null) item(key = "activity-page-gap") {
+                    Text(
+                        ui("当前与较早过程之间可能还有未加载的记录。"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (detail.hasMore) item(key = "load-older-activities") {
                     TextButton(onClick = viewModel::loadOlderActivities, enabled = !state.olderActivitiesBusy && detail.nextBeforeCursor != null) {
                         if (state.olderActivitiesBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
