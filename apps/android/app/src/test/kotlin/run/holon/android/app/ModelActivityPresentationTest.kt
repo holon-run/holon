@@ -4,8 +4,10 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import run.holon.android.sdk.HolonConversationActivity
 import run.holon.android.sdk.HolonConversationTurn
 
@@ -65,7 +67,7 @@ class ModelActivityPresentationTest {
         val missing = presentRequest(inFlight, terminal).status
         assertEquals(ModelRequestPresentationStatus.Unfinished, missing)
         assertEquals(StatusTone.Neutral, missing.tone)
-        assertEquals("Unfinished", UiCopy.translate(missing.label, "en"))
+        assertEquals("No completion recorded", UiCopy.translate(missing.label, "en"))
         assertEquals("未记录结束状态", UiCopy.translate(missing.label, "zh"))
         assertEquals(missing, presentRequest(inFlight, timestampedLegacy).status)
         assertEquals(missing, presentRequest(request("first", 2, 1, "unfinished")).status)
@@ -125,6 +127,29 @@ class ModelActivityPresentationTest {
         assertEquals("999 ms", modelDurationText(999, "ms", "s"))
         assertEquals("1.0 s", modelDurationText(1000, "ms", "s"))
         assertEquals("1.3 秒", modelDurationText(1250, "毫秒", "秒"))
+    }
+
+    @Test fun `paged windows are re-read only while a pending request sits outside the tail page`() {
+        val older = request("older", 2, 1, "in_flight")
+        val tail = request("tail", 4, 1, "in_flight")
+        val settled = request("older", 2, 2, "succeeded", duration = 5)
+
+        assertTrue(needsOlderActivityRefresh(listOf(older, tail), setOf(tail.id)))
+        assertFalse(needsOlderActivityRefresh(listOf(older, tail), setOf(older.id, tail.id)))
+        assertFalse(needsOlderActivityRefresh(listOf(settled), emptySet()))
+
+        val rebuilt = mergeActivityWindows(listOf(listOf(tail), listOf(older), listOf(settled)))
+        assertEquals(listOf(tail, settled), rebuilt)
+        assertEquals(ModelRequestPresentationStatus.Succeeded, presentRequest(rebuilt[1]).status)
+    }
+
+    @Test fun `paged window merge keeps tail order and the highest revision`() {
+        val tool = HolonConversationActivity("tool:1", "tool", "private summary", 9, null, buildJsonObject {
+            put("summary", "private summary")
+        })
+        val olderTool = tool.copy(eventSeq = 1)
+        val rebuilt = mergeActivityWindows(listOf(listOf(tool), listOf(olderTool)))
+        assertEquals(listOf(tool), rebuilt)
     }
 
     private fun presentRequest(activity: HolonConversationActivity, turn: HolonConversationTurn = turn()) =

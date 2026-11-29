@@ -378,7 +378,7 @@ internal object UiCopy {
         正在请求|In progress
         成功|Succeeded
         已取消|Canceled
-        未记录结束状态|Unfinished
+        未记录结束状态|No completion recorded
         状态未知|Status unavailable
         请求超时|Timeout
         连接问题|Connection issue

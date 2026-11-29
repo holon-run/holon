@@ -146,3 +146,39 @@ internal fun mergeModelActivityPage(
         else null
     }
 }
+
+/**
+ * A displayed model request can still be pending after the server moved it out of the
+ * refreshed tail page, so paged windows must be read again instead of trusting the cache.
+ */
+internal fun needsOlderActivityRefresh(
+    displayed: List<HolonConversationActivity>,
+    tailIds: Set<String>,
+): Boolean = displayed.any { row ->
+    row.kind == "model_request" &&
+        row.id !in tailIds &&
+        row.raw.modelString("status")?.let(pendingModelRequestStatuses::contains) == true
+}
+
+private val pendingModelRequestStatuses = setOf("in_flight", "unfinished")
+
+/** Rebuilds newest-to-oldest activity windows, keeping the highest revision per model row. */
+internal fun mergeActivityWindows(
+    windows: List<List<HolonConversationActivity>>,
+): List<HolonConversationActivity> {
+    val rows = LinkedHashMap<String, HolonConversationActivity>()
+    for (window in windows) {
+        for (row in window) {
+            val existing = rows[row.id]
+            if (existing == null) {
+                rows[row.id] = row
+                continue
+            }
+            if (row.kind !in modelActivityKinds) continue
+            val oldRevision = existing.revision ?: Long.MIN_VALUE
+            val revision = row.revision ?: Long.MIN_VALUE
+            if (revision > oldRevision) rows[row.id] = row
+        }
+    }
+    return rows.values.toList()
+}
