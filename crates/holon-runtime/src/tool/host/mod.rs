@@ -159,9 +159,15 @@ pub(super) fn execute_builtin_tool_route<'a>(
                 authority_class,
                 &call.input,
             )),
-            holon_tools::builtins::BuiltinTool::SendAgentMessage => Box::pin(
-                send_agent_message::execute(runtime, authority_class, &call.id, &call.input),
-            ),
+            holon_tools::builtins::BuiltinTool::SendAgentMessage => {
+                Box::pin(send_agent_message::execute(
+                    runtime,
+                    authority_class,
+                    &call.id,
+                    &call.input,
+                    context,
+                ))
+            }
             holon_tools::builtins::BuiltinTool::InvokeAgent => Box::pin(invoke_agent::execute(
                 runtime,
                 agent_id,
