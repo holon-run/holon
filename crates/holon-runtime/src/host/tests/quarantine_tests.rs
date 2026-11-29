@@ -57,7 +57,7 @@ async fn quarantine_startup_recovery_continues_past_isolated_candidate() {
 }
 
 #[tokio::test]
-async fn quarantine_default_first_activation_can_bind_but_unknown_failure_cannot() {
+async fn quarantine_default_first_activation_binds_first_and_unknown_failure_aborts_startup() {
     for (isolated, already_isolated) in [(true, false), (true, true), (false, false)] {
         let (_home, host) = canonical_test_host();
         let agent_id = host.config().default_agent_id.clone();
@@ -91,18 +91,31 @@ async fn quarantine_default_first_activation_can_bind_but_unknown_failure_cannot
                 anyhow!("synthetic unclassified constructor failure"),
             );
         }
+        // #4713 listen-first: the listener binds before default-agent
+        // preparation, so binding itself always succeeds.
         let listener = host
-            .bind_primary_for_serve(&observation, "127.0.0.1:0")
+            .bind_primary_listener_for_serve(&observation, "127.0.0.1:0")
+            .await
+            .expect("listen-first bind must not wait for default activation");
+        assert!(bind_observed.load(Ordering::SeqCst));
+        let default_activation = host
+            .prepare_default_runtime_for_serve_observed(&observation)
             .await;
-        assert_eq!(bind_observed.load(Ordering::SeqCst), isolated);
-        if listener.is_ok() {
+        if isolated {
+            default_activation.expect("certified local failure must not abort startup after bind");
             host.publish_quarantine_report().await;
+        } else {
+            assert!(default_activation
+                .err()
+                .expect("unclassified failure must abort startup after bind")
+                .to_string()
+                .contains("unclassified"));
         }
         let report = serde_json::to_value(read_quarantine_report(host.config().as_ref())).unwrap();
         assert_eq!(report["status"], "available", "{report}");
         let entries = report["summary"]["current"]["entries"].as_array().unwrap();
         if isolated {
-            assert!(listener.unwrap().local_addr().unwrap().ip().is_loopback());
+            assert!(listener.local_addr().unwrap().ip().is_loopback());
             assert_eq!(
                 report["summary"]["current"]["startup_id"],
                 observation.startup_id
@@ -110,13 +123,13 @@ async fn quarantine_default_first_activation_can_bind_but_unknown_failure_cannot
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0]["agent_id"], agent_id);
         } else {
-            assert!(listener.unwrap_err().to_string().contains("unclassified"));
             assert_eq!(
                 report["summary"]["current"]["startup_id"],
                 previous.startup_id
             );
             assert!(entries.is_empty());
         }
+        drop(listener);
         assert!(host.try_get_loaded_runtime(&agent_id).await.is_none());
         host.shutdown().await.unwrap();
     }
@@ -318,10 +331,13 @@ async fn quarantine_default_certified_local_missing_start_can_bind() {
         .with_test_hook(local_missing_start_hook(&agent_id, incarnation));
     host.begin_quarantine_report(&observation).await;
     let listener = host
-        .bind_primary_for_serve(&observation, "127.0.0.1:0")
+        .bind_primary_listener_for_serve(&observation, "127.0.0.1:0")
         .await
         .expect("certified local failure must still bind the daemon");
     assert!(listener.local_addr().unwrap().ip().is_loopback());
+    host.prepare_default_runtime_for_serve_observed(&observation)
+        .await
+        .expect("certified local failure must not abort startup after bind");
     assert!(host.agent_is_quarantined(&agent_id, incarnation).await);
     let report = serde_json::to_value(read_quarantine_report(host.config().as_ref())).unwrap();
     assert_eq!(
@@ -333,9 +349,10 @@ async fn quarantine_default_certified_local_missing_start_can_bind() {
 }
 
 // Non-bootstrap mode: no onboarding deadlock exists, so an unclassified
-// activation or bootstrap-gate failure still aborts bind before serve is up.
+// activation or bootstrap-gate failure still aborts serve startup, now after
+// the listen-first bind instead of before it (#4713).
 #[tokio::test]
-async fn quarantine_default_unclassified_bootstrap_failure_still_aborts_bind() {
+async fn quarantine_default_unclassified_bootstrap_failure_still_aborts_startup_after_bind() {
     let (_home, host) = canonical_test_host();
     let host = restart_fixture_host(host).await;
     let observation = StartupObservation::with_id("startup_default_unclassified".into())
@@ -348,12 +365,17 @@ async fn quarantine_default_unclassified_bootstrap_failure_still_aborts_bind() {
             })
         }));
     host.begin_quarantine_report(&observation).await;
+    let listener = host
+        .bind_primary_listener_for_serve(&observation, "127.0.0.1:0")
+        .await
+        .expect("listen-first bind must not wait for the default agent");
     let error = host
-        .bind_primary_for_serve(&observation, "127.0.0.1:0")
+        .prepare_default_runtime_for_serve_observed(&observation)
         .await
         .err()
-        .expect("unclassified bootstrap failure must abort binding");
+        .expect("unclassified bootstrap failure must abort startup after bind");
     assert!(error.to_string().contains("unclassified"), "{error:#}");
+    drop(listener);
     host.shutdown().await.unwrap();
 }
 
@@ -418,12 +440,22 @@ async fn bootstrap_recovered_default_owner_does_not_block_serve_bind() {
     );
     let listener = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        host.bind_primary_for_serve(&observation, "127.0.0.1:0"),
+        host.bind_primary_listener_for_serve(&observation, "127.0.0.1:0"),
     )
     .await
     .expect("serve bind must not wait for the deferred default gate")
     .expect("bootstrap serve bind must succeed");
     assert!(listener.local_addr().unwrap().ip().is_loopback());
+    // #4713: default-agent preparation runs after the listen-first bind; in
+    // bootstrap mode it defers the blocking bootstrap-gate wait, so it must
+    // not block either.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        host.prepare_default_runtime_for_serve_observed(&observation),
+    )
+    .await
+    .expect("default preparation must not wait for the deferred bootstrap gate")
+    .expect("bootstrap default preparation must succeed");
     // Onboarding publishes the provider through the now-bound listener.
     host.inner
         .bootstrap_provider_active
@@ -443,8 +475,9 @@ async fn bootstrap_default_activation_does_not_block_serve_bind() {
     let (_home, host) = canonical_test_host();
     // Bootstrap mode with a durable Active default agent but no usable
     // provider: the default agent can only be released through onboarding,
-    // which needs the HTTP listener bound here. Activation still runs before
-    // bind; only the blocking bootstrap-gate wait is deferred.
+    // which needs the HTTP listener bound here. #4713: activation runs after
+    // the listen-first bind; only the blocking bootstrap-gate wait is
+    // deferred.
     host.inner
         .bootstrap_provider_active
         .store(true, std::sync::atomic::Ordering::Release);
@@ -453,7 +486,7 @@ async fn bootstrap_default_activation_does_not_block_serve_bind() {
 
     let listener = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        host.bind_primary_for_serve(&observation, "127.0.0.1:0"),
+        host.bind_primary_listener_for_serve(&observation, "127.0.0.1:0"),
     )
     .await
     .expect("serve bind must not wait for bootstrap default activation")
@@ -463,6 +496,15 @@ async fn bootstrap_default_activation_does_not_block_serve_bind() {
         host.bootstrap_mode_active(),
         "binding must not publish a provider by itself"
     );
+    // #4713: default activation now runs after the bind and defers the
+    // blocking bootstrap-gate wait to the published-provider path.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        host.prepare_default_runtime_for_serve_observed(&observation),
+    )
+    .await
+    .expect("default activation must not wait for the bootstrap gate after bind")
+    .expect("bootstrap default activation must succeed");
 
     // Publishing a provider through onboarding releases the deferred
     // activation instead of dropping it.
@@ -486,9 +528,10 @@ async fn bootstrap_default_activation_does_not_block_serve_bind() {
 }
 
 // Bootstrap mode defers only the bootstrap gate. Activation and construction
-// failures still abort bind, so a broken default agent never silently serves.
+// failures still abort serve startup after the listen-first bind, so a
+// broken default agent never silently serves (#4713).
 #[tokio::test]
-async fn bootstrap_mode_activation_failure_still_aborts_bind() {
+async fn bootstrap_mode_activation_failure_still_aborts_startup_after_bind() {
     let (_home, host) = canonical_test_host();
     host.inner
         .bootstrap_provider_active
@@ -500,11 +543,16 @@ async fn bootstrap_mode_activation_failure_still_aborts_bind() {
     );
     let observation = StartupObservation::with_id("startup_bootstrap_activation_failure".into());
     host.begin_quarantine_report(&observation).await;
+    let listener = host
+        .bind_primary_listener_for_serve(&observation, "127.0.0.1:0")
+        .await
+        .expect("listen-first bind must not wait for the default agent");
     let error = host
-        .bind_primary_for_serve(&observation, "127.0.0.1:0")
+        .prepare_default_runtime_for_serve_observed(&observation)
         .await
         .err()
-        .expect("bootstrap mode must still abort bind on an activation failure");
+        .expect("bootstrap mode must still abort startup on an activation failure");
     assert!(error.to_string().contains("unclassified"), "{error:#}");
+    drop(listener);
     host.shutdown().await.unwrap();
 }

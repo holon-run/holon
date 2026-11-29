@@ -35,6 +35,61 @@ impl RuntimeDecisionSurface {
     }
 }
 
+/// Fixed startup phase names for the listen-first startup window (#4713).
+/// Reported by `/health`, the control runtime status/readiness surfaces, and
+/// `daemon status` while startup recovery is in flight. Integration tests
+/// assert these names, so they are contract.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeStartupPhase {
+    /// Storage preparation and listener binding still precede recovery.
+    Starting,
+    /// Durable reconcile and obligated-agent recovery are running.
+    Reconciling,
+    /// The default agent is being activated before readiness is declared.
+    PreparingDefaultAgent,
+    /// Startup finished; `healthy` is authoritative.
+    Ready,
+}
+
+/// Progress counters for obligated-agent recovery during startup.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeStartupProgressCounts {
+    #[serde(default)]
+    pub candidates: u64,
+    #[serde(default)]
+    pub completed: u64,
+    #[serde(default)]
+    pub skipped: u64,
+    #[serde(default)]
+    pub quarantined: u64,
+    #[serde(default)]
+    pub failed: u64,
+    /// Candidates not yet resolved into one of the terminal counters above.
+    #[serde(default)]
+    pub pending: u64,
+}
+
+/// Structured `Starting` information for the listen-first startup window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeStartupProgress {
+    pub phase: RuntimeStartupPhase,
+    pub phase_elapsed_ms: u64,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub progress: RuntimeStartupProgressCounts,
+}
+
+/// Response of the unauthenticated `/health` endpoint (#4713): liveness plus
+/// the structured startup phase while the listen-first startup window is
+/// open, and `ready`/healthy once startup finished.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeHealthResponse {
+    pub ok: bool,
+    pub healthy: bool,
+    pub startup: RuntimeStartupProgress,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeStatusResponse {
     pub ok: bool,
@@ -65,6 +120,10 @@ pub struct RuntimeStatusResponse {
     pub last_failure: Option<RuntimeFailureSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_db_protection: Option<RuntimeDbProtectionStatus>,
+    /// Structured startup phase and recovery progress while the daemon is
+    /// still starting. Absent on surfaces without a startup tracker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<RuntimeStartupProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

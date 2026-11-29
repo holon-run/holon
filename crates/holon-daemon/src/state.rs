@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::DaemonConfig;
 
-use super::{DaemonServeProfile, RuntimeActivitySummary, RuntimeServiceMetadata};
+use super::{
+    DaemonServeProfile, RuntimeActivitySummary, RuntimeServiceMetadata, RuntimeStartupProgress,
+};
 
 pub(crate) const DAEMON_LOG_TAIL_READ_BYTE_LIMIT: usize = 128 * 1024;
 pub(crate) const DAEMON_LOG_TAIL_LINE_CHAR_LIMIT: usize = 8 * 1024;
@@ -147,6 +149,10 @@ pub struct DaemonStatusView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_files: Vec<PathBuf>,
     pub message: String,
+    /// Structured startup phase/progress reported by a starting runtime.
+    /// Present only while the listen-first startup window is open (#4713).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<RuntimeStartupProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

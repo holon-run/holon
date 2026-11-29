@@ -29,6 +29,11 @@ fn is_openapi_route(route: &HttpRoute) -> bool {
             | "complete_oidc_login"
             | "exchange_session"
             | "logout"
+            // #4713: the top-level `/health` liveness probe and the
+            // pre-recovery startup probe routes are deliberately outside the
+            // `/api` control-plane OpenAPI contract.
+            | "health"
+            | "startup_status"
     )
 }
 
@@ -94,7 +99,7 @@ fn render_live_inventory() -> String {
             route
         })
         .collect();
-    assert_eq!(routes.len(), 161, "unexpected parsed HTTP route count");
+    assert_eq!(routes.len(), 165, "unexpected parsed HTTP route count");
 
     let openapi = holon::openapi::generate_openapi_json();
     let mut entries = Vec::new();

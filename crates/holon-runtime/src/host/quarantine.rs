@@ -156,24 +156,42 @@ impl RuntimeHost {
         registry.quarantines.persist(self).await;
     }
 
-    pub async fn bind_primary_for_serve(
+    /// Bind the primary serve listener (#4713 listen-first).
+    ///
+    /// Binding runs immediately after storage preparation and before startup
+    /// recovery, so `/health` and `daemon status` answer with structured
+    /// `Starting` information during the recovery window instead of refusing
+    /// connections. Default-agent preparation moved after the bind; see
+    /// [`RuntimeHost::prepare_default_runtime_for_serve_observed`].
+    pub async fn bind_primary_listener_for_serve(
         &self,
         observation: &StartupObservation,
         http_addr: &str,
     ) -> Result<tokio::net::TcpListener> {
+        observation
+            .observe("bind", async {
+                tokio::net::TcpListener::bind(http_addr)
+                    .await
+                    .with_context(|| format!("failed to bind {http_addr}"))
+            })
+            .await
+    }
+
+    /// Default-agent activation and bootstrap-gate wait, run after the serve
+    /// listener is already bound (#4713). Real activation failures still fail
+    /// serve startup, now after the bind instead of before it; certified
+    /// local failures isolate the default agent into quarantine and startup
+    /// continues.
+    pub async fn prepare_default_runtime_for_serve_observed(
+        &self,
+        observation: &StartupObservation,
+    ) -> Result<()> {
         observation
             .observe("default_activation", async {
                 if self.configured_default_agent_id()?.is_some() {
                     self.prepare_default_runtime_for_serve(observation).await?;
                 }
                 Ok(())
-            })
-            .await?;
-        observation
-            .observe("bind", async {
-                tokio::net::TcpListener::bind(http_addr)
-                    .await
-                    .with_context(|| format!("failed to bind {http_addr}"))
             })
             .await
     }
@@ -318,6 +336,40 @@ impl RuntimeHost {
                 Err(failure.into())
             }
         }
+    }
+
+    /// Record a per-agent startup-recovery timeout quarantine (#4713).
+    ///
+    /// The candidate's bootstrap wait exceeded its budget, so the agent is
+    /// isolated from further non-operator activation for the quarantine
+    /// cooldown while its runtime keeps booting in the background. The
+    /// returned claim lets the caller route the timeout through the same
+    /// `AgentQuarantined` handling as certified local failures.
+    pub(crate) async fn quarantine_startup_recovery_timeout(
+        &self,
+        agent_id: &str,
+        incarnation: u64,
+    ) -> AgentQuarantined {
+        let failure = {
+            let mut registry = self.inner.runtimes.write().await;
+            let generation = registry.next_generation.saturating_sub(1);
+            let failure = registry.quarantines.record(
+                agent_id,
+                incarnation,
+                generation,
+                QuarantineStage::StartupRecovery,
+                QuarantineReason::StartupRecoveryTimeout,
+                tokio::time::Instant::now(),
+            );
+            registry.quarantines.persist(self).await;
+            failure
+        };
+        tracing::warn!(
+            agent_id,
+            incarnation,
+            "quarantined agent after startup recovery wait timeout"
+        );
+        failure
     }
 
     pub(crate) async fn agent_is_quarantined(&self, agent_id: &str, incarnation: u64) -> bool {

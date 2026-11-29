@@ -26,8 +26,8 @@ use super::{
     load_daemon_desired_running, load_daemon_metadata, persist_daemon_desired_running,
     persist_daemon_lifecycle_failure, read_daemon_log_excerpt, runtime_activity_message,
     stale_files, DaemonLifecycleAction, DaemonLifecycleOwner, DaemonLifecycleResult,
-    DaemonLifecycleState, DaemonStatusView, RuntimeServiceMetadata, RuntimeStatusResponse,
-    DAEMON_CONTROL_PROTOCOL_VERSION,
+    DaemonLifecycleState, DaemonStatusView, RuntimeServiceMetadata, RuntimeStartupPhase,
+    RuntimeStatusResponse, DAEMON_CONTROL_PROTOCOL_VERSION,
 };
 use super::{
     load_serve_profile, persist_serve_profile, DaemonDesiredServe, DaemonServeProfile,
@@ -137,9 +137,16 @@ fn daemon_status_from_probe(
                     .map(runtime_activity_message)
                     .unwrap_or("runtime is healthy")
                     .into()
+            } else if status
+                .startup
+                .as_ref()
+                .is_some_and(|startup| startup.phase != RuntimeStartupPhase::Ready)
+            {
+                "runtime is starting; startup recovery is still in progress".into()
             } else {
                 "runtime process is alive, but the control surface is unavailable".into()
             },
+            startup: status.startup.clone(),
         }),
         ProbeRuntime::Stopped { occupied_socket } => {
             let stale_files = stale_files(config);
@@ -186,6 +193,7 @@ fn daemon_status_from_probe(
                 failure_diagnostics: Some(persisted.diagnostics),
                 stale_files,
                 message,
+                startup: None,
             })
         }
         ProbeRuntime::Unresponsive { details } => Ok(DaemonStatusView {
@@ -218,6 +226,7 @@ fn daemon_status_from_probe(
             failure_diagnostics: Some(persisted.diagnostics),
             stale_files: stale_files(config),
             message: details.clone(),
+            startup: None,
         }),
         ProbeRuntime::Incompatible { details } => Ok(DaemonStatusView {
             ok: true,
@@ -251,6 +260,7 @@ fn daemon_status_from_probe(
             message: format!(
                 "runtime is running but incompatible with the daemon lifecycle contract: {details}"
             ),
+            startup: None,
         }),
     }
 }
@@ -942,6 +952,7 @@ fn stopped_status(config: &dyn DaemonConfig) -> Result<DaemonStatusView> {
         failure_diagnostics: Some(persisted.diagnostics),
         stale_files: stale_files(config),
         message: "runtime is not running".into(),
+        startup: None,
     })
 }
 
@@ -1591,6 +1602,7 @@ fn status_from_metadata(metadata: RuntimeServiceMetadata) -> RuntimeStatusRespon
         runtime_surface: None,
         last_failure: None,
         runtime_db_protection: None,
+        startup: None,
     }
 }
 

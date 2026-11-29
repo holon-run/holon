@@ -2,6 +2,7 @@ pub use holon_client::wire::{
     RuntimeActivityState, RuntimeActivitySummary, RuntimeConfigSurface, RuntimeControlAuthMode,
     RuntimeDecisionLocalOnnxSurface, RuntimeDecisionSurface, RuntimeDecisionToolsSurface,
     RuntimeProviderDiscoverySummary, RuntimeProviderSummary, RuntimeShutdownResponse,
+    RuntimeStartupPhase, RuntimeStartupProgress, RuntimeStartupProgressCounts,
     RuntimeStartupSurface, RuntimeStatusResponse, RuntimeWebSearchProviderKindSummary,
     RuntimeWebSearchProviderSummary, RuntimeWebSearchSummary,
 };
@@ -13,6 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, RwLock,
     },
+    time::Instant,
 };
 
 use anyhow::{anyhow, Result};
@@ -50,6 +52,119 @@ pub struct RuntimeServiceMetadata {
     pub control_token_env_configured: bool,
 }
 
+/// Mutable startup phase/progress state shared by tracker clones.
+#[derive(Debug)]
+struct RuntimeStartupProgressState {
+    phase: RuntimeStartupPhase,
+    phase_entered_at: Instant,
+    counts: RuntimeStartupProgressCounts,
+}
+
+/// Cloneable handle to the daemon startup phase and recovery progress.
+///
+/// The serve path owns the authoritative tracker through
+/// [`RuntimeServiceHandle`]; startup recovery records counters through
+/// clones, and the HTTP surfaces read snapshots. Phase transitions are
+/// explicit `set_phase` calls, and `Ready` is terminal.
+#[derive(Debug, Clone)]
+pub struct RuntimeStartupProgressTracker {
+    started_at: Instant,
+    state: Arc<RwLock<RuntimeStartupProgressState>>,
+}
+
+impl RuntimeStartupProgressTracker {
+    fn new(phase: RuntimeStartupPhase) -> Self {
+        Self {
+            started_at: Instant::now(),
+            state: Arc::new(RwLock::new(RuntimeStartupProgressState {
+                phase,
+                phase_entered_at: Instant::now(),
+                counts: RuntimeStartupProgressCounts::default(),
+            })),
+        }
+    }
+
+    /// Start a standalone tracker at `phase`. The serve path normally
+    /// obtains its tracker through
+    /// [`RuntimeServiceHandle::startup_progress_tracker`]; startup recovery
+    /// tests use this to observe published counters without a service
+    /// handle.
+    pub fn starting_at(phase: RuntimeStartupPhase) -> Self {
+        Self::new(phase)
+    }
+
+    fn state(&self) -> std::sync::RwLockWriteGuard<'_, RuntimeStartupProgressState> {
+        self.state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Move to `phase`. `Ready` is terminal: a late recovery counter must not
+    /// flip an already healthy daemon back to a starting phase.
+    pub fn set_phase(&self, phase: RuntimeStartupPhase) {
+        let mut state = self.state();
+        if state.phase == RuntimeStartupPhase::Ready || state.phase == phase {
+            return;
+        }
+        state.phase = phase;
+        state.phase_entered_at = Instant::now();
+    }
+
+    /// Publish the obligated-agent recovery candidate count.
+    pub fn note_recovery_candidates(&self, candidates: u64) {
+        self.state().counts.candidates = candidates;
+    }
+
+    fn bump_recovery_count(&self, bump: impl FnOnce(&mut RuntimeStartupProgressCounts)) {
+        let mut state = self.state();
+        bump(&mut state.counts);
+    }
+
+    /// One obligated agent completed recovery.
+    pub fn note_recovery_completed(&self) {
+        self.bump_recovery_count(|counts| counts.completed = counts.completed.saturating_add(1));
+    }
+
+    /// One obligated agent was skipped without activation.
+    pub fn note_recovery_skipped(&self) {
+        self.bump_recovery_count(|counts| counts.skipped = counts.skipped.saturating_add(1));
+    }
+
+    /// One obligated agent was locally quarantined during recovery.
+    pub fn note_recovery_quarantined(&self) {
+        self.bump_recovery_count(|counts| {
+            counts.quarantined = counts.quarantined.saturating_add(1)
+        });
+    }
+
+    /// One obligated agent hit a hard recovery failure.
+    pub fn note_recovery_failed(&self) {
+        self.bump_recovery_count(|counts| counts.failed = counts.failed.saturating_add(1));
+    }
+
+    /// Point-in-time phase, elapsed, and progress snapshot.
+    pub fn snapshot(&self) -> RuntimeStartupProgress {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut counts = state.counts;
+        counts.pending = counts.candidates.saturating_sub(
+            counts
+                .completed
+                .saturating_add(counts.skipped)
+                .saturating_add(counts.quarantined)
+                .saturating_add(counts.failed),
+        );
+        RuntimeStartupProgress {
+            phase: state.phase,
+            phase_elapsed_ms: state.phase_entered_at.elapsed().as_millis() as u64,
+            elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+            progress: counts,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeServiceHandle {
     inner: Arc<RuntimeServiceInner>,
@@ -60,6 +175,7 @@ struct RuntimeServiceInner {
     metadata: RuntimeServiceMetadata,
     shutdown_tx: watch::Sender<bool>,
     healthy: AtomicBool,
+    startup: RuntimeStartupProgressTracker,
     tunnel: RwLock<Option<crate::cloudflare_tunnel::TunnelStatusHandle>>,
 }
 
@@ -96,6 +212,11 @@ impl RuntimeServiceHandle {
                 },
                 shutdown_tx,
                 healthy: AtomicBool::new(healthy),
+                startup: RuntimeStartupProgressTracker::new(if healthy {
+                    RuntimeStartupPhase::Ready
+                } else {
+                    RuntimeStartupPhase::Starting
+                }),
                 tunnel: RwLock::new(None),
             }),
         })
@@ -103,6 +224,28 @@ impl RuntimeServiceHandle {
 
     pub fn mark_healthy(&self) {
         self.inner.healthy.store(true, Ordering::Release);
+        self.inner.startup.set_phase(RuntimeStartupPhase::Ready);
+    }
+
+    /// Current health flag value.
+    pub fn healthy(&self) -> bool {
+        self.inner.healthy.load(Ordering::Acquire)
+    }
+
+    /// Point-in-time startup phase, elapsed, and progress snapshot.
+    pub fn startup_progress(&self) -> RuntimeStartupProgress {
+        self.inner.startup.snapshot()
+    }
+
+    /// Clone of the shared startup progress tracker. Install it on recovery
+    /// surfaces so counters publish while startup is in flight.
+    pub fn startup_progress_tracker(&self) -> RuntimeStartupProgressTracker {
+        self.inner.startup.clone()
+    }
+
+    /// Explicit startup phase transition on the handle-owned tracker.
+    pub fn set_startup_phase(&self, phase: RuntimeStartupPhase) {
+        self.inner.startup.set_phase(phase);
     }
 
     pub fn set_tunnel_status(&self, status: crate::cloudflare_tunnel::TunnelStatusHandle) {
@@ -154,6 +297,7 @@ impl RuntimeServiceHandle {
             activity: Some(activity),
             last_failure,
             runtime_db_protection: None,
+            startup: Some(self.inner.startup.snapshot()),
         }
     }
 
@@ -181,6 +325,7 @@ impl RuntimeServiceHandle {
             activity: None,
             last_failure: None,
             runtime_db_protection: None,
+            startup: Some(self.inner.startup.snapshot()),
         }
     }
 
@@ -226,5 +371,68 @@ pub(crate) fn runtime_activity_message(summary: &RuntimeActivitySummary) -> &'st
         RuntimeActivityState::Idle => "runtime is healthy and idle",
         RuntimeActivityState::Waiting => "runtime is healthy and waiting",
         RuntimeActivityState::Processing => "runtime is healthy and processing work",
+    }
+}
+
+#[cfg(test)]
+mod startup_progress_tests {
+    use super::*;
+
+    fn tracker() -> RuntimeStartupProgressTracker {
+        RuntimeStartupProgressTracker::new(RuntimeStartupPhase::Starting)
+    }
+
+    #[test]
+    fn tracker_reports_phase_transitions_and_elapsed_time() {
+        let tracker = tracker();
+        let started = tracker.snapshot();
+        assert_eq!(started.phase, RuntimeStartupPhase::Starting);
+        assert_eq!(started.progress, RuntimeStartupProgressCounts::default());
+
+        tracker.set_phase(RuntimeStartupPhase::Reconciling);
+        let reconciling = tracker.snapshot();
+        assert_eq!(reconciling.phase, RuntimeStartupPhase::Reconciling);
+        // `elapsed_ms` is tracked from tracker creation across phases.
+        assert!(reconciling.elapsed_ms >= started.elapsed_ms);
+
+        tracker.set_phase(RuntimeStartupPhase::PreparingDefaultAgent);
+        assert_eq!(
+            tracker.snapshot().phase,
+            RuntimeStartupPhase::PreparingDefaultAgent
+        );
+    }
+
+    #[test]
+    fn tracker_ready_is_terminal() {
+        let tracker = tracker();
+        tracker.set_phase(RuntimeStartupPhase::Ready);
+        // A late recovery counter or phase update must not reopen startup.
+        tracker.set_phase(RuntimeStartupPhase::Reconciling);
+        assert_eq!(tracker.snapshot().phase, RuntimeStartupPhase::Ready);
+    }
+
+    #[test]
+    fn tracker_derives_pending_from_candidate_and_terminal_counts() {
+        let tracker = tracker();
+        tracker.note_recovery_candidates(6);
+        assert_eq!(tracker.snapshot().progress.pending, 6);
+
+        tracker.note_recovery_completed();
+        tracker.note_recovery_completed();
+        tracker.note_recovery_skipped();
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.progress.candidates, 6);
+        assert_eq!(snapshot.progress.completed, 2);
+        assert_eq!(snapshot.progress.skipped, 1);
+        assert_eq!(snapshot.progress.pending, 3);
+
+        tracker.note_recovery_quarantined();
+        tracker.note_recovery_failed();
+        assert_eq!(tracker.snapshot().progress.pending, 1);
+
+        // Never underflow when more terminal counters than candidates arrive.
+        tracker.note_recovery_completed();
+        tracker.note_recovery_completed();
+        assert_eq!(tracker.snapshot().progress.pending, 0);
     }
 }

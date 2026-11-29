@@ -1067,8 +1067,11 @@ impl Fixture {
                 "serve exited before becoming healthy:\n{}",
                 self.processes[index].diagnostics()
             );
+            // #4713: the status endpoint answers during the listen-first
+            // startup window too, so readiness means `healthy: true`, not
+            // merely "an object answered".
             if let Some(status) = self.try_get(address, "/api/control/runtime/status") {
-                if status.is_object() {
+                if status.is_object() && status["healthy"] == true {
                     return;
                 }
             }

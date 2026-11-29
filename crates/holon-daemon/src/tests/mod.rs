@@ -1584,6 +1584,7 @@ fn runtime_status_metadata_match_rejects_foreign_runtime() {
         runtime_surface: None,
         last_failure: None,
         runtime_db_protection: None,
+        startup: None,
     };
     assert!(runtime_status_matches_metadata(&matching_status, &metadata));
 
