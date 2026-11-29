@@ -439,6 +439,16 @@ fn listen_first_health_answers_during_slow_startup_recovery() {
 
     fixture.spawn_serve();
     let starting = wait_for_starting_health(&mut fixture);
+    // Business routes only exist after the router swap. During the startup
+    // window they must answer 503 (retryable), not 404, so clients can tell
+    // a starting daemon from a stopped one.
+    let (unavailable_status, unavailable_body) = fixture
+        .probe_json("/api/agents/main/status", true)
+        .expect("probe a business route during the startup window");
+    assert_eq!(
+        unavailable_status, 503,
+        "business routes must answer 503 while starting, body: {unavailable_body}"
+    );
     // Contract: a structured Starting phase name, elapsed time, and counters.
     let phase = starting["startup"]["phase"].as_str().unwrap_or_default();
     assert!(

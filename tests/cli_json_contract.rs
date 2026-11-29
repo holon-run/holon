@@ -148,6 +148,45 @@ fn serve_stdout_reader_drains_after_startup_receiver_is_dropped() {
     assert_eq!(reader.position(), output.len() as u64);
 }
 
+/// Wait until the spawned `holon serve` reports `healthy: true`.
+///
+/// #4713: the listen-first startup order binds the HTTP listener before
+/// startup recovery finishes, so the `Holon listening on ...` stdout line no
+/// longer implies a ready control plane. Business routes only answer after
+/// the full router replaces the startup probe router, so readiness for CLI
+/// commands means the unauthenticated `/health` probe reports
+/// `healthy == true` (the same criterion `daemon_provider_recovery` uses).
+fn wait_for_serve_ready(serve: &mut ServeChild, addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_body = String::from("no /health response");
+    loop {
+        if let Some(status) = serve.child.try_wait().expect("poll holon serve") {
+            panic!(
+                "holon serve exited before becoming healthy: {status}\n{}",
+                serve.diagnostics()
+            );
+        }
+        if let Ok(body) = reqwest::blocking::Client::new()
+            .get(format!("http://{addr}/health"))
+            .send()
+            .and_then(|response| response.text())
+        {
+            if let Ok(health) = serde_json::from_str::<Value>(&body) {
+                if health["healthy"] == true {
+                    return;
+                }
+            }
+            last_body = body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "holon serve did not become healthy within 60s; last /health body: {last_body}\n{}",
+            serve.diagnostics()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn spawn_serve_command(mut command: Command) -> (ServeChild, String) {
     let mut child = command
         .env("HOLON_PRE_SERVER_RUNTIME_PREPARED", "1")
@@ -206,6 +245,10 @@ fn spawn_serve_command(mut command: Command) -> (ServeChild, String) {
                     let Some(addr) = addr.clone() else {
                         unreachable!("addr should be set")
                     };
+                    // #4713: the listener binds before startup recovery
+                    // finishes, so wait for `healthy: true` before handing
+                    // the address to the caller's commands.
+                    wait_for_serve_ready(&mut serve, &addr);
                     return (serve, addr);
                 }
             }

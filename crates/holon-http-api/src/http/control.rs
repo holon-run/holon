@@ -872,19 +872,19 @@ pub async fn health(
     }))
 }
 
-/// Liveness probe for the pre-recovery listener (#4713).
+/// Fallback for every route the startup probe router does not serve (#4713).
 ///
-/// Served by the startup probe router while startup recovery and default
-/// preparation are still running. It reads only the runtime service handle,
-/// so it never activates an agent or mutates host state.
-pub async fn startup_health(
-    State(runtime_service): State<Arc<RuntimeServiceHandle>>,
-) -> Json<RuntimeHealthResponse> {
-    Json(RuntimeHealthResponse {
-        ok: true,
-        healthy: runtime_service.healthy(),
-        startup: runtime_service.startup_progress(),
-    })
+/// Business routes only exist on the full router installed after startup
+/// recovery completes. Answering 503 with a retry hint, instead of the
+/// router's default 404, lets clients distinguish "daemon is starting" from
+/// "no such route"/"no daemon" and keeps existing 503-retry conventions
+/// working through the startup window. The richer structured signal stays on
+/// `/health` and `runtime status`.
+pub async fn startup_route_unavailable() -> AxumResponse {
+    let (status, body) = service_unavailable(
+        "daemon startup is in progress; business routes become available once startup completes",
+    );
+    (status, [(axum::http::header::RETRY_AFTER, "1")], body).into_response()
 }
 
 /// `runtime status` for the pre-recovery listener (#4713).

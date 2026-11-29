@@ -367,8 +367,10 @@ impl AppState {
 /// The listen-first order binds and serves the daemon before startup
 /// recovery and default-agent preparation finish, so this surface answers the
 /// liveness probe (`/health`) immediately without touching the host: no
-/// control route, no agent activation, no mutation. The full [`router`]
-/// replaces it once recovery completes and the runtime is ready to dispatch.
+/// business route, no agent activation, no mutation. Unmatched routes answer
+/// 503 rather than the router's default 404 so clients can distinguish a
+/// starting daemon from a missing route. The full [`router`] replaces it
+/// once recovery completes and the runtime is ready to dispatch.
 pub fn startup_probe_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(control::health))
@@ -382,6 +384,12 @@ pub fn startup_probe_router(state: AppState) -> Router {
             get(control::runtime_readiness),
         )
         .route("/api/control/runtime/status", get(control::startup_status))
+        // Unmatched routes answer 503 instead of the router's default 404.
+        // During the startup window a 404 reads as "no such route"/"no
+        // daemon", which is how daemon detection misclassifies a starting
+        // daemon; 503 keeps the answer retryable until the full router is
+        // installed (#4713).
+        .fallback(control::startup_route_unavailable)
         .with_state(Arc::new(state))
 }
 
@@ -430,10 +438,11 @@ impl Default for StartupRouterSwap {
 
 /// Router served on the listen-first listener before and after the swap.
 ///
-/// Before the swap it answers only the `/health` liveness probe from
-/// `runtime_service`. After [`StartupRouterSwap::install`] it delegates every
-/// request to the full daemon router, so one bound listener serves the whole
-/// lifetime of the daemon without rebinding.
+/// Before the swap it answers the `/health` liveness probe, the runtime
+/// readiness and status probes, and a 503 fallback for every other route.
+/// After [`StartupRouterSwap::install`] it delegates every request to the
+/// full daemon router, so one bound listener serves the whole lifetime of
+/// the daemon without rebinding.
 pub fn startup_swap_router(probe_state: AppState, swap: StartupRouterSwap) -> Router {
     let probe = startup_probe_router(probe_state);
     let service = tower::service_fn(move |request: axum::extract::Request| {

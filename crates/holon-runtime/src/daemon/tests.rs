@@ -237,6 +237,7 @@ fn effective_config_mismatch_summary_lists_actionable_differences() {
         runtime_surface: Some(actual_surface),
         last_failure: None,
         runtime_db_protection: None,
+        startup: None,
     };
 
     let summary = effective_config_mismatch_summary(&expected, &status);
