@@ -2565,28 +2565,20 @@ internal class HolonViewModel(
         if (activityRepairJob?.isActive == true || state.value.olderActivitiesBusy ||
             state.value.activityPageRepair?.cursor == null) return
         activityRepairJob = viewModelScope.launch {
-            while (isOpenActivityDetail(agent.id, turnId, scope, generation)) {
-                val repair = state.value.activityPageRepair ?: break
-                val before = repair.cursor ?: break
-                if (state.value.olderActivitiesBusy) break
-                val page = runCatching {
-                    withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId, before) }
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                }.getOrNull() ?: break
-                if (!isOpenActivityDetail(agent.id, turnId, scope, generation)) break
-                val current = state.value
-                if (current.olderActivitiesBusy) break
-                val latestRepair = current.activityPageRepair ?: break
-                if (latestRepair.cursor != before) continue
-                val updated = latestRepair.append(before, page) ?: break
-                mutableState.update { it.copy(
-                    conversationDetail = updated.display(),
-                    activityPageRepair = updated.takeUnless { it.covered },
-                ) }
-                // Leave room for foreground paging before the next background read.
-                delay(180)
-            }
+            repairActivityPages(
+                current = {
+                    state.value.activityPageRepair.takeIf {
+                        isOpenActivityDetail(agent.id, turnId, scope, generation) && !state.value.olderActivitiesBusy
+                    }
+                },
+                load = { before -> withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId, before) } },
+                publish = { updated ->
+                    mutableState.update { it.copy(
+                        conversationDetail = updated.display(),
+                        activityPageRepair = updated.takeUnless { it.covered },
+                    ) }
+                },
+            )
         }
     }
 

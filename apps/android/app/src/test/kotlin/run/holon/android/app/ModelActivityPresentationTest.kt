@@ -1,5 +1,8 @@
 package run.holon.android.app
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -194,9 +197,91 @@ class ModelActivityPresentationTest {
         assertTrue(tool(211) in refreshed.activities)
     }
 
-    private fun detail(rows: List<HolonConversationActivity>, next: String?) = HolonConversationDetail(
+    @Test fun `repair rechecks a request swept before a later checkpoint settles it`() = runTest {
+        val pending = request("request", 80, 1, "in_flight")
+        val settled = request("request", 80, 2, "succeeded")
+        val before = listOf(tool(20), pending, tool(105))
+        var repair: ActivityPageRepair? = ActivityPageRepair(detail(listOf(tool(110)), "A", 10), before)
+        val deeperRequested = CompletableDeferred<Unit>()
+        val deeper = CompletableDeferred<HolonConversationDetail>()
+        val reads = mutableListOf<String>()
+        val worker = launch {
+            repairActivityPages(
+                current = { repair },
+                load = { cursor ->
+                    reads += cursor
+                    when (cursor) {
+                        "A" -> detail(listOf(tool(105), pending), "deeper", 10)
+                        "deeper" -> {
+                            deeperRequested.complete(Unit)
+                            deeper.await()
+                        }
+                        "B" -> detail(listOf(tool(105), settled, tool(20)), "older", 11)
+                        else -> error("Unexpected cursor: $cursor")
+                    }
+                },
+                publish = { repair = it },
+            )
+        }
+        // Allow A to publish and the next historical request to start.
+        deeperRequested.await()
+        assertEquals(listOf("A", "deeper"), reads)
+        repair = requireNotNull(repair).updateTail(detail(listOf(tool(111), tool(110)), "B", 11))
+        deeper.complete(detail(listOf(tool(20)), "older", 11))
+        worker.join()
+        assertEquals(listOf("A", "deeper", "B"), reads)
+        val final = requireNotNull(repair)
+        assertTrue(final.covered)
+        assertEquals(listOf(tool(111), tool(110), tool(105), settled, tool(20)), final.display().activities)
+        assertEquals("older", final.display().nextBeforeCursor)
+    }
+
+    @Test fun `pending older request at the newest observed revision does not restart paging`() {
+        val pending = request("request", 80, 2, "in_flight")
+        val repair = ActivityPageRepair(detail(listOf(tool(110)), "A", 10), listOf(pending))
+            .updateTail(detail(listOf(tool(111), tool(110)), "B", 11))
+        val final = requireNotNull(repair.append("A", detail(listOf(pending), "older", 11)))
+        assertTrue(final.covered)
+        assertNull(final.cursor)
+        assertEquals("older", final.display().nextBeforeCursor)
+    }
+
+    @Test fun `an obsolete read failure cannot stop its replacement cursor chain`() = runTest {
+        var repair: ActivityPageRepair? = ActivityPageRepair(
+            detail(listOf(tool(110)), "A"), listOf(tool(80), tool(105)),
+        )
+        val started = CompletableDeferred<Unit>()
+        val failOldRead = CompletableDeferred<Unit>()
+        val reads = mutableListOf<String>()
+        val worker = launch {
+            repairActivityPages(
+                current = { repair },
+                load = { cursor ->
+                    reads += cursor
+                    if (cursor == "A") {
+                        started.complete(Unit)
+                        failOldRead.await()
+                        error("Superseded HTTP request failed")
+                    }
+                    assertEquals("B", cursor)
+                    detail(listOf(tool(110), tool(105), tool(80)), "older")
+                },
+                publish = { repair = it },
+            )
+        }
+        started.await()
+        repair = requireNotNull(repair).updateTail(detail(listOf(tool(220)), "B"))
+        failOldRead.complete(Unit)
+        worker.join()
+        assertEquals(listOf("A", "B"), reads)
+        assertTrue(requireNotNull(repair).covered)
+    }
+
+    private fun detail(rows: List<HolonConversationActivity>, next: String?, revision: Long? = null) = HolonConversationDetail(
         activities = rows, coverageKind = "complete", coverageReason = null, eventLogEpoch = "epoch",
-        hasMore = next != null, nextBeforeCursor = next, raw = buildJsonObject {},
+        hasMore = next != null, nextBeforeCursor = next, raw = buildJsonObject {
+            revision?.let { put("detail_revision", it) }
+        },
     )
 
     private fun tool(seq: Long) = HolonConversationActivity("tool:$seq", "tool", "", seq, null, buildJsonObject {})

@@ -156,13 +156,12 @@ internal fun mergeModelActivityPage(
 internal fun needsOlderActivityRefresh(
     displayed: List<HolonConversationActivity>,
     tailIds: Set<String>,
-): Boolean = displayed.any { row ->
-    row.kind == "model_request" &&
-        row.id !in tailIds &&
-        row.raw.modelString("status")?.let(pendingModelRequestStatuses::contains) == true
-}
+): Boolean = displayed.any { it.id !in tailIds && it.isPendingModelRequest }
 
 private val pendingModelRequestStatuses = setOf("in_flight", "unfinished")
+
+internal val HolonConversationActivity.isPendingModelRequest: Boolean
+    get() = kind == "model_request" && raw.modelString("status") in pendingModelRequestStatuses
 
 /** Rebuilds newest-to-oldest activity windows, keeping the highest revision per model row. */
 internal fun mergeActivityWindows(
