@@ -117,6 +117,8 @@ internal fun modelDurationText(millis: Long, millisecondUnit: String, secondUnit
 
 private val modelActivityKinds = setOf("model_request", "model_switch")
 
+internal val activityOrder = compareBy<HolonConversationActivity> { it.eventSeq ?: Long.MAX_VALUE }.thenBy { it.id }
+
 /** The Android stream refreshes detail pages; the same-epoch page must not regress a model row. */
 internal fun mergeModelActivityPage(
     previous: List<HolonConversationActivity>,
@@ -144,7 +146,7 @@ internal fun mergeModelActivityPage(
         if (it.kind !in modelActivityKinds) it
         else if (displayedModels.add(it.id)) modelRows.getValue(it.id)
         else null
-    }
+    }.sortedWith(activityOrder)
 }
 
 /**
@@ -180,5 +182,5 @@ internal fun mergeActivityWindows(
             if (revision > oldRevision) rows[row.id] = row
         }
     }
-    return rows.values.toList()
+    return rows.values.sortedWith(activityOrder)
 }

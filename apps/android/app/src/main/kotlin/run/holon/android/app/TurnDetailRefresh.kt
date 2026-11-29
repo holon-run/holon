@@ -6,6 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import run.holon.android.sdk.HolonConversationDetail
 
 /** Main-thread single flight for the open turn. Stream commits cannot postpone or cancel its read. */
 internal class TurnDetailRefresh(private val scope: CoroutineScope) {
@@ -35,4 +36,33 @@ internal class TurnDetailRefresh(private val scope: CoroutineScope) {
         job = null
         pending = null
     }
+}
+
+/** Follow the fresh snapshot's cursor chain until it covers the previously displayed range. */
+internal suspend fun refreshPagedActivityDetail(
+    tail: HolonConversationDetail,
+    previous: HolonConversationDetail,
+    readBefore: suspend (String) -> HolonConversationDetail?,
+): HolonConversationDetail? {
+    val oldestDisplayed = previous.activities.asSequence().filter { it.eventSeq != null }.minWithOrNull(activityOrder)
+        ?: return null
+    val windows = mutableListOf(tail.activities)
+    val seen = hashSetOf<String>()
+    var page = tail
+    var coverage = tail
+    while (page.hasMore) {
+        val oldestInPage = page.activities.asSequence().filter { it.eventSeq != null }.minWithOrNull(activityOrder)
+        if (oldestInPage != null && activityOrder.compare(oldestInPage, oldestDisplayed) <= 0) break
+        val cursor = page.nextBeforeCursor?.takeIf(seen::add) ?: return null
+        page = readBefore(cursor)?.takeIf { it.eventLogEpoch == tail.eventLogEpoch } ?: return null
+        windows += page.activities
+        if (page.coverageKind != "complete") coverage = page
+    }
+    return tail.copy(
+        activities = mergeModelActivityPage(previous.activities, mergeActivityWindows(windows), keepOlder = false),
+        coverageKind = coverage.coverageKind,
+        coverageReason = coverage.coverageReason,
+        hasMore = page.hasMore,
+        nextBeforeCursor = page.nextBeforeCursor,
+    )
 }

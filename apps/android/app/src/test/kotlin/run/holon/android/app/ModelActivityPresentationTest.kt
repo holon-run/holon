@@ -1,5 +1,6 @@
 package run.holon.android.app
 
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -9,6 +10,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import run.holon.android.sdk.HolonConversationActivity
+import run.holon.android.sdk.HolonConversationDetail
 import run.holon.android.sdk.HolonConversationTurn
 
 class ModelActivityPresentationTest {
@@ -139,18 +141,61 @@ class ModelActivityPresentationTest {
         assertFalse(needsOlderActivityRefresh(listOf(settled), emptySet()))
 
         val rebuilt = mergeActivityWindows(listOf(listOf(tail), listOf(older), listOf(settled)))
-        assertEquals(listOf(tail, settled), rebuilt)
-        assertEquals(ModelRequestPresentationStatus.Succeeded, presentRequest(rebuilt[1]).status)
+        assertEquals(listOf(settled, tail), rebuilt)
+        assertEquals(ModelRequestPresentationStatus.Succeeded, presentRequest(rebuilt[0]).status)
     }
 
-    @Test fun `paged window merge keeps tail order and the highest revision`() {
+    @Test fun `paged window merge prefers the fresh non-model row and orders activity keys`() {
         val tool = HolonConversationActivity("tool:1", "tool", "private summary", 9, null, buildJsonObject {
             put("summary", "private summary")
         })
         val olderTool = tool.copy(eventSeq = 1)
-        val rebuilt = mergeActivityWindows(listOf(listOf(tool), listOf(olderTool)))
-        assertEquals(listOf(tool), rebuilt)
+        val earlierAtSameSequence = request("model", 9, 1, "in_flight")
+        val rebuilt = mergeActivityWindows(listOf(listOf(tool), listOf(olderTool, earlierAtSameSequence)))
+        assertEquals(listOf(earlierAtSameSequence, tool), rebuilt)
     }
+
+    @Test fun `a sliding tail refresh covers the loaded range and keeps the inline preview newest`() = runTest {
+        val started = request("model:105", 105, 1, "in_flight")
+        val settled = request("model:105", 105, 2, "succeeded", duration = 5)
+        val previous = detail((21L..200).map { if (it == 105L) started else tool(it) }, "stale-before-21")
+        val tail = detail((111L..210).map(::tool), "before-111")
+        val pages = mapOf(
+            "before-111" to detail((31L..110).map { if (it == 105L) settled else tool(it) }, "before-31"),
+            "before-31" to detail((1L..30).map(::tool), null),
+        )
+        val cursors = mutableListOf<String>()
+        val refreshed = requireNotNull(refreshPagedActivityDetail(tail, previous) { cursor ->
+            cursors += cursor
+            pages.getValue(cursor)
+        })
+        assertEquals(listOf("before-111", "before-31"), cursors)
+        assertEquals((1L..210).toList(), refreshed.activities.map { it.eventSeq })
+        assertEquals(settled, refreshed.activities.single { it.id == started.id })
+        assertEquals((205L..210).toList(), refreshed.activities.takeLast(6).map { it.eventSeq })
+        assertFalse(refreshed.hasMore)
+        assertNull(refreshed.nextBeforeCursor)
+    }
+
+    @Test fun `paged refresh returns the current deepest cursor or rejects a different epoch`() = runTest {
+        val previous = detail(listOf(tool(21), tool(80), tool(105)), "old")
+        val tail = detail(listOf(tool(111), tool(210)), "fresh")
+        val older = detail(listOf(tool(10), tool(105)), "fresh-deepest")
+        val refreshed = requireNotNull(refreshPagedActivityDetail(tail, previous) { before ->
+            assertEquals("fresh", before)
+            older
+        })
+        assertTrue(refreshed.hasMore)
+        assertEquals("fresh-deepest", refreshed.nextBeforeCursor)
+        assertNull(refreshPagedActivityDetail(tail, previous) { older.copy(eventLogEpoch = "new-epoch") })
+    }
+
+    private fun detail(rows: List<HolonConversationActivity>, next: String?) = HolonConversationDetail(
+        activities = rows, coverageKind = "complete", coverageReason = null, eventLogEpoch = "epoch",
+        hasMore = next != null, nextBeforeCursor = next, raw = buildJsonObject {},
+    )
+
+    private fun tool(seq: Long) = HolonConversationActivity("tool:$seq", "tool", "", seq, null, buildJsonObject {})
 
     private fun presentRequest(activity: HolonConversationActivity, turn: HolonConversationTurn = turn()) =
         assertIs<ModelActivityPresentation.Request>(modelActivityPresentation(activity, turn.hasModelRequestTurnEnd))
