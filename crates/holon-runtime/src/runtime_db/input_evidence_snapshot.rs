@@ -107,12 +107,61 @@ pub(crate) enum InputEvidenceSnapshotError {
     RetiredScope,
     #[error("input evidence needs qualified preparation: {0}")]
     NeedsPreparation(String),
+    /// A historical Attempt cannot prove its canonical Turn closure. The v96
+    /// upgrade transaction degrades the owning seed behind an auditable record
+    /// instead of aborting the whole migration (#4694); online readers keep
+    /// treating it as an ordinary preparation requirement.
+    #[error("input evidence needs qualified preparation: {0}")]
+    UnprovableAttemptTurn(UnprovableAttemptTurn),
     #[error("input history limit {requested} exceeds fixed qualified limit {maximum}")]
     PolicyOutsideQualification { requested: usize, maximum: usize },
     #[error("input evidence resource exhausted: {0}")]
     ResourceExhausted(&'static str),
     #[error("input evidence canonical projection changed without qualified writer: {0}")]
     ProjectionChanged(String),
+}
+
+/// Attribution for a historical Attempt whose Turn closure cannot be proven
+/// from the database alone. Display carries the full attribution so field
+/// incidents can be traced without re-deriving payload references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnprovableAttemptTurn {
+    pub(crate) agent_id: String,
+    pub(crate) attempt_id: String,
+    /// The Turn the Attempt needs but cannot prove, when one is named.
+    pub(crate) turn_id: Option<String>,
+    pub(crate) source_message_id: Option<String>,
+    pub(crate) reason: &'static str,
+}
+
+impl UnprovableAttemptTurn {
+    fn from_attempt(
+        attempt: &ExecutionAttempt,
+        reason: &'static str,
+        turn_id: Option<String>,
+    ) -> Self {
+        Self {
+            agent_id: attempt.agent_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            turn_id,
+            source_message_id: attempt.source_message_id.clone(),
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for UnprovableAttemptTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{reason} for agent {agent} attempt {attempt} turn {turn} source_message {source}",
+            reason = self.reason,
+            agent = self.agent_id,
+            attempt = self.attempt_id,
+            turn = self.turn_id.as_deref().unwrap_or("none"),
+            source = self.source_message_id.as_deref().unwrap_or("none")
+        )
+    }
 }
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct InputWindowRequest {
@@ -393,12 +442,87 @@ pub(super) fn capture_input_evidence_upgrade_tx(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (seed, agent_id) in seeds {
-        capture_input_evidence_seed_tx(tx, &seed, "upgrade", true)
-            .with_context(|| format!("capture upgrade input evidence for {agent_id}"))?;
+        tx.execute_batch("SAVEPOINT input_evidence_seed_capture")?;
+        // One unprovable historical seed degrades behind its own auditable
+        // record instead of aborting the whole migration (#4694). The
+        // savepoint drops that seed's partial writes so it leaves no qualified
+        // conclusion behind; every other failure stays fatal.
+        if let Err(error) = capture_input_evidence_seed_tx(tx, &seed, "upgrade", true) {
+            let unprovable = match error.downcast_ref::<InputEvidenceSnapshotError>() {
+                Some(InputEvidenceSnapshotError::UnprovableAttemptTurn(unprovable)) => {
+                    unprovable.clone()
+                }
+                _ => {
+                    return Err(error.context(format!(
+                        "capture upgrade input evidence for agent {agent_id} seed {seed}"
+                    )))
+                }
+            };
+            tx.execute_batch(
+                "ROLLBACK TO input_evidence_seed_capture;
+                 RELEASE input_evidence_seed_capture;",
+            )?;
+            record_degraded_seed_tx(tx, &seed, &agent_id, &unprovable, at)?;
+            tracing::warn!(
+                agent_id = %agent_id,
+                seed_id = %seed,
+                attempt_id = %unprovable.attempt_id,
+                turn_id = unprovable.turn_id.as_deref().unwrap_or("none"),
+                source_message_id = unprovable.source_message_id.as_deref().unwrap_or("none"),
+                reason = unprovable.reason,
+                "degraded unprovable input evidence seed at upgrade"
+            );
+            continue;
+        }
+        tx.execute_batch("RELEASE input_evidence_seed_capture")?;
     }
     tx.execute(
         "INSERT INTO runtime_metadata(key,value,created_at,updated_at) VALUES(?1,'1',?2,?2)",
         params![BOUNDARY_KEY, at.to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+const DEGRADED_SEED_KEY_PREFIX: &str = "input_evidence/v1/degraded_seed/";
+
+/// Auditable record for a seed the upgrade degraded because a historical
+/// Attempt could not prove its Turn closure. Deliberately does not derive or
+/// backfill `turn_records`: operators recover such nodes through an explicit,
+/// documented preparation step, and this record only preserves attribution.
+fn record_degraded_seed_tx(
+    tx: &Transaction<'_>,
+    seed_id: &str,
+    agent_id: &str,
+    unprovable: &UnprovableAttemptTurn,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    #[derive(Serialize)]
+    struct DegradedSeedRecord<'a> {
+        seed_id: &'a str,
+        agent_id: &'a str,
+        attempt_id: &'a str,
+        turn_id: Option<&'a str>,
+        source_message_id: Option<&'a str>,
+        reason: &'a str,
+        captured_at: &'a str,
+    }
+    let captured_at = at.to_rfc3339();
+    let value = serde_json::to_string(&DegradedSeedRecord {
+        seed_id,
+        agent_id,
+        attempt_id: &unprovable.attempt_id,
+        turn_id: unprovable.turn_id.as_deref(),
+        source_message_id: unprovable.source_message_id.as_deref(),
+        reason: unprovable.reason,
+        captured_at: &captured_at,
+    })?;
+    tx.execute(
+        "INSERT INTO runtime_metadata(key,value,created_at,updated_at) VALUES(?1,?2,?3,?3)",
+        params![
+            format!("{DEGRADED_SEED_KEY_PREFIX}{seed_id}"),
+            value,
+            captured_at
+        ],
     )?;
     Ok(())
 }

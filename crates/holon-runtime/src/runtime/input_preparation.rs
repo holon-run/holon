@@ -433,7 +433,10 @@ fn qualification_miss(error: &anyhow::Error) -> Option<QualificationMiss> {
     } else if error.is::<InputQualificationPlan>()
         || matches!(
             error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NeedsPreparation(_))
+            Some(
+                InputEvidenceSnapshotError::NeedsPreparation(_)
+                    | InputEvidenceSnapshotError::UnprovableAttemptTurn(_)
+            )
         )
     {
         Some(QualificationMiss::InputEvidence)
