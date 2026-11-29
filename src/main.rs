@@ -6245,6 +6245,27 @@ fn print_work_item_source_revision_entries(
             entry.repaired,
             entry.already_consistent
         );
+        if let Some(pre_repair) = &entry.input_evidence_pre_repair_digest {
+            println!(
+                "    input-evidence pre-repair digest={} post-repair digest={}",
+                pre_repair,
+                entry
+                    .input_evidence_post_repair_digest
+                    .as_deref()
+                    .unwrap_or("-")
+            );
+        }
+        if let Some(counts) = &entry.input_evidence_refreeze {
+            println!(
+                "    input-evidence refreeze refreshed/candidates current={}/{} eligibility={}/{} seed-recovery={}/{}",
+                counts.current.refreshed,
+                counts.current.candidates,
+                counts.eligibility.refreshed,
+                counts.eligibility.candidates,
+                counts.seed_recovery.refreshed,
+                counts.seed_recovery.candidates
+            );
+        }
     }
 }
 

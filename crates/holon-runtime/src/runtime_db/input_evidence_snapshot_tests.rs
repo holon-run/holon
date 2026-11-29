@@ -28,6 +28,9 @@ mod turn_transcript_tests;
 #[path = "input_evidence_v113_work_execution_tests.rs"]
 mod v113_work_execution_tests;
 
+#[path = "input_evidence_refreeze_repair_tests.rs"]
+mod refreeze_repair_tests;
+
 #[path = "input_prepare_attribution_tests.rs"]
 mod prepare_attribution_tests;
 

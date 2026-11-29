@@ -22,13 +22,14 @@ use crate::{
     runtime_db::{
         connection::ensure_runtime_db_sidecars_are_consistent,
         evidence::append_audit_event_tx,
+        input_evidence_snapshot::refreeze,
         transitions::{
             execution_protocol_repository::{
                 load_state_unchecked_tx, missing_revision_attribution_tx,
             },
             persist_state_tx,
         },
-        RuntimeDb, RUNTIME_DB_BUSY_TIMEOUT,
+        InputEvidenceRefreezeCounts, RuntimeDb, RUNTIME_DB_BUSY_TIMEOUT,
     },
     types::{AuditEvent, WorkItemRecord, WorkItemState},
 };
@@ -44,6 +45,18 @@ pub struct WorkItemSourceRevisionRepairEntry {
     pub verdict: &'static str,
     pub repaired: bool,
     pub already_consistent: bool,
+    /// Pre-repair sha256 of the registration payload. Frozen
+    /// input-evidence proofs must match it exactly for the byte-verified
+    /// re-freeze; reported for repairable entries in dry-run and apply.
+    pub input_evidence_pre_repair_digest: Option<String>,
+    /// Post-repair sha256 the apply path re-freezes matching proofs to.
+    /// Dry-run predicts it from the same re-serialization the apply path
+    /// persists; apply reports the actual post-rewrite bytes.
+    pub input_evidence_post_repair_digest: Option<String>,
+    /// Per-table re-freeze outcome of the applied repair: `refreshed`
+    /// rows advanced to the post-repair proof, the remaining `candidates`
+    /// stayed fail-closed.
+    pub input_evidence_refreeze: Option<InputEvidenceRefreezeCounts>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -248,46 +261,9 @@ fn inspect_entry(
     work: &WorkItemRecord,
     execution: &execution_protocol::WorkItemExecutionRecord,
 ) -> Result<WorkItemSourceRevisionRepairEntry> {
-    let mut entry = WorkItemSourceRevisionRepairEntry {
-        agent_id: agent_id.to_string(),
-        work_item_id: work_item_id.to_string(),
-        source_revision: execution.source_revision,
-        durable_revision: work.revision,
-        registration_state: registration_state_label(&execution.state),
-        missing_revision_evidence: Vec::new(),
-        verdict: "consistent",
-        repaired: false,
-        already_consistent: false,
-    };
-    if execution.source_revision == work.revision {
-        entry.already_consistent = true;
-        return Ok(entry);
-    }
-    if work.revision < execution.source_revision {
-        // Registration ahead of durable state is not the repairable drift
-        // shape; fail-closed and let an operator inspect the evidence.
-        entry.verdict = "blocked_registration_ahead";
-        return Ok(entry);
-    }
     let tx = connection.transaction()?;
-    if agent_has_open_attempt(&tx, agent_id)? {
-        entry.verdict = "blocked_in_flight";
-        return Ok(entry);
-    }
-    let missing = missing_revision_attribution_tx(
-        &tx,
-        agent_id,
-        work_item_id,
-        execution.source_revision + 1,
-        work.revision,
-    )?;
+    let entry = inspect_entry_tx(&tx, agent_id, work_item_id, work, execution)?;
     tx.commit()?;
-    entry.missing_revision_evidence = missing;
-    entry.verdict = if entry.missing_revision_evidence.is_empty() {
-        "repairable"
-    } else {
-        "blocked_missing_evidence"
-    };
     Ok(entry)
 }
 
@@ -379,6 +355,9 @@ fn inspect_entry_tx(
         verdict: "consistent",
         repaired: false,
         already_consistent: false,
+        input_evidence_pre_repair_digest: None,
+        input_evidence_post_repair_digest: None,
+        input_evidence_refreeze: None,
     };
     if execution.source_revision == work.revision {
         entry.already_consistent = true;
@@ -404,7 +383,36 @@ fn inspect_entry_tx(
     } else {
         "blocked_missing_evidence"
     };
+    if entry.verdict == "repairable" {
+        report_input_evidence_drift(tx, &mut entry, execution)?;
+    }
     Ok(entry)
+}
+
+/// Dry-run digest report for one repairable entry: the pre-repair body
+/// digest of the stored registration plus the digest the apply path's
+/// re-serialization will write. Read-only; the apply report anchors on the
+/// actual post-rewrite row instead of this prediction.
+fn report_input_evidence_drift(
+    connection: &Connection,
+    entry: &mut WorkItemSourceRevisionRepairEntry,
+    execution: &execution_protocol::WorkItemExecutionRecord,
+) -> Result<()> {
+    let mut rewritten = execution.clone();
+    rewritten.source_revision = entry.durable_revision;
+    let rewritten_payload = serde_json::to_string(&rewritten)?;
+    let Some(drift) = refreeze::work_execution_drift_on(
+        connection,
+        &entry.agent_id,
+        &entry.work_item_id,
+        &rewritten_payload,
+    )?
+    else {
+        return Ok(());
+    };
+    entry.input_evidence_pre_repair_digest = Some(drift.pre_repair_digest);
+    entry.input_evidence_post_repair_digest = Some(drift.post_repair_digest);
+    Ok(())
 }
 
 fn apply_entry_tx(
@@ -426,6 +434,17 @@ fn apply_entry_tx(
             entry.work_item_id
         );
     }
+    // #4699: capture the pre-repair proof basis before the rewrite. The
+    // payload-only rewrite below would leave the frozen input-evidence
+    // fingerprints stale, and admission would fail closed on the very
+    // agent this repair is meant to unblock.
+    let pre_repair = refreeze::work_execution_proof_on(tx, &entry.agent_id, &entry.work_item_id)?
+        .with_context(|| {
+        format!(
+            "WorkItem source revision repair target has no registration row: {}/{}",
+            entry.agent_id, entry.work_item_id
+        )
+    })?;
     let fingerprint = evidence_fingerprint(tx, &entry.agent_id, &entry.work_item_id, entry)?;
     let command = execution_protocol::ReconcileWorkItemSourceRevision {
         command_id: format!(
@@ -446,6 +465,21 @@ fn apply_entry_tx(
             )
         })?;
     persist_state_tx(tx, &transition.state)?;
+    // Re-freeze the frozen proofs over the post-rewrite bytes in the same
+    // transaction, byte-verified against the pre-repair proof (v119
+    // semantics): mismatched rows stay fail-closed instead of being
+    // blindly legalized.
+    let post_rewrite = refreeze::work_execution_proof_on(tx, &entry.agent_id, &entry.work_item_id)?
+        .context("WorkItem source revision repair lost the registration row")?;
+    let input_evidence_refreeze = refreeze::refreeze_input_evidence_tx(
+        tx,
+        &entry.agent_id,
+        "work_execution",
+        &entry.work_item_id,
+        &pre_repair,
+        &post_rewrite,
+    )?;
+    let input_evidence_refreeze_json = serde_json::to_value(&input_evidence_refreeze)?;
     // Offline repair receipts hash the bare reconciliation payload.
     insert_repair_command_receipt_tx(
         tx,
@@ -468,9 +502,13 @@ fn apply_entry_tx(
                 "durable_revision": entry.durable_revision,
                 "evidence_fingerprint": command.evidence_fingerprint,
                 "repair": "work_item_source_revision_repair",
+                "input_evidence_refreeze": input_evidence_refreeze_json,
             }),
         ),
     )?;
+    entry.input_evidence_pre_repair_digest = Some(pre_repair.payload_digest);
+    entry.input_evidence_post_repair_digest = Some(post_rewrite.payload_digest);
+    entry.input_evidence_refreeze = Some(input_evidence_refreeze);
     entry.repaired = true;
     Ok(())
 }
@@ -548,6 +586,7 @@ mod tests {
     use crate::domain::execution_protocol::{
         ExecutionProtocolState, WorkItemExecutionRecord, WorkItemExecutionState,
     };
+    use crate::runtime_db::input_evidence_snapshot::refreeze::InputEvidenceRefreezeTable;
     use crate::runtime_db::transitions::execution_protocol_repository::persist_state_tx;
     use chrono::Utc;
 
@@ -886,6 +925,258 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["work-3"]
         );
+        Ok(())
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn registration_row(db: &RuntimeDb, work_item_id: &str) -> Result<(i64, i64, String, String)> {
+        db.transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT source_revision, generation, lifecycle_state, payload_json
+                 FROM execution_protocol_work_items
+                 WHERE agent_id = 'agent-a' AND work_item_id = ?1",
+                rusqlite::params![work_item_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        })
+    }
+
+    fn work_execution_proof_json(
+        revision_marker: &str,
+        payload_bytes: usize,
+        payload_digest: Option<&str>,
+    ) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "content_hash": null,
+            "sequence": null,
+            "turn_index": null,
+            "created_at": "",
+            "owner_kind": null,
+            "owner_id": null,
+            "revision_marker": revision_marker,
+            "payload_bytes": payload_bytes,
+            "related_turn_id": null,
+        });
+        if let Some(digest) = payload_digest {
+            value["frozen_payload_digest"] = serde_json::json!(digest);
+        }
+        value
+    }
+
+    /// Freeze `work_execution` proofs over `frozen_digest`: a fixed
+    /// eligibility proof, a recovery overlay, and a Current alias row. The
+    /// marker and payload size always describe the live registration row;
+    /// only the digest is controllable, which is exactly the mismatch the
+    /// byte-verified re-freeze has to catch.
+    fn freeze_work_execution_evidence(
+        db: &RuntimeDb,
+        seed_id: &str,
+        work_item_id: &str,
+        frozen_digest: &str,
+    ) -> Result<String> {
+        let (source_revision, generation, lifecycle, payload) = registration_row(db, work_item_id)?;
+        let marker = format!("{source_revision}:{generation}:{lifecycle}");
+        let current_proof = work_execution_proof_json(&marker, payload.len(), None).to_string();
+        let seed_proof =
+            work_execution_proof_json(&marker, payload.len(), Some(frozen_digest)).to_string();
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO episode_continuity_seeds(
+                   seed_id,agent_id,policy_version,boundary_id,identity_incarnation,
+                   source_kind,roots_json,candidate_payloads_json,import_required,captured_at
+                 ) VALUES(?1,'agent-a',1,'fixture',1,'upgrade_identity','{}','[]',0,'2026-11-29')",
+                rusqlite::params![seed_id],
+            )?;
+            tx.execute(
+                "INSERT INTO input_evidence_eligibility
+                 VALUES(?1,'upgrade','work_execution',?2,?3,1)",
+                rusqlite::params![seed_id, work_item_id, seed_proof],
+            )?;
+            tx.execute(
+                "INSERT INTO input_evidence_seed_recovery_current
+                 (seed_id,family,record_id,revision,fingerprint_json,origin_kind)
+                 VALUES(?1,'work_execution',?2,1,?3,'fixed_member')",
+                rusqlite::params![seed_id, work_item_id, seed_proof],
+            )?;
+            tx.execute(
+                "INSERT INTO input_evidence_current(
+                   agent_id,identity_incarnation,family,record_id,revision,
+                   content_digest,fingerprint_json,availability,qualification,
+                   seed_id,attempt_turn_proof_json
+                 ) VALUES('agent-a',1,'work_execution',?1,1,?2,?3,'present',
+                          'committed_writer',NULL,NULL)",
+                rusqlite::params![work_item_id, frozen_digest, current_proof],
+            )?;
+            Ok(())
+        })?;
+        Ok(seed_proof)
+    }
+
+    #[test]
+    fn audit_reports_input_evidence_digests_and_apply_refreezes_proofs() -> Result<()> {
+        let (_dir, db) = runtime_db()?;
+        drifted_fixture(&db, "work-refreeze", true)?;
+        let (_, _, _, payload) = registration_row(&db, "work-refreeze")?;
+        let old_digest = sha256_hex(payload.as_bytes());
+        freeze_work_execution_evidence(&db, "seed-refreeze", "work-refreeze", &old_digest)?;
+
+        // Dry-run reports the drift row with the pre-repair digest and the
+        // predicted post-repair digest.
+        let audit = db.transaction(|tx| audit_tx(tx, Some("agent-a"), Some("work-refreeze")))?;
+        let entry = &audit.entries[0];
+        assert_eq!(entry.verdict, "repairable");
+        assert_eq!(
+            entry.input_evidence_pre_repair_digest.as_deref(),
+            Some(old_digest.as_str())
+        );
+        let mut rewritten = serde_json::from_str::<WorkItemExecutionRecord>(&payload)?;
+        rewritten.source_revision = 2;
+        let predicted_digest = sha256_hex(serde_json::to_string(&rewritten)?.as_bytes());
+        assert_eq!(
+            entry.input_evidence_post_repair_digest.as_deref(),
+            Some(predicted_digest.as_str())
+        );
+
+        // Apply re-freezes every matching proof in the same transaction and
+        // reports the actual post-rewrite digest.
+        let applied =
+            db.apply_work_item_source_revision_repair("agent-a", "work-refreeze", None)?;
+        assert_eq!(applied.repaired, 1);
+        let entry = &applied.entries[0];
+        assert_eq!(
+            entry.input_evidence_refreeze,
+            Some(InputEvidenceRefreezeCounts {
+                current: InputEvidenceRefreezeTable {
+                    candidates: 1,
+                    refreshed: 1,
+                },
+                eligibility: InputEvidenceRefreezeTable {
+                    candidates: 1,
+                    refreshed: 1,
+                },
+                seed_recovery: InputEvidenceRefreezeTable {
+                    candidates: 1,
+                    refreshed: 1,
+                },
+            })
+        );
+        let (source_revision, generation, lifecycle, new_payload) =
+            registration_row(&db, "work-refreeze")?;
+        let new_marker = format!("{source_revision}:{generation}:{lifecycle}");
+        let new_digest = sha256_hex(new_payload.as_bytes());
+        assert_eq!(
+            entry.input_evidence_pre_repair_digest.as_deref(),
+            Some(old_digest.as_str())
+        );
+        assert_eq!(
+            entry.input_evidence_post_repair_digest.as_deref(),
+            Some(new_digest.as_str())
+        );
+        assert_eq!(new_digest, predicted_digest);
+
+        // The stored proofs advanced to the post-rewrite bytes.
+        db.transaction(|tx| {
+            let expected_current = work_execution_proof_json(&new_marker, new_payload.len(), None);
+            let expected_seed =
+                work_execution_proof_json(&new_marker, new_payload.len(), Some(&new_digest));
+            let (stored_fingerprint, stored_digest): (String, String) = tx.query_row(
+                "SELECT fingerprint_json, content_digest FROM input_evidence_current
+                 WHERE agent_id='agent-a' AND family='work_execution'
+                   AND record_id='work-refreeze'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&stored_fingerprint)?,
+                expected_current
+            );
+            assert_eq!(stored_digest, new_digest);
+            for table in [
+                "input_evidence_eligibility",
+                "input_evidence_seed_recovery_current",
+            ] {
+                let stored: String = tx.query_row(
+                    &format!(
+                        "SELECT fingerprint_json FROM {table} WHERE record_id='work-refreeze'"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&stored)?,
+                    expected_seed
+                );
+            }
+            Ok(())
+        })?;
+
+        // Re-running re-audits and is idempotent.
+        let repeated =
+            db.apply_work_item_source_revision_repair("agent-a", "work-refreeze", None)?;
+        assert_eq!(repeated.repaired, 0);
+        assert!(repeated.entries[0].already_consistent);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_leaves_mismatched_input_evidence_proofs_fail_closed() -> Result<()> {
+        let (_dir, db) = runtime_db()?;
+        drifted_fixture(&db, "work-stale-proof", true)?;
+        let (stale_revision, stale_generation, stale_lifecycle, payload) =
+            registration_row(&db, "work-stale-proof")?;
+        let stale_digest = sha256_hex(b"stale-frozen-payload");
+        let stale_seed_proof =
+            freeze_work_execution_evidence(&db, "seed-stale", "work-stale-proof", &stale_digest)?;
+        let stale_marker = format!("{stale_revision}:{stale_generation}:{stale_lifecycle}");
+
+        // The reconcile itself commits; every frozen proof keeps its bytes
+        // because none matches the pre-repair payload digest.
+        let applied =
+            db.apply_work_item_source_revision_repair("agent-a", "work-stale-proof", None)?;
+        assert_eq!(applied.repaired, 1);
+        let entry = &applied.entries[0];
+        assert_eq!(
+            entry.input_evidence_refreeze,
+            Some(InputEvidenceRefreezeCounts {
+                current: InputEvidenceRefreezeTable {
+                    candidates: 1,
+                    refreshed: 0,
+                },
+                eligibility: InputEvidenceRefreezeTable {
+                    candidates: 1,
+                    refreshed: 0,
+                },
+                seed_recovery: InputEvidenceRefreezeTable {
+                    candidates: 1,
+                    refreshed: 0,
+                },
+            })
+        );
+        db.transaction(|tx| {
+            let stored: String = tx.query_row(
+                "SELECT fingerprint_json FROM input_evidence_eligibility
+                 WHERE record_id='work-stale-proof'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(stored, stale_seed_proof);
+            let (stored_fingerprint, stored_digest): (String, String) = tx.query_row(
+                "SELECT fingerprint_json, content_digest FROM input_evidence_current
+                 WHERE agent_id='agent-a' AND family='work_execution'
+                   AND record_id='work-stale-proof'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(
+                stored_fingerprint,
+                work_execution_proof_json(&stale_marker, payload.len(), None).to_string()
+            );
+            assert_eq!(stored_digest, stale_digest);
+            Ok(())
+        })?;
         Ok(())
     }
 }

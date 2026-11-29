@@ -74,6 +74,7 @@ mod turn_start;
 pub use input_evidence_snapshot::maintenance::{
     NeedsOfflineInputMaintenance, OfflineInputMaintenance,
 };
+pub use input_evidence_snapshot::refreeze::InputEvidenceRefreezeCounts;
 pub(crate) mod child_task_terminal;
 pub(crate) mod command_task_creation;
 pub(crate) mod command_task_terminal;
