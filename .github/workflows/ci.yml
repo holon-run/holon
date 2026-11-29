@@ -931,7 +931,7 @@ jobs:
         run: make test-resource-lint
 
       - name: Test CI tooling
-        run: python3 -m unittest tests.test_ci_timing tests.test_ci_test_shards tests.test_build_script tests.test_ci_event_matrix tests.test_ci_rust_selection
+        run: python3 -m unittest tests.test_ci_timing tests.test_ci_test_shards tests.test_build_script tests.test_ci_event_matrix tests.test_ci_rust_selection tests.test_golden_db_verify
 
       - name: Clippy
         if: needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'
