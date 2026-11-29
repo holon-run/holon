@@ -66,7 +66,28 @@ fn fixed_unbound_member_recovery_survives_later_explicit_identity_binding() -> R
         register_unbound_seed_recovery_tx(tx, &prepared, &[actual], &[])
     })?;
     let after:String=db.connection()?.query_row("SELECT fingerprint_json FROM input_evidence_eligibility WHERE family='turn' AND record_id='turn-a' LIMIT 1",[],|r|r.get(0))?;
-    assert_eq!(frozen, after);
+    // #4675: the interrupting terminalization re-freezes the frozen proof in
+    // the same transaction, so the byte-verified proof fields advance to the
+    // finished body while the surrounding fingerprint metadata stays put.
+    let payload: String = db.connection()?.query_row(
+        "SELECT payload_json FROM turn_records WHERE turn_id='turn-a'",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut frozen_json: serde_json::Value = serde_json::from_str(&frozen)?;
+    let mut after_json: serde_json::Value = serde_json::from_str(&after)?;
+    let frozen_digest = frozen_json["frozen_payload_digest"].take();
+    let frozen_bytes = frozen_json["payload_bytes"].take();
+    let after_digest = after_json["frozen_payload_digest"].take();
+    let after_bytes = after_json["payload_bytes"].take();
+    assert_eq!(frozen_json, after_json);
+    assert_ne!(frozen_bytes, after_bytes);
+    assert_ne!(frozen_digest, after_digest);
+    assert_eq!(
+        after_digest,
+        serde_json::json!(bytes_digest(payload.as_bytes()))
+    );
+    assert_eq!(after_bytes, serde_json::json!(payload.len()));
     db.transaction(|tx| {
         let identity = crate::types::AgentIdentityRecord::new(
             "legacy-a",
