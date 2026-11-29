@@ -1,6 +1,27 @@
 use super::*;
 use crate::runtime::http_test_support::publish_unprepared_scheduler_frontier;
 
+/// Per-step ceiling for one awaited phase of `exercise_http_tick_progress_steps`.
+///
+/// This case runs inside the ~370-test `holon-http-api` libtest process, where a
+/// single step can be starved well past the previous 5s bound on a loaded CI
+/// host (#4730). Guards only cap a *stuck* step, so widening them leaves a
+/// passing run (normally well under a second) untouched.
+const STEP_GUARD: Duration = Duration::from_secs(15);
+
+/// Safety net for the blocking lease holders, which wait on `released` for the
+/// whole body. Decoupled from `STEP_GUARD` (a naive `STEP_GUARD * 3` would be
+/// 45s) so a wedged run returns its preparation-pool connections within 20s.
+const LEASE_RELEASE_FALLBACK: Duration = Duration::from_secs(20);
+
+/// Whole-scenario ceiling, so widening the per-step bounds cannot multiply into
+/// an unbounded worst case: the guarded steps are sequential (run loop, four
+/// lease acquisitions, checkout observation, HTTP responses, four lease joins,
+/// tick, shutdown = 13 steps), and 13 x 15s would otherwise be the ceiling.
+/// 60s is ~100x the normal runtime of this scenario while still failing a wedged
+/// run quickly.
+const SCENARIO_GUARD: Duration = Duration::from_secs(60);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_work_items_progress_while_system_tick_waits_for_preparation() -> Result<()> {
     exercise_http_tick_progress(1, None).await
@@ -16,6 +37,14 @@ async fn measure_dual_reader_pools_http_and_tick() -> Result<()> {
 }
 
 async fn exercise_http_tick_progress(requests: usize, epoch: Option<usize>) -> Result<()> {
+    tokio::time::timeout(
+        SCENARIO_GUARD,
+        exercise_http_tick_progress_steps(requests, epoch),
+    )
+    .await?
+}
+
+async fn exercise_http_tick_progress_steps(requests: usize, epoch: Option<usize>) -> Result<()> {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
@@ -36,12 +65,12 @@ async fn exercise_http_tick_progress(requests: usize, epoch: Option<usize>) -> R
         }
     };
     stage("before_open", 0);
-    let guard = Duration::from_secs(5);
     let (_home, host, runtime) =
         crate::runtime::http_test_support::host_backed_test_runtime().await;
     runtime.await_initial_resources().await;
     // Measure tick emission separately from the run loop consuming that tick.
-    let run_loop = tokio::time::timeout(guard, runtime.pause_run_loop_for_monitor_test()).await?;
+    let run_loop =
+        tokio::time::timeout(STEP_GUARD, runtime.pause_run_loop_for_monitor_test()).await?;
     let refresh = runtime.hold_resource_refresh_for_test().await?;
     let work = runtime
         .create_work_item("isolated dual-pool work".into(), None, None, Vec::new())
@@ -60,13 +89,13 @@ async fn exercise_http_tick_progress(requests: usize, epoch: Option<usize>) -> R
             db.read_preparation_for_http_test(|tx| {
                 tx.query_row("SELECT 1", [], |_| Ok(()))?;
                 let _ = entered.send(());
-                match released.recv_timeout(guard * 3) {
+                match released.recv_timeout(LEASE_RELEASE_FALLBACK) {
                     Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
                     Err(error) => Err(error.into()),
                 }
             })
         }));
-        tokio::time::timeout(guard, held).await??;
+        tokio::time::timeout(STEP_GUARD, held).await??;
     }
     let before = db.preparation_pool_stats_for_tests();
     assert_eq!(before.current_connections, capacity);
@@ -91,7 +120,7 @@ async fn exercise_http_tick_progress(requests: usize, epoch: Option<usize>) -> R
             .await
     });
     // Observe checkout, not elapsed time: a cache hit cannot satisfy this oracle.
-    tokio::time::timeout(guard, async {
+    tokio::time::timeout(STEP_GUARD, async {
         let mut observe = tokio::time::interval(Duration::from_millis(1));
         while db.preparation_pool_stats_for_tests().checkout_attempts == before.checkout_attempts
             && !tick.is_finished()
@@ -116,7 +145,7 @@ async fn exercise_http_tick_progress(requests: usize, epoch: Option<usize>) -> R
                 .oneshot(Request::builder().uri(uri.as_str()).body(Body::empty())?),
         );
     }
-    tokio::time::timeout(guard, async {
+    tokio::time::timeout(STEP_GUARD, async {
         while let Some(response) = responses.join_next().await {
             let response = response??;
             let status = response.status();
@@ -144,9 +173,9 @@ async fn exercise_http_tick_progress(requests: usize, epoch: Option<usize>) -> R
         release.send(())?;
     }
     for lease in leases {
-        tokio::time::timeout(guard, lease).await???;
+        tokio::time::timeout(STEP_GUARD, lease).await???;
     }
-    assert!(tokio::time::timeout(guard, tick).await???);
+    assert!(tokio::time::timeout(STEP_GUARD, tick).await???);
     let after = db.preparation_pool_stats_for_tests();
     assert_eq!(after.idle_connections, capacity);
     assert_eq!(after.checkout_timeouts, before.checkout_timeouts);
@@ -164,7 +193,7 @@ async fn exercise_http_tick_progress(requests: usize, epoch: Option<usize>) -> R
     drop(refresh);
     drop(run_loop);
     drop(runtime);
-    tokio::time::timeout(guard, host.shutdown()).await??;
+    tokio::time::timeout(STEP_GUARD, host.shutdown()).await??;
     drop(host);
     stage("after_close", requests);
     Ok(())
