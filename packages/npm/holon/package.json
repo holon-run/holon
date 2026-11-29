@@ -1,0 +1,35 @@
+{
+  "name": "@holon-run/holon",
+  "version": "0.63.0",
+  "description": "Holon: a headless, event-driven runtime for long-lived agents (npm meta package; installs the platform binary via optionalDependencies)",
+  "license": "Apache-2.0",
+  "homepage": "https://holon.run",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/holon-run/holon.git",
+    "directory": "packages/npm/holon"
+  },
+  "bugs": {
+    "url": "https://github.com/holon-run/holon/issues"
+  },
+  "bin": {
+    "holon": "bin/holon.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "optionalDependencies": {
+    "@holon-run/holon-darwin-arm64": "0.63.0",
+    "@holon-run/holon-darwin-x64": "0.63.0",
+    "@holon-run/holon-linux-x64-gnu": "0.63.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "holon",
+    "agent",
+    "runtime",
+    "cli"
+  ]
+}

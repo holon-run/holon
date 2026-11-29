@@ -32,6 +32,12 @@ Holon provides two interaction modes: **TUI** (terminal) and **Web GUI** (browse
 brew tap holon-run/tap && brew install holon
 ```
 
+Or install with npm (Node.js 18+):
+
+```bash
+npm i -g @holon-run/holon
+```
+
 Or download binaries from [GitHub Releases](https://github.com/holon-run/holon/releases/latest).
 
 ### 2. Configure a provider
@@ -91,13 +97,27 @@ operator input and do not grant additional permissions.
 
 ## Install
 
-Holon is distributed as prebuilt binaries and container images.
+Holon is distributed as prebuilt binaries, npm packages, and container images.
 
 ```bash
 brew tap holon-run/tap
 brew install holon
 holon --help
 ```
+
+Or install the npm meta package (Node.js 18+):
+
+```bash
+npm i -g @holon-run/holon
+```
+
+npm selects the platform binary package for the current system
+(`@holon-run/holon-darwin-arm64`, `@holon-run/holon-darwin-x64`, or
+`@holon-run/holon-linux-x64-gnu`) through `optionalDependencies`, with no
+install-time scripts or downloads. The launcher passes argv, stdio, exit
+codes, and signals straight to the binary. Upgrade with
+`npm i -g @holon-run/holon@latest`. Linux requires glibc 2.35 or newer;
+musl (Alpine) and linux-arm64 builds are not published yet.
 
 You can also download prebuilt binaries for Linux amd64, macOS amd64, and macOS
 arm64 from [GitHub Releases](https://github.com/holon-run/holon/releases/latest).

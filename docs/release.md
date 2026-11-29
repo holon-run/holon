@@ -164,6 +164,46 @@ The workflow also generates `Formula/holon.rb`. If `HOMEBREW_TAP_TOKEN` is
 configured, it pushes the formula to `holon-run/homebrew-tap`; otherwise the
 formula is available as a workflow artifact.
 
+### npm platform packages
+
+Stable tags also publish the npm distribution channel. The `npm` job in the
+release workflow runs as a sibling of the GitHub Release job (it only needs
+the built release artifacts and the E2E gate), so an npm failure never
+blocks the GitHub Release, Homebrew, or DMG chain, and beta tags never
+publish npm.
+
+The channel is a meta package plus platform binary packages, with no
+install-time scripts and no downloads:
+
+- `@holon-run/holon` — the package users install; `bin/holon.js` resolves
+  the platform package for `process.platform`/`process.arch` and passes
+  argv, stdio, exit codes, and signals through to the real binary.
+- `@holon-run/holon-darwin-arm64`, `@holon-run/holon-darwin-x64`, and
+  `@holon-run/holon-linux-x64-gnu` — platform packages materialized in CI
+  from the release tarball contents (`bin/holon` plus the bundled
+  `agent_templates/github-solver`), so npm installs receive exactly the
+  release-verified bytes.
+
+Package versions are stamped from the tag by
+`packages/npm/scripts/stamp-version.mjs` after the workflow validates the
+tag matches `Cargo.toml`, so npm package versions always equal the runtime
+version and never require per-release manual bumps.
+`packages/npm/scripts/verify-packages.mjs` then fails closed unless the
+package set, scope, optionalDependencies pins, and tarball shapes match the
+allowlist (the meta package stays under 1MB with no binaries).
+
+Publishing uses npm trusted publishing (GitHub Actions OIDC, `id-token:
+write`) with `--provenance` and `--access public`; no npm tokens are stored
+in repository secrets. The job verifies the published version, the `latest`
+dist-tag, and visible provenance attestations afterwards, and skips
+packages already on the registry so re-running a tag stays idempotent.
+
+First-time setup (operator, npmjs.com): own the `@holon-run` scope and add
+a trusted publisher for each of the four package names pointing at
+`holon-run/holon` with workflow `release.yml` and no environment. Until
+that is configured, the first stable tag after this change will fail the
+`npm` job without affecting the other channels.
+
 ## Pre-Tag Checklist
 
 Before pushing the tag, verify:
@@ -178,6 +218,8 @@ Before pushing the tag, verify:
 - the release publishes the signed Android APK and AAB plus the universal
   macOS DMG in addition to the Linux and macOS tarballs
 - `checksums.txt` will be included with the release assets
+- npm packages need no manual bump: the workflow stamps their versions
+  from the tag after validating it against `Cargo.toml`
 - `make docker-smoke` passes against the production Dockerfile
 - the protected `Release E2E` workflow passed for the exact candidate commit
   and intended release tag; a stable promotion may use the beta attestation at

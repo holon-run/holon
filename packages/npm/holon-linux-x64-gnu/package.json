@@ -1,0 +1,24 @@
+{
+  "name": "@holon-run/holon-linux-x64-gnu",
+  "version": "0.63.0",
+  "description": "Holon runtime binary for Linux x64 (glibc, Ubuntu 22.04+)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/holon-run/holon.git",
+    "directory": "packages/npm/holon-linux-x64-gnu"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin",
+    "agent_templates"
+  ]
+}
