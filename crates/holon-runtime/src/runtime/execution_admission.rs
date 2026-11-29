@@ -91,7 +91,7 @@ impl super::RuntimeHandle {
     pub(super) fn track_owned_task(&self, task: tokio::task::JoinHandle<()>) {
         let mut tasks = self.inner.owned_task_handles.lock().unwrap();
         tasks.retain(|task| !task.is_finished());
-        tasks.push(task);
+        tasks.push(super::join_once::JoinOnce::new(task));
     }
     pub(super) async fn admit_control_task_handle_registration(
         &self,
@@ -147,10 +147,8 @@ impl super::RuntimeHandle {
         tasks.extend(std::mem::take(
             &mut *self.inner.owned_task_handles.lock().unwrap(),
         ));
-        while let Some(task) = tasks.last_mut() {
-            let result = task.await;
-            tasks.pop();
-            result?;
+        while let Some(task) = tasks.pop() {
+            task.await?;
         }
         Ok(())
     }

@@ -21,7 +21,7 @@ const MAX_WORKERS: usize = 16;
 #[derive(Default)]
 pub(super) struct TaskStopSupervisor {
     token: CancellationToken,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    handle: Mutex<Option<crate::runtime::join_once::JoinOnce<()>>>,
     sweep: AsyncMutex<()>,
 }
 
@@ -117,22 +117,24 @@ impl RuntimeHost {
             return;
         }
         let host = self.clone();
-        *handle = Some(tokio::spawn(async move {
-            // Startup already completed one bounded pass. Every later pass is
-            // owned independently of a disconnected API caller.
-            loop {
-                tokio::select! {
-                    _ = host.inner.task_stop_supervisor.token.cancelled() => break,
-                    _ = tokio::time::sleep(RETRY_INTERVAL) => {},
+        *handle = Some(crate::runtime::join_once::JoinOnce::new(tokio::spawn(
+            async move {
+                // Startup already completed one bounded pass. Every later pass is
+                // owned independently of a disconnected API caller.
+                loop {
+                    tokio::select! {
+                        _ = host.inner.task_stop_supervisor.token.cancelled() => break,
+                        _ = tokio::time::sleep(RETRY_INTERVAL) => {},
+                    }
+                    if host.inner.runtimes.read().await.phase != HostRuntimePhase::Open {
+                        break;
+                    }
+                    if let Err(error) = host.sweep_pending_task_stops().await {
+                        tracing::warn!(error = %error, "TaskStop supervisor will retry original pending responsibilities");
+                    }
                 }
-                if host.inner.runtimes.read().await.phase != HostRuntimePhase::Open {
-                    break;
-                }
-                if let Err(error) = host.sweep_pending_task_stops().await {
-                    tracing::warn!(error = %error, "TaskStop supervisor will retry original pending responsibilities");
-                }
-            }
-        }));
+            },
+        )));
     }
 
     pub(super) fn stop_task_stop_supervisor_discovery(&self) {

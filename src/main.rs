@@ -1446,6 +1446,10 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
         .with_context(|| format!("failed to create {}", config.agent_root_dir().display()))?;
     std::fs::create_dir_all(config.run_dir())
         .with_context(|| format!("failed to create {}", config.run_dir().display()))?;
+    // Install before any runtime work: a worker-thread panic tears the tokio
+    // runtime down and the process exits (#4697); the hook is the only place
+    // left to capture a backtrace synchronously.
+    holon::diagnostics::install_panic_report_hook(config.panic_report_dir());
     println!(
         "{}",
         apply_nofile_limit_policy(DEFAULT_NOFILE_TARGET).startup_summary()

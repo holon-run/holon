@@ -4,7 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{runtime::Handle, task::JoinHandle};
+use crate::runtime::join_once::JoinOnce;
+use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use super::{is_listed, AgentListProjectionSource, MutationOwnerSlot, PreparedAgentList};
@@ -19,7 +20,7 @@ type Pending = BTreeMap<(String, u64), Weak<MutationOwnerSlot>>;
 #[derive(Debug, Default)]
 struct RepairQueue {
     pending: Pending,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinOnce<()>>,
 }
 
 /// A Host owns one worker while there are list publications to repair.
@@ -77,10 +78,10 @@ impl AgentListPublisher {
             return;
         }
         if let Ok(runtime) = Handle::try_current() {
-            queue.worker = Some(runtime.spawn(Self::repair_agent_lists(
+            queue.worker = Some(JoinOnce::new(runtime.spawn(Self::repair_agent_lists(
                 Arc::downgrade(self),
                 self.closing.clone(),
-            )));
+            ))));
         }
     }
 

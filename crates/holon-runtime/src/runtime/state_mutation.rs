@@ -3502,14 +3502,13 @@ impl RuntimeHandle {
                         .lock()
                         .expect("owned tasks poisoned"),
                 ));
-                let Some(task) = draining.last_mut() else {
+                let Some(task) = draining.pop() else {
                     break;
                 };
                 // These are cancellable sleep/discovery observers. Resource-owning
                 // Task/Command/Timer monitors are joined by the registry above.
                 task.abort();
                 let result = task.await;
-                draining.pop();
                 if let Err(error) = result {
                     if !error.is_cancelled() {
                         return Err(error.into());

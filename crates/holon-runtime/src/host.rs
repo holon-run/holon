@@ -2528,25 +2528,29 @@ impl RuntimeHost {
                 };
                 let needs_self_heal = self_heal_agent_ids.contains(agent_id);
                 let self_heal_agent_id = agent_id.clone();
-                let mut refresh_task = tokio::task::spawn_blocking(move || {
-                    if needs_self_heal {
-                        // Make the rebuild durable: the pending intent row
-                        // survives daemon restarts and keeps the agent in the
-                        // pending enumeration until the rebuild lands.
-                        if let Err(error) =
-                            crate::memory::request_memory_index_rebuild(&storage, None, "self_heal")
-                        {
-                            tracing::warn!(
-                                agent_id = %self_heal_agent_id,
-                                error = %error,
-                                "daemon memory indexer: failed to enqueue self-heal rebuild intent"
-                            );
-                            // Keep refreshing: the outbox/pending drain still
-                            // applies, and discovery retries the intent.
+                let mut refresh_task = crate::runtime::join_once::JoinOnce::new(
+                    tokio::task::spawn_blocking(move || {
+                        if needs_self_heal {
+                            // Make the rebuild durable: the pending intent row
+                            // survives daemon restarts and keeps the agent in the
+                            // pending enumeration until the rebuild lands.
+                            if let Err(error) = crate::memory::request_memory_index_rebuild(
+                                &storage,
+                                None,
+                                "self_heal",
+                            ) {
+                                tracing::warn!(
+                                    agent_id = %self_heal_agent_id,
+                                    error = %error,
+                                    "daemon memory indexer: failed to enqueue self-heal rebuild intent"
+                                );
+                                // Keep refreshing: the outbox/pending drain still
+                                // applies, and discovery retries the intent.
+                            }
                         }
-                    }
-                    refresh_memory_index_bounded(&storage, None, Self::DAEMON_INDEXER_BATCH)
-                });
+                        refresh_memory_index_bounded(&storage, None, Self::DAEMON_INDEXER_BATCH)
+                    }),
+                );
                 let watchdog = tokio::time::sleep(Self::MEMORY_INDEXER_AGENT_WATCHDOG);
                 tokio::pin!(watchdog);
                 let result = tokio::select! {
