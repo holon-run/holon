@@ -25,13 +25,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import run.holon.android.sdk.AgentSummary
 import run.holon.android.sdk.HolonModelCatalog
 import run.holon.android.sdk.HolonBrief
 import run.holon.android.sdk.HolonBriefReadState
 import run.holon.android.sdk.HolonConversationActivity
-import run.holon.android.sdk.HolonConversationDetail
 import run.holon.android.sdk.HolonConversationSnapshot
 import run.holon.android.sdk.HolonConversationTurn
 import run.holon.android.sdk.HolonContentReportCategory
@@ -130,7 +131,22 @@ internal class HolonViewModel(
     private val eventStreamIo = Dispatchers.IO.limitedParallelism(2)
     @Volatile private var liveEventLogEpoch: String? = null
     private var liveRosterRefreshJob: Job? = null
-    private var detailRefreshJob: Job? = null
+    private var activityOpenGeneration = 0L
+    private var olderActivitiesJob: Job? = null
+    private var activityRepairJob: Job? = null
+    // A new tail must not invalidate a manual page in flight. Background repair does not hold this lock.
+    private val activityPageMutex = Mutex()
+    private val detailRefresh = TurnDetailRefresh(viewModelScope)
+
+    /** Supersedes paged windows and in-flight page reads whenever the open turn changes. */
+    private fun resetActivityDetail() {
+        activityOpenGeneration++
+        olderActivitiesJob?.cancel()
+        olderActivitiesJob = null
+        activityRepairJob?.cancel()
+        activityRepairJob = null
+        detailRefresh.cancel()
+    }
     private var sourceInspectionJob: Job? = null
     private var sourceRequestId = 0L
     private var workspaceBrowseJob: Job? = null
@@ -1010,7 +1026,7 @@ internal class HolonViewModel(
         mutableState.update { it.copy(operatorPreviews = emptyMap(), tasks = emptyList(), selectedTask = null, taskOutput = null, tasksError = null) }
         briefLoader.reset()
         briefScope = null
-        detailRefreshJob?.cancel()
+        resetActivityDetail()
         readingCache.clear()
         artifactJob?.cancel()
         stopConversationStream()
@@ -1048,7 +1064,7 @@ internal class HolonViewModel(
             artifactJob?.cancel()
             briefLoader.reset()
             briefScope = null
-            detailRefreshJob?.cancel()
+            resetActivityDetail()
         }
         conversationJob?.cancel()
         stopConversationStream()
@@ -1179,7 +1195,7 @@ internal class HolonViewModel(
         briefLoader.reset()
         briefScope = null
         conversationJob?.cancel()
-        detailRefreshJob?.cancel()
+        resetActivityDetail()
         taskRefreshJob?.cancel()
         stopConversationStream()
         mutableState.update {
@@ -1624,6 +1640,7 @@ internal class HolonViewModel(
 
     fun selectAgentSection(section: AgentSection) {
         if (artifactJob?.isActive == true) clearPreparedArtifact()
+        resetActivityDetail()
         mutableState.update {
             it.copy(
                 agentSection = section,
@@ -1718,6 +1735,7 @@ internal class HolonViewModel(
 
     fun openTurn(turn: HolonConversationTurn) {
         val agent = state.value.selectedAgent ?: return
+        resetActivityDetail()
         mutableState.update {
             it.copy(
                 selectedTurn = turn,
@@ -1731,7 +1749,7 @@ internal class HolonViewModel(
                 error = null,
             )
         }
-        scheduleTurnDetailRefresh(agent, turn.id, delayMillis = 0)
+        scheduleTurnDetailRefresh(agent, turn.id, immediate = true)
     }
 
     fun setTurnFullScreen(fullScreen: Boolean) = mutableState.update { it.copy(fullScreenTurn = fullScreen) }
@@ -1777,22 +1795,48 @@ internal class HolonViewModel(
         val agent = current.selectedAgent ?: return
         val turnId = current.selectedTurn?.id ?: return
         val detail = current.conversationDetail ?: return
-        val before = detail.nextBeforeCursor ?: return
-        if (!detail.hasMore || current.olderActivitiesBusy) return
+        if (!detail.hasMore || detail.nextBeforeCursor == null || current.olderActivitiesBusy) return
+        val generation = activityOpenGeneration
+        val expectedScope = current.session?.scopeKey
+        activityRepairJob?.cancel()
+        activityRepairJob = null
+        olderActivitiesJob?.cancel()
         mutableState.update { it.copy(olderActivitiesBusy = true, error = null) }
-        viewModelScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId, before) }
-            }.onSuccess { page ->
-                if (state.value.selectedAgent?.id == agent.id && state.value.selectedTurn?.id == turnId) {
-                    if (state.value.conversationDetail?.eventLogEpoch != page.eventLogEpoch) {
+        fun isCurrentPage(): Boolean =
+            activityOpenGeneration == generation &&
+                state.value.session?.scopeKey == expectedScope &&
+                state.value.selectedAgent?.id == agent.id &&
+                state.value.selectedTurn?.id == turnId
+        olderActivitiesJob = viewModelScope.launch {
+            activityPageMutex.withLock {
+                if (!isCurrentPage()) return@withLock
+                val activeDetail = state.value.conversationDetail
+                val before = activeDetail?.takeIf { it.hasMore }?.nextBeforeCursor
+                if (before == null) {
+                    mutableState.update { it.copy(olderActivitiesBusy = false) }
+                    return@withLock
+                }
+                runCatching {
+                    withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId, before) }
+                }.onSuccess { page ->
+                    if (!isCurrentPage()) return@onSuccess
+                    if (activeDetail?.eventLogEpoch != page.eventLogEpoch) {
                         mutableState.update { it.copy(olderActivitiesBusy = false, error = "执行记录已重置，请重新打开本轮过程") }
                         return@onSuccess
                     }
                     mutableState.update {
                         val latest = it.conversationDetail ?: return@update it.copy(olderActivitiesBusy = false)
-                        val latestIds = latest.activities.mapTo(mutableSetOf(), HolonConversationActivity::id)
-                        val activities = page.activities.filterNot { activity -> activity.id in latestIds } + latest.activities
+                        val repair = it.activityPageRepair
+                        if (repair != null) {
+                            val advanced = repair.append(before, page)
+                                ?: return@update it.copy(olderActivitiesBusy = false)
+                            return@update it.copy(
+                                conversationDetail = advanced.display(),
+                                activityPageRepair = advanced.takeUnless { it.covered },
+                                olderActivitiesBusy = false,
+                            )
+                        }
+                        val activities = mergeModelActivityPage(page.activities, latest.activities, keepOlder = true)
                         it.copy(
                             conversationDetail = latest.copy(
                                 activities = activities,
@@ -1805,16 +1849,18 @@ internal class HolonViewModel(
                             olderActivitiesLoaded = true,
                         )
                     }
+                    startActivityPageRepair(agent, turnId, expectedScope, generation)
+                }.onFailure { error ->
+                    if (error is CancellationException || !isCurrentPage()) return@onFailure
+                    mutableState.update { it.copy(olderActivitiesBusy = false) }
+                    handleRuntimeFailure(error)
                 }
-            }.onFailure { error ->
-                mutableState.update { it.copy(olderActivitiesBusy = false) }
-                handleRuntimeFailure(error)
             }
         }
     }
 
     fun closeTurn() {
-        detailRefreshJob?.cancel()
+        resetActivityDetail()
         mutableState.update {
             it.copy(
                 selectedTurn = null,
@@ -2399,6 +2445,10 @@ internal class HolonViewModel(
             snapshot = { fresh -> withContext(Dispatchers.IO) { repository.conversation(agent, freshWindow = fresh) } },
             cursorOf = { it.snapshot.snapshotCursor },
             onSnapshot = { bundle, fresh, live ->
+                val previousSnapshot = state.value.conversation
+                if (fresh || previousSnapshot?.eventLogEpoch != bundle.snapshot.eventLogEpoch ||
+                    previousSnapshot?.runtimeId != bundle.snapshot.runtimeId
+                ) resetActivityDetail()
                 mutableState.update {
                     val keepHistory = !fresh && it.conversation?.eventLogEpoch == bundle.snapshot.eventLogEpoch &&
                         it.conversation?.runtimeId == bundle.snapshot.runtimeId
@@ -2412,6 +2462,7 @@ internal class HolonViewModel(
                         selectedTurn = selectedTurnId?.let { id -> bundle.snapshot.turns.firstOrNull { turn -> turn.id == id } }
                             ?: it.selectedTurn.takeIf { keepHistory },
                         conversationDetail = it.conversationDetail.takeIf { keepHistory },
+                        olderActivitiesBusy = keepHistory && it.olderActivitiesBusy,
                         olderActivitiesLoaded = keepHistory && it.olderActivitiesLoaded,
                         outbox = bundle.outbox,
                         conversationLastSyncedAt = System.currentTimeMillis(),
@@ -2449,41 +2500,86 @@ internal class HolonViewModel(
     private fun scheduleTurnDetailRefresh(
         agent: AgentSummary,
         turnId: String,
-        delayMillis: Long = 180,
+        immediate: Boolean = false,
     ) {
         val expectedScope = state.value.session?.scopeKey
-        detailRefreshJob?.cancel()
-        detailRefreshJob =
-            viewModelScope.launch {
-                if (delayMillis > 0) delay(delayMillis)
-                runCatching {
-                    withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId) }
-                }.onSuccess { detail ->
-                    if (state.value.session?.scopeKey == expectedScope && state.value.selectedAgent?.id == agent.id && state.value.selectedTurn?.id == turnId) {
-                        mutableState.update {
-                            val previous = it.conversationDetail
-                            val keepOlder = it.olderActivitiesLoaded && previous?.eventLogEpoch == detail.eventLogEpoch
-                            val merged = if (keepOlder && previous != null) {
-                                val latestIds = detail.activities.mapTo(mutableSetOf(), HolonConversationActivity::id)
-                                detail.copy(
-                                    activities = previous.activities.filterNot { activity -> activity.id in latestIds } + detail.activities,
-                                    hasMore = previous.hasMore,
-                                    nextBeforeCursor = previous.nextBeforeCursor,
-                                )
-                            } else detail
-                            it.copy(
-                                conversationDetail = merged,
-                                olderActivitiesLoaded = keepOlder,
-                                detailBusy = false,
-                            )
-                        }
-                    }
-                }.onFailure { error ->
-                    if (error !is CancellationException && state.value.session?.scopeKey == expectedScope && state.value.selectedAgent?.id == agent.id && state.value.selectedTurn?.id == turnId) {
-                        mutableState.update { it.copy(detailBusy = false, error = humanError(error)) }
-                    }
+        val generation = activityOpenGeneration
+        detailRefresh.request(immediate) {
+            refreshTurnDetail(agent, turnId, expectedScope, generation)
+        }
+    }
+
+    private fun isOpenActivityDetail(agentId: String, turnId: String, scope: String?, generation: Long): Boolean =
+        activityOpenGeneration == generation &&
+            state.value.session?.scopeKey == scope &&
+            state.value.selectedAgent?.id == agentId && state.value.selectedTurn?.id == turnId
+
+    private suspend fun refreshTurnDetail(agent: AgentSummary, turnId: String, expectedScope: String?, generation: Long) {
+        fun isStillOpen() = isOpenActivityDetail(agent.id, turnId, expectedScope, generation)
+        if (!isStillOpen()) return
+        runCatching {
+            withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId) }
+        }.onSuccess { detail ->
+            activityPageMutex.withLock {
+                if (!isStillOpen()) return@withLock
+                val current = state.value
+                val previous = current.conversationDetail?.takeIf { it.eventLogEpoch == detail.eventLogEpoch }
+                val loaded = current.olderActivitiesLoaded && previous != null && detail.coverageKind == "complete"
+                val displayed = previous?.activities.orEmpty()
+                val tailIds = detail.activities.mapTo(hashSetOf(), HolonConversationActivity::id)
+                val pendingRepair = current.activityPageRepair
+                val repair = if (loaded && pendingRepair?.cursor != null) {
+                    pendingRepair.updateTail(detail)
+                } else if (loaded && (!detail.hasMore || needsOlderActivityRefresh(displayed, tailIds) ||
+                        (detail.hasMore && displayed.isNotEmpty() && displayed.none { it.id in tailIds }))) {
+                    ActivityPageRepair(detail, displayed)
+                } else null
+                if (current.olderActivitiesLoaded && !loaded) {
+                    olderActivitiesJob?.cancel()
+                    olderActivitiesJob = null
                 }
+                mutableState.update {
+                    it.copy(
+                        conversationDetail = repair?.display() ?: detail.copy(
+                            activities = mergeModelActivityPage(displayed, detail.activities, loaded),
+                            hasMore = if (loaded && previous != null) previous.hasMore else detail.hasMore,
+                            nextBeforeCursor = if (loaded && previous != null) previous.nextBeforeCursor else detail.nextBeforeCursor,
+                        ),
+                        activityPageRepair = repair?.takeUnless { it.covered },
+                        olderActivitiesLoaded = loaded,
+                        olderActivitiesBusy = it.olderActivitiesBusy && (loaded || !current.olderActivitiesLoaded),
+                        detailBusy = false,
+                    )
+                }
+                startActivityPageRepair(agent, turnId, expectedScope, generation)
             }
+        }.onFailure { error ->
+            if (error !is CancellationException && isStillOpen()) {
+                mutableState.update { it.copy(detailBusy = false, error = humanError(error)) }
+            }
+        }
+    }
+
+    /** Publish incremental pages off the manual paging lock; the next checkpoint or manual tap can retry. */
+    private fun startActivityPageRepair(agent: AgentSummary, turnId: String, scope: String?, generation: Long) {
+        if (activityRepairJob?.isActive == true || state.value.olderActivitiesBusy ||
+            state.value.activityPageRepair?.cursor == null) return
+        activityRepairJob = viewModelScope.launch {
+            repairActivityPages(
+                current = {
+                    state.value.activityPageRepair.takeIf {
+                        isOpenActivityDetail(agent.id, turnId, scope, generation) && !state.value.olderActivitiesBusy
+                    }
+                },
+                load = { before -> withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId, before) } },
+                publish = { updated ->
+                    mutableState.update { it.copy(
+                        conversationDetail = updated.display(),
+                        activityPageRepair = updated.takeUnless { it.covered },
+                    ) }
+                },
+            )
+        }
     }
 
     private fun stopConversationStream() {

@@ -27,10 +27,122 @@ struct ReadingActivity: Identifiable, Equatable, Sendable {
     }
 }
 
+enum ModelActivityPresentation: Equatable {
+    enum RequestStatus: String, Equatable {
+        case inFlight = "in_flight"
+        case succeeded, failed, aborted, unfinished, unknown
+    }
+
+    case request(route: String?, status: RequestStatus, durationMS: Int64?, reasonKey: String?)
+    case routeSwitch(from: String?, to: String?, reasonKey: String?)
+
+    init?(_ activity: ReadingActivity, turnIsTerminal: Bool) {
+        let raw = activity.raw
+        switch activity.kind {
+        case "model_request":
+            let reported = raw["status"]?.readingString.flatMap(RequestStatus.init(rawValue:)) ?? .unknown
+            let status: RequestStatus = reported == .inFlight && turnIsTerminal ? .unfinished : reported
+            let duration: Int64? = switch status {
+            case .succeeded, .failed, .aborted: raw["duration_ms"]?.readingInteger.flatMap { $0 >= 0 ? $0 : nil }
+            default: nil
+            }
+            self = .request(
+                route: Self.route(raw, provider: "provider", model: "model_ref"),
+                status: status,
+                durationMS: duration,
+                reasonKey: status == .failed ? Self.failureReason(raw["failure_kind"]?.readingString) : nil
+            )
+        case "model_switch":
+            self = .routeSwitch(
+                from: Self.route(raw, provider: "from_provider", model: "from_model_ref"),
+                to: Self.route(raw, provider: "to_provider", model: "to_model_ref"),
+                reasonKey: Self.switchReason(raw["reason_category"]?.readingString)
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func route(_ raw: JSONValue, provider: String, model: String) -> String? {
+        let provider = routePart(raw[provider]?.readingString)
+        let model = routePart(raw[model]?.readingString)
+        guard let model else { return provider }
+        guard let provider, !model.hasPrefix(provider + "@"), !model.hasPrefix(provider + "/") else { return model }
+        return "\(provider) / \(model)"
+    }
+
+    private static func routePart(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty,
+              value.utf8.count <= 512,
+              value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }
+        return value
+    }
+
+    private static func failureReason(_ kind: String?) -> String? {
+        switch kind {
+        case "timeout": "reading.modelReason.timeout"
+        case "rate_limited": "reading.modelReason.rateLimited"
+        case "payment_required": "reading.modelReason.quota"
+        case "auth_error": "reading.modelReason.auth"
+        case "connection", "credential_refresh_busy", "server_error", "unsupported_transport":
+            "reading.modelReason.unavailable"
+        case "empty_response", "invalid_response", "contract_error": "reading.modelReason.invalidResponse"
+        default: nil
+        }
+    }
+
+    private static func switchReason(_ kind: String?) -> String? {
+        switch kind {
+        case "timeout": "reading.modelReason.timeout"
+        case "rate_limited": "reading.modelReason.rateLimited"
+        case "quota": "reading.modelReason.quota"
+        case "auth": "reading.modelReason.auth"
+        case "unavailable": "reading.modelReason.unavailable"
+        default: nil
+        }
+    }
+}
+
 enum ActivityPresentation {
     static func items(_ page: JSONValue?) -> [ReadingActivity] {
         guard case .array(let values) = page?["activities"] else { return [] }
         return values.compactMap { try? ReadingActivity($0) }
+    }
+
+    /// Update a complete visible active page at a stream checkpoint. Partial,
+    /// paged, and terminal detail still use the existing invalidation path.
+    static func applyingLiveUpserts(
+        _ upserts: [JSONValue], to page: JSONValue, turn: JSONValue, detailRevision: Int64
+    ) -> JSONValue? {
+        guard turn["execution"]?["kind"] == .string("active"),
+              turn["detail_coverage"]?["kind"] == .string("complete"),
+              page["has_more"] == .bool(false), page["client_window_trimmed"] != .bool(true),
+              page["coverage"]?["kind"] == .string("complete"),
+              let cachedRevision = page["detail_revision"]?.readingInteger, detailRevision > cachedRevision,
+              case .object(var fields) = page, !upserts.isEmpty, upserts.count <= 60,
+              let changed = try? upserts.map(ReadingActivity.init) else { return nil }
+        // A missing cached row could mean retention or a partial projection.
+        // Don't advance the page revision without the authoritative detail read.
+        let cached = items(page)
+        let incomingIDs = Set(changed.map(\.id))
+        guard cached.allSatisfy({ incomingIDs.contains($0.id) }) else { return nil }
+        var records: [String: ReadingActivity] = [:]
+        for item in cached + changed {
+            if let old = records[item.id] {
+                guard item.kind == old.kind, item.sequence == old.sequence,
+                      item.revision != old.revision || item == old else { return nil }
+                if item.revision <= old.revision { continue }
+            }
+            records[item.id] = item
+        }
+        guard records.count <= 60 else { return nil }
+        let sorted = records.values.sorted { $0.sequence == $1.sequence ? $0.id < $1.id : $0.sequence < $1.sequence }
+        fields["activities"] = .array(sorted.map(\.raw))
+        fields["turn"] = turn
+        fields["detail_revision"] = .integer(detailRevision)
+        let updated = JSONValue.object(fields)
+        guard let size = try? JSONEncoder().encode(updated).count, size <= 4_194_304 else { return nil }
+        return updated
     }
 
     static func validate(_ page: JSONValue, snapshot: HolonConversationSnapshot, turnID: String) throws {

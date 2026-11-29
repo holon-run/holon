@@ -4,6 +4,7 @@ import Foundation
 public struct HolonConversationCommit: Sendable {
     public let snapshot: HolonConversationSnapshot
     public let detailInvalidations: [String: Int64]
+    public let activityUpserts: [String: [JSONValue]]
 }
 
 /// Value semantics keep visible state and revision tombstones atomic at checkpoints.
@@ -70,6 +71,7 @@ public struct HolonConversationReducer: Sendable {
             guard end > through else { return nil }
             var turns = snapshot.raw["turns"]!.conversationArray
             var invalidations: [String: Int64] = [:]
+            var activityUpserts: [String: [JSONValue]] = [:]
             var pending: [String: JSONValue] = [:]
             for input in snapshot.raw["pending_inputs"]!.conversationArray {
                 guard let id = input["message_id"]?.conversationString else { throw HolonConversationError.malformedProtocol }
@@ -80,6 +82,10 @@ public struct HolonConversationReducer: Sendable {
                 case "turn_summary_upsert":
                     guard let turn = change["turn"] else { throw HolonConversationError.malformedProtocol }
                     turns = try conversationTurns(turns + [turn])
+                case "activity_upsert":
+                    if let id = change["turn_id"]?.conversationString, !id.isEmpty, let activity = change["activity"] {
+                        activityUpserts[id, default: []].append(activity)
+                    }
                 case "detail_invalidated":
                     guard let id = change["turn_id"]?.conversationString, !id.isEmpty,
                           let revision = change["detail_revision"]?.conversationInt, revision >= 0 else {
@@ -100,7 +106,7 @@ public struct HolonConversationReducer: Sendable {
                         if revision == previous && pending[id] != input { throw HolonConversationError.malformedProtocol }
                         pending[id] = input
                     } else { pending.removeValue(forKey: id); removed[id] = revision }
-                default: break // Activity frames do not change summaries.
+                default: break
                 }
             }
             for turn in turns {
@@ -121,7 +127,11 @@ public struct HolonConversationReducer: Sendable {
             fields["snapshot_cursor"] = .string(cursor)
             fields["snapshot_through_seq"] = .integer(end)
             snapshot = try HolonConversationSnapshot(raw: .object(fields)); through = end
-            return HolonConversationCommit(snapshot: snapshot, detailInvalidations: invalidations)
+            return HolonConversationCommit(
+                snapshot: snapshot,
+                detailInvalidations: invalidations,
+                activityUpserts: activityUpserts
+            )
         case "reset_required": throw HolonConversationError.bootstrapRequired
         case "operator_upsert", "operator_remove", "turn_summary_upsert", "activity_upsert", "detail_invalidated":
             guard batch != nil else { throw HolonConversationError.malformedProtocol }

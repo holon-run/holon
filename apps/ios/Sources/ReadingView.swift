@@ -752,6 +752,16 @@ private struct ReadingTurnView: View {
         turn.raw["brief_ids"].viewArray.compactMap(\.viewString)
     }
 
+    private var turnActivities: TurnActivityView {
+        TurnActivityView(
+            turnID: turn.id,
+            reader: reader,
+            turnIsTerminal: turn.raw["execution"]?["kind"] == .string("terminal"),
+            inputs: turn.raw["inputs"].viewArray,
+            fallbackTime: turn.raw["started_at"].viewString
+        )
+    }
+
     private var isCompactBackgroundTurn: Bool {
         !showActivities
             && ReadingPresentation.turnStatus(turn.raw) == nil
@@ -799,7 +809,7 @@ private struct ReadingTurnView: View {
                 Button("reading.fullProcess", systemImage: "arrow.up.left.and.arrow.down.right") { fullActivities = true }
                     .font(.caption).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .accessibilityIdentifier("activities.full." + turn.id)
-                TurnActivityView(turnID: turn.id, reader: reader, inputs: turn.raw["inputs"].viewArray, fallbackTime: turn.raw["started_at"].viewString)
+                turnActivities
             } label: {
                 Group {
                     if let result = TaskResultInput.header(turn.raw["inputs"].viewArray) { TaskResultLabel(result: result, showReason: true) }
@@ -813,7 +823,7 @@ private struct ReadingTurnView: View {
             }
             .sheet(isPresented: $fullActivities) {
                 NavigationStack {
-                    ScrollView { TurnActivityView(turnID: turn.id, reader: reader, inputs: turn.raw["inputs"].viewArray, fallbackTime: turn.raw["started_at"].viewString).padding() }
+                    ScrollView { turnActivities.padding() }
                         .environment(\.holonOpenTask, { taskID in fullActivities = false; openTask?(taskID) })
                         .accessibilityIdentifier("activities.fullReader")
                         .task(id: reader.activityReadKey) {

@@ -828,6 +828,7 @@ internal fun InlineTurnProcess(turn: HolonConversationTurn, state: HolonUiState,
                     val open = state.selectedActivity?.id == activity.id
                     ActivityRow(activity = activity, expanded = open, detail = state.selectedToolExecution.takeIf { open },
                         loading = open && state.detailBusy,
+                        turnEnded = turn.hasModelRequestTurnEnd,
                         onReport = contentReportAction(activity, state.selectedAgent?.id, turn.id, viewModel::beginContentReport),
                         onOpen = { onInteraction(); if (open) viewModel.closeActivity() else viewModel.inspectActivity(activity) })
                 }
@@ -958,6 +959,13 @@ internal fun TurnDetailScreen(state: HolonUiState, viewModel: ConversationAction
                 item(key = "input:${input.messageId}") { TaskResultProcessRow(input, input.createdAt ?: turn.startedAt) { task -> viewModel.openTask(task); viewModel.loadTaskOutput() } }
             }
             detail?.let {
+                if (state.activityPageRepair != null) item(key = "activity-page-gap") {
+                    Text(
+                        ui("当前与较早过程之间可能还有未加载的记录。"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 if (detail.hasMore) item(key = "load-older-activities") {
                     TextButton(onClick = viewModel::loadOlderActivities, enabled = !state.olderActivitiesBusy && detail.nextBeforeCursor != null) {
                         if (state.olderActivitiesBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -994,6 +1002,7 @@ internal fun TurnDetailScreen(state: HolonUiState, viewModel: ConversationAction
                         expanded = expanded,
                         detail = state.selectedToolExecution.takeIf { expanded },
                         loading = expanded && state.detailBusy,
+                        turnEnded = turn.hasModelRequestTurnEnd,
                         onReport = contentReportAction(activity, state.selectedAgent?.id, turn.id, viewModel::beginContentReport),
                         onOpen = {
                             if (expanded) viewModel.closeActivity() else viewModel.inspectActivity(activity)
@@ -1036,14 +1045,50 @@ internal fun detailCoverageMessage(kind: String, reason: String?): String {
 }
 
 @Composable
+private fun ModelActivityContent(activity: ModelActivityPresentation) {
+    val title = when (activity) {
+        is ModelActivityPresentation.Request -> ui("模型请求")
+        is ModelActivityPresentation.Switch -> ui("模型已切换")
+    }
+    Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val metadata = when (activity) {
+        is ModelActivityPresentation.Request -> {
+            activity.route?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            CompactStatus(ui(activity.status.label), activity.status.tone)
+            listOfNotNull(
+                activity.durationMillis?.let { modelDurationText(it, ui("毫秒"), ui("秒")) },
+                activity.failureLabel?.let(::ui),
+            )
+        }
+        is ModelActivityPresentation.Switch -> {
+            if (activity.fromRoute != null || activity.toRoute != null) {
+                val from = activity.fromRoute ?: ui("模型未知")
+                val to = activity.toRoute ?: ui("模型未知")
+                Text("$from → $to", style = MaterialTheme.typography.bodyMedium)
+            }
+            listOfNotNull(activity.reasonLabel?.let(::ui))
+        }
+    }
+    if (metadata.isNotEmpty()) {
+        Text(
+            metadata.joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
 internal fun ActivityRow(
     activity: HolonConversationActivity,
     expanded: Boolean = false,
     detail: run.holon.android.sdk.HolonToolExecutionSnapshot? = null,
     loading: Boolean = false,
+    turnEnded: Boolean = false,
     onReport: (() -> Unit)? = null,
     onOpen: () -> Unit,
 ) {
+    val modelActivity = modelActivityPresentation(activity, turnEnded)
     val isTool = activity.kind == "tool"
     if (isTool && !expanded) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClick = onOpen).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1063,6 +1108,10 @@ internal fun ActivityRow(
             Box(Modifier.width(1.dp).weight(1f).background(MaterialTheme.colorScheme.outlineVariant))
         }
         Column(Modifier.weight(1f).padding(bottom = 13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (modelActivity != null) {
+                ModelActivityContent(modelActivity)
+                return@Column
+            }
             Row(
                 modifier = if (isTool) Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(vertical = 2.dp) else Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,

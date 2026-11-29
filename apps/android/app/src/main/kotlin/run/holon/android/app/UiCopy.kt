@@ -332,6 +332,7 @@ internal object UiCopy {
         加载更多工作记录|Load more work items
         加载更早记录|Load earlier history
         加载更早过程|Load earlier activity
+        当前与较早过程之间可能还有未加载的记录。|Some activity between the newest and earlier records may not be loaded yet.
         协议|Protocol
         协议：holon-control/1|Protocol: holon-control/1
         原始记录|Raw record
@@ -372,6 +373,28 @@ internal object UiCopy {
         工作记录|Work items
         工作详情|Work item details
         工具调用|Tool calls
+        模型请求|Model request
+        模型已切换|Model switched
+        模型未知|Unknown model
+        正在请求|In progress
+        成功|Succeeded
+        已取消|Canceled
+        未记录结束状态|No completion recorded
+        状态未知|Status unavailable
+        请求超时|Timeout
+        连接问题|Connection issue
+        凭据正在刷新|Credential refresh in progress
+        请求频率受限|Rate limited
+        额度或付款限制|Quota or payment limit
+        服务提供方错误|Provider error
+        提供方返回空响应|Empty provider response
+        身份验证问题|Authentication issue
+        接口契约不匹配|API contract mismatch
+        提供方响应无效|Invalid provider response
+        不支持的传输方式|Unsupported transport
+        服务提供方不可用|Provider unavailable
+        毫秒|ms
+        秒|s
         已完成|Completed
         已排队|Queued
         已接收|Received

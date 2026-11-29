@@ -27,6 +27,7 @@ extension EnvironmentValues {
 struct TurnActivityView: View {
     let turnID: String
     @Bindable var reader: ReadingCoordinator
+    let turnIsTerminal: Bool
     var inputs: [JSONValue] = []
     var fallbackTime: String? = nil
 
@@ -48,7 +49,8 @@ struct TurnActivityView: View {
             ForEach(ReadingProcessEntry.items(inputs: inputs, activities: ActivityPresentation.items(page))) { entry in
                 switch entry {
                 case .task(let result): TaskResultRowView(result: result, agentID: reader.selectedAgentID, fallbackTime: fallbackTime)
-                case .activity(let activity): ActivityRowView(activity: activity, turnID: turnID, reader: reader)
+                case .activity(let activity):
+                    ActivityRowView(activity: activity, turnID: turnID, reader: reader, turnIsTerminal: turnIsTerminal)
                 }
             }
             if reader.loadingActivities.contains(turnID) { ProgressView() }
@@ -66,6 +68,7 @@ private struct ActivityRowView: View {
     let activity: ReadingActivity
     let turnID: String
     @Bindable var reader: ReadingCoordinator
+    let turnIsTerminal: Bool
     @Environment(\.holonOpenReference) private var openReference
     @State private var expanded = false
 
@@ -73,7 +76,9 @@ private struct ActivityRowView: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: symbol).font(.caption).foregroundStyle(.secondary).frame(width: 16)
             VStack(alignment: .leading, spacing: 8) {
-                if activity.kind == "assistant" {
+                if let model = ModelActivityPresentation(activity, turnIsTerminal: turnIsTerminal) {
+                    ModelActivityContent(model: model)
+                } else if activity.kind == "assistant" {
                     Text("Assistant").font(.caption).foregroundStyle(.secondary)
                     let detail = reader.activityDetails[activity.id]
                     let text = expanded && detail != nil ? ActivityPresentation.assistantText(detail?["data"] ?? .null) :
@@ -137,7 +142,47 @@ private struct ActivityRowView: View {
         case "tool": "wrench.and.screwdriver"
         case "assistant": "text.bubble"
         case "error": "exclamationmark.circle"
+        case "model_request": "cpu"
+        case "model_switch": "arrow.left.arrow.right"
         default: "clock"
         }
+    }
+}
+
+private struct ModelActivityContent: View {
+    let model: ModelActivityPresentation
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            switch model {
+            case let .request(route, status, durationMS, reasonKey):
+                Text("reading.modelRequest").font(.caption).foregroundStyle(.secondary)
+                if let route { Text(verbatim: route) }
+                let statusText = Text(LocalizedStringKey("reading.modelStatus." + status.rawValue))
+                let result = if let durationMS {
+                    Text("reading.modelMeta \(statusText) \(durationText(durationMS))")
+                } else { statusText }
+                if let reasonKey {
+                    Text("reading.modelMeta \(result) \(Text(LocalizedStringKey(reasonKey)))")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    result.font(.caption).foregroundStyle(.secondary)
+                }
+            case let .routeSwitch(from, to, reasonKey):
+                Text("reading.modelSwitch").font(.caption).foregroundStyle(.secondary)
+                if from != nil || to != nil {
+                    let source = from.map { Text(verbatim: $0) } ?? Text("reading.modelRouteUnknown")
+                    let target = to.map { Text(verbatim: $0) } ?? Text("reading.modelRouteUnknown")
+                    Text("reading.modelRoute \(source) \(target)")
+                }
+                if let reasonKey { Text(LocalizedStringKey(reasonKey)).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func durationText(_ milliseconds: Int64) -> Text {
+        if milliseconds < 1000 { return Text("reading.duration \(milliseconds)") }
+        return Text("reading.modelSeconds \((Double(milliseconds) / 1000).formatted(.number.precision(.fractionLength(1))))")
     }
 }
