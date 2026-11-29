@@ -383,7 +383,10 @@ pub(super) fn ready_context_requires_preparation(error: &anyhow::Error) -> bool 
         )
         || matches!(
             error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NeedsPreparation(_))
+            Some(
+                InputEvidenceSnapshotError::NeedsPreparation(_)
+                    | InputEvidenceSnapshotError::UnprovableAttemptTurn(_)
+            )
         )
         || matches!(
             error.downcast_ref::<WorkReadError>(),

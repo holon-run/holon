@@ -20,6 +20,9 @@ pub(super) fn original_observation(
     else {
         return Ok(None);
     };
+    // Projection mismatches fail closed with full Attempt attribution so
+    // field incidents identify the exact record without payload re-derivation.
+    let attribution = attempt_attribution(attempt);
     let tables: i64 = tx.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('execution_protocol_work_items','execution_protocol_attempts','execution_protocol_outcomes','queue_entries','messages','conversation_input_assignments','agent_states')",
         [], |row|row.get(0),
@@ -41,7 +44,7 @@ pub(super) fn original_observation(
             && serde_json::from_str::<crate::domain::execution_protocol::ExecutionSourceIdentity>(
                 &identity
             )? == attempt.source.identity,
-        "closed claim Attempt projection mismatch"
+        "closed claim Attempt projection mismatch for {attribution}"
     );
     if state.is_some_and(|state| {
         attempt
@@ -82,7 +85,7 @@ pub(super) fn original_observation(
         queue.agent_id == attempt.agent_id
             && queue.message_id == *source
             && serde_json::to_value(&queue.status)?.as_str() == Some(status.as_str()),
-        "closed claim Queue projection mismatch"
+        "closed claim Queue projection mismatch for {attribution}"
     );
     if !matches!(
         queue.status,
@@ -103,7 +106,7 @@ pub(super) fn original_observation(
     let message: MessageEnvelope = serde_json::from_str(&message)?;
     ensure!(
         message.agent_id == attempt.agent_id && message.id == *source,
-        "closed claim Message projection mismatch"
+        "closed claim Message projection mismatch for {attribution}"
     );
     if message.message_seq != Some(attempt.source.generation)
         || message.message_seq != sequence
@@ -123,7 +126,7 @@ pub(super) fn original_observation(
     let outcome = crate::runtime_db::outcome_reads::decode_outcome_payload(&payload)?;
     ensure!(
         outcome.attempt_id == attempt.attempt_id && outcome.outcome_id == *outcome_id,
-        "closed claim Outcome projection mismatch"
+        "closed claim Outcome projection mismatch for {attribution}"
     );
     let binding_matches = outcome.outcome.matches_binding(&attempt.binding)
         && (attempt.binding.is_command()

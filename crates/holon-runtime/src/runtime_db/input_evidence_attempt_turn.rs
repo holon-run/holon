@@ -269,6 +269,19 @@ fn assigned_to_successor(
     Ok(proof.is_some_and(|p| p.turn_keys.contains(&Key::new(Family::Turn, turn))))
 }
 
+/// Consistent Attempt attribution for projection-mismatch diagnostics: every
+/// caller prints the same fields in the same order so incidents can be
+/// correlated without re-deriving payload references.
+fn attempt_attribution(attempt: &ExecutionAttempt) -> String {
+    format!(
+        "agent {} attempt {} turn {} source_message {}",
+        attempt.agent_id,
+        attempt.attempt_id,
+        attempt.turn_id.as_deref().unwrap_or("none"),
+        attempt.source_message_id.as_deref().unwrap_or("none")
+    )
+}
+
 /// Prior None is usable only from the original exact namespace and source/fences.
 /// Any new actual Turn relation wins; a prior Some can never degrade to None.
 pub(super) fn observe(
@@ -322,9 +335,13 @@ pub(super) fn observe(
                 .flatten()
                 .is_some_and(|a| !a.present)
         {
-            return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
-                "started/assigned Attempt Turn {turn} is missing"
-            ))
+            return Err(InputEvidenceSnapshotError::UnprovableAttemptTurn(
+                UnprovableAttemptTurn::from_attempt(
+                    attempt,
+                    "started/assigned Attempt Turn is missing",
+                    Some(turn.clone()),
+                ),
+            )
             .into());
         }
         let successor_owned = if turns.is_empty()
@@ -354,19 +371,23 @@ pub(super) fn observe(
                 .flatten()
                 .is_some_and(|a| !a.present);
             if !pruned {
-                return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
-                    "started/assigned Attempt Turn {} is missing",
-                    turn.id
-                ))
+                return Err(InputEvidenceSnapshotError::UnprovableAttemptTurn(
+                    UnprovableAttemptTurn::from_attempt(
+                        attempt,
+                        "started/assigned Attempt Turn is missing",
+                        Some(turn.id.clone()),
+                    ),
+                )
                 .into());
             }
         }
     }
     let mut closed_claim = prior.and_then(|proof| proof.closed_claim.clone());
     if closed_claim.is_some() && !turns.is_empty() {
-        return Err(InputEvidenceSnapshotError::NeedsPreparation(
-            "closed historical claim cannot acquire an actual Turn".into(),
-        )
+        return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
+            "closed historical claim cannot acquire an actual Turn for {}",
+            attempt_attribution(attempt)
+        ))
         .into());
     }
     if turns.is_empty() && prior.is_none() && !strict_unstarted(tx, attempt, state.as_ref())? {
@@ -374,10 +395,13 @@ pub(super) fn observe(
             closed_claim = closed_claim::original_observation(tx, attempt, state.as_ref())?;
         }
         if closed_claim.is_none() {
-            return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
-                "Attempt {} lacks fixed claim-only Turn proof",
-                attempt.attempt_id
-            ))
+            return Err(InputEvidenceSnapshotError::UnprovableAttemptTurn(
+                UnprovableAttemptTurn::from_attempt(
+                    attempt,
+                    "Attempt lacks fixed claim-only Turn proof",
+                    attempt.turn_id.clone(),
+                ),
+            )
             .into());
         }
     }

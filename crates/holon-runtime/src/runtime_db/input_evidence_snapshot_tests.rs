@@ -422,8 +422,12 @@ fn identity() -> AgentIdentityRecord {
     )
 }
 fn message(id: &str) -> MessageEnvelope {
+    message_for("agent-a", id)
+}
+
+fn message_for(agent: &str, id: &str) -> MessageEnvelope {
     let mut value = MessageEnvelope::new(
-        "agent-a",
+        agent,
         MessageKind::OperatorPrompt,
         MessageOrigin::Operator {
             actor_id: None,
@@ -4226,5 +4230,256 @@ fn qualified_input_evidence_upgrade_finishes_over_deep_metadata_closure() -> Res
             "msg-{index:03} missing from eligibility"
         );
     }
+    Ok(())
+}
+
+fn upgrade_hole_attempt(
+    source: &MessageEnvelope,
+    attempt_id: &str,
+    turn_id: &str,
+) -> crate::domain::execution_protocol::ExecutionAttempt {
+    use crate::domain::execution_protocol::*;
+    ExecutionAttempt {
+        input_projection: None,
+        attempt_id: attempt_id.into(),
+        agent_id: source.agent_id.clone(),
+        source_message_id: Some(source.id.clone()),
+        source: ExecutionSource {
+            identity: ExecutionSourceIdentity::QueueMessage {
+                message_id: source.id.clone(),
+            },
+            generation: source.message_seq.unwrap(),
+        },
+        binding: ExecutionBinding::Conversation {
+            interaction_id: source.id.clone(),
+        },
+        provenance: ExecutionProvenance {
+            origin: ExecutionOrigin::Operator,
+            trust: ExecutionTrust::OperatorInstruction,
+            priority: ExecutionPriority::Normal,
+            correlation_id: None,
+            causation_id: None,
+        },
+        admitted_fences: AdmittedFences {
+            source_revision: source.message_seq.unwrap(),
+            work_item_source_revision: None,
+            work_item_generation: None,
+            rejoin: None,
+            agent_control_revision: 1,
+            host_registry_revision: 1,
+        },
+        // The #4694 incident shape: an interrupted historical Attempt whose
+        // turn hint never got a canonical `turn_records` row and whose claim
+        // never closed, so no Turn proof can be established.
+        state: ExecutionAttemptState::Interrupted,
+        run_id: None,
+        turn_id: Some(turn_id.into()),
+        recovery_of_attempt_id: None,
+        terminal_outcome_id: None,
+        admitted_at: source.created_at.to_rfc3339(),
+        terminal_at: None,
+    }
+}
+
+fn insert_upgrade_seed(
+    tx: &Transaction<'_>,
+    seed: &str,
+    agent: &str,
+    message_id: &str,
+) -> Result<()> {
+    let mut digests = serde_json::Map::new();
+    digests.insert(
+        format!("message:{message_id}"),
+        serde_json::json!("fixture"),
+    );
+    let roots_json = serde_json::json!({ "record_digests": digests }).to_string();
+    tx.execute(
+        "INSERT INTO episode_continuity_seeds(
+           seed_id,agent_id,policy_version,boundary_id,identity_incarnation,
+           source_kind,roots_json,candidate_payloads_json,import_required,captured_at
+         ) VALUES(?1,?2,1,'fixture',1,'upgrade_identity',?3,'[]',0,?4)",
+        params![seed, agent, roots_json, time().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// The #4694 incident shape: a v95 library where one agent's historical
+/// Attempt references a Turn with no `turn_records` row and is not a closed
+/// claim. The upgrade must finish, degrade that agent's seed behind an
+/// auditable runtime_metadata record, and still capture every other agent's
+/// seed normally (#4694 ruling option A).
+#[test]
+fn qualified_input_evidence_upgrade_degrades_unprovable_seed_and_finishes() -> Result<()> {
+    let mut connection = Connection::open_in_memory()?;
+    seed_schema_through(&mut connection, 95)?;
+    {
+        let tx = connection.transaction()?;
+        // A provable seed for a second agent: episode seed uniqueness is
+        // (agent_id, policy_version), so the healthy seed models another
+        // agent on the same library whose upgrade must not be blocked.
+        let (good, _) = append_message_tx(&tx, &message_for("agent-b", "msg-good"))?;
+        let mut turn = TurnRecord::new("agent-b", "turn-good", 1);
+        turn.created_at = time();
+        upsert_turn_record_tx(&tx, &turn)?;
+        let (hole, _) = append_message_tx(&tx, &message("msg-hole"))?;
+        store_attempt(
+            &tx,
+            &upgrade_hole_attempt(&good, "attempt-good", "turn-good"),
+        )?;
+        let hole_attempt = upgrade_hole_attempt(&hole, "attempt-hole", "turn-hole");
+        // S1: the unprovable failure carries the full attribution.
+        let error = attempt_turn::observe(&tx, None, &hole_attempt, None).unwrap_err();
+        let attributed = format!("{error:#}");
+        for expected in ["agent-a", "attempt-hole", "turn-hole", "msg-hole"] {
+            assert!(
+                attributed.contains(expected),
+                "{attributed} lacks {expected}"
+            );
+        }
+        store_attempt(&tx, &hole_attempt)?;
+        insert_upgrade_seed(&tx, "seed-good", "agent-b", "msg-good")?;
+        insert_upgrade_seed(&tx, "seed-hole", "agent-a", "msg-hole")?;
+        tx.commit()?;
+    }
+
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 96)
+        .context("missing qualified_input_evidence migration")?;
+    apply_migration(&mut connection, migration)?;
+
+    assert_eq!(
+        connection.query_row(
+            "SELECT name FROM schema_migrations WHERE version=96",
+            [],
+            |row| row.get::<_, String>(0)
+        )?,
+        "qualified_input_evidence"
+    );
+    let exists = |sql: &str, param: &str| -> Result<bool> {
+        Ok(connection.query_row(sql, params![param], |row| row.get(0))?)
+    };
+    // The upgrade boundary is written even though one seed degraded.
+    assert!(exists(
+        "SELECT EXISTS(SELECT 1 FROM runtime_metadata WHERE key=?1)",
+        "input_evidence/v1/fixed_upgrade"
+    )?);
+    // The degraded seed leaves no qualified conclusion behind.
+    assert!(!exists(
+        "SELECT EXISTS(
+           SELECT 1 FROM input_evidence_captures
+           WHERE seed_id=?1 AND capture_phase='upgrade'
+         )",
+        "seed-hole"
+    )?);
+    assert!(!exists(
+        "SELECT EXISTS(
+           SELECT 1 FROM input_evidence_eligibility
+           WHERE seed_id=?1 AND capture_phase='upgrade'
+         )",
+        "seed-hole"
+    )?);
+    assert!(!exists(
+        "SELECT EXISTS(
+           SELECT 1 FROM input_evidence_seed_attempt_turns
+           WHERE seed_id=?1 AND capture_phase='upgrade'
+         )",
+        "seed-hole"
+    )?);
+    // Every other seed is captured normally.
+    assert!(exists(
+        "SELECT EXISTS(
+           SELECT 1 FROM input_evidence_captures
+           WHERE seed_id=?1 AND capture_phase='upgrade'
+         )",
+        "seed-good"
+    )?);
+    assert!(exists(
+        "SELECT EXISTS(
+           SELECT 1 FROM input_evidence_eligibility
+           WHERE seed_id=?1 AND capture_phase='upgrade'
+             AND family='attempt' AND record_id='attempt-good'
+         )",
+        "seed-good"
+    )?);
+    assert!(exists(
+        "SELECT EXISTS(
+           SELECT 1 FROM input_evidence_seed_attempt_turns
+           WHERE seed_id=?1 AND capture_phase='upgrade'
+             AND attempt_id='attempt-good'
+         )",
+        "seed-good"
+    )?);
+    // The degradation record is queryable and carries the full attribution.
+    let value: String = connection.query_row(
+        "SELECT value FROM runtime_metadata WHERE key='input_evidence/v1/degraded_seed/seed-hole'",
+        [],
+        |row| row.get(0),
+    )?;
+    let record: serde_json::Value = serde_json::from_str(&value)?;
+    assert_eq!(record["seed_id"], "seed-hole");
+    assert_eq!(record["agent_id"], "agent-a");
+    assert_eq!(record["attempt_id"], "attempt-hole");
+    assert_eq!(record["turn_id"], "turn-hole");
+    assert_eq!(record["source_message_id"], "msg-hole");
+    assert_eq!(
+        record["reason"],
+        "Attempt lacks fixed claim-only Turn proof"
+    );
+    assert!(chrono::DateTime::parse_from_rfc3339(
+        record["captured_at"].as_str().unwrap_or_default()
+    )
+    .is_ok());
+    Ok(())
+}
+
+/// Integrity failures stay fatal: a corrupted canonical Turn payload aborts
+/// the migration, leaves the schema at v95, and writes no degradation record.
+#[test]
+fn qualified_input_evidence_upgrade_still_aborts_on_turn_integrity_error() -> Result<()> {
+    let mut connection = Connection::open_in_memory()?;
+    seed_schema_through(&mut connection, 95)?;
+    {
+        let tx = connection.transaction()?;
+        let (hole, _) = append_message_tx(&tx, &message("msg-hole"))?;
+        let mut turn = TurnRecord::new("agent-a", "turn-hole", 1);
+        turn.created_at = time();
+        upsert_turn_record_tx(&tx, &turn)?;
+        // The referenced Turn row exists but its payload is not a TurnRecord.
+        tx.execute(
+            "UPDATE turn_records SET payload_json='not-json' WHERE turn_id='turn-hole'",
+            [],
+        )?;
+        store_attempt(
+            &tx,
+            &upgrade_hole_attempt(&hole, "attempt-hole", "turn-hole"),
+        )?;
+        insert_upgrade_seed(&tx, "seed-hole", "agent-a", "msg-hole")?;
+        tx.commit()?;
+    }
+
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 96)
+        .context("missing qualified_input_evidence migration")?;
+    let error = apply_migration(&mut connection, migration).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("agent-a") && message.contains("seed-hole"),
+        "{message}"
+    );
+    assert!(!connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=96)",
+        [],
+        |row| row.get::<_, bool>(0)
+    )?);
+    assert!(!connection.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM runtime_metadata
+           WHERE key='input_evidence/v1/degraded_seed/seed-hole'
+         )",
+        [],
+        |row| row.get::<_, bool>(0)
+    )?);
     Ok(())
 }
