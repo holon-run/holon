@@ -1403,6 +1403,11 @@ final class HolonUITests: XCTestCase {
             XCTAssertTrue(older.isEnabled); older.tap()
         }
         reveal(firstBatch, in: app)
+        let modelRequest = fullReader.staticTexts.containing(
+            NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Model request", "Succeeded")
+        ).firstMatch
+        XCTAssertTrue(modelRequest.waitForExistence(timeout: UIWaitScale.scaled(10)),
+                      "The completed provider request is shown as a dedicated activity, not assistant text")
         capture(app, "rich-activity-paged-to-first-batch")
         let assistant = fullReader.buttons["Full assistant text"].firstMatch
         reveal(assistant, in: app); assistant.tap()

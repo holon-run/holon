@@ -267,6 +267,7 @@ private actor ReadingFakeTransport: ReadingTransport {
                         "runtime_id": .string("runtime"), "event_log_epoch": .string(liveEpoch),
                         "visibility_scope_id": .string("private"), "schema_version": .integer(1),
                         "query_version": .integer(1), "activities": .array(rows),
+                        "coverage": .object(["kind": .string("complete")]),
                         "has_more": .bool(pagedActivities && before == nil),
                         "next_before_cursor": pagedActivities && before == nil ? .string("older") : .null])
     }
@@ -392,7 +393,10 @@ final class ReadingCoordinatorTests: XCTestCase {
         return (coordinator, fake, authority)
     }
 
-    private func beginDetailBatch(_ fake: ReadingFakeTransport, sequence: Int64, detailRevision: Int64) async throws {
+    private func beginDetailBatch(
+        _ fake: ReadingFakeTransport, sequence: Int64, detailRevision: Int64,
+        turn: JSONValue = readingTurn("turn", index: 1), activities: [JSONValue] = []
+    ) async throws {
         let begin: JSONValue = .object([
             "type": .string("batch_begin"), "batch_id": .string("batch-\(sequence)"),
             "schema_version": .integer(1), "query_version": .integer(1),
@@ -402,11 +406,7 @@ final class ReadingCoordinatorTests: XCTestCase {
         ])
         let summary: JSONValue = .object([
             "type": .string("turn_summary_upsert"), "batch_id": .string("batch-\(sequence)"),
-            "turn": .object([
-                "turn_id": .string("turn"),
-                "key": .object(["turn_id": .string("turn"), "turn_index": .integer(1)]),
-                "revision": .integer(1), "brief_ids": .array([.string("brief")])
-            ])
+            "turn": turn
         ])
         let invalidation: JSONValue = .object([
             "type": .string("detail_invalidated"), "batch_id": .string("batch-\(sequence)"),
@@ -414,6 +414,13 @@ final class ReadingCoordinatorTests: XCTestCase {
         ])
         await fake.send(try readingEvent("batch_begin", raw: begin), to: "A")
         await fake.send(try readingEvent("turn_summary_upsert", raw: summary), to: "A")
+        for activity in activities {
+            let frame: JSONValue = .object([
+                "type": .string("activity_upsert"), "batch_id": .string("batch-\(sequence)"),
+                "turn_id": .string("turn"), "activity": activity
+            ])
+            await fake.send(try readingEvent("activity_upsert", raw: frame), to: "A")
+        }
         await fake.send(try readingEvent("detail_invalidated", raw: invalidation), to: "A")
     }
 
@@ -1583,6 +1590,38 @@ final class ReadingCoordinatorTests: XCTestCase {
         XCTAssertEqual(calls, 2)
         let rosterCalls = await fake.rosterCalls
         XCTAssertEqual(rosterCalls, 1)
+        coordinator.disconnect()
+    }
+
+    func testActiveModelRequestUpdatesInPlaceAtCheckpointWithoutRefetch() async throws {
+        let turn = readingTurn("turn", index: 1, execution: "active")
+        let (coordinator, fake, _) = try await start(turns: [turn])
+        await coordinator.loadActivities("turn")
+        let id = "model_request:turn:1:1"
+        func request(_ status: String, _ revision: Int64) -> JSONValue {
+            .object([
+                "id": .string(id), "kind": .string("model_request"), "summary": .string("unused"),
+                "key": .object(["event_seq": .integer(8), "activity_id": .string(id)]),
+                "revision": .integer(revision), "status": .string(status)
+            ])
+        }
+        let start = request("in_flight", 1)
+        let success = request("succeeded", 2)
+        try await beginDetailBatch(fake, sequence: 8, detailRevision: 2, turn: turn, activities: [start])
+        XCTAssertTrue(ActivityPresentation.items(coordinator.activities["turn"]).isEmpty)
+        try await commitDetailBatch(fake, sequence: 8)
+        try await wait { coordinator.snapshot?.snapshotCursor == "live-8" }
+        XCTAssertEqual(ActivityPresentation.items(coordinator.activities["turn"]).map(\.raw), [start])
+        try await beginDetailBatch(fake, sequence: 9, detailRevision: 3, turn: turn, activities: [success])
+        try await commitDetailBatch(fake, sequence: 9)
+        try await wait { coordinator.snapshot?.snapshotCursor == "live-9" }
+        XCTAssertEqual(ActivityPresentation.items(coordinator.activities["turn"]).map(\.raw), [success])
+        try await beginDetailBatch(fake, sequence: 10, detailRevision: 4, turn: turn, activities: [start, success])
+        try await commitDetailBatch(fake, sequence: 10)
+        try await wait { coordinator.snapshot?.snapshotCursor == "live-10" }
+        XCTAssertEqual(ActivityPresentation.items(coordinator.activities["turn"]).map(\.raw), [success])
+        let calls = await fake.activityCursors
+        XCTAssertEqual(calls, [nil])
         coordinator.disconnect()
     }
 

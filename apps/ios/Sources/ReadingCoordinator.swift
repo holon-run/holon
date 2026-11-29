@@ -460,17 +460,26 @@ final class ReadingCoordinator {
     /// Keep expanded activity panels whose turn exists in both windows with the same
     /// revision. A stream gap invalidates execution detail, not confirmed reading history.
     private func preservedActivities(old: HolonConversationSnapshot?, new: HolonConversationSnapshot,
-                                     invalidations: [String: Int64]) -> [String: JSONValue] {
-        activities.filter { id, _ in
-            guard case .array(let oldTurns) = old?.raw["turns"],
-                  case .array(let newTurns) = new.raw["turns"] else { return false }
-            let oldTurn = oldTurns.first { $0["turn_id"]?.readingString == id }
-            let newTurn = newTurns.first { $0["turn_id"]?.readingString == id }
-            guard oldTurn != nil, newTurn != nil,
-                  oldTurn?["revision"] == newTurn?["revision"] else { return false }
-            guard let invalidated = invalidations[id] else { return true }
-            return (activities[id]?["detail_revision"]?.readingInteger ?? -1) >= invalidated
+                                     invalidations: [String: Int64],
+                                     activityUpserts: [String: [JSONValue]] = [:]) -> [String: JSONValue] {
+        guard case .array(let oldTurns) = old?.raw["turns"],
+              case .array(let newTurns) = new.raw["turns"] else { return [:] }
+        var retained: [String: JSONValue] = [:]
+        for (id, page) in activities {
+            guard let oldTurn = oldTurns.first(where: { $0["turn_id"]?.readingString == id }),
+                  let turn = newTurns.first(where: { $0["turn_id"]?.readingString == id }) else { continue }
+            if let invalidated = invalidations[id],
+               invalidated > (page["detail_revision"]?.readingInteger ?? -1) {
+                if let upserts = activityUpserts[id] {
+                    retained[id] = ActivityPresentation.applyingLiveUpserts(
+                        upserts, to: page, turn: turn, detailRevision: invalidated
+                    )
+                }
+            } else if oldTurn["revision"] == turn["revision"] {
+                retained[id] = page
+            }
         }
+        return retained
     }
 
     private func boundedRoster(_ roster: [ReadingAgent]) -> [ReadingAgent] {
@@ -725,7 +734,9 @@ final class ReadingCoordinator {
                                 self.readingPosition = nil
                             } else {
                                 self.activities = self.preservedActivities(
-                                    old: previous, new: displayed, invalidations: commit.detailInvalidations)
+                                    old: previous, new: displayed, invalidations: commit.detailInvalidations,
+                                    activityUpserts: commit.activityUpserts
+                                )
                             }
                             if previousActivities != self.activities { self.clearActivityDetails() }
                             self.conversationSavedAt = Date()
