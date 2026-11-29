@@ -449,8 +449,9 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
             );
         }
         assert!(
-            provider.calls.load(Ordering::SeqCst) >= case.pending_inputs.len(),
-            "{}: stub provider was never dispatched",
+            provider.calls.load(Ordering::SeqCst)
+                >= case.live_agents.len() + case.pending_inputs.len(),
+            "{}: stub provider dispatched fewer rounds than live agents plus pending inputs",
             case.file
         );
         drop(connection);
