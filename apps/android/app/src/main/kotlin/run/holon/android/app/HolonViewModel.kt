@@ -130,7 +130,6 @@ internal class HolonViewModel(
     // SSE readers block threads; keep them off the pool used by foreground sends and file staging.
     private val eventStreamIo = Dispatchers.IO.limitedParallelism(2)
     @Volatile private var liveEventLogEpoch: String? = null
-    private var liveRosterRefreshJob: Job? = null
     private var activityOpenGeneration = 0L
     private var olderActivitiesJob: Job? = null
     private var activityRepairJob: Job? = null
@@ -168,15 +167,21 @@ internal class HolonViewModel(
             if (error.isAuthenticationFailure() || error is SessionScopeChangedException) handleRuntimeFailure(error)
         },
     )
+    private val liveRosterRefresh = RosterHintThrottle(
+        scope = viewModelScope,
+        windowMillis = LIVE_ROSTER_REFRESH_WINDOW_MILLIS,
+        isCurrent = { foreground && state.value.phase == AppPhase.Ready },
+        refresh = { rosterRefresh.request() },
+    )
     private val foregroundSync = ForegroundSyncCoordinator(
         scope = viewModelScope,
         open = repository::openRosterHints,
         onConnected = {
-            scheduleLiveRosterRefresh()
+            liveRosterRefresh.onConnected()
             state.value.agents.forEach { operatorPreviewLoader.request(it.id) }
         },
         onHint = { id ->
-            scheduleLiveRosterRefresh()
+            liveRosterRefresh.onHint()
             if (state.value.agents.any { it.id == id }) operatorPreviewLoader.request(id)
             if (state.value.selectedAgent?.id == id && state.value.agentSection == AgentSection.Work) refreshTasks()
         },
@@ -972,8 +977,7 @@ internal class HolonViewModel(
         sessionKeepAliveJob?.cancel()
         sessionKeepAliveJob = null
         foregroundSync.stop()
-        liveRosterRefreshJob?.cancel()
-        liveRosterRefreshJob = null
+        liveRosterRefresh.stop()
     }
 
     private fun startSessionKeepAlive(generation: Long) {
@@ -1037,19 +1041,6 @@ internal class HolonViewModel(
         briefReadStateScope = null
         rosterRefresh.reset()
         return liveSyncGeneration
-    }
-
-    private fun scheduleLiveRosterRefresh() {
-        val generation = liveSyncGeneration
-        if (!foreground || state.value.phase != AppPhase.Ready) return
-        liveRosterRefreshJob?.cancel()
-        liveRosterRefreshJob =
-            viewModelScope.launch {
-                delay(250)
-                if (isCurrentLiveSync(foreground, state.value.phase, generation, liveSyncGeneration)) {
-                    rosterRefresh.request()
-                }
-            }
     }
 
     fun openAgent(agent: AgentSummary) {
