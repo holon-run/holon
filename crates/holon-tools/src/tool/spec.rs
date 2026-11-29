@@ -51,6 +51,12 @@ pub struct ToolExecutionContext {
     pub turn_id: Option<String>,
     pub message_id: Option<String>,
     pub tool_call_id: Option<String>,
+    /// Assistant round that issued the current tool call.
+    ///
+    /// Provider transports may synthesize tool-use ids that repeat across
+    /// rounds, so round-scoped consumers must combine this with the tool call
+    /// id instead of trusting transport ids alone.
+    pub assistant_round_id: Option<String>,
     pub trace_context: Option<holon_domain::TraceContext>,
     pub external_command_attempt: Option<Arc<ExternalCommandAttempt>>,
     pub decision_tool_calls: Arc<AtomicUsize>,

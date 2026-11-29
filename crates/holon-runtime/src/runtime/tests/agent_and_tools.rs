@@ -1183,6 +1183,206 @@ async fn send_agent_message_persists_delivery_and_hides_unavailable_targets() {
     assert!(!descriptor.source_chain.join(" ").contains("missing-target"));
 }
 
+async fn send_agent_message_with_round(
+    runtime: &crate::runtime::RuntimeHandle,
+    target_agent_id: &str,
+    tool_call_id: &str,
+    assistant_round_id: Option<&str>,
+    message: &str,
+) -> anyhow::Result<crate::tool::ToolResult> {
+    crate::tool::tools::execute_builtin_tool_with_context(
+        runtime,
+        "default",
+        &AuthorityClass::OperatorInstruction,
+        &crate::tool::ToolCall {
+            id: tool_call_id.to_string(),
+            name: "SendAgentMessage".into(),
+            input: serde_json::json!({
+                "agent_id": target_agent_id,
+                "message": message,
+            }),
+        },
+        &crate::tool::spec::ToolExecutionContext {
+            assistant_round_id: assistant_round_id.map(str::to_string),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn send_agent_message_round_scoped_key_replays_the_same_round_tool_call() {
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+    let target = host
+        .create_named_agent("round-replay-target", None)
+        .await
+        .unwrap();
+
+    // Crash recovery re-executes the same durable tool call within the same
+    // assistant round; the replay must hit the same delivery idempotency key.
+    let first = send_agent_message_with_round(
+        &runtime,
+        &target.agent_id,
+        "SendAgentMessage__holon_gemini_call_0",
+        Some("tr_replay_round"),
+        "same round payload",
+    )
+    .await
+    .expect("first same-round send should be accepted");
+    assert!(!first.is_error());
+    let second = send_agent_message_with_round(
+        &runtime,
+        &target.agent_id,
+        "SendAgentMessage__holon_gemini_call_0",
+        Some("tr_replay_round"),
+        "same round payload",
+    )
+    .await
+    .expect("same-round replay should be accepted");
+    assert!(!second.is_error());
+
+    let first_receipt = first.envelope.result.as_ref().unwrap();
+    let second_receipt = second.envelope.result.as_ref().unwrap();
+    assert!(!first_receipt["idempotent_replay"].as_bool().unwrap());
+    assert!(second_receipt["idempotent_replay"].as_bool().unwrap());
+    assert_eq!(
+        first_receipt["delivery_id"].as_str().unwrap(),
+        second_receipt["delivery_id"].as_str().unwrap()
+    );
+
+    let target_runtime = host.get_public_agent("round-replay-target").await.unwrap();
+    let inbox = target_runtime.storage().read_recent_messages(100).unwrap();
+    let delivered = inbox
+        .iter()
+        .filter(|message| {
+            matches!(
+                &message.body,
+                crate::types::MessageBody::Text { text } if text == "same round payload"
+            )
+        })
+        .count();
+    assert_eq!(delivered, 1, "replay must not enqueue a second message");
+}
+
+#[tokio::test]
+async fn send_agent_message_round_scoped_key_splits_cross_round_gemini_tool_call_ids() {
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+    let target = host
+        .create_named_agent("round-split-target", None)
+        .await
+        .unwrap();
+    // Gemini synthesizes the same tool-use id for the first tool call of
+    // every round, so the round component is the only key separator.
+    let gemini_call_zero = "SendAgentMessage__holon_gemini_call_0";
+
+    let first = send_agent_message_with_round(
+        &runtime,
+        &target.agent_id,
+        gemini_call_zero,
+        Some("tr_cross_round_one"),
+        "cross round payload",
+    )
+    .await
+    .expect("first cross-round send should be accepted");
+    let second = send_agent_message_with_round(
+        &runtime,
+        &target.agent_id,
+        gemini_call_zero,
+        Some("tr_cross_round_two"),
+        "cross round payload",
+    )
+    .await
+    .expect("cross-round send with the same tool call id should be accepted");
+    let third = send_agent_message_with_round(
+        &runtime,
+        &target.agent_id,
+        gemini_call_zero,
+        Some("tr_cross_round_three"),
+        "cross round payload with different request semantics",
+    )
+    .await
+    .expect("cross-round send with a different request digest should be accepted");
+
+    let mut delivery_ids = Vec::new();
+    for result in [&first, &second, &third] {
+        assert!(!result.is_error());
+        let receipt = result.envelope.result.as_ref().unwrap();
+        assert!(!receipt["idempotent_replay"].as_bool().unwrap());
+        delivery_ids.push(receipt["delivery_id"].as_str().unwrap().to_string());
+    }
+    let unique: std::collections::HashSet<_> = delivery_ids.iter().cloned().collect();
+    assert_eq!(
+        unique.len(),
+        3,
+        "each assistant round must admit an independent delivery"
+    );
+
+    let target_runtime = host.get_public_agent("round-split-target").await.unwrap();
+    let inbox = target_runtime.storage().read_recent_messages(100).unwrap();
+    let delivered = inbox
+        .iter()
+        .filter(|message| {
+            matches!(
+                &message.body,
+                crate::types::MessageBody::Text { text } if text == "cross round payload"
+            )
+        })
+        .count();
+    assert_eq!(delivered, 2);
+}
+
+#[tokio::test]
+async fn send_agent_message_without_round_falls_back_to_the_legacy_key_shape() {
+    let (_home, host, runtime) = host_backed_test_runtime().await;
+    let target = host
+        .create_named_agent("round-fallback-target", None)
+        .await
+        .unwrap();
+    let legacy_tool_call = "toolu_legacy_no_round";
+
+    // Without an assistant round the bare tool-call-id key is preserved, so
+    // an identical retry still replays the original delivery.
+    let first = send_agent_message_with_round(
+        &runtime,
+        &target.agent_id,
+        legacy_tool_call,
+        None,
+        "fallback replay payload",
+    )
+    .await
+    .expect("legacy-key first send should be accepted");
+    assert!(!first.is_error());
+    let second = send_agent_message_with_round(
+        &runtime,
+        &target.agent_id,
+        legacy_tool_call,
+        None,
+        "fallback replay payload",
+    )
+    .await
+    .expect("legacy-key replay should be accepted");
+    let first_receipt = first.envelope.result.as_ref().unwrap();
+    let second_receipt = second.envelope.result.as_ref().unwrap();
+    assert!(second_receipt["idempotent_replay"].as_bool().unwrap());
+    assert_eq!(
+        first_receipt["delivery_id"].as_str().unwrap(),
+        second_receipt["delivery_id"].as_str().unwrap()
+    );
+
+    // Known unfixed boundary: the bare key still collides across different
+    // request semantics, preserving the legacy conflict behavior.
+    let error = send_agent_message_with_round(
+        &runtime,
+        &target.agent_id,
+        legacy_tool_call,
+        None,
+        "different semantics under the same bare key",
+    )
+    .await
+    .expect_err("bare key with different request semantics must conflict");
+    assert!(format!("{error:#}").contains("idempotency key"));
+}
+
 #[tokio::test]
 async fn schedule_command_task_rejects_when_process_execution_disabled() {
     let dir = tempdir().unwrap();
