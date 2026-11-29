@@ -110,6 +110,27 @@ class RustSelectionTests(unittest.TestCase):
                 self.assertEqual(plan["rust_test_shards"], list(selection.RUST_TEST_SHARDS))
         self.assertFalse(self.plan("src/cli.rs", "crates/holon-runtime/src/runtime/tests/scheduler.rs")["cli_only"])
 
+    def test_golden_db_gate_paths_run_the_full_test_shard_set(self):
+        # #4716: PRs touching the migration chain, the runtime_db, or the
+        # host startup-recovery surface must run the golden-db replay gate,
+        # which lives in the root integration-test misc shard.
+        for path in (
+            "crates/holon-storage/src/migrations.rs",
+            "crates/holon-runtime/src/runtime_db/mod.rs",
+            "crates/holon-runtime/src/runtime_db/transitions.rs",
+            "crates/holon-runtime/src/host.rs",
+            "crates/holon-runtime/src/host/quarantine.rs",
+            "tests/golden_db_recovery.rs",
+            "tests/fixtures/golden_db/manifest.json",
+        ):
+            with self.subTest(path=path):
+                plan = self.plan(path)
+                self.assertTrue(plan["root"])
+                self.assertFalse(plan["cli_only"])
+                self.assertFalse(plan["runtime_tests_only"])
+                self.assertIn("misc", plan["rust_test_shards"])
+                self.assertEqual(plan["rust_test_shards"], list(selection.RUST_TEST_SHARDS))
+
     def test_dev_only_consumer_is_a_terminal_edge(self):
         graph = (
             {"holon-client": {"holon-tui"}, "holon-tui": {"holon"}},

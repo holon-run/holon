@@ -779,6 +779,85 @@ pub(crate) async fn seed_live_work_execution(
         .unwrap();
 }
 
+/// #4698 crash fixture on a quiescent runtime handle: pick the cold
+/// WorkItem, claim its bound operator prompt, admit the in-flight dispatch
+/// turn, then advance the durable revision with per-revision attribution
+/// while stranding the agent-side registration exactly as a host crash
+/// before settlement would leave it. The admitted attempt and its turn stay
+/// open in the database; the caller freezes the crash by dropping the
+/// handle without ever settling the turn.
+///
+/// Mirrors the startup-recovery regression fixture in `runtime_state.rs`
+/// (the `#4698` case) but leaves the in-flight state persisted instead of
+/// recovering it, so snapshot generators can capture the crash shape for
+/// replay.
+pub(crate) async fn crash_interrupted_work_execution(
+    runtime: &RuntimeHandle,
+    work_item_id: &str,
+    crashed_message: MessageEnvelope,
+    drifted_objective: &str,
+) -> Result<crate::types::WorkItemRecord> {
+    let agent_id = crashed_message.agent_id.clone();
+    runtime.pick_work_item(work_item_id.to_owned()).await?;
+    // The cold fixture published a Stopped State; the real wake path is the
+    // direct control transition, exactly as a host Start would apply it.
+    runtime.control(crate::types::ControlAction::Start).await?;
+    let original = runtime
+        .latest_work_item(work_item_id)
+        .await?
+        .context("crash fixture requires the picked work item")?;
+    let message = runtime.enqueue(crashed_message).await?;
+    let claimed = match crate::runtime::scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+        .poll()
+        .await?
+    {
+        crate::runtime::scheduler_executor::RunLoopPoll::Message(scheduled) => scheduled,
+        _ => bail!("crash fixture expected to claim its operator prompt"),
+    };
+    anyhow::ensure!(
+        claimed.message.id == message.id,
+        "crash fixture claimed the wrong message"
+    );
+    runtime
+        .begin_dispatch_turn(
+            &claimed.message,
+            None,
+            None,
+            claimed.dispatch_plan.execution_admission_provenance.clone(),
+            &claimed.dispatch_plan.prior_closure,
+        )
+        .await?;
+    // The claim's RegisterWorkItem command created the agent-side
+    // registration; capture its pre-drift state before the durable advance,
+    // so the strand below can roll it back exactly as the #4698 crash left
+    // it.
+    let registration = runtime
+        .runtime_db()
+        .transitions()
+        .load_execution_protocol_state_if_initialized(&agent_id)?
+        .context("crash fixture requires execution protocol state")?
+        .work_items
+        .get(work_item_id)
+        .context("crash fixture requires the work registration")?
+        .state
+        .clone();
+    runtime
+        .update_work_item_fields(
+            work_item_id.to_owned(),
+            Some(drifted_objective.to_owned()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    seed_live_work_execution(runtime, &original, registration).await;
+    Ok(runtime
+        .latest_work_item(work_item_id)
+        .await?
+        .context("crash fixture lost the drifted work item")?)
+}
+
 fn seed_work_execution(
     storage: &AppStorage,
     work_item: &WorkItemRecord,
