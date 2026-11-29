@@ -16,6 +16,9 @@
 //! The refreeze itself is family-agnostic: #4699 feeds it `work_execution`
 //! proofs, and a future turn-family repair (#4675) can reuse the same
 //! contract with turn fingerprints.
+//! #4675 Part 1 feeds it `turn` proofs right after terminalization writes
+//! `$.terminal`, keeping the frozen seed-membership evidence in sync with
+//! the finished turn body.
 
 use anyhow::Result;
 use rusqlite::{params, Connection};
@@ -145,6 +148,252 @@ pub(crate) fn work_execution_drift_on(
         pre_repair_digest: bytes_digest(payload.as_bytes()),
         post_repair_digest: bytes_digest(rewritten_payload.as_bytes()),
     }))
+}
+
+/// `turn` fingerprint of one `turn_records` row, byte-identical to what
+/// admission recomputes for the same columns. Pinned against
+/// `fingerprint_on` by tests.
+fn turn_fingerprint(
+    turn_index: Option<u64>,
+    created_at: &str,
+    owner_kind: Option<&str>,
+    owner_id: Option<&str>,
+    payload_bytes: usize,
+) -> Fingerprint {
+    Fingerprint {
+        content_hash: None,
+        sequence: None,
+        turn_index,
+        created_at: created_at.to_owned(),
+        owner_kind: owner_kind.map(str::to_owned),
+        owner_id: owner_id.map(str::to_owned),
+        revision_marker: "canonical_body".to_owned(),
+        payload_bytes,
+        related_turn_id: None,
+        frozen_payload_digest: None,
+    }
+}
+
+fn turn_row_on(
+    connection: &Connection,
+    turn_id: &str,
+) -> Result<Option<(i64, String, Option<String>, Option<String>, String)>> {
+    use rusqlite::OptionalExtension;
+    Ok(connection
+        .query_row(
+            "SELECT turn_index, created_at, owner_kind, owner_id, payload_json
+             FROM turn_records WHERE turn_id = ?1",
+            params![turn_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?)
+}
+
+/// #4675 Part 1: re-freeze `turn` input-evidence proofs right after
+/// terminalization writes `$.terminal` into the turn body, in the settlement
+/// transaction.
+///
+/// The stored body differs from the frozen proof by exactly the terminal
+/// write, so the pre-rewrite proof is recomputed as the stored body with
+/// `$.terminal` stripped plus the row's fingerprint metadata. The re-freeze
+/// is all-or-nothing across the whole membership: every in-scope proof must
+/// byte-match that pre-rewrite shape before any row advances, so metadata
+/// drift, a smuggled non-terminal rewrite, or a missing terminal key leaves
+/// the entire evidence set untouched and admission keeps failing closed.
+/// Returns `None` when the row or its terminal key is absent, so idempotent
+/// replays of an already-terminal row never re-enter this path.
+pub(crate) fn refreeze_turn_terminalization_tx(
+    tx: &Connection,
+    agent_id: &str,
+    turn_id: &str,
+) -> Result<Option<InputEvidenceRefreezeCounts>> {
+    use rusqlite::OptionalExtension;
+    // Pre-evidence schemas (migration harness fixtures and legacy partial
+    // states) have nothing to re-freeze; the settlement hook stays a no-op
+    // there instead of failing the write.
+    for table in [
+        "input_evidence_current",
+        "input_evidence_eligibility",
+        "input_evidence_seed_recovery_current",
+        "episode_continuity_seeds",
+    ] {
+        if !table_exists(tx, table)? {
+            return Ok(None);
+        }
+    }
+    let Some((turn_index, created_at, owner_kind, owner_id, payload)) = turn_row_on(tx, turn_id)?
+    else {
+        return Ok(None);
+    };
+    // SQLite re-serializes the stored payload compactly, byte-identical to
+    // the serde encoding the capture froze, so the stripped digest is exact.
+    let stripped: Option<String> = tx
+        .query_row(
+            "SELECT CASE WHEN json_valid(payload_json)
+                              AND json_extract(payload_json, '$.terminal') IS NOT NULL
+                         THEN json_remove(payload_json, '$.terminal') END
+             FROM turn_records WHERE turn_id = ?1",
+            params![turn_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(stripped) = stripped else {
+        return Ok(None);
+    };
+    let turn_index = u64::try_from(turn_index).ok();
+    let pre_rewrite = RecordProof {
+        fingerprint: turn_fingerprint(
+            turn_index,
+            &created_at,
+            owner_kind.as_deref(),
+            owner_id.as_deref(),
+            stripped.len(),
+        ),
+        payload_digest: bytes_digest(stripped.as_bytes()),
+    };
+    let post_rewrite = RecordProof {
+        fingerprint: turn_fingerprint(
+            turn_index,
+            &created_at,
+            owner_kind.as_deref(),
+            owner_id.as_deref(),
+            payload.len(),
+        ),
+        payload_digest: bytes_digest(payload.as_bytes()),
+    };
+    // #4675 atomicity: the settlement re-freeze is all-or-nothing across the
+    // whole turn membership (three tables, every seed and capture phase).
+    // One member whose stored proof does not byte-match the pre-terminal
+    // shape means the body is not verifiably the frozen body plus the
+    // terminal write, so no row advances at all; admission keeps failing
+    // closed and the v124 migration classifies such rows on its own
+    // per-row predicate instead of the settlement legalizing a partial
+    // repair.
+    let (counts, membership_matches) =
+        verify_input_evidence_membership_tx(tx, agent_id, "turn", turn_id, &pre_rewrite)?;
+    if !membership_matches {
+        return Ok(Some(counts));
+    }
+    let counts =
+        refreeze_input_evidence_tx(tx, agent_id, "turn", turn_id, &pre_rewrite, &post_rewrite)?;
+    // The Current alias is the resident layer's revision anchor: a refreshed
+    // body must advance the alias revision, or the next commit of the same
+    // body reads as "same revision, different evidence". The #4699
+    // offline-repair helper deliberately leaves the revision alone
+    // (quarantined agents have no resident projection); the live settlement
+    // path cannot, so the bump rides the same transaction, CAS-guarded to
+    // exactly the rows the re-freeze refreshed.
+    let bumped = tx.execute(
+        "UPDATE input_evidence_current
+         SET revision = revision + 1
+         WHERE agent_id = ?1 AND family = ?2 AND record_id = ?3
+           AND availability = 'present'
+           AND fingerprint_json = ?4 AND content_digest = ?5",
+        params![
+            agent_id,
+            "turn",
+            turn_id,
+            serde_json::to_string(&post_rewrite.fingerprint)?,
+            post_rewrite.payload_digest
+        ],
+    )?;
+    anyhow::ensure!(
+        bumped == counts.current.refreshed,
+        "turn terminalization re-freeze revision bump touched {bumped} rows, expected {}",
+        counts.current.refreshed
+    );
+    Ok(Some(counts))
+}
+
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    let count = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |row| row.get::<_, i64>(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// #4675 Part 1 atomicity gate: byte-match every in-scope frozen proof for
+/// the record against the pre-rewrite proof — mirroring
+/// `refreeze_input_evidence_tx`'s per-row verification without updating
+/// anything — and report whether the WHOLE membership matches. The turn
+/// settlement path re-freezes only when every member row verifies, so one
+/// drifted row (tampered metadata, smuggled rewrite) leaves the entire
+/// evidence set untouched.
+fn verify_input_evidence_membership_tx(
+    tx: &Connection,
+    agent_id: &str,
+    family: &str,
+    record_id: &str,
+    pre_repair: &RecordProof,
+) -> Result<(InputEvidenceRefreezeCounts, bool)> {
+    let mut counts = InputEvidenceRefreezeCounts::default();
+    let mut membership_matches = true;
+    // Current rows keep the body digest in a dedicated column.
+    let mut current_rows = tx.prepare(
+        "SELECT fingerprint_json, content_digest FROM input_evidence_current
+         WHERE agent_id = ?1 AND family = ?2 AND record_id = ?3
+           AND availability = 'present'",
+    )?;
+    let current_proofs = current_rows
+        .query_map(params![agent_id, family, record_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(current_rows);
+    for (stored_fingerprint, stored_digest) in current_proofs {
+        counts.current.candidates += 1;
+        let row_matches = serde_json::from_str::<Fingerprint>(&stored_fingerprint)
+            .map(|stored| {
+                stored == pre_repair.fingerprint
+                    && stored_digest.as_deref() == Some(pre_repair.payload_digest.as_str())
+            })
+            .unwrap_or(false);
+        membership_matches &= row_matches;
+    }
+    // Fixed seed proofs freeze the body digest inside the fingerprint JSON.
+    let seed_pre_repair = Fingerprint {
+        frozen_payload_digest: Some(pre_repair.payload_digest.clone()),
+        ..pre_repair.fingerprint.clone()
+    };
+    let seed_scope = "family = ?2 AND record_id = ?3
+                      AND seed_id IN (SELECT seed_id FROM episode_continuity_seeds
+                                      WHERE agent_id = ?1)";
+    for (table, counter) in [
+        ("input_evidence_eligibility", &mut counts.eligibility),
+        (
+            "input_evidence_seed_recovery_current",
+            &mut counts.seed_recovery,
+        ),
+    ] {
+        let mut rows = tx.prepare(&format!(
+            "SELECT fingerprint_json FROM {table} WHERE {seed_scope}"
+        ))?;
+        let proofs = rows
+            .query_map(params![agent_id, family, record_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(rows);
+        for stored_fingerprint in proofs {
+            counter.candidates += 1;
+            let row_matches = serde_json::from_str::<Fingerprint>(&stored_fingerprint)
+                .map(|stored| stored == seed_pre_repair)
+                .unwrap_or(false);
+            membership_matches &= row_matches;
+        }
+    }
+    Ok((counts, membership_matches))
 }
 
 /// Advance frozen input-evidence proofs to the post-rewrite proof, in the

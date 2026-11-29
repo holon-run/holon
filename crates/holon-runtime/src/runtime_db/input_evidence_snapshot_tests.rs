@@ -31,6 +31,12 @@ mod v113_work_execution_tests;
 #[path = "input_evidence_refreeze_repair_tests.rs"]
 mod refreeze_repair_tests;
 
+#[path = "input_evidence_turn_terminalization_tests.rs"]
+mod turn_terminalization_tests;
+
+#[path = "input_evidence_v124_repair_tests.rs"]
+mod v124_repair_tests;
+
 #[path = "input_prepare_attribution_tests.rs"]
 mod prepare_attribution_tests;
 
