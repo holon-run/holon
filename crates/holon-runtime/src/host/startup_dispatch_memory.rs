@@ -128,6 +128,7 @@ impl RetainedStartupRecoveryReport {
         add!(orphaned_claim_turns);
         add!(daemon_restart_turns);
         add!(interrupted_execution_attempts);
+        add!(work_item_source_revisions_reconciled);
         self.guards = report_guards(&self.report, scopes, ledger, InputMemoryCategory::Current)?;
         Ok(())
     }

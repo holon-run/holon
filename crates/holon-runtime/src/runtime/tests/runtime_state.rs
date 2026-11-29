@@ -416,6 +416,303 @@ async fn exact_wait_owner_clears_blocker_without_invalidating_open_attempt() {
 
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test]
+async fn startup_recovery_reconciles_stranded_work_item_source_revision_for_new_input() {
+    // #4698: a crash leaves an in-flight turn plus a WorkItem registration
+    // stranded behind its durable revision. Startup recovery must converge
+    // the registration inside the same transaction (operator ruling A) so
+    // the next input is admitted directly.
+    let harness = LifecycleHarness::new();
+    let work_item_id = {
+        let runtime = harness.runtime();
+        let work = runtime
+            .create_work_item("crash drifted focus".into(), None, None, Vec::new())
+            .await
+            .unwrap();
+        runtime.pick_work_item(work.id.clone()).await.unwrap();
+        let original = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
+        let registration = runtime
+            .runtime_db()
+            .transitions()
+            .load_execution_protocol_state_if_initialized("default")
+            .unwrap()
+            .unwrap()
+            .work_items[&work.id]
+            .state
+            .clone();
+        let message = trusted_operator_prompt(Some(&work.id), "in-flight turn");
+        let message = runtime.enqueue(message).await.unwrap();
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+                .poll()
+                .await
+                .unwrap()
+        else {
+            panic!("drifted fixture operator prompt must be claimed");
+        };
+        assert_eq!(scheduled.message.id, message.id);
+        runtime
+            .begin_dispatch_turn(
+                &scheduled.message,
+                None,
+                None,
+                scheduled
+                    .dispatch_plan
+                    .execution_admission_provenance
+                    .clone(),
+                &scheduled.dispatch_plan.prior_closure,
+            )
+            .await
+            .unwrap();
+        // The durable revision advances with its attribution event while the
+        // registration stays stranded at the original revision.
+        runtime
+            .update_work_item_fields(
+                work.id.clone(),
+                Some("crash drifted objective".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        crate::runtime::tests::support::seed_live_work_execution(runtime, &original, registration)
+            .await;
+        let drifted_before = runtime
+            .runtime_db()
+            .source_revision_drifts("default")
+            .unwrap();
+        assert_eq!(drifted_before.len(), 1);
+        assert_eq!(
+            drifted_before[0].source_revision, 1,
+            "fixture must strand the registration exactly one revision behind"
+        );
+        work.id
+    };
+    let (harness, report) = Box::pin(harness.recover_daemon_startup()).await;
+    let runtime = harness.runtime();
+    assert_eq!(report.work_item_source_revisions_reconciled, 1);
+    let durable = runtime
+        .runtime_db()
+        .work_items()
+        .latest(&work_item_id)
+        .unwrap()
+        .unwrap();
+    let execution = runtime
+        .runtime_db()
+        .transitions()
+        .load_execution_protocol_state_if_initialized("default")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        execution.work_items[&work_item_id].source_revision,
+        durable.revision
+    );
+    assert!(runtime
+        .runtime_db()
+        .source_revision_drifts("default")
+        .unwrap()
+        .is_empty());
+    assert!(runtime
+        .runtime_db()
+        .audit_events()
+        .recent(Some("default"), 100)
+        .unwrap()
+        .iter()
+        .any(|event| {
+            event.kind == "work_item_source_revision_reconciled"
+                && event.data["repair"] == "startup_recovery"
+                && event.data["work_item_id"] == work_item_id.as_str()
+                && event.data["source_revision"] == 1
+                && event.data["durable_revision"] == durable.revision
+        }));
+    // The offline audit verdict regresses from repairable to consistent.
+    let audit = crate::runtime_db::RuntimeDb::audit_work_item_source_revision_repair_read_only(
+        &runtime.agent_home().join(".holon/state/runtime.sqlite"),
+        Some("default"),
+        Some(&work_item_id),
+    )
+    .unwrap();
+    assert_eq!(audit.entries.len(), 1);
+    assert_eq!(audit.entries[0].verdict, "consistent");
+    assert!(audit.entries[0].already_consistent);
+    // Re-running recovery is a no-op once converged.
+    assert_eq!(
+        runtime
+            .runtime_db()
+            .recover_interrupted_runtime_state_at_startup()
+            .unwrap(),
+        crate::runtime_db::transitions::StartupRuntimeRecoveryReport::default()
+    );
+    // A new input is admitted and executed directly: no repair-block, no
+    // repair episode, no rejected-input receipt.
+    let mut fresh = trusted_operator_prompt(Some(&work_item_id), "new input after recovery");
+    fresh.priority = Priority::Interject;
+    let fresh = runtime.enqueue(fresh).await.unwrap();
+    runtime.recover_scheduler_bootstrap_claims().await.unwrap();
+    let scheduler_executor::RunLoopPoll::Message(admitted) =
+        scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+            .poll()
+            .await
+            .unwrap()
+    else {
+        panic!("reconciled registration must admit new input");
+    };
+    assert_eq!(admitted.message.id, fresh.id);
+    assert_eq!(
+        runtime
+            .runtime_db()
+            .queue_entries()
+            .latest(&fresh.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        QueueEntryStatus::Dequeued
+    );
+    let inspection = runtime.inspect_scheduler_repair().await.unwrap();
+    assert!(inspection.source_revision_drifts.is_empty());
+    assert!(inspection.source_revision_repair_blocks.is_empty());
+    assert!(!runtime
+        .storage()
+        .read_recent_briefs(100)
+        .unwrap()
+        .iter()
+        .any(|brief| {
+            brief.kind == BriefKind::Failure && brief.text.contains("this input was not executed")
+        }));
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
+async fn startup_recovery_leaves_unevidenced_source_revision_drift_fail_closed() {
+    // #4698 negative: without per-revision attribution evidence the startup
+    // reconcile stays fail-closed. The drift remains for the offline repair
+    // tool and new inputs keep receiving repair-block receipts.
+    let harness = LifecycleHarness::new();
+    let work_item_id = {
+        let runtime = harness.runtime();
+        let work = runtime
+            .create_work_item("unevidenced crash drift".into(), None, None, Vec::new())
+            .await
+            .unwrap();
+        runtime.pick_work_item(work.id.clone()).await.unwrap();
+        let original = runtime.latest_work_item(&work.id).await.unwrap().unwrap();
+        let registration = runtime
+            .runtime_db()
+            .transitions()
+            .load_execution_protocol_state_if_initialized("default")
+            .unwrap()
+            .unwrap()
+            .work_items[&work.id]
+            .state
+            .clone();
+        let message = trusted_operator_prompt(Some(&work.id), "in-flight turn");
+        let message = runtime.enqueue(message).await.unwrap();
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+                .poll()
+                .await
+                .unwrap()
+        else {
+            panic!("unevidenced fixture operator prompt must be claimed");
+        };
+        assert_eq!(scheduled.message.id, message.id);
+        runtime
+            .begin_dispatch_turn(
+                &scheduled.message,
+                None,
+                None,
+                scheduled
+                    .dispatch_plan
+                    .execution_admission_provenance
+                    .clone(),
+                &scheduled.dispatch_plan.prior_closure,
+            )
+            .await
+            .unwrap();
+        runtime
+            .update_work_item_fields(
+                work.id.clone(),
+                Some("unevidenced crash objective".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        crate::runtime::tests::support::seed_live_work_execution(runtime, &original, registration)
+            .await;
+        // Strip the attribution event for the durable revision so the gap
+        // has no evidence to reconcile from.
+        runtime
+            .runtime_db()
+            .transaction(|tx| {
+                tx.execute(
+                    "DELETE FROM audit_events
+                     WHERE agent_id = 'default' AND kind = 'work_item_written'
+                       AND (json_extract(data_json, '$.data.revision') = 2
+                            OR json_extract(data_json, '$.revision') = 2)
+                       AND (json_extract(data_json, '$.data.work_item_id') = ?1
+                            OR json_extract(data_json, '$.work_item_id') = ?1)",
+                    rusqlite::params![work.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        work.id
+    };
+    let (harness, report) = Box::pin(harness.recover_daemon_startup()).await;
+    let runtime = harness.runtime();
+    assert_eq!(report.work_item_source_revisions_reconciled, 0);
+    let drifted = runtime
+        .runtime_db()
+        .source_revision_drifts("default")
+        .unwrap();
+    assert_eq!(drifted.len(), 1);
+    assert_eq!(drifted[0].source_revision, 1);
+    assert!(runtime
+        .runtime_db()
+        .audit_events()
+        .recent(Some("default"), 100)
+        .unwrap()
+        .iter()
+        .all(|event| event.kind != "work_item_source_revision_reconciled"));
+    // The new input stays fail-closed behind the repair-block.
+    let fresh = trusted_operator_prompt(Some(&work_item_id), "new input without evidence");
+    runtime.enqueue(fresh).await.unwrap();
+    runtime.recover_scheduler_bootstrap_claims().await.unwrap();
+    match scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+        .poll()
+        .await
+        .unwrap()
+    {
+        scheduler_executor::RunLoopPoll::Message(admitted) => {
+            panic!(
+                "unevidenced drift must stay fail-closed, got admitted message {}",
+                admitted.message.id
+            );
+        }
+        _ => {}
+    }
+    assert!(runtime
+        .storage()
+        .read_recent_briefs(100)
+        .unwrap()
+        .iter()
+        .any(|brief| {
+            brief.kind == BriefKind::Failure && brief.text.contains("this input was not executed")
+        }));
+    let inspection = runtime.inspect_scheduler_repair().await.unwrap();
+    assert_eq!(inspection.source_revision_drifts.len(), 1);
+    assert!(inspection
+        .source_revision_repair_blocks
+        .iter()
+        .any(|block| block.drift_present && block.alert_created_event_seq.is_some()));
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
 async fn text_only_lifecycle_turn_preserves_waiting_or_paused_focus() {
     use crate::domain::execution_protocol::{
         ExecutionOutcome, TurnOutcome, TurnSettlement, WaitReference, WorkItemExecutionState,
