@@ -9,6 +9,44 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-11-30 incremental review
+
+The November 30 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `9aafdb9c4650d3a5764255e70a30e5ece63d549ab5b2a6af588ea1a9619cd8de`,
+6,900,321 bytes), refreshed every special-endpoint group (A: China region and
+plan endpoints, B: international vendors and aggregators), and resolved each
+drafted candidate against official endpoint sources. Direct HTTPS to
+`docs.mistral.ai`, `venice.ai`, and `api.venice.ai` still resets locally, so
+that evidence was captured through a reader channel. No credentials were read
+and no paid inference was called. No route changed this cycle: every drafted
+candidate was evaluated and declined under a recorded boundary.
+
+| Route | Decision |
+|---|---|
+| `venice@default/nvidia-nemotron-3-5-lightning-30b-a3b` | Not admitted: the official Venice [models API](https://api.venice.ai/api/v1/models) lists the ID live with 1,000,000 available context tokens and 32,768 max completion tokens, but marks it `betaModel: true` with empty traits. The [Venice catalog policy](../docs/implementation-decisions/092-venice-model-catalog.md) admits only current stable text models carrying the `default`, `default_reasoning`, `default_vision`, `default_code`, or `most_uncensored` traits and leaves the fast-changing recommendation and beta inventory to runtime discovery. |
+| `venice@default/qwen3-235b-a22b-thinking-2507` (with four non-routed IDs) | Retained: upstream marks five Venice records `status=deprecated`, but the same official models API returns them `offline: false` with no deprecation field and the marketing pages still sell them; the flags are aggregator drift, not a Venice contract. |
+| `opencode-go@{default,messages,responses}/gemini-4-argon` | Capacities stay null: the official [Go model listing](https://opencode.ai/inference/go/v1/models) publishes the model-level limit 1,048,576/65,536 — byte-identical across both listing spellings and unchanged since the 2026-11-26 sample — and Google's [model card](https://ai.google.dev/gemini-api/docs/models) corroborates the 1M context. Capacity certification on this provider follows each model's native protocol route only (`claude-haiku-5-5` → Messages, `gpt-6-luna`/`grok-4.7` → Responses, Hy4/`glm-5.3` → Chat); gemini-4-argon's native Go API is Google generate-content/interactions, which Holon does not register, so all three routes are translated and keep conservative facts. The upstream limit backfill is aggregator catch-up, and the per-route recheck entries stay open for translated-surface evidence. |
+| `mistral@default/mistral-large-latest` | Unchanged: the official [models overview](https://docs.mistral.ai/models.md) lists no `-latest` alias row at all, and the [Large 4 page](https://docs.mistral.ai/models/mistral-large-4-0) publishes no output-token ceiling and no alias binding statement. No official alias capacity contract exists to adopt; the upstream 1,048,576/262,144 values are aggregator data, and the routed `mistral-large-4` already carries its recorded facts. |
+| `openai@default/gpt-realtime-2.1`; `xiaomi@{default,token-plan}/mimo-v2.5-pro-ultraspeed` | Retained: the pinned refresh drafted both supplement models as MissingUpstream removals, but OpenAI's public [model index](https://developers.openai.com/api/docs/models.md) still lists GPT-Realtime-2.1 and Xiaomi's official [model page](https://mimo.mi.com/models/en-US/mimo-v2.5-pro-ultraspeed) still lists the ultraspeed ID; upstream index absence is not retirement evidence. |
+| `volcengine@coding/kimi-k2.8-preview`, `@plan` | Confirmed, no change: the Coding and Agent Plan tables plus the client configuration still agree on 1024K/128K (adopted 2026-11-29); the Agent Plan client's GLM-5.4 output conflict is likewise unchanged, so the 2026-11-26 coding-only contract stays. |
+| `volcengine@coding/doubao-embedding-vision` | Deferred again: the embedding/vision plan-table row is not a chat route; the standing plan-page embedding boundary also covers the Agent Plan row. |
+| Drafted macaron, healthcare, and internal IDs | Deferred: three macaron international entries, four OpenAI `gpt-6*` healthcare variants (still absent from the public model index), and `volcengine@coding/kimi-k3.1-pro-261024` repeat previously declined candidates with no new admission contract. |
+
+Non-route observations recorded for traceability: the OpenAI Codex docs now
+308-redirect to `learn.chatgpt.com` (outside this cycle's source allowlist, a
+follow-up verification item rather than a catalog change); OpenRouter's public
+list confirms `moonshotai/kimi-k2` and `qwen/qwen3-235b-a22b-thinking-2507`
+were removed there while `openrouter/auto` is still listed (neither removed
+ID is routed through OpenRouter); Venice's marketing page still displays
+`pareto` while the API excerpt does not capture its ID — no retirement
+evidence either way, and it is not a routed model; Mistral Large 3's
+deprecation and medium-3-5's retirement window are existing events with no
+routed `-latest` binding change; China plan endpoints were stable (Qianfan
+navigation-only churn, Tencent image/video/3D non-chat categories, Alibaba
+wording tweaks, Volcengine anchor-format changes, Tencent Hy-MT2 still listed
+alongside Hy-MT3); the sampled snapshot, artifact, refresh summary, and
+drafted supplement are restored, not committed.
+
 ## 2026-11-29 incremental review
 
 The November 29 Beijing cycle pinned the live `models.dev` payload
