@@ -130,7 +130,7 @@ internal class HolonViewModel(
     private val eventStreamIo = Dispatchers.IO.limitedParallelism(2)
     @Volatile private var liveEventLogEpoch: String? = null
     private var liveRosterRefreshJob: Job? = null
-    private var detailRefreshJob: Job? = null
+    private val detailRefresh = TurnDetailRefresh(viewModelScope)
     private var sourceInspectionJob: Job? = null
     private var sourceRequestId = 0L
     private var workspaceBrowseJob: Job? = null
@@ -1010,7 +1010,7 @@ internal class HolonViewModel(
         mutableState.update { it.copy(operatorPreviews = emptyMap(), tasks = emptyList(), selectedTask = null, taskOutput = null, tasksError = null) }
         briefLoader.reset()
         briefScope = null
-        detailRefreshJob?.cancel()
+        detailRefresh.cancel()
         readingCache.clear()
         artifactJob?.cancel()
         stopConversationStream()
@@ -1048,7 +1048,7 @@ internal class HolonViewModel(
             artifactJob?.cancel()
             briefLoader.reset()
             briefScope = null
-            detailRefreshJob?.cancel()
+            detailRefresh.cancel()
         }
         conversationJob?.cancel()
         stopConversationStream()
@@ -1179,7 +1179,7 @@ internal class HolonViewModel(
         briefLoader.reset()
         briefScope = null
         conversationJob?.cancel()
-        detailRefreshJob?.cancel()
+        detailRefresh.cancel()
         taskRefreshJob?.cancel()
         stopConversationStream()
         mutableState.update {
@@ -1731,7 +1731,7 @@ internal class HolonViewModel(
                 error = null,
             )
         }
-        scheduleTurnDetailRefresh(agent, turn.id, delayMillis = 0)
+        scheduleTurnDetailRefresh(agent, turn.id, immediate = true)
     }
 
     fun setTurnFullScreen(fullScreen: Boolean) = mutableState.update { it.copy(fullScreenTurn = fullScreen) }
@@ -1791,8 +1791,7 @@ internal class HolonViewModel(
                     }
                     mutableState.update {
                         val latest = it.conversationDetail ?: return@update it.copy(olderActivitiesBusy = false)
-                        val latestIds = latest.activities.mapTo(mutableSetOf(), HolonConversationActivity::id)
-                        val activities = page.activities.filterNot { activity -> activity.id in latestIds } + latest.activities
+                        val activities = mergeModelActivityPage(page.activities, latest.activities, keepOlder = true)
                         it.copy(
                             conversationDetail = latest.copy(
                                 activities = activities,
@@ -1814,7 +1813,7 @@ internal class HolonViewModel(
     }
 
     fun closeTurn() {
-        detailRefreshJob?.cancel()
+        detailRefresh.cancel()
         mutableState.update {
             it.copy(
                 selectedTurn = null,
@@ -2399,6 +2398,10 @@ internal class HolonViewModel(
             snapshot = { fresh -> withContext(Dispatchers.IO) { repository.conversation(agent, freshWindow = fresh) } },
             cursorOf = { it.snapshot.snapshotCursor },
             onSnapshot = { bundle, fresh, live ->
+                val previousSnapshot = state.value.conversation
+                if (fresh || previousSnapshot?.eventLogEpoch != bundle.snapshot.eventLogEpoch ||
+                    previousSnapshot?.runtimeId != bundle.snapshot.runtimeId
+                ) detailRefresh.cancel()
                 mutableState.update {
                     val keepHistory = !fresh && it.conversation?.eventLogEpoch == bundle.snapshot.eventLogEpoch &&
                         it.conversation?.runtimeId == bundle.snapshot.runtimeId
@@ -2449,41 +2452,39 @@ internal class HolonViewModel(
     private fun scheduleTurnDetailRefresh(
         agent: AgentSummary,
         turnId: String,
-        delayMillis: Long = 180,
+        immediate: Boolean = false,
     ) {
         val expectedScope = state.value.session?.scopeKey
-        detailRefreshJob?.cancel()
-        detailRefreshJob =
-            viewModelScope.launch {
-                if (delayMillis > 0) delay(delayMillis)
-                runCatching {
-                    withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId) }
-                }.onSuccess { detail ->
-                    if (state.value.session?.scopeKey == expectedScope && state.value.selectedAgent?.id == agent.id && state.value.selectedTurn?.id == turnId) {
-                        mutableState.update {
-                            val previous = it.conversationDetail
-                            val keepOlder = it.olderActivitiesLoaded && previous?.eventLogEpoch == detail.eventLogEpoch
-                            val merged = if (keepOlder && previous != null) {
-                                val latestIds = detail.activities.mapTo(mutableSetOf(), HolonConversationActivity::id)
-                                detail.copy(
-                                    activities = previous.activities.filterNot { activity -> activity.id in latestIds } + detail.activities,
-                                    hasMore = previous.hasMore,
-                                    nextBeforeCursor = previous.nextBeforeCursor,
-                                )
-                            } else detail
-                            it.copy(
-                                conversationDetail = merged,
-                                olderActivitiesLoaded = keepOlder,
-                                detailBusy = false,
-                            )
-                        }
-                    }
-                }.onFailure { error ->
-                    if (error !is CancellationException && state.value.session?.scopeKey == expectedScope && state.value.selectedAgent?.id == agent.id && state.value.selectedTurn?.id == turnId) {
-                        mutableState.update { it.copy(detailBusy = false, error = humanError(error)) }
+        fun isStillOpen(): Boolean =
+            state.value.session?.scopeKey == expectedScope &&
+                state.value.selectedAgent?.id == agent.id && state.value.selectedTurn?.id == turnId
+        detailRefresh.request(immediate) {
+            if (!isStillOpen()) return@request
+            runCatching {
+                withContext(Dispatchers.IO) { repository.conversationDetail(agent.id, turnId) }
+            }.onSuccess { detail ->
+                if (isStillOpen()) {
+                    mutableState.update {
+                        val previous = it.conversationDetail?.takeIf { prior -> prior.eventLogEpoch == detail.eventLogEpoch }
+                        val keepOlder = it.olderActivitiesLoaded && previous != null
+                        val merged = detail.copy(
+                            activities = mergeModelActivityPage(previous?.activities.orEmpty(), detail.activities, keepOlder),
+                            hasMore = if (keepOlder && previous != null) previous.hasMore else detail.hasMore,
+                            nextBeforeCursor = if (keepOlder && previous != null) previous.nextBeforeCursor else detail.nextBeforeCursor,
+                        )
+                        it.copy(
+                            conversationDetail = merged,
+                            olderActivitiesLoaded = keepOlder,
+                            detailBusy = false,
+                        )
                     }
                 }
+            }.onFailure { error ->
+                if (error !is CancellationException && isStillOpen()) {
+                    mutableState.update { it.copy(detailBusy = false, error = humanError(error)) }
+                }
             }
+        }
     }
 
     private fun stopConversationStream() {
