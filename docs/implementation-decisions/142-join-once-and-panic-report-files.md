@@ -35,7 +35,10 @@ a process-wide hook that writes plain report files under
 - Local move-then-await sites (host handle slots, `run_once` temporary
   runtimes, `holon-web-retrieval` reader tasks) were audited and left on
   raw `JoinHandle`: they consume the handle by value exactly once and
-  cannot re-poll it.
+  cannot re-poll it. The daemon deletion coordinator's four select-loop
+  slots (`deletion`/`retirement`/`reminders`/`trash_sweep`) were migrated
+  to `JoinOnce` in #4701; their branch-body clearing is respawn
+  bookkeeping, not the single-poll guarantee.
 - The wrapper's re-poll degradation to `Pending` trades a possible caller
   hang for not losing the whole daemon to a worker panic; the original
   panic remained unreproducible deliberately, so static audit coverage plus
