@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::host::RuntimeHost;
+use crate::runtime::join_once::JoinOnce;
 use crate::types::deletion_failure::{classify_deletion_failure, deletion_failure_message};
 use crate::types::deletion_failure::{mark_ownership_unresolved, DeletionFailureClass};
 use crate::types::*;
@@ -221,14 +222,14 @@ impl RuntimeHost {
         let mut startup_recovery_complete = false;
         let mut sweep = tokio::time::interval(DELETION_SWEEP_INTERVAL);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut deletion: Option<tokio::task::JoinHandle<Result<()>>> = None;
-        let mut retirement: Option<tokio::task::JoinHandle<Result<()>>> = None;
+        let mut deletion: Option<JoinOnce<Result<()>>> = None;
+        let mut retirement: Option<JoinOnce<Result<()>>> = None;
         let mut idle_cursor = None;
         let mut cleanup_cursor = None;
         let mut reminder_cursor = None;
         let mut residue_drain_at: Option<tokio::time::Instant> = None;
-        let mut reminders: Option<tokio::task::JoinHandle<Result<Option<String>>>> = None;
-        let mut trash_sweep: Option<tokio::task::JoinHandle<()>> = None;
+        let mut reminders: Option<JoinOnce<Result<Option<String>>>> = None;
+        let mut trash_sweep: Option<JoinOnce<()>> = None;
         loop {
             let retry_delay = self
                 .next_deletion_coordinator_delay()
@@ -246,7 +247,7 @@ impl RuntimeHost {
                     residue_drain_at = self.scan_legacy_deletion_residue_step().await;
                     if trash_sweep.is_none() {
                         let host = self.clone();
-                        trash_sweep = Some(tokio::spawn(async move {
+                        trash_sweep = Some(JoinOnce::new(tokio::spawn(async move {
                             // Removals run off the coordinator so a large
                             // orphan tree cannot stall shutdown admission.
                             match host.sweep_orphan_agent_home_trash().await {
@@ -257,7 +258,7 @@ impl RuntimeHost {
                                 }
                                 Err(error) => warn!(%error, "orphan agent home trash sweep failed"),
                             }
-                        }));
+                        })));
                     }
                     let config = self.config();
                     let enabled = config.stored_config.runtime.reclamation.reminders_enabled.unwrap_or(true);
@@ -268,19 +269,19 @@ impl RuntimeHost {
                     }
                     if enabled && reminders.is_none() {
                         let host=self.clone(); let cursor=reminder_cursor.take();
-                        reminders=Some(tokio::spawn(async move { host.process_subagent_reminder_batch(cursor).await }));
+                        reminders=Some(JoinOnce::new(tokio::spawn(async move { host.process_subagent_reminder_batch(cursor).await })));
                     }
                     if retirement.is_none() {
                         let grace = Duration::from_secs(config.stored_config.runtime.reclamation.idle_grace_seconds.unwrap_or(600).max(1));
                         match self.scan_idle_runtime_candidates(&mut idle_cursor, DELETION_BATCH_LIMIT, grace, config.stored_config.runtime.reclamation.idle_retirement_enabled.unwrap_or(false)).await {
                             Ok(candidates) => if let Some((agent_id, generation)) = candidates.into_iter().next() {
                                 let host = self.clone();
-                                retirement = Some(tokio::spawn(async move { host.try_retire_idle_runtime(&agent_id, generation).await }));
+                                retirement = Some(JoinOnce::new(tokio::spawn(async move { host.try_retire_idle_runtime(&agent_id, generation).await })));
                             },
                             Err(error) => warn!(%error, "idle runtime observation failed"),
                         }
                     }
-                    if deletion.is_none() { deletion = Some(self.spawn_deletion_batch()); }
+                    if deletion.is_none() { deletion = Some(JoinOnce::new(self.spawn_deletion_batch())); }
                 }
                 _ = async { tokio::time::sleep_until(residue_drain_at.unwrap()).await }, if residue_drain_at.is_some() => {
                     // Paced continuation of the legacy residue scan pass; it
@@ -288,15 +289,15 @@ impl RuntimeHost {
                     residue_drain_at = self.scan_legacy_deletion_residue_step().await;
                 }
                 _ = self.inner.daemon_deletion_notify.notified(), if startup_recovery_complete => {
-                    if deletion.is_none() { deletion = Some(self.spawn_deletion_batch()); }
+                    if deletion.is_none() { deletion = Some(JoinOnce::new(self.spawn_deletion_batch())); }
                 }
                 _ = tokio::time::sleep(retry_delay), if startup_recovery_complete && deletion.is_none() => {
-                    deletion = Some(self.spawn_deletion_batch());
+                    deletion = Some(JoinOnce::new(self.spawn_deletion_batch()));
                 }
                 result = async { deletion.as_mut().unwrap().await }, if deletion.is_some() => {
                     deletion = None;
                     if !matches!(result, Ok(Ok(()))) { warn!(?result, "deletion batch failed"); }
-                    if self.runtime_db().agent_deletions().due_jobs(Utc::now(), 1).is_ok_and(|jobs| !jobs.is_empty()) { deletion = Some(self.spawn_deletion_batch()); }
+                    if self.runtime_db().agent_deletions().due_jobs(Utc::now(), 1).is_ok_and(|jobs| !jobs.is_empty()) { deletion = Some(JoinOnce::new(self.spawn_deletion_batch())); }
                 }
                 result = async { reminders.as_mut().unwrap().await }, if reminders.is_some() => {
                     reminders=None;
