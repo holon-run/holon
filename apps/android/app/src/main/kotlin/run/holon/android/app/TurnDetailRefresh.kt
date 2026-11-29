@@ -50,6 +50,7 @@ internal data class ActivityPageRepair(
     private val tail: HolonConversationDetail = fresh,
     private val newestRevision: Long = fresh.detailRevision,
     private val pendingReads: Map<String, Long> = emptyMap<String, Long>().recordPendingReads(fresh),
+    private val freshnessRetries: Int = 0,
     private val chain: Any = Any(),
 ) {
     private val oldestFresh = fresh.activities.filter { it.eventSeq != null }.minWithOrNull(activityOrder)
@@ -88,11 +89,21 @@ internal data class ActivityPageRepair(
                 newestRevision = maxOf(newestRevision, tail.detailRevision),
                 pendingReads = pendingReads.recordPendingReads(tail),
             ).recheckCoveredPendingRequests()
+        } else if (tail.eventLogEpoch == fresh.eventLogEpoch) {
+            ActivityPageRepair(
+                tail, display().activities,
+                newestRevision = maxOf(newestRevision, tail.detailRevision),
+                freshnessRetries = freshnessRetries,
+            )
         } else ActivityPageRepair(tail, display().activities)
     }
 
     fun ownsRead(startedFrom: ActivityPageRepair, before: String): Boolean =
         chain === startedFrom.chain && cursor == before
+
+    fun delayAfter(previous: ActivityPageRepair): Long =
+        if (chain === previous.chain || freshnessRetries < 2) 180
+        else 1_000L shl (freshnessRetries - 2)
 
     /** Coverage and request freshness are independent: a later page can observe a newer turn revision. */
     private fun recheckCoveredPendingRequests(): ActivityPageRepair {
@@ -103,7 +114,9 @@ internal data class ActivityPageRepair(
             it.isPendingModelRequest && it.id !in tailIds &&
                 pendingReads[it.id]?.let { readAt -> readAt < newestRevision } == true
         }
-        return if (stale) ActivityPageRepair(tail, rows, newestRevision = newestRevision) else this
+        return if (stale) ActivityPageRepair(
+            tail, rows, newestRevision = newestRevision, freshnessRetries = minOf(freshnessRetries + 1, 6),
+        ) else this
     }
 }
 
@@ -136,8 +149,10 @@ internal suspend fun repairActivityPages(
         val latest = current() ?: return
         if (!latest.ownsRead(startedFrom, before)) continue
         val page = read.getOrNull() ?: return
-        publish(latest.append(before, page) ?: return)
-        // Leave room for foreground paging before the next read.
-        delay(180)
+        val advanced = latest.append(before, page) ?: return
+        publish(advanced)
+        if (advanced.cursor == null) return
+        // Yield between pages and back off when unrelated turn commits repeatedly force a full rescan.
+        delay(advanced.delayAfter(latest))
     }
 }

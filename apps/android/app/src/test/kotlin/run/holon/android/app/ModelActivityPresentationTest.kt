@@ -1,7 +1,10 @@
 package run.holon.android.app
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -232,7 +235,7 @@ class ModelActivityPresentationTest {
         assertEquals(listOf("A", "deeper", "B"), reads)
         val final = requireNotNull(repair)
         assertTrue(final.covered)
-        assertEquals(listOf(tool(111), tool(110), tool(105), settled, tool(20)), final.display().activities)
+        assertEquals(listOf(tool(20), settled, tool(105), tool(110), tool(111)), final.display().activities)
         assertEquals("older", final.display().nextBeforeCursor)
     }
 
@@ -244,6 +247,43 @@ class ModelActivityPresentationTest {
         assertTrue(final.covered)
         assertNull(final.cursor)
         assertEquals("older", final.display().nextBeforeCursor)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `continuous revision churn backs off repeated repair sweeps without forgetting the target`() = runTest {
+        val pending = request("request", 80, 1, "in_flight")
+        val settled = request("request", 80, 2, "succeeded")
+        var repair = ActivityPageRepair(detail(listOf(tool(110)), "A", 10), listOf(tool(20), pending))
+        val reads = mutableListOf<String>()
+        var revision = 10L
+        val worker = launch {
+            repairActivityPages(
+                current = { repair },
+                load = { cursor ->
+                    reads += cursor
+                    when (cursor) {
+                        "A" -> detail(listOf(if (revision == 12L) settled else pending), "deeper", revision)
+                        "deeper" -> detail(listOf(tool(20)), "older", ++revision)
+                        else -> error("Unexpected cursor: $cursor")
+                    }
+                },
+                publish = { repair = it },
+            )
+        }
+        advanceTimeBy(540)
+        runCurrent()
+        assertEquals(listOf("A", "deeper", "A", "deeper"), reads)
+        assertTrue(pending in repair.display().activities)
+        advanceTimeBy(999)
+        runCurrent()
+        assertEquals(4, reads.size)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(5, reads.size)
+        worker.join()
+        assertTrue(repair.covered)
+        assertEquals(listOf(tool(20), settled, tool(110)), repair.display().activities)
+        assertEquals(listOf("A", "deeper", "A", "deeper", "A", "deeper"), reads)
     }
 
     @Test fun `an obsolete read failure cannot stop its replacement cursor chain`() = runTest {
