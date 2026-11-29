@@ -109,12 +109,13 @@ enum ActivityPresentation {
         return values.compactMap { try? ReadingActivity($0) }
     }
 
-    /// Update a complete visible active page at a stream checkpoint. Paged
-    /// windows and terminal detail still use the existing invalidation path.
+    /// Update a complete visible active page at a stream checkpoint. Partial,
+    /// paged, and terminal detail still use the existing invalidation path.
     static func applyingLiveUpserts(
         _ upserts: [JSONValue], to page: JSONValue, turn: JSONValue, detailRevision: Int64
     ) -> JSONValue? {
         guard turn["execution"]?["kind"] == .string("active"),
+              turn["detail_coverage"]?["kind"] == .string("complete"),
               page["has_more"] == .bool(false), page["client_window_trimmed"] != .bool(true),
               page["coverage"]?["kind"] == .string("complete"),
               let cachedRevision = page["detail_revision"]?.readingInteger, detailRevision > cachedRevision,

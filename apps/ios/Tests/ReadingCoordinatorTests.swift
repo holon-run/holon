@@ -43,14 +43,16 @@ private func readingReadState(
 }
 
 private func readingTurn(_ id: String, index: Int64, text: String? = nil,
-                         execution: String? = nil) -> JSONValue {
+                         execution: String? = nil, detailCoverage: JSONValue? = nil,
+                         revision: Int64 = 1) -> JSONValue {
     var fields: [String: JSONValue] = [
         "turn_id": .string(id),
         "key": .object(["turn_id": .string(id), "turn_index": .integer(index)]),
-        "revision": .integer(1), "brief_ids": .array([.string("brief")])
+        "revision": .integer(revision), "brief_ids": .array([.string("brief")])
     ]
     if let text { fields["summary"] = .string(text) }
     if let execution { fields["execution"] = .object(["kind": .string(execution)]) }
+    if let detailCoverage { fields["detail_coverage"] = detailCoverage }
     return .object(fields)
 }
 
@@ -1594,7 +1596,8 @@ final class ReadingCoordinatorTests: XCTestCase {
     }
 
     func testActiveModelRequestUpdatesInPlaceAtCheckpointWithoutRefetch() async throws {
-        let turn = readingTurn("turn", index: 1, execution: "active")
+        let turn = readingTurn("turn", index: 1, execution: "active",
+                               detailCoverage: .object(["kind": .string("complete")]))
         let (coordinator, fake, _) = try await start(turns: [turn])
         await coordinator.loadActivities("turn")
         let id = "model_request:turn:1:1"
@@ -1620,6 +1623,34 @@ final class ReadingCoordinatorTests: XCTestCase {
         try await commitDetailBatch(fake, sequence: 10)
         try await wait { coordinator.snapshot?.snapshotCursor == "live-10" }
         XCTAssertEqual(ActivityPresentation.items(coordinator.activities["turn"]).map(\.raw), [success])
+        let calls = await fake.activityCursors
+        XCTAssertEqual(calls, [nil])
+        coordinator.disconnect()
+    }
+
+    func testActiveActivityPageIsInvalidatedWhenCoverageBecomesPartial() async throws {
+        let turn = readingTurn("turn", index: 1, execution: "active",
+                               detailCoverage: .object(["kind": .string("complete")]))
+        let (coordinator, fake, _) = try await start(turns: [turn])
+        await coordinator.loadActivities("turn")
+        let id = "model_request:turn:1:1"
+        let request: JSONValue = .object([
+            "id": .string(id), "kind": .string("model_request"), "summary": .string("unused"),
+            "key": .object(["event_seq": .integer(8), "activity_id": .string(id)]),
+            "revision": .integer(1), "status": .string("in_flight")
+        ])
+        try await beginDetailBatch(fake, sequence: 8, detailRevision: 2, turn: turn, activities: [request])
+        try await commitDetailBatch(fake, sequence: 8)
+        try await wait { coordinator.snapshot?.snapshotCursor == "live-8" }
+        XCTAssertEqual(ActivityPresentation.items(coordinator.activities["turn"]).map(\.raw), [request])
+        let partial = readingTurn("turn", index: 1, execution: "active",
+                                  detailCoverage: .object(["kind": .string("partial"),
+                                                           "reason": .string("unknown_activity_type")]),
+                                  revision: 2)
+        try await beginDetailBatch(fake, sequence: 9, detailRevision: 3, turn: partial, activities: [request])
+        try await commitDetailBatch(fake, sequence: 9)
+        try await wait { coordinator.snapshot?.snapshotCursor == "live-9" }
+        XCTAssertNil(coordinator.activities["turn"])
         let calls = await fake.activityCursors
         XCTAssertEqual(calls, [nil])
         coordinator.disconnect()
