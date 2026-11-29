@@ -258,7 +258,7 @@ jobs:
       MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
       MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
       MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
-      HOLON_SPARKLE_FEED_URL: ${{ vars.HOLON_SPARKLE_FEED_URL }}
+      HOLON_SPARKLE_FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.xml
       HOLON_SPARKLE_PUBLIC_KEY: ${{ secrets.HOLON_SPARKLE_PUBLIC_KEY }}
       HOLON_SPARKLE_PRIVATE_KEY: ${{ secrets.HOLON_SPARKLE_PRIVATE_KEY }}
     steps:
@@ -288,7 +288,6 @@ jobs:
             MACOS_NOTARY_APPLE_ID
             MACOS_NOTARY_PASSWORD
             MACOS_NOTARY_TEAM_ID
-            HOLON_SPARKLE_FEED_URL
             HOLON_SPARKLE_PUBLIC_KEY
             HOLON_SPARKLE_PRIVATE_KEY
           )
@@ -351,7 +350,8 @@ jobs:
           set -euo pipefail
           scripts/generate-macos-appcast.sh \
             dist \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/"
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/" \
+            "Holon-${GITHUB_REF_NAME#v}.dmg"
 
       - name: Upload macOS app artifact
         uses: actions/upload-artifact@v4

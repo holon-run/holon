@@ -252,6 +252,7 @@ struct HolonMenuView: View {
             Button(L10n.text("Check for Updates…")) {
                 updater.checkForUpdates()
             }
+            .disabled(!updater.isConfigured)
 
             Button(L10n.text("Install Command Line Tool…")) {
                 Task { await viewModel.installCommandLineTool() }

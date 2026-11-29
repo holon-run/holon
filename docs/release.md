@@ -19,11 +19,9 @@ Local packaging:
 make macos-menu-package
 ```
 
-Pull requests that change the macOS menu app or its packaging scripts run the
-`macos-app` CI job on `macos-latest`, which builds and tests the app and
-produces an unsigned DMG. Pull requests that change Rust code run the lighter
-`Rust darwin check` job (`cargo check` for both aarch64 and x86_64 targets);
-documentation-only or Linux-only changes schedule neither.
+The `macos-app` job in the nightly/manual full CI sweep builds and tests the
+app and produces an unsigned DMG. Run `make macos-menu-test` locally when
+changing the menu app; pull requests do not run the macOS packaging job.
 
 The script always verifies the bundle and emits `Holon-<version>.dmg` plus a
 SHA-256 file. Local notarization may use `MACOS_NOTARY_PROFILE`. GitHub Actions
@@ -36,17 +34,32 @@ imports the Developer ID certificate and uses Apple ID notarization with:
 - `HOLON_SPARKLE_PUBLIC_KEY`
 - `HOLON_SPARKLE_PRIVATE_KEY`, used only to sign update archives and appcast
   entries
-- `HOLON_SPARKLE_FEED_URL`
 
-These values are required for production tag releases. An unsigned local bundle
-remains supported for development and smoke verification.
+These values are required for production tag releases. Official bundles use the
+repository's GitHub Releases stable `releases/latest/download/appcast.xml`
+asset, not a separate host. Beta tags do not publish a menu app or appcast.
+Local packages without Sparkle configuration do not check for updates; to test
+a separate signed feed, set both `HOLON_SPARKLE_FEED_URL` and
+`HOLON_SPARKLE_PUBLIC_KEY`. Keep the production Sparkle key stable across
+releases; already-installed copies use their embedded key to verify updates.
 
 The tag-based `Release` workflow already includes the macOS app job. It imports
 the certificate into a temporary keychain, signs the app and bundled runtime,
-notarizes both the app archive and DMG, staples the notarization ticket, signs
-the Sparkle appcast, and publishes the DMG with the other release assets. The
+notarizes both the app archive and DMG, staples the notarization ticket,
+generates an appcast with the signed DMG enclosure, and refuses to publish if
+that entry is missing its Sparkle signature. The
 certificate secret must contain the base64-encoded `.p12` export; no signing
 secret is needed for pull requests.
+
+After publishing a stable release that contains the startup fix, verify in a
+separate macOS user account that its GitHub appcast resolves to that release.
+When another stable release is available, launch the previous fixed build
+without using **Check for Updates…**, confirm that Sparkle offers the newer
+build, and install and relaunch it. Sparkle schedules checks and respects
+user preferences; automatic checking does not imply silent installation.
+For older copies that never started their updater, use **Check for Updates…**
+if they were installed from the official DMG, or replace a package with missing
+Sparkle configuration by installing an official DMG.
 
 Every release tag is blocked until the **Release E2E** workflow has passed for
 the exact tag commit and intended release tag. That workflow builds one
