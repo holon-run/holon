@@ -31,11 +31,5 @@
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
-    <key>SUEnableAutomaticChecks</key>
-    <true/>
-    <key>SUFeedURL</key>
-    <string>$(HOLON_SPARKLE_FEED_URL)</string>
-    <key>SUPublicEDKey</key>
-    <string>$(HOLON_SPARKLE_PUBLIC_KEY)</string>
 </dict>
 </plist>

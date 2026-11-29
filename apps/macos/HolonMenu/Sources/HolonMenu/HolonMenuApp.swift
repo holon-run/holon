@@ -7,10 +7,11 @@ enum HolonMenuApp {
     static func main() {
         let application = NSApplication.shared
         let statusController = HolonMenuStatusController()
-        let delegate = HolonMenuAppDelegate {
+        let updater = HolonUpdater()
+        let delegate = HolonMenuAppDelegate(startUpdater: updater.start) {
             statusController.install(
                 viewModel: HolonMenuViewModel(client: HolonCLIClient()),
-                updater: HolonUpdater()
+                updater: updater
             )
         }
         application.delegate = delegate

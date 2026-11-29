@@ -4,19 +4,21 @@ import XCTest
 
 @MainActor
 final class HolonMenuAppDelegateTests: XCTestCase {
-    func testLaunchInstallsMenuWithoutCreatingAWindow() async {
+    func testLaunchInstallsMenuAndStartsUpdaterWithoutCreatingAWindow() async {
         let application = NSApplication.shared
         let previousPolicy = application.activationPolicy()
         defer { application.setActivationPolicy(previousPolicy) }
         let windows = application.windows
-        var installations = 0
-        let delegate = HolonMenuAppDelegate { installations += 1 }
+        var launchActions: [String] = []
+        let delegate = HolonMenuAppDelegate(startUpdater: { launchActions.append("updater") }) {
+            launchActions.append("menu")
+        }
 
         delegate.applicationDidFinishLaunching(
             Notification(name: NSApplication.didFinishLaunchingNotification, object: application)
         )
 
-        XCTAssertEqual(installations, 1)
+        XCTAssertEqual(launchActions, ["menu", "updater"])
         XCTAssertEqual(application.activationPolicy(), .accessory)
         XCTAssertEqual(application.windows, windows)
     }
@@ -25,7 +27,9 @@ final class HolonMenuAppDelegateTests: XCTestCase {
         let application = NSApplication.shared
         let windows = application.windows
         var installations = 0
-        let delegate = HolonMenuAppDelegate { installations += 1 }
+        let delegate = HolonMenuAppDelegate(startUpdater: { XCTFail("Reopen must not start the updater") }) {
+            installations += 1
+        }
 
         XCTAssertFalse(delegate.applicationShouldHandleReopen(application, hasVisibleWindows: false))
         XCTAssertFalse(delegate.applicationShouldHandleReopen(application, hasVisibleWindows: true))
@@ -34,7 +38,7 @@ final class HolonMenuAppDelegateTests: XCTestCase {
     }
 
     func testClosingLastWindowDoesNotTerminateMenuApp() async {
-        let delegate = HolonMenuAppDelegate {}
+        let delegate = HolonMenuAppDelegate(startUpdater: {}) {}
 
         XCTAssertFalse(delegate.applicationShouldTerminateAfterLastWindowClosed(NSApplication.shared))
     }

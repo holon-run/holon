@@ -15,14 +15,29 @@ private final class InstallHandler: @unchecked Sendable {
 
 @MainActor
 final class HolonUpdater: NSObject, SPUUpdaterDelegate {
-    private lazy var controller = SPUStandardUpdaterController(
-        startingUpdater: true,
-        updaterDelegate: self,
-        userDriverDelegate: nil
-    )
+    let isConfigured: Bool
+    private var controller: SPUStandardUpdaterController?
+
+    init(info: [String: Any] = Bundle.main.infoDictionary ?? [:]) {
+        let feed = (info["SUFeedURL"] as? String).flatMap { URLComponents(string: $0) }
+        let key = (info["SUPublicEDKey"] as? String).flatMap { Data(base64Encoded: $0) }
+        isConfigured = feed?.scheme == "https" && feed?.host?.isEmpty == false && key?.count == 32
+        super.init()
+    }
+
+    func start() {
+        guard isConfigured, controller == nil else { return }
+        let controller = SPUStandardUpdaterController(
+            startingUpdater: false,
+            updaterDelegate: self,
+            userDriverDelegate: nil
+        )
+        self.controller = controller
+        controller.startUpdater()
+    }
 
     func checkForUpdates() {
-        controller.checkForUpdates(nil)
+        controller?.checkForUpdates(nil)
     }
 
     nonisolated func updater(
