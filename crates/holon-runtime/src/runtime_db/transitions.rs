@@ -590,6 +590,7 @@ pub(crate) struct StartupRuntimeRecoveryReport {
     pub daemon_restart_turns: usize,
     pub interrupted_execution_attempts: usize,
     pub interrupted_attempts_finalized: usize,
+    pub work_item_source_revisions_reconciled: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1288,6 +1289,22 @@ impl RuntimeDb {
             for record in finalized.queue_writes {
                 current_queue_writes.insert(record.message_id.clone(), record);
             }
+            // #4698 (operator ruling A): the same startup transaction must
+            // converge agent-side WorkItem source revisions that ended up
+            // behind their durable revisions, by re-issuing the existing
+            // evidence-fenced ReconcileWorkItemSourceRevision command (#3816).
+            // Anything without complete per-revision attribution stays
+            // fail-closed for the offline repair tool.
+            let reconciled = reconcile_work_item_source_revisions_at_startup_tx(
+                tx,
+                recovered_at,
+                &mut report,
+            )?;
+            if input_scopes.is_some() {
+                for (agent, facts) in reconciled.input_facts {
+                    input_facts.entry(agent).or_default().extend(facts);
+                }
+            }
             if let Some(metadata) = task_metadata { metadata.finish(tx, &input_commands)?; }
             if let Some(scopes)=input_scopes {
                 for (agent,facts) in input_facts {
@@ -1596,6 +1613,198 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
             )?;
             report.interrupted_attempts_finalized += 1;
         }
+    }
+    Ok(writes)
+}
+
+/// #4698 (operator ruling A): converge WorkItem registrations stranded behind
+/// their durable revision inside the startup recovery transaction. Re-issues
+/// the existing evidence-fenced `ReconcileWorkItemSourceRevision` command
+/// (#3816) for every open WorkItem whose registration `source_revision` is
+/// behind `work_items.revision` and whose per-revision attribution evidence
+/// (`work_item_written`) is complete for the whole gap. Anything else stays
+/// fail-closed: startup never invents attribution evidence, and the offline
+/// repair tool remains the only path for those rows.
+fn reconcile_work_item_source_revisions_at_startup_tx(
+    tx: &Transaction<'_>,
+    recovered_at: chrono::DateTime<Utc>,
+    report: &mut StartupRuntimeRecoveryReport,
+) -> Result<FinalizedInterruptedWrites> {
+    let drifted: Vec<(String, String, u64, u64)> = {
+        let mut statement = tx.prepare(
+            "SELECT w.agent_id, w.work_item_id, w.payload_json, e.payload_json
+             FROM work_items w JOIN execution_protocol_work_items e
+               ON e.agent_id = w.agent_id AND e.work_item_id = w.work_item_id
+             ORDER BY w.agent_id, w.work_item_id",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .map(|row| {
+                let (agent_id, work_item_id, work, execution) = row?;
+                let work: crate::types::WorkItemRecord = serde_json::from_str(&work)?;
+                let execution: crate::domain::execution_protocol::WorkItemExecutionRecord =
+                    serde_json::from_str(&execution)?;
+                Ok::<_, anyhow::Error>((agent_id, work_item_id, work, execution))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .filter(|(_, _, work, execution)| {
+                work.state == crate::types::WorkItemState::Open
+                    && execution.source_revision < work.revision
+            })
+            .map(|(agent_id, work_item_id, work, execution)| {
+                (
+                    agent_id,
+                    work_item_id,
+                    execution.source_revision,
+                    work.revision,
+                )
+            })
+            .collect()
+    };
+    let mut writes = FinalizedInterruptedWrites::default();
+    if drifted.is_empty() {
+        return Ok(writes);
+    }
+    // All open attempts were interrupted or settled earlier in this
+    // transaction, but a per-agent registration state is still loaded once
+    // here so the pre-checks see the exact rows the JOIN observed.
+    let mut last_agent: Option<String> = None;
+    let mut state: Option<crate::domain::execution_protocol::ExecutionProtocolState> = None;
+    for (agent_id, work_item_id, source_revision, durable_revision) in drifted {
+        if last_agent.as_deref() != Some(agent_id.as_str()) {
+            state = Some(execution_protocol_repository::load_state_tx(tx, &agent_id)?);
+            last_agent = Some(agent_id.clone());
+        }
+        let Some(current) = state.as_ref() else {
+            bail!("startup reconcile lost the state for {agent_id}");
+        };
+        let Some(registration) = current.work_items.get(&work_item_id) else {
+            bail!("startup reconcile lost the registration for {agent_id}/{work_item_id}");
+        };
+        if current.open_attempt().is_some()
+            || matches!(
+                registration.state,
+                crate::domain::execution_protocol::WorkItemExecutionState::Terminal { .. }
+            )
+        {
+            tracing::warn!(
+                agent_id = %agent_id,
+                work_item_id = %work_item_id,
+                source_revision,
+                durable_revision,
+                "startup WorkItem source revision reconcile skipped: \
+                 non-reconcilable registration state"
+            );
+            continue;
+        }
+        let missing = execution_protocol_repository::missing_revision_attribution_tx(
+            tx,
+            &agent_id,
+            &work_item_id,
+            source_revision + 1,
+            durable_revision,
+        )?;
+        if !missing.is_empty() {
+            // Fail closed: the reconcile command is evidence-fenced, so a
+            // gap without attribution evidence stays for the offline
+            // repair tool instead of being adopted by startup.
+            tracing::warn!(
+                agent_id = %agent_id,
+                work_item_id = %work_item_id,
+                missing = missing
+                    .iter()
+                    .map(|revision| revision.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "startup WorkItem source revision reconcile skipped: \
+                 missing attribution evidence"
+            );
+            continue;
+        }
+        let fingerprint = super::work_item_source_revision_repair::evidence_fingerprint(
+            tx,
+            &agent_id,
+            &work_item_id,
+            source_revision,
+            durable_revision,
+        )?;
+        let command =
+            crate::domain::execution_protocol::ExecutionProtocolCommand::ReconcileWorkItemSourceRevision(
+                crate::domain::execution_protocol::ReconcileWorkItemSourceRevision {
+                    command_id: format!(
+                        "work_item:reconcile_source_revision:{}:{}",
+                        work_item_id, durable_revision
+                    ),
+                    work_item_id: work_item_id.clone(),
+                    expected_source_revision: source_revision,
+                    source_revision: durable_revision,
+                    evidence_fingerprint: fingerprint.clone(),
+                },
+            );
+        let prepared = match execution_protocol_repository::validate_execution_commands_tx(
+            tx,
+            &agent_id,
+            None,
+            std::slice::from_ref(&command),
+            &[],
+            &[],
+            &[],
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Fail closed: recovery never widens reconcile authority.
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    work_item_id = %work_item_id,
+                    error = %error,
+                    "startup WorkItem source revision reconcile rejected"
+                );
+                continue;
+            }
+        };
+        let (_, facts) =
+            execution_protocol_repository::persist_execution_commands_with_touched_facts_tx(
+                tx, prepared,
+            )?;
+        append_audit_event_tx(
+            tx,
+            Some(&agent_id),
+            &AuditEvent {
+                id: format!(
+                    "audit:startup-work-item-source-revision-reconciled:{agent_id}:{}:{durable_revision}",
+                    work_item_id
+                ),
+                event_seq: 0,
+                event_log_epoch: String::new(),
+                created_at: recovered_at,
+                kind: "work_item_source_revision_reconciled".into(),
+                contract_version: crate::runtime_event::LEGACY_RUNTIME_EVENT_CONTRACT_VERSION,
+                payload_schema: crate::runtime_event::LEGACY_PAYLOAD_SCHEMA.to_string(),
+                payload_schema_version: 1,
+                data: serde_json::json!({
+                    "agent_id": &agent_id,
+                    "work_item_id": &work_item_id,
+                    "source_revision": source_revision,
+                    "durable_revision": durable_revision,
+                    "evidence_fingerprint": fingerprint,
+                    "repair": "startup_recovery",
+                }),
+            },
+        )?;
+        report.work_item_source_revisions_reconciled += 1;
+        writes
+            .input_facts
+            .entry(agent_id)
+            .or_default()
+            .extend(facts);
     }
     Ok(writes)
 }

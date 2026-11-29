@@ -445,7 +445,13 @@ fn apply_entry_tx(
             entry.agent_id, entry.work_item_id
         )
     })?;
-    let fingerprint = evidence_fingerprint(tx, &entry.agent_id, &entry.work_item_id, entry)?;
+    let fingerprint = evidence_fingerprint(
+        tx,
+        &entry.agent_id,
+        &entry.work_item_id,
+        entry.source_revision,
+        entry.durable_revision,
+    )?;
     let command = execution_protocol::ReconcileWorkItemSourceRevision {
         command_id: format!(
             "work_item:reconcile_source_revision:{}:{}",
@@ -513,11 +519,12 @@ fn apply_entry_tx(
     Ok(())
 }
 
-fn evidence_fingerprint(
+pub(crate) fn evidence_fingerprint(
     tx: &rusqlite::Transaction<'_>,
     agent_id: &str,
     work_item_id: &str,
-    entry: &WorkItemSourceRevisionRepairEntry,
+    source_revision: u64,
+    durable_revision: u64,
 ) -> Result<String> {
     let mut statement = tx.prepare(
         "SELECT audit_event_id FROM audit_events
@@ -532,8 +539,8 @@ fn evidence_fingerprint(
         hasher.update(id.as_bytes());
     }
     hasher.update(work_item_id.as_bytes());
-    hasher.update(entry.source_revision.to_le_bytes());
-    hasher.update(entry.durable_revision.to_le_bytes());
+    hasher.update(source_revision.to_le_bytes());
+    hasher.update(durable_revision.to_le_bytes());
     Ok(format!("{:x}", hasher.finalize()))
 }
 
