@@ -200,10 +200,12 @@ model there; task and tool mutations remain blocked until the runtime reports a
 ready default provider. Set `HOLON_CONTROL_TOKEN` before exposing the port
 beyond the local machine.
 
-For a Railway Service or Template deployment, see
-[Railway deployment](docs/deployment-railway.md). It uses the same Docker
-image and bootstrap onboarding flow, maps the injected Railway `PORT`, and
-keeps runtime state plus the workspace on one Railway Volume.
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/holon?utm_medium=integration&utm_source=button&utm_campaign=holon)
+
+For a one-click Railway deployment, use the template above. It runs the
+pinned stable image and keeps runtime state plus the workspace on one
+Railway Volume. See [Railway deployment](docs/deployment-railway.md) for the
+template settings, manual setup, and upgrade notes.
 
 For release-level container smoke and optional real-LLM workspace/WorkItem
 acceptance cases, see

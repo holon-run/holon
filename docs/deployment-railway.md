@@ -1,62 +1,94 @@
-# Railway deployment
+# Deploy Holon on Railway
 
-Holon can run as a regular Railway Service built from this repository's
-`Dockerfile`. The checked-in [`railway.json`](../railway.json) supplies the
-service build, `PORT`-aware start command, and `/index.html` healthcheck.
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/holon?utm_medium=integration&utm_source=button&utm_campaign=holon)
 
-## Service settings
+The button above creates a self-hosted Holon runtime on Railway with no
+manual variable entry. The template runs the published container image on one
+Railway service, keeps runtime state and the agent workspace on one
+persistent volume, and generates a per-deployment control token.
 
-Create an empty Service from this repository (or use the repository as the
-source for a Template) and keep these settings:
+## What the template provisions
 
-| Setting | Value |
+| Resource | Configuration |
 | --- | --- |
-| Build | `Dockerfile` |
-| Start command | `/bin/sh -c 'exec holon serve --listen 0.0.0.0:${PORT:-7878}'` |
-| Healthcheck path | `/index.html` |
-| Healthcheck timeout | `300` seconds |
-| Public networking | Generate a Railway domain |
+| Service | Docker image `ghcr.io/holon-run/holon:0.62.0` (pinned stable release) |
+| Start command | `/bin/sh -c 'export HOLON_WORKSPACE_DIR=/var/lib/holon/workspace; exec holon serve'` |
+| Healthcheck | `GET /healthz`, `300` second timeout |
+| Volume | `/var/lib/holon` (runtime state plus workspace) |
+| Networking | One generated Railway domain |
 
-Railway injects `PORT`; the start command uses it instead of assuming the
-local Compose port `7878`.
+The template sets these variables:
 
-## Variables
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `HOLON_BOOTSTRAP` | `1` | Allows the first browser visit to configure a model provider before agent tasks run |
+| `HOLON_CONTROL_TOKEN` | Generated 32-character secret | Bearer token required by the non-loopback control API |
+| `RAILWAY_RUN_UID` | `0` | Runs the container as root so it can write to the root-owned Railway volume |
 
-Set these service variables:
+The image already sets `HOLON_HOME=/var/lib/holon`; the start command places
+the workspace below the same volume. One mount therefore persists both the
+runtime database and `/var/lib/holon/workspace`.
 
-| Variable | Value |
-| --- | --- |
-| `HOLON_HOME` | `/var/lib/holon` |
-| `HOLON_WORKSPACE_DIR` | `/var/lib/holon/workspace` |
-| `HOLON_BOOTSTRAP` | `1` |
-| `HOLON_CONTROL_TOKEN` | A long random secret |
-| `RAILWAY_RUN_UID` | `0` |
+## After deployment
 
-`HOLON_CONTROL_TOKEN` is required because Railway uses a non-loopback
-listener. `RAILWAY_RUN_UID=0` is required for the current image because
-Railway volume mounts are owned by root while the image normally runs as the
-unprivileged `holon` user.
+1. Wait for the Railway deployment to become healthy.
+2. Open the generated service URL. The web GUI is served at `/index.html`,
+   and `/settings` is the browser-first onboarding page.
+3. Configure a model provider and a default model in `/settings`. Agent
+   tasks remain blocked until the runtime reports a ready default provider.
+4. Start a conversation or create an agent from the web GUI.
 
-## Persistent storage
+The control API is guarded by `HOLON_CONTROL_TOKEN`. Send it as a bearer
+token; without one, `GET /api` returns `401`:
 
-Attach one Railway Volume to the service at:
-
-```text
-/var/lib/holon
+```bash
+curl -H "Authorization: Bearer $HOLON_CONTROL_TOKEN" \
+  https://<your-railway-domain>/api/control/runtime/status
 ```
 
-This configuration intentionally uses one volume mount and places the
-workspace below `HOLON_HOME` for this deployment. The single mount persists
-both the runtime state and `/var/lib/holon/workspace`.
+Find the generated token in the Railway service's Variables tab and treat it
+as a secret. Rotating it in Railway and redeploying invalidates the old
+token.
 
-## Template checklist
+## Upgrade
 
-When creating a Railway Template, configure the service with the settings and
-variables above, attach the volume at `/var/lib/holon`, and mark
-`HOLON_CONTROL_TOKEN` as a generated secret or required secret. The first
-browser visit to the generated domain should land on `/settings`, where a
-provider credential and default model can be configured.
+The template pins a stable image tag on purpose. To upgrade:
 
-Railway Templates are composed and published in the Railway dashboard; this
-repository provides the service-level `railway.json` and the exact Template
-settings rather than a separate importable `template.json`.
+1. In the Railway service settings, change the image tag from
+   `ghcr.io/holon-run/holon:0.62.0` to the newer stable tag.
+2. Redeploy. The volume at `/var/lib/holon` preserves the runtime database,
+   configuration, and workspace across upgrades.
+
+Avoid `latest`: a pinned release keeps upgrades explicit and rollbacks
+simple.
+
+## Manual service setup
+
+To build the service yourself instead of using the template:
+
+1. Create a Railway service from `ghcr.io/holon-run/holon:0.62.0`.
+2. Set the start command shown above. It places the workspace inside the
+   volume; without it, the image default is `/workspace`, which is not
+   persistent.
+3. Attach a volume at `/var/lib/holon`.
+4. Set `HOLON_BOOTSTRAP=1`, `RAILWAY_RUN_UID=0`, and a long random
+   `HOLON_CONTROL_TOKEN`.
+5. Use `/healthz` for the healthcheck and generate a Railway domain.
+
+Railway injects `PORT`; the image already reads it and listens on
+`0.0.0.0`.
+
+## Template maintenance
+
+The published template is generated from the Railway project `Holon` in the
+maintainer workspace. To refresh it after a new stable release:
+
+1. Update the service image tag, redeploy, and verify `/healthz` plus the
+   authenticated runtime status endpoint.
+2. Generate a new template from the project and publish it with the updated
+   readme.
+3. Keep the template's variables generated by template functions so a fresh
+   deployment needs no manual input.
+
+Do not attach the `demo.holon.run` project as the template demo project; the
+demo is reserved for release canary review.
