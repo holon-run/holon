@@ -7,7 +7,7 @@ fn opencode_go_flash_and_kimi_capacities_remain_native_only() {
         BuiltInModelCatalog::new(),
     ] {
         for (id, default, ceiling) in [
-            ("hy4-flash-free", None, 65_536),
+            ("hy4-flash", None, 65_536),
             ("kimi-k3", Some(131_072), 1_048_576),
             ("kimi-k3.1-pro", None, 1_048_576),
         ] {
@@ -17,7 +17,7 @@ fn opencode_go_flash_and_kimi_capacities_remain_native_only() {
             assert_eq!(metadata.context_window_tokens, Some(1_048_576));
             assert_eq!(metadata.default_max_output_tokens, default);
             assert_eq!(metadata.max_output_tokens_upper_limit, Some(ceiling));
-            if id == "hy4-flash-free" {
+            if id == "hy4-flash" {
                 assert_eq!(metadata.reasoning_effort_options, ["none", "high"]);
             }
             for endpoint in ["messages", "responses"] {
@@ -29,7 +29,7 @@ fn opencode_go_flash_and_kimi_capacities_remain_native_only() {
                 assert_eq!(policy.max_output_tokens_upper_limit, Some(None));
                 assert_eq!(policy.capabilities.image_input, Some(false));
                 assert_eq!(policy.capabilities.supports_reasoning, Some(false));
-                if id == "hy4-flash-free" {
+                if id == "hy4-flash" {
                     assert_eq!(policy.capabilities.agent_turn, Some(false));
                 }
             }
@@ -254,7 +254,7 @@ fn opencode_go_native_metadata_preserves_defaults_and_exact_efforts() {
             "default",
             &["low", "medium", "high", "xhigh", "max"][..],
         ),
-        ("step-5-preview", "default", &["low", "medium", "high"][..]),
+        ("step-5", "default", &["low", "medium", "high"][..]),
         (
             "claude-haiku-5-5",
             "messages",

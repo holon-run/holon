@@ -3471,7 +3471,7 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         "space-bunny",
         "step-5-preview-free",
         "cat-jam-free",
-        "step-5-preview",
+        "step-5",
         "beam-free",
         "minimax-m3.1-flash",
         "minimax-m3.1-flash-free",
@@ -3553,7 +3553,7 @@ fn opencode_go_preserves_historical_ids_without_aliasing_current_ids() {
     let catalog = curated_catalog();
     let provider = provider_id("opencode-go");
     for (id, older_id) in [
-        ("step-5-preview", "step-5-preview-free"),
+        ("step-5", "step-5-preview-free"),
         ("beam-free", "cat-jam-free"),
         ("minimax-m3.1-flash", "minimax-m3.1-flash-free"),
     ] {
@@ -3644,7 +3644,6 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
         "glm-5.3",
         "kimi-k3.1-pro",
         "kimi-k3",
-        "kimi-k2.7-code",
         "longcat-2.0",
         "deepseek-v4.1-flash",
         "deepseek-v4-pro",
@@ -3661,7 +3660,7 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
         "qwen3.7-plus",
         "hy4-preview",
         "hy3",
-        "step-5-preview",
+        "step-5",
         "beam-free",
         "iceman-contributor-free",
     ];
@@ -3743,7 +3742,7 @@ fn opencode_go_new_metadata_uses_advisory_go_specific_models_dev_limits() {
         ("longcat-2.5-preview-free", 1_000_000, 131_072, true),
         ("step-5-preview-free", 1_000_000, 65_536, true),
         ("cat-jam-free", 262_144, 131_072, false),
-        ("step-5-preview", 1_000_000, 65_536, true),
+        ("step-5", 1_000_000, 65_536, true),
         ("beam-free", 1_048_576, 131_072, false),
         ("minimax-m3.1-flash", 1_000_000, 512_000, true),
         ("minimax-m3.1-flash-free", 1_000_000, 512_000, true),

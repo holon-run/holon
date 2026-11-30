@@ -1021,7 +1021,7 @@ fn opencode_go_longcat_native_contract_is_chat_and_host_scoped() {
 
 #[test]
 fn opencode_go_discovery_accepts_reviewed_text_ids_without_inventing_capabilities() {
-    assert_eq!(OPENCODE_GO_TEXT_MODELS.len(), 33);
+    assert_eq!(OPENCODE_GO_TEXT_MODELS.len(), 32);
     let mut data = OPENCODE_GO_TEXT_MODELS
         .iter()
         .map(|(id, _)| serde_json::json!({"id": id}))
@@ -1070,7 +1070,7 @@ fn opencode_go_discovery_accepts_reviewed_text_ids_without_inventing_capabilitie
         "kimi-k3.1-pro",
         "iceman-contributor-free",
         "minimax-m3.1-flash",
-        "step-5-preview",
+        "step-5",
         "beam-free",
     ] {
         assert!(

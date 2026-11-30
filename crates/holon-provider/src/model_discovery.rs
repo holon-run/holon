@@ -1543,6 +1543,7 @@ impl OpenCodeGoModel {
                 "deepseek-v4-flash"
                 | "glm-5.1"
                 | "kimi-k2.6"
+                | "kimi-k2.7-code"
                 | "longcat-2.5-preview-free"
                 | "space-bunny"
                 | "step-5-preview-free"

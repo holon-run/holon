@@ -667,7 +667,6 @@ pub const OPENCODE_GO_TEXT_MODELS: &[(&str, &str)] = &[
     ("glm-5.3", "default"),
     ("kimi-k3.1-pro", "default"),
     ("kimi-k3", "default"),
-    ("kimi-k2.7-code", "default"),
     ("longcat-2.0", "default"),
     ("longcat-2.5-free", "default"),
     ("deepseek-v4.1-flash", "default"),
@@ -686,8 +685,8 @@ pub const OPENCODE_GO_TEXT_MODELS: &[(&str, &str)] = &[
     ("hy4", "default"),
     ("hy4-preview", "default"),
     ("hy3", "default"),
-    ("step-5-preview", "default"),
+    ("step-5", "default"),
     ("beam-free", "default"),
     ("iceman-contributor-free", "default"),
-    ("hy4-flash-free", "default"),
+    ("hy4-flash", "default"),
 ];
