@@ -1114,17 +1114,39 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          npm view "@holon-run/holon@${version}" version
-          latest="$(npm view @holon-run/holon dist-tags.latest)"
+          # npm registry reads can lag behind a successful publish; retry bounded.
+          ATTEMPTS=12
+          DELAY=10
+          view_with_retry() {
+            pkg="$1"; shift
+            attempt=1
+            while true; do
+              if npm view "$pkg" "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$ATTEMPTS" ]; then
+                echo "npm view ${pkg} $* failed after ${ATTEMPTS} attempts; expected ${version}." >&2
+                return 1
+              fi
+              echo "npm view ${pkg} $* failed (attempt ${attempt}/${ATTEMPTS}); retrying in ${DELAY}s." >&2
+              attempt=$((attempt + 1))
+              sleep "$DELAY"
+            done
+          }
+          view_with_retry "@holon-run/holon@${version}" version
+          latest="$(view_with_retry @holon-run/holon dist-tags.latest)"
           if [ "$latest" != "$version" ]; then
             echo "npm dist-tag latest is ${latest}; expected ${version}." >&2
             exit 1
           fi
-          attestations="$(npm view "@holon-run/holon@${version}" attestations --json || true)"
-          if [ -z "$attestations" ] || [ "$attestations" = "null" ]; then
-            echo "::warning::no provenance attestations visible for @holon-run/holon@${version}"
+          if attestations="$(view_with_retry "@holon-run/holon@${version}" attestations --json)"; then
+            if [ -z "$attestations" ] || [ "$attestations" = "null" ]; then
+              echo "::warning::no provenance attestations visible for @holon-run/holon@${version}"
+            else
+              echo "provenance attestations: ${attestations}"
+            fi
           else
-            echo "provenance attestations: ${attestations}"
+            echo "::warning::provenance attestations unavailable for @holon-run/holon@${version}"
           fi
 
   smoke:
