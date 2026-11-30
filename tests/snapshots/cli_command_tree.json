@@ -771,10 +771,18 @@
         "name": "value",
         "value_name": "VALUE",
         "index": null,
-        "required": true
+        "required": false
       }
     ],
-    "flags": [],
+    "flags": [
+      {
+        "long": "file",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
