@@ -1611,6 +1611,7 @@ fn observe_input_qualification_tx(
     key: &Key,
     fingerprint: Fingerprint,
     require_qualified: bool,
+    named_root: bool,
 ) -> Result<ObservedInputQualification> {
     let alias = alias_on(tx, scope, key)?;
     let mut fixed_body_digests = FixedBodyDigests::default();
@@ -1662,10 +1663,19 @@ fn observe_input_qualification_tx(
                     .as_deref()
                     .is_some_and(|seed| seed_membership_exists(tx, seed, key).unwrap_or(true))
                     || legacy_qualification_exists(tx, scope, key)?;
-                if require_qualified
-                    && !once_qualified
-                    && matches!(key.family, Family::WorkExecution | Family::ToolExecution)
-                {
+                // Terminal WorkExecution rows are historical protocol state
+                // (#4707 goal 3): even an explicitly addressed terminal record
+                // loads read-only from the canonical tables without minting a
+                // shadow alias. A native query's selected body address is
+                // strict for every family; a caller-named root is strict only
+                // for live protocol rows (Tool bodies and non-terminal
+                // WorkExecution).
+                let terminal_history = key.family == Family::WorkExecution
+                    && fingerprint.revision_marker.rsplit(':').next() == Some("terminal");
+                let live_protocol =
+                    matches!(key.family, Family::ToolExecution | Family::WorkExecution)
+                        && !terminal_history;
+                if !once_qualified && (require_qualified || (named_root && live_protocol)) {
                     return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
                 }
                 observed_projection_drift(&key.id);
@@ -2053,10 +2063,11 @@ fn prepare_input_records_tx(
         };
         // #4707: an owner-window load trusts the canonical tables, so a record
         // with no qualification source is served read-only and never fails the
-        // whole window. A native query or a mandated protocol body names an
-        // explicit address that load cannot bless, so it keeps reporting the
-        // preparation debt as an error.
-        let require_qualified = request.query.is_some() || requested_roots.contains(&key);
+        // whole window. A native query names an explicit body address that
+        // load cannot bless, so it keeps the preparation debt for every
+        // family; a caller-named root keeps it for live protocol rows only.
+        let require_qualified = request.query.is_some();
+        let named_root = requested_roots.contains(&key);
         let observed = observe_input_qualification_tx(
             tx,
             scope,
@@ -2064,6 +2075,7 @@ fn prepare_input_records_tx(
             &key,
             fingerprint,
             require_qualified,
+            named_root,
         )?;
         let revision = observed.revision;
         let ObservedInputQualification {

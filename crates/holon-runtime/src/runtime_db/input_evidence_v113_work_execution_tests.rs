@@ -100,8 +100,15 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                 let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
                 assert_eq!(fingerprint.revision_marker, "7:3:paused");
                 assert_eq!(records[id], expected);
-                let observed =
-                    observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false)?;
+                let observed = observe_input_qualification_tx(
+                    tx,
+                    &scope,
+                    &binding,
+                    &key,
+                    fingerprint,
+                    false,
+                    false,
+                )?;
                 match observed.canonical.unwrap() {
                     CanonicalInputEvidence::WorkExecution {
                         work_item_id,
@@ -171,7 +178,7 @@ fn v113_work_execution_rejects_extra_drift_and_current_bodies_with_old_proofs() 
             upsert_alias_tx(
                 tx, &scope, &key, &frozen, Some(&digest), true, None, "committed_writer", None,
             )?;
-            let result = observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false);
+            let result = observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false, false);
             // Shadow alias drift is advisory only (#4707): observation
             // succeeds and adopts the canonical body.
             assert!(result.is_ok(), "{marker}, {body}, {bad_digest}");
@@ -185,9 +192,9 @@ fn v113_work_execution_rejects_extra_drift_and_current_bodies_with_old_proofs() 
         upsert_alias_tx(
             tx, &scope, &key, &fingerprint, Some(&digest), true, None, "committed_writer", None,
         )?;
-        observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint.clone(), false)?;
+        observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint.clone(), false, false)?;
         fingerprint.payload_bytes += 1;
-        assert!(observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false).is_ok());
+        assert!(observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false, false).is_ok());
         Ok(())
     })
 }

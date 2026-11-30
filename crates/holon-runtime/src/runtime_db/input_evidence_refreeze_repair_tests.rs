@@ -127,7 +127,7 @@ fn repair_refreezes_evidence_and_lifts_quarantine_after_restart() -> Result<()> 
         let binding = binding_on(tx, &scope)?;
         let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
         let observed =
-            observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false)?;
+            observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false, false)?;
         assert_eq!(observed.digest, pre_repair_digest);
         Ok(())
     })?;
@@ -171,7 +171,7 @@ fn repair_refreezes_evidence_and_lifts_quarantine_after_restart() -> Result<()> 
         let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
         assert_eq!(fingerprint.revision_marker, "2:1:waiting");
         let observed =
-            observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false)?;
+            observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false, false)?;
         assert_eq!(observed.digest, post_repair_digest);
         let CanonicalInputEvidence::WorkExecution {
             work_item_id: observed_id,
@@ -233,7 +233,7 @@ fn repair_leaves_mismatched_frozen_proofs_unrefreshed_after_restart() -> Result<
     db.transaction(|tx| {
         let binding = binding_on(tx, &scope)?;
         let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false)?;
+        observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false, false)?;
         Ok(())
     })?;
 
@@ -260,7 +260,7 @@ fn repair_leaves_mismatched_frozen_proofs_unrefreshed_after_restart() -> Result<
         assert_eq!(stored, stale_proof);
         let binding = binding_on(tx, &scope)?;
         let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false)?;
+        observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false, false)?;
         Ok(())
     })?;
     Ok(())
