@@ -8,7 +8,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{config::XSearchRuntimeConfig, provider::OpenAiBearerAuth};
+use crate::{config::XSearchRuntimeConfig, provider::OpenAiBearerAuth, tool::error::ToolError};
 
 #[derive(Debug, Clone)]
 pub struct XSearchRequest {
@@ -91,10 +91,29 @@ pub async fn search(
         .await
         .context("x_search response was not valid JSON")?;
     if !status.is_success() {
+        let status_code = status.as_u16();
+        if status_code == 402 {
+            // Align with the provider layer: 402 is a billing/credential
+            // signal that must surface as payment_required, never as an
+            // unclassified "unknown provider error".
+            let detail = provider_error_message(&response_body)
+                .unwrap_or("Payment Required")
+                .to_string();
+            return Err(anyhow::Error::from(
+                ToolError::new(
+                    "payment_required",
+                    format!("x_search provider returned HTTP {status_code}: {detail}"),
+                )
+                .with_retryable(false)
+                .with_recovery_hint(
+                    "xAI rejected the request as payment required; check the billing and quota status of the xAI credential before retrying",
+                ),
+            ));
+        }
         return Err(anyhow!(
             "x_search provider returned HTTP {}: {}",
-            status.as_u16(),
-            provider_error_message(&response_body)
+            status_code,
+            provider_error_message(&response_body).unwrap_or("unknown provider error")
         ));
     }
 
@@ -245,12 +264,10 @@ pub(crate) fn parse_response(
     Ok((text, citations, hosted_item_types))
 }
 
-fn provider_error_message(body: &Value) -> String {
+fn provider_error_message(body: &Value) -> Option<&str> {
     body.pointer("/error/message")
         .and_then(Value::as_str)
         .or_else(|| body.get("message").and_then(Value::as_str))
-        .unwrap_or("unknown provider error")
-        .to_string()
 }
 
 fn duration_millis(duration: Duration) -> u64 {
@@ -265,6 +282,7 @@ mod tests {
         AnthropicContextManagementConfig, CredentialKind, CredentialSource, ProviderAuthConfig,
         ProviderEndpointId, ProviderId, ProviderRuntimeConfig, ProviderTransportKind,
     };
+    use crate::tool::error::tool_error_from_anyhow;
     use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpListener};
 
     fn xai_oauth_config(base_url: String, credential: String) -> XSearchRuntimeConfig {
@@ -526,5 +544,58 @@ mod tests {
             error.to_string(),
             "x_search provider returned HTTP 403: insufficient scope"
         );
+    }
+
+    #[tokio::test]
+    async fn search_maps_http_402_to_payment_required() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let read = stream.read(&mut request).await.unwrap();
+            assert!(read > 0);
+
+            // xAI 402 bodies carry no /error/message or message field.
+            let body = json!({"error": {"type": "insufficient_quota"}}).to_string();
+            let response = format!(
+                "HTTP/1.1 402 Payment Required\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let credential = json!({
+            "tokens": {
+                "access_token": "oauth-access-token",
+                "refresh_token": "refresh-token"
+            }
+        })
+        .to_string();
+        let config = xai_oauth_config(format!("http://{address}"), credential);
+
+        let error = search(
+            XSearchRequest {
+                query: "Holon XSearch".into(),
+                allowed_x_handles: Vec::new(),
+                excluded_x_handles: Vec::new(),
+                from_date: None,
+                to_date: None,
+            },
+            &config,
+        )
+        .await
+        .unwrap_err();
+
+        server.await.unwrap();
+        let tool_error = tool_error_from_anyhow(&error);
+        assert_eq!(tool_error.kind, "payment_required");
+        assert!(tool_error.message.contains("HTTP 402"));
+        assert!(tool_error.message.contains("Payment Required"));
+        assert!(!tool_error.message.contains("unknown provider error"));
+        assert!(!tool_error.retryable);
+        assert!(tool_error
+            .recovery_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("billing")));
     }
 }
