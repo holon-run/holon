@@ -306,6 +306,15 @@ fn magpie_provider(base_url: String) -> ProviderRuntimeConfig {
     provider
 }
 
+fn trustedrouter_provider(base_url: String) -> ProviderRuntimeConfig {
+    let mut provider = custom_openai_provider(base_url);
+    provider.id = ProviderId::parse("trustedrouter").unwrap();
+    provider.route_provider = provider.id.clone();
+    provider.auth.source = crate::config::CredentialSource::Env;
+    provider.auth.env = Some("TRUSTEDROUTER_API_KEY".into());
+    provider
+}
+
 #[test]
 fn maps_arcee_models_without_inventing_capabilities_or_output_limits() {
     let payload: ArceeModelsResponse = serde_json::from_str(
@@ -2898,4 +2907,158 @@ fn explicit_refresh_exclusion_applies_authorization_without_the_ttl() {
         Some("credential_missing"),
         "required discovery auth without a credential is skipped"
     );
+}
+
+#[test]
+fn maps_trustedrouter_models_and_filters_non_chat_and_hidden_entries() {
+    let payload: TrustedRouterModelsResponse = serde_json::from_str(
+        r#"{"data":[
+                {
+                    "id":"trustedrouter/auto",
+                    "name":"TrustedRouter Auto",
+                    "description":"TrustedRouter Auto via TrustedRouter",
+                    "context_length":1048576,
+                    "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+                    "top_provider":{"max_completion_tokens":null},
+                    "supported_parameters":["tools","tool_choice","max_tokens"],
+                    "trustedrouter":{"supports_chat":true,"configuration_hidden":false,"internal_only":false,"synthetic_monitor":false}
+                },
+                {
+                    "id":"anthropic/claude-fable-5",
+                    "name":"Claude Fable 5",
+                    "description":"Anthropic flagship",
+                    "context_length":1000000,
+                    "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+                    "top_provider":{"max_completion_tokens":128000},
+                    "supported_parameters":["tools","reasoning","reasoning_effort"],
+                    "reasoning":{
+                        "mandatory":true,
+                        "default_enabled":false,
+                        "supported_efforts":["max","xhigh","high","medium","low"]
+                    },
+                    "trustedrouter":{"supports_chat":true}
+                },
+                {
+                    "id":"qwen/qwen4-max",
+                    "name":"Qwen 4 Max",
+                    "context_length":0,
+                    "top_provider":{"max_completion_tokens":0},
+                    "supported_parameters":["tools","reasoning"],
+                    "reasoning":{
+                        "mandatory":false,
+                        "default_enabled":true,
+                        "supported_efforts":["xhigh","high","low","none"]
+                    },
+                    "trustedrouter":{"supports_chat":true}
+                },
+                {
+                    "id":"trustedrouter/advisor",
+                    "name":"TrustedRouter Advisor",
+                    "context_length":128000,
+                    "trustedrouter":{"supports_chat":false}
+                },
+                {
+                    "id":"trustedrouter/athena",
+                    "name":"TrustedRouter Athena",
+                    "context_length":128000,
+                    "trustedrouter":{"supports_chat":true,"configuration_hidden":true}
+                },
+                {
+                    "id":"internal/probe",
+                    "name":"Internal Probe",
+                    "trustedrouter":{"supports_chat":true,"internal_only":true}
+                },
+                {
+                    "id":"monitor/probe",
+                    "name":"Synthetic Monitor",
+                    "trustedrouter":{"supports_chat":true,"synthetic_monitor":true}
+                },
+                {
+                    "id":" ",
+                    "name":"Blank"
+                }
+            ]}"#,
+    )
+    .unwrap();
+
+    let models = payload.into_model_metadata(&ProviderId::parse("trustedrouter").unwrap());
+    assert_eq!(models.len(), 3);
+
+    let claude = models
+        .iter()
+        .find(|model| model.model_ref.model == "anthropic/claude-fable-5")
+        .unwrap();
+    assert_eq!(
+        claude.model_ref.as_string(),
+        "trustedrouter/anthropic/claude-fable-5"
+    );
+    assert_eq!(claude.display_name, "Claude Fable 5");
+    assert_eq!(claude.context_window_tokens, Some(1_000_000));
+    assert_eq!(claude.max_output_tokens_upper_limit, Some(128_000));
+    assert!(claude.capabilities.image_input);
+    assert!(claude.capabilities.supports_reasoning);
+    assert_eq!(
+        claude.reasoning_effort_options,
+        ["max", "xhigh", "high", "medium", "low"]
+    );
+    assert_eq!(claude.source, ModelMetadataSource::RemoteDiscovered);
+
+    let auto = models
+        .iter()
+        .find(|model| model.model_ref.model == "trustedrouter/auto")
+        .unwrap();
+    assert_eq!(auto.display_name, "TrustedRouter Auto");
+    assert_eq!(auto.context_window_tokens, Some(1_048_576));
+    assert!(auto.max_output_tokens_upper_limit.is_none());
+    assert!(auto.capabilities.image_input);
+    assert!(!auto.capabilities.supports_reasoning);
+    assert!(auto.reasoning_effort_options.is_empty());
+
+    // Zero limits degrade to None, and reasoning efforts require `reasoning_effort`
+    // in `supported_parameters`.
+    let qwen = models
+        .iter()
+        .find(|model| model.model_ref.model == "qwen/qwen4-max")
+        .unwrap();
+    assert!(qwen.context_window_tokens.is_none());
+    assert!(qwen.max_output_tokens_upper_limit.is_none());
+    assert!(qwen.capabilities.supports_reasoning);
+    assert!(qwen.reasoning_effort_options.is_empty());
+}
+
+#[tokio::test]
+async fn built_in_trustedrouter_discovers_publicly_without_sending_api_key() {
+    let mut provider = trustedrouter_provider("https://api.trustedrouter.com/v1".into());
+    provider.credential = Some("tr-secret-inference-key".into());
+
+    let discovery = effective_discovery(&provider, None).expect("built-in discovery");
+    assert_eq!(discovery.auth, ModelDiscoveryAuth::Public);
+    assert_eq!(
+        discovery.route,
+        EffectiveDiscoveryRoute::BuiltIn(ModelDiscoveryRoute::OpenAiV1)
+    );
+    assert_eq!(discovery.decoder, ModelDiscoveryDecoder::TrustedRouter);
+
+    let url = provider_models_url(&provider, None).unwrap();
+    assert_eq!(url, "https://api.trustedrouter.com/v1/models");
+
+    // Root and `/v1` base URLs both resolve to `/v1/models`.
+    let root = trustedrouter_provider("https://api.trustedrouter.com".into());
+    assert_eq!(
+        provider_models_url(&root, None).unwrap(),
+        "https://api.trustedrouter.com/v1/models"
+    );
+
+    let request = provider_models_request(&provider, &discovery, &url)
+        .await
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        request.url().as_str(),
+        "https://api.trustedrouter.com/v1/models"
+    );
+    assert!(!request
+        .headers()
+        .contains_key(reqwest::header::AUTHORIZATION));
 }

@@ -604,6 +604,11 @@ fn decode_discovered_models(
                 .context("failed to parse Tencent TokenHub model discovery response")?
                 .into_model_metadata(&provider.id)
         }
+        ModelDiscoveryDecoder::TrustedRouter => {
+            serde_json::from_slice::<TrustedRouterModelsResponse>(raw)
+                .context("failed to parse TrustedRouter model discovery response")?
+                .into_model_metadata(&provider.id)
+        }
         ModelDiscoveryDecoder::Venice => serde_json::from_slice::<VeniceModelsResponse>(raw)
             .context("failed to parse Venice model discovery response")?
             .into_model_metadata(&provider.id, fetched_at),
@@ -1869,6 +1874,148 @@ impl OpenRouterModel {
             display_name,
             description,
             context_window_tokens: self.context_length,
+            effective_context_window_percent: 95,
+            auto_compact_token_limit: None,
+            default_max_output_tokens: None,
+            max_output_tokens_upper_limit,
+            default_verbosity: None,
+            tool_output_truncation_estimated_tokens: None,
+            capabilities: ModelCapabilityFlags {
+                image_input,
+                supports_reasoning,
+                ..ModelCapabilityFlags::default()
+            },
+            reasoning_effort_options,
+            source: ModelMetadataSource::RemoteDiscovered,
+            endpoint: None,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TrustedRouterModelsResponse {
+    #[serde(default)]
+    data: Vec<TrustedRouterModel>,
+}
+
+impl TrustedRouterModelsResponse {
+    fn into_model_metadata(self, provider: &ProviderId) -> Vec<BuiltInModelMetadata> {
+        let mut models = self
+            .data
+            .into_iter()
+            .filter_map(|model| model.into_model_metadata(provider))
+            .collect::<Vec<_>>();
+        models.sort_by(|left, right| {
+            left.display_name
+                .cmp(&right.display_name)
+                .then_with(|| left.model_ref.as_string().cmp(&right.model_ref.as_string()))
+        });
+        models
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TrustedRouterModel {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    context_length: Option<usize>,
+    #[serde(default)]
+    architecture: Option<OpenRouterArchitecture>,
+    #[serde(default)]
+    top_provider: Option<OpenRouterTopProvider>,
+    #[serde(default)]
+    supported_parameters: Vec<String>,
+    #[serde(default)]
+    reasoning: Option<OpenRouterReasoning>,
+    #[serde(default)]
+    trustedrouter: Option<TrustedRouterModelMetadata>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TrustedRouterModelMetadata {
+    #[serde(default)]
+    supports_chat: Option<bool>,
+    #[serde(default)]
+    internal_only: bool,
+    #[serde(default)]
+    synthetic_monitor: bool,
+    #[serde(default)]
+    configuration_hidden: bool,
+}
+
+impl TrustedRouterModel {
+    fn into_model_metadata(self, provider: &ProviderId) -> Option<BuiltInModelMetadata> {
+        let id = self.id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(meta) = self.trustedrouter.as_ref() {
+            if meta.supports_chat == Some(false)
+                || meta.internal_only
+                || meta.synthetic_monitor
+                || meta.configuration_hidden
+            {
+                return None;
+            }
+        }
+        let display_name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = self
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Remote discovered TrustedRouter model metadata.")
+            .to_string();
+        let context_window_tokens = self.context_length.filter(|value| *value > 0);
+        let max_output_tokens_upper_limit = self
+            .top_provider
+            .as_ref()
+            .and_then(|provider| provider.max_completion_tokens)
+            .filter(|value| *value > 0);
+        let image_input = self
+            .architecture
+            .as_ref()
+            .map(|architecture| {
+                architecture
+                    .input_modalities
+                    .iter()
+                    .any(|value| value.eq_ignore_ascii_case("image"))
+            })
+            .unwrap_or(false);
+        let supports_reasoning = self
+            .supported_parameters
+            .iter()
+            .any(|parameter| parameter == "reasoning")
+            || self.reasoning.as_ref().is_some_and(|reasoning| {
+                reasoning.mandatory
+                    || reasoning.default_enabled
+                    || !reasoning.supported_efforts.is_empty()
+            });
+        let reasoning_effort_options = self
+            .reasoning
+            .as_ref()
+            .filter(|_| {
+                self.supported_parameters
+                    .iter()
+                    .any(|parameter| parameter == "reasoning_effort")
+            })
+            .map(|reasoning| reasoning.supported_efforts.clone())
+            .unwrap_or_default();
+        Some(BuiltInModelMetadata {
+            model_ref: ModelRef::new(provider.clone(), id.to_string()),
+            display_name,
+            description,
+            context_window_tokens,
             effective_context_window_percent: 95,
             auto_compact_token_limit: None,
             default_max_output_tokens: None,

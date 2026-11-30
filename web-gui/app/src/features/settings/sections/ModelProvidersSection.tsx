@@ -693,6 +693,7 @@ export function ModelProvidersSection({
                                     <option value="open_router">open_router</option>
                                     <option value="synthetic">synthetic</option>
                                     <option value="tencent_token_hub">tencent_token_hub</option>
+                                    <option value="trusted_router">trusted_router</option>
                                     <option value="venice">venice</option>
                                     <option value="vercel_ai_gateway">vercel_ai_gateway</option>
                                   </select>

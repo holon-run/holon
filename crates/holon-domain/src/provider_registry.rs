@@ -83,6 +83,7 @@ pub enum ModelDiscoveryDecoder {
     OpenRouter,
     Synthetic,
     TencentTokenHub,
+    TrustedRouter,
     Venice,
     VercelAiGateway,
 }
@@ -91,7 +92,7 @@ impl ModelDiscoveryDecoder {
     /// Every decoder the runtime knows how to decode, including `Ollama` whose
     /// response shape is handled by the dedicated Ollama refresh path rather
     /// than the generic payload decoder.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Arcee,
         Self::HuggingFace,
         Self::Kilo,
@@ -103,6 +104,7 @@ impl ModelDiscoveryDecoder {
         Self::OpenRouter,
         Self::Synthetic,
         Self::TencentTokenHub,
+        Self::TrustedRouter,
         Self::Venice,
         Self::VercelAiGateway,
     ];
@@ -111,7 +113,7 @@ impl ModelDiscoveryDecoder {
     /// excluded: its payload decoder branch is `unreachable!()` because the
     /// dedicated Ollama refresh path owns that shape, so allowing it in config
     /// would let an operator select a decoder that panics the runtime.
-    pub const CONFIG_ALLOWED: [Self; 12] = [
+    pub const CONFIG_ALLOWED: [Self; 13] = [
         Self::Arcee,
         Self::HuggingFace,
         Self::Kilo,
@@ -122,6 +124,7 @@ impl ModelDiscoveryDecoder {
         Self::OpenRouter,
         Self::Synthetic,
         Self::TencentTokenHub,
+        Self::TrustedRouter,
         Self::Venice,
         Self::VercelAiGateway,
     ];
@@ -139,6 +142,7 @@ impl ModelDiscoveryDecoder {
             Self::OpenRouter => "open_router",
             Self::Synthetic => "synthetic",
             Self::TencentTokenHub => "tencent_token_hub",
+            Self::TrustedRouter => "trusted_router",
             Self::Venice => "venice",
             Self::VercelAiGateway => "vercel_ai_gateway",
         }
@@ -508,6 +512,13 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         "together" => "together" @ "default",
         OpenAiChatCompletions, "https://api.together.xyz/v1", ["TOGETHER_API_KEY"],
         Generic, Default, None, None, None, StaticOnly
+    ),
+    provider!(
+        "trustedrouter" => "trustedrouter" @ "default",
+        OpenAiChatCompletions, "https://api.trustedrouter.com/v1", ["TRUSTEDROUTER_API_KEY"],
+        Generic, Default, None, None,
+        discovery!(Public, ModelDiscoveryRoute::OpenAiV1, TrustedRouter),
+        DiscoveryOnly
     ),
     provider!(
         "venice" => "venice" @ "default",
