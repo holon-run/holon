@@ -13,7 +13,7 @@ persistent volume, and generates a per-deployment control token.
 | --- | --- |
 | Service | Docker image `ghcr.io/holon-run/holon:0.62.0` (pinned stable release) |
 | Start command | `/bin/sh -c 'export HOLON_WORKSPACE_DIR=/var/lib/holon/workspace; exec holon serve'` |
-| Healthcheck | `GET /healthz`, `300` second timeout |
+| Healthcheck | `GET /healthz`, `300` second timeout (answers with the web SPA shell; see note) |
 | Volume | `/var/lib/holon` (runtime state plus workspace) |
 | Networking | One generated Railway domain |
 
@@ -28,6 +28,14 @@ The template sets these variables:
 The image already sets `HOLON_HOME=/var/lib/holon`; the start command places
 the workspace below the same volume. One mount therefore persists both the
 runtime database and `/var/lib/holon/workspace`.
+
+The healthcheck path deserves a note. The pinned `0.62.0` image has no
+dedicated health endpoint: unmatched GET navigations are answered by the web
+single-page app, so `GET /healthz` returns the GUI document rather than a
+health payload. The check therefore proves that the HTTP listener is serving,
+not that every subsystem is ready. A real `/health` endpoint arrives with the
+listen-first startup change (#4726); switch the healthcheck path to `/health`
+once the template moves to a stable release that includes it.
 
 ## After deployment
 
@@ -73,7 +81,8 @@ To build the service yourself instead of using the template:
 3. Attach a volume at `/var/lib/holon`.
 4. Set `HOLON_BOOTSTRAP=1`, `RAILWAY_RUN_UID=0`, and a long random
    `HOLON_CONTROL_TOKEN`.
-5. Use `/healthz` for the healthcheck and generate a Railway domain.
+5. Use `/healthz` for the healthcheck (on the pinned release this returns the
+   SPA shell) and generate a Railway domain.
 
 Railway injects `PORT`; the image already reads it and listens on
 `0.0.0.0`.
@@ -83,7 +92,7 @@ Railway injects `PORT`; the image already reads it and listens on
 The published template is generated from the Railway project `Holon` in the
 maintainer workspace. To refresh it after a new stable release:
 
-1. Update the service image tag, redeploy, and verify `/healthz` plus the
+1. Update the service image tag, redeploy, and verify `/index.html` plus the
    authenticated runtime status endpoint.
 2. Generate a new template from the project and publish it with the updated
    readme.
