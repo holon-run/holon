@@ -3180,7 +3180,7 @@ fn prepare_runtime_storage_owned(
         request.mandatory_roots.extend(input_roots);
         let work = Arc::new(work.resident.with_budget(input_budget.clone())?);
         let scheduling =
-            crate::runtime_db::scheduling_snapshot::prepare_scheduling_domain_snapshot_tx(
+            crate::runtime_db::scheduling_snapshot::load_scheduling_domain_snapshot_tx(
                 tx,
                 &input_scope,
                 &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest {

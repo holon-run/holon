@@ -711,7 +711,7 @@ impl AgentStateRepository<'_> {
         identity_incarnation: u64,
     ) -> Result<()> {
         use super::scheduling_snapshot::{
-            prepare_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
+            load_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
         };
         use crate::runtime::{
             input_evidence_budget::InputEvidenceBudgetLedger,
@@ -770,7 +770,7 @@ impl AgentStateRepository<'_> {
                 "cold fixture scope already has State/Scheduling material"
             );
             upsert_agent_state_tx(tx, record)?;
-            prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
+            load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
                 .require_current()?;
             Ok(())
         })

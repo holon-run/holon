@@ -145,7 +145,7 @@ impl RuntimeMutation {
             context_inputs::ContextDurableRead,
             scheduling_snapshot::{
                 prepare_original_scheduling_recovery_snapshot_tx,
-                prepare_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
+                load_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
             },
         };
 
@@ -196,7 +196,7 @@ impl RuntimeMutation {
                         &self.runtime.inner.input_evidence_budget,
                     )?
                 } else {
-                    prepare_scheduling_domain_snapshot_tx(
+                    load_scheduling_domain_snapshot_tx(
                         tx,
                         &scope,
                         &load_request,

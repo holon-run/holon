@@ -209,15 +209,6 @@ pub(super) fn manifests(
 ) -> Result<Vec<SchedulingContinuityCheckpoint>> {
     manifests_inner(tx, scope, material, true)
 }
-/// Existing cleanup retains frozen cutover members before import is sealed.
-/// It neither prepares the ordinary loader nor extends original membership.
-pub(super) fn original_maintenance_manifests(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    material: &mut Material<'_, '_>,
-) -> Result<Vec<SchedulingContinuityCheckpoint>> {
-    manifests_inner(tx, scope, material, false)
-}
 fn manifests_inner(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

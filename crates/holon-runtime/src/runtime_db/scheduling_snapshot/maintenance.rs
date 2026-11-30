@@ -7,8 +7,6 @@ pub(crate) use bootstrap_wakes::prepare_bootstrap_wake_normalization_tx;
 struct ExistingTarget {
     content: String,
     projection: String,
-    alias: Option<Alias>,
-    qualified: bool,
 }
 /// Qualification proof only. The original actor retains its business fences.
 /// NoState is supported without reading State or constructing a Ready domain.
@@ -36,9 +34,9 @@ impl SchedulingMaintenanceAck {
 }
 impl ExistingSchedulingMaintenanceProof<'_, '_> {
     pub(crate) fn qualified_keys(&self) -> impl Iterator<Item = &SchedulingKey> {
-        self.targets
-            .iter()
-            .filter_map(|(key, target)| target.qualified.then_some(key))
+        // The canonical row alone is membership authority (#4708): every
+        // observed target key is qualified.
+        self.targets.keys()
     }
 }
 pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
@@ -55,7 +53,6 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
     )?;
     loader::scope_identity(tx, scope, &mut material, true)?
         .context(SchedulingSnapshotError::RetiredScope)?;
-    let manifests = qualification::original_maintenance_manifests(tx, scope, &mut material)?;
     let current = loader::current(tx, scope, &mut material)?;
     let mut targets = BTreeMap::new();
     let mut before = BTreeMap::new();
@@ -68,44 +65,18 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
                 "Scheduling maintenance Wake omitted its owning Timer"
             );
         }
-        let alias = read_alias(tx, scope, key, &mut material)?;
-        ensure!(
-            !alias
-                .as_ref()
-                .is_some_and(|a| a.availability == SchedulingAvailability::Pruned),
-            "Scheduling maintenance cannot revive Pruned membership"
-        );
-        let mut qualified = alias
-            .as_ref()
-            .is_some_and(|a| a.availability == SchedulingAvailability::Present);
-        if alias.is_none() {
-            for manifest in manifests.iter().rev() {
-                material.charge(128, 0)?;
-                if qualification::fixed_digest(tx, manifest, key)?.is_some() {
-                    qualified = true;
-                    break;
-                }
-            }
-        }
-        // A raw existing target may be cleaned by its original business actor,
-        // but an absent ID or a foreign canonical body cannot be adopted here.
+        // The canonical row alone is the original before-state (#4708): an
+        // absent ID or a foreign canonical body cannot be adopted here.
         let value = stored::read_stored(tx, key, &scope.agent_id, Some(&mut material))?
             .context("existing Scheduling maintenance target missing")?;
-        if qualified {
-            loader::member_revision(tx, scope, key, &value, &manifests, &mut material)?;
-        }
         targets.insert(
             key.clone(),
             ExistingTarget {
                 content: value.content.clone(),
                 projection: value.projection.clone(),
-                alias,
-                qualified,
             },
         );
-        if qualified {
-            before.insert(key.clone(), Some(value));
-        }
+        before.insert(key.clone(), Some(value));
     }
     Ok(ExistingSchedulingMaintenanceProof {
         inner: SchedulingWriteProof {
@@ -153,16 +124,8 @@ fn validate_actual(
     let mut selected = BTreeSet::new();
     let mut raw_changed = false;
     for (key, target) in &proof.targets {
-        ensure!(
-            read_alias(tx, &proof.inner.scope, key, &mut material)? == target.alias,
-            "Scheduling maintenance membership changed during business SQL"
-        );
-        if target.qualified {
-            if actual.contains(key) {
-                selected.insert(key.clone());
-            }
-            // The common finalizer (or sparse readback below) checks these bodies.
-            continue;
+        if actual.contains(key) {
+            selected.insert(key.clone());
         }
         let after = stored::read_stored(tx, key, &proof.inner.scope.agent_id, Some(&mut material))?
             .context("Scheduling maintenance cannot remove a canonical target")?;
@@ -232,18 +195,6 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
         .base_revision
         .checked_add(u64::from(changed))
         .context("Scheduling maintenance revision overflow")?;
-    for (key, value) in after {
-        write_alias(
-            tx,
-            &proof.inner.scope,
-            key,
-            revision,
-            SchedulingAvailability::Present,
-            Some(&value.content),
-            Some(&value.projection),
-            Some((&value.status, &value.sort_at, &value.created_at)),
-        )?;
-    }
     let invalidation = if changed {
         let mut coverage = SchedulingCoverage::empty(revision);
         coverage.active_timers_complete = false;

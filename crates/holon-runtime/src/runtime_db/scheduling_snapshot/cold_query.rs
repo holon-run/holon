@@ -51,7 +51,6 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
             scope,
             request,
             ledger,
-            true,
             false,
             None,
             Some((material.bytes, material.records)),

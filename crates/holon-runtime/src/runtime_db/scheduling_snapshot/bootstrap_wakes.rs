@@ -15,7 +15,6 @@ pub(crate) struct BootstrapWakeMaterial<'tx, 'conn> {
 pub(crate) struct BootstrapWakeCleanup<'tx, 'conn> {
     existing: ExistingSchedulingMaintenanceProof<'tx, 'conn>,
     new_wakes: BTreeMap<SchedulingKey, (SchedulingWakeFact, MessageEnvelope)>,
-    new_aliases: BTreeMap<SchedulingKey, Option<Alias>>,
     request: SchedulingDomainLoadRequest,
 }
 /// JSON maps require string keys. Count the exact borrowed entries as a
@@ -287,7 +286,7 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
         material.records = self.records;
         let mut existing_keys = BTreeSet::new();
         let mut possible_new = BTreeMap::new();
-        let mut new_aliases = BTreeMap::new();
+
         for (timer, message, _) in &input.pending_wakes {
             existing_keys.insert(SchedulingKey::new(SchedulingFamily::Timer, timer));
             existing_keys.insert(SchedulingKey::wake(timer, message));
@@ -327,15 +326,6 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
             ) {
                 continue;
             }
-            let prior_alias = read_alias(tx, &self.scope, &wake_key, &mut material)?;
-            ensure!(
-                !qualification::known_anywhere(tx, &wake_key)?
-                    && prior_alias
-                        .as_ref()
-                        .is_none_or(|alias| alias.availability == SchedulingAvailability::Absent),
-                "bootstrap Wake cannot reuse old/pruned membership"
-            );
-            new_aliases.insert(wake_key.clone(), prior_alias);
             message_material(tx, &self.scope, message, &mut material)?;
             validate_source(tx, &self.scope, message)?;
             let (owner,id,status,raw):(String,String,String,String)=tx.query_row("SELECT agent_id,message_id,status,payload_json FROM queue_entries WHERE message_id=?1",[&message.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
@@ -418,7 +408,6 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
         Ok(BootstrapWakeCleanup {
             existing,
             new_wakes: possible_new,
-            new_aliases,
             request: self.request,
         })
     }
@@ -454,7 +443,6 @@ impl BootstrapWakeCleanup<'_, '_> {
         );
         material.bytes = self.existing.inner.material_bytes;
         material.records = self.existing.inner.material_records;
-        let mut after = BTreeMap::new();
         for (key, before) in &self.existing.inner.before {
             let value = stored::read_stored(
                 tx,
@@ -473,7 +461,6 @@ impl BootstrapWakeCleanup<'_, '_> {
             );
             if selected.contains(key) {
                 changed |= differs;
-                after.insert(key.clone(), value);
             }
         }
         for (key, (expected, source)) in &self.new_wakes {
@@ -496,16 +483,7 @@ impl BootstrapWakeCleanup<'_, '_> {
             );
             message_material(tx, &self.existing.inner.scope, source, &mut material)?;
             validate_source(tx, &self.existing.inner.scope, source)?;
-            ensure!(
-                &read_alias(tx, &self.existing.inner.scope, key, &mut material)?
-                    == self
-                        .new_aliases
-                        .get(key)
-                        .context("bootstrap new Wake original alias missing")?,
-                "bootstrap Wake membership changed before ACK"
-            );
             selected.insert(key.clone());
-            after.insert(key.clone(), value);
             changed = true;
         }
         let revision = self
@@ -514,18 +492,6 @@ impl BootstrapWakeCleanup<'_, '_> {
             .base_revision
             .checked_add(u64::from(changed))
             .context("bootstrap Wake revision overflow")?;
-        for (key, value) in after {
-            write_alias(
-                tx,
-                &self.existing.inner.scope,
-                &key,
-                revision,
-                SchedulingAvailability::Present,
-                Some(&value.content),
-                Some(&value.projection),
-                Some((&value.status, &value.sort_at, &value.created_at)),
-            )?;
-        }
         let invalidation = if changed {
             let mut coverage = SchedulingCoverage::empty(revision);
             coverage.active_timers_complete = false;
