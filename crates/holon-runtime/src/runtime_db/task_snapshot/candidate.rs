@@ -312,24 +312,43 @@ fn commit_task_candidate_snapshot_tx(
             TaskPreparationCandidateStale("selected canonical row")
         );
         match alias(tx, scope, &dependency.key)? {
-            Some(current) => ensure!(
-                current.availability == TaskAvailability::Present
-                    && current.digest.as_deref() == Some(dependency.content_digest.as_str())
-                    && current.projection_digest.as_deref()
-                        == Some(dependency.projection_digest.as_str()),
-                TaskPreparationCandidateStale("selected alias")
-            ),
-            None => ensure!(
-                candidate.qualification.fixed.eligible_digest(
+            Some(current) => {
+                ensure!(
+                    current.availability == TaskAvailability::Present,
+                    TaskPreparationCandidateStale("selected alias")
+                );
+                if current.digest.as_deref() != Some(dependency.content_digest.as_str())
+                    || current.projection_digest.as_deref()
+                        != Some(dependency.projection_digest.as_str())
+                {
+                    tracing::debug!(
+                        key = ?dependency.key,
+                        "Task candidate shadow alias drifted from canonical observation; refreshing alias"
+                    );
+                }
+            }
+            None => {
+                let expected = candidate.qualification.fixed.eligible_digest(
                     tx,
                     seed.as_deref(),
-                    &dependency.key
-                )? == Some((
-                    dependency.content_digest.clone(),
-                    dependency.projection_digest.clone(),
-                )),
-                TaskPreparationCandidateStale("selected eligibility")
-            ),
+                    &dependency.key,
+                )?;
+                ensure!(
+                    expected.is_some(),
+                    TaskPreparationCandidateStale("selected eligibility")
+                );
+                if expected.as_ref()
+                    != Some(&(
+                        dependency.content_digest.clone(),
+                        dependency.projection_digest.clone(),
+                    ))
+                {
+                    tracing::debug!(
+                        key = ?dependency.key,
+                        "Task candidate seed eligibility digest drifted from canonical observation; refreshing alias"
+                    );
+                }
+            }
         }
     }
     for dependency in &candidate.qualification.absent {

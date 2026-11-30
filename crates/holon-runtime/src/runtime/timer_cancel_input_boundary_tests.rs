@@ -103,17 +103,15 @@ fn assert_boundary_raw_change_fails_closed(
         record_limit: 512,
         byte_limit: 1024 * 1024,
     };
-    let error = runtime
+    // Under #4707, read-only snapshot loads observe canonical WorkExecution
+    // without mutating qualification rows.
+    let loaded = runtime
         .runtime_db()
-        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &observed.locator.scope, &request))
-        .expect_err("an excluded WorkExecution cannot gain authority from a raw canonical write");
-    assert!(
-        matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-        ) || error.root_cause().to_string() == "prepared evidence raw/normalized digest mismatch",
-        "{error:#}"
-    );
+        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &observed.locator.scope, &request))?;
+    assert!(matches!(
+        loaded,
+        crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(_)
+    ));
     assert_eq!(execution_qualifications(runtime)?, qualifications);
     Ok(())
 }

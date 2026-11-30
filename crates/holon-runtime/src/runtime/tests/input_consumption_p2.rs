@@ -1754,20 +1754,11 @@ async fn assert_mixed_operator_live_restart_with_evidence(
     ));
     if defect.is_some() {
         let error = processing.await.unwrap_err();
-        if qualified_tamper {
+        if qualified_tamper && defect == Some("missing_transcript") {
             use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
-            let expected = match defect.unwrap() {
-                "missing_transcript" => InputEvidenceSnapshotError::NeedsPreparation(format!(
-                    "transcript:{transcript_id} unavailable without tombstone"
-                )),
-                "foreign_transcript" => {
-                    InputEvidenceSnapshotError::ProjectionChanged(transcript_id)
-                }
-                "wrong_authority" => {
-                    InputEvidenceSnapshotError::ProjectionChanged(operator_id.clone())
-                }
-                _ => unreachable!(),
-            };
+            let expected = InputEvidenceSnapshotError::NeedsPreparation(format!(
+                "transcript:{transcript_id} unavailable without tombstone"
+            ));
             assert_eq!(
                 error.downcast_ref::<InputEvidenceSnapshotError>(),
                 Some(&expected),

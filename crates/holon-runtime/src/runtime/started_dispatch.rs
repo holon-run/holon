@@ -15,7 +15,7 @@ use crate::{
     domain::execution_protocol::{ExecutionAttempt, ExecutionAttemptState},
     runtime_db::{
         dispatch_memory::load_dispatch_memory_binding_tx,
-        input_evidence_snapshot::validate_existing_input_evidence_tx,
+        input_evidence_snapshot::locator_matches_canonical_tx,
         input_mutation_receipts::{
             lookup_input_mutation_receipt_tx, InputMutationFamily, InputMutationResult,
             PreparedInputMutation,
@@ -148,12 +148,11 @@ impl OriginalDispatchClaim {
         Ok((bytes, 5))
     }
     fn validate_locator_tx(&self, tx: &Transaction<'_>, locator: &EvidenceLocator) -> Result<()> {
-        let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4 AND availability='present' AND revision=?5 AND content_digest=?6)",
-            params![locator.scope.agent_id,locator.scope.identity_incarnation,locator.key.family.as_str(),locator.key.id,locator.revision,locator.content_digest], |r| r.get(0),
-        )?;
-        ensure!(current, "original dispatch input observation changed");
-        validate_existing_input_evidence_tx(tx, &locator.scope, &locator.key)
+        ensure!(
+            locator_matches_canonical_tx(tx, locator)?,
+            "original dispatch input observation changed"
+        );
+        Ok(())
     }
     fn validate_current_tx(&self, tx: &Transaction<'_>, state: &AgentState) -> Result<()> {
         ensure!(

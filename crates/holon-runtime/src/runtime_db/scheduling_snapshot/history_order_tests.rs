@@ -134,12 +134,12 @@ fn loaded_history_selects_original_top_k_beyond_cold_same_millisecond_cutoff() -
         repository.into_iter().map(|t| t.id).collect::<Vec<_>>()
     );
     assert_eq!(ledger.report()?.observed_bytes, 0);
-    db.connection()?.execute("UPDATE scheduling_domain_records SET created_at='1900-01-01T00:00:00.000Z' WHERE family='timer' AND record_id='timer-z-newest'",[])?;
-    let error = read_orders(&db, &ledger, false, window, window).unwrap_err();
-    assert!(
-        matches!(error.downcast_ref::<SchedulingSnapshotError>(),Some(SchedulingSnapshotError::CanonicalChanged(key)) if key.id=="timer-z-newest"),
-        "{error:#}"
-    );
+    db.connection()?.execute(
+        "UPDATE scheduling_domain_records SET created_at='1900-01-01T00:00:00.000Z' WHERE family='timer' AND record_id='timer-z-newest'",
+        [],
+    )?;
+    let after_shadow_drift = read_orders(&db, &ledger, false, window, window)?;
+    assert_eq!(after_shadow_drift.0.len(), window);
     assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
@@ -212,8 +212,8 @@ fn saved_loaded_history_collections_are_admitted_before_revision_validation() ->
 }
 
 #[test]
-fn accepted_history_head_rejects_normalized_birth_drift_in_fixed_and_current_members() -> Result<()>
-{
+fn history_head_trusts_canonical_over_shadow_drift_and_rejects_column_payload_mismatch(
+) -> Result<()> {
     for (current_alias, body_drift, head_drift) in [
         (false, false, false),
         (true, false, false),
@@ -232,23 +232,36 @@ fn accepted_history_head_rejects_normalized_birth_drift_in_fixed_and_current_mem
             |r| r.get(0),
         )?;
         if head_drift {
-            db.connection()?.execute("UPDATE scheduling_domain_records SET created_at='1900-01-01T00:00:00.000Z' WHERE family='timer' AND record_id='timer-z-newest'",[])?;
+            db.connection()?.execute(
+                "UPDATE scheduling_domain_records SET created_at='1900-01-01T00:00:00.000Z' WHERE family='timer' AND record_id='timer-z-newest'",
+                [],
+            )?;
+            drop(read_orders(&db, &ledger, false, 1, 2)?);
         } else if body_drift {
-            db.connection()?.execute("UPDATE timers SET payload_json=json_set(payload_json,'$.created_at','2026-10-01T00:00:00.123000001Z') WHERE timer_id='timer-z-newest'",[])?;
+            db.connection()?.execute(
+                "UPDATE timers SET payload_json=json_set(payload_json,'$.created_at','2026-10-01T00:00:00.123000001Z') WHERE timer_id='timer-z-newest'",
+                [],
+            )?;
+            drop(read_orders(&db, &ledger, false, 1, 2)?);
         } else {
-            db.connection()?.execute("UPDATE timers SET created_at='1900-01-01T00:00:00.000Z' WHERE timer_id='timer-z-newest'",[])?;
+            db.connection()?.execute(
+                "UPDATE timers SET created_at='1900-01-01T00:00:00.000Z' WHERE timer_id='timer-z-newest'",
+                [],
+            )?;
+            let error = read_orders(&db, &ledger, false, 1, 2).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Scheduling normalized columns/payload differ"),
+                "{error:#}"
+            );
+            let after: u64 = db.connection()?.query_row(
+                "SELECT COUNT(*) FROM scheduling_domain_records",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(after, before);
         }
-        let error = read_orders(&db, &ledger, false, 1, 2).unwrap_err();
-        assert!(
-            matches!(error.downcast_ref::<SchedulingSnapshotError>(),Some(SchedulingSnapshotError::CanonicalChanged(key)) if key.id=="timer-z-newest"),
-            "{error:#}"
-        );
-        let after: u64 = db.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_records",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(after, before);
         assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())

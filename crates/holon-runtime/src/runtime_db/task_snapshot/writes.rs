@@ -192,6 +192,7 @@ impl PreparedTaskDefer {
             before,
             request,
             material,
+            false,
         )?;
         let metadata = loader::result_metadata(tx, &proof.scope, result, request, 0, material)?;
         if !matches!(

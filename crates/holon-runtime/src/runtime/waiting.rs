@@ -417,10 +417,23 @@ impl RuntimeHandle {
                         }
                         Err(error)
                             if attempt + 1 < 3
-                                && crate::runtime_db::retryable_state_transition_conflict(
+                                && (crate::runtime_db::retryable_state_transition_conflict(
                                     &error,
                                 )
-                                .is_some() =>
+                                .is_some()
+                                    || (crate::runtime_db::persistence_certainty(&error)
+                                        == Some(
+                                            crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
+                                        )
+                                        && matches!(
+                                            error.chain().find_map(|source| {
+                                                source.downcast_ref::<crate::runtime_db::work_snapshot::WorkSnapshotError>()
+                                            }),
+                                            Some(
+                                                crate::runtime_db::work_snapshot::WorkSnapshotError::CanonicalChanged { .. }
+                                                    | crate::runtime_db::work_snapshot::WorkSnapshotError::RevisionMismatch { .. }
+                                            )
+                                        ))) =>
                         {
                             continue;
                         }

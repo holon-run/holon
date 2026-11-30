@@ -256,12 +256,21 @@ impl RuntimeMutation {
         &'a mut self,
         request: &'a TaskCaptureRequest,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.prepare_owner_task_request_inner(request))
+        Box::pin(self.prepare_owner_task_request_inner(request, true))
+    }
+
+    #[inline(never)]
+    pub(in crate::runtime) fn reload_owner_task_request<'a>(
+        &'a mut self,
+        request: &'a TaskCaptureRequest,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.prepare_owner_task_request_inner(request, false))
     }
 
     async fn prepare_owner_task_request_inner(
         &mut self,
         request: &TaskCaptureRequest,
+        reuse_published: bool,
     ) -> Result<()> {
         let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
         let load = TaskDomainLoadRequest {
@@ -275,7 +284,12 @@ impl RuntimeMutation {
             record_limit,
             byte_limit,
         };
-        self.prepare_owner_task_domain_request_inner(&load, "owner", true)
+        let caller = if reuse_published {
+            "owner"
+        } else {
+            "stale_baseline"
+        };
+        self.prepare_owner_task_domain_request_inner(&load, caller, reuse_published)
             .await
     }
 

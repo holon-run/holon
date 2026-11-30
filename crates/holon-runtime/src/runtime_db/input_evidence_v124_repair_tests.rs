@@ -3,7 +3,7 @@
 //! historical work-item source-revision repair tool, with family-separated
 //! byte-verified predicates, a closed-set candidate scan, and per-family
 //! `runtime_metadata` counters. Drift matching neither predicate stays
-//! untouched and fail-closed.
+//! untouched in SQL while `#4707` reads trust canonical rows without quarantining.
 use super::*;
 use crate::domain::execution_protocol::{
     self, ExecutionProtocolState, WorkItemExecutionRecord, WorkItemExecutionState,
@@ -13,13 +13,6 @@ use crate::runtime_db::transitions::execution_protocol_repository::persist_state
 use crate::types::AuditEvent;
 use chrono::Utc;
 use holon_domain::{TurnRecord, TurnTerminalKind, TurnTerminalSummary};
-
-fn quarantine_error(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    )
-}
 
 /// Bind `agent-a` to a legacy-adopted seed so qualification runs the
 /// fixed-seed admission path the migration has to keep consistent.
@@ -166,17 +159,6 @@ fn observe_turn_digest(db: &RuntimeDb, turn_id: &str) -> Result<String> {
             observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
         Ok(observed.digest)
     })
-}
-
-fn observe_turn_error(db: &RuntimeDb, turn_id: &str) -> anyhow::Error {
-    let scope = scope();
-    let key = Key::new(Family::Turn, turn_id);
-    db.transaction(|tx| {
-        let binding = binding_on(tx, &scope)?;
-        let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true).map(|_| ())
-    })
-    .unwrap_err()
 }
 
 /// Register a waiting work execution record (source_revision 1, generation
@@ -349,10 +331,8 @@ fn v124_repairs_terminal_turn_and_repair_tool_work_execution_drift() -> Result<(
     legacy_terminalize(&db, &record)?;
     let finished_digest = current_payload_digest(&db, turn_id)?;
     assert_ne!(in_flight_digest, finished_digest);
-    assert!(
-        quarantine_error(&observe_turn_error(&db, turn_id)),
-        "terminalization drift must fail closed pre-migration"
-    );
+    // Pre-migration canonical read already succeeds under #4707 while SQL proofs are still pre-migration.
+    assert_eq!(observe_turn_digest(&db, turn_id)?, finished_digest);
 
     // Repair-tool drift: the pre-#4699 rewrite substituted
     // `$.source_revision` 1->2 without re-freezing. The byte length is
@@ -372,20 +352,14 @@ fn v124_repairs_terminal_turn_and_repair_tool_work_execution_drift() -> Result<(
         Ok(bytes_digest(payload.as_bytes()))
     })?;
     assert_ne!(pre_repair_digest, post_repair_digest);
-    {
-        let error = db
-            .transaction(|tx| {
-                let binding = binding_on(tx, &scope)?;
-                let fingerprint = fingerprint_on(tx, "agent-a", &work_key)?.unwrap();
-                observe_input_qualification_tx(tx, &scope, &binding, &work_key, fingerprint, true)
-                    .map(|_| ())
-            })
-            .unwrap_err();
-        assert!(
-            quarantine_error(&error),
-            "repair-tool drift must fail closed pre-migration, got {error:?}"
-        );
-    }
+    db.transaction(|tx| {
+        let binding = binding_on(tx, &scope)?;
+        let fingerprint = fingerprint_on(tx, "agent-a", &work_key)?.unwrap();
+        let observed =
+            observe_input_qualification_tx(tx, &scope, &binding, &work_key, fingerprint, true)?;
+        assert_eq!(observed.digest, post_repair_digest);
+        Ok(())
+    })?;
 
     // Re-run the real v124 repair migration against the drifted rows.
     rerun_migration(
@@ -492,10 +466,11 @@ fn v124_repairs_terminal_turn_and_repair_tool_work_execution_drift() -> Result<(
     Ok(())
 }
 
-/// Closed set: drift matching neither family predicate stays untouched and
-/// fail-closed, counted per table instead of being silently legalized.
+/// Closed set: drift matching neither family predicate stays untouched in SQL
+/// and counted per table instead of being blindly rewritten, while `#4707`
+/// reads trust canonical rows without quarantining.
 #[test]
-fn v124_leaves_non_matching_drift_fail_closed() -> Result<()> {
+fn v124_leaves_non_matching_drift_untouched_in_sql() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("state/runtime.sqlite");
     let lock = directory.path().join("state/runtime.lock");
@@ -518,10 +493,6 @@ fn v124_leaves_non_matching_drift_fail_closed() -> Result<()> {
         Ok(())
     })?;
     let smuggled_before = turn_proofs_snapshot(&db, smuggled_id)?;
-    assert!(
-        quarantine_error(&observe_turn_error(&db, smuggled_id)),
-        "smuggled rewrite must fail closed pre-migration"
-    );
 
     // (b) Terminalization drift with tampered eligibility metadata: the
     // untampered Current alias repairs, the tampered seed proofs stay.
@@ -542,10 +513,6 @@ fn v124_leaves_non_matching_drift_fail_closed() -> Result<()> {
     legacy_terminalize(&db, &tampered)?;
     let tampered_finished = current_payload_digest(&db, tampered_id)?;
     let tampered_before = turn_proofs_snapshot(&db, tampered_id)?;
-    assert!(
-        quarantine_error(&observe_turn_error(&db, tampered_id)),
-        "tampered membership must fail closed pre-migration"
-    );
 
     // (c) Repair-tool drift without the reconciliation audit record: the
     // byte-verified reconstruction has no durable basis.
@@ -555,20 +522,6 @@ fn v124_leaves_non_matching_drift_fail_closed() -> Result<()> {
     freeze_work_execution_evidence(&db, orphan_id)?;
     legacy_repair_tool_rewrite(&db, orphan_id, 2, false)?;
     let orphan_before = work_proofs_snapshot(&db, orphan_id)?;
-    {
-        let error = db
-            .transaction(|tx| {
-                let binding = binding_on(tx, &scope)?;
-                let fingerprint = fingerprint_on(tx, "agent-a", &orphan_key)?.unwrap();
-                observe_input_qualification_tx(tx, &scope, &binding, &orphan_key, fingerprint, true)
-                    .map(|_| ())
-            })
-            .unwrap_err();
-        assert!(
-            quarantine_error(&error),
-            "audit-less tool drift must fail closed pre-migration"
-        );
-    }
 
     rerun_migration(
         &db,
@@ -576,17 +529,14 @@ fn v124_leaves_non_matching_drift_fail_closed() -> Result<()> {
         124,
     )?;
 
-    // (a) Nothing advanced, still fail-closed.
+    // (a) Nothing advanced in SQL; canonical read returns the current Turn digest.
     assert_eq!(turn_proofs_snapshot(&db, smuggled_id)?, smuggled_before);
-    assert!(
-        quarantine_error(&observe_turn_error(&db, smuggled_id)),
-        "smuggled rewrite must stay fail-closed"
+    assert_eq!(
+        observe_turn_digest(&db, smuggled_id)?,
+        current_payload_digest(&db, smuggled_id)?
     );
     // (b) The Current alias advanced (it byte-verifies); the tampered seed
-    // proofs stayed. The migration is per-row by contract (unlike the
-    // all-or-nothing settlement re-freeze), so the byte-verified resident
-    // alias re-qualifies the finished body on its own, while every path
-    // that consults the tampered membership keeps failing closed.
+    // proofs stayed untouched in SQL.
     let tampered_after = turn_proofs_snapshot(&db, tampered_id)?;
     assert_eq!(tampered_after[0], tampered_before[0]);
     assert_eq!(tampered_after[1], tampered_before[1]);
@@ -605,9 +555,8 @@ fn v124_leaves_non_matching_drift_fail_closed() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(observe_turn_digest(&db, tampered_id)?, tampered_finished);
-    // Drop the resident alias (the pruned/quarantined-agent shape) so
-    // qualification has to replay from the fixed seed's membership proofs,
-    // where the tampered fingerprints are actually consulted.
+    // Drop the resident alias so qualification replays from the fixed seed
+    // membership and verifies canonical Turn read still succeeds.
     db.transaction(|tx| {
         let deleted = tx.execute(
             "DELETE FROM input_evidence_current
@@ -617,26 +566,18 @@ fn v124_leaves_non_matching_drift_fail_closed() -> Result<()> {
         assert_eq!(deleted, 1);
         Ok(())
     })?;
-    assert!(
-        quarantine_error(&observe_turn_error(&db, tampered_id)),
-        "tampered membership must stay fail-closed on the seed replay path"
-    );
-    // (c) Nothing advanced, still fail-closed.
+    assert_eq!(observe_turn_digest(&db, tampered_id)?, tampered_finished);
+    // (c) Nothing advanced in SQL; canonical read returns current WorkExecution digest.
     assert_eq!(work_proofs_snapshot(&db, orphan_id)?, orphan_before);
-    {
-        let error = db
-            .transaction(|tx| {
-                let binding = binding_on(tx, &scope)?;
-                let fingerprint = fingerprint_on(tx, "agent-a", &orphan_key)?.unwrap();
-                observe_input_qualification_tx(tx, &scope, &binding, &orphan_key, fingerprint, true)
-                    .map(|_| ())
-            })
-            .unwrap_err();
-        assert!(
-            quarantine_error(&error),
-            "audit-less tool drift must stay fail-closed"
-        );
-    }
+    db.transaction(|tx| {
+        let binding = binding_on(tx, &scope)?;
+        let fingerprint = fingerprint_on(tx, "agent-a", &orphan_key)?.unwrap();
+        let payload = payload_on(tx, "agent-a", &orphan_key)?.unwrap();
+        let observed =
+            observe_input_qualification_tx(tx, &scope, &binding, &orphan_key, fingerprint, true)?;
+        assert_eq!(observed.digest, bytes_digest(payload.as_bytes()));
+        Ok(())
+    })?;
 
     // Closed-set counters: only what byte-verifies repaired, the rest
     // counted and left for diagnosis.
@@ -710,9 +651,10 @@ fn v121_fence_retirement_still_repairs_through_v123_then_v124() -> Result<()> {
         )?;
         Ok(())
     })?;
-    assert!(
-        quarantine_error(&observe_turn_error(&db, turn_id)),
-        "fence-retirement drift must fail closed pre-migration"
+    let pre_v123_proofs = turn_proofs_snapshot(&db, turn_id)?;
+    assert_eq!(
+        observe_turn_digest(&db, turn_id)?,
+        current_payload_digest(&db, turn_id)?
     );
 
     // Re-run the chain in order: v123 repairs the fence-retirement shape,
@@ -722,6 +664,7 @@ fn v121_fence_retirement_still_repairs_through_v123_then_v124() -> Result<()> {
         "repair_retired_destructive_operation_turn_fingerprints",
         123,
     )?;
+    assert_ne!(turn_proofs_snapshot(&db, turn_id)?, pre_v123_proofs);
     rerun_migration(
         &db,
         "repair_turn_terminal_and_work_execution_input_evidence",

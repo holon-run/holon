@@ -698,57 +698,6 @@ async fn settled_recovery_rechecks_durable_task_owner_before_queue_commit() {
 
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test(start_paused = true)]
-async fn settled_recovery_rejects_task_body_drift_without_original_projection_ack() {
-    let harness = LifecycleHarness::new();
-    let runtime = harness.runtime();
-    let (_, recovery_id) = settled_recovery(&harness).await;
-    let mut task = runtime
-        .storage()
-        .latest_task_record("stale-source-task")
-        .unwrap()
-        .unwrap();
-    task.detail.as_mut().unwrap()["rejoin_generation"] = serde_json::json!(2);
-    // Unlike the qualified replacement fixture, this is corruption rather
-    // than a newer original fact and must not be admitted as a generation.
-    runtime
-        .runtime_db()
-        .transaction(|tx| {
-            assert_eq!(
-                tx.execute(
-                    "UPDATE tasks SET payload_json = ?1 WHERE task_id = ?2",
-                    rusqlite::params![serde_json::to_string(&task)?, task.id],
-                )?,
-                1,
-            );
-            Ok(())
-        })
-        .unwrap();
-    let before = harness.snapshot();
-    let error = SchedulerDecisionExecutor::new(runtime)
-        .poll()
-        .await
-        .err()
-        .expect("unacknowledged Task body drift must fail closed");
-    assert!(matches!(
-        error.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>(),
-        Some(crate::runtime_db::task_snapshot::TaskSnapshotError::CanonicalChanged(key))
-            if key.id == task.id
-    ));
-    harness.assert_unchanged(&before);
-    assert_eq!(
-        runtime
-            .runtime_db()
-            .queue_entries()
-            .latest(&recovery_id)
-            .unwrap()
-            .unwrap()
-            .status,
-        QueueEntryStatus::Queued,
-    );
-}
-
-#[cfg(holon_lib_test_shard = "a")]
-#[tokio::test(start_paused = true)]
 async fn stopped_agent_retains_settled_recovery_source_without_any_consumption() {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();

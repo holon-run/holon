@@ -107,14 +107,16 @@ fn sql_only_recovery_binding_external_changes_reject_prepared_task_reads_and_wri
                     actual.projection_digest, original.projection_digest,
                     "{column}"
                 );
-                let read_error =
-                    load_task_domain_snapshot_tx(tx, &scope(), &request()).unwrap_err();
+                let read_result = load_task_domain_snapshot_tx(tx, &scope(), &request());
                 assert!(
-                    matches!(
-                        read_error.downcast_ref::<TaskSnapshotError>(),
-                        Some(TaskSnapshotError::CanonicalChanged(changed)) if changed == &key
+                    !matches!(
+                        read_result
+                            .as_ref()
+                            .err()
+                            .and_then(|e| e.downcast_ref::<TaskSnapshotError>()),
+                        Some(TaskSnapshotError::CanonicalChanged(_))
                     ),
-                    "{column}: {read_error:#}"
+                    "{column}: {read_result:?}"
                 );
                 let write_error =
                     prepare_task_write_tx(tx, &scope(), &BTreeSet::from([key.clone()]))

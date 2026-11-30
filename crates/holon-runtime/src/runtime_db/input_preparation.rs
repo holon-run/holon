@@ -383,19 +383,6 @@ pub(crate) fn load_input_with_scheduling_tx(
     )
 }
 
-/// A missing query cursor requires only an empty sidecar. The caller must
-/// reload the complete view in one reader transaction before publishing it.
-pub(crate) fn initialize_input_birth_cursor_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    published_state: &AgentState,
-    original_recovery: bool,
-) -> Result<()> {
-    let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
-    validate_preparation_scope(&facts, scope, published_state, original_recovery)?;
-    super::input_evidence_snapshot::initialize_birth_cursor_tx(tx, scope)
-}
-
 pub(crate) fn prepare_scheduling_for_input_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -426,16 +413,32 @@ pub(crate) fn prepare_scheduling_for_input_tx(
     Ok(())
 }
 
-pub(crate) fn qualify_input_for_preparation_tx(
+pub(crate) fn prepare_scheduling_scope_for_read_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     published_state: &AgentState,
-    plan: &super::input_evidence_snapshot::InputQualificationPlan,
     original_recovery: bool,
 ) -> Result<()> {
-    let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
-    validate_preparation_scope(&facts, scope, published_state, original_recovery)?;
-    super::input_evidence_snapshot::qualify_planned_input_tx(tx, scope, plan)
+    let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+    validate_preparation_scope(read.facts(), scope, published_state, original_recovery)?;
+    let budget = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
+    let limits = budget.limits();
+    let record_limit = usize::try_from(limits.record_limit)?;
+    let byte_limit = usize::try_from(limits.history_per_agent_bytes)?;
+    super::scheduling_snapshot::prepare_scheduling_with_context_scope_tx(
+        tx,
+        scope,
+        &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest {
+            capture: crate::runtime::resident_scheduling::SchedulingCaptureRequest::current(),
+            record_limit,
+            byte_limit,
+        },
+        &budget,
+        original_recovery,
+        &read,
+    )?
+    .require_current()?;
+    Ok(())
 }
 
 fn validate_preparation_scope(
@@ -698,11 +701,23 @@ fn prepare_input_domains_with_task_candidate_tx(
     }
     let scheduling = std::sync::Arc::new(scheduling.resident);
     drop(scheduling_timer);
-    let prepared = (if prepare {
-        prepare_input_evidence_with_scope_read_tx
+    let prepared = if prepare {
+        prepare_input_evidence_with_scope_read_tx(
+            tx,
+            scope,
+            request,
+            original_recovery,
+            scope_read,
+        )?
     } else {
-        super::input_evidence_snapshot::load_or_plan_input_qualification_with_scope_read_tx
-    })(tx, scope, request, original_recovery, scope_read)?;
+        super::input_evidence_snapshot::load_input_evidence_with_scope_read_tx(
+            tx,
+            scope,
+            request,
+            original_recovery,
+            scope_read,
+        )?
+    };
     let input = match prepared {
         InputEvidenceBootstrapSnapshot::Current(input) => input,
         InputEvidenceBootstrapSnapshot::Retired {

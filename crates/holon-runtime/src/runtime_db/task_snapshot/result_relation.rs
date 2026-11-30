@@ -108,7 +108,7 @@ pub(in crate::runtime_db) fn prepare_pending_task_result_dependency_using_materi
         "pending Task/result pair mismatch"
     );
     let observation =
-        observe_result_dependency_tx(tx, scope, seed.as_deref(), &item, request, material)?;
+        observe_result_dependency_tx(tx, scope, seed.as_deref(), &item, request, material, false)?;
     Ok(Some(PreparedTaskResultDependency {
         observation,
         _guards: Vec::new(),
@@ -122,12 +122,17 @@ pub(super) fn observe_result_dependency_tx(
     item: &StoredTask,
     request: &TaskDomainLoadRequest,
     material: &mut read_preparation::TaskReadMaterial<'_>,
+    for_load: bool,
 ) -> Result<TaskResultDependencyObservation> {
     let CanonicalTaskFact::ResultSettlement(result) = &item.fact else {
         anyhow::bail!("Task relation requires Result family")
     };
     let result_key = item.fact.key();
-    let revision = qualification::validate_member(tx, scope, seed, &result_key, item)?;
+    let revision = if for_load {
+        qualification::validate_member_for_load(tx, scope, seed, &result_key, item)?
+    } else {
+        qualification::validate_member(tx, scope, seed, &result_key, item)?
+    };
     let result_locator = TaskFactLocator {
         scope: scope.clone(),
         key: result_key,
@@ -136,7 +141,7 @@ pub(super) fn observe_result_dependency_tx(
         projection_digest: item.projection_digest.clone(),
     };
     let (relation, _, _) =
-        observe_task_predicate_tx(tx, scope, seed, result, None, request, material)?;
+        observe_task_predicate_tx(tx, scope, seed, result, None, request, material, for_load)?;
     Ok(TaskResultDependencyObservation {
         result: result_locator,
         relation,
@@ -151,6 +156,7 @@ pub(super) fn observe_task_predicate_tx(
     prepared_task: Option<&TaskFactLocator>,
     request: &TaskDomainLoadRequest,
     material: &mut read_preparation::TaskReadMaterial<'_>,
+    for_load: bool,
 ) -> Result<(
     TaskResultDependencyRelation,
     Option<String>,
@@ -282,7 +288,14 @@ pub(super) fn observe_task_predicate_tx(
             || content != Some(task.content_digest.as_str())
             || projection != Some(task.projection_digest.as_str())
         {
-            return Err(TaskSnapshotError::CanonicalChanged(key.clone()).into());
+            if for_load {
+                tracing::debug!(
+                    key = ?key,
+                    "Task result dependency shadow digest drifted from prepared canonical task; trusting canonical row"
+                );
+            } else {
+                return Err(TaskSnapshotError::CanonicalChanged(key.clone()).into());
+            }
         }
         Some(task.clone())
     } else if current
@@ -303,7 +316,11 @@ pub(super) fn observe_task_predicate_tx(
         Some(TaskFactLocator {
             scope: scope.clone(),
             key: key.clone(),
-            revision: qualification::validate_member(tx, scope, seed, &key, &stored)?,
+            revision: if for_load {
+                qualification::validate_member_for_load(tx, scope, seed, &key, &stored)?
+            } else {
+                qualification::validate_member(tx, scope, seed, &key, &stored)?
+            },
             content_digest: stored.digest(),
             projection_digest: stored.projection_digest,
         })

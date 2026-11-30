@@ -1993,6 +1993,72 @@ impl RuntimeMutation {
                             "Task write baseline reprepare attempts exhausted"
                         );
                     }
+                } else if task_preparation_attempts < 3
+                    && persistence_certainty(error)
+                        == Some(PersistenceCertainty::DefinitelyNotCommitted)
+                {
+                    let task_drift = matches!(
+                        error
+                            .chain()
+                            .find_map(|source| {
+                                source.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>()
+                            }),
+                        Some(
+                            crate::runtime_db::task_snapshot::TaskSnapshotError::CanonicalChanged(_)
+                                | crate::runtime_db::task_snapshot::TaskSnapshotError::RevisionMismatch { .. }
+                        )
+                    );
+                    let work_drift = matches!(
+                        error
+                            .chain()
+                            .find_map(|source| {
+                                source.downcast_ref::<crate::runtime_db::work_snapshot::WorkSnapshotError>()
+                            }),
+                        Some(
+                            crate::runtime_db::work_snapshot::WorkSnapshotError::CanonicalChanged { .. }
+                                | crate::runtime_db::work_snapshot::WorkSnapshotError::RevisionMismatch { .. }
+                        )
+                    );
+                    let scheduling_drift = matches!(
+                        error
+                            .chain()
+                            .find_map(|source| {
+                                source.downcast_ref::<crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError>()
+                            }),
+                        Some(
+                            crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::CanonicalChanged(_)
+                                | crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::RevisionMismatch { .. }
+                        )
+                    );
+                    if task_drift || work_drift || scheduling_drift {
+                        tracing::info!(
+                            attempts = task_preparation_attempts,
+                            agent_id = %scope.agent_id,
+                            task_drift,
+                            work_drift,
+                            scheduling_drift,
+                            "reloading stale resident domain from canonical SQLite before retry"
+                        );
+                        if task_drift {
+                            self.reload_owner_task_domain_request(&task_request).await?;
+                            supplemental_task_bases
+                                .defer_roots(self.tasks.iter().cloned().collect());
+                        }
+                        if work_drift {
+                            self.reload_owner_work_request(&work_request.capture)
+                                .await?;
+                        }
+                        if scheduling_drift {
+                            self.reload_owner_scheduling_request(
+                                &super::resident_scheduling::SchedulingCaptureRequest::current(),
+                            )
+                            .await?;
+                        }
+                        retry_candidate.restore(&mut self.candidate);
+                        self.deferred_abort = retry_deferred_abort.clone();
+                        self.control_cancellation = retry_control_cancellation.clone();
+                        continue;
+                    }
                 }
             }
             return match result {

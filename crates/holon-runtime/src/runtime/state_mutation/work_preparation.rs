@@ -74,7 +74,15 @@ impl RuntimeMutation {
         &'a mut self,
         request: &'a WorkCaptureRequest,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.prepare_owner_work_request_inner(request, None))
+        Box::pin(self.prepare_owner_work_request_inner(request, None, true))
+    }
+
+    #[inline(never)]
+    pub(in crate::runtime) fn reload_owner_work_request<'a>(
+        &'a mut self,
+        request: &'a WorkCaptureRequest,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.prepare_owner_work_request_inner(request, None, false))
     }
 
     #[inline(never)]
@@ -83,22 +91,25 @@ impl RuntimeMutation {
         request: &'a WorkCaptureRequest,
         material: &'a crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.prepare_owner_work_request_inner(request, Some(material)))
+        Box::pin(self.prepare_owner_work_request_inner(request, Some(material), true))
     }
 
     async fn prepare_owner_work_request_inner(
         &mut self,
         request: &WorkCaptureRequest,
         material: Option<&crate::diagnostics::resource_io::ResourceReadMaterial>,
+        reuse_published: bool,
     ) -> Result<()> {
         let root = self.capture_published_root()?;
         let scope = self.input_evidence_scope();
         if let Some(work) = &root.work {
             anyhow::ensure!(work.scope() == &scope, "published Work scope differs");
-            match work.capture(request) {
-                Ok(_) => return Ok(()),
-                Err(error) if error.downcast_ref::<WorkReadError>().is_some() => {}
-                Err(error) => return Err(error),
+            if reuse_published {
+                match work.capture(request) {
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.downcast_ref::<WorkReadError>().is_some() => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;

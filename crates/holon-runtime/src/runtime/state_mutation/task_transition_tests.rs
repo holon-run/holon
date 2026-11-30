@@ -552,7 +552,8 @@ async fn generic_transition_adapter_rejects_task_before_sql_or_owner_begin() -> 
 }
 
 #[tokio::test]
-async fn task_status_reducer_reports_canonical_mismatch_without_committing() -> Result<()> {
+async fn task_status_reducer_reloads_and_retries_on_canonical_drift() -> Result<()> {
+    use crate::runtime::resident_task::{TaskFamily, TaskKey};
     use crate::runtime_db::task_snapshot::TaskSnapshotError;
     use crate::runtime_error::{describe_runtime_error, RuntimeErrorDomain};
 
@@ -561,7 +562,7 @@ async fn task_status_reducer_reports_canonical_mismatch_without_committing() -> 
     task.status = TaskStatus::Running;
     f.runtime.reduce_task_status_message(task.clone()).await?;
     let db = f.runtime.runtime_db();
-    // The projection changes independently of the canonical body and writer proof.
+    // Advance a canonical projection column behind the warm resident Task domain.
     db.transaction(|tx| {
         assert_eq!(
             tx.execute(
@@ -572,27 +573,20 @@ async fn task_status_reducer_reports_canonical_mismatch_without_committing() -> 
         );
         Ok(())
     })?;
-    let before = db.tasks().latest(&task.id)?.expect("original Task");
-    let events = f.runtime.storage().read_recent_events(100)?;
 
     task.status = TaskStatus::Cancelling;
     task.updated_at = Utc::now();
-    let error = f
-        .runtime
-        .reduce_task_status_message(task)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<TaskSnapshotError>(),
-        Some(TaskSnapshotError::CanonicalChanged(_))
+    f.runtime.reduce_task_status_message(task.clone()).await?;
+    let updated = db.tasks().latest(&task.id)?.expect("reloaded Task");
+    assert_eq!(updated.status, TaskStatus::Cancelling);
+
+    let descriptor = describe_runtime_error(&anyhow::Error::new(
+        TaskSnapshotError::CanonicalChanged(TaskKey::new(TaskFamily::Task, &task.id)),
     ));
-    let descriptor = describe_runtime_error(&error);
     assert_eq!(descriptor.domain, RuntimeErrorDomain::Task);
-    assert_eq!(descriptor.code, "task_status_canonical_mismatch");
-    assert!(!descriptor.retryable);
+    assert_eq!(descriptor.code, "task_canonical_changed");
+    assert!(descriptor.retryable);
     assert!(descriptor.recovery_hint.is_some());
-    assert_eq!(db.tasks().latest(&before.id)?, Some(before));
-    assert_eq!(f.runtime.storage().read_recent_events(100)?, events);
     Ok(())
 }
 

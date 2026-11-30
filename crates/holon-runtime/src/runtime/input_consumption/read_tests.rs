@@ -12,7 +12,7 @@ impl RuntimeHandle {
         material.read(|| {
             self.inner
                 .runtime_db
-                .transaction_once(|tx| fixture(&IdleRead::new(self, tx, None, false)?))
+                .transaction_once(|tx| fixture(&IdleRead::new(self, tx, None)?))
         })
     }
 }

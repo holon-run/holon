@@ -465,19 +465,15 @@ async fn timer_cancel_input_raw_canonical_change_still_fails_closed() -> Result<
         record_limit: 512,
         byte_limit: 1024 * 1024,
     };
-    // An already prepared resident request intentionally does no SQL. Use the
-    // normal fresh qualified read to exercise the canonical mismatch guard.
-    let error = runtime
+    // Under #4707, fresh SQL loads observe canonical WorkExecution without
+    // mutating qualification rows or replacing the already-published resident snapshot.
+    let loaded = runtime
         .runtime_db()
-        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &before.locator.scope, &request))
-        .expect_err("raw canonical changes must not acquire Input authority");
-    assert!(
-        matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-        ) || error.root_cause().to_string() == "prepared evidence raw/normalized digest mismatch",
-        "{error:#}"
-    );
+        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &before.locator.scope, &request))?;
+    assert!(matches!(
+        loaded,
+        crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(_)
+    ));
     assert_eq!(execution_qualifications(&runtime)?, qualifications);
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(published.token, original_token);

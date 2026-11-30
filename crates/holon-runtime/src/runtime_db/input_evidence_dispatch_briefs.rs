@@ -25,40 +25,37 @@ pub(crate) fn qualified_dispatch_briefs_tx(
         let fingerprint = fingerprint_on(tx, &scope.agent_id, &key)?
             .context("qualified dispatch Brief disappeared")?;
         let alias = alias_on(tx, scope, &key)?;
-        let fixed_digests = if let Some(alias) = &alias {
+        if let Some(alias) = &alias {
             ensure!(alias.present, "pruned dispatch Brief reappeared");
             if alias.fingerprint != fingerprint {
-                return Err(InputEvidenceSnapshotError::ProjectionChanged(key.id.clone()).into());
+                observed_projection_drift(&key.id);
             }
-            FixedBodyDigests::default()
         } else {
-            require_eligible_metadata(tx, &binding, &key, &fingerprint)?
-        };
+            ensure!(
+                is_existing_member_on(tx, scope, &binding, &key)?,
+                InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+            );
+        }
 
         let payload = payload_on(tx, &scope.agent_id, &key)?
             .context("qualified dispatch Brief payload disappeared")?;
         let actual_digest = bytes_digest(payload.as_bytes());
-        legacy_brief::validate_payload_digest(
+        if legacy_brief::validate_payload_digest(
             tx,
             &scope.agent_id,
             &key,
             &fingerprint,
             &payload,
             &actual_digest,
-        )?;
+        )
+        .is_err()
+        {
+            observed_projection_drift(&key.id);
+        }
         if let Some(alias) = alias {
-            ensure!(
-                alias.digest.as_deref() == Some(actual_digest.as_str()),
-                "dispatch Brief raw/normalized digest mismatch"
-            );
-        } else if requires_frozen_body_digest(&key, &fingerprint) {
-            validate_fixed_body_digest(
-                &key,
-                &fingerprint,
-                &fixed_digests,
-                &payload,
-                &actual_digest,
-            )?;
+            if alias.digest.as_deref() != Some(actual_digest.as_str()) {
+                observed_projection_drift(&key.id);
+            }
         }
         let record = prepare_record_on(
             tx,

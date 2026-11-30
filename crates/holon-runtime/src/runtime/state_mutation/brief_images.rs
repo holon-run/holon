@@ -9,7 +9,7 @@ use crate::{
     runtime_db::{
         context_inputs::ContextDurableRead,
         input_evidence_snapshot::{
-            load_or_plan_input_qualification_with_scope_read_tx, qualified_tool_body_on,
+            load_input_evidence_with_scope_read_tx, qualified_tool_body_on,
             InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest,
         },
     },
@@ -87,7 +87,7 @@ impl RuntimeMutation {
                 let original_cleanup = read.facts().identity.as_ref().is_some_and(|identity| {
                     identity.status == crate::types::AgentRegistryStatus::Deleting
                 });
-                let snapshot = load_or_plan_input_qualification_with_scope_read_tx(
+                let snapshot = load_input_evidence_with_scope_read_tx(
                     tx,
                     &scope,
                     request.borrowed(),

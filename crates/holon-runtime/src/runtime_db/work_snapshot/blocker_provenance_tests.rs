@@ -1,4 +1,6 @@
-use super::super::{prepare_work_domain_snapshot_tx, WorkSnapshotError};
+use super::super::{
+    prepare_work_domain_snapshot_tx, prepare_work_write_tx, WorkFamily, WorkKey, WorkSnapshotError,
+};
 use super::{
     fresh, insert_qualified_work, legacy, raw_legacy_wait, raw_legacy_work, request, scope,
     task_wait, work,
@@ -8,6 +10,7 @@ use crate::types::{WaitConditionStatus, WorkItemRecord, WorkItemState};
 use anyhow::{ensure, Context, Result};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 const BLOCKER: &str = "operator input for blocker provenance";
 
@@ -220,12 +223,20 @@ fn unproven_blocker_divergence_stays_fail_closed() -> Result<()> {
     ensure!(eligibility_digests(&db, "closed-work")?
         .iter()
         .all(|item| item == &expected));
+    // Writer preparation before domain reload still detects unrefreshed seed drift.
     let error = db
-        .transaction(|tx| prepare_work_domain_snapshot_tx(tx, &scope(), &request()))
+        .transaction(|tx| {
+            prepare_work_write_tx(
+                tx,
+                &scope(),
+                &BTreeSet::from([WorkKey::new(WorkFamily::Work, "closed-work")]),
+            )
+            .map(|_| ())
+        })
         .unwrap_err();
     let mismatch = error
         .downcast_ref::<WorkSnapshotError>()
-        .context("startup did not fail closed")?;
+        .context("unrefreshed writer preparation did not report CanonicalChanged")?;
     match mismatch {
         WorkSnapshotError::CanonicalChanged {
             record,
@@ -241,6 +252,21 @@ fn unproven_blocker_divergence_stays_fail_closed() -> Result<()> {
         }
         other => anyhow::bail!("expected CanonicalChanged, got {other:?}"),
     }
+    // Bootstrap/reload preparation trusts canonical work_items and refreshes the current alias.
+    let mut reload_request = request();
+    reload_request
+        .capture
+        .mandatory_roots
+        .insert(WorkKey::new(WorkFamily::Work, "closed-work"));
+    db.transaction(|tx| {
+        prepare_work_domain_snapshot_tx(tx, &scope(), &reload_request)?.require_current()?;
+        prepare_work_write_tx(
+            tx,
+            &scope(),
+            &BTreeSet::from([WorkKey::new(WorkFamily::Work, "closed-work")]),
+        )
+        .map(|_| ())
+    })?;
     Ok(())
 }
 
@@ -266,14 +292,26 @@ fn owner_write_alias_mismatch_stays_strict_and_backfill_skips_it() -> Result<()>
         Ok(())
     })?;
     let error = db
-        .transaction(|tx| prepare_work_domain_snapshot_tx(tx, &scope(), &request()))
+        .transaction(|tx| {
+            prepare_work_write_tx(
+                tx,
+                &scope(),
+                &BTreeSet::from([WorkKey::new(WorkFamily::Work, "aliased-work")]),
+            )
+            .map(|_| ())
+        })
         .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("qualified Work changed outside its original transaction"),
+        matches!(
+            error.downcast_ref::<WorkSnapshotError>(),
+            Some(WorkSnapshotError::CanonicalChanged { record, .. }) if record == "aliased-work"
+        ),
         "{error:#}"
     );
+    db.transaction(|tx| {
+        prepare_work_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
+        Ok(())
+    })?;
     drop(db);
     let db = reopen(_dir.path())?;
     ensure!(eligibility_digests(&db, "aliased-work")? == before);

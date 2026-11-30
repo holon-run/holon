@@ -55,7 +55,7 @@ fn prepare_context(
 ) -> Result<ResidentInputEvidence> {
     db.transaction(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        prepare_named_input_evidence_tx(tx, &scope(), request, &read, false)
+        prepare_named_input_evidence_tx(tx, &scope(), request, &read)
     })
 }
 

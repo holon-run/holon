@@ -85,7 +85,6 @@ fn scheduling_with_context_scope_tx(
 }
 
 /// Existing original-scope positive recovery only; this grants no business admission.
-#[cfg(test)]
 pub(crate) fn prepare_original_scheduling_recovery_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -461,6 +460,7 @@ pub(super) fn member_revision(
         ),
         manifests,
         material,
+        true,
     )
 }
 
@@ -471,9 +471,18 @@ pub(super) fn verify_member_version(
     version: (&str, &str, &str, &str, &str),
     manifests: &[SchedulingContinuityCheckpoint],
     material: &mut Material<'_, '_>,
+    strict: bool,
 ) -> Result<u64> {
     let alias = read_alias(tx, scope, key, material)?;
-    verify_member_version_with_alias(tx, key, version, manifests, material, alias.as_ref())
+    verify_member_version_with_alias(
+        tx,
+        key,
+        version,
+        manifests,
+        material,
+        alias.as_ref(),
+        strict,
+    )
 }
 
 fn verify_member_version_with_alias(
@@ -483,6 +492,7 @@ fn verify_member_version_with_alias(
     manifests: &[SchedulingContinuityCheckpoint],
     material: &mut Material<'_, '_>,
     alias: Option<&Alias>,
+    strict: bool,
 ) -> Result<u64> {
     let (content, projection, status, sort_at, created_at) = version;
     if let Some(alias) = alias {
@@ -490,23 +500,34 @@ fn verify_member_version_with_alias(
             alias.availability == SchedulingAvailability::Present,
             SchedulingSnapshotError::NeedsPreparation(key.clone())
         );
-        ensure!(
-            alias.content.as_deref() == Some(content)
-                && alias.projection.as_deref() == Some(projection)
-                && alias.status.as_deref() == Some(status)
-                && alias.sort_at.as_deref() == Some(sort_at)
-                && alias.created_at.as_deref() == Some(created_at),
-            SchedulingSnapshotError::CanonicalChanged(key.clone())
-        );
+        let matches = alias.content.as_deref() == Some(content)
+            && alias.projection.as_deref() == Some(projection)
+            && alias.status.as_deref() == Some(status)
+            && alias.sort_at.as_deref() == Some(sort_at)
+            && alias.created_at.as_deref() == Some(created_at);
+        if !matches {
+            if strict {
+                return Err(SchedulingSnapshotError::CanonicalChanged(key.clone()).into());
+            }
+            tracing::debug!(
+                key = ?key,
+                "Scheduling shadow alias drifted from canonical payload; trusting canonical row"
+            );
+        }
         return Ok(alias.revision);
     }
     for manifest in manifests.iter().rev() {
         material.charge(128, 0)?;
         if let Some(expected) = qualification::fixed_digest(tx, manifest, key)? {
-            ensure!(
-                expected == (content.to_owned(), projection.to_owned()),
-                SchedulingSnapshotError::CanonicalChanged(key.clone())
-            );
+            if expected != (content.to_owned(), projection.to_owned()) {
+                if strict {
+                    return Err(SchedulingSnapshotError::CanonicalChanged(key.clone()).into());
+                }
+                tracing::debug!(
+                    key = ?key,
+                    "Scheduling seed checkpoint digest drifted from canonical payload; trusting canonical row"
+                );
+            }
             return Ok(1);
         }
     }
@@ -744,6 +765,7 @@ pub(super) fn load_with_revision(
                 &checkpoints,
                 &mut material,
                 alias.as_ref(),
+                false,
             )?;
             if !prepare {
                 ensure!(

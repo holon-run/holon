@@ -1908,7 +1908,9 @@ impl ResidentInputEvidence {
                     locator.revision > old.locator.revision,
                     "stale evidence removal"
                 );
-                if old.locator.revision.checked_add(1) == Some(locator.revision) {
+                if old.locator.revision > 0
+                    && old.locator.revision.checked_add(1) == Some(locator.revision)
+                {
                     ensure!(
                         locator.previous_content_digest.as_ref()
                             == Some(&old.locator.content_digest),

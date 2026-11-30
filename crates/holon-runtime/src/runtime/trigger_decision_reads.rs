@@ -127,10 +127,25 @@ impl RuntimeHandle {
             Ok(read) => read,
             Err(error) if command_scheduling_needs_preparation(&error) => {
                 // Preparation replaces the shared domain, including its history coverage.
-                owner
+                if let Err(prep_error) = owner
                     .prepare_owner_scheduling_request(&SchedulingCaptureRequest::current())
                     .await
-                    .map_err(command_scheduling_preparation_error)?;
+                {
+                    if matches!(
+                        prep_error.downcast_ref::<crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError>(),
+                        Some(
+                            crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::CanonicalChanged(_)
+                                | crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::RevisionMismatch { .. }
+                        )
+                    ) {
+                        owner
+                            .reload_owner_scheduling_request(&SchedulingCaptureRequest::current())
+                            .await
+                            .map_err(command_scheduling_preparation_error)?;
+                    } else {
+                        return Err(command_scheduling_preparation_error(prep_error));
+                    }
+                }
                 owner
                     .capture_scheduling_read(&request)
                     .map_err(command_scheduling_preparation_error)?

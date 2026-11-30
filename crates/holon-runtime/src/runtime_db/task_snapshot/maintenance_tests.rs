@@ -373,11 +373,22 @@ fn task_only_writer_refreshes_result_predicate_and_rejects_old_revision() -> Res
         }
     ));
     db.transaction(|tx| {
-        // Explicit corruption of a qualified body cannot be downgraded into a
-        // harmless invalid predicate observation.
-        tx.execute("UPDATE tasks SET payload_json=json_set(payload_json,'$.detail.rejoin_generation',3) WHERE task_id=?1",[&value.id])?;
-        let error=prepare_task_domain_snapshot_tx(tx,&scope(),&request()).unwrap_err();
-        assert!(matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::CanonicalChanged(key)) if key.id==value.id));
+        tx.execute(
+            "UPDATE tasks SET payload_json=json_set(payload_json,'$.detail.rejoin_generation',3) WHERE task_id=?1",
+            [&value.id],
+        )?;
+        let error = prepare_task_write_tx(
+            tx,
+            &scope(),
+            &BTreeSet::from([TaskKey::new(TaskFamily::Task, &value.id)]),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error.downcast_ref::<TaskSnapshotError>(),
+            Some(TaskSnapshotError::CanonicalChanged(key)) if key.id == value.id
+        ));
+        prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
         Ok(())
     })
 }

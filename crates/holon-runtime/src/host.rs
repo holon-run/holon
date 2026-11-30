@@ -7932,6 +7932,10 @@ impl RuntimeHost {
                     continue;
                 }
                 Err(error) => {
+                    #[cfg(any(
+                        all(test, holon_lib_test_shard = "d"),
+                        feature = "http-test-support"
+                    ))]
                     if error
                         .downcast_ref::<crate::runtime::AgentConstructorQuarantine>()
                         .is_some_and(|failure| {
@@ -7952,7 +7956,7 @@ impl RuntimeHost {
                             agent_id,
                             incarnation = failure.incarnation,
                             generation,
-                            "isolated agent during runtime construction"
+                            "isolated agent during runtime construction (test hook)"
                         );
                         registry.quarantines.persist(self).await;
                         return Err(failure.into());

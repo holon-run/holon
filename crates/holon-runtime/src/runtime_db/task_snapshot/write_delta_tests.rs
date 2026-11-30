@@ -220,6 +220,7 @@ fn incremental_changed_result_reuses_prepared_target_body() -> Result<()> {
                 Some(&stale),
                 &load,
                 &mut material,
+                false,
             )
             .unwrap_err();
             assert!(matches!(

@@ -243,9 +243,7 @@ impl ResidentInputEvidence {
             }) {
                 if let Some(record) = self.records.get(key) {
                     ensure!(
-                        record.locator.scope == self.scope
-                            && record.locator.key == *key
-                            && record.locator.revision > 0,
+                        record.locator.scope == self.scope && record.locator.key == *key,
                         "Input birth body locator differs"
                     );
                     records.push(record.clone());

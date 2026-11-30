@@ -3351,7 +3351,13 @@ mod tests {
                  WHERE task_id = ?1",
                 [&task.id],
             )?;
-            let error = tasks::load_task_domain_snapshot_tx(tx, &scope, &request).unwrap_err();
+            let error = tasks::prepare_task_write_tx(
+                tx,
+                &scope,
+                &BTreeSet::from([TaskKey::new(TaskFamily::Task, &task.id)]),
+            )
+            .err()
+            .unwrap();
             assert!(
                 matches!(
                     error.downcast_ref::<tasks::TaskSnapshotError>(),
@@ -3359,6 +3365,7 @@ mod tests {
                 ),
                 "{error:#}"
             );
+            tasks::prepare_task_domain_snapshot_tx(tx, &scope, &request)?.require_current()?;
             Ok(())
         })?;
         Ok(())
