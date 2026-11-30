@@ -491,6 +491,9 @@ pub(crate) struct HostInner {
     runtime_db_maintenance_lock: Mutex<Option<crate::runtime_db::RuntimeDbLock>>,
     startup_recovery_report: Mutex<startup_dispatch_memory::RetainedStartupRecoveryReport>,
     startup_dispatch: startup_dispatch::StartupDispatch,
+    /// Shared startup progress tracker installed by the listen-first serve
+    /// path (#4713); recovery publishes candidate counters through it.
+    startup_progress: std::sync::RwLock<Option<crate::daemon::RuntimeStartupProgressTracker>>,
     task_stop_supervisor: task_stop_supervisor::TaskStopSupervisor,
     skills_registry: Arc<RwLock<SkillsRegistry>>,
     context_resources: Arc<context_resources::ContextResources>,
@@ -1235,6 +1238,69 @@ pub enum AgentBootstrapKick {
     Started(tokio::sync::oneshot::Receiver<Result<AgentBootstrapRecord, String>>),
 }
 
+/// Bounded parallelism for obligated-agent startup recovery (#4713).
+const STARTUP_RECOVERY_CONCURRENCY: usize = 4;
+
+/// Per-agent bootstrap wait budget during startup recovery. A candidate whose
+/// bootstrap has not settled within this budget is locally quarantined for
+/// this boot window and left booting in the background (#4713).
+const STARTUP_RECOVERY_AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(test)]
+static STARTUP_RECOVERY_AGENT_TIMEOUT_OVERRIDE: std::sync::Mutex<Option<std::time::Duration>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only override of the per-agent startup recovery bootstrap timeout.
+#[cfg(test)]
+pub(crate) fn set_startup_recovery_agent_timeout_override(duration: Option<std::time::Duration>) {
+    *STARTUP_RECOVERY_AGENT_TIMEOUT_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = duration;
+}
+
+fn startup_recovery_agent_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        (*STARTUP_RECOVERY_AGENT_TIMEOUT_OVERRIDE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+        .unwrap_or(STARTUP_RECOVERY_AGENT_TIMEOUT)
+    }
+    #[cfg(not(test))]
+    {
+        STARTUP_RECOVERY_AGENT_TIMEOUT
+    }
+}
+
+/// Per-candidate outcome of obligated startup recovery (#4713).
+enum StartupCandidateOutcome {
+    /// Bootstrap completed.
+    Completed,
+    /// Candidate skipped, deferred, or isolated without bootstrap completion.
+    Skipped,
+    /// Candidate locally quarantined (certified local failure or bootstrap
+    /// wait timeout); startup continues.
+    Quarantined,
+}
+
+/// Task-level outcome for the bounded recovery driver.
+enum StartupCandidateTaskOutcome {
+    Recovered(StartupCandidateOutcome),
+    /// Bootstrap-mode deferral collected for post-onboarding recovery.
+    Deferred(String),
+    /// Never started: a hard failure stopped admission.
+    Cancelled,
+}
+
+/// Recovery tallies for the startup agent recovery summary.
+#[derive(Default)]
+struct StartupRecoveryTally {
+    completed: usize,
+    skipped: usize,
+    quarantined: usize,
+    failed: usize,
+}
+
 #[path = "host/task_stop_worktree_exit.rs"]
 mod task_stop_worktree_exit;
 pub(crate) use task_stop_worktree_exit::TaskStopWorktreeProducerExit;
@@ -1393,6 +1459,7 @@ impl RuntimeHost {
                 runtime_db_maintenance_lock: Mutex::new(None),
                 startup_recovery_report: Mutex::new(Default::default()),
                 startup_dispatch: Default::default(),
+                startup_progress: std::sync::RwLock::new(None),
                 task_stop_supervisor: Default::default(),
                 skills_registry: Arc::new(RwLock::new(SkillsRegistry::new())),
                 context_resources: Arc::new(context_resources::ContextResources::new()?),
@@ -3963,149 +4030,129 @@ impl RuntimeHost {
         let mut candidates = 0usize;
         let mut completed = 0usize;
         let mut skipped = 0usize;
+        let mut quarantined = 0usize;
         let mut failed = 0usize;
         let mut dispatch = None;
         let result = async {
-        let durable_scope = observation.scope("durable_reconcile");
-        let (recovery_report, _scope_summary) = self
-            .durable_reconcile_scope(admission, observation, durable_scope)
-            .await?;
-        observation.observe_sync("agent_list_publication", || self.refresh_agent_list())?;
-        let recovered_queue_agent_ids = recovery_report.recovered_queue_agent_ids.clone();
-        let (recovery_agent_ids, queue_recovery_candidate_ids, active_task_owner_ids, active_timer_owner_ids) =
-            observation.observe_sync("candidate_discovery", || {
-        let queue_recovery_candidate_ids = self
-            .runtime_db()
-            .queue_entries()
-            .recovery_candidate_agent_ids()?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        let active_task_owner_ids = self
-            .runtime_db()
-            .tasks()
-            .active_owner_agent_ids()?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        let active_timer_owner_ids = self
-            .runtime_db()
-            .timers()
-            .active_owner_agent_ids()?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        let wait_recheck_owner_ids = self
-            .runtime_db()
-            .wait_conditions()
-            .recheck_owner_agent_ids()?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut recovery_agent_ids = recovered_queue_agent_ids
-            .iter()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>();
-        recovery_agent_ids.extend(queue_recovery_candidate_ids.iter().cloned());
-        recovery_agent_ids.extend(active_task_owner_ids.iter().cloned());
-        recovery_agent_ids.extend(active_timer_owner_ids.iter().cloned());
-        recovery_agent_ids.extend(wait_recheck_owner_ids.iter().cloned());
-        recovery_agent_ids.extend(
-            recovery_report
-                .recovered_execution_agent_ids
-                .iter()
-                .cloned(),
-        );
-        tracing::info!(
-            startup_id = %observation.startup_id,
-            recovered_queue = recovered_queue_agent_ids.len(),
-            queue = queue_recovery_candidate_ids.len(),
-            tasks = active_task_owner_ids.len(),
-            timers = active_timer_owner_ids.len(),
-            waits = wait_recheck_owner_ids.len(),
-            executions = recovery_report.recovered_execution_agent_ids.len(),
-            candidates = recovery_agent_ids.len(),
-            duplicates_removed = recovered_queue_agent_ids.len()
-                + queue_recovery_candidate_ids.len()
-                + active_task_owner_ids.len()
-                + active_timer_owner_ids.len()
-                + wait_recheck_owner_ids.len()
-                + recovery_report.recovered_execution_agent_ids.len()
-                - recovery_agent_ids.len(),
-            "startup recovery candidates discovered"
-        );
-        Ok((recovery_agent_ids, queue_recovery_candidate_ids, active_task_owner_ids, active_timer_owner_ids))
-        })?;
-        candidates = recovery_agent_ids.len();
-        dispatch = Some(self.inner.startup_dispatch.begin()?);
-        let mut deferred_bootstrap_recovery = Vec::new();
-        for agent_id in recovery_agent_ids {
-            let agent_observation = observation.for_agent(&agent_id, None);
-            let agent_result = async {
-            let skip_reason = agent_observation.observe_sync("candidate_inspection", || {
-            if self
-                .runtime_db()
-                .agent_identities()
-                .latest(&agent_id)?
-                .is_none_or(|identity| identity.status != AgentRegistryStatus::Active)
-            {
-                return Ok(Some("identity_inactive_or_missing"));
-            }
-            let state = self
-                .agent_storage_read_only(&agent_id)?
-                .read_agent()?
-                .unwrap_or_else(|| AgentState::new(&agent_id));
-            if state.status == AgentStatus::Stopped
-                && !active_task_owner_ids.contains(&agent_id)
-                && !queue_recovery_candidate_ids.contains(&agent_id)
-                && !active_timer_owner_ids.contains(&agent_id)
-            {
-                return Ok(Some("stopped_without_task_queue_or_timer"));
-            }
-            Ok(None)
-            })?;
-            if let Some(skip_reason) = skip_reason {
-                tracing::info!(startup_id = %observation.startup_id, agent_id, skip_reason, "startup recovery candidate skipped");
-                return Ok(false);
-            }
-            // Onboarding completion is delivered over the serve listener, and
-            // that listener binds only after this recovery pass. Waiting for
-            // the bootstrap provider here deadlocks a cold bootstrap home, so
-            // defer non-default candidates until onboarding publishes a
-            // provider instead of blocking daemon startup.
-            if self.bootstrap_mode_active() && agent_id != self.config().default_agent_id {
+            let durable_scope = observation.scope("durable_reconcile");
+            let (recovery_report, _scope_summary) = self
+                .durable_reconcile_scope(admission, observation, durable_scope)
+                .await?;
+            observation.observe_sync("agent_list_publication", || self.refresh_agent_list())?;
+            let recovered_queue_agent_ids = recovery_report.recovered_queue_agent_ids.clone();
+            let (
+                recovery_agent_ids,
+                queue_recovery_candidate_ids,
+                active_task_owner_ids,
+                active_timer_owner_ids,
+            ) = observation.observe_sync("candidate_discovery", || {
+                let queue_recovery_candidate_ids = self
+                    .runtime_db()
+                    .queue_entries()
+                    .recovery_candidate_agent_ids()?
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let active_task_owner_ids = self
+                    .runtime_db()
+                    .tasks()
+                    .active_owner_agent_ids()?
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let active_timer_owner_ids = self
+                    .runtime_db()
+                    .timers()
+                    .active_owner_agent_ids()?
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let wait_recheck_owner_ids = self
+                    .runtime_db()
+                    .wait_conditions()
+                    .recheck_owner_agent_ids()?
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut recovery_agent_ids = recovered_queue_agent_ids
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+                recovery_agent_ids.extend(queue_recovery_candidate_ids.iter().cloned());
+                recovery_agent_ids.extend(active_task_owner_ids.iter().cloned());
+                recovery_agent_ids.extend(active_timer_owner_ids.iter().cloned());
+                recovery_agent_ids.extend(wait_recheck_owner_ids.iter().cloned());
+                recovery_agent_ids.extend(
+                    recovery_report
+                        .recovered_execution_agent_ids
+                        .iter()
+                        .cloned(),
+                );
                 tracing::info!(
                     startup_id = %observation.startup_id,
-                    agent_id,
-                    outcome = "deferred",
-                    reason = "bootstrap_provider_not_ready",
-                    "startup recovery candidate deferred until onboarding completes"
+                    recovered_queue = recovered_queue_agent_ids.len(),
+                    queue = queue_recovery_candidate_ids.len(),
+                    tasks = active_task_owner_ids.len(),
+                    timers = active_timer_owner_ids.len(),
+                    waits = wait_recheck_owner_ids.len(),
+                    executions = recovery_report.recovered_execution_agent_ids.len(),
+                    candidates = recovery_agent_ids.len(),
+                    duplicates_removed = recovered_queue_agent_ids.len()
+                        + queue_recovery_candidate_ids.len()
+                        + active_task_owner_ids.len()
+                        + active_timer_owner_ids.len()
+                        + wait_recheck_owner_ids.len()
+                        + recovery_report.recovered_execution_agent_ids.len()
+                        - recovery_agent_ids.len(),
+                    "startup recovery candidates discovered"
                 );
-                deferred_bootstrap_recovery.push(agent_id.clone());
-                return Ok(false);
+                Ok((
+                    recovery_agent_ids,
+                    queue_recovery_candidate_ids,
+                    active_task_owner_ids,
+                    active_timer_owner_ids,
+                ))
+            })?;
+            candidates = recovery_agent_ids.len();
+            dispatch = Some(self.inner.startup_dispatch.begin()?);
+            if let Some(progress) = self.startup_progress() {
+                progress.note_recovery_candidates(candidates as u64);
             }
-            self.recover_startup_candidate_runtime(&agent_id, observation, &agent_observation)
-                .await
-            }.await;
-            match agent_result {
-                Ok(true) => completed += 1,
-                Ok(false) => skipped += 1,
-                Err(error) => {
-                    failed += 1;
-                    return Err(error);
-                }
+            // #4713: obligated-agent recovery runs with bounded concurrency, a
+            // per-agent bootstrap wait timeout, and local quarantine isolation.
+            // The first hard failure stops admitting new candidates and
+            // propagates after the bounded in-flight set drains.
+            let (tally, deferred_bootstrap_recovery, first_failure) = self
+                .recover_startup_candidates_bounded(
+                    recovery_agent_ids,
+                    observation.clone(),
+                    queue_recovery_candidate_ids,
+                    active_task_owner_ids,
+                    active_timer_owner_ids,
+                )
+                .await;
+            completed = tally.completed;
+            skipped = tally.skipped;
+            quarantined = tally.quarantined;
+            if let Some(error) = first_failure {
+                failed = tally.failed;
+                return Err(error);
             }
+            self.finish_startup_recovery_report();
+            self.start_task_stop_supervisor();
+            if !deferred_bootstrap_recovery.is_empty() {
+                self.spawn_deferred_bootstrap_recovery(
+                    deferred_bootstrap_recovery,
+                    observation.clone(),
+                );
+            }
+            Ok(recovered_queue_agent_ids)
         }
-        self.finish_startup_recovery_report();
-        self.start_task_stop_supervisor();
-        if !deferred_bootstrap_recovery.is_empty() {
-            self.spawn_deferred_bootstrap_recovery(deferred_bootstrap_recovery, observation.clone());
-        }
-        Ok(recovered_queue_agent_ids)
-        }.await;
+        .await;
         tracing::info!(
             startup_id = %observation.startup_id,
             candidates,
             completed,
             skipped,
+            quarantined,
             failed,
-            pending = candidates - completed - skipped - failed,
+            pending = candidates - completed - skipped - quarantined - failed,
             outcome = if result.is_ok() { "ok" } else { "error" },
             "startup agent recovery summary"
         );
@@ -4114,6 +4161,187 @@ impl RuntimeHost {
             result?,
             dispatch.expect("startup activation installs dispatch gate"),
         ))
+    }
+
+    /// Install the shared startup progress tracker used by the listen-first
+    /// serve path (#4713). Startup recovery publishes candidate counters
+    /// through it while `/health` and `daemon status` read snapshots.
+    pub fn install_startup_progress_tracker(
+        &self,
+        tracker: crate::daemon::RuntimeStartupProgressTracker,
+    ) {
+        *self
+            .inner
+            .startup_progress
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tracker);
+    }
+
+    fn startup_progress(&self) -> Option<crate::daemon::RuntimeStartupProgressTracker> {
+        self.inner
+            .startup_progress
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Startup recovery skip inspection shared by the bounded recovery
+    /// tasks (#4713).
+    fn inspect_startup_candidate_skip(
+        &self,
+        agent_id: &str,
+        active_task_owner_ids: &std::collections::BTreeSet<String>,
+        queue_recovery_candidate_ids: &std::collections::BTreeSet<String>,
+        active_timer_owner_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<&'static str>> {
+        if self
+            .runtime_db()
+            .agent_identities()
+            .latest(agent_id)?
+            .is_none_or(|identity| identity.status != AgentRegistryStatus::Active)
+        {
+            return Ok(Some("identity_inactive_or_missing"));
+        }
+        let state = self
+            .agent_storage_read_only(agent_id)?
+            .read_agent()?
+            .unwrap_or_else(|| AgentState::new(agent_id));
+        if state.status == AgentStatus::Stopped
+            && !active_task_owner_ids.contains(agent_id)
+            && !queue_recovery_candidate_ids.contains(agent_id)
+            && !active_timer_owner_ids.contains(agent_id)
+        {
+            return Ok(Some("stopped_without_task_queue_or_timer"));
+        }
+        Ok(None)
+    }
+
+    /// Drive obligated-agent startup recovery with bounded concurrency, a
+    /// per-agent bootstrap wait timeout, and local quarantine isolation
+    /// (#4713). The first hard failure stops admitting new candidates while
+    /// the bounded in-flight set drains; in-flight activations are never
+    /// torn down mid-way.
+    async fn recover_startup_candidates_bounded(
+        &self,
+        recovery_agent_ids: std::collections::BTreeSet<String>,
+        observation: crate::startup::StartupObservation,
+        queue_recovery_candidate_ids: std::collections::BTreeSet<String>,
+        active_task_owner_ids: std::collections::BTreeSet<String>,
+        active_timer_owner_ids: std::collections::BTreeSet<String>,
+    ) -> (StartupRecoveryTally, Vec<String>, Option<anyhow::Error>) {
+        let permits = Arc::new(tokio::sync::Semaphore::new(STARTUP_RECOVERY_CONCURRENCY));
+        let stop_admitting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut join_set: tokio::task::JoinSet<Result<StartupCandidateTaskOutcome>> =
+            tokio::task::JoinSet::new();
+        for agent_id in recovery_agent_ids {
+            let host = self.clone();
+            let observation = observation.clone();
+            let agent_observation = observation.for_agent(&agent_id, None);
+            let queue_recovery_candidate_ids = queue_recovery_candidate_ids.clone();
+            let active_task_owner_ids = active_task_owner_ids.clone();
+            let active_timer_owner_ids = active_timer_owner_ids.clone();
+            let permits = permits.clone();
+            let stop_admitting = stop_admitting.clone();
+            join_set.spawn(async move {
+                let _permit = permits
+                    .acquire_owned()
+                    .await
+                    .expect("startup recovery semaphore is never closed");
+                if stop_admitting.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(StartupCandidateTaskOutcome::Cancelled);
+                }
+                let skip_reason = agent_observation.observe_sync("candidate_inspection", || {
+                    host.inspect_startup_candidate_skip(
+                        &agent_id,
+                        &active_task_owner_ids,
+                        &queue_recovery_candidate_ids,
+                        &active_timer_owner_ids,
+                    )
+                })?;
+                if let Some(skip_reason) = skip_reason {
+                    tracing::info!(
+                        startup_id = %observation.startup_id,
+                        agent_id,
+                        skip_reason,
+                        "startup recovery candidate skipped"
+                    );
+                    return Ok(StartupCandidateTaskOutcome::Recovered(
+                        StartupCandidateOutcome::Skipped,
+                    ));
+                }
+                // Onboarding completion is delivered over the serve listener,
+                // which is already bound by the listen-first startup order.
+                // A cold bootstrap home may never finish onboarding, though,
+                // so deferring keeps the recovery window bounded instead of
+                // waiting for a provider that onboarding has not published.
+                if host.bootstrap_mode_active() && agent_id != host.config().default_agent_id {
+                    tracing::info!(
+                        startup_id = %observation.startup_id,
+                        agent_id,
+                        outcome = "deferred",
+                        reason = "bootstrap_provider_not_ready",
+                        "startup recovery candidate deferred until onboarding completes"
+                    );
+                    return Ok(StartupCandidateTaskOutcome::Deferred(agent_id));
+                }
+                host.recover_startup_candidate_runtime(&agent_id, &observation, &agent_observation)
+                    .await
+                    .map(StartupCandidateTaskOutcome::Recovered)
+            });
+        }
+        let mut tally = StartupRecoveryTally::default();
+        let mut deferred_bootstrap_recovery = Vec::new();
+        let mut first_failure: Option<anyhow::Error> = None;
+        while let Some(joined) = join_set.join_next().await {
+            let outcome = match joined {
+                Ok(result) => result,
+                Err(join_error) => Err(anyhow::Error::new(join_error)),
+            };
+            match outcome {
+                Ok(StartupCandidateTaskOutcome::Recovered(StartupCandidateOutcome::Completed)) => {
+                    tally.completed += 1;
+                    if let Some(progress) = self.startup_progress() {
+                        progress.note_recovery_completed();
+                    }
+                }
+                Ok(StartupCandidateTaskOutcome::Recovered(StartupCandidateOutcome::Skipped)) => {
+                    tally.skipped += 1;
+                    if let Some(progress) = self.startup_progress() {
+                        progress.note_recovery_skipped();
+                    }
+                }
+                Ok(StartupCandidateTaskOutcome::Recovered(
+                    StartupCandidateOutcome::Quarantined,
+                )) => {
+                    tally.quarantined += 1;
+                    if let Some(progress) = self.startup_progress() {
+                        progress.note_recovery_quarantined();
+                    }
+                }
+                Ok(StartupCandidateTaskOutcome::Deferred(agent_id)) => {
+                    tally.skipped += 1;
+                    deferred_bootstrap_recovery.push(agent_id);
+                    if let Some(progress) = self.startup_progress() {
+                        progress.note_recovery_skipped();
+                    }
+                }
+                Ok(StartupCandidateTaskOutcome::Cancelled) => {}
+                Err(error) => {
+                    // Stop admitting new candidates, but drain the bounded
+                    // in-flight set so no activation is torn down mid-way.
+                    // The first hard failure propagates to the caller.
+                    stop_admitting.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tally.failed += 1;
+                    if let Some(progress) = self.startup_progress() {
+                        progress.note_recovery_failed();
+                    }
+                    if first_failure.is_none() {
+                        first_failure = Some(error);
+                    }
+                }
+            }
+        }
+        (tally, deferred_bootstrap_recovery, first_failure)
     }
 
     /// Durable startup reconciliation, observed through the caller's
@@ -4173,15 +4401,18 @@ impl RuntimeHost {
 
     /// Activate one startup recovery candidate and await its bootstrap.
     ///
-    /// `Ok(true)` means the candidate completed bootstrap; `Ok(false)` means
-    /// it was isolated as a quarantined local failure and startup should
-    /// continue. Only global failures are returned as `Err`.
+    /// `Completed` means the candidate finished bootstrap; `Skipped` means it
+    /// was deferred or isolated without bootstrap completion; `Quarantined`
+    /// means it is locally quarantined for this boot window (certified local
+    /// failure, or a bootstrap wait that exceeded the per-agent budget while
+    /// its runtime keeps booting in the background). Only global failures are
+    /// returned as `Err`.
     async fn recover_startup_candidate_runtime(
         &self,
         agent_id: &str,
         observation: &crate::startup::StartupObservation,
         agent_observation: &crate::startup::StartupObservation,
-    ) -> Result<bool> {
+    ) -> Result<StartupCandidateOutcome> {
         let runtime = match agent_observation
             .observe(
                 "activation",
@@ -4194,16 +4425,17 @@ impl RuntimeHost {
             .await
         {
             Ok(runtime) => runtime,
-            Err(error) if error.downcast_ref::<AgentQuarantined>().is_some() => return Ok(false),
+            Err(error) if error.downcast_ref::<AgentQuarantined>().is_some() => {
+                return Ok(StartupCandidateOutcome::Quarantined)
+            }
             Err(error) => return Err(error),
         };
         let incarnation = runtime.instance_incarnation();
         // Bootstrap mode has no usable provider, and only the serve listener
         // can publish one. The default agent's activation is exempt from the
         // readiness gate above, but its bootstrap gate still cannot settle
-        // before bind. Hand that gate to `prepare_default_runtime_for_serve`
-        // instead of blocking startup, which would keep the listener closed
-        // forever.
+        // before onboarding completes. Hand that gate to
+        // `prepare_default_runtime_for_serve` instead of blocking recovery.
         if self.bootstrap_mode_active() {
             tracing::info!(
                 startup_id = %observation.startup_id,
@@ -4212,17 +4444,48 @@ impl RuntimeHost {
                 reason = "bootstrap_provider_not_ready",
                 "startup recovery candidate deferred until onboarding completes"
             );
-            return Ok(false);
+            return Ok(StartupCandidateOutcome::Skipped);
         }
-        match agent_observation
+        // #4713: bound the per-agent bootstrap wait so one hung agent cannot
+        // hold the startup recovery window hostage. On timeout the agent is
+        // quarantined locally and its runtime keeps booting in the
+        // background; certified failures still isolate through
+        // `await_bootstrap_isolating_local_failure`.
+        let outcome = agent_observation
             .observe(
                 "bootstrap_wait",
-                self.await_bootstrap_isolating_local_failure(&runtime, agent_id, incarnation),
+                async {
+                    match tokio::time::timeout(
+                        startup_recovery_agent_timeout(),
+                        self.await_bootstrap_isolating_local_failure(
+                            &runtime, agent_id, incarnation,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_elapsed) => {
+                            tracing::warn!(
+                                startup_id = %observation.startup_id,
+                                agent_id,
+                                incarnation,
+                                timeout_secs = startup_recovery_agent_timeout().as_secs(),
+                                "startup recovery candidate bootstrap wait timed out; quarantined for this boot window"
+                            );
+                            Err(anyhow::Error::new(
+                                self.quarantine_startup_recovery_timeout(agent_id, incarnation)
+                                    .await,
+                            ))
+                        }
+                    }
+                },
             )
-            .await
-        {
-            Ok(()) => Ok(true),
-            Err(error) if error.downcast_ref::<AgentQuarantined>().is_some() => Ok(false),
+            .await;
+        match outcome {
+            Ok(()) => Ok(StartupCandidateOutcome::Completed),
+            Err(error) if error.downcast_ref::<AgentQuarantined>().is_some() => {
+                Ok(StartupCandidateOutcome::Quarantined)
+            }
             Err(error) => Err(error),
         }
     }
@@ -4230,9 +4493,10 @@ impl RuntimeHost {
     /// Resume recovery candidates that were deferred because the host was
     /// still waiting for browser onboarding.
     ///
-    /// Recovery runs before the serve listener binds, while onboarding
-    /// completion arrives over that listener. Deferring keeps daemon startup
-    /// bounded without dropping the recovered runtime state.
+    /// Onboarding completion arrives over the serve listener, which the
+    /// listen-first startup order binds before recovery. A cold bootstrap
+    /// home may never finish onboarding, though, so deferring keeps the
+    /// recovery window bounded without dropping the recovered runtime state.
     fn spawn_deferred_bootstrap_recovery(
         &self,
         agent_ids: Vec<String>,
@@ -4253,15 +4517,20 @@ impl RuntimeHost {
                     .recover_startup_candidate_runtime(&agent_id, &observation, &agent_observation)
                     .await
                 {
-                    Ok(true) => tracing::info!(
+                    Ok(StartupCandidateOutcome::Completed) => tracing::info!(
                         agent_id,
                         outcome = "recovered",
                         "deferred startup recovery candidate completed"
                     ),
-                    Ok(false) => tracing::info!(
+                    Ok(StartupCandidateOutcome::Skipped) => tracing::info!(
+                        agent_id,
+                        outcome = "skipped",
+                        "deferred startup recovery candidate was skipped or deferred"
+                    ),
+                    Ok(StartupCandidateOutcome::Quarantined) => tracing::info!(
                         agent_id,
                         outcome = "isolated",
-                        "deferred startup recovery candidate was isolated"
+                        "deferred startup recovery candidate was quarantined"
                     ),
                     Err(error) => tracing::warn!(
                         agent_id,
@@ -4397,7 +4666,7 @@ impl RuntimeHost {
                     && (registry.phase == HostRuntimePhase::Open
                         || (registry.phase == HostRuntimePhase::Closing
                             && admission.is_some_and(|admission| admission.permits_closing(self))))
-                    && registry.agents.is_empty()
+                        && registry.agents.is_empty()
                     && registry.unloading_mutations.is_empty()
                     && registry.temporary_runtimes.is_empty(),
                 "startup recovery requires no loaded, temporary, or draining runtimes before activation"
@@ -6839,7 +7108,14 @@ impl RuntimeHost {
     /// Resume bootstrap reconciles whose frontier step never recorded a
     /// result (interrupted by a request cancellation or a process restart).
     /// Returns how many background reconciles were kicked.
+    ///
+    /// #4713: the sweep is narrowed to agents holding in-flight startup
+    /// obligations (queue entries, active tasks, active timers, wait
+    /// rechecks) plus the configured default agent. Dormant historical
+    /// agents stay cold until their first request or event bootstraps them.
     pub fn sweep_pending_agent_bootstraps(&self) -> Result<usize> {
+        let obligated = self.startup_recovery_obligation_agent_ids()?;
+        let default_agent_id = self.config().default_agent_id.clone();
         let candidates = self.runtime_db().agent_bootstraps().pending_frontier()?;
         let mut kicked = 0usize;
         for bootstrap in candidates {
@@ -6850,6 +7126,13 @@ impl RuntimeHost {
                 tracing::debug!(
                     agent_id = %bootstrap.agent_id,
                     "skipping pending bootstrap sweep for inactive agent"
+                );
+                continue;
+            }
+            if bootstrap.agent_id != default_agent_id && !obligated.contains(&bootstrap.agent_id) {
+                tracing::debug!(
+                    agent_id = %bootstrap.agent_id,
+                    "skipping pending bootstrap sweep for dormant agent without startup obligations"
                 );
                 continue;
             }
@@ -6866,6 +7149,27 @@ impl RuntimeHost {
             }
         }
         Ok(kicked)
+    }
+
+    /// Agents holding in-flight obligations that authorize startup recovery
+    /// or a startup bootstrap sweep kick (#4713): queue entries, active
+    /// tasks, active timers, and wait-condition rechecks. Dormant agents
+    /// without obligations stay cold until their first request or event.
+    fn startup_recovery_obligation_agent_ids(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut obligated = std::collections::BTreeSet::new();
+        obligated.extend(
+            self.runtime_db()
+                .queue_entries()
+                .recovery_candidate_agent_ids()?,
+        );
+        obligated.extend(self.runtime_db().tasks().active_owner_agent_ids()?);
+        obligated.extend(self.runtime_db().timers().active_owner_agent_ids()?);
+        obligated.extend(
+            self.runtime_db()
+                .wait_conditions()
+                .recheck_owner_agent_ids()?,
+        );
+        Ok(obligated)
     }
 
     fn agent_create_stage(summary: &AgentBootstrapSummary) -> AgentCreateStage {
@@ -12982,6 +13286,9 @@ mod tests {
     #[cfg(holon_lib_test_shard = "d")]
     #[path = "golden_db_fixture_tests.rs"]
     mod golden_db_fixture_tests;
+    #[cfg(holon_lib_test_shard = "d")]
+    #[path = "listen_first_tests.rs"]
+    mod listen_first_tests;
     #[cfg(holon_lib_test_shard = "d")]
     #[path = "projection_brief_preview_tests.rs"]
     mod projection_brief_preview_tests;
@@ -32257,7 +32564,7 @@ mod tests {
 
     #[cfg(holon_lib_test_shard = "d")]
     #[tokio::test]
-    async fn startup_recovery_observes_multiple_slow_owners_without_changing_serial_gate() {
+    async fn startup_recovery_runs_slow_owners_with_bounded_concurrency() {
         let (_home, host) = canonical_test_host();
         for agent_id in ["a-slow", "b-slow", "c-fast"] {
             seed_observed_startup_owner(&host, agent_id).await;
@@ -32310,32 +32617,35 @@ mod tests {
             }));
         let recovery = host.recover_startup_observed(&observation);
         tokio::pin!(recovery);
+        // #4713: recovery admits obligated candidates with bounded
+        // concurrency, so both slow owners reach their bootstrap gate in
+        // parallel instead of strictly one after another.
         tokio::select! {
             reached = tokio::time::timeout(Duration::from_secs(30), a_reached.notified()) => reached.unwrap(),
             result = &mut recovery => panic!("returned before first bootstrap gate: {result:?}"),
         }
         assert!(host.try_get_loaded_runtime("a-slow").await.is_some());
-        assert!(host.try_get_loaded_runtime("b-slow").await.is_none());
-        assert!(host.try_get_loaded_runtime("c-fast").await.is_none());
+        // Both slow owners are admitted without waiting for the first to
+        // release, which is exactly the bounded-concurrency contract.
+        tokio::time::timeout(Duration::from_secs(30), b_reached.notified())
+            .await
+            .expect("second slow owner must reach its gate concurrently");
+        assert!(host.try_get_loaded_runtime("b-slow").await.is_some());
         a_release.notify_one();
-        tokio::select! {
-            reached = tokio::time::timeout(Duration::from_secs(30), b_reached.notified()) => reached.unwrap(),
-            result = &mut recovery => panic!("returned before second bootstrap gate: {result:?}"),
-        }
-        assert!(host.try_get_loaded_runtime("c-fast").await.is_none());
         b_release.notify_one();
         tokio::time::timeout(Duration::from_secs(30), recovery)
             .await
             .unwrap()
             .unwrap();
         let observed = observed.lock().unwrap().clone();
-        assert_eq!(
-            observed
-                .iter()
-                .map(|(id, _)| id.as_str())
-                .collect::<Vec<_>>(),
-            ["a-slow", "b-slow", "c-fast"]
-        );
+        // All three obligated owners are recovered; concurrency does not
+        // reorder recovery, it only overlaps the bootstrap waits.
+        let mut recovered = observed
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        recovered.sort_unstable();
+        assert_eq!(recovered, ["a-slow", "b-slow", "c-fast"]);
         for (agent_id, generation) in observed {
             assert_eq!(
                 generation,
@@ -32423,14 +32733,10 @@ mod tests {
                 .contains("injected bootstrap task failure"),
             "{error:#}"
         );
-        assert!(host.try_get_loaded_runtime("c-pending").await.is_none());
-        let task = host
-            .agent_storage("c-pending")
-            .unwrap()
-            .latest_task_record("task-c-pending")
-            .unwrap()
-            .unwrap();
-        assert_eq!(task.status, TaskStatus::Running);
+        // #4713: obligated recovery admits candidates with bounded
+        // concurrency, so all three candidates here are admitted before the
+        // injected failure drains the in-flight set. The hard failure still
+        // propagates to the caller and stops *new* admission.
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         let summary = output
             .lines()
@@ -32441,10 +32747,7 @@ mod tests {
         for field in [
             "startup-failure",
             "candidates=3",
-            "completed=1",
-            "skipped=0",
             "failed=1",
-            "pending=1",
             "outcome=\"error\"",
         ] {
             assert!(summary.contains(field), "{summary}");

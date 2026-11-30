@@ -361,6 +361,107 @@ impl AppState {
     }
 }
 
+/// Listener-fronted probe router served while startup recovery is still in
+/// flight (#4713).
+///
+/// The listen-first order binds and serves the daemon before startup
+/// recovery and default-agent preparation finish, so this surface answers the
+/// liveness probe (`/health`) immediately without touching the host: no
+/// business route, no agent activation, no mutation. Unmatched routes answer
+/// 503 rather than the router's default 404 so clients can distinguish a
+/// starting daemon from a missing route. The full [`router`] replaces it
+/// once recovery completes and the runtime is ready to dispatch.
+pub fn startup_probe_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(control::health))
+        // `daemon status` probes these paths over the unix socket (and the
+        // authenticated TCP fallback). They must answer with the structured
+        // Starting phase during recovery instead of a 404 that would report
+        // the daemon as stopped (#4713). Neither handler touches host
+        // mutations; both read only runtime-service and config state.
+        .route(
+            "/api/control/runtime/readiness",
+            get(control::runtime_readiness),
+        )
+        .route("/api/control/runtime/status", get(control::startup_status))
+        // Unmatched routes answer 503 instead of the router's default 404.
+        // During the startup window a 404 reads as "no such route"/"no
+        // daemon", which is how daemon detection misclassifies a starting
+        // daemon; 503 keeps the answer retryable until the full router is
+        // installed (#4713).
+        .fallback(control::startup_route_unavailable)
+        .with_state(Arc::new(state))
+}
+
+/// Shared swap point between the pre-recovery probe router and the full
+/// daemon router (#4713).
+///
+/// The listen-first serve path binds one listener, serves [`startup_probe_router`]
+/// through it while startup recovery runs, and installs the full [`router`]
+/// here once the daemon is ready to dispatch. Requests captured during the
+/// swap answer from the probe router; everything after answers from the full
+/// router. No host mutation can happen through the probe router, which is what
+/// keeps startup recovery's never-activated precondition intact.
+#[derive(Clone)]
+pub struct StartupRouterSwap {
+    current: Arc<std::sync::RwLock<Option<Router>>>,
+}
+
+impl StartupRouterSwap {
+    pub fn new() -> Self {
+        Self {
+            current: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Install the full daemon router, replacing the probe router.
+    pub fn install(&self, router: Router) {
+        *self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(router);
+    }
+
+    fn load(&self) -> Option<Router> {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl Default for StartupRouterSwap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Router served on the listen-first listener before and after the swap.
+///
+/// Before the swap it answers the `/health` liveness probe, the runtime
+/// readiness and status probes, and a 503 fallback for every other route.
+/// After [`StartupRouterSwap::install`] it delegates every request to the
+/// full daemon router, so one bound listener serves the whole lifetime of
+/// the daemon without rebinding.
+pub fn startup_swap_router(probe_state: AppState, swap: StartupRouterSwap) -> Router {
+    let probe = startup_probe_router(probe_state);
+    let service = tower::service_fn(move |request: axum::extract::Request| {
+        let swap = swap.clone();
+        let probe = probe.clone();
+        async move {
+            use tower::ServiceExt as _;
+            let full = swap.load();
+            match full {
+                Some(full) => full.oneshot(request).await,
+                None => probe.oneshot(request).await,
+            }
+        }
+    });
+    // Both routers are fully stated; this wrapper only routes to whichever is
+    // currently installed.
+    Router::<()>::new().fallback_service(service)
+}
+
 pub fn router(state: AppState) -> Router {
     let config = state.host.config();
     let api_routes = Router::new()
@@ -877,6 +978,7 @@ pub fn router(state: AppState) -> Router {
 
     holon_server::apply_http_layers(
         Router::new()
+            .route("/health", get(control::health))
             .nest("/api", api_routes)
             .nest("/apps", app_routes)
             .fallback(web::web_or_not_found_handler),

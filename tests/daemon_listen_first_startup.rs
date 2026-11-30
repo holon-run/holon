@@ -1,0 +1,596 @@
+//! Compiled-daemon listen-first startup regressions for #4713.
+//!
+//! These tests spawn the real `holon serve` binary and prove, at process
+//! level, that:
+//! - the TCP listener binds before startup recovery finishes, so `/health`
+//!   and the control status endpoint answer within seconds with a structured
+//!   Starting/Reconciling phase instead of refusing connections;
+//! - only agents holding in-flight obligations are recovered at startup, so a
+//!   large set of dormant historical agents stays cold.
+//!
+//! Each invocation uses its own home, socket, environment, process group, and
+//! mock provider port. No real provider or network endpoint is used.
+
+#![cfg(unix)]
+
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, Value};
+
+const TOKEN: &str = "listen-first-test-secret-not-an-operator-token";
+const AGENT_ID: &str = "main";
+const DEADLINE: Duration = Duration::from_secs(180);
+/// The listen-first contract: a bound listener must answer `/health` within
+/// seconds of process start, even while startup recovery is still running.
+const STARTUP_PROBE_BUDGET: Duration = Duration::from_secs(30);
+
+fn holon_bin() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_holon")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("CARGO_BIN_EXE_holon").map(PathBuf::from))
+        .expect("Cargo must provide the compiled holon binary")
+}
+
+fn server_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn free_address() -> String {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string()
+}
+
+/// A mock OpenAI-compatible provider that can delay responses.
+///
+/// `delay` makes every model request sleep before answering, which is how this
+/// suite injects a slow agent bootstrap: recovery calls bootstrap, bootstrap
+/// asks the provider for a model turn, and that turn is slow on purpose.
+struct MockProvider {
+    address: String,
+    hits: Arc<AtomicUsize>,
+}
+
+impl MockProvider {
+    fn start(delay: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("mock provider listener");
+        let address = listener.local_addr().unwrap().to_string();
+        let delay = Arc::new(Mutex::new(delay));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let thread_delay = delay.clone();
+        let thread_hits = hits.clone();
+        thread::spawn(move || {
+            for connection in listener.incoming() {
+                let Ok(mut stream) = connection else { continue };
+                let delay = thread_delay.clone();
+                let hits = thread_hits.clone();
+                thread::spawn(move || handle_mock_connection(&mut stream, &delay, &hits));
+            }
+        });
+        Self { address, hits }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, Value)> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&buffer).to_string();
+        if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+            let path = head.lines().next()?.split_whitespace().nth(1)?.to_string();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if rest.len() >= content_length {
+                let body: Value = serde_json::from_str(&rest[..content_length]).ok()?;
+                return Some((path, body));
+            }
+        }
+    }
+}
+
+fn write_mock_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn openai_text_body(text: &str) -> String {
+    json!({
+        "id": "resp_listen_first",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "gpt-5.4",
+        "output": [{
+            "type": "message",
+            "id": "msg_listen_first",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]
+        }],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+    })
+    .to_string()
+}
+
+fn handle_mock_connection(stream: &mut TcpStream, delay: &Mutex<Duration>, hits: &AtomicUsize) {
+    let Some((path, _request)) = read_http_request(stream) else {
+        return;
+    };
+    // Model discovery and model turns are the slow path the tests inject.
+    if !path.contains("models") && !path.ends_with("/responses") {
+        write_mock_response(stream, 404, "Not Found", "{\"error\":\"not found\"}");
+        return;
+    }
+    hits.fetch_add(1, Ordering::SeqCst);
+    let delay = *delay.lock().unwrap();
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
+    if path.ends_with("/responses") {
+        write_mock_response(stream, 200, "OK", &openai_text_body("listen-first-ok"));
+    } else {
+        write_mock_response(
+            stream,
+            200,
+            "OK",
+            &json!({
+                "object": "list",
+                "data": [{"id": "gpt-5.4", "object": "model", "created": 0, "owned_by": "mock"}]
+            })
+            .to_string(),
+        );
+    }
+}
+
+struct Fixture {
+    home: tempfile::TempDir,
+    client: reqwest::blocking::Client,
+    provider_env: Vec<(String, String)>,
+    child: Option<Child>,
+    stdout: PathBuf,
+    stderr: PathBuf,
+    address: String,
+}
+
+impl Fixture {
+    fn new(provider: &MockProvider) -> Self {
+        let home = tempfile::tempdir().expect("isolated HOLON_HOME");
+        fs::create_dir_all(home.path().join("ui")).unwrap();
+        fs::write(home.path().join("ui/index.html"), "listen-first-ui").unwrap();
+        fs::write(home.path().join("control.token"), TOKEN).unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("blocking HTTP client");
+        Self {
+            home,
+            client,
+            provider_env: vec![
+                ("HOLON_MODEL".to_string(), "openai/gpt-5.4".to_string()),
+                (
+                    "OPENAI_API_KEY".to_string(),
+                    "listen-first-test-key".to_string(),
+                ),
+                (
+                    "OPENAI_BASE_URL".to_string(),
+                    format!("http://{}", provider.address),
+                ),
+            ],
+            child: None,
+            stdout: PathBuf::new(),
+            stderr: PathBuf::new(),
+            address: String::new(),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.home.path().join(name)
+    }
+
+    /// Spawn `holon serve` and return at process start, without waiting for
+    /// readiness: the whole point of this suite is to observe the pre-ready
+    /// window.
+    fn spawn_serve(&mut self) {
+        let address = free_address();
+        self.stdout = self.path("serve.stdout");
+        self.stderr = self.path("serve.stderr");
+        let mut command = Command::new(holon_bin());
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .env("HOLON_HOME", self.home.path())
+            .env("HOLON_WORKSPACE_DIR", self.home.path())
+            .env("HOLON_SOCKET_PATH", self.path("run/control.sock"))
+            .env("HOLON_AGENT_ID", AGENT_ID)
+            .env("HOLON_DAEMON_START_TIMEOUT_SECS", "60")
+            .env("RUST_LOG", "info")
+            .envs(self.provider_env.iter().cloned())
+            .current_dir(self.home.path())
+            .stdin(Stdio::null())
+            .process_group(0)
+            .args([
+                "serve",
+                "--listen",
+                &address,
+                "--token-file",
+                "control.token",
+                "--web-dist",
+                "ui",
+                "--desktop-integration=false",
+            ])
+            .stdout(Stdio::from(File::create(&self.stdout).unwrap()))
+            .stderr(Stdio::from(File::create(&self.stderr).unwrap()));
+        self.child = Some(command.spawn().expect("spawn isolated holon serve"));
+        self.address = address;
+    }
+
+    fn diagnostics(&self) -> String {
+        let stdout = fs::read_to_string(&self.stdout).unwrap_or_default();
+        let stderr = fs::read_to_string(&self.stderr).unwrap_or_default();
+        format!("--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}")
+    }
+
+    fn assert_alive(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            assert!(
+                child.try_wait().expect("poll serve").is_none(),
+                "serve exited unexpectedly:\n{}",
+                self.diagnostics()
+            );
+        }
+    }
+
+    fn probe_json(&self, path: &str, bearer: bool) -> Result<(u16, Value), String> {
+        let mut request = self.client.get(format!("http://{}{path}", self.address));
+        if bearer {
+            request = request.bearer_auth(TOKEN);
+        }
+        let response = request.send().map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let value = response.json().unwrap_or(Value::Null);
+        Ok((status, value))
+    }
+
+    /// Probe a control path over the unix socket with raw HTTP/1.1.
+    ///
+    /// The unix control surface is trusted local admission: readiness and
+    /// status probes carry no bearer token, so during the listen-first
+    /// startup window they must observe the same structured Starting state
+    /// `daemon status` reports instead of a 401 (#4713).
+    fn probe_json_unix(&self, path: &str) -> Result<(u16, Value), String> {
+        use std::os::unix::net::UnixStream;
+        let mut stream =
+            UnixStream::connect(self.path("run/control.sock")).map_err(|e| e.to_string())?;
+        let request = format!("GET {path} HTTP/1.1\r\nHost: holon\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|error| error.to_string())?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|error| error.to_string())?;
+        let text = String::from_utf8_lossy(&raw);
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or_default();
+        let value = serde_json::from_str(body).unwrap_or(Value::Null);
+        Ok((status, value))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = libc_kill(child);
+        }
+    }
+}
+
+// Minimal process-group kill without an extra dependency: SIGKILL the child.
+fn libc_kill(child: &mut Child) -> std::io::Result<()> {
+    use std::process::Command as StdCommand;
+    let _ = StdCommand::new("kill")
+        .arg("-9")
+        .arg(child.id().to_string())
+        .status();
+    let _ = child.wait();
+    Ok(())
+}
+
+/// Probe `/health` and `/api/control/runtime/status` until the listener
+/// answers, then assert the structured starting phase was observable.
+///
+/// `/health` needs no token: it must answer as soon as the listener binds,
+/// even while startup recovery is still running.
+fn wait_for_starting_health(fixture: &mut Fixture) -> Value {
+    let deadline = Instant::now() + STARTUP_PROBE_BUDGET;
+    let mut last_error = String::from("no probe attempt");
+    let mut observed_starting: Option<Value> = None;
+    loop {
+        fixture.assert_alive();
+        match fixture.probe_json("/health", false) {
+            Ok((status, body)) => {
+                assert_eq!(
+                    status,
+                    200,
+                    "/health must answer 200 once bound: {body}\n{}",
+                    fixture.diagnostics()
+                );
+                if body["healthy"] == false
+                    && body["startup"]["phase"]
+                        .as_str()
+                        .is_some_and(|phase| phase != "ready")
+                {
+                    observed_starting = Some(body);
+                }
+                if let Some(observed) = observed_starting {
+                    return observed;
+                }
+                // The daemon may have finished startup before the first
+                // probe on a fast machine; keep polling for either shape.
+            }
+            Err(error) => last_error = error,
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "listen-first /health never reported a starting phase within {:?} (last error: {last_error})\n{}",
+                STARTUP_PROBE_BUDGET,
+                fixture.diagnostics()
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn create_agent(fixture: &Fixture, agent_id: &str) {
+    let response = fixture
+        .client
+        .post(format!(
+            "http://{}/api/control/agents/{agent_id}/create",
+            fixture.address
+        ))
+        .bearer_auth(TOKEN)
+        .json(&json!({}))
+        .send()
+        .expect("create agent");
+    assert!(
+        response.status().is_success(),
+        "agent {agent_id} creation rejected: {:?}",
+        response.text()
+    );
+}
+
+fn create_active_timer(fixture: &Fixture, agent_id: &str) {
+    let response = fixture
+        .client
+        .post(format!(
+            "http://{}/api/control/agents/{agent_id}/timers",
+            fixture.address
+        ))
+        .bearer_auth(TOKEN)
+        .json(&json!({
+            "instruction": "listen-first obligated timer",
+            "duration_ms": 3_600_000
+        }))
+        .send()
+        .expect("create timer");
+    assert!(
+        response.status().is_success(),
+        "timer creation for {agent_id} rejected: {:?}",
+        response.text()
+    );
+}
+
+fn wait_readiness(fixture: &mut Fixture, provider: &MockProvider) {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        fixture.assert_alive();
+        if let Ok((200, body)) = fixture.probe_json("/health", false) {
+            if body["startup"]["phase"] == "ready" {
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "daemon never reached ready ({:?} provider hits)\n{}",
+                provider.hits(),
+                fixture.diagnostics()
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn listen_first_health_answers_during_slow_startup_recovery() {
+    let _lock = server_lock();
+    // A deliberately slow provider makes obligated-agent bootstrap slow, so
+    // the recovery window stays open long enough to observe from outside.
+    let provider = MockProvider::start(Duration::from_millis(1_500));
+    let mut fixture = Fixture::new(&provider);
+
+    // First boot: create the obligated agent (active timer = in-flight
+    // obligation) plus dormant historical agents that must stay cold.
+    fixture.spawn_serve();
+    wait_readiness(&mut fixture, &provider);
+    create_agent(&fixture, AGENT_ID);
+    create_active_timer(&fixture, AGENT_ID);
+    for idx in 0..10 {
+        let dormant = format!("dormant-{idx}");
+        create_agent(&fixture, &dormant);
+    }
+    // Stop the first daemon; second boot is the listen-first scenario.
+    fixture.child.as_mut().unwrap().kill().ok();
+    fixture.child.take().unwrap().wait().ok();
+    let dormant_hits_before = provider.hits();
+
+    fixture.spawn_serve();
+    let starting = wait_for_starting_health(&mut fixture);
+    // Business routes only exist after the router swap. During the startup
+    // window they must answer 503 (retryable), not 404, so clients can tell
+    // a starting daemon from a stopped one.
+    let (unavailable_status, unavailable_body) = fixture
+        .probe_json("/api/agents/main/status", true)
+        .expect("probe a business route during the startup window");
+    assert_eq!(
+        unavailable_status, 503,
+        "business routes must answer 503 while starting, body: {unavailable_body}"
+    );
+    // Contract: a structured Starting phase name, elapsed time, and counters.
+    let phase = starting["startup"]["phase"].as_str().unwrap_or_default();
+    assert!(
+        ["starting", "reconciling", "preparing_default_agent"].contains(&phase),
+        "unexpected starting phase {phase:?}: {starting}"
+    );
+    assert!(
+        starting["startup"]["elapsed_ms"].is_u64(),
+        "starting window must report elapsed time: {starting}"
+    );
+    assert!(
+        starting["startup"]["progress"].is_object(),
+        "starting window must report progress counters: {starting}"
+    );
+    // The default agent (main) is obligated through its timer; the dormant
+    // shard must not be bootstrapped by the second boot.
+    wait_readiness(&mut fixture, &provider);
+    let dormant_hits_after = provider.hits();
+    let dormant_extra = dormant_hits_after.saturating_sub(dormant_hits_before);
+    assert!(
+        dormant_extra <= 4,
+        "dormant agents must stay cold across restart; provider saw {dormant_extra} extra model calls\n{}",
+        fixture.diagnostics()
+    );
+}
+
+#[test]
+fn listen_first_status_reports_startup_field_while_recovering() {
+    let _lock = server_lock();
+    let provider = MockProvider::start(Duration::from_millis(1_500));
+    let mut fixture = Fixture::new(&provider);
+    fixture.spawn_serve();
+    wait_readiness(&mut fixture, &provider);
+    create_agent(&fixture, AGENT_ID);
+    create_active_timer(&fixture, AGENT_ID);
+    fixture.child.as_mut().unwrap().kill().ok();
+    fixture.child.take().unwrap().wait().ok();
+
+    fixture.spawn_serve();
+    let starting = wait_for_starting_health(&mut fixture);
+    // The unix control socket serves the pre-recovery probe router with the
+    // unix transport flavor: `daemon status` probes readiness over it without
+    // a bearer token, so it must answer the structured Starting state there
+    // instead of rejecting the probe with a 401 (#4713).
+    let unix_deadline = Instant::now() + STARTUP_PROBE_BUDGET;
+    loop {
+        fixture.assert_alive();
+        match fixture.probe_json_unix("/api/control/runtime/readiness") {
+            Ok((200, body)) => {
+                assert_eq!(body["ok"], true, "unix readiness body: {body}");
+                assert!(
+                    body["startup"]["phase"]
+                        .as_str()
+                        .is_some_and(|phase| phase != "ready"),
+                    "unix readiness must report the starting phase: {body}"
+                );
+                break;
+            }
+            Ok((status, body)) => panic!(
+                "unix readiness probe must answer 200 while starting, got {status}: {body}\n{}",
+                fixture.diagnostics()
+            ),
+            Err(error) => {
+                // The unix socket binds right after the primary listener; keep
+                // polling until the control surface accepts the probe.
+                if Instant::now() >= unix_deadline {
+                    panic!(
+                        "unix readiness probe never answered within {:?} (last error: {error})\n{}",
+                        STARTUP_PROBE_BUDGET,
+                        fixture.diagnostics()
+                    );
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    // `/health` answered the pre-recovery probe router with a structured
+    // starting phase. The full control status endpoint only becomes reachable
+    // after the router swap, so it must report the same structured startup
+    // block in its terminal `ready` phase - never a missing field.
+    let observed_phase = starting["startup"]["phase"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let deadline = Instant::now() + STARTUP_PROBE_BUDGET;
+    loop {
+        fixture.assert_alive();
+        if let Ok((200, body)) = fixture.probe_json("/api/control/runtime/status", true) {
+            if let Some(startup) = body.get("startup") {
+                assert!(startup["phase_elapsed_ms"].is_u64(), "{body}");
+                let phase = startup["phase"].as_str().unwrap_or_default();
+                if phase == "ready" {
+                    assert_eq!(body["healthy"], true, "ready must be healthy: {body}");
+                } else {
+                    assert_eq!(
+                        body["healthy"], false,
+                        "a starting phase must not report healthy: {body}"
+                    );
+                }
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "runtime status never carried a startup block\n{}",
+            fixture.diagnostics()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    // `/health` observed a real starting phase, not ready.
+    assert_ne!(observed_phase, "ready", "/health must observe startup");
+}

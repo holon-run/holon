@@ -24,7 +24,8 @@ pub use holon_daemon::quarantine::{
 };
 pub use holon_daemon::service::{
     RuntimeActivityState, RuntimeActivitySummary, RuntimeConfigSurface, RuntimeControlAuthMode,
-    RuntimeServiceHandle, RuntimeServiceMetadata, RuntimeShutdownResponse, RuntimeStartupSurface,
+    RuntimeServiceHandle, RuntimeServiceMetadata, RuntimeShutdownResponse, RuntimeStartupPhase,
+    RuntimeStartupProgress, RuntimeStartupProgressTracker, RuntimeStartupSurface,
     RuntimeStatusResponse, RuntimeWebSearchSummary, DAEMON_CONTROL_PROTOCOL_VERSION,
 };
 pub use holon_daemon::state::{

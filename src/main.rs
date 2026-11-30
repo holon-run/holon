@@ -28,7 +28,7 @@ use holon::{
         daemon_launch_with_profile, daemon_logs, daemon_prepare_update, daemon_status, daemon_stop,
         prepare_runtime_before_server_observed_with_maintenance_lease, prepare_serve_with_profile,
         DaemonServeProfile, ResolvedDaemonServePlan, RuntimeControlAuthMode, RuntimeServiceHandle,
-        ServeProfileAccess, ServeProfileAuthentication, DAEMON_SERVE_ARGS_ENV,
+        RuntimeStartupPhase, ServeProfileAccess, ServeProfileAuthentication, DAEMON_SERVE_ARGS_ENV,
         DAEMON_SERVE_RESOLUTION_ENV, PRE_SERVER_PREPARED_ENV,
     },
     diagnostics_store::DiagnosticsWriter,
@@ -1468,9 +1468,8 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
         diagnostics_writer,
         otlp_exporter,
         runtime_service,
-        listener,
-        local_listener,
-        tcp_router,
+        tcp_server_task,
+        local_server_task,
         unix_server,
         projection_owner,
         startup_dispatch,
@@ -1509,29 +1508,24 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
                 exporter.install();
             }
             let runtime_service = RuntimeServiceHandle::new_starting(&config)?;
+            // #4713: recovery publishes phase and candidate counters to the
+            // handle so the health and status surfaces can report structured
+            // Starting information while startup is in flight.
+            host.install_startup_progress_tracker(runtime_service.startup_progress_tracker());
             // Internal launch handoff must not leak into commands spawned by this runtime.
             std::env::remove_var(PRE_SERVER_PREPARED_ENV);
             std::env::remove_var(DAEMON_SERVE_ARGS_ENV);
             std::env::remove_var(DAEMON_SERVE_RESOLUTION_ENV);
             host.begin_quarantine_report(&startup).await;
-            let (_, startup_dispatch) = host.recover_startup_deferred_observed(&startup).await?;
-            startup
-                .observe("bootstrap_sweep", async {
-                    let swept = host.sweep_pending_agent_bootstraps()?;
-                    if swept > 0 {
-                        tracing::info!(
-                            count = swept,
-                            "resumed interrupted agent bootstraps in the background"
-                        );
-                    }
-                    Ok(())
-                })
-                .await?;
+            // #4713 (listen-first): bind the primary listener immediately
+            // after storage preparation and host initialization, before
+            // startup recovery, so `/health` and `daemon status` answer with
+            // structured Starting information during the recovery window
+            // instead of refusing connections.
             let listener = host
-                .bind_primary_for_serve(&startup, &config.http_addr)
+                .bind_primary_listener_for_serve(&startup, &config.http_addr)
                 .await?;
             let primary_addr = listener.local_addr()?;
-            host.publish_quarantine_report().await;
             println!("Holon listening on {primary_addr}");
             if let Some(advertise_url) = &advertise_url {
                 println!("Holon advertised at {advertise_url}");
@@ -1568,6 +1562,35 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
                     .with_advertise_url(advertise_url.clone())
                     .with_web_dist(web_dist.clone());
 
+            // #4713 listen-first: every bound listener serves the pre-recovery
+            // probe router until startup recovery and default preparation
+            // finish, then swaps to the full daemon router. This keeps startup
+            // recovery's never-activated-host precondition intact while
+            // `/health` answers within seconds of process start.
+            let router_swap = http::StartupRouterSwap::new();
+            #[cfg(unix)]
+            let unix_router_swap = http::StartupRouterSwap::new();
+            // The probe router needs only config and the runtime-service handle;
+            // constructing this state never mutates or activates the host.
+            let probe_state = tcp_state.clone();
+            // #4713: the unix control surface keeps the unix transport flavor
+            // for both the pre-recovery probe router and the post-swap full
+            // router. `authorize_control` grants unix control traffic trusted
+            // local admission, so the unauthenticated readiness/status probes
+            // `daemon status` sends during the startup window must answer with
+            // the structured Starting state instead of a 401. The advertised
+            // address and the localhost alias are one daemon-wide HTTP state:
+            // one-time pairing tickets are minted over loopback and redeemed
+            // from the advertised LAN or Tailscale address, so both surfaces
+            // serve the same state instead of a per-listener copy.
+            #[cfg(unix)]
+            let unix_state = AppState::for_unix_with_runtime_service(
+                host.clone(),
+                Some(runtime_service.clone()),
+            )
+            .share_listener_state_from(&tcp_state)
+            .with_web_dist(web_dist.clone());
+
             #[cfg(unix)]
             let unix_server = {
                 ensure_socket_parent(&config.socket_path)?;
@@ -1577,14 +1600,11 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
                 })?;
                 runtime_service.write_state_files(&config)?;
                 println!("Holon control socket on {}", config.socket_path.display());
-                let unix_router = http::router(
-                    AppState::for_unix_with_runtime_service(
-                        host.clone(),
-                        Some(runtime_service.clone()),
-                    )
-                    .share_listener_state_from(&tcp_state)
-                    .with_web_dist(web_dist.clone()),
-                );
+                // #4713: serve the unix socket through the same swap so no
+                // control route can mutate the host before startup recovery
+                // finishes.
+                let unix_router =
+                    http::startup_swap_router(unix_state.clone(), unix_router_swap.clone());
                 tokio::spawn(http::serve_unix(
                     unix_listener,
                     unix_router,
@@ -1597,24 +1617,59 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             let unix_server = ();
             drop(registration_lock);
 
-            // The advertised address and the localhost alias are one daemon-wide HTTP
-            // state: one-time pairing tickets are minted over loopback and redeemed from
-            // the advertised LAN or Tailscale address, so both sockets must serve the
-            // same state instead of a per-listener copy.
             let projection_owner = tcp_state.clone();
             let tcp_router = startup.observe_sync("router", || Ok(http::router(tcp_state)))?;
+            let tcp_server_task = tokio::spawn(holon_server::serve_tcp(
+                listener,
+                http::startup_swap_router(probe_state.clone(), router_swap.clone()),
+                wait_for_shutdown(runtime_service.shutdown_signal()),
+            ));
+            let local_server_task = local_listener.map(|local| {
+                tokio::spawn(holon_server::serve_tcp(
+                    local,
+                    http::startup_swap_router(probe_state.clone(), router_swap.clone()),
+                    wait_for_shutdown(runtime_service.shutdown_signal()),
+                ))
+            });
+            // #4713: startup recovery runs after the listener is bound and
+            // serving. The dispatch gate installed by recovery stays closed
+            // until initialization succeeds, so business dispatch remains
+            // blocked for not-yet-ready agents.
+            runtime_service.set_startup_phase(RuntimeStartupPhase::Reconciling);
+            let (_, startup_dispatch) = host.recover_startup_deferred_observed(&startup).await?;
+            startup
+                .observe("bootstrap_sweep", async {
+                    let swept = host.sweep_pending_agent_bootstraps()?;
+                    if swept > 0 {
+                        tracing::info!(
+                            count = swept,
+                            "resumed interrupted agent bootstraps in the background"
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+            runtime_service.set_startup_phase(RuntimeStartupPhase::PreparingDefaultAgent);
+            host.prepare_default_runtime_for_serve_observed(&startup)
+                .await?;
+            host.publish_quarantine_report().await;
             startup.observe_sync("serving_ready", || {
                 runtime_service.mark_healthy();
                 Ok(())
             })?;
+            // #4713: startup recovery and default preparation are complete, so
+            // the full daemon router may now replace the pre-recovery probe
+            // router on the already-bound listeners.
+            router_swap.install(tcp_router.clone());
+            #[cfg(unix)]
+            unix_router_swap.install(http::router(unix_state));
             Ok((
                 host,
                 diagnostics_writer,
                 otlp_exporter,
                 runtime_service,
-                listener,
-                local_listener,
-                tcp_router,
+                tcp_server_task,
+                local_server_task,
                 unix_server,
                 projection_owner,
                 startup_dispatch,
@@ -1654,37 +1709,21 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
 
     #[cfg(unix)]
     {
-        let tcp_server = async {
-            holon_server::serve_tcp(
-                listener,
-                tcp_router.clone(),
-                wait_for_shutdown(runtime_service.shutdown_signal()),
-            )
-            .await
-            .context("TCP server failed")?;
-            Ok::<(), anyhow::Error>(())
-        };
+        let tcp_server = join_serve_task(tcp_server_task, "TCP server");
         let unix_server = async {
             unix_server
                 .await
                 .context("unix control server task failed")??;
             Ok::<(), anyhow::Error>(())
         };
-        let result = if let Some(local) = local_listener {
-            let local_router = tcp_router.clone();
-            let local_server = async {
-                holon_server::serve_tcp(
-                    local,
-                    local_router,
-                    wait_for_shutdown(runtime_service.shutdown_signal()),
-                )
-                .await
-                .context("localhost server failed")?;
-                Ok::<(), anyhow::Error>(())
-            };
-            tokio::try_join!(tcp_server, unix_server, local_server)
-                .map(|_| ())
-                .context("runtime servers failed")
+        let result = if let Some(local_task) = local_server_task {
+            tokio::try_join!(
+                tcp_server,
+                unix_server,
+                join_serve_task(local_task, "localhost server")
+            )
+            .map(|_| ())
+            .context("runtime servers failed")
         } else {
             tokio::try_join!(tcp_server, unix_server)
                 .map(|_| ())
@@ -1709,29 +1748,15 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
     #[cfg(not(unix))]
     {
         let result = async {
-            if let Some(local) = local_listener {
-                let local_router = tcp_router.clone();
-                let local_server = holon_server::serve_tcp(
-                    local,
-                    local_router,
-                    wait_for_shutdown(runtime_service.shutdown_signal()),
-                );
-                let tcp_server = holon_server::serve_tcp(
-                    listener,
-                    tcp_router.clone(),
-                    wait_for_shutdown(runtime_service.shutdown_signal()),
-                );
-                tokio::try_join!(tcp_server, local_server)
-                    .map(|_| ())
-                    .context("runtime servers failed")?;
-            } else {
-                holon_server::serve_tcp(
-                    listener,
-                    tcp_router,
-                    wait_for_shutdown(runtime_service.shutdown_signal()),
+            if let Some(local_task) = local_server_task {
+                tokio::try_join!(
+                    join_serve_task(tcp_server_task, "TCP server"),
+                    join_serve_task(local_task, "localhost server")
                 )
-                .await
-                .context("HTTP server failed")?;
+                .map(|_| ())
+                .context("runtime servers failed")?;
+            } else {
+                join_serve_task(tcp_server_task, "HTTP server").await?;
             }
             Ok::<(), anyhow::Error>(())
         }
@@ -1759,6 +1784,23 @@ fn ensure_socket_parent(socket_path: &Path) -> Result<()> {
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     Ok(())
+}
+
+/// Join one serve task spawned during the listen-first startup (#4713).
+///
+/// The TCP and local listeners start serving before startup recovery runs,
+/// so their tasks are already live when the serve path reaches its final
+/// join; a task failure must surface with the same context labels as the
+/// previous inline awaits.
+async fn join_serve_task(
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+    label: &str,
+) -> Result<()> {
+    match task.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(anyhow::Error::new(error).context(format!("{label} failed"))),
+        Err(join_error) => Err(anyhow::anyhow!("{label} task failed: {join_error}")),
+    }
 }
 
 fn spawn_stale_agent_template_remote_source_sync(config: &AppConfig, host: &RuntimeHost) {

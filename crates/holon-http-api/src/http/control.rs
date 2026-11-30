@@ -2,6 +2,7 @@ pub use holon_client::wire::{
     ModelConfigMigrationRequest, RuntimeConfigReadResponse, RuntimeConfigReloadState,
     RuntimeConfigReloadStatus, RuntimeConfigUpdateEffect, RuntimeConfigUpdateEntry,
     RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse, RuntimeConfigUpdateResult,
+    RuntimeHealthResponse,
 };
 
 use super::*;
@@ -848,6 +849,70 @@ pub async fn runtime_status(
         runtime_service.status_response(activity, last_failure, startup_surface, runtime_surface),
         protection,
     );
+    Ok(Json(response))
+}
+
+/// Unauthenticated liveness/readiness probe for the listen-first startup
+/// window (#4713). Answers 200 while the runtime serves, reporting the
+/// structured startup phase instead of refusing connections during startup
+/// recovery. Requires no control token: it exposes only liveness, phase
+/// names, elapsed time, and recovery counters.
+pub async fn health(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<RuntimeHealthResponse>, (StatusCode, Json<Value>)> {
+    let runtime_service = state
+        .runtime_service
+        .as_ref()
+        .ok_or_else(|| service_unavailable("runtime service metadata is unavailable"))?;
+    let startup = runtime_service.startup_progress();
+    Ok(Json(RuntimeHealthResponse {
+        ok: true,
+        healthy: runtime_service.healthy(),
+        startup,
+    }))
+}
+
+/// Fallback for every route the startup probe router does not serve (#4713).
+///
+/// Business routes only exist on the full router installed after startup
+/// recovery completes. Answering 503 with a retry hint, instead of the
+/// router's default 404, lets clients distinguish "daemon is starting" from
+/// "no such route"/"no daemon" and keeps existing 503-retry conventions
+/// working through the startup window. The richer structured signal stays on
+/// `/health` and `runtime status`.
+pub async fn startup_route_unavailable() -> AxumResponse {
+    let (status, body) = service_unavailable(
+        "daemon startup is in progress; business routes become available once startup completes",
+    );
+    (status, [(axum::http::header::RETRY_AFTER, "1")], body).into_response()
+}
+
+/// `runtime status` for the pre-recovery listener (#4713).
+///
+/// Structurally identical to [`runtime_status`] but omits host activity
+/// snapshots, which must not be read before startup recovery finishes. It
+/// exists only so `daemon status` observes a compatible, structured Starting
+/// runtime instead of a 404 during the recovery window.
+pub async fn startup_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let runtime_service = state
+        .runtime_service
+        .as_ref()
+        .ok_or_else(|| service_unavailable("runtime service metadata is unavailable"))?;
+    let (startup_surface, runtime_surface) = runtime_surfaces(&state);
+    let activity = crate::daemon::RuntimeActivitySummary {
+        state: crate::daemon::RuntimeActivityState::Idle,
+        active_agent_count: 0,
+        active_task_count: 0,
+        processing_agent_count: 0,
+        waiting_agent_count: 0,
+    };
+    let mut response =
+        runtime_service.status_response(activity, None, startup_surface, runtime_surface);
+    response.activity = None;
     Ok(Json(response))
 }
 
@@ -3557,5 +3622,92 @@ mod external_trigger_tests {
             "a".repeat(16)
         );
         assert_eq!(external_trigger_fingerprint("short"), "short");
+    }
+
+    /// `/health` is the unauthenticated listen-first probe (#4713): while
+    /// startup recovery is in flight it answers 200 with a structured
+    /// starting phase instead of refusing connections, and the phase names
+    /// are fixed contract asserted here.
+    #[tokio::test]
+    async fn health_route_reports_starting_phase_then_ready_without_token() {
+        use crate::daemon::RuntimeStartupPhase;
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"model":{"default":"openai/gpt-5.4","fallbacks":[]}}"#,
+        )
+        .unwrap();
+        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+        for provider in config.providers.values_mut() {
+            provider.credential = None;
+            provider.codex_home = None;
+        }
+        let host = RuntimeHost::new_with_provider(
+            config.clone(),
+            Arc::new(crate::provider::StubProvider::new("unused")),
+        )
+        .unwrap();
+        // `RuntimeServiceHandle` needs a DaemonConfig; AppConfig implements it.
+        let runtime_service = crate::daemon::RuntimeServiceHandle::new_starting(&config).unwrap();
+        let state = crate::http::AppState::for_tcp_with_runtime_service(
+            host.clone(),
+            Some(runtime_service.clone()),
+        );
+
+        let send = |state: crate::http::AppState| async move {
+            let response = crate::http::router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, value)
+        };
+
+        // Starting window: unauthenticated, HTTP 200, structured phase.
+        let (status, body) = send(state).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["healthy"], false);
+        assert_eq!(body["startup"]["phase"], "starting");
+        assert!(body["startup"]["phase_elapsed_ms"].is_u64());
+        assert!(body["startup"]["elapsed_ms"].is_u64());
+        assert_eq!(body["startup"]["progress"]["pending"], 0);
+
+        // Reconciling phase is published under its fixed name.
+        runtime_service.set_startup_phase(RuntimeStartupPhase::PreparingDefaultAgent);
+        let (status, body) = send(crate::http::AppState::for_tcp_with_runtime_service(
+            host.clone(),
+            Some(runtime_service.clone()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["startup"]["phase"], "preparing_default_agent");
+
+        // Ready is terminal and healthy flips on the same handle.
+        runtime_service.mark_healthy();
+        let (status, body) = send(crate::http::AppState::for_tcp_with_runtime_service(
+            host.clone(),
+            Some(runtime_service.clone()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["healthy"], true);
+        assert_eq!(body["startup"]["phase"], "ready");
+
+        host.shutdown().await.unwrap();
     }
 }
