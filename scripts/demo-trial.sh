@@ -220,7 +220,9 @@ verify() { # [expect-version]
   [ -n "${DEMO_CONTROL_TOKEN:-}" ] || die "DEMO_CONTROL_TOKEN is required to verify the demo daemon"
   [ -n "${DEMO_AGENT_ID:-}" ] || die "DEMO_AGENT_ID is required for the agent round-trip"
 
-  code="$(curl -sS -o /dev/null -w '%{http_code}' "https://${DEMO_DOMAIN}/")" ||
+  # The root path only serves SPA HTML to clients that explicitly accept it;
+  # other clients get a JSON 404, so this probe must declare Accept: text/html.
+  code="$(curl -sS -o /dev/null -w '%{http_code}' -H 'Accept: text/html' "https://${DEMO_DOMAIN}/")" ||
     die "demo web GUI is unreachable"
   [ "$code" = "200" ] || die "demo web GUI answered ${code}, expected 200"
   log "web GUI healthy (200)"
