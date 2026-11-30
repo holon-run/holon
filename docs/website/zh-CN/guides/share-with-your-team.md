@@ -48,12 +48,23 @@ holon daemon start --access cloudflare --port 8787 \
 - 成员离职或权限变更时，在企业 IdP 侧一键撤销即可生效。
 
 ```bash
-# 切换为 OIDC 认证模式并配置基础参数
-holon config set auth.mode "oidc"
-holon config set auth.oidc.issuer_url "https://auth.example.com/realms/team"
-holon config set auth.oidc.client_id "holon"
-holon config set auth.oidc.client_secret_env "HOLON_OIDC_CLIENT_SECRET"
+# 先把完整的 auth 段写入文件，再一次性原子替换。
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://auth.example.com/realms/team",
+    "client_id": "holon",
+    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
+
+auth 段会在一次原子写入中整体校验并替换；逐条 `config set auth.*` 会卡在既非
+合法 `local` 亦非合法 `oidc` 的中间状态而被拒绝。
 
 完整的分步注册与会话超时调整指引，请参阅[配置 OIDC 认证](./configure-oidc-authentication.md)，或直接参考针对 [Google Workspace](./google-workspace-oidc-authentication.md)、[自托管 GitLab CE](./gitlab-ce-oidc-authentication.md)、[自托管 Keycloak](./keycloak-oidc-authentication.md) 与[自托管 Casdoor](./casdoor-oidc-authentication.md) 的专项配置指南。
 

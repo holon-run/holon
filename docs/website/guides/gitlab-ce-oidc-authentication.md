@@ -57,11 +57,20 @@ Administrators create users in the Admin Area or allow self-registration. **A co
 ## Step 4: Configure Holon
 
 ```bash
-holon config set auth.oidc.issuer_url https://gitlab.example.com:9443
-holon config set auth.oidc.client_id <Application ID>
-holon config set auth.oidc.client_secret_env GITLAB_OIDC_CLIENT_SECRET
-holon config set auth.oidc.redirect_uri http://localhost:7879/api/auth/oidc/callback
-holon config set auth.mode oidc
+# Write the complete auth section to a file, then replace it atomically.
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://gitlab.example.com:9443",
+    "client_id": "<Application ID>",
+    "client_secret_env": "GITLAB_OIDC_CLIENT_SECRET",
+    "redirect_uri": "http://localhost:7879/api/auth/oidc/callback"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
 
 `GITLAB_OIDC_CLIENT_SECRET` is the environment variable name. Inject the secret when launching Holon, avoiding writing secrets into configuration files:
@@ -70,7 +79,14 @@ holon config set auth.mode oidc
 GITLAB_OIDC_CLIENT_SECRET="<Application Secret>" holon serve --port 7879
 ```
 
-Known limitation: Current versions of `holon config set` validate the entire authentication configuration on each write. Consequently, **setting `auth.mode oidc` before configuring the `auth.oidc.*` sub-keys will be rejected** (it enters an intermediate state that is neither valid oidc nor local). Setting sub-keys first and mode last avoids this issue. If `auth.mode` was already set, edit `config.json` directly and restart the daemon.
+Why not a sequence of `holon config set auth.*` calls: every write validates
+the entire authentication configuration before it is persisted. Switching
+`local` → `oidc` therefore passes through an intermediate state that is neither
+valid `local` nor valid `oidc`, and is rejected with nothing written.
+`holon config set auth --file` replaces the complete section in one atomic
+write and cannot land in that state. If the persisted auth section is already
+invalid, `holon config get`/`set`/`unset` still work (they report the problem)
+so you can repair it with `--file`; `holon serve` stays fail-closed.
 
 ## Step 5: Verify the Setup
 

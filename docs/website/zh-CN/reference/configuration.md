@@ -175,17 +175,41 @@ Holon 控制平面支持基于 Cookie 的 Session 认证（适用于浏览器和
 > - 将 `auth.session.absolute_ttl_seconds` 设为 `null`（或不设置）表示不限制绝对超时，活跃会话将持续有效。为保持兼容性，配置中的 `0` 会被自动归一化为 `null`。
 > - 生产环境下 Issuer URL 与回调地址必须使用 HTTPS（仅本地测试允许 `localhost` 或 loopback IP 字面量 `127.0.0.1` / `[::1]` 使用 HTTP）。
 > - 变更 `auth.mode` 或 OIDC 参数后需要重启 daemon 生效。
+> - 每次写入都会先整体校验再持久化。`local` → `oidc` 的切换**不能**用多条
+>   `config set auth.*` 命令完成：中间状态既不是合法 `local` 也不是合法
+>   `oidc`，会被拒绝且不写入任何内容。请用
+>   `holon config set auth --file <path>` 原子替换整个 auth 段。
 
 ```bash
-# 配置 Session 超时
-holon config set auth.session.idle_ttl_seconds 43200
+# 先把完整的 auth 段写入文件，再一次性原子替换。
+# 替换前会对整段做校验，非法内容会被拒绝且不落盘。
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://auth.example.com/realms/holon",
+    "client_id": "holon-client",
+    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+    "redirect_uri": "https://holon.example.com/api/auth/oidc/callback"
+  },
+  "session": {
+    "idle_ttl_seconds": 43200
+  }
+}
+JSON
 
-# 启用 OIDC 认证
-holon config set auth.mode "oidc"
-holon config set auth.oidc.issuer_url "https://auth.example.com/realms/holon"
-holon config set auth.oidc.client_id "holon-client"
-holon config set auth.oidc.client_secret_env "HOLON_OIDC_CLIENT_SECRET"
+holon config set auth --file auth-section.json
 ```
+
+`holon config set auth --file <path>` 是唯一接受 `--file` 的 `config set`
+形式。它读取一个描述完整 `auth` 段（`mode`、`oidc` 及可选 `session`）的
+JSON 对象，整体校验后一次性替换 `config.auth`。当整段合法时，
+`holon config set auth.session.idle_ttl_seconds 43200` 这类单键写入仍然可用。
+
+如果磁盘上已持久化的 auth 段非法，`holon config get`、`holon config set`、
+`holon config unset` 仍然可用：它们读取原始配置并给出诊断，而不是直接失败，
+因此仍能用 `--file` 完成修复。`holon serve` 保持 fail-closed 并提示使用
+`holon config set auth --file`。
 
 ### HTTP API CORS
 

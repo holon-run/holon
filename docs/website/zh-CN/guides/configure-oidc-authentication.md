@@ -56,24 +56,35 @@ export HOLON_OIDC_CLIENT_SECRET="your-oidc-client-secret"
 
 ## 第 3 步：配置 Holon
 
-使用 `holon config set` 设置认证模式与服务商参数：
+把完整的 auth 段写入文件，再原子替换，即可从 `local` 切换到 `oidc`。每次写入
+都会整体校验，因此逐条 `config set auth.*` 无法穿过 `local` 与 `oidc` 混在
+一起的中间态：
 
 ```bash
-# 切换到 OIDC 认证模式
-holon config set auth.mode "oidc"
+# 写入完整 auth 段，然后一次性原子替换。
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://auth.example.com/realms/team",
+    "client_id": "holon",
+    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+    "redirect_uri": "https://holon.example.com/api/auth/oidc/callback"
+  }
+}
+JSON
 
-# 设置发行者 URL（必须支持在 /.well-known/openid-configuration 进行 OIDC 发现）
-holon config set auth.oidc.issuer_url "https://auth.example.com/realms/team"
-
-# 设置已注册的 Client ID
-holon config set auth.oidc.client_id "holon"
-
-# 指向包含 Secret 的环境变量名
-holon config set auth.oidc.client_secret_env "HOLON_OIDC_CLIENT_SECRET"
-
-# 设置公网可访问的回调 URL（在反向代理环境下建议显式配置）
-holon config set auth.oidc.redirect_uri "https://holon.example.com/api/auth/oidc/callback"
+holon config set auth --file auth-section.json
 ```
+
+- `issuer_url` 必须支持在 `/.well-known/openid-configuration` 进行 OIDC 发现。
+- `redirect_uri` 是公网可访问的回调 URL（反向代理环境下建议显式配置）。
+- 整段会先校验再替换持久化值；非法内容会被拒绝且不落盘。
+- `--file` 只对 `auth` 键生效。磁盘上的段合法后，仍可使用单键写入
+  （`holon config set auth.oidc.issuer_url …`）。
+- 如果磁盘上的 auth 段已经非法，`holon config get`、`set`、`unset` 仍可用
+  （会给出诊断），可用 `holon config set auth --file` 修复；`holon serve`
+  保持 fail-closed。
 
 ## 第 4 步：配置文件会话策略
 

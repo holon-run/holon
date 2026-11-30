@@ -57,11 +57,20 @@ scope 说明：`openid` 是签发 id_token 的必要条件（缺它拿不到 id_
 ## 第 4 步：配置 Holon
 
 ```bash
-holon config set auth.oidc.issuer_url https://gitlab.example.com:9443
-holon config set auth.oidc.client_id <Application ID>
-holon config set auth.oidc.client_secret_env GITLAB_OIDC_CLIENT_SECRET
-holon config set auth.oidc.redirect_uri http://localhost:7879/api/auth/oidc/callback
-holon config set auth.mode oidc
+# 先把完整的 auth 段写入文件，再一次性原子替换。
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://gitlab.example.com:9443",
+    "client_id": "<Application ID>",
+    "client_secret_env": "GITLAB_OIDC_CLIENT_SECRET",
+    "redirect_uri": "http://localhost:7879/api/auth/oidc/callback"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
 
 `GITLAB_OIDC_CLIENT_SECRET` 是环境变量名，密钥值在启动 Holon 时注入，不写入配置文件：
@@ -70,7 +79,12 @@ holon config set auth.mode oidc
 GITLAB_OIDC_CLIENT_SECRET="<Application Secret>" holon serve --port 7879
 ```
 
-已知限制：当前版本 `holon config set` 每次写入后都会对整份认证配置做校验，因此**先设置 `auth.mode oidc` 再补 `auth.oidc.*` 子键会被拒绝**（处于既不能是 oidc 也不能是 local 的中间状态）。按本文顺序（先子键后 mode）可以避开；如果已经设置过 mode，直接编辑 `config.json` 后重启即可。
+为什么不能用一串 `holon config set auth.*` 命令：每次写入都会先对整份认证配置
+做校验再持久化。因此 `local` → `oidc` 的切换必然会经过一个既不是合法 `local`
+也不是合法 `oidc` 的中间状态，该写入会被拒绝且不写入任何内容。
+`holon config set auth --file` 一次性原子替换整个 auth 段，不会经过这种状态。
+如果磁盘上的 auth 段已经非法，`holon config get`/`set`/`unset` 仍可用（会给出
+诊断），可用 `--file` 完成修复；`holon serve` 保持 fail-closed。
 
 ## 第 5 步：验证
 

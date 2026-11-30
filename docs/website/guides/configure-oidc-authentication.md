@@ -72,24 +72,38 @@ file. Exporting it in an unrelated shell does not update an existing service.
 
 ## Step 3: Configure Holon
 
-Set the authentication mode and provider parameters with `holon config set`:
+Switch from `local` to `oidc` by writing the complete auth section to a file
+and replacing it atomically. Every config write is validated as a whole, so a
+step-by-step sequence of `config set auth.*` calls cannot pass through the
+intermediate `local`-and-`oidc` mixed state:
 
 ```bash
-# Switch to OIDC authentication mode
-holon config set auth.mode "oidc"
+# Write the complete auth section, then replace it in one atomic write.
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://auth.example.com/realms/team",
+    "client_id": "holon",
+    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+    "redirect_uri": "https://holon.example.com/api/auth/oidc/callback"
+  }
+}
+JSON
 
-# Set the issuer URL (must support OIDC discovery at /.well-known/openid-configuration)
-holon config set auth.oidc.issuer_url "https://auth.example.com/realms/team"
-
-# Set your registered Client ID
-holon config set auth.oidc.client_id "holon"
-
-# Point to the environment variable containing the secret
-holon config set auth.oidc.client_secret_env "HOLON_OIDC_CLIENT_SECRET"
-
-# Set the public callback URL (recommended behind reverse proxies)
-holon config set auth.oidc.redirect_uri "https://holon.example.com/api/auth/oidc/callback"
+holon config set auth --file auth-section.json
 ```
+
+- `issuer_url` must support OIDC discovery at `/.well-known/openid-configuration`.
+- `redirect_uri` is the public callback URL (recommended behind reverse proxies).
+- The section is validated before it replaces the persisted value; an invalid
+  section is rejected and nothing is written.
+- `--file` is only accepted for the `auth` key. Single-key updates
+  (`holon config set auth.oidc.issuer_url …`) remain available once the
+  persisted section is valid.
+- If the persisted auth section is already invalid, `holon config get`, `set`,
+  and `unset` still work (they report the problem) so you can repair it with
+  `holon config set auth --file`; `holon serve` stays fail-closed.
 
 ## Step 4: Configure session policies
 

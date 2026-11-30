@@ -8252,7 +8252,20 @@ async fn get_json(config: &AppConfig, path: &str) -> Result<serde_json::Value> {
 async fn handle_config_command(command: ConfigCommands) -> Result<()> {
     match command {
         ConfigCommands::Get { key } => config_get_command(key).await,
-        ConfigCommands::Set { key, value } => config_set_command(key, value).await,
+        ConfigCommands::Set { key, value, file } => match (value, file) {
+            (Some(value), None) => config_set_command(key, value).await,
+            (None, Some(file)) => {
+                if key != "auth" {
+                    anyhow::bail!(
+                        "`--file` is only supported for the 'auth' key (atomic auth migration); got key {key:?}"
+                    );
+                }
+                config_set_auth_file_command(file).await
+            }
+            // clap rejects `--file` together with a positional value and
+            // requires the value when `--file` is absent.
+            _ => unreachable!("clap enforces value/--file exclusivity"),
+        },
         ConfigCommands::Unset { key } => config_unset_command(key).await,
         ConfigCommands::Providers { command } => handle_config_providers_command(command).await,
         ConfigCommands::Credentials { command } => handle_config_credentials_command(command).await,
@@ -8428,9 +8441,47 @@ async fn config_set_command(key: String, value: String) -> Result<()> {
     let transaction = PersistedConfigTransaction::begin(&path)?;
     let mut config = transaction.load()?;
     set_config_key(&mut config, &key, &value)?;
+    // Write-path candidate validation: a config whose auth section would be
+    // invalid is never persisted (issue #4725). Sequential single-key auth
+    // writes cannot migrate local<->oidc, so the error points at the atomic
+    // migration command.
+    holon::config::authentication::validate_auth_candidate(&config.auth)?;
     transaction.save(&config)?;
     print_config_applied_via(ConfigAppliedVia::OfflineStore);
     print_json(&get_config_key(&config, &key)?)
+}
+
+/// `holon config set auth --file <path>`: atomic local<->oidc migration.
+///
+/// The file holds a complete auth section (mode, oidc, optional session). It
+/// is validated as a whole and replaces `config.auth` in one write, so the
+/// persisted config never passes through an invalid combination.
+async fn config_set_auth_file_command(path: std::path::PathBuf) -> Result<()> {
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read auth section file {}", path.display()))?;
+
+    if let Some((client, _response)) = local_runtime_config().await? {
+        let response = apply_runtime_config_update(
+            &client,
+            http::RuntimeConfigUpdateEntry {
+                key: "auth".into(),
+                value: Some(serde_json::Value::String(content)),
+                unset: false,
+            },
+        )
+        .await?;
+        let config = load_persisted_config_at(&response.config_file_path)?;
+        print_config_applied_via(ConfigAppliedVia::DaemonApi);
+        return print_json(&get_config_key(&config, "auth")?);
+    }
+
+    let target = config_file_path();
+    let transaction = PersistedConfigTransaction::begin(&target)?;
+    let mut config = transaction.load()?;
+    set_config_key(&mut config, "auth", &content)?;
+    transaction.save(&config)?;
+    print_config_applied_via(ConfigAppliedVia::OfflineStore);
+    print_json(&get_config_key(&config, "auth")?)
 }
 
 async fn config_unset_command(key: String) -> Result<()> {
@@ -8455,6 +8506,9 @@ async fn config_unset_command(key: String) -> Result<()> {
     let transaction = PersistedConfigTransaction::begin(&path)?;
     let mut config = transaction.load()?;
     unset_config_key(&mut config, &key)?;
+    // Same write-path candidate validation as `config set`: an unset that
+    // would leave the persisted auth invalid is rejected before saving.
+    holon::config::authentication::validate_auth_candidate(&config.auth)?;
     transaction.save(&config)?;
     print_config_applied_via(ConfigAppliedVia::OfflineStore);
     print_json(&serde_json::json!({

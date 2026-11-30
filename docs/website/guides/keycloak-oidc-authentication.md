@@ -77,11 +77,20 @@ curl -s -X POST "$BASE/admin/realms/holon-test/users" -H "Authorization: Bearer 
 ## Step 3: Configure Holon
 
 ```bash
-holon config set auth.oidc.issuer_url https://keycloak.example.com:9444/realms/holon-test
-holon config set auth.oidc.client_id holon-rp-test
-holon config set auth.oidc.client_secret_env KEYCLOAK_OIDC_CLIENT_SECRET
-holon config set auth.oidc.redirect_uri http://localhost:7880/api/auth/oidc/callback
-holon config set auth.mode oidc
+# Write the complete auth section to a file, then replace it atomically.
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://keycloak.example.com:9444/realms/holon-test",
+    "client_id": "holon-rp-test",
+    "client_secret_env": "KEYCLOAK_OIDC_CLIENT_SECRET",
+    "redirect_uri": "http://localhost:7880/api/auth/oidc/callback"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
 
 Two common pitfalls:
@@ -93,7 +102,14 @@ Two common pitfalls:
 KEYCLOAK_OIDC_CLIENT_SECRET="<Client Secret>" holon serve --port 7880
 ```
 
-Known limitation (same as GitLab): Currently, `holon config set` validates the full authentication configuration upon each write. Therefore, setting `auth.mode oidc` before populating `auth.oidc.*` child keys will be rejected. Following the sequence above (sub-keys first, mode last) avoids this error. If mode was already configured, edit `config.json` directly and restart.
+Why not a sequence of `holon config set auth.*` calls (same as GitLab): every
+write validates the full authentication configuration before it is persisted.
+Switching `local` → `oidc` therefore passes through an intermediate state that
+is neither valid `local` nor valid `oidc`, and is rejected with nothing
+written. `holon config set auth --file` replaces the complete section in one
+atomic write and cannot land in that state. If your persisted auth section is
+already invalid, `holon config get`/`set`/`unset` still work (they report the
+problem) so you can repair it with `--file`; `holon serve` stays fail-closed.
 
 ## Step 4: Verification
 

@@ -99,12 +99,24 @@ systemd 或容器部署时，通过服务定义的 secret 注入或环境配置�
 ### 2. 设置认证参数
 
 ```bash
-holon config set auth.mode "oidc"
-holon config set auth.oidc.issuer_url "https://accounts.google.com"
-holon config set auth.oidc.client_id "1234567890-xxxx.apps.googleusercontent.com"
-holon config set auth.oidc.client_secret_env "HOLON_OIDC_CLIENT_SECRET"
-holon config set auth.oidc.redirect_uri "https://holon.example.com/api/auth/oidc/callback"
+# 先把完整的 auth 段写入文件，再一次性原子替换。
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://accounts.google.com",
+    "client_id": "1234567890-xxxx.apps.googleusercontent.com",
+    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+    "redirect_uri": "https://holon.example.com/api/auth/oidc/callback"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
+
+每次写入都会整体校验，因此 `local` → `oidc` 的切换必须整段替换（逐条
+`config set auth.*` 会命中会被拒绝的中间状态，且不写入任何内容）。
 
 `auth.oidc.redirect_uri` 必须与授权重定向 URI **逐字节一致**（协议、主机名、端口、路径都要一致），否则 Google 直接返回 `redirect_uri_mismatch`。
 

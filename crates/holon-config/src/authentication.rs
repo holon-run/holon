@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -149,6 +149,28 @@ pub fn materialize_auth_config(file: &crate::AuthConfigFile) -> Result<AuthConfi
     };
     config.validate()?;
     Ok(config)
+}
+
+/// Shared repair hint for every invalid persisted auth section.
+///
+/// Sequential single-key writes can never migrate between `local` and `oidc`
+/// without passing through an invalid combination (issue #4725), so every
+/// auth load or write failure points at the same atomic migration command.
+pub const AUTH_ATOMIC_MIGRATION_HINT: &str =
+    "migrate atomically with `holon config set auth --file <path>` (a complete, valid auth section)";
+
+/// Write-path candidate validation for the persisted `auth` section.
+///
+/// The offline CLI write path (`config set`/`config unset`) and the daemon
+/// runtime-config update path both call this before persisting a candidate:
+/// a persisted-but-invalid auth section fails every later runtime load and
+/// locks every CLI config command until it is repaired.
+pub fn validate_auth_candidate(file: &crate::AuthConfigFile) -> Result<()> {
+    materialize_auth_config(file)
+        .map_err(|error| {
+            anyhow!("{error}; single-key auth writes cannot reach this state; {AUTH_ATOMIC_MIGRATION_HINT}")
+        })
+        .map(|_| ())
 }
 
 #[cfg(test)]

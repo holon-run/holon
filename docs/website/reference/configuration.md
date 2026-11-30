@@ -195,17 +195,44 @@ For a step-by-step guide covering IdP setup and session audits, see [Configure O
 > - Setting `auth.session.absolute_ttl_seconds` to `null` (or omitting it) disables the absolute cutoff. For backwards compatibility, setting `0` normalizes to `null`.
 > - Production deployments require HTTPS for both `issuer_url` and callback endpoints. HTTP is only permitted when the callback host is `localhost` or a loopback IP literal (`127.0.0.1`, `[::1]`).
 > - Daemon restart is required when changing `auth.mode` or OIDC parameters.
+> - Every write is validated as a whole before it is persisted. A `local` → `oidc`
+>   switch cannot be performed as a sequence of `config set auth.*` calls: the
+>   intermediate state is neither valid `local` nor valid `oidc`, so the write is
+>   rejected and nothing is persisted. Use `holon config set auth --file <path>`
+>   to replace the complete auth section atomically.
 
 ```bash
-# Configure session timeouts
-holon config set auth.session.idle_ttl_seconds 43200
+# Write the complete auth section to a file, then replace it atomically.
+# The whole section is validated before it replaces the persisted value.
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://auth.example.com/realms/holon",
+    "client_id": "holon-client",
+    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+    "redirect_uri": "https://holon.example.com/api/auth/oidc/callback"
+  },
+  "session": {
+    "idle_ttl_seconds": 43200
+  }
+}
+JSON
 
-# Enable OIDC authentication
-holon config set auth.mode "oidc"
-holon config set auth.oidc.issuer_url "https://auth.example.com/realms/holon"
-holon config set auth.oidc.client_id "holon-client"
-holon config set auth.oidc.client_secret_env "HOLON_OIDC_CLIENT_SECRET"
+holon config set auth --file auth-section.json
 ```
+
+`holon config set auth --file <path>` is the only `config set` form that
+accepts `--file`. It reads one JSON object representing the entire `auth`
+section (`mode`, `oidc`, and optional `session`), validates it as a whole, and
+replaces `config.auth` in a single write. Single-key writes such as
+`holon config set auth.session.idle_ttl_seconds 43200` remain available when
+the resulting section is valid.
+
+If a previously persisted auth section is invalid, `holon config get`,
+`holon config set`, and `holon config unset` still work: they read the raw
+persisted configuration and report the problem instead of failing. `holon serve`
+stays fail-closed and points you at `holon config set auth --file`.
 
 ### HTTP API CORS
 
