@@ -204,6 +204,256 @@
         ],
         "type": "object"
       },
+      "AgentDeletionListResponse": {
+        "properties": {
+          "deletions": {
+            "description": "Deletion jobs parked in `needs_attention`, newest update first.\n Each job carries the diagnostic six: deletion_id, agent_id, phase,\n attempts, failure_kind, and last_error.",
+            "items": {
+              "properties": {
+                "abandon_cleanup": {
+                  "description": "Cleanup scope recorded when an operator abandoned the job.",
+                  "properties": {
+                    "completed_phases": {
+                      "description": "Phases that had already completed when the job stopped.",
+                      "items": {
+                        "enum": [
+                          "fence",
+                          "quiesce",
+                          "ingress",
+                          "scheduler",
+                          "workspace",
+                          "archive",
+                          "index",
+                          "home",
+                          "finalize"
+                        ],
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "private_history_cleared": {
+                      "description": "True when the private-history purge proof is current and no residue\n was found at abandonment time.",
+                      "type": "boolean"
+                    },
+                    "residual_artifacts": {
+                      "description": "True when deletion phases or private-history/lineage artifacts remain.",
+                      "type": "boolean"
+                    },
+                    "retained_lineage_children": {
+                      "description": "Number of canonical lineage child records still attached at\n abandonment time.",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "completed_phases",
+                    "private_history_cleared",
+                    "retained_lineage_children",
+                    "residual_artifacts"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "agent_id": {
+                  "type": "string"
+                },
+                "archive_path": {
+                  "description": "Explicit user-retained export, outside the deleted AgentHome.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "attempts": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "cascade_private_children": {
+                  "type": "boolean"
+                },
+                "completed_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "created_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "deletion_id": {
+                  "type": "string"
+                },
+                "expected_identity_revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "failure_kind": {
+                  "anyOf": [
+                    {
+                      "description": "Why a deletion job stopped in the `NeedsAttention` state.",
+                      "oneOf": [
+                        {
+                          "const": "terminal_invariant",
+                          "description": "A data-condition invariant failed; another attempt cannot make progress.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "retry_budget_exhausted",
+                          "description": "The retry budget was exhausted while the failure stayed retryable.",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "mode": {
+                  "default": "delete",
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "delete",
+                        "cleanup_repair"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "const": "parent_cleanup",
+                      "description": "Supervision-authorized deletion that must preserve accepted work.",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "next_attempt_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "phase": {
+                  "enum": [
+                    "fence",
+                    "quiesce",
+                    "ingress",
+                    "scheduler",
+                    "workspace",
+                    "archive",
+                    "index",
+                    "home",
+                    "finalize"
+                  ],
+                  "type": "string"
+                },
+                "requested_by": {
+                  "type": "string"
+                },
+                "required_input": {
+                  "anyOf": [
+                    {
+                      "description": "Closed set of explicit operator inputs a stopped deletion can require.\n\n This is a decision vocabulary, not free text: an unknown reason must fall\n back to `Unclassified` so the control plane never parses prose.",
+                      "oneOf": [
+                        {
+                          "const": "ownership_resolution",
+                          "description": "Persisted state needs an explicit ownership/orphan resolution before\n cleanup can continue.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "abandon_decision",
+                          "description": "Cleanup cannot continue; the operator must explicitly abandon the\n deletion instead of retrying it.",
+                          "type": "string"
+                        },
+                        {
+                          "const": "unclassified",
+                          "description": "The job stopped without a classifiable required input.",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Explicit operator input required to continue a stopped job."
+                },
+                "residue_verified_at": {
+                  "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "pending",
+                        "running",
+                        "retryable_failed",
+                        "completed"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "const": "needs_attention",
+                      "description": "Failure that retrying cannot resolve: the persisted state needs an\n explicit ownership or cleanup decision from the operator.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "abandoned",
+                      "description": "Terminal state reached when an operator explicitly gives up on a\n stopped deletion. Distinct from `NeedsAttention` (still blocked) and\n from `Completed` (cleanup finished).",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "updated_at": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "deletion_id",
+                "agent_id",
+                "status",
+                "phase",
+                "requested_by",
+                "expected_identity_revision",
+                "cascade_private_children",
+                "attempts",
+                "created_at",
+                "updated_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "deletions"
+        ],
+        "title": "AgentDeletionListResponse",
+        "type": "object"
+      },
       "AgentDeletionResolveResponse": {
         "properties": {
           "cleanup": {
@@ -492,6 +742,14 @@
                   }
                 ],
                 "description": "Explicit operator input required to continue a stopped job."
+              },
+              "residue_verified_at": {
+                "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "status": {
                 "oneOf": [
@@ -796,6 +1054,14 @@
                 ],
                 "description": "Explicit operator input required to continue a stopped job."
               },
+              "residue_verified_at": {
+                "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "status": {
                 "oneOf": [
                   {
@@ -1095,6 +1361,14 @@
                   }
                 ],
                 "description": "Explicit operator input required to continue a stopped job."
+              },
+              "residue_verified_at": {
+                "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "status": {
                 "oneOf": [
@@ -1965,6 +2239,14 @@
                   }
                 ],
                 "description": "Explicit operator input required to continue a stopped job."
+              },
+              "residue_verified_at": {
+                "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "status": {
                 "oneOf": [
@@ -27134,6 +27416,54 @@
         "summary": "Report AI content",
         "tags": [
           "content-reports"
+        ]
+      }
+    },
+    "/api/control/agent-deletions": {
+      "get": {
+        "description": "List deletion jobs parked in needs_attention with full diagnostics (deletion_id, agent_id, phase, attempts, failure_kind, last_error) for operator triage. The status filter currently accepts only needs_attention; resolving a job stays on the per-agent resolve endpoint.",
+        "operationId": "listAgentDeletions",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDeletionListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List agent deletions needing attention",
+        "tags": [
+          "control"
         ]
       }
     },

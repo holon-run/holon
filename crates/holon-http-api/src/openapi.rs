@@ -1,14 +1,14 @@
 use crate::http::{
-    AgentDeletionResolveResponse, AgentDeletionResponse, AgentDeletionStatusResponse,
-    BatchGetBriefsRequest, BatchGetMessagesRequest, BatchGetTranscriptEntriesRequest,
-    CancelTimerRequest, CompleteWorkItemRequest, ControlPromptRequest,
-    ConversationActivityResponse, ConversationLocateRequest, ConversationLocateResponse,
-    ConversationReadQuery, ConversationShadowQuery, ConversationStreamMessage,
-    ConversationSummaryResponse, CreateContentReportRequest, CreateContentReportResponse,
-    CreateTimerRequest, CurrentUserResponse, DeleteAgentRequest, DesktopCapabilities,
-    EnqueueResponse, HandshakeResponse, MarkBriefReadRequest, MemoryGetRequest,
-    ModelConfigMigrationRequest, NativeSessionResponse, PairingIssueResponse, PairingRedeemRequest,
-    PickWorkItemRequest, PickWorkItemResponse, ResolveAgentDeletionRequest,
+    AgentDeletionListResponse, AgentDeletionResolveResponse, AgentDeletionResponse,
+    AgentDeletionStatusResponse, BatchGetBriefsRequest, BatchGetMessagesRequest,
+    BatchGetTranscriptEntriesRequest, CancelTimerRequest, CompleteWorkItemRequest,
+    ControlPromptRequest, ConversationActivityResponse, ConversationLocateRequest,
+    ConversationLocateResponse, ConversationReadQuery, ConversationShadowQuery,
+    ConversationStreamMessage, ConversationSummaryResponse, CreateContentReportRequest,
+    CreateContentReportResponse, CreateTimerRequest, CurrentUserResponse, DeleteAgentRequest,
+    DesktopCapabilities, EnqueueResponse, HandshakeResponse, MarkBriefReadRequest,
+    MemoryGetRequest, ModelConfigMigrationRequest, NativeSessionResponse, PairingIssueResponse,
+    PairingRedeemRequest, PickWorkItemRequest, PickWorkItemResponse, ResolveAgentDeletionRequest,
     ResolveFileReferencesRequest, ResolveFileReferencesResponse, RevealFileRequest,
     RuntimeConfigReadResponse, RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse,
     RuntimeDecisionTestRequest, RuntimeDecisionTestResponse, SearchRequest, SearchResponse,
@@ -373,6 +373,10 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "AgentDeletionStatusResponse".into(),
         component_schema::<AgentDeletionStatusResponse>(),
+    );
+    schemas.insert(
+        "AgentDeletionListResponse".into(),
+        component_schema::<AgentDeletionListResponse>(),
     );
     schemas.insert(
         "ResolveAgentDeletionRequest".into(),

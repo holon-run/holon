@@ -77,9 +77,10 @@ use holon::cli::{
     AgentCommands, AgentDetailArg, AgentModelCommands, Cli, Commands, ConfigCommands,
     ConfigCredentialCommands, ConfigModelCommands, ConfigModelProviderCommands,
     ConfigProviderCommands, ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands,
-    DebugCommands, DeletionResolveDecision, EventsCommands, MemoryIndexCommands, ModelOperationArg,
-    ModelsDevCommands, ServeAccess, ServeOptions, SkillsCommands, TaskCommands, TemplateCommands,
-    TimerCommands, TimerCreateArgs, WorkItemCommands, WorkspaceCommands,
+    DebugCommands, DeletionResolveDecision, DeletionStatusFilter, EventsCommands,
+    MemoryIndexCommands, ModelOperationArg, ModelsDevCommands, ServeAccess, ServeOptions,
+    SkillsCommands, TaskCommands, TemplateCommands, TimerCommands, TimerCreateArgs,
+    WorkItemCommands, WorkspaceCommands,
 };
 
 // Linux daemons swap in jemalloc so freed pages are purged back to the OS
@@ -7637,6 +7638,9 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
             )
             .await
         }
+        Some(AgentCommands::Deletions { status, json }) => {
+            handle_agent_deletions(config, status, json).await
+        }
         Some(AgentCommands::Create { agent_id, template }) => {
             post_control_json(
                 config,
@@ -7890,6 +7894,54 @@ async fn handle_agent_deletion_resolution(
         );
     }
     eprintln!("Agent \"{agent_id}\" is active again.");
+    Ok(())
+}
+
+async fn handle_agent_deletions(
+    config: &AppConfig,
+    status: DeletionStatusFilter,
+    json: bool,
+) -> Result<()> {
+    let client = LocalClient::new(config.clone())?;
+    let response = match status {
+        DeletionStatusFilter::NeedsAttention => {
+            client.list_agent_deletions_needing_attention().await?
+        }
+    };
+    if json {
+        return print_json(&serde_json::to_value(&response)?);
+    }
+    if response.deletions.is_empty() {
+        eprintln!("No deletion jobs are parked in needs_attention.");
+        return Ok(());
+    }
+    eprintln!(
+        "Deletion jobs needing attention: {}",
+        response.deletions.len()
+    );
+    for job in &response.deletions {
+        let failure_kind = job
+            .failure_kind
+            .map(|kind| format!("{kind:?}"))
+            .unwrap_or_else(|| "unclassified".into());
+        eprintln!(
+            "- deletion \"{}\" (agent \"{}\", phase {:?}, attempts {}, {}): {}",
+            job.deletion_id,
+            job.agent_id,
+            job.phase,
+            job.attempts,
+            failure_kind,
+            job.last_error.as_deref().unwrap_or("unknown error")
+        );
+        let required_input = job
+            .required_input
+            .map(|input| format!("{input:?}"))
+            .unwrap_or_else(|| "unspecified".into());
+        eprintln!(
+            "  required input: {required_input}; resolve with: holon agent delete {} --resolve abandon",
+            job.agent_id
+        );
+    }
     Ok(())
 }
 

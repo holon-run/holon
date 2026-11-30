@@ -670,6 +670,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/control/agents/{agent_id}", delete(control::delete_agent))
         .route(
+            "/control/agent-deletions",
+            get(control::list_agent_deletions),
+        )
+        .route(
             "/control/agents/{agent_id}/delete-status",
             get(control::agent_deletion_status),
         )

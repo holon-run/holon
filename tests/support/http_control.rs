@@ -1033,6 +1033,118 @@ pub async fn control_agent_deletion_abandon_resolves_needs_attention() -> Result
     Ok(())
 }
 
+/// #4711: `/api/control/runtime/status` reports live quarantine and needs-attention
+/// deletion counts next to the snapshot activity, and
+/// `/api/control/agent-deletions` lists needs-attention jobs with the full
+/// diagnostic set for operator triage.
+pub async fn control_status_and_agent_deletions_list_needs_attention_jobs() -> Result<()> {
+    let config = test_config();
+    std::fs::create_dir_all(&config.workspace_dir)?;
+    init_git_repo(&config.workspace_dir)?;
+    let host = RuntimeHost::new_with_provider(config.clone(), Arc::new(StubProvider::new("ok")))?;
+    attach_default_workspace(&host).await?;
+    let agent_id = "needs-attention-list";
+    host.create_named_agent(agent_id, None).await?;
+    let (_, job, created) = host
+        .begin_public_agent_deletion(agent_id, false, "operator")
+        .await?;
+    assert!(created);
+
+    // Park the job exactly like the runtime does: diagnostics preserved, no
+    // next attempt, never misreported as completed.
+    let mut parked = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent_id)?
+        .expect("parked job fixture");
+    parked.park_for_attention(
+        holon::types::AgentDeletionFailureKind::RetryBudgetExhausted,
+        "fixture exhausted retry budget".into(),
+        chrono::Utc::now(),
+    );
+    host.runtime_db().agent_deletions().update(&parked)?;
+
+    let runtime_service = RuntimeServiceHandle::new(&config)?;
+    let router: Router = http::router(AppState::for_tcp_with_runtime_service(
+        host.clone(),
+        Some(runtime_service.clone()),
+    ));
+    let listener = TcpListener::bind(&config.http_addr).await?;
+    let addr = connect_addr(listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    let status: serde_json::Value = ready_observer_get(
+        client
+            .get(format!("{base}/api/control/runtime/status"))
+            .bearer_auth("secret"),
+    )
+    .await?
+    .json()
+    .await?;
+    assert_eq!(
+        status["activity"]["needs_attention_deletion_count"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        status["activity"]["quarantined_agent_count"],
+        serde_json::json!(0)
+    );
+    assert_eq!(status["activity"]["state"], serde_json::json!("idle"));
+
+    let list: serde_json::Value = client
+        .get(format!("{base}/api/control/agent-deletions"))
+        .bearer_auth("secret")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(list["ok"], serde_json::json!(true));
+    let deletions = list["deletions"].as_array().expect("deletions array");
+    assert_eq!(deletions.len(), 1);
+    let entry = &deletions[0];
+    assert_eq!(entry["deletion_id"], serde_json::json!(job.deletion_id));
+    assert_eq!(entry["agent_id"], serde_json::json!(agent_id));
+    assert_eq!(entry["status"], serde_json::json!("needs_attention"));
+    assert!(entry["phase"].is_string());
+    assert!(entry["attempts"].is_number());
+    assert_eq!(
+        entry["failure_kind"],
+        serde_json::json!("retry_budget_exhausted")
+    );
+    assert_eq!(
+        entry["last_error"],
+        serde_json::json!("fixture exhausted retry budget")
+    );
+    assert!(entry["required_input"].is_string());
+
+    // The explicit filter is accepted; widening values are rejected.
+    let filtered = client
+        .get(format!(
+            "{base}/api/control/agent-deletions?status=needs_attention"
+        ))
+        .bearer_auth("secret")
+        .send()
+        .await?;
+    assert!(filtered.status().is_success());
+    let rejected = client
+        .get(format!(
+            "{base}/api/control/agent-deletions?status=completed"
+        ))
+        .bearer_auth("secret")
+        .send()
+        .await?;
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server.abort();
+    Ok(())
+}
+
 /// States that no longer admit an abandonment must surface as typed 409
 /// conflicts. Losing the deletable precondition is a caller-visible state
 /// conflict, never a 500 `runtime_error` that hides a real server fault.

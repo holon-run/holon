@@ -838,6 +838,95 @@ async fn cleanup_repair_repurges_residue_after_completed_purge() {
     assert_eq!(repeated.created, 0);
 }
 
+/// #4711: a Completed deletion job is verified by the residue scanner exactly
+/// once; the persisted marker then makes later scan rounds skip the
+/// multi-table assert so idle rounds stop paying the periodic slow read.
+/// The marker is the trust boundary: replayed dirty residue after
+/// verification does not re-trigger the scanner, while marker-less discovery
+/// keeps the reverse capability covered by
+/// `cleanup_repair_repurges_residue_after_completed_purge`.
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn legacy_residue_scan_verifies_completed_jobs_once_then_skips() {
+    let fixture = provider_test_config(Some("dummy-token"));
+    let host = RuntimeHost::new(fixture.config).unwrap();
+    let agent_id = "residue-verify-once";
+    host.default_runtime().await.unwrap();
+    host.create_public_named_agent_with_name(
+        agent_id,
+        None,
+        None,
+        None,
+        None,
+        AgentBootstrapExecution::Inline,
+        true,
+    )
+    .await
+    .unwrap();
+    let (_, job, _) = host
+        .begin_public_agent_deletion(agent_id, false, "test")
+        .await
+        .unwrap();
+    host.execute_deletion_job(job).await.unwrap();
+    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+        host.runtime_db(),
+        agent_id,
+    )
+    .unwrap();
+
+    // First visit: the marker-less Completed job is verified once and the
+    // clean result is persisted as the skip marker.
+    let before = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent_id)
+        .unwrap()
+        .unwrap();
+    assert!(before.residue_verified_at.is_none());
+    let first = host.scan_legacy_deletion_residue_batch().await.unwrap();
+    assert_eq!(first.created, 0);
+    let marked = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        marked.residue_verified_at.is_some(),
+        "clean verification persists the skip marker"
+    );
+
+    // Exhaust the cursor so the next pass visits the agent again, then prove
+    // the verified job is skipped without rewriting its payload.
+    while host
+        .scan_legacy_deletion_residue_batch()
+        .await
+        .unwrap()
+        .cursor
+        .is_some()
+    {}
+    for _ in 0..2 {
+        let outcome = host.scan_legacy_deletion_residue_batch().await.unwrap();
+        assert_eq!(outcome.created, 0);
+    }
+    let after = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after, marked, "verified marker must stop scan rewrites");
+
+    // Trust boundary: with the marker standing, replayed dirty residue does
+    // not re-trigger the scanner.
+    host.runtime_db()
+        .agent_bootstraps()
+        .upsert(&AgentBootstrapRecord::legacy_ready(agent_id))
+        .unwrap();
+    let skipped = host.scan_legacy_deletion_residue_batch().await.unwrap();
+    assert_eq!(skipped.created, 0);
+}
+
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn daemon_coordinator_paces_legacy_residue_drain() {

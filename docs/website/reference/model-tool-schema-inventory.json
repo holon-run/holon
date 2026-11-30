@@ -1241,6 +1241,14 @@
                   ],
                   "description": "Explicit operator input required to continue a stopped job."
                 },
+                "residue_verified_at": {
+                  "description": "When the residue scanner last verified the private-history purge for\n a Completed job (or the pipeline itself completed it under the current\n deletion flow). Completed jobs carrying this marker are skipped by the\n legacy residue scan; marker-less historical Completed jobs converge by\n getting the marker after one verification pass.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "status": {
                   "oneOf": [
                     {

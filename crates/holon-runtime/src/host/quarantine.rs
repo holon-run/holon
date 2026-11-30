@@ -54,6 +54,13 @@ impl AgentQuarantines {
             .is_some_and(|(_, entry)| entry.incarnation == incarnation)
     }
 
+    /// Number of agents held in quarantine for this boot. An entry survives
+    /// its retry cooldown until the agent is installed or bootstrap succeeds,
+    /// so this counts agents still quarantined, not just active backoffs.
+    pub(super) fn count(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Stage/reason of the live entry for this incarnation, if any. This is
     /// diagnostic metadata; admission decisions stay in `blocks_activation`.
     pub(super) fn entry(

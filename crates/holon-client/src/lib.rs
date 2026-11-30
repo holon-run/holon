@@ -14,12 +14,12 @@ use serde_json::Value;
 use crate::{
     http_dto::{AgentStateSnapshotDto, SlimAgentDto},
     wire::{
-        AgentDeletionResolveResponse, AgentDeletionResponse, AgentDeletionStatusResponse,
-        AttachWorkspaceRequest, BatchGetBriefsRequest, BatchGetBriefsResponse,
-        BatchGetMessagesRequest, BatchGetMessagesResponse, BatchGetTranscriptEntriesRequest,
-        BatchGetTranscriptEntriesResponse, CancelTimerRequest, ClearAgentModelRequest,
-        ControlPromptRequest, CreateAgentRequest, CreateTimerRequest, DebugPromptRequest,
-        DeleteAgentRequest, DetachWorkspaceRequest, ExitWorkspaceRequest,
+        AgentDeletionListResponse, AgentDeletionResolveResponse, AgentDeletionResponse,
+        AgentDeletionStatusResponse, AttachWorkspaceRequest, BatchGetBriefsRequest,
+        BatchGetBriefsResponse, BatchGetMessagesRequest, BatchGetMessagesResponse,
+        BatchGetTranscriptEntriesRequest, BatchGetTranscriptEntriesResponse, CancelTimerRequest,
+        ClearAgentModelRequest, ControlPromptRequest, CreateAgentRequest, CreateTimerRequest,
+        DebugPromptRequest, DeleteAgentRequest, DetachWorkspaceRequest, ExitWorkspaceRequest,
         ModelConfigMigrationRequest, PerformanceDiagnosticsSnapshot, RenameAgentRequest,
         ResolveAgentDeletionRequest, RuntimeConfigReadResponse, RuntimeConfigUpdateRequest,
         RuntimeConfigUpdateResponse, RuntimeShutdownResponse, RuntimeStatusResponse,
@@ -910,6 +910,14 @@ impl LocalClient {
         agent_id: &str,
     ) -> Result<AgentDeletionStatusResponse> {
         self.get_control_json(&format!("/control/agents/{agent_id}/delete-status"))
+            .await
+    }
+
+    /// List deletion jobs parked in `needs_attention` (#4711).
+    pub async fn list_agent_deletions_needing_attention(
+        &self,
+    ) -> Result<AgentDeletionListResponse> {
+        self.get_control_json("/control/agent-deletions?status=needs_attention")
             .await
     }
 

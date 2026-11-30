@@ -76,6 +76,13 @@ pub enum DeletionResolveDecision {
     Abandon,
 }
 
+/// Status filter for listing agent-deletion jobs (#4711).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DeletionStatusFilter {
+    /// Deletion jobs parked in needs_attention for operator triage.
+    NeedsAttention,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TimerCommands {
     Create {
@@ -1283,6 +1290,16 @@ pub enum AgentCommands {
         /// Explicitly resolve a stopped deletion instead of starting a new one
         #[arg(long, value_enum, value_name = "DECISION")]
         resolve: Option<DeletionResolveDecision>,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List deletion jobs parked in needs_attention (operator triage)
+    #[command(name = "deletions")]
+    Deletions {
+        /// Deletion job status filter; only needs_attention is supported
+        #[arg(long, value_enum, default_value_t = DeletionStatusFilter::NeedsAttention)]
+        status: DeletionStatusFilter,
         /// Output structured JSON
         #[arg(long)]
         json: bool,

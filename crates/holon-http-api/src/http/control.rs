@@ -838,7 +838,15 @@ pub async fn runtime_status(
         .public_agent_activity_snapshots()
         .await
         .map_err(error_response)?;
-    let activity = crate::daemon::activity_from_snapshots(&agents);
+    let mut activity = crate::daemon::activity_from_snapshots(&agents);
+    // Live per-boot counters next to the snapshot-derived activity (#4711).
+    activity.quarantined_agent_count = state.host.quarantined_agent_count().await;
+    activity.needs_attention_deletion_count = state
+        .host
+        .runtime_db()
+        .agent_deletions()
+        .count_needs_attention()
+        .map_err(error_response)?;
     let last_failure = agents
         .into_iter()
         .filter_map(|agent| agent.last_runtime_failure)
@@ -909,6 +917,11 @@ pub async fn startup_status(
         active_task_count: 0,
         processing_agent_count: 0,
         waiting_agent_count: 0,
+        // Pre-recovery placeholder counts; the response drops the activity
+        // object below anyway and startup recovery must not read these
+        // surfaces yet (#4713).
+        quarantined_agent_count: 0,
+        needs_attention_deletion_count: 0,
     };
     let mut response =
         runtime_service.status_response(activity, None, startup_surface, runtime_surface);
@@ -1765,6 +1778,39 @@ pub async fn agent_deletion_status(
             &state.host.config().default_agent_id,
         ),
         job,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentDeletionListQuery {
+    pub status: Option<String>,
+}
+
+/// List deletion jobs parked in `needs_attention` for operator triage (#4711).
+/// The `status` filter currently accepts only `needs_attention`; any other
+/// value is rejected so the surface does not widen silently. Resolution stays
+/// on the per-agent resolve endpoint.
+pub async fn list_agent_deletions(
+    Query(query): Query<AgentDeletionListQuery>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    match query.status.as_deref() {
+        None | Some("needs_attention") => {}
+        Some(other) => {
+            return Err(bad_request(format!(
+                "unsupported agent deletion status filter `{other}`; only `needs_attention` is supported"
+            )));
+        }
+    }
+    let deletions = state
+        .host
+        .operator_agent_deletions_needing_attention()
+        .map_err(agent_access_error)?;
+    Ok(Json(AgentDeletionListResponse {
+        ok: true,
+        deletions,
     }))
 }
 

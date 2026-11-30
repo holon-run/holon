@@ -120,6 +120,32 @@
     "aliases": []
   },
   {
+    "path": "agent.deletions",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "json",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "status",
+        "short": null,
+        "default_value": "needs-attention",
+        "possible_values": [
+          "needs-attention"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "agent.get",
     "positionals": [
       {

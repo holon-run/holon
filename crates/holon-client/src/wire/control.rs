@@ -38,6 +38,15 @@ pub struct AgentDeletionStatusResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AgentDeletionListResponse {
+    pub ok: bool,
+    /// Deletion jobs parked in `needs_attention`, newest update first.
+    /// Each job carries the diagnostic six: deletion_id, agent_id, phase,
+    /// attempts, failure_kind, and last_error.
+    pub deletions: Vec<holon_domain::AgentDeletionJob>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ResolveAgentDeletionRequest {
     pub decision: holon_domain::AgentDeletionResolution,

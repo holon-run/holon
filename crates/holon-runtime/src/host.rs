@@ -5758,6 +5758,25 @@ impl RuntimeHost {
         Ok((identity, job))
     }
 
+    /// List deletion jobs parked in `needs_attention` for operator triage
+    /// (#4711). Read-only; resolution stays on the explicit per-job path.
+    pub fn operator_agent_deletions_needing_attention(
+        &self,
+    ) -> std::result::Result<Vec<AgentDeletionJob>, PublicAgentError> {
+        self.runtime_db()
+            .agent_deletions()
+            .needs_attention_jobs()
+            .map_err(PublicAgentError::Runtime)
+    }
+
+    /// Agents currently quarantined in this boot's in-memory generation
+    /// (#4711). This is a live per-boot count, distinct from the persisted
+    /// quarantine-boot report and from the DB-persisted quarantined
+    /// generations surfaced by runtime db protection.
+    pub async fn quarantined_agent_count(&self) -> usize {
+        self.inner.runtimes.read().await.quarantines.count()
+    }
+
     /// Operator-scoped explicit resolution for a stopped deletion job.
     ///
     /// Only a `NeedsAttention` job is resolvable. Abandoning returns the

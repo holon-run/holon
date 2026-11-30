@@ -1051,6 +1051,22 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agent-deletions",
+    "handler": "list_agent_deletions",
+    "operation_id": "listAgentDeletions",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/tree",
     "handler": "agent_tree",
     "operation_id": "agentTree",

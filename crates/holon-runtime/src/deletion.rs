@@ -477,20 +477,36 @@ impl RuntimeHost {
             }
             match identity.status {
                 AgentRegistryStatus::Deleted => {
-                    if existing_job.as_ref().is_some_and(|job| {
-                        job.status == AgentDeletionStatus::Completed
-                    }) && self
-                        .runtime_db()
-                        .with_read(|connection| {
-                            let tx = connection.transaction()?;
-                            crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared_tx(
-                                &tx,
-                                &identity.agent_id,
-                            )
-                        })
-                        .is_ok()
+                    // Completed jobs split three ways (#4711): pipeline- or
+                    // scanner-verified jobs skip the multi-table assert so
+                    // idle rounds stop paying the periodic slow read;
+                    // marker-less legacy jobs verify once and then persist the
+                    // marker; a failed verification falls through to create a
+                    // cleanup repair, preserving the reverse discovery path.
+                    match existing_job
+                        .as_ref()
+                        .filter(|job| job.status == AgentDeletionStatus::Completed)
                     {
-                        continue;
+                        Some(job) if job.residue_verified_at.is_some() => continue,
+                        Some(job) => {
+                            let cleared = self
+                                .runtime_db()
+                                .with_read(|connection| {
+                                    let tx = connection.transaction()?;
+                                    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared_tx(
+                                        &tx,
+                                        &identity.agent_id,
+                                    )
+                                })
+                                .is_ok();
+                            if cleared {
+                                let mut verified = job.clone();
+                                verified.residue_verified_at = Some(Utc::now());
+                                self.runtime_db().agent_deletions().update(&verified)?;
+                                continue;
+                            }
+                        }
+                        None => {}
                     }
                     let target = identity.clone();
                     let (_, _, created) = self
@@ -1031,6 +1047,39 @@ impl RuntimeHost {
                         // may already have ACKed Completed; never overwrite it or
                         // treat a job read as an identity mutation receipt.
                         let now = Utc::now();
+                        if job.attempts >= DELETION_MAX_ATTEMPTS {
+                            // The metadata-pending requeue path bypasses the
+                            // settle budget; park the exhausted checkpoint for
+                            // operator attention instead of rescheduling it
+                            // forever (#4711).
+                            let parked = self
+                                .runtime_db()
+                                .agent_deletions()
+                                .park_metadata_pending_exhausted(
+                                    &job,
+                                    &deletion_failure_message(&err),
+                                    now,
+                                );
+                            match parked {
+                                Ok(true) => warn!(
+                                    agent_id = %agent_id,
+                                    deletion_id = %job.deletion_id,
+                                    attempts = job.attempts,
+                                    "deletion metadata checkpoint exhausted its retry budget; parked for operator attention"
+                                ),
+                                Ok(false) => warn!(
+                                    agent_id = %agent_id,
+                                    deletion_id = %job.deletion_id,
+                                    "deletion metadata checkpoint advanced before budget park; leaving persisted state untouched"
+                                ),
+                                Err(park_error) => {
+                                    return Err(err.context(format!(
+                                        "could not park exhausted pending deletion metadata checkpoint: {park_error:#}"
+                                    )));
+                                }
+                            }
+                            return Err(err);
+                        }
                         let deadline =
                             now + chrono::Duration::from_std(deletion_retry_delay(&job))?;
                         if let Err(checkpoint_error) = self
@@ -1067,10 +1116,11 @@ impl RuntimeHost {
 
         // All phases completed.
         if job.status != AgentDeletionStatus::Completed {
+            let now = Utc::now();
             job.status = AgentDeletionStatus::Completed;
             job.next_attempt_at = None;
-            job.completed_at = Some(Utc::now());
-            job.updated_at = Utc::now();
+            job.completed_at = Some(now);
+            job.updated_at = now;
             self.runtime_db().agent_deletions().update(&job)?;
         }
 
@@ -1811,28 +1861,18 @@ fn settle_deletion_failure(
     message: String,
     now: chrono::DateTime<Utc>,
 ) -> Result<()> {
-    job.last_error = Some(message);
     job.updated_at = now;
     match classify_deletion_failure(error) {
         DeletionFailureClass::NeedsOwnershipResolution => {
-            job.status = AgentDeletionStatus::NeedsAttention;
-            job.failure_kind = Some(AgentDeletionFailureKind::TerminalInvariant);
-            job.required_input = Some(AgentDeletionRequiredInput::for_failure_kind(
-                AgentDeletionFailureKind::TerminalInvariant,
-            ));
-            job.next_attempt_at = None;
+            job.park_for_attention(AgentDeletionFailureKind::TerminalInvariant, message, now);
         }
         DeletionFailureClass::Retryable if job.attempts >= DELETION_MAX_ATTEMPTS => {
-            job.status = AgentDeletionStatus::NeedsAttention;
-            job.failure_kind = Some(AgentDeletionFailureKind::RetryBudgetExhausted);
-            job.required_input = Some(AgentDeletionRequiredInput::for_failure_kind(
-                AgentDeletionFailureKind::RetryBudgetExhausted,
-            ));
-            job.next_attempt_at = None;
+            job.park_for_attention(AgentDeletionFailureKind::RetryBudgetExhausted, message, now);
         }
         DeletionFailureClass::Retryable => {
             job.status = AgentDeletionStatus::RetryableFailed;
             job.required_input = None;
+            job.last_error = Some(message);
             let retry_delay = deletion_retry_delay(job);
             job.next_attempt_at = Some(now + chrono::Duration::from_std(retry_delay)?);
         }
@@ -2393,6 +2433,110 @@ mod tests {
         host.shutdown().await.unwrap();
     }
 
+    /// #4711: the metadata-pending requeue path obeys the same retry budget
+    /// as the settle path. An exhausted checkpoint parks in `needs_attention`
+    /// with its diagnostics, stops `due` scheduling, and is never
+    /// misreported as completed.
+    #[cfg(holon_lib_test_shard = "d")]
+    #[tokio::test]
+    async fn deletion_metadata_pending_parks_after_retry_budget_exhaustion() {
+        let (_home, host) = metadata_test_host();
+        let identity = metadata_identity(&host, "pending-budget-park");
+        let (mut job, owner) = metadata_finalization_fixture(&host, &identity).await;
+        // Preset the budget so the attempt claimed by this execution
+        // exhausts it.
+        job.phase = AgentDeletionPhase::Finalize;
+        job.attempts = DELETION_MAX_ATTEMPTS - 1;
+        host.runtime_db().agent_deletions().update(&job).unwrap();
+        let bootstrap = host.agent_bootstrap_lock(&identity.agent_id);
+        let blocked = bootstrap.lock().await;
+        let mut execution = Box::pin(host.execute_deletion_job(job));
+        assert!(futures_util::poll!(execution.as_mut()).is_pending());
+        let running = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&identity.agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.status, AgentDeletionStatus::Running);
+        assert_eq!(running.attempts, DELETION_MAX_ATTEMPTS);
+        let mut reservation = owner.reserve().await.unwrap();
+        let _key = reservation
+            .begin("fixture-unacknowledged-finalize".into())
+            .unwrap();
+        drop(reservation);
+        drop(blocked);
+        let error = execution.await.unwrap_err();
+        assert!(error.downcast_ref::<DeletionMetadataPending>().is_some());
+        let parked = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&identity.agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention);
+        assert_eq!(
+            parked.failure_kind,
+            Some(AgentDeletionFailureKind::RetryBudgetExhausted)
+        );
+        assert_eq!(
+            parked.required_input,
+            Some(AgentDeletionRequiredInput::AbandonDecision)
+        );
+        assert!(parked.next_attempt_at.is_none());
+        let message = parked.last_error.as_deref().unwrap_or_default();
+        assert!(!message.is_empty(), "diagnostics must be preserved");
+        // Parked jobs are invisible to the due scheduler.
+        let due = host
+            .runtime_db()
+            .agent_deletions()
+            .due_jobs(Utc::now(), 10)
+            .unwrap();
+        assert!(due.iter().all(|job| job.agent_id != identity.agent_id));
+        host.shutdown().await.unwrap();
+    }
+
+    /// #4711: the budget park keeps the requeue CAS contract. A checkpoint
+    /// that is not exactly the persisted Running job is never parked, and a
+    /// non-Running expectation is rejected outright.
+    #[cfg(holon_lib_test_shard = "d")]
+    #[tokio::test]
+    async fn park_metadata_pending_exhausted_preserves_advanced_checkpoint() {
+        let (_home, host) = metadata_test_host();
+        let identity = metadata_identity(&host, "park-advanced-checkpoint");
+        let (mut job, _owner) = metadata_finalization_fixture(&host, &identity).await;
+        // Finalize already ACKed Completed on disk.
+        job.status = AgentDeletionStatus::Completed;
+        job.completed_at = Some(Utc::now());
+        host.runtime_db().agent_deletions().update(&job).unwrap();
+
+        let mut stale = job.clone();
+        stale.status = AgentDeletionStatus::Running;
+        let changed = host
+            .runtime_db()
+            .agent_deletions()
+            .park_metadata_pending_exhausted(&stale, "fixture exhausted", Utc::now())
+            .unwrap();
+        assert!(!changed, "the stale Running checkpoint must not be parked");
+        let persisted = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(&identity.agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.status, AgentDeletionStatus::Completed);
+        assert!(persisted.residue_verified_at.is_none());
+
+        // A non-Running expectation is a contract violation, not a silent
+        // no-op.
+        let rejected = host
+            .runtime_db()
+            .agent_deletions()
+            .park_metadata_pending_exhausted(&job, "fixture exhausted", Utc::now());
+        assert!(rejected.is_err());
+        host.shutdown().await.unwrap();
+    }
+
     #[cfg(holon_lib_test_shard = "d")]
     #[tokio::test]
     async fn deletion_requeued_known_metadata_checkpoint_can_resume_finalization() {
@@ -2841,6 +2985,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             completed_at: None,
+            residue_verified_at: None,
         }
     }
 

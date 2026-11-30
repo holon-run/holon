@@ -313,6 +313,13 @@ pub struct RuntimeActivitySummary {
     pub active_task_count: usize,
     pub processing_agent_count: usize,
     pub waiting_agent_count: usize,
+    /// Agents currently quarantined in this boot's live in-memory
+    /// generation. Distinct from the persisted quarantine-boot report.
+    #[serde(default)]
+    pub quarantined_agent_count: usize,
+    /// Deletion jobs currently parked in `needs_attention`.
+    #[serde(default)]
+    pub needs_attention_deletion_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
