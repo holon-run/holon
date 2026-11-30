@@ -237,7 +237,7 @@ fn fixed_actual_pending_wake_keeps_its_count_and_completed_timer_closure() -> Re
     load.capture.include_live = false;
     load.capture.history_limit = 0;
     let snapshot = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()
     })?;
     let capture = snapshot.resident.capture(&SchedulingCaptureRequest {
         include_live: true,
@@ -273,7 +273,7 @@ fn fixed_deleting_is_named_recovery_only_and_retired_never_reads_successor_state
     })?;
     let budget = ledger()?;
     assert!(matches!(
-        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(
+        db.transaction(|tx| load_scheduling_domain_snapshot_tx(
             tx,
             &scope(),
             &request(),
@@ -320,7 +320,7 @@ fn raw_late_live_cannot_enter_complete_coverage_or_partially_mint_aliases() -> R
     let budget = ledger()?;
     db.timers().upsert(&timer("late", TimerStatus::Active))?;
     let error = db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
+        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
         .unwrap_err();
     assert!(
         matches!(error.downcast_ref::<SchedulingSnapshotError>(),Some(SchedulingSnapshotError::NeedsPreparation(k)) if k.id=="late")
@@ -342,7 +342,7 @@ fn actual_full_normalized_timer_projection_and_pruned_alias_remain_strict() -> R
     })?;
     let budget = ledger()?;
     let original = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
     db.transaction(|tx| {
         tx.execute(
@@ -352,11 +352,11 @@ fn actual_full_normalized_timer_projection_and_pruned_alias_remain_strict() -> R
         Ok(())
     })?;
     assert!(db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
+        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
         .is_err());
     db.transaction(|tx|{repositories::upsert_timer_tx(tx,&timer("fixed",TimerStatus::Active))?;tx.execute("UPDATE scheduling_domain_records SET availability='pruned',content_digest=NULL,projection_digest=NULL WHERE record_id='fixed'",[])?;Ok(())})?;
     assert!(db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
+        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
         .is_err());
     assert_eq!(
         original
@@ -385,7 +385,7 @@ fn malformed_oversized_normalized_material_fails_budget_before_decode_and_releas
     let mut load = request();
     load.byte_limit = 128 * 1024;
     let error = db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget))
+        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget))
         .unwrap_err();
     assert!(
         !matches!(
@@ -413,7 +413,7 @@ fn selected_capture_owns_only_selected_arcs_and_shared_weak_ledger_releases() ->
     })?;
     let budget = ledger()?;
     let snapshot = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
     let SchedulingCurrentSnapshot {
         facts,
@@ -476,7 +476,7 @@ fn historical_missing_table_is_not_a_later_empty_or_adoption_proof() -> Result<(
         "missing-at-cutover",
     ));
     let error = db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget))
+        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget))
         .unwrap_err();
     assert!(
         matches!(
@@ -487,7 +487,7 @@ fn historical_missing_table_is_not_a_later_empty_or_adoption_proof() -> Result<(
     );
     db.external_triggers().upsert(&trigger())?;
     assert!(matches!(
-        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(
+        db.transaction(|tx| load_scheduling_domain_snapshot_tx(
             tx,
             &scope(),
             &request(),
@@ -521,7 +521,7 @@ fn fresh_successor_does_not_inherit_old_fixed_live_rows_but_explicit_old_id_is_s
         identity_incarnation: 2,
     };
     let current = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &next, &request(), &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &next, &request(), &budget)?.require_current()
     })?;
     assert_eq!(
         current
@@ -535,7 +535,7 @@ fn fresh_successor_does_not_inherit_old_fixed_live_rows_but_explicit_old_id_is_s
         .required_keys
         .insert(SchedulingKey::new(SchedulingFamily::Timer, "old-original"));
     assert!(matches!(
-        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &next, &load, &budget))
+        db.transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &next, &load, &budget))
             .unwrap_err()
             .downcast_ref::<SchedulingSnapshotError>(),
         Some(SchedulingSnapshotError::NeedsPreparation(_))
@@ -551,7 +551,7 @@ fn original_live_normalized_owner_drift_is_not_complete_empty() -> Result<()> {
     let budget = ledger()?;
     db.transaction(|tx|{tx.execute("UPDATE timers SET agent_id='foreign-owner',payload_json='foreign-body-must-not-decode' WHERE timer_id='original'",[])?;Ok(())})?;
     let error = db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
+        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
         .unwrap_err();
     assert!(
         matches!(
@@ -577,7 +577,7 @@ fn no_state_and_preexisting_deleted_never_construct_ready_or_new_qualification()
     })?;
     let budget = ledger()?;
     assert!(matches!(
-        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(
+        db.transaction(|tx| load_scheduling_domain_snapshot_tx(
             tx,
             &scope(),
             &request(),
@@ -643,7 +643,7 @@ fn fixed_history128_preserves_order_and_explicit_old_id_without_a_late_tail() ->
     db.timers()
         .upsert(&timer("aaa-late", TimerStatus::Completed))?;
     let loaded = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
     let history = &loaded.resident.coverage().history[&SchedulingFamily::Timer];
     assert_eq!(history.keys.len(), 128);
@@ -658,7 +658,7 @@ fn fixed_history128_preserves_order_and_explicit_old_id_without_a_late_tail() ->
         .required_keys
         .insert(SchedulingKey::new(SchedulingFamily::Timer, "closed-129"));
     let loaded = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &explicit, &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &explicit, &budget)?.require_current()
     })?;
     let captured = loaded.resident.capture(&explicit.capture)?;
     assert_eq!(captured.records.len(), 1);
@@ -673,7 +673,7 @@ fn global_absent_and_pruned_are_distinct_and_old_selected_bytes_survive() -> Res
     })?;
     let budget = ledger()?;
     let original = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
     db.transaction(|tx|{
  // Explicit canonical removal fixture plus its original scoped availability.
@@ -688,7 +688,7 @@ fn global_absent_and_pruned_are_distinct_and_old_selected_bytes_survive() -> Res
         .loaded_keys
         .clone();
     let current = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &absent, &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &absent, &budget)?.require_current()
     })?;
     assert_eq!(
         current.resident.coverage().history[&SchedulingFamily::Timer].loaded_keys,
@@ -708,7 +708,7 @@ fn global_absent_and_pruned_are_distinct_and_old_selected_bytes_survive() -> Res
         .required_keys
         .insert(SchedulingKey::new(SchedulingFamily::Timer, "old-pruned"));
     let error = db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &pruned, &budget))
+        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &pruned, &budget))
         .unwrap_err();
     assert!(
         matches!(
@@ -788,7 +788,7 @@ fn finalizer_fault_rolls_back_business_aliases_and_scope_and_original_cleanup_is
     })?;
     let budget = ledger()?;
     let before = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
     let observed = budget.report()?.observed_bytes;
     db.transaction(|tx|{tx.execute_batch("CREATE TRIGGER reject_scheduling_finalizer BEFORE UPDATE ON scheduling_domain_current WHEN NEW.revision>OLD.revision BEGIN SELECT RAISE(ABORT,'fixture Scheduling epilogue'); END;")?;Ok(())})?;
@@ -874,7 +874,7 @@ fn pruned_history_without_original_loaded_order_keeps_metadata_and_rejects_time_
     })?;
     let budget = ledger()?;
     db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()?;
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()?;
         tx.execute("DELETE FROM timers WHERE timer_id='pruned-original'", [])?;
         tx.execute("UPDATE scheduling_domain_records SET availability='pruned',content_digest=NULL,projection_digest=NULL WHERE record_id='pruned-original'", [])?;
         tx.execute("DELETE FROM scheduling_domain_current", [])?;
@@ -886,7 +886,7 @@ fn pruned_history_without_original_loaded_order_keeps_metadata_and_rejects_time_
         Ok(())
     })?;
     let current = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
     let history = &current.resident.coverage().history[&SchedulingFamily::Timer];
     assert_eq!(
@@ -945,7 +945,7 @@ fn pruned_same_millisecond_head_keeps_observed_nanosecond_order_and_never_rolls_
     let mut load = request();
     load.capture.history_limit = 3;
     let original = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()
     })?;
     let old = original.resident.coverage().history[&SchedulingFamily::Timer].clone();
     assert_eq!(
@@ -969,7 +969,7 @@ fn pruned_same_millisecond_head_keeps_observed_nanosecond_order_and_never_rolls_
         Ok(())
     })?;
     let current = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()
     })?;
     assert_eq!(
         current.resident.coverage().history[&SchedulingFamily::Timer],

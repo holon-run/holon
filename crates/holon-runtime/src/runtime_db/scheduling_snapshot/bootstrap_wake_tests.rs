@@ -325,7 +325,7 @@ fn bootstrap_explicit_absence_can_receive_first_actual_wake_but_never_pruned_mem
         load.capture
             .required_keys
             .insert(SchedulingKey::wake("original", "first-wake"));
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()?;
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()?;
         Ok(())
     })?;
     assert_eq!(

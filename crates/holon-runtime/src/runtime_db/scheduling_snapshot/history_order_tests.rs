@@ -40,7 +40,7 @@ fn read_orders(
     request.byte_limit = 64 * 1024 * 1024;
     request.capture.history_limit = window;
     let current = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, ledger)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request, ledger)?.require_current()
     })?;
     let timer_history = &current.resident.coverage().history[&SchedulingFamily::Timer];
     let cold_keys = timer_history
@@ -151,7 +151,7 @@ fn loaded_history_boundary_bucket_budget_precedes_malformed_body_header() -> Res
     let mut original_request = request();
     original_request.byte_limit = 4 * 1024 * 1024;
     drop(db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &original_request, &ledger)
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &original_request, &ledger)
     })?);
     assert_eq!(ledger.report()?.observed_bytes, 0);
     db.transaction(|tx| {
@@ -162,7 +162,7 @@ fn loaded_history_boundary_bucket_budget_precedes_malformed_body_header() -> Res
         let mut request = request();
         request.byte_limit = 4 * 1024 * 1024;
         let error =
-            prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger).unwrap_err();
+            load_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger).unwrap_err();
         assert!(
             !matches!(
                 error.downcast_ref::<SchedulingSnapshotError>(),
@@ -183,7 +183,7 @@ fn saved_loaded_history_collections_are_admitted_before_revision_validation() ->
     let mut request = request();
     request.record_limit = 65_536;
     let current = db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger)?.require_current()
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger)?.require_current()
     })?;
     let material_record_baseline = current.material_usage.1;
     let mut coverage = serde_json::to_value(current.resident.coverage())?;
@@ -198,7 +198,7 @@ fn saved_loaded_history_collections_are_admitted_before_revision_validation() ->
         params![serde_json::to_string(&coverage)?,scope().agent_id,scope().identity_incarnation])?;Ok(())})?;
     request.record_limit = material_record_baseline + 512;
     let error = db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger))
+        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger))
         .unwrap_err();
     assert!(
         !matches!(
@@ -310,7 +310,7 @@ fn history_keeps_late_raw_tail_unqualified_and_rejects_foreign_missing_or_pruned
             ));
             let error = db
                 .transaction(|tx| {
-                    prepare_scheduling_domain_snapshot_tx(tx, &scope(), &exact, &ledger)
+                    load_scheduling_domain_snapshot_tx(tx, &scope(), &exact, &ledger)
                 })
                 .unwrap_err();
             assert!(

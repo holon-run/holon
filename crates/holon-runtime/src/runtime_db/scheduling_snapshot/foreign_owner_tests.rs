@@ -31,7 +31,7 @@ fn exact_foreign_owner_precedes_oversize_corrupt_body_without_granting_raw_tail(
         load.byte_limit = 128 * 1024;
         load.capture.required_keys.insert(key.clone());
         let error = db
-            .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget))
+            .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget))
             .err()
             .context("unqualified selected body must never be admitted")?;
         assert!(

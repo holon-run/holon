@@ -24,7 +24,7 @@ fn fixture(
     })?;
     let budget = ledger()?;
     drop(db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)
     })?);
     assert_eq!(budget.report()?.observed_bytes, 0);
     Ok((home, db, budget))

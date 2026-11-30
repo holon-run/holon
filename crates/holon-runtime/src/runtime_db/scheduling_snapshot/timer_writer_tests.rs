@@ -1171,7 +1171,7 @@ fn timer_fire_with_retained_history_fits_default_resource_record_budget() -> Res
     request.record_limit = 65_536;
     request.byte_limit = 64 * 1024 * 1024;
     drop(db.transaction(|tx| {
-        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, &budget)
+        load_scheduling_domain_snapshot_tx(tx, &scope(), &request, &budget)
     })?);
     let original: Vec<String> = {
         let c = db.connection()?;

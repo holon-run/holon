@@ -73,7 +73,7 @@ fn selected_install_each_projection_uses_original_remainder_before_copy() -> Res
             for bytes_bound in [false, true] {
                 db.transaction(|tx| {
                     let snapshot =
-                        prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
+                        load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
                             .require_current()?;
                     let proof = prepare_scheduling_write_tx(tx, &scope, &keys, &request, &ledger)?;
                     let costs = parts(&proof, &snapshot)?;
@@ -127,13 +127,13 @@ fn selected_install_accumulates_and_receipt_last_holder_keeps_phase() -> Result<
     db.transaction(|tx| {
         // Real SQL sources are prepared before entering this projection-only phase.
         drop(
-            prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
+            load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
                 .require_current()?,
         );
         let mut snapshots = Vec::new();
         for _ in 0..4 {
             snapshots.push(
-                prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
+                load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
                     .require_current()?,
             );
         }

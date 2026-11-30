@@ -100,7 +100,7 @@ fn seed_with_timer(
     timer: &TimerRecord,
 ) -> Result<()> {
     f.db.transaction(|tx| {
-        scheduling::prepare_scheduling_domain_snapshot_tx(tx, &scope(f), &request(), ledger)?
+        scheduling::load_scheduling_domain_snapshot_tx(tx, &scope(f), &request(), ledger)?
             .require_current()?;
         let proof = if qualified { Some(scheduling::prepare_scheduling_write_tx(tx, &scope(f), &keys(), &request(), ledger)?) } else { None };
         upsert_timer_tx(tx, timer)?;

@@ -48,7 +48,7 @@ fn observation_charges_each_owned_key_and_wake_scratch_once() -> Result<()> {
         let _entry = phase.enter();
         let mut before = BTreeMap::new();
         let mut material = Material::new(&scope, &request, &ledger);
-        observe_keys(tx, &scope, &keys, false, &[], &mut material, &mut before)?;
+        observe_keys(tx, &scope, &keys, false, &mut material, &mut before)?;
         assert_eq!((material.bytes as u64, material.records), expected);
         assert_eq!(before.len(), 2);
         assert!(before.values().all(Option::is_none));
@@ -58,7 +58,7 @@ fn observation_charges_each_owned_key_and_wake_scratch_once() -> Result<()> {
         );
         // A repeated observation cannot read SQL or spend another key/scratch slot.
         tx.execute("DROP TABLE scheduling_domain_records", [])?;
-        observe_keys(tx, &scope, &keys, false, &[], &mut material, &mut before)?;
+        observe_keys(tx, &scope, &keys, false, &mut material, &mut before)?;
         assert_eq!((material.bytes as u64, material.records), expected);
         Ok(material)
     })?;
@@ -116,7 +116,7 @@ fn observation_phase_gates_precede_wake_decode_and_parent_validation() -> Result
                     let mut before = BTreeMap::new();
                     let mut material = Material::new(&scope, &request, &ledger);
                     let error =
-                        observe_keys(tx, &scope, &keys, false, &[], &mut material, &mut before)
+                        observe_keys(tx, &scope, &keys, false, &mut material, &mut before)
                             .unwrap_err();
                     let text = format!("{error:#}");
                     assert!(
