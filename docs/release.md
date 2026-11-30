@@ -198,11 +198,16 @@ in repository secrets. The job verifies the published version, the `latest`
 dist-tag, and visible provenance attestations afterwards, and skips
 packages already on the registry so re-running a tag stays idempotent.
 
-First-time setup (operator, npmjs.com): own the `@holon-run` scope and add
-a trusted publisher for each of the four package names pointing at
-`holon-run/holon` with workflow `release.yml` and no environment. Until
-that is configured, the first stable tag after this change will fail the
-`npm` job without affecting the other channels.
+First-time setup is done (2026-11-30): the four package names exist on the
+registry with `0.0.0` placeholders, and each carries a trusted publisher
+pointing at `holon-run/holon` with workflow `release.yml` and no
+environment. npm only attaches a trusted publisher to a package that
+already exists, so a package that is ever removed must be re-bootstrapped
+the same way: publish a placeholder first, then `npm trust github <pkg>
+--file release.yml --repository holon-run/holon --allow-publish`. The
+placeholders sit on the `latest` dist-tag until the first stable tag
+publishes real versions; the meta placeholder fails closed with install
+guidance instead of silently installing nothing.
 
 ## Pre-Tag Checklist
 
