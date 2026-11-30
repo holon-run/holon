@@ -44,6 +44,8 @@ pub mod input_withdrawal;
 mod legacy_scheduler_wire;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 mod migration_data_tests;
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+mod upgrade_backup_tests;
 pub mod migrations;
 pub(crate) mod notifications;
 pub use notifications::{InboxNotificationList, NotificationRecipient};
@@ -202,6 +204,13 @@ pub(crate) const AGENT_REGISTRY_MATERIAL: holon_storage::agent_registry::AgentRe
         charge_owned_metadata: crate::diagnostics::resource_io::charge_owned_metadata,
         admit_serialized: holon_system::resource_material::admit_serialized_material_with,
     };
+
+/// Label for the automatic verified backup taken before a cross-version
+/// schema upgrade of an existing database (#4708).
+const SCHEMA_UPGRADE_BACKUP_LABEL: &str = "schema-upgrade";
+/// Keep the newest backups with [`SCHEMA_UPGRADE_BACKUP_LABEL`] and prune
+/// older ones, so repeated upgrades cannot fill the disk.
+const SCHEMA_UPGRADE_BACKUP_RETENTION: usize = 3;
 
 pub(crate) const CONTEXT_EPISODE_ANCHORS_DOMAIN: &str = "context_episode_anchors";
 pub(crate) use holon_storage::RUNTIME_DB_BUSY_TIMEOUT;
@@ -1502,6 +1511,7 @@ impl RuntimeDb {
             .map_err(|_| anyhow!("runtime db writer mutex poisoned"))?;
         configure_new_database_auto_vacuum(&connection)?;
         configure_persistent_database(&connection)?;
+        self.backup_before_cross_version_upgrade(&connection)?;
         migrations::migrate(&mut connection)?;
         migrations::backfill_legacy_dispatch_seals(&mut connection)?;
         ensure_runtime_identity_metadata(&connection)?;
@@ -1509,6 +1519,34 @@ impl RuntimeDb {
         backfill_work_item_recheck_columns(&connection)?;
         backfill_work_item_blocker_wait_provenance(&mut connection)?;
         observer_sync::verify_observer_sync_foundations(&mut connection)?;
+        Ok(())
+    }
+
+    /// Verified pre-upgrade backup of an existing database whose schema
+    /// version is behind this binary (#4708). A brand-new database
+    /// (version 0) and an already-current one skip the snapshot, so only a
+    /// real cross-version upgrade pays for it. A backup failure aborts the
+    /// migration: without a verified rollback snapshot, `holon.prev` would
+    /// be the only recovery path.
+    fn backup_before_cross_version_upgrade(&self, connection: &Connection) -> Result<()> {
+        let current_version = current_schema_version(connection)?;
+        let max_known = max_known_migration_version();
+        if current_version == 0 || current_version >= max_known {
+            return Ok(());
+        }
+        let backup_path = self.create_verified_backup(SCHEMA_UPGRADE_BACKUP_LABEL)?;
+        let pruned = holon_storage::maintenance::prune_verified_backups(
+            &self.path,
+            SCHEMA_UPGRADE_BACKUP_LABEL,
+            SCHEMA_UPGRADE_BACKUP_RETENTION,
+        );
+        tracing::info!(
+            backup_path = %backup_path.display(),
+            from_schema_version = current_version,
+            to_schema_version = max_known,
+            pruned_backups = pruned.len(),
+            "created verified runtime database backup before schema upgrade"
+        );
         Ok(())
     }
 
