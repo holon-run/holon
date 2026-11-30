@@ -253,6 +253,7 @@ fn deleting(f: &Fixture, parent: bool) -> Result<()> {
                     created_at: id.updated_at,
                     updated_at: id.updated_at,
                     completed_at: None,
+                    residue_verified_at: None,
                 },
             )?;
         }

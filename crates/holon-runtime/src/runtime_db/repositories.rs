@@ -1933,6 +1933,7 @@ fn ensure_agent_deletion_inner_tx(
         created_at: now,
         updated_at: now,
         completed_at: None,
+        residue_verified_at: None,
     };
     if identity.status == AgentRegistryStatus::Active {
         identity.status = AgentRegistryStatus::Deleting;
@@ -2440,6 +2441,51 @@ impl AgentDeletionRepository<'_> {
         })
     }
 
+    /// Park an exhausted metadata-pending checkpoint in `needs_attention`
+    /// with the same CAS guard as [`Self::requeue_metadata_pending`]: only
+    /// the exact Running checkpoint may be parked, so a Finalize
+    /// acknowledgment that already completed or advanced the job is never
+    /// overwritten (#4711). Returns false when the guard did not match.
+    pub(crate) fn park_metadata_pending_exhausted(
+        &self,
+        expected: &AgentDeletionJob,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            expected.status == AgentDeletionStatus::Running,
+            "metadata recovery requires a Running deletion checkpoint"
+        );
+        let expected_payload = serde_json::to_string(expected)?;
+        let mut parked = expected.clone();
+        parked.park_for_attention(
+            AgentDeletionFailureKind::RetryBudgetExhausted,
+            error.to_string(),
+            std::cmp::max(now, expected.updated_at + chrono::Duration::nanoseconds(1)),
+        );
+        let parked_payload = serde_json::to_string(&parked)?;
+        self.db.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE agent_deletion_jobs
+                 SET status = 'needs_attention', updated_at = ?1,
+                     next_attempt_at = NULL, payload_json = ?2
+                 WHERE deletion_id = ?3 AND agent_id = ?4
+                   AND status = 'running' AND phase = ?5
+                   AND updated_at = ?6 AND payload_json = ?7",
+                params![
+                    timestamp(parked.updated_at),
+                    parked_payload,
+                    expected.deletion_id,
+                    expected.agent_id,
+                    enum_string(&expected.phase)?,
+                    timestamp(expected.updated_at),
+                    expected_payload
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
     /// Atomically claim one due job for the process-local coordinator.
     pub fn claim_due(&self, job: &AgentDeletionJob, now: DateTime<Utc>) -> Result<bool> {
         self.db.transaction(|tx| {
@@ -2492,6 +2538,35 @@ impl AgentDeletionRepository<'_> {
                 serde_json::from_str(&row?).context("decoding agent deletion job payload")
             })
             .collect()
+        })
+    }
+
+    /// Deletion jobs parked in `needs_attention`, newest update first, for
+    /// operator triage surfaces (#4711).
+    pub fn needs_attention_jobs(&self) -> Result<Vec<AgentDeletionJob>> {
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT payload_json FROM agent_deletion_jobs
+                 WHERE status = 'needs_attention'
+                 ORDER BY updated_at DESC, created_at ASC, deletion_id ASC",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| {
+                serde_json::from_str(&row?).context("decoding agent deletion job payload")
+            })
+            .collect()
+        })
+    }
+
+    /// Count of deletion jobs currently parked in `needs_attention`.
+    pub fn count_needs_attention(&self) -> Result<usize> {
+        self.db.with_read(|connection| {
+            let count: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM agent_deletion_jobs WHERE status = 'needs_attention'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(count).unwrap_or(usize::MAX))
         })
     }
 

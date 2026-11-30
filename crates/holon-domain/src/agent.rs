@@ -856,6 +856,34 @@ pub struct AgentDeletionJob {
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<DateTime<Utc>>,
+    /// When the residue scanner last verified the private-history purge for
+    /// a Completed job (or the pipeline itself completed it under the current
+    /// deletion flow). Completed jobs carrying this marker are skipped by the
+    /// legacy residue scan; marker-less historical Completed jobs converge by
+    /// getting the marker after one verification pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residue_verified_at: Option<DateTime<Utc>>,
+}
+
+impl AgentDeletionJob {
+    /// Park this job for operator attention: stop automatic `due`
+    /// scheduling, keep the diagnostic message, and record the required
+    /// operator input. Single source shared by the settle path and the
+    /// metadata-pending budget park (#4711). A parked job is never
+    /// misreported as `Completed`.
+    pub fn park_for_attention(
+        &mut self,
+        kind: AgentDeletionFailureKind,
+        message: String,
+        now: DateTime<Utc>,
+    ) {
+        self.status = AgentDeletionStatus::NeedsAttention;
+        self.failure_kind = Some(kind);
+        self.required_input = Some(AgentDeletionRequiredInput::for_failure_kind(kind));
+        self.last_error = Some(message);
+        self.updated_at = now;
+        self.next_attempt_at = None;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

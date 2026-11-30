@@ -812,6 +812,19 @@ fn human_detail_lines(command: &str, data: &Value) -> Vec<String> {
             for key in ["state", "healthy", "pid", "http_addr", "web_url", "message"] {
                 push_scalar(&mut lines, data, key);
             }
+            if let Some(activity) = data.get("activity") {
+                for (label, key) in [
+                    ("quarantined agents", "quarantined_agent_count"),
+                    (
+                        "deletions needing attention",
+                        "needs_attention_deletion_count",
+                    ),
+                ] {
+                    if let Some(count) = activity.get(key).and_then(Value::as_u64) {
+                        lines.push(format!("{label}: {count}"));
+                    }
+                }
+            }
         }
         "daemon.start" | "daemon.restart" | "daemon.stop" | "daemon.prepare-update" => {
             for key in ["action", "process_created", "state", "pid", "http_addr"] {
