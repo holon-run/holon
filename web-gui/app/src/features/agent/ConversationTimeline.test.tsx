@@ -806,6 +806,21 @@ describe("task result presentation", () => {
       expect(html).not.toContain(" is-compact");
     }
   });
+  it("compacts completed background turns whose only interjections are task receipts", () => {
+    const html = renderTimeline([turnSummary("task-interjected", 1, {
+      presentation_class: "task",
+      inputs: [
+        { ...input, task_result: { ...input.task_result, runtime_only: false } },
+        { ...input, message_id: "mid-turn-task", interjected: true },
+      ],
+      execution: { kind: "terminal", outcome: "completed" },
+      result: { kind: "none", reason: { kind: "reducer_only", reason: "done" } },
+      settled: true,
+    })]);
+    expect(html).toContain("conversation-turn is-completed is-compact");
+    expect(html).not.toContain('<div class="conversation-detail">');
+    expect(html).not.toContain("Execution details</div>");
+  });
   it("shows the model response once and folds its task source into the process", () => {
     const html = renderTimeline([turnSummary("response", 1, {
       inputs: [input], presentation_class: "task",

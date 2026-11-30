@@ -384,6 +384,9 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
   const justCompletedLive = wasActive.current && !autoExpanded && manualExpanded === null;
   const initialInputs = turn.inputs.filter((input) => !input.interjected);
   const interjections = turn.inputs.filter((input) => input.interjected);
+  // Only non-task interjections (operator steering / external wakes) render inline
+  // when a turn is folded; mid-turn task receipts stay hidden behind the toggle.
+  const visibleCollapsedInterjections = interjections.filter((input) => !input.task_result);
   const taskInputs = initialInputs.filter((input) => input.task_result);
   const operatorInputs = initialInputs.filter((input) => !input.task_result
     && (input.presentation_class ?? turn.presentationClass) === "operator");
@@ -392,7 +395,7 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
   const failedTaskCount = taskInputs.filter((input) => input.task_result
     && ["failed", "interrupted"].includes(input.task_result.status)).length;
   const cancelledTaskCount = taskInputs.filter((input) => input.task_result?.status === "cancelled").length;
-  const runtimeResultOnly = taskInputs.length > 0 && interjections.length === 0
+  const runtimeResultOnly = taskInputs.length > 0 && visibleCollapsedInterjections.length === 0
     && (taskInputs.some((input) => input.task_result?.runtime_only === true)
       || (turn.result.kind === "none" && turn.result.reason.kind === "reducer_only"));
   const isRuntimeTaskBrief = (id: string) => {
@@ -424,7 +427,7 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
   const expanded = revealTarget || (manualExpanded ?? (autoExpanded || readingDetail));
   const [mounted, setMounted] = useState(expanded);
   const compact = !expanded && turn.execution.kind === "terminal" && execution === "completed"
-    && operatorInputs.length === 0 && interjections.length === 0 && responseBriefIds.length === 0
+    && operatorInputs.length === 0 && visibleCollapsedInterjections.length === 0 && responseBriefIds.length === 0
     && !turn.inputsTruncated && presentation.kind !== "unavailable";
 
   useEffect(() => {
@@ -523,7 +526,7 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
           ) : null}
         </div> : null}
         {turn.inputsTruncated ? <div className="conversation-detail-notice">{t("agentPage.inputsTruncated")}</div> : null}
-        {interjections.length > 0 ? (
+        {visibleCollapsedInterjections.length > 0 ? (
           <div id={detailId} ref={detailRef}>
             <ConversationDetailPanel turn={turn} detailState={detailState} actions={actions} expanded={expanded}
               inputs={[...eventInputs, ...interjections]} taskInputs={taskInputs} />
@@ -534,7 +537,7 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
             <div className="conversation-detail-clip">
               {mounted || expanded ? (
                 <ConversationDetailPanel turn={turn} detailState={detailState} actions={actions} expanded={expanded}
-                  inputs={eventInputs} taskInputs={taskInputs} />
+                  inputs={[...eventInputs, ...interjections]} taskInputs={taskInputs} />
               ) : null}
             </div>
           </div>
