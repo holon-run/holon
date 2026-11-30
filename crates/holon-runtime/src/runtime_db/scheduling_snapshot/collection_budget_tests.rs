@@ -59,7 +59,7 @@ fn assert_sentinel_matrix(
             let error = {
                 let _entry = phase.enter();
                 db.transaction(|tx| {
-                    load_scheduling_domain_snapshot_tx(tx, &scope(), load, ledger)
+                    prepare_scheduling_domain_snapshot_tx(tx, &scope(), load, ledger)
                 })
                 .err()
                 .context("SQL sentinel did not stop the loader")?
@@ -115,7 +115,7 @@ fn live_history_prior_and_pruned_copies_use_original_phase_before_sql_writes() -
         let mut load = request();
         load.capture.history_limit = 1;
         let previous = db.transaction(|tx| {
-            load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &ledger)?.require_current()
+            prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &ledger)?.require_current()
         })?;
         let mut coverage = previous.resident.coverage().clone();
         drop(previous);
@@ -235,7 +235,7 @@ fn wake_parent_and_input_root_copies_use_original_phase_before_alias_write() -> 
     let mut load = request();
     load.capture.history_limit = 0;
     let previous = db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope(), &load, &ledger)?.require_current()
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &ledger)?.require_current()
     })?;
     let wakes = previous.resident.coverage().pending_wakes.clone();
     let coverage = previous.resident.coverage().clone();

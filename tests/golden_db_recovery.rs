@@ -142,8 +142,7 @@ fn upgrade_backup_files(state_dir: &Path) -> Vec<PathBuf> {
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
-                    name.starts_with("runtime.sqlite.schema-upgrade.")
-                        && name.ends_with(".bak")
+                    name.starts_with("runtime.sqlite.schema-upgrade.") && name.ends_with(".bak")
                 })
         })
         .collect();
@@ -308,7 +307,8 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 case.file
             );
             let backup_integrity: String =
-                open_readonly(&backups[0])?.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+                open_readonly(&backups[0])?
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
             assert_eq!(
                 backup_integrity, "ok",
                 "{}: pre-upgrade backup integrity",

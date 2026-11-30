@@ -125,7 +125,7 @@ fn true_v81_unbound_stopped_cleanup_keeps_fixed_anchor_and_adopts_only_acknowled
         assert!(crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(tx,&identity(),at()+chrono::Duration::seconds(2))?);
         upsert_agent_identity_tx(tx,&identity())?;
         let mut load=request();load.capture.required_keys=BTreeSet::from([SchedulingKey::new(SchedulingFamily::Timer,"startup-original"),SchedulingKey::wake("startup-original","startup-wake")]);
-        let current=load_scheduling_domain_snapshot_tx(tx,&scope(),&load,&budget)?.require_current()?;
+        let current=prepare_scheduling_domain_snapshot_tx(tx,&scope(),&load,&budget)?.require_current()?;
         let capture=current.resident.capture(&load.capture)?;
         assert!(matches!(&capture.lookup(&SchedulingKey::new(SchedulingFamily::Timer,"startup-original"))?.unwrap().fact,CanonicalSchedulingFact::Timer(t) if t.status==TimerStatus::Cancelled));
         assert!(matches!(&capture.lookup(&SchedulingKey::wake("startup-original","startup-wake"))?.unwrap().fact,CanonicalSchedulingFact::TimerWake(w) if w.status==SchedulingWakeStatus::Cancelled && w.fire_count==2));
@@ -133,7 +133,7 @@ fn true_v81_unbound_stopped_cleanup_keeps_fixed_anchor_and_adopts_only_acknowled
         // active row must then block complete live preparation, never be adopted.
         repositories::upsert_timer_tx(tx,&timer("late-unqualified",TimerStatus::Active))?;
         load.capture.required_keys.insert(SchedulingKey::new(SchedulingFamily::Timer,"late-unqualified"));
-        assert!(load_scheduling_domain_snapshot_tx(tx,&scope(),&load,&budget).is_err());
+        assert!(prepare_scheduling_domain_snapshot_tx(tx,&scope(),&load,&budget).is_err());
         Ok(())
     })?;
     assert_eq!(budget.report()?.observed_bytes, 0);
@@ -145,7 +145,7 @@ fn current_stopped_cancellation_has_actual_sparse_revision_and_whole_transaction
     let (_home, db) = fixture(true)?;
     let budget = ledger()?;
     db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?
             .require_current()?;
         Ok(())
     })?;

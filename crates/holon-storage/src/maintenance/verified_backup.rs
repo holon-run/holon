@@ -66,7 +66,7 @@ pub fn create_verified_backup(
 /// order is chronological order and stays deterministic under test.
 pub fn prune_verified_backups(db_path: &Path, label: &str, keep: usize) -> Vec<PathBuf> {
     let Some(directory) = db_path.parent() else {
-         return Vec::new();
+        return Vec::new();
     };
     let Some(file_name) = db_path.file_name().and_then(|name| name.to_str()) else {
         return Vec::new();

@@ -143,7 +143,14 @@ fn prepare<'tx, 'conn>(
     let current = loader::current(tx, scope, &mut material)?;
     let revision = current.as_ref().map_or(1, |c| c.revision);
     let mut before = BTreeMap::new();
-    observe_keys(tx, scope, keys, original_recovery, &mut material, &mut before)?;
+    observe_keys(
+        tx,
+        scope,
+        keys,
+        original_recovery,
+        &mut material,
+        &mut before,
+    )?;
     Ok(SchedulingWriteProof {
         tx,
         scope: scope.clone(),
@@ -341,12 +348,23 @@ fn register_scheduling_writes_inner(
     let material_records = material.records;
     let material_guards = std::mem::take(&mut material.guards);
     drop(material);
+    // The registering transaction authorizes every key its proof observed
+    // alongside its declared actual writes (the retired reserve alias wrote
+    // the same membership proof): loads refuse anything outside this set
+    // (#4708).
+    let mut authorized_keys = actual_keys.clone();
+    for key in proof.before.keys() {
+        authorized_keys.insert(key.clone());
+    }
     let snapshot = loader::load_with_revision(
         tx,
         &proof.scope,
         request,
         &proof.ledger,
         proof.original_recovery,
+        loader::SchedulingLoadMode::Register {
+            keys: &authorized_keys,
+        },
         Some(revision),
         Some((material_bytes, material_records)),
         memory,

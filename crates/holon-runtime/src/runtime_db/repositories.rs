@@ -770,8 +770,7 @@ impl AgentStateRepository<'_> {
                 "cold fixture scope already has State/Scheduling material"
             );
             upsert_agent_state_tx(tx, record)?;
-            load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?
-                .require_current()?;
+            load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?.require_current()?;
             Ok(())
         })
     }

@@ -203,7 +203,7 @@ fn retired_sql_snapshot_keeps_original_phase_until_its_last_holder() -> Result<(
     let weak = Arc::downgrade(&phase.guard()?);
     let snapshot = {
         let _entry = phase.enter();
-        db.transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope, &request(), &ledger))?
+        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request(), &ledger))?
     };
     assert!(matches!(
         &snapshot,

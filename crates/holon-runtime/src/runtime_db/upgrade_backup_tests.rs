@@ -15,9 +15,7 @@ fn upgrade_backups(state_dir: &std::path::Path) -> Vec<String> {
         .expect("runtime db state dir readable")
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| {
-            name.starts_with("runtime.sqlite.schema-upgrade.") && name.ends_with(".bak")
-        })
+        .filter(|name| name.starts_with("runtime.sqlite.schema-upgrade.") && name.ends_with(".bak"))
         .collect();
     names.sort();
     names

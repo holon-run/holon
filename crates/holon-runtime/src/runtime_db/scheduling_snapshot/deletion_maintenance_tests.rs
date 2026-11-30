@@ -10,7 +10,7 @@ use crate::{
 };
 fn prepared(db: &RuntimeDb, budget: &InputEvidenceBudgetLedger) -> Result<()> {
     db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), budget)?
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), budget)?
             .require_current()?;
         Ok(())
     })
@@ -367,7 +367,7 @@ fn fixed_unsealed_existing_deletion_cleanup_preserves_fixed_rights_without_ready
     );
     let budget = ledger()?;
     assert!(matches!(
-        db.transaction(|tx| load_scheduling_domain_snapshot_tx(
+        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(
             tx,
             &scope(),
             &request(),

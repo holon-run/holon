@@ -14,7 +14,7 @@ fn empty_accepted_history_keeps_complete_coverage_and_last_material_holder() -> 
     let request = request();
     let snapshot =
         Arc::new(db.transaction(|tx| {
-            load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
+            prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
         })?);
     let SchedulingBootstrapSnapshot::Current(current) = snapshot.as_ref() else {
         anyhow::bail!("live scope must retain complete empty Scheduling coverage");

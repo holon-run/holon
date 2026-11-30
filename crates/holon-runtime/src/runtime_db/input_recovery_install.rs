@@ -245,12 +245,32 @@ pub(crate) fn validate_original_install_keys_tx(
         );
     }
     for key in &keys.scheduling {
-        let qualified:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4 AND availability='present')",
-            rusqlite::params![scope.agent_id,scope.identity_incarnation,match key.family {
-                crate::runtime::resident_scheduling::SchedulingFamily::Timer=>"timer",
-                crate::runtime::resident_scheduling::SchedulingFamily::TimerWake=>"timer_wake",
-                crate::runtime::resident_scheduling::SchedulingFamily::ExternalTrigger=>"external_trigger",
-            },key.id],|r|r.get(0))?;
+        // #4708: qualification follows the canonical row itself; the
+        // per-record shadow ledger no longer exists to attest it. Like the
+        // neighboring Work/Task checks this proves existence and normalized
+        // scope/ID only, not the live/history window.
+        let (from, id_column, owner, predicate) = match key.family {
+            crate::runtime::resident_scheduling::SchedulingFamily::Timer => {
+                ("timers c", "c.timer_id", "c.agent_id", "TRUE")
+            }
+            crate::runtime::resident_scheduling::SchedulingFamily::TimerWake => (
+                "timer_wakes c JOIN timers t ON t.timer_id=c.timer_id",
+                "json_array(c.timer_id,c.message_id)",
+                "t.agent_id",
+                "TRUE",
+            ),
+            crate::runtime::resident_scheduling::SchedulingFamily::ExternalTrigger => (
+                "external_triggers c",
+                "c.external_trigger_id",
+                "c.target_agent_id",
+                "TRUE",
+            ),
+        };
+        let qualified: bool = tx.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {from} WHERE {id_column}=?1 AND {owner}=?2 AND ({predicate}))"),
+            rusqlite::params![key.id, scope.agent_id],
+            |r| r.get(0),
+        )?;
         ensure!(
             qualified,
             "original Scheduling install target lacks actual qualification ACK"

@@ -144,8 +144,8 @@ impl RuntimeMutation {
         use crate::runtime_db::{
             context_inputs::ContextDurableRead,
             scheduling_snapshot::{
-                prepare_original_scheduling_recovery_snapshot_tx,
-                load_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
+                load_scheduling_domain_snapshot_tx,
+                prepare_original_scheduling_recovery_snapshot_tx, SchedulingDomainLoadRequest,
             },
         };
 

@@ -18,7 +18,7 @@ fn scheduling_state_nodes_exhaust_records_before_typed_corruption_and_write() ->
     let mut small = request();
     small.record_limit = 512;
     let error = db
-        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &small, &budget))
+        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &small, &budget))
         .unwrap_err();
     assert!(
         !matches!(
@@ -41,7 +41,7 @@ fn scheduling_state_nodes_exhaust_records_before_typed_corruption_and_write() ->
     let mut adequate = request();
     adequate.record_limit = 65536;
     let error = db
-        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &adequate, &budget))
+        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &adequate, &budget))
         .unwrap_err();
     assert!(
         error.downcast_ref::<SchedulingSnapshotError>().is_none(),
@@ -56,7 +56,7 @@ fn scheduling_state_node_material_lives_until_snapshot_drop() -> Result<()> {
     let (_home, db) = legacy(true, |_| Ok(()))?;
     let budget = ledger()?;
     let snapshot = db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)
     })?;
     assert!(matches!(snapshot, SchedulingBootstrapSnapshot::Current(_)));
     assert!(budget.report()?.observed_bytes > 0);
@@ -86,7 +86,7 @@ fn scheduling_retired_incarnation_skips_oversized_corrupt_successor_state() -> R
     small.record_limit = 32;
     small.byte_limit = 8192;
     let snapshot =
-        db.transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope(), &small, &budget))?;
+        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &small, &budget))?;
     assert!(matches!(
         snapshot,
         SchedulingBootstrapSnapshot::Retired { .. }

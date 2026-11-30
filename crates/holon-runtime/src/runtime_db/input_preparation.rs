@@ -425,7 +425,7 @@ pub(crate) fn prepare_scheduling_scope_for_read_tx(
     let limits = budget.limits();
     let record_limit = usize::try_from(limits.record_limit)?;
     let byte_limit = usize::try_from(limits.history_per_agent_bytes)?;
-    super::scheduling_snapshot::load_scheduling_with_context_scope_tx(
+    super::scheduling_snapshot::prepare_scheduling_with_context_scope_tx(
         tx,
         scope,
         &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest {
@@ -677,7 +677,11 @@ fn prepare_input_domains_with_task_candidate_tx(
         None
     };
     let scheduling_timer = attribution::INPUT_PREPARE_SCHEDULING.start();
-    let scheduling = super::scheduling_snapshot::load_scheduling_with_context_scope_tx(
+    let scheduling = (if prepare {
+        super::scheduling_snapshot::prepare_scheduling_with_context_scope_tx
+    } else {
+        super::scheduling_snapshot::load_scheduling_with_context_scope_tx
+    })(
         tx,
         scope,
         &scheduling_request.request,

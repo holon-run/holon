@@ -7,7 +7,7 @@ use crate::{
         evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
         migrations::{apply_migration, ensure_migration_table, MIGRATIONS},
         scheduling_snapshot::{
-            load_scheduling_domain_snapshot_tx,
+            load_scheduling_domain_snapshot_tx, prepare_scheduling_domain_snapshot_tx,
         },
         RuntimeDb,
     },
@@ -72,7 +72,7 @@ fn fixture() -> Result<(
         byte_limit: 16 * 1024 * 1024,
     };
     drop(
-        db.transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?,
+        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?,
     );
     assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok((home, db, scope, state, ledger))
@@ -169,7 +169,7 @@ fn input_owned_selector_and_nested_loader_ignore_legacy_record_hint() -> Result<
         byte_limit: 16 * 1024 * 1024,
     };
     drop(
-        db.transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?,
+        db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?,
     );
     request.record_limit = 1;
     drop(db.transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?);
@@ -355,7 +355,7 @@ fn scheduling_loader_copies_share_context_remainder_and_rollback() -> Result<()>
         byte_limit: 16 * 1024 * 1024,
     };
     let prior = db
-        .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?
+        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))?
         .require_current()?;
     request.capture.required_keys =
         BTreeSet::from([SchedulingKey::new(SchedulingFamily::Timer, "loader-next")]);
@@ -422,7 +422,7 @@ fn scheduling_loader_copies_share_context_remainder_and_rollback() -> Result<()>
             let _entry = phase.enter();
             let error = db
                 .transaction(|tx| {
-                    load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
+                    prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
                 })
                 .err()
                 .context("loader reset the original phase allowance")?;
@@ -444,7 +444,7 @@ fn scheduling_loader_copies_share_context_remainder_and_rollback() -> Result<()>
     {
         let _entry = exact.enter();
         let prepared = db
-            .transaction(|tx| load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))
+            .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))
             .context("independently accounted loader allowance must fit")?
             .require_current()?;
         assert_eq!(
@@ -544,7 +544,7 @@ fn scheduling_loader_worklist_gates_precede_alias_writes() -> Result<()> {
                 let _entry = phase.enter();
                 let error = db
                     .transaction(|tx| {
-                        load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
+                        prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
                     })
                     .err()
                     .context("alias sentinel did not stop loader")?;

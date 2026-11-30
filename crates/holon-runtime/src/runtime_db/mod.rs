@@ -44,10 +44,10 @@ pub mod input_withdrawal;
 mod legacy_scheduler_wire;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 mod migration_data_tests;
-#[cfg(all(test, holon_lib_test_shard = "b"))]
-mod upgrade_backup_tests;
 pub mod migrations;
 pub(crate) mod notifications;
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+mod upgrade_backup_tests;
 pub use notifications::{InboxNotificationList, NotificationRecipient};
 pub mod persistence;
 pub(crate) mod prepared_input_evidence;

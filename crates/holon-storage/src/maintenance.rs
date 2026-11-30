@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::connection::runtime_db_sidecar_file_path;
 
 mod verified_backup;
-pub use verified_backup::{create_verified_backup, prune_verified_backups};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use verified_backup::test_hooks;
+pub use verified_backup::{create_verified_backup, prune_verified_backups};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeDbCompactReport {

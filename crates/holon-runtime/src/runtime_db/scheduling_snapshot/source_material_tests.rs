@@ -86,7 +86,7 @@ fn sql_source_body_outlives_effects_resident_capture_and_last_body_holder() -> R
     let (_home, db) = legacy(true, |_| Ok(()))?;
     let ledger = ledger()?;
     let SchedulingCurrentSnapshot { resident: base, .. } = db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &ledger)?.require_current()
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &ledger)?.require_current()
     })?;
     let source = phase(&ledger)?;
     let weak = Arc::downgrade(&source.guard()?);
@@ -123,7 +123,7 @@ fn sql_source_replacements_keep_each_reused_body_source_without_old_receipt_list
     let (_home, db) = legacy(true, |_| Ok(()))?;
     let ledger = ledger()?;
     let SchedulingCurrentSnapshot { resident: base, .. } = db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &ledger)?.require_current()
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &ledger)?.require_current()
     })?;
     let first_phase = phase(&ledger)?;
     let first_source = Arc::downgrade(&first_phase.guard()?);

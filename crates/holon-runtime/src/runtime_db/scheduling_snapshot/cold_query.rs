@@ -52,6 +52,9 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
             request,
             ledger,
             false,
+            loader::SchedulingLoadMode::Register {
+                keys: &BTreeSet::new(),
+            },
             None,
             Some((material.bytes, material.records)),
             None,

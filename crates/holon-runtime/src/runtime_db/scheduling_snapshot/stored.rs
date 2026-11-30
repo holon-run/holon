@@ -59,6 +59,17 @@ pub(super) struct StoredScheduling {
     source_material: Option<Arc<BudgetViewGuard>>,
 }
 impl StoredScheduling {
+    /// The canonical status alone decides the live window (#4708): no shadow
+    /// or fixed-member gating reclassifies a stored row.
+    pub(super) fn is_live(&self) -> bool {
+        match self.fact.key().family {
+            SchedulingFamily::Timer => {
+                matches!(self.status.as_str(), "active" | "scheduled" | "paused")
+            }
+            SchedulingFamily::TimerWake => self.status == "pending",
+            SchedulingFamily::ExternalTrigger => self.status == "active",
+        }
+    }
     pub(super) fn qualified(
         &self,
         scope: &InputEvidenceScope,

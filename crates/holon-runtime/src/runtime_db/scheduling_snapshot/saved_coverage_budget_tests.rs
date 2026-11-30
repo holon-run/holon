@@ -9,7 +9,7 @@ fn saved_fixture() -> Result<(
     let (home, db) = legacy(true, |_| Ok(()))?;
     let budget = ledger()?;
     let initial = db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
     let coverage = initial.resident.coverage().clone();
     drop(initial);

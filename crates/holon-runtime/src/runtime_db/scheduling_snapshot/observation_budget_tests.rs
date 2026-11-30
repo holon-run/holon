@@ -115,9 +115,8 @@ fn observation_phase_gates_precede_wake_decode_and_parent_validation() -> Result
                     let keys = BTreeSet::from([key.clone()]);
                     let mut before = BTreeMap::new();
                     let mut material = Material::new(&scope, &request, &ledger);
-                    let error =
-                        observe_keys(tx, &scope, &keys, false, &mut material, &mut before)
-                            .unwrap_err();
+                    let error = observe_keys(tx, &scope, &keys, false, &mut material, &mut before)
+                        .unwrap_err();
                     let text = format!("{error:#}");
                     assert!(
                         text.contains(if stage < 2 {

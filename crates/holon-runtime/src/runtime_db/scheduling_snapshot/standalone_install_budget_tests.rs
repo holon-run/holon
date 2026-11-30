@@ -161,7 +161,7 @@ fn standalone_install_source_survives_receipt_owner_capture_and_last_body() -> R
     let scope = scope();
     let request = request();
     let SchedulingCurrentSnapshot { resident: base, .. } = db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?.require_current()
+        prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)?.require_current()
     })?;
     let record = timer("standalone-body", TimerStatus::Active);
     let effects = db.transaction(|tx| {
