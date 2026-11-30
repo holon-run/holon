@@ -416,10 +416,12 @@ fn fixed_running_source_fingerprint_matches_original_input_seed_with_or_without_
             drop(inputs);
             drop(selected);
             drop(current);
-            // Keeping a fixed member ID never accepts a changed raw body.
+            // Under #4707, canonical Message bodies are trusted on read without ProjectionChanged.
             tx.execute("UPDATE messages SET payload_json=replace(payload_json,'original pending Running','changed raw pending Running') WHERE evidence_id=?1", [SOURCE])?;
-            let error = capture_source(tx).err().context("fixed Source accepted changed raw body")?;
-            assert!(matches!(error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(), Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::ProjectionChanged(_))));
+            let refreshed = capture_source(tx)?;
+            assert!(refreshed
+                .lookup(&InputEvidenceKey::new(InputEvidenceFamily::Message, SOURCE))?
+                .is_some());
             Ok(())
         })?;
         assert_eq!(ledger.report()?.observed_bytes, 0);

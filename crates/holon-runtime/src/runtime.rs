@@ -141,6 +141,7 @@ mod task_result_routing;
 mod task_state_reducer;
 pub(crate) use scheduler::apply_message_wake_projection as original_task_message_wake_projection;
 pub(crate) use task_result_routing::AcceptedTaskResultSource;
+pub(crate) use task_state_reducer::TaskTransitionRetryExhausted;
 pub(crate) use task_state_reducer::{
     is_terminal_task_status as original_task_status_is_terminal,
     should_ignore_task_update_ref as original_task_update_is_ignored,

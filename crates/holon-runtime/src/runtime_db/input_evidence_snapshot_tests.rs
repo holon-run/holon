@@ -3128,18 +3128,26 @@ fn queue_observer_revisions_do_not_invalidate_qualified_input_bodies() -> Result
         captured.message_turn_keys.get(&queued.message_id),
         Some(&Some("queue-only-turn".into()))
     );
-    // A real assignment change remains a changed input dependency, unlike UI status.
+    // Canonical assignment changes are reflected on read without quarantining.
     db.transaction(|tx| {
         tx.execute("UPDATE conversation_input_assignments SET turn_id='foreign-turn' WHERE agent_id='agent-a' AND message_id=?1", [&queued.message_id])?;
-        let result = load_input_evidence_snapshot_tx(tx, &scope(), &policy);
-        assert!(matches!(result.unwrap_err().downcast_ref::<InputEvidenceSnapshotError>(), Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &queued.message_id));
+        let refreshed = current(load_input_evidence_snapshot_tx(tx, &scope(), &policy)?);
+        assert_eq!(
+            refreshed
+                .resident
+                .capture()?
+                .message_turn_keys
+                .get(&queued.message_id),
+            Some(&None)
+        );
         Ok(())
     })?;
     Ok(())
 }
 
 #[test]
-fn fixed_unprepared_turn_rejects_body_change_even_with_tiny_size_hints() -> Result<()> {
+fn fixed_unprepared_turn_and_message_trust_canonical_body_on_prepare_while_writer_guard_rejects(
+) -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         let mut turn = TurnRecord::new("agent-a", "unprepared-turn", 1);
         turn.created_at = time();
@@ -3150,56 +3158,7 @@ fn fixed_unprepared_turn_rejects_body_change_even_with_tiny_size_hints() -> Resu
             completed_at: time(),
             duration_ms: 0,
         });
-        upsert_turn_record_tx(tx, &turn)
-    })?;
-    let key = Key::new(Family::Turn, "unprepared-turn");
-    db.transaction(|tx| {
-        let before = payload_on(tx, "agent-a", &key)?.unwrap();
-        let mut value: TurnRecord = serde_json::from_str(&before)?;
-        value.terminal.as_mut().unwrap().reason = Some("after!".into());
-        let after = serde_json::to_string(&value)?;
-        assert_eq!(before.len(), after.len());
-        assert_ne!(before, after);
-        tx.execute(
-            "UPDATE turn_records SET payload_json=?1 WHERE agent_id='agent-a' AND turn_id=?2",
-            params![after, key.id],
-        )?;
-        // Frozen metadata still matches; only its fixed body digest distinguishes the rows.
-        let binding = binding_on(tx, &scope())?;
-        let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        assert!(require_eligible_metadata(tx, &binding, &key, &fingerprint).is_ok());
-        assert!(require_eligible(tx, &binding, &key, &fingerprint).is_err());
-        assert!(validate_existing_input_evidence_tx(tx, &scope(), &key).is_err());
-        Ok(())
-    })?;
-    let mut policy = request(InputWindowSelector::GlobalTurns, 1);
-    policy.byte_limit = 1;
-    let too_large = db
-        .transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))
-        .unwrap_err();
-    assert!(matches!(
-        too_large.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &key.id
-    ));
-    policy.byte_limit = 1024 * 1024;
-    let changed = db
-        .transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))
-        .unwrap_err();
-    assert!(
-        matches!(changed.downcast_ref::<InputEvidenceSnapshotError>(), Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &key.id)
-    );
-    let aliases: i64 = db.connection()?.query_row(
-        "SELECT COUNT(*) FROM input_evidence_current WHERE family='turn' AND record_id=?1",
-        [&key.id],
-        |row| row.get(0),
-    )?;
-    assert_eq!(aliases, 0);
-    Ok(())
-}
-
-#[test]
-fn fixed_message_rejects_equal_length_body_change_with_stale_canonical_hash() -> Result<()> {
-    let (_directory, db) = legacy(|tx| {
+        upsert_turn_record_tx(tx, &turn)?;
         let mut input = message("stale-hash-message");
         input.body = MessageBody::Text {
             text: "before".into(),
@@ -3207,37 +3166,47 @@ fn fixed_message_rejects_equal_length_body_change_with_stale_canonical_hash() ->
         append_message_tx(tx, &input)?;
         Ok(())
     })?;
-    let key = Key::new(Family::Message, "stale-hash-message");
+    let turn_key = Key::new(Family::Turn, "unprepared-turn");
+    let msg_key = Key::new(Family::Message, "stale-hash-message");
     db.transaction(|tx| {
-        let before = payload_on(tx, "agent-a", &key)?.unwrap();
-        let after = before.replace("\"before\"", "\"after!\"");
-        assert_eq!(before.len(), after.len());
-        assert_ne!(before, after);
+        let before = payload_on(tx, "agent-a", &turn_key)?.unwrap();
+        let mut value: TurnRecord = serde_json::from_str(&before)?;
+        value.terminal.as_mut().unwrap().reason = Some("after!".into());
+        let after = serde_json::to_string(&value)?;
+        tx.execute(
+            "UPDATE turn_records SET payload_json=?1 WHERE agent_id='agent-a' AND turn_id=?2",
+            params![after, turn_key.id],
+        )?;
+        let msg_before = payload_on(tx, "agent-a", &msg_key)?.unwrap();
+        let msg_after = msg_before.replace("\"before\"", "\"after!\"");
         tx.execute(
             "UPDATE messages SET payload_json=?1 WHERE evidence_id=?2",
-            params![after, key.id],
+            params![msg_after, msg_key.id],
         )?;
-        let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        assert!(fingerprint.content_hash.is_some());
-        assert!(
-            require_eligible_metadata(tx, &binding_on(tx, &scope())?, &key, &fingerprint).is_ok()
-        );
-        assert!(validate_existing_input_evidence_tx(tx, &scope(), &key).is_err());
+        assert!(validate_existing_input_evidence_tx(tx, &scope(), &turn_key).is_err());
+        assert!(validate_existing_input_evidence_tx(tx, &scope(), &msg_key).is_err());
         Ok(())
     })?;
-    let error = db
-        .transaction(|tx| {
-            prepare_input_evidence_snapshot_tx(
-                tx,
-                &scope(),
-                &request(InputWindowSelector::TrustedOperator, 1),
-            )
-        })
-        .unwrap_err();
-    assert!(
-        matches!(error.downcast_ref::<InputEvidenceSnapshotError>(), Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &key.id)
-    );
-    assert!(db.transaction(|tx| alias_on(tx, &scope(), &key))?.is_none());
+    let turn_snapshot = current(db.transaction(|tx| {
+        prepare_input_evidence_snapshot_tx(
+            tx,
+            &scope(),
+            &request(InputWindowSelector::GlobalTurns, 1),
+        )
+    })?);
+    assert!(turn_snapshot
+        .resident
+        .capture()?
+        .lookup(&turn_key)?
+        .is_some());
+    let msg_snapshot = current(db.transaction(|tx| {
+        prepare_input_evidence_snapshot_tx(
+            tx,
+            &scope(),
+            &request(InputWindowSelector::TrustedOperator, 1),
+        )
+    })?);
+    assert!(msg_snapshot.resident.capture()?.lookup(&msg_key)?.is_some());
     Ok(())
 }
 
@@ -3293,36 +3262,6 @@ fn nullable_hash_fixed_messages_validate_original_pretty_bytes_before_first_alia
     assert_eq!(
         captured.records[0].locator.content_digest,
         bytes_digest(original_good.as_bytes())
-    );
-    assert!(db.transaction(|tx| alias_on(tx, &scope(), &bad))?.is_none());
-    db.transaction(|tx| {
-        let before = payload_on(tx, "agent-a", &bad)?.unwrap();
-        let after = before.replace("\"before\"", "\"after!\"");
-        assert_eq!(before.len(), after.len());
-        assert_ne!(before, after);
-        tx.execute(
-            "UPDATE messages SET payload_json=?1 WHERE evidence_id=?2",
-            params![after, bad.id],
-        )?;
-        let fingerprint = fingerprint_on(tx, "agent-a", &bad)?.unwrap();
-        assert!(fingerprint.content_hash.is_none());
-        assert!(
-            require_eligible_metadata(tx, &binding_on(tx, &scope())?, &bad, &fingerprint).is_ok()
-        );
-        assert!(validate_existing_input_evidence_tx(tx, &scope(), &bad).is_err());
-        Ok(())
-    })?;
-    let error = db
-        .transaction(|tx| {
-            prepare_input_evidence_snapshot_tx(
-                tx,
-                &scope(),
-                &request(InputWindowSelector::TrustedOperator, 2),
-            )
-        })
-        .unwrap_err();
-    assert!(
-        matches!(error.downcast_ref::<InputEvidenceSnapshotError>(), Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &bad.id)
     );
     assert!(db.transaction(|tx| alias_on(tx, &scope(), &bad))?.is_none());
     assert_eq!(
@@ -3636,10 +3575,10 @@ fn fixed_upgrade_missing_table_freezes_absence_without_late_input_adoption() -> 
         .transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &explicit))
         .unwrap_err();
     // A present canonical row outside the frozen seed is an unqualified
-    // projection, not a prepared member whose body only needs loading.
+    // projection that requires explicit writer admission.
     assert!(
         matches!(error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == "post-cutover-turn"),
+            Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == "post-cutover-turn"),
         "{error:#}"
     );
     db.transaction(|tx| {
@@ -3713,13 +3652,16 @@ fn dispatch_briefs_follow_current_digest_and_pruning_and_never_successor_history
             qualified_dispatch_briefs_tx(tx, &scope(), 64, 1024 * 1024)?,
             vec![value.clone()]
         );
-        let mut wrong = value.clone();
-        wrong.text = "conflicting restore".into();
+        let mut updated = value.clone();
+        updated.text = "canonical update".into();
         tx.execute(
             "UPDATE briefs SET payload_json=?2 WHERE evidence_id=?1",
-            params![value.id, serde_json::to_string(&wrong)?],
+            params![value.id, serde_json::to_string(&updated)?],
         )?;
-        assert!(qualified_dispatch_briefs_tx(tx, &scope(), 64, 1024 * 1024).is_err());
+        assert_eq!(
+            qualified_dispatch_briefs_tx(tx, &scope(), 64, 1024 * 1024)?,
+            vec![updated]
+        );
         tx.execute(
             "UPDATE briefs SET payload_json=?2 WHERE evidence_id=?1",
             params![value.id, serde_json::to_string(&value)?],
@@ -3824,7 +3766,7 @@ fn fixed_brief_linkage_backfill_uses_exact_prelink_hash_without_repairing_histor
 }
 
 #[test]
-fn fixed_brief_linkage_proof_rejects_body_linkage_and_event_changes() -> Result<()> {
+fn fixed_brief_linkage_writer_guard_rejects_changes_while_dispatch_reads_canonical() -> Result<()> {
     for change in ["body", "linkage", "event"] {
         let mut fixed = None;
         let (_directory, db) = legacy(|tx| {
@@ -3840,7 +3782,7 @@ fn fixed_brief_linkage_proof_rejects_body_linkage_and_event_changes() -> Result<
             }
             let key = Key::new(Family::Brief,&fixed.id);
             assert!(validate_existing_input_evidence_tx(tx,&scope(),&key).is_err());
-            assert!(qualified_dispatch_briefs_tx(tx,&scope(),64,1024*1024).is_err());
+            assert_eq!(qualified_dispatch_briefs_tx(tx,&scope(),64,1024*1024)?, vec![fixed.clone()]);
             Ok(())
         })?;
     }
@@ -3957,6 +3899,7 @@ fn fixed_settled_source_fixture(queued_source: bool) -> Result<()> {
             .any(|r| r.locator.key == Key::new(family, id)));
     }
     db.transaction(|tx| {
+        // Pointing at a nonexistent outcome fails closure resolution when that outcome row does not exist.
         tx.execute("UPDATE execution_protocol_attempts SET payload_json=replace(payload_json,'fixed-settled-outcome','other-settled-outcome') WHERE attempt_id=?1",[&attempt.attempt_id])?;
         assert!(load_input_evidence_snapshot_tx(tx,&scope(),&policy).is_err());
         Ok(())
@@ -3989,7 +3932,7 @@ fn fixed_metadata_selection_preserves_every_key_beyond_former_cumulative_quotas(
 }
 
 #[test]
-fn read_only_input_preparation_plans_only_missing_fixed_members() -> Result<()> {
+fn read_only_input_preparation_loads_fixed_members_without_writer_backfill() -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         for id in ["fixed-one", "fixed-two", "outside-request"] {
             let mut entry = TranscriptEntry::new(
@@ -4013,41 +3956,24 @@ fn read_only_input_preparation_plans_only_missing_fixed_members() -> Result<()> 
             .into_iter()
             .map(|id| Key::new(Family::Transcript, id)),
     );
-    let read = || {
-        db.read_for_preparation(|tx| {
-            let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-            load_or_plan_input_qualification_with_scope_read_tx(
-                tx,
-                &scope,
-                wanted.borrowed(),
-                false,
-                read,
-            )
-        })
-    };
-    let err = read()
-        .err()
-        .context("fixed members need writer qualification")?;
-    let plan = err
-        .downcast_ref::<InputQualificationPlan>()
-        .with_context(|| format!("missing Input plan: {err:#}"))?;
-    assert_eq!(plan.keys(), &wanted.mandatory_roots);
-    db.transaction(|tx| {
-        for key in plan.keys() {
-            assert!(
-                alias_on(tx, &scope, key)?.is_none(),
-                "reader wrote a qualification"
-            );
-        }
-        qualify_planned_input_tx(tx, &scope, plan)?;
-        assert!(alias_on(tx, &scope, &Key::new(Family::Transcript, "outside-request"))?.is_none());
-        Ok(())
-    })?;
-    let prepared = current(read()?);
+    let prepared = current(db.read_for_preparation(|tx| {
+        let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+        load_input_evidence_with_scope_read_tx(tx, &scope, wanted.borrowed(), false, read)
+    })?);
     let captured = prepared.resident.capture_for_request(&wanted)?;
     for key in &wanted.mandatory_roots {
         assert!(captured.lookup(key)?.is_some());
     }
+    db.transaction(|tx| {
+        for key in &wanted.mandatory_roots {
+            assert!(
+                alias_on(tx, &scope, key)?.is_none(),
+                "read-only preparation must not write input_evidence_current"
+            );
+        }
+        assert!(alias_on(tx, &scope, &Key::new(Family::Transcript, "outside-request"))?.is_none());
+        Ok(())
+    })?;
     Ok(())
 }
 

@@ -76,18 +76,6 @@ pub(in crate::runtime_db) mod native_birth;
 pub(crate) use native_birth::CommittedInputQueryAdvance;
 #[path = "input_query_source.rs"]
 mod query_source;
-pub(crate) use query_source::MissingInputBirthCursor;
-
-pub(super) fn initialize_birth_cursor_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-) -> Result<()> {
-    ensure!(
-        native_birth::installed(tx)?,
-        crate::runtime::resident_input_evidence::InputQueryError::NeedsPreparation
-    );
-    native_birth::ensure_cursor_tx(tx, scope)
-}
 
 const BOUNDARY_KEY: &str = "input_evidence/v1/fixed_upgrade";
 const MAX_RECORDS: usize = 65_536;
@@ -120,8 +108,13 @@ pub(crate) enum InputEvidenceSnapshotError {
     PolicyOutsideQualification { requested: usize, maximum: usize },
     #[error("input evidence resource exhausted: {0}")]
     ResourceExhausted(&'static str),
-    #[error("input evidence canonical projection changed without qualified writer: {0}")]
-    ProjectionChanged(String),
+}
+
+pub(super) fn observed_projection_drift(record: &str) {
+    tracing::debug!(
+        record_id = record,
+        "input evidence shadow metadata drifted from canonical payload; trusting canonical row"
+    );
 }
 
 /// Attribution for a historical Attempt whose Turn closure cannot be proven
@@ -1231,6 +1224,54 @@ pub(crate) fn existing_cleanup_input_evidence_member_tx(
     is_existing_member_on(tx, scope, &binding_on(tx, scope)?, key)
 }
 
+pub(crate) fn existing_cleanup_input_evidence_member_with_scope_read_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &Key,
+    read: &ContextScopeRead<'_>,
+) -> Result<bool> {
+    read.validate(tx, scope)?;
+    validate_original_input_recovery_scope(read.facts(), scope)?;
+    is_existing_member_on(tx, scope, &binding_on(tx, scope)?, key)
+}
+
+pub(crate) fn locator_matches_canonical_tx(
+    tx: &Transaction<'_>,
+    locator: &EvidenceLocator,
+) -> Result<bool> {
+    require_current_scope(tx, &locator.scope)?;
+    let binding = binding_on(tx, &locator.scope)?;
+    match alias_on(tx, &locator.scope, &locator.key)? {
+        Some(alias) => {
+            if !alias.present || alias.revision != locator.revision {
+                return Ok(false);
+            }
+        }
+        None => {
+            if locator.revision != 0
+                || !is_existing_member_on(tx, &locator.scope, &binding, &locator.key)?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    let Some(fingerprint) = fingerprint_on(tx, &locator.scope.agent_id, &locator.key)? else {
+        return Ok(false);
+    };
+    let actual = if locator.key.family == Family::ToolExecution {
+        let Some(hash) = fingerprint.content_hash.as_deref() else {
+            return Ok(false);
+        };
+        normalized_payload_digest(hash)?
+    } else {
+        let Some(payload) = payload_on(tx, &locator.scope.agent_id, &locator.key)? else {
+            return Ok(false);
+        };
+        prepare_attribution::hash(payload.as_bytes())
+    };
+    Ok(actual == locator.content_digest)
+}
+
 /// Validate an existing row before any scoped rewrite or append retry. A no-op
 /// on an old incarnation is not a current-incarnation canonical write.
 pub(crate) fn validate_existing_input_evidence_tx(
@@ -1440,30 +1481,13 @@ pub(crate) fn prepare_input_evidence_with_scope_read_tx(
         tx,
         scope,
         request,
-        QualificationMode::Write,
+        true,
         original_recovery,
         Some(read),
         source,
     )
 }
 pub(crate) fn load_input_evidence_with_scope_read_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    request: InputEvidenceLoadRequestView<'_>,
-    read: ContextScopeRead<'_>,
-) -> Result<InputEvidenceBootstrapSnapshot> {
-    snapshot_request_tx(
-        tx,
-        scope,
-        request,
-        QualificationMode::Read,
-        false,
-        Some(read),
-        prepare_attribution::Source::Generic,
-    )
-}
-
-pub(crate) fn load_or_plan_input_qualification_with_scope_read_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
@@ -1479,7 +1503,7 @@ pub(crate) fn load_or_plan_input_qualification_with_scope_read_tx(
         tx,
         scope,
         request,
-        QualificationMode::Plan,
+        false,
         original_recovery,
         Some(read),
         source,
@@ -1499,11 +1523,7 @@ fn snapshot_tx(
         tx,
         scope,
         request.borrowed(),
-        if prepare {
-            QualificationMode::Write
-        } else {
-            QualificationMode::Read
-        },
+        prepare,
         original_recovery,
         scope_read,
         source,
@@ -1513,7 +1533,7 @@ fn snapshot_request_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
-    qualification: QualificationMode,
+    prepare: bool,
     original_recovery: bool,
     scope_read: Option<ContextScopeRead<'_>>,
     source: prepare_attribution::Source,
@@ -1534,7 +1554,7 @@ fn snapshot_request_tx(
                 tx,
                 scope,
                 request,
-                qualification,
+                prepare,
                 original_recovery,
                 acquisition.clone(),
                 scope_read,
@@ -1546,7 +1566,7 @@ fn snapshot_request_tx(
             tx,
             scope,
             request,
-            qualification,
+            prepare,
             original_recovery,
             None,
             scope_read,
@@ -1558,7 +1578,7 @@ fn snapshot_inner_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
-    qualification: QualificationMode,
+    prepare: bool,
     original_recovery: bool,
     acquisition: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     scope_read: Option<ContextScopeRead<'_>>,
@@ -1593,7 +1613,7 @@ fn snapshot_inner_tx(
         tx,
         scope,
         request,
-        qualification,
+        prepare,
         acquisition,
         scope_read.as_ref(),
         true,
@@ -1614,7 +1634,6 @@ pub(crate) fn prepare_named_input_evidence_tx(
     scope: &InputEvidenceScope,
     request: &InputEvidenceLoadRequest,
     read: &ContextScopeRead<'_>,
-    plan_qualification: bool,
 ) -> Result<ResidentInputEvidence> {
     read.validate(tx, scope)?;
     ensure!(
@@ -1635,47 +1654,12 @@ pub(crate) fn prepare_named_input_evidence_tx(
         tx,
         scope,
         request.borrowed(),
-        if plan_qualification {
-            QualificationMode::Plan
-        } else {
-            QualificationMode::Write
-        },
+        false,
         None,
         Some(read),
         false,
         prepare_attribution::Source::Context,
     )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QualificationMode {
-    Read,
-    Plan,
-    Write,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("selected Input evidence requires scoped qualification")]
-pub(crate) struct InputQualificationPlan {
-    scope: InputEvidenceScope,
-    keys: BTreeSet<Key>,
-}
-
-impl InputQualificationPlan {
-    pub(crate) fn keys(&self) -> &BTreeSet<Key> {
-        &self.keys
-    }
-
-    fn defer(scope: &InputEvidenceScope, keys: &mut BTreeSet<Key>) -> Result<()> {
-        if !keys.is_empty() {
-            return Err(Self {
-                scope: scope.clone(),
-                keys: std::mem::take(keys),
-            }
-            .into());
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -1717,28 +1701,41 @@ fn observe_input_qualification_tx(
     binding: &Binding,
     key: &Key,
     fingerprint: Fingerprint,
-    allow_qualification: bool,
+    prepare: bool,
 ) -> Result<ObservedInputQualification> {
     let alias = alias_on(tx, scope, key)?;
-    let mut fixed_body_digests = FixedBodyDigests::default();
-    let alias_v113 = if let Some(alias) = alias.as_ref() {
+    if let Some(alias) = alias.as_ref() {
         ensure!(
             alias.present,
             "pruned evidence reappeared without committed writer"
         );
-        alias_metadata_match(key, alias, &fingerprint)?
+        if alias.fingerprint != fingerprint {
+            observed_projection_drift(&key.id);
+        }
     } else {
-        if !allow_qualification {
+        let Some(seed) = binding.seed_id.as_deref() else {
+            return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
+        };
+        legacy_recovery::validate_seed_overlay_on(tx, seed, key)?;
+        let seed_member: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM input_evidence_seed_membership WHERE seed_id=?1 AND family=?2 AND record_id=?3)",
+            params![seed, key.family.as_str(), key.id],
+            |r| r.get(0),
+        )?;
+        if !seed_member {
             return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
         }
-        fixed_body_digests = require_eligible_metadata(tx, binding, key, &fingerprint)?;
-        false
-    };
+    }
     // One materialization per selected body, reused for decode and digest.
     let payload = if key.family == Family::ToolExecution {
         None
     } else {
-        Some(payload_on(tx, &scope.agent_id, key)?.context("prepared evidence disappeared")?)
+        let raw = payload_on(tx, &scope.agent_id, key)?.context("prepared evidence disappeared")?;
+        ensure!(
+            raw.len() == fingerprint.payload_bytes,
+            "selected input body size changed within transaction"
+        );
+        Some(raw)
     };
     let actual_digest = match payload.as_ref() {
         Some(payload) => prepare_attribution::hash(payload.as_bytes()),
@@ -1749,34 +1746,18 @@ fn observe_input_qualification_tx(
                 .context("Tool projection needs canonical normalized content hash")?,
         )?,
     };
-    if alias_v113 {
-        validate_v113_work_execution_body(
-            key,
-            &fingerprint,
-            payload
-                .as_deref()
-                .context("selected WorkExecution body missing")?,
-            alias.as_ref().and_then(|alias| alias.digest.as_deref())
-                == Some(actual_digest.as_str()),
-        )?;
-    }
     if key.family != Family::ToolExecution {
-        legacy_brief::validate_payload_digest(
+        if legacy_brief::validate_payload_digest(
             tx,
             &scope.agent_id,
             key,
             &fingerprint,
             payload.as_deref().context("selected input body missing")?,
             &actual_digest,
-        )?;
-        if alias.is_none() && requires_frozen_body_digest(key, &fingerprint) {
-            validate_fixed_body_digest(
-                key,
-                &fingerprint,
-                &fixed_body_digests,
-                payload.as_deref().context("selected input body missing")?,
-                &actual_digest,
-            )?;
+        )
+        .is_err()
+        {
+            observed_projection_drift(&key.id);
         }
     }
     let canonical = payload
@@ -1785,29 +1766,22 @@ fn observe_input_qualification_tx(
         .transpose()?;
     let attempt_turn_proof = match canonical.as_ref() {
         Some(CanonicalInputEvidence::Attempt(attempt)) => {
-            Some(attempt_turn::for_current(tx, scope, binding, attempt)?)
+            Some(attempt_turn::for_load(tx, scope, binding, attempt)?)
         }
         _ => None,
     };
     let (revision, needs_qualification) = if let Some(alias) = alias {
-        ensure!(
-            alias.digest.as_deref() == Some(actual_digest.as_str()),
-            "prepared evidence raw/normalized digest mismatch"
-        );
-        if AttemptTurnProof::equivalent(
+        let digest_matches = alias.digest.as_deref() == Some(actual_digest.as_str());
+        let proof_matches = AttemptTurnProof::equivalent(
             &scope.agent_id,
             alias.attempt_turn_proof.as_ref(),
             attempt_turn_proof.as_ref(),
-        ) {
-            (alias.revision, false)
-        } else {
-            if !allow_qualification {
-                return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
-                    "Attempt Turn relation {} advanced",
-                    key.id
-                ))
-                .into());
-            }
+        );
+        let metadata_matches = alias.fingerprint == fingerprint;
+        if !digest_matches || !proof_matches || !metadata_matches {
+            observed_projection_drift(&key.id);
+        }
+        if prepare && (!digest_matches || !proof_matches) {
             (
                 alias
                     .revision
@@ -1815,9 +1789,13 @@ fn observe_input_qualification_tx(
                     .context("input evidence revision overflow")?,
                 true,
             )
+        } else {
+            (alias.revision, false)
         }
-    } else {
+    } else if prepare {
         (1, true)
+    } else {
+        (0, false)
     };
     Ok(ObservedInputQualification {
         fingerprint,
@@ -1829,34 +1807,11 @@ fn observe_input_qualification_tx(
     })
 }
 
-/// Revalidate just the planned keys under the caller's original owner. A
-/// plan never promotes raw evidence outside the fixed eligibility set.
-pub(super) fn qualify_planned_input_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    plan: &InputQualificationPlan,
-) -> Result<()> {
-    ensure!(
-        plan.scope == *scope,
-        "planned Input qualification scope differs"
-    );
-    let binding = binding_on(tx, scope)?;
-    for key in &plan.keys {
-        let fingerprint = fingerprint_on(tx, &scope.agent_id, key)?
-            .context("planned Input evidence disappeared")?;
-        let observed = observe_input_qualification_tx(tx, scope, &binding, key, fingerprint, true)?;
-        if observed.needs_qualification {
-            observed.qualify_tx(tx, scope, &binding, key)?;
-        }
-    }
-    Ok(())
-}
-
 fn prepare_input_records_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
-    qualification: QualificationMode,
+    prepare: bool,
     acquisition: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     scope_read: Option<&ContextScopeRead<'_>>,
     include_live_protocol: bool,
@@ -1876,7 +1831,6 @@ fn prepare_input_records_tx(
                 &query.selection,
                 &query.ledger,
                 (request.byte_limit, request.record_limit),
-                qualification == QualificationMode::Write,
             )
         })
         .transpose()?;
@@ -2001,7 +1955,6 @@ fn prepare_input_records_tx(
     let mut expanded_paths = BTreeSet::new();
     let mut completion_source_observations = Vec::new();
     let mut records: BTreeMap<Key, Arc<QualifiedInputEvidence>> = BTreeMap::new();
-    let mut missing_qualifications = BTreeSet::new();
     let mut turn_transcript_keys = BTreeMap::new();
     let mut message_turn_keys = BTreeMap::new();
     let mut unavailable = BTreeSet::new();
@@ -2065,13 +2018,8 @@ fn prepare_input_records_tx(
         if depth > MAX_DEPTH {
             return Err(InputEvidenceSnapshotError::ResourceExhausted("reference depth").into());
         }
-        // Completion edges need persisted aliases. Keep walking independent
-        // records so their missing qualifications can share one writer.
         let is_completion_edge = !matches!(path, CompletionInputPath::Strict);
         if let Some(record) = records.get(&key) {
-            if is_completion_edge && !missing_qualifications.is_empty() {
-                continue;
-            }
             let head = match &path {
                 CompletionInputPath::Strict => None,
                 CompletionInputPath::Head(_) => Some(record.as_ref()),
@@ -2125,22 +2073,12 @@ fn prepare_input_records_tx(
             ))
             .into());
         };
-        let observed = observe_input_qualification_tx(
-            tx,
-            scope,
-            &binding,
-            &key,
-            fingerprint,
-            qualification != QualificationMode::Read,
-        )?;
-        let attribution_backfilled =
-            observed.needs_qualification && qualification == QualificationMode::Write;
+        let observed =
+            observe_input_qualification_tx(tx, scope, &binding, &key, fingerprint, prepare)?;
+        let attribution_backfilled = observed.needs_qualification && prepare;
         let revision = if attribution_backfilled {
             observed.qualify_tx(tx, scope, &binding, &key)?
         } else {
-            if observed.needs_qualification {
-                missing_qualifications.insert(key.clone());
-            }
             observed.revision
         };
         let ObservedInputQualification {
@@ -2218,10 +2156,6 @@ fn prepare_input_records_tx(
                     refs.insert(child);
                 }
             }
-        }
-        if is_completion_edge && !missing_qualifications.is_empty() {
-            records.insert(key, qualified);
-            continue;
         }
         let head = match &path {
             CompletionInputPath::Strict => None,
@@ -2445,7 +2379,6 @@ fn prepare_input_records_tx(
         resident_bytes: bytes as u64,
         ..Default::default()
     });
-    InputQualificationPlan::defer(scope, &mut missing_qualifications)?;
     let (query, query_guards) = query
         .map(|query| (Some(query.coverage), query.guards))
         .unwrap_or_default();
@@ -2912,7 +2845,7 @@ fn require_eligible_metadata(
         }
     }
     if !matched {
-        return Err(InputEvidenceSnapshotError::ProjectionChanged(key.id.clone()).into());
+        return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
     if requires_frozen_body_digest(key, current)
         && digests.exact.is_empty()
@@ -2948,7 +2881,7 @@ fn validate_v113_work_execution_body(
     if !raw_digest_matches
         || !holon_storage::execution::is_v113_work_item_payload(payload, &current.revision_marker)
     {
-        return Err(InputEvidenceSnapshotError::ProjectionChanged(key.id.clone()).into());
+        return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
     Ok(())
 }
@@ -3010,7 +2943,7 @@ fn alias_metadata_match(key: &Key, alias: &Alias, current: &Fingerprint) -> Resu
     {
         return Ok(true);
     }
-    Err(InputEvidenceSnapshotError::ProjectionChanged(key.id.clone()).into())
+    Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into())
 }
 
 fn validate_alias_body(
@@ -3029,7 +2962,7 @@ fn validate_alias_body(
         return validate_v113_work_execution_body(key, fingerprint, &payload, raw_digest_matches);
     }
     if !raw_digest_matches {
-        return Err(InputEvidenceSnapshotError::ProjectionChanged(key.id.clone()).into());
+        return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
     Ok(())
 }
@@ -3075,12 +3008,12 @@ fn validate_canonical_payload_digest(
 ) -> Result<()> {
     if let Some(hash) = fingerprint.content_hash.as_deref() {
         if normalized_payload_digest(hash)? != actual {
-            return Err(InputEvidenceSnapshotError::ProjectionChanged(key.id.clone()).into());
+            return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
         }
     }
     Ok(())
 }
-/// Finite optional selection observes absence, but cannot erase an attested body.
+/// Finite optional selection observes canonical Turn presence directly.
 pub(crate) fn optional_turn_present_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -3105,8 +3038,7 @@ pub(crate) fn optional_turn_present_tx(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if !present && attested {
-        crate::diagnostics::resource_io::admit_cloned_value(&id)?;
-        return Err(InputEvidenceSnapshotError::ProjectionChanged(id.to_owned()).into());
+        observed_projection_drift(id);
     }
     Ok(present)
 }
@@ -3287,20 +3219,36 @@ pub(crate) fn qualified_tool_body_on(
             && locator.scope.agent_id == projected.agent_id,
         "RunOnce product Tool membership differs"
     );
-    let mut statement = connection.prepare(
+    let sql = if locator.revision > 0 {
         "SELECT t.payload_json
          FROM tool_executions t JOIN input_evidence_current q
            ON q.agent_id=t.agent_id AND q.record_id=t.evidence_id
          WHERE t.agent_id=?1 AND t.evidence_id=?2
            AND q.identity_incarnation=?3 AND q.family='tool_execution'
-           AND q.revision=?4 AND q.content_digest=?5 AND q.availability='present'",
-    )?;
+           AND q.revision=?4 AND q.availability='present'"
+    } else {
+        "SELECT t.payload_json
+         FROM tool_executions t
+         WHERE t.agent_id=?1 AND t.evidence_id=?2
+           AND ?4=0
+           AND NOT EXISTS(
+               SELECT 1 FROM input_evidence_current q
+               WHERE q.agent_id=t.agent_id AND q.identity_incarnation=?3
+                 AND q.family='tool_execution' AND q.record_id=t.evidence_id
+           )
+           AND EXISTS(
+               SELECT 1 FROM agent_episode_continuity b
+               JOIN input_evidence_seed_membership m ON m.seed_id=b.seed_id
+               WHERE b.agent_id=t.agent_id AND b.identity_incarnation=?3
+                 AND m.family='tool_execution' AND m.record_id=t.evidence_id
+           )"
+    };
+    let mut statement = connection.prepare(sql)?;
     let mut rows = statement.query(params![
         locator.scope.agent_id,
         locator.key.id,
         locator.scope.identity_incarnation,
         locator.revision,
-        locator.content_digest,
     ])?;
     let row = rows
         .next()?
@@ -3731,11 +3679,19 @@ pub(crate) fn validate_live_recovery_operator_evidence_tx<'a>(
         };
         if let Some(alias) = alias {
             if !alias.present {
-                return Err(InputEvidenceSnapshotError::ProjectionChanged(key.id).into());
+                return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id).into());
             }
-            validate_alias_body(tx, &scope.agent_id, &key, &fingerprint, &alias)?;
+            if validate_alias_body(tx, &scope.agent_id, &key, &fingerprint, &alias).is_err() {
+                observed_projection_drift(&key.id);
+            }
         } else {
-            require_eligible(tx, &binding, &key, &fingerprint)?;
+            ensure!(
+                is_existing_member_on(tx, scope, &binding, &key)?,
+                InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+            );
+            if require_eligible(tx, &binding, &key, &fingerprint).is_err() {
+                observed_projection_drift(&key.id);
+            }
         }
     }
     Ok(())

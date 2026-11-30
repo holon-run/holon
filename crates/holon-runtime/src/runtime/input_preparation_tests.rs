@@ -766,7 +766,7 @@ async fn input_birth_cursor_preparation_preserves_qualified_history() -> Result<
                 warm.elapsed().as_micros()
             );
         }
-        assert_eq!(cursor()?, Some(0));
+        assert_eq!(cursor()?, None);
         fixture.db.transaction(|tx| {
             tx.execute_batch("DROP TRIGGER reject_scheduling_rewrite;")?;
             tx.execute(

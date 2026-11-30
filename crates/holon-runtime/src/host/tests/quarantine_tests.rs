@@ -556,3 +556,259 @@ async fn bootstrap_mode_activation_failure_still_aborts_startup_after_bind() {
     drop(listener);
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn offline_canonical_sqlite_edits_without_refreeze_activate_without_quarantine_and_run_followup_turn(
+) {
+    use crate::types::WorkItemPlanStatus;
+
+    let (_home, host) = canonical_test_host();
+    let config = host.config().as_ref().clone();
+    let agent_id = config.default_agent_id.clone();
+
+    let runtime = host.default_runtime().await.unwrap();
+    let mut first_prompt = MessageEnvelope::new(
+        agent_id.clone(),
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: Some("operator-4707".into()),
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "turn before offline sqlite edit".into(),
+        },
+    );
+    first_prompt.id = "msg-4707-turn-1".into();
+    runtime.enqueue(first_prompt).await.unwrap();
+    wait_for_agent_inputs_settled(&runtime).await;
+
+    let work = runtime
+        .create_work_item(
+            "initial work objective".into(),
+            Some(WorkItemPlanStatus::Ready),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let timer = runtime
+        .schedule_timer(3_600_000, None, Some("initial timer instruction".into()))
+        .await
+        .unwrap();
+    let turns = runtime.storage().read_recent_turns(1).unwrap();
+    assert_eq!(turns.len(), 1);
+    let first_turn_id = turns[0].turn_id.clone();
+
+    drop(runtime);
+    host.shutdown().await.unwrap();
+    drop(host);
+
+    // Offline canonical SQLite edits without running any refreeze helper.
+    let db_path = config.runtime_db_path();
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE turn_records
+                     SET payload_json = json_set(payload_json, '$.terminal.reason', 'offline-turn-edit')
+                     WHERE turn_id = ?1",
+                    [&first_turn_id],
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE work_items
+                     SET objective = 'offline-edited-work-objective',
+                         payload_json = json_set(payload_json, '$.objective', 'offline-edited-work-objective')
+                     WHERE work_item_id = ?1",
+                    [&work.id],
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE timers
+                     SET summary = 'offline-edited-timer',
+                         payload_json = json_set(payload_json, '$.instruction', 'offline-edited-timer')
+                     WHERE timer_id = ?1",
+                    [&timer.id],
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+    let incarnation = host.active_agent_identity(&agent_id).unwrap().incarnation;
+    let observation = StartupObservation::with_id("startup_4707_offline_edit".into());
+    host.begin_quarantine_report(&observation).await;
+    host.recover_startup_observed(&observation).await.unwrap();
+    let runtime = host.default_runtime().await.unwrap();
+    host.publish_quarantine_report().await;
+
+    assert!(!host.agent_is_quarantined(&agent_id, incarnation).await);
+    let report = serde_json::to_value(read_quarantine_report(host.config().as_ref())).unwrap();
+    assert!(report["summary"]["current"]["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let built = runtime
+        .preview_prompt(
+            "inspect post-edit context".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap();
+    assert!(!built.context_sections.is_empty());
+    assert_eq!(
+        runtime
+            .latest_work_item(&work.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .objective,
+        "offline-edited-work-objective"
+    );
+    assert_eq!(
+        runtime
+            .latest_timer(&timer.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .instruction
+            .as_deref(),
+        Some("offline-edited-timer")
+    );
+
+    let mut second_prompt = MessageEnvelope::new(
+        agent_id,
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: Some("operator-4707".into()),
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "followup turn after offline sqlite edit".into(),
+        },
+    );
+    second_prompt.id = "msg-4707-turn-2".into();
+    runtime.enqueue(second_prompt).await.unwrap();
+    wait_for_agent_inputs_settled(&runtime).await;
+    assert_eq!(
+        runtime
+            .runtime_db()
+            .queue_entries()
+            .latest("msg-4707-turn-2")
+            .unwrap()
+            .unwrap()
+            .status,
+        QueueEntryStatus::Processed
+    );
+
+    let updated_work = runtime
+        .update_work_item_fields(
+            work.id.clone(),
+            Some("post-restart-work-objective".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_work.objective, "post-restart-work-objective");
+
+    drop(runtime);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_work_and_scheduling_canonical_drift_reloads_and_retries_without_aborting() {
+    use crate::types::WorkItemPlanStatus;
+
+    let (_home, host) = canonical_test_host();
+    let runtime = host.default_runtime().await.unwrap();
+    let work = runtime
+        .create_work_item(
+            "warm work objective".into(),
+            Some(WorkItemPlanStatus::Ready),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let timer = runtime
+        .schedule_timer(3_600_000, None, Some("warm timer instruction".into()))
+        .await
+        .unwrap();
+
+    // Mutate canonical SQLite rows behind the warm resident Work and Scheduling domains
+    // without refreshing `work_domain_records` or `scheduling_domain_records`.
+    runtime
+        .runtime_db()
+        .transaction(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE work_items
+                     SET blocked_by = 'concurrent-canonical-blocker',
+                         payload_json = json_set(payload_json, '$.blocked_by', 'concurrent-canonical-blocker')
+                     WHERE work_item_id = ?1",
+                    [&work.id],
+                )?,
+                1
+            );
+            assert_eq!(
+                tx.execute(
+                    "UPDATE timers
+                     SET summary = 'concurrent-canonical-timer',
+                         payload_json = json_set(payload_json, '$.instruction', 'concurrent-canonical-timer')
+                     WHERE timer_id = ?1",
+                    [&timer.id],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let updated_work = runtime
+        .update_work_item_fields(
+            work.id.clone(),
+            Some("retried-work-objective".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_work.objective, "retried-work-objective");
+    assert_eq!(
+        updated_work.blocked_by.as_deref(),
+        Some("concurrent-canonical-blocker"),
+        "Work reload-and-retry must preserve concurrent canonical fields"
+    );
+
+    let cancelled_timer = runtime.cancel_timer(&timer.id).await.unwrap();
+    assert_eq!(cancelled_timer.status, TimerStatus::Cancelled);
+    assert_eq!(
+        cancelled_timer.content.instruction.as_deref(),
+        Some("concurrent-canonical-timer"),
+        "Scheduling reload-and-retry must preserve concurrent canonical fields"
+    );
+
+    drop(runtime);
+    host.shutdown().await.unwrap();
+}

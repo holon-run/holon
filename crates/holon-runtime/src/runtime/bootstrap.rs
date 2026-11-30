@@ -2553,8 +2553,9 @@ fn stale_execution_binding_on(
     }))
 }
 
-/// Only this constructor boundary can certify a scope-local preparation failure.
-/// A ProjectionChanged anywhere else, including bootstrap_wait, is not eligible.
+/// Synthetic constructor-stage isolation hook retained for host quarantine tests.
+/// Production bootstrap trusts canonical SQLite tables and never isolates agents
+/// for shadow-digest drift (#4707).
 #[derive(Debug, thiserror::Error)]
 #[error("agent-local input preparation could not be completed")]
 pub(crate) struct AgentConstructorQuarantine {
@@ -2580,34 +2581,6 @@ pub(crate) struct AgentLocalMissingStart {
 pub(crate) struct AgentStartupQuarantine {
     pub agent_id: String,
     pub incarnation: u64,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{message}")]
-struct ScopedInputPreparationRejected {
-    message: String,
-}
-
-impl ScopedInputPreparationRejected {
-    fn tag(error: anyhow::Error) -> anyhow::Error {
-        use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
-        if matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-        ) || is_sqlite_busy_snapshot(&error)
-        {
-            let message = error.to_string();
-            error.context(Self { message })
-        } else {
-            error
-        }
-    }
-
-    fn is_rolled_back(error: &anyhow::Error) -> bool {
-        error.is::<Self>()
-            && crate::runtime_db::persistence_certainty(error)
-                == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
-    }
 }
 
 /// `SQLITE_BUSY_SNAPSHOT` (517): a DEFERRED transaction's first write could
@@ -2642,29 +2615,11 @@ fn is_reader_write_rejected(error: &anyhow::Error) -> bool {
     })
 }
 
-/// A read-only preparation snapshot cannot have written anything, so its
-/// scoped rejections are definitely not committed. Mark them so the
-/// rolled-back quarantine gate sees the same certainty the writer channel
-/// would have attached.
-fn mark_scoped_reader_rejection(error: anyhow::Error) -> anyhow::Error {
-    if error.is::<ScopedInputPreparationRejected>() {
-        holon_storage::persistence::mark_persistence_failure(
-            error,
-            crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
-            crate::runtime_db::PersistenceFailurePhase::Callback,
-            None,
-        )
-    } else {
-        error
-    }
-}
-
 /// Load the per-agent derived bootstrap domains with a read-first plan.
 ///
 /// The snapshot prefers the reserved read-only preparation connection, so
 /// steady-state bootstraps take no write-channel turn and hold no SQLite
-/// write lock while reading. When the snapshot needs its conditional write
-/// (membership qualification backfill or the native birth cursor baseline),
+/// write lock while reading. When the snapshot needs its conditional write,
 /// the query-only reader rejects the write and the whole snapshot re-runs
 /// as one DEFERRED transaction on the writer channel: same transaction, same
 /// read view, and the write lock is taken only at the first write statement.
@@ -2683,7 +2638,7 @@ fn load_derived_bootstrap_domains<T>(
             Ok(value) => return Ok(value),
             Err(error) => {
                 if !is_reader_write_rejected(&error) {
-                    return Err(mark_scoped_reader_rejection(error));
+                    return Err(error);
                 }
                 tracing::debug!(
                     agent_id = %agent_id,
@@ -2696,7 +2651,8 @@ fn load_derived_bootstrap_domains<T>(
             Ok(value) => return Ok(value),
             Err(error) => {
                 if !busy_snapshot_retried
-                    && ScopedInputPreparationRejected::is_rolled_back(&error)
+                    && crate::runtime_db::persistence_certainty(&error)
+                        == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
                     && is_sqlite_busy_snapshot(&error)
                 {
                     busy_snapshot_retried = true;
@@ -2832,11 +2788,6 @@ fn prepare_runtime_storage_owned(
         "timer normalization omitted an exact queue change"
     );
     let timer_wake_recovery = normalized.result;
-    let changed_recovery_state = timer_wake_recovery.created_wakes > 0
-        || timer_wake_recovery.reactivated_wakes > 0
-        || timer_wake_recovery.invalidated_wakes > 0
-        || !timer_wake_recovery.dropped_message_ids.is_empty()
-        || !timer_wake_recovery.settled_wait_conditions.is_empty();
     if timer_wake_recovery.retained_wakes > 0
         || timer_wake_recovery.created_wakes > 0
         || timer_wake_recovery.reactivated_wakes > 0
@@ -3042,7 +2993,6 @@ fn prepare_runtime_storage_owned(
         &mut state,
         scheduler_executor::BootstrapRecoveryFacts { queued_messages },
     );
-    let mut execution_root_acknowledged = true;
     if let Some(active) = state.active_workspace_entry.as_ref() {
         let existing = runtime_db
             .execution_root_entries()
@@ -3056,7 +3006,6 @@ fn prepare_runtime_storage_owned(
             existing.and_then(|entry| entry.worktree),
         );
         if let Err(error) = runtime_db.execution_root_entries().upsert(&entry) {
-            execution_root_acknowledged = false;
             tracing::warn!(
                 agent_id = %agent_id,
                 execution_root_id = %entry.execution_root_id,
@@ -3256,8 +3205,7 @@ fn prepare_runtime_storage_owned(
             tx,
             &input_scope,
             &request,
-        )
-        .map_err(ScopedInputPreparationRejected::tag)?
+        )?
         else {
             return Err(anyhow!("bootstrap input evidence scope retired"));
         };
@@ -3286,7 +3234,7 @@ fn prepare_runtime_storage_owned(
             pending,
         ))
     };
-    let derived = load_derived_bootstrap_domains(
+    let (episodes, inputs, work, tasks, scheduling, pending) = load_derived_bootstrap_domains(
         &runtime_db,
         &agent_id,
         crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
@@ -3295,29 +3243,7 @@ fn prepare_runtime_storage_owned(
         )
         .with_agent_id(agent_id.clone()),
         &derived_body,
-    );
-    let (episodes, inputs, work, tasks, scheduling, pending) = match derived {
-        Ok(derived) => derived,
-        Err(error)
-            if !changed_recovery_state
-                // The posture receipt does not cover a separate registry write.
-                && execution_root_acknowledged
-                && ScopedInputPreparationRejected::is_rolled_back(&error)
-                && reservation.is_some() =>
-        {
-            // The derived transaction was rolled back. Reconcile only the
-            // independently acknowledged posture; never publish prepared domains.
-            if let Some(reservation) = reservation.as_deref_mut() {
-                reservation.publish(Arc::new(state.clone()))?;
-            }
-            // Keep the original domain error downcastable for direct callers.
-            return Err(error.context(AgentConstructorQuarantine {
-                agent_id,
-                incarnation: input_scope.identity_incarnation,
-            }));
-        }
-        Err(error) => return Err(error),
-    };
+    )?;
     let (tasks, recovered_tasks) = tasks;
     let recovered_timers =
         scheduling.capture(&super::resident_scheduling::SchedulingCaptureRequest::current())?;
@@ -4756,7 +4682,6 @@ mod view_image_candidate_health_tests {
 #[cfg(test)]
 mod derived_bootstrap_snapshot_tests {
     use super::*;
-    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     fn open_derived_db(temp: &tempfile::TempDir) -> Result<RuntimeDb> {
@@ -4889,15 +4814,15 @@ mod derived_bootstrap_snapshot_tests {
             read_identity_count(tx)?;
             external.execute("INSERT INTO busy_probe(marker) VALUES (1)", [])?;
             external_writes.fetch_add(1, Ordering::SeqCst);
-            tx.execute("INSERT INTO busy_probe(marker) VALUES (2)", [])
-                .map_err(|error| ScopedInputPreparationRejected::tag(error.into()))?;
+            tx.execute("INSERT INTO busy_probe(marker) VALUES (2)", [])?;
             Ok(())
         };
         let error =
             load_derived_bootstrap_domains(&db, "busy-agent", derived_context("busy-agent"), &body)
                 .expect_err("an exhausted bounded retry must surface the rejection");
-        assert!(
-            ScopedInputPreparationRejected::is_rolled_back(&error),
+        assert_eq!(
+            crate::runtime_db::persistence_certainty(&error),
+            Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted),
             "the busy-snapshot rejection must be definitely-not-committed"
         );
         assert!(
@@ -4938,8 +4863,7 @@ mod derived_bootstrap_snapshot_tests {
             if external_writes.fetch_add(1, Ordering::SeqCst) < 3 {
                 external.execute("INSERT INTO busy_probe(marker) VALUES (1)", [])?;
             }
-            tx.execute("INSERT INTO busy_probe(marker) VALUES (2)", [])
-                .map_err(|error| ScopedInputPreparationRejected::tag(error.into()))?;
+            tx.execute("INSERT INTO busy_probe(marker) VALUES (2)", [])?;
             Ok(())
         };
         load_derived_bootstrap_domains(
@@ -4956,45 +4880,6 @@ mod derived_bootstrap_snapshot_tests {
         );
         Ok(())
     }
-
-    /// A scoped consistency rejection observed on the read-only path is
-    /// marked definitely-not-committed, so the quarantine gate in
-    /// `prepare_runtime_storage_owned` keeps its writer-channel semantics.
-    #[test]
-    fn reader_scoped_rejection_is_marked_definitely_not_committed() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let db = open_derived_db(&temp)?;
-        let before = write_admissions(&db);
-        let body = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
-            read_identity_count(tx)?;
-            Err(anyhow!(InputEvidenceSnapshotError::ProjectionChanged(
-                "fixture-projection".into(),
-            )))
-            .map_err(ScopedInputPreparationRejected::tag)
-        };
-        let error = load_derived_bootstrap_domains(
-            &db,
-            "reject-agent",
-            derived_context("reject-agent"),
-            &body,
-        )
-        .expect_err("a scoped consistency rejection must surface");
-        assert!(
-            ScopedInputPreparationRejected::is_rolled_back(&error),
-            "the reader rejection must be marked definitely-not-committed"
-        );
-        assert!(matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(record))
-                if record == "fixture-projection"
-        ));
-        assert_eq!(
-            write_admissions(&db),
-            before,
-            "a reader-path rejection takes no write turn"
-        );
-        Ok(())
-    }
 }
 
 #[cfg(holon_lib_test_shard = "a")]
@@ -5002,40 +4887,6 @@ mod derived_bootstrap_snapshot_tests {
 mod mutation_bootstrap_tests {
     use super::*;
     use crate::{host::RuntimeHost, provider::StubProvider};
-
-    #[test]
-    fn scoped_input_preparation_tag_preserves_domain_error_and_requires_rollback() {
-        use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
-        use crate::runtime_db::{PersistenceCertainty, PersistenceFailurePhase};
-        use holon_storage::persistence::mark_persistence_failure;
-
-        let projection_changed =
-            || InputEvidenceSnapshotError::ProjectionChanged("synthetic-record".into()).into();
-        let tag = ScopedInputPreparationRejected::tag(projection_changed());
-        let mark = |error, certainty| {
-            mark_persistence_failure(error, certainty, PersistenceFailurePhase::Rollback, None)
-        };
-        assert!(!ScopedInputPreparationRejected::is_rolled_back(&tag));
-        let rolled_back = mark(tag, PersistenceCertainty::DefinitelyNotCommitted);
-        assert!(ScopedInputPreparationRejected::is_rolled_back(&rolled_back));
-        assert!(matches!(
-            rolled_back.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(record))
-                if record == "synthetic-record"
-        ));
-        let unscoped = mark(
-            projection_changed(),
-            PersistenceCertainty::DefinitelyNotCommitted,
-        );
-        assert!(!ScopedInputPreparationRejected::is_rolled_back(&unscoped));
-        let indeterminate = mark(
-            ScopedInputPreparationRejected::tag(projection_changed()),
-            PersistenceCertainty::Indeterminate,
-        );
-        assert!(!ScopedInputPreparationRejected::is_rolled_back(
-            &indeterminate
-        ));
-    }
 
     fn build_for_retry(
         host: &RuntimeHost,

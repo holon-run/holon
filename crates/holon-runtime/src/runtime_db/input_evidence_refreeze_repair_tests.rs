@@ -1,7 +1,6 @@
 //! #4699 end-to-end: the work-item source-revision repair re-freezes the
-//! frozen input-evidence proofs in the same transaction, so a repaired
-//! agent re-qualifies after restart instead of failing closed with
-//! `ProjectionChanged` (the post-repair quarantine).
+//! frozen input-evidence proofs in the same transaction, while `#4707`
+//! trusts canonical `WorkExecution` rows on read without quarantining.
 use super::*;
 use crate::domain::execution_protocol::{
     self, ExecutionProtocolState, WorkItemExecutionRecord, WorkItemExecutionState,
@@ -13,13 +12,6 @@ use crate::runtime_db::input_evidence_snapshot::refreeze::{
 use crate::runtime_db::transitions::execution_protocol_repository::persist_state_tx;
 use crate::types::AuditEvent;
 use chrono::Utc;
-
-fn quarantine_error(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    )
-}
 
 /// Bind `agent-a` to a legacy-adopted seed so work_execution qualification
 /// runs the fixed-seed admission path the repair has to keep consistent.
@@ -233,14 +225,15 @@ fn repair_leaves_mismatched_frozen_proofs_fail_closed_after_restart() -> Result<
         Ok(proof)
     })?;
 
-    // Pre-repair the record already fails closed: the frozen digest never
-    // matched the stored payload.
+    // Pre-repair, read-side qualification trusts canonical bytes even when the
+    // frozen proof digest differs.
     db.transaction(|tx| {
         let binding = binding_on(tx, &scope)?;
         let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        let error = observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)
-            .expect_err("stale frozen proof must fail closed");
-        assert!(quarantine_error(&error), "unexpected error: {error:#}");
+        let payload = payload_on(tx, "agent-a", &key)?.unwrap();
+        let observed =
+            observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
+        assert_eq!(observed.digest, bytes_digest(payload.as_bytes()));
         Ok(())
     })?;
 
@@ -252,8 +245,8 @@ fn repair_leaves_mismatched_frozen_proofs_fail_closed_after_restart() -> Result<
     assert_eq!(counts.eligibility.candidates, 1);
     assert_eq!(counts.eligibility.refreshed, 0);
 
-    // After restart the mismatched proof is untouched and the record still
-    // fails closed: no blind refresh, the operator keeps the evidence.
+    // After restart the mismatched proof stays untouched (no blind refresh in
+    // refreeze), while read qualification trusts the canonical WorkExecution body.
     drop(db);
     let reopened = RuntimeDb::open_and_migrate(&path, &lock)?;
     reopened.transaction(|tx| {
@@ -266,9 +259,10 @@ fn repair_leaves_mismatched_frozen_proofs_fail_closed_after_restart() -> Result<
         assert_eq!(stored, stale_proof);
         let binding = binding_on(tx, &scope)?;
         let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        let error = observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)
-            .expect_err("mismatched frozen proof must stay fail-closed");
-        assert!(quarantine_error(&error), "unexpected error: {error:#}");
+        let payload = payload_on(tx, "agent-a", &key)?.unwrap();
+        let observed =
+            observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
+        assert_eq!(observed.digest, bytes_digest(payload.as_bytes()));
         Ok(())
     })?;
     Ok(())

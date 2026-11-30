@@ -393,9 +393,20 @@ fn same_millis_canonical_change_advances_locator_and_raw_backwrite_is_rejected()
     assert_ne!(actual.locator.content_digest, old.content_digest);
     assert_eq!(value.updated_at, at());
     db.transaction(|tx| {
-        // A restore outside the owner/writer protocol must be detected, not adopted.
-        tx.execute("UPDATE tasks SET summary='foreign restore',payload_json=json_set(payload_json,'$.summary','foreign restore') WHERE task_id=?1",[&value.id])?;
-        assert!(prepare_task_domain_snapshot_tx(tx,&scope(),&request()).is_err());
+        // Unrefreshed writer preparation still detects canonical drift before domain reload.
+        tx.execute(
+            "UPDATE tasks SET summary='foreign restore',payload_json=json_set(payload_json,'$.summary','foreign restore') WHERE task_id=?1",
+            [&value.id],
+        )?;
+        assert!(
+            prepare_task_write_tx(
+                tx,
+                &scope(),
+                &BTreeSet::from([TaskKey::new(TaskFamily::Task, &value.id)]),
+            )
+            .is_err()
+        );
+        prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
         Ok(())
     })
 }
@@ -531,15 +542,8 @@ fn fixed_unmaterialized_task_projection_is_frozen_at_original_upgrade() -> Resul
             &actual
         )
         .is_err());
-        assert!(prepare_task_domain_snapshot_tx(tx, &scope(), &request()).is_err());
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM task_domain_records WHERE record_id='fixed-task'",
-                [],
-                |r| r.get::<_, usize>(0)
-            )?,
-            0
-        );
+        assert!(prepare_task_write_tx(tx, &scope(), &BTreeSet::from([key])).is_err());
+        prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
         Ok(())
     })
 }

@@ -24,12 +24,16 @@ pub(super) struct TaskTransitionSnapshotPause {
 }
 
 #[derive(Debug)]
-pub(super) struct TaskTransitionRetryExhausted {
+pub(crate) struct TaskTransitionRetryExhausted {
     source: anyhow::Error,
 }
 impl TaskTransitionRetryExhausted {
-    pub(super) fn new(source: anyhow::Error) -> Self {
+    pub(crate) fn new(source: anyhow::Error) -> Self {
         Self { source }
+    }
+
+    pub(crate) fn inner(&self) -> &anyhow::Error {
+        &self.source
     }
 }
 
@@ -293,7 +297,7 @@ impl RuntimeHandle {
     ) -> Result<TaskRecord> {
         for attempt in 0..TASK_TRANSITION_MAX_ATTEMPTS {
             match self
-                .apply_task_transition_attempt(&transition, emit_event)
+                .apply_task_transition_attempt(&transition, emit_event, attempt > 0)
                 .await
             {
                 Ok(record) => return Ok(record),
@@ -324,6 +328,7 @@ impl RuntimeHandle {
         &self,
         transition: &TaskTransition<'_>,
         emit_event: bool,
+        force_reload: bool,
     ) -> Result<TaskRecord> {
         let task = transition.task;
         if let Some(source) = &transition.original_child_diagnostic {
@@ -355,7 +360,11 @@ impl RuntimeHandle {
             )]),
         };
         let mutation = agent_guard.as_mut().expect("prepared mutation");
-        mutation.prepare_owner_task_request(&request).await?;
+        if force_reload {
+            mutation.reload_owner_task_request(&request).await?;
+        } else {
+            mutation.prepare_owner_task_request(&request).await?;
+        }
         let task_read = mutation.capture_task_read(&request)?;
         let latest_task = super::task_reads::task_record(&task_read.tasks, &task.id)?.cloned();
         if transition.admit_result_message
@@ -1013,32 +1022,8 @@ impl RuntimeHandle {
     }
 
     pub(super) async fn reduce_task_status_message(&self, task: TaskRecord) -> Result<()> {
-        use crate::{
-            runtime_db::task_snapshot::TaskSnapshotError,
-            runtime_error::{RuntimeError, RuntimeErrorDomain},
-        };
-
         self.persist_task_transition(&task, "task_status_updated")
             .await
-            .map_err(|error| {
-                if matches!(
-                    error.downcast_ref::<TaskSnapshotError>(),
-                    Some(TaskSnapshotError::CanonicalChanged(_))
-                ) {
-                    error.context(
-                        RuntimeError::new(
-                            RuntimeErrorDomain::Task,
-                            "task_status_canonical_mismatch",
-                            "TaskStatus settlement found a canonical Task qualification mismatch",
-                        )
-                        .with_recovery_hint(
-                            "Inspect the persisted Task and its original qualification before recovery",
-                        ),
-                    )
-                } else {
-                    error
-                }
-            })
     }
 
     #[cfg(test)]
@@ -1304,7 +1289,24 @@ impl RuntimeHandle {
 }
 
 fn task_transition_error_is_retryable_conflict(error: &anyhow::Error) -> bool {
-    crate::runtime_db::retryable_state_transition_conflict(error).is_some()
+    if crate::runtime_db::retryable_state_transition_conflict(error).is_some() {
+        return true;
+    }
+    if crate::runtime_db::persistence_certainty(error)
+        != Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
+    {
+        return false;
+    }
+    matches!(
+        error
+            .chain()
+            .find_map(|source| source
+                .downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>()),
+        Some(
+            crate::runtime_db::task_snapshot::TaskSnapshotError::CanonicalChanged(_)
+                | crate::runtime_db::task_snapshot::TaskSnapshotError::RevisionMismatch { .. }
+        )
+    )
 }
 
 fn should_emit_task_result_brief(task: &TaskRecord) -> bool {

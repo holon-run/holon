@@ -1,18 +1,10 @@
 //! #4675 Part 1 end-to-end: terminalizing a Turn re-freezes the frozen
-//! input-evidence proofs in the same settlement transaction, so the finished
-//! turn still qualifies after restart instead of failing closed with
-//! `ProjectionChanged` (the writer-side gap this suite pins).
+//! input-evidence proofs in the same settlement transaction, while `#4707`
+//! trusts canonical `turn_records` on read without quarantining on shadow drift.
 use super::*;
 use chrono::Utc;
 use holon_domain::{TurnRecord, TurnTerminalKind, TurnTerminalSummary};
 use rusqlite::OptionalExtension;
-
-fn quarantine_error(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    )
-}
 
 /// Bind `agent-a` to a legacy-adopted seed so Turn qualification runs the
 /// fixed-seed admission path terminalization has to keep consistent.
@@ -327,11 +319,12 @@ fn startup_recovery_interrupt_terminalize_refreezes_the_same_way() -> Result<()>
     Ok(())
 }
 
-/// Negative posture: a terminalization that also rewrites other payload
-/// fields, a drifted fingerprint metadata block, and a direct terminal
-/// removal all stay fail-closed — the hook never legalizes them.
+/// Negative posture for the refreeze hook: a terminalization that also rewrites
+/// other payload fields, a drifted fingerprint metadata block, and a direct
+/// terminal removal leave frozen proofs untouched, while `#4707` read-side
+/// qualification trusts canonical `turn_records` without quarantining.
 #[test]
-fn terminalize_leaves_unverifiable_drift_fail_closed() -> Result<()> {
+fn terminalize_leaves_unverifiable_drift_untouched_while_reads_trust_canonical() -> Result<()> {
     // (a) The terminal write smuggles an unrelated payload change, so
     // stripping `$.terminal` no longer reproduces the frozen bytes.
     {
@@ -352,18 +345,15 @@ fn terminalize_leaves_unverifiable_drift_fail_closed() -> Result<()> {
         db.transaction(|tx| upsert_turn_record_tx(tx, &record))?;
         // Nothing advanced: the proofs still describe the frozen body.
         assert_eq!(turn_evidence_snapshot(&db, turn_id)?, before);
-        let error = db
-            .transaction(|tx| {
-                let binding = binding_on(tx, &scope)?;
-                let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)
-                    .map(|_| ())
-            })
-            .unwrap_err();
-        assert!(
-            quarantine_error(&error),
-            "smuggled non-terminal rewrite must stay fail-closed, got {error:?}"
-        );
+        let canonical_digest = current_payload_digest(&db, turn_id)?;
+        db.transaction(|tx| {
+            let binding = binding_on(tx, &scope)?;
+            let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
+            let observed =
+                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
+            assert_eq!(observed.digest, canonical_digest);
+            Ok(())
+        })?;
     }
     // (b) The frozen fingerprint metadata itself drifted (turn_index
     // tampered), so the byte-verified predicate cannot match.
@@ -393,21 +383,18 @@ fn terminalize_leaves_unverifiable_drift_fail_closed() -> Result<()> {
         record.terminal = Some(terminal(TurnTerminalKind::Completed));
         db.transaction(|tx| upsert_turn_record_tx(tx, &record))?;
         assert_eq!(turn_evidence_snapshot(&db, turn_id)?, before);
-        let error = db
-            .transaction(|tx| {
-                let binding = binding_on(tx, &scope)?;
-                let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)
-                    .map(|_| ())
-            })
-            .unwrap_err();
-        assert!(
-            quarantine_error(&error),
-            "drifted fingerprint metadata must stay fail-closed, got {error:?}"
-        );
+        let canonical_digest = current_payload_digest(&db, turn_id)?;
+        db.transaction(|tx| {
+            let binding = binding_on(tx, &scope)?;
+            let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
+            let observed =
+                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
+            assert_eq!(observed.digest, canonical_digest);
+            Ok(())
+        })?;
     }
-    // (c) Removing the terminal key from the stored body (an illegal
-    // rollback) leaves drift the terminalization hook never repairs.
+    // (c) Removing the terminal key from the stored body leaves drift the
+    // terminalization hook never repairs, while read qualification follows canonical bytes.
     {
         let directory = tempfile::tempdir()?;
         let db = RuntimeDb::open_and_migrate(
@@ -423,6 +410,7 @@ fn terminalize_leaves_unverifiable_drift_fail_closed() -> Result<()> {
         record.terminal = Some(terminal(TurnTerminalKind::Completed));
         db.transaction(|tx| upsert_turn_record_tx(tx, &record))?;
         assert_refrozen_to_current_body(&db, turn_id)?;
+        let before = turn_evidence_snapshot(&db, turn_id)?;
         db.transaction(|tx| {
             tx.execute(
                 "UPDATE turn_records
@@ -433,18 +421,16 @@ fn terminalize_leaves_unverifiable_drift_fail_closed() -> Result<()> {
             )?;
             Ok(())
         })?;
-        let error = db
-            .transaction(|tx| {
-                let binding = binding_on(tx, &scope)?;
-                let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)
-                    .map(|_| ())
-            })
-            .unwrap_err();
-        assert!(
-            quarantine_error(&error),
-            "terminal removal must stay fail-closed, got {error:?}"
-        );
+        assert_eq!(turn_evidence_snapshot(&db, turn_id)?, before);
+        let canonical_digest = current_payload_digest(&db, turn_id)?;
+        db.transaction(|tx| {
+            let binding = binding_on(tx, &scope)?;
+            let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
+            let observed =
+                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
+            assert_eq!(observed.digest, canonical_digest);
+            Ok(())
+        })?;
     }
     Ok(())
 }

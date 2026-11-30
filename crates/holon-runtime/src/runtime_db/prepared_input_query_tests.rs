@@ -316,18 +316,18 @@ fn prepared_birth_query_loads_on_a_query_only_reader_without_initializing_missin
         )?;
         Ok(())
     })?;
-    let error =
-        f.db.read_for_preparation(|tx| {
-            crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
-                tx, &f.scope, &request,
-            )
-        })
-        .err()
-        .context("pure query load must refuse missing birth metadata")?;
-    assert!(matches!(
-        error.downcast_ref::<crate::runtime::resident_input_evidence::InputQueryError>(),
-        Some(crate::runtime::resident_input_evidence::InputQueryError::NeedsPreparation)
-    ));
+    let read_without_cursor = f.db.read_for_preparation(|tx| {
+        crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
+            tx, &f.scope, &request,
+        )
+    })?;
+    let InputEvidenceBootstrapSnapshot::Current(read_without_cursor) = read_without_cursor else {
+        anyhow::bail!("expected qualified current input without cursor row")
+    };
+    assert_eq!(
+        read_without_cursor.resident.query_coverage()?.birth_cursor,
+        0
+    );
     let remaining: usize = f.db.read_for_preparation(|tx| {
         Ok(tx.query_row(
             "SELECT COUNT(*) FROM input_query_birth_cursors WHERE agent_id=?1",

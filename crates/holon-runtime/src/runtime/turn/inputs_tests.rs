@@ -182,9 +182,6 @@ async fn qualified_terminal_refuses_raw_and_changed_members_without_partial_publ
         Ok(())
     })?;
     runtime.persist_tool_execution_evidence(&raw).await?;
-    let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let token = root.token;
-    drop(root);
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
             "UPDATE tool_executions SET payload_json=json_set(payload_json,'$.summary','changed outside writer')
@@ -192,25 +189,13 @@ async fn qualified_terminal_refuses_raw_and_changed_members_without_partial_publ
         )?;
         Ok(())
     })?;
-    let error = runtime
-        .prepare_turn_record_read(&terminal.turn_id)
-        .await
-        .err()
-        .context("changed Tool was accepted")?;
-    assert!(matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    ));
-    assert_eq!(
-        runtime.inner.mutation_owner.capture()?.unwrap().token,
-        token
-    );
+    let refreshed = runtime.prepare_turn_record_read(&terminal.turn_id).await?;
+    assert!(refreshed.members.tools.contains(&raw.id));
     Ok(())
 }
 
 #[tokio::test]
-async fn finite_terminal_read_rejects_unacknowledged_turn_deletion() -> Result<()> {
-    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
+async fn finite_terminal_read_treats_deleted_turn_as_absent_member() -> Result<()> {
     let (runtime, _home, terminal) = started().await?;
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
@@ -219,22 +204,14 @@ async fn finite_terminal_read_rejects_unacknowledged_turn_deletion() -> Result<(
         )?;
         Ok(())
     })?;
-    let error = runtime
-        .prepare_turn_record_read(&terminal.turn_id)
-        .await
-        .err()
-        .context("raw deletion became an optional empty Turn")?;
-    assert!(matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    ));
+    let prepared = runtime.prepare_turn_record_read(&terminal.turn_id).await?;
+    assert!(prepared.members.absent_turns.contains(&terminal.turn_id));
     Ok(())
 }
 
 #[tokio::test]
-async fn retired_destructive_fence_rewrite_fails_turn_reads_until_repair() -> Result<()> {
-    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
-
+async fn retired_destructive_fence_rewrite_reads_canonical_turn_and_v123_repairs_proofs(
+) -> Result<()> {
     fn payload_digest(payload: &str) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(payload.as_bytes()))
@@ -333,17 +310,10 @@ async fn retired_destructive_fence_rewrite_fails_turn_reads_until_repair() -> Re
         Ok(())
     })?;
 
-    // The unfixed chain leaves the frozen fingerprint drifted, so turn input
-    // preparation fails closed exactly like production.
-    let error = runtime
-        .prepare_turn_record_read(&turn_id)
-        .await
-        .err()
-        .context("drifted Turn input was accepted")?;
-    assert!(matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    ));
+    // Under #4707, turn input preparation trusts canonical turn_records even
+    // before v123 refreshes the SQL shadow fingerprints.
+    let pre_repair = runtime.prepare_turn_record_read(&turn_id).await?;
+    assert!(pre_repair.members.turns.contains(&turn_id));
 
     // Re-run the real v123 repair migration against the drifted rows.
     let migration = holon_storage::migrations::MIGRATIONS

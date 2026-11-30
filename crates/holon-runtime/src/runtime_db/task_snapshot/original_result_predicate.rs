@@ -145,6 +145,7 @@ pub(crate) fn prepare_original_result_predicate_tx<'tx, 'connection>(
             None,
             request,
             &mut material,
+            false,
         )?;
         let task_bytes = qualified_task
             .as_ref()

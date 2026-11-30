@@ -438,6 +438,40 @@ pub(super) fn for_current(
     Ok(observed)
 }
 
+pub(super) fn for_load(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    binding: &Binding,
+    attempt: &ExecutionAttempt,
+) -> Result<AttemptTurnProof> {
+    let prior = match fixed_proof_on(tx, scope, binding, attempt) {
+        Ok(prior) => prior,
+        Err(_) => {
+            observed_projection_drift(&attempt.attempt_id);
+            None
+        }
+    };
+    let observed = match observe(tx, Some(scope), attempt, prior.as_ref()) {
+        Ok(proof) => proof,
+        Err(_) if prior.is_some() => {
+            observed_projection_drift(&attempt.attempt_id);
+            observe(tx, Some(scope), attempt, None)?
+        }
+        Err(error) => return Err(error),
+    };
+    if prior.is_none() && observed.turn_keys.is_empty() {
+        let source = attempt
+            .source_message_id
+            .as_ref()
+            .context("unstarted Attempt has no exact source")?;
+        ensure!(
+            is_existing_member_on(tx, scope, binding, &Key::new(Family::Message, source))?,
+            "unstarted Attempt source is not qualified in this incarnation"
+        );
+    }
+    Ok(observed)
+}
+
 fn fixed_proof_on(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

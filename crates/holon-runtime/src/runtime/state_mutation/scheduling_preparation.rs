@@ -128,6 +128,128 @@ impl RuntimeMutation {
         .await
         .map(|_| ())
     }
+
+    #[inline(never)]
+    pub(in crate::runtime) fn reload_owner_scheduling_request<'a>(
+        &'a mut self,
+        capture: &'a SchedulingCaptureRequest,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.reload_owner_scheduling_request_inner(capture))
+    }
+
+    async fn reload_owner_scheduling_request_inner(
+        &mut self,
+        capture: &SchedulingCaptureRequest,
+    ) -> Result<()> {
+        use crate::runtime_db::{
+            context_inputs::ContextDurableRead,
+            scheduling_snapshot::{
+                prepare_original_scheduling_recovery_snapshot_tx,
+                prepare_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
+            },
+        };
+
+        let root = self.capture_published_root()?;
+        let scope = self.input_evidence_scope();
+        if let Some(scheduling) = &root.scheduling {
+            anyhow::ensure!(
+                scheduling.scope() == &scope,
+                "published Scheduling scope differs"
+            );
+        }
+        let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
+        let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
+            &self.runtime.inner.input_evidence_budget,
+            &scope,
+        )?;
+        let load_request = {
+            let _resource_io = material.enter();
+            crate::diagnostics::resource_io::admit_cloned_value(&capture.required_keys)?;
+            SchedulingDomainLoadRequest {
+                capture: capture.clone(),
+                record_limit,
+                byte_limit,
+            }
+        };
+        let scheduling = material.read(|| {
+            self.runtime.inner.runtime_db.transaction(|tx| {
+                let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
+                anyhow::ensure!(
+                    facts.state.as_deref() == Some(root.state.as_ref())
+                        && facts.control_revision.is_some(),
+                    "Scheduling reload canonical State differs from the published root"
+                );
+                let identity = facts
+                    .identity
+                    .as_ref()
+                    .context("Scheduling reload identity missing")?;
+                anyhow::ensure!(
+                    identity.agent_id == scope.agent_id
+                        && identity.incarnation == scope.identity_incarnation,
+                    "Scheduling reload incarnation differs"
+                );
+                let prepared = if identity.status == crate::types::AgentRegistryStatus::Deleting {
+                    prepare_original_scheduling_recovery_snapshot_tx(
+                        tx,
+                        &scope,
+                        &load_request,
+                        &self.runtime.inner.input_evidence_budget,
+                    )?
+                } else {
+                    prepare_scheduling_domain_snapshot_tx(
+                        tx,
+                        &scope,
+                        &load_request,
+                        &self.runtime.inner.input_evidence_budget,
+                    )?
+                }
+                .require_current()?;
+                anyhow::ensure!(
+                    prepared.facts.identity == facts.identity
+                        && prepared.facts.state == facts.state
+                        && prepared.facts.control_revision == facts.control_revision,
+                    "Scheduling reload domains differ from the same read view"
+                );
+                Ok(prepared.resident)
+            })
+        })?;
+        let current = self.reservations[self.primary_index]
+            .capture_ready_snapshot()?
+            .context("Scheduling reload lost its published root")?;
+        anyhow::ensure!(
+            current.token == root.token
+                && current.state == root.state
+                && current.token.owner_epoch == self.reservations[self.primary_index].owner_epoch(),
+            "Scheduling reload reservation/publication generation differs"
+        );
+        self.scheduling = Some(Arc::new(scheduling));
+        let facts = Arc::new(self.facts(Default::default()));
+        let reservation = &mut self.reservations[self.primary_index];
+        reservation.begin(crate::ids::audit_event_id())?;
+        MutationReservation::committed_all(
+            std::slice::from_mut(reservation),
+            vec![KnownCommit::State {
+                state: facts.state.clone(),
+                episodes: facts.episodes.clone(),
+                input_evidence: facts.input_evidence.clone(),
+                work: facts.work.clone(),
+                tasks: facts.tasks.clone(),
+                scheduling: facts.scheduling.clone(),
+                runtime: Some(facts.clone()),
+            }],
+        )?;
+        self.runtime.install_mutation_facts(&facts).await?;
+        for observation in MutationReservation::publish_all_known(std::slice::from_mut(
+            &mut self.reservations[self.primary_index],
+        ))?
+        .into_iter()
+        .flatten()
+        {
+            trace_publication(observation.token);
+        }
+        self.refresh_baseline()?;
+        Ok(())
+    }
 }
 
 impl RuntimeMutation {

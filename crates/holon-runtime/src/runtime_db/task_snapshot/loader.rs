@@ -1,4 +1,4 @@
-use super::qualification::{eligible_digest, manifests, validate_member};
+use super::qualification::{eligible_digest, manifests, validate_member_for_load};
 use super::*;
 use crate::runtime_db::task_result_settlement::{
     TaskResultSettlementRecord, TaskResultSettlementState,
@@ -433,7 +433,7 @@ fn load_selected_with_scope_material(
         let item = stored_on(tx, &scope.agent_id, &key)?;
         match item {
             Some(item) => {
-                validate_member(tx, scope, seed.as_deref(), &key, &item)?;
+                validate_member_for_load(tx, scope, seed.as_deref(), &key, &item)?;
                 let related_task = if matches!(item.fact, CanonicalTaskFact::ResultSettlement(_)) {
                     let observation = result_relation::observe_result_dependency_tx(
                         tx,
@@ -442,6 +442,7 @@ fn load_selected_with_scope_material(
                         &item,
                         request,
                         material,
+                        true,
                     )?;
                     let related = match &observation.relation {
                         TaskResultDependencyRelation::QualifiedCurrent { task } => {
@@ -638,7 +639,7 @@ fn load_selected_with_scope_material(
     }
     let mut records = Vec::new();
     for (key, item) in &stored {
-        let r = validate_member(tx, scope, seed.as_deref(), key, item)?;
+        let r = validate_member_for_load(tx, scope, seed.as_deref(), key, item)?;
         let content_digest = item.digest();
         let value = Alias {
             revision: r,

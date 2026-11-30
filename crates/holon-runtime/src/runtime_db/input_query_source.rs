@@ -4,10 +4,6 @@ use crate::runtime::resident_input_evidence::{
     InputQueryCoverage, InputQueryError, InputQuerySelection,
 };
 
-#[derive(Debug, thiserror::Error)]
-#[error("Input query birth cursor is missing")]
-pub(crate) struct MissingInputBirthCursor;
-
 pub(super) struct PreparedInputQuery {
     pub coverage: InputQueryCoverage,
     pub guards: Vec<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
@@ -19,7 +15,6 @@ pub(super) fn prepare_tx(
     selection: &InputQuerySelection,
     ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     limits: (usize, usize),
-    prepare: bool,
 ) -> Result<PreparedInputQuery> {
     ensure!(
         native_birth::installed(tx)?,
@@ -32,15 +27,11 @@ pub(super) fn prepare_tx(
     ).optional()?;
     let cursor = match cursor {
         Some(cursor) => cursor,
-        None if prepare => {
-            // This creates only an empty baseline, never historical membership.
-            native_birth::ensure_cursor_tx(tx, scope)?;
-            0
-        }
-        None => {
-            return Err(anyhow::Error::from(InputQueryError::NeedsPreparation)
-                .context(MissingInputBirthCursor))
-        }
+        None => tx.query_row(
+            "SELECT COALESCE(MAX(birth_seq),0) FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2",
+            params![scope.agent_id, scope.identity_incarnation],
+            |row| row.get(0),
+        )?,
     };
     let highest: u64 = tx.query_row(
         "SELECT COALESCE(MAX(birth_seq),0) FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2",

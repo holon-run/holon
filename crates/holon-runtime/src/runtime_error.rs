@@ -194,8 +194,22 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
     }
 
     // Transaction certainty wins over retryable domain errors retained underneath it.
-    if let Some(failure) = error
+    let nested_persistence_failure = error
         .downcast_ref::<PersistenceFailure>()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|source| source.downcast_ref::<PersistenceFailure>())
+        })
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|source| {
+                    source.downcast_ref::<crate::runtime::TaskTransitionRetryExhausted>()
+                })
+                .and_then(|exhausted| exhausted.inner().downcast_ref::<PersistenceFailure>())
+        });
+    if let Some(failure) = nested_persistence_failure
         .filter(|failure| failure.certainty() == PersistenceCertainty::Indeterminate)
     {
         let phase = failure.phase().as_str();
@@ -472,6 +486,148 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             safe_context: BTreeMap::new(),
             source_chain,
         };
+    }
+
+    let chain_certainty = nested_persistence_failure.map(PersistenceFailure::certainty);
+    let canonical_drift_retryable = chain_certainty != Some(PersistenceCertainty::Indeterminate);
+
+    if let Some(task_error) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>()
+    }) {
+        match task_error {
+            crate::runtime_db::task_snapshot::TaskSnapshotError::CanonicalChanged(key) => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("task_family".into(), format!("{:?}", key.family));
+                safe_context.insert("record_id".into(), key.id.clone());
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Task,
+                    code: "task_canonical_changed".into(),
+                    retryable: canonical_drift_retryable,
+                    operator_message: sanitize_runtime_error_text(&task_error.to_string()),
+                    recovery_hint: Some(
+                        "reload the Task domain from canonical storage and retry".into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            crate::runtime_db::task_snapshot::TaskSnapshotError::RevisionMismatch {
+                expected,
+                actual,
+            } => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("expected_revision".into(), expected.to_string());
+                if let Some(actual) = actual {
+                    safe_context.insert("actual_revision".into(), actual.to_string());
+                }
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Task,
+                    code: "task_revision_mismatch".into(),
+                    retryable: canonical_drift_retryable,
+                    operator_message: sanitize_runtime_error_text(&task_error.to_string()),
+                    recovery_hint: Some(
+                        "reload the Task domain from canonical storage and retry".into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(work_error) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::runtime_db::work_snapshot::WorkSnapshotError>()
+    }) {
+        match work_error {
+            crate::runtime_db::work_snapshot::WorkSnapshotError::CanonicalChanged {
+                key,
+                record,
+                ..
+            } => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("work_family".into(), format!("{:?}", key.family));
+                safe_context.insert("record_id".into(), record.clone());
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Conflict,
+                    code: "work_canonical_changed".into(),
+                    retryable: canonical_drift_retryable,
+                    operator_message: sanitize_runtime_error_text(&work_error.to_string()),
+                    recovery_hint: Some(
+                        "reload the Work domain from canonical storage and retry".into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            crate::runtime_db::work_snapshot::WorkSnapshotError::RevisionMismatch {
+                expected,
+                actual,
+            } => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("expected_revision".into(), expected.to_string());
+                safe_context.insert("actual_revision".into(), actual.to_string());
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Conflict,
+                    code: "work_revision_mismatch".into(),
+                    retryable: canonical_drift_retryable,
+                    operator_message: sanitize_runtime_error_text(&work_error.to_string()),
+                    recovery_hint: Some(
+                        "reload the Work domain from canonical storage and retry".into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(scheduling_error) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError>()
+    }) {
+        match scheduling_error {
+            crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::CanonicalChanged(
+                key,
+            ) => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("scheduling_family".into(), format!("{:?}", key.family));
+                safe_context.insert("record_id".into(), key.id.clone());
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Conflict,
+                    code: "scheduling_canonical_changed".into(),
+                    retryable: canonical_drift_retryable,
+                    operator_message: sanitize_runtime_error_text(&scheduling_error.to_string()),
+                    recovery_hint: Some(
+                        "reload the Scheduling domain from canonical storage and retry".into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::RevisionMismatch {
+                expected,
+                actual,
+            } => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("expected_revision".into(), expected.to_string());
+                if let Some(actual) = actual {
+                    safe_context.insert("actual_revision".into(), actual.to_string());
+                }
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Conflict,
+                    code: "scheduling_revision_mismatch".into(),
+                    retryable: canonical_drift_retryable,
+                    operator_message: sanitize_runtime_error_text(&scheduling_error.to_string()),
+                    recovery_hint: Some(
+                        "reload the Scheduling domain from canonical storage and retry".into(),
+                    ),
+                    safe_context,
+                    source_chain,
+                };
+            }
+            _ => {}
+        }
     }
 
     if let Some(io_error) = error
@@ -1380,5 +1536,107 @@ mod tests {
         assert!(rendered.contains("provider request failed"));
         assert!(!rendered.contains("secret-value"));
         assert!(!rendered.contains("authorization"));
+    }
+
+    #[test]
+    fn canonical_and_revision_mismatch_errors_are_typed_and_retryable_unless_indeterminate() {
+        use crate::runtime::{
+            resident_scheduling::{SchedulingFamily, SchedulingKey},
+            resident_task::{TaskFamily, TaskKey},
+            resident_work::{WorkFamily, WorkKey},
+            TaskTransitionRetryExhausted,
+        };
+        use crate::runtime_db::{
+            scheduling_snapshot::SchedulingSnapshotError, task_snapshot::TaskSnapshotError,
+            work_snapshot::WorkSnapshotError, PersistenceFailurePhase,
+        };
+
+        let task_changed = AnyhowError::new(TaskSnapshotError::CanonicalChanged(TaskKey::new(
+            TaskFamily::Task,
+            "task-4707",
+        )));
+        let descriptor = describe_runtime_error(&task_changed);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Task);
+        assert_eq!(descriptor.code, "task_canonical_changed");
+        assert!(descriptor.retryable);
+        assert_eq!(descriptor.safe_context["record_id"], "task-4707");
+
+        let task_rev = AnyhowError::new(TaskSnapshotError::RevisionMismatch {
+            expected: 2,
+            actual: Some(3),
+        });
+        let descriptor = describe_runtime_error(&task_rev);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Task);
+        assert_eq!(descriptor.code, "task_revision_mismatch");
+        assert!(descriptor.retryable);
+
+        let exhausted = AnyhowError::new(TaskTransitionRetryExhausted::new(AnyhowError::new(
+            TaskSnapshotError::CanonicalChanged(TaskKey::new(TaskFamily::Task, "task-exhausted")),
+        )));
+        let descriptor = describe_runtime_error(&exhausted);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Task);
+        assert_eq!(descriptor.code, "task_canonical_changed");
+        assert!(descriptor.retryable);
+
+        let work_changed = AnyhowError::new(WorkSnapshotError::CanonicalChanged {
+            key: WorkKey::new(WorkFamily::Work, "work-4707"),
+            record: "work-4707".into(),
+            seed: None,
+            expected: "old".into(),
+            actual: "new".into(),
+        });
+        let descriptor = describe_runtime_error(&work_changed);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Conflict);
+        assert_eq!(descriptor.code, "work_canonical_changed");
+        assert!(descriptor.retryable);
+        assert_eq!(descriptor.safe_context["record_id"], "work-4707");
+
+        let work_rev = AnyhowError::new(WorkSnapshotError::RevisionMismatch {
+            expected: 4,
+            actual: 5,
+        });
+        let descriptor = describe_runtime_error(&work_rev);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Conflict);
+        assert_eq!(descriptor.code, "work_revision_mismatch");
+        assert!(descriptor.retryable);
+
+        let sched_changed = AnyhowError::new(SchedulingSnapshotError::CanonicalChanged(
+            SchedulingKey::new(SchedulingFamily::Timer, "timer-4707"),
+        ));
+        let descriptor = describe_runtime_error(&sched_changed);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Conflict);
+        assert_eq!(descriptor.code, "scheduling_canonical_changed");
+        assert!(descriptor.retryable);
+        assert_eq!(descriptor.safe_context["record_id"], "timer-4707");
+
+        let sched_rev = AnyhowError::new(SchedulingSnapshotError::RevisionMismatch {
+            expected: 1,
+            actual: Some(2),
+        });
+        let descriptor = describe_runtime_error(&sched_rev);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Conflict);
+        assert_eq!(descriptor.code, "scheduling_revision_mismatch");
+        assert!(descriptor.retryable);
+
+        let indeterminate = holon_storage::persistence::mark_persistence_failure(
+            AnyhowError::new(WorkSnapshotError::CanonicalChanged {
+                key: WorkKey::new(WorkFamily::Work, "work-indeterminate"),
+                record: "work-indeterminate".into(),
+                seed: None,
+                expected: "old".into(),
+                actual: "new".into(),
+            }),
+            PersistenceCertainty::Indeterminate,
+            PersistenceFailurePhase::Commit,
+            None,
+        );
+        let descriptor = describe_runtime_error(&indeterminate);
+        assert_eq!(descriptor.domain, RuntimeErrorDomain::Storage);
+        assert!(!descriptor.retryable);
+
+        let wrapped_indeterminate =
+            AnyhowError::new(TaskTransitionRetryExhausted::new(indeterminate));
+        let descriptor = describe_runtime_error(&wrapped_indeterminate);
+        assert!(!descriptor.retryable);
     }
 }

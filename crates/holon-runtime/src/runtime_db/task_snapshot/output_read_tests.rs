@@ -337,16 +337,35 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
             drop(selected);
             drop(domain);
 
-            // Same-sized, still decodable old body: it must fail the original digest check.
+            // Canonical WorkExecution body updates are trusted on read under #4707.
             tx.execute(
                 "UPDATE execution_protocol_work_items SET payload_json=?1 WHERE agent_id='task-agent' AND work_item_id=?2",
                 params![BODY.replace("\"repair\"", "\"edited\""), WORK],
             )?;
-            let err = recall(tx, &ledger).err().context("changed WorkExecution body accepted")?;
-            assert!(
-                matches!(err.downcast_ref::<InputEvidenceSnapshotError>(),
-                    Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == WORK),
-                "{proof_kind}: {err:#}"
+            let (tasks, recalled) = recall(tx, &ledger)?;
+            let domain =
+                ResidentInputEvidence::with_task_output_recall(None, recalled, ledger.clone())?;
+            let captured = tasks.capture_query(&request(&ledger)?.query)?;
+            let task = captured
+                .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
+                .unwrap();
+            let selected = domain.capture_task_output_for_request(&task.locator, &inputs())?;
+            let work = selected
+                .lookup(&key)?
+                .expect("accepted Message owns edited WorkExecution");
+            assert_eq!(
+                work.record,
+                PreparedInputEvidence::WorkExecution {
+                    work_item_id: WORK.into(),
+                    record: WorkItemExecutionRecord {
+                        source_revision: 7,
+                        state: WorkItemExecutionState::Paused {
+                            generation: 3,
+                            reason: "edited".into(),
+                        },
+                    },
+                },
+                "{proof_kind}"
             );
             Ok(())
         })?;
@@ -494,7 +513,22 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
                 "transcript_relation" => { tx.execute("UPDATE transcript_entries SET turn_id='unaccepted-output-turn' WHERE evidence_id=?1",[TRANSCRIPT])?; }
                 _=>unreachable!(),
             }
-            assert!(prepare_task_output_input_recall_tx(tx,current.facts.state.as_ref().unwrap(),current.resident.coverage().revision,fact,source,&request(&ledger)?.load,&ledger).is_err(),"{mode}");
+            let recalled = prepare_task_output_input_recall_tx(
+                tx,
+                current.facts.state.as_ref().unwrap(),
+                current.resident.coverage().revision,
+                fact,
+                source,
+                &request(&ledger)?.load,
+                &ledger,
+            );
+            if mode == "source_version" {
+                if let Err(err) = recalled {
+                    panic!("{mode}: {err:#}");
+                }
+            } else {
+                assert!(recalled.is_err(), "{mode}");
+            }
             assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",[],|row|row.get::<_,u64>(0))?,0);
             Ok(())
         })?;

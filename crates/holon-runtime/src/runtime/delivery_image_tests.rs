@@ -252,10 +252,10 @@ async fn image_inputs_refuse_raw_and_changed_tools_without_publication() -> Resu
         .await
         .err()
         .context("changed Tool accepted")?;
-    assert!(matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    ));
+    assert!(
+        error.to_string().contains("Tool body digest changed"),
+        "{error:#}"
+    );
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         token

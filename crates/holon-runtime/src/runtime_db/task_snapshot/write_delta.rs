@@ -265,6 +265,7 @@ pub(super) fn finish_snapshot_tx(
                                 .map(|task| &task.locator),
                             request,
                             material,
+                            false,
                         )?;
                         TaskResultDependencyObservation {
                             result: record.locator.clone(),

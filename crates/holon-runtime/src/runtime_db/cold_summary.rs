@@ -184,6 +184,7 @@ fn snapshot_tx(
             tx,
             scope,
             request.borrowed(),
+            false,
             scope_read,
         )
     }?;

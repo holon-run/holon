@@ -146,7 +146,8 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
 }
 
 #[test]
-fn v113_work_execution_rejects_extra_drift_and_current_bodies_with_old_proofs() -> Result<()> {
+fn v113_work_execution_trusts_canonical_over_stale_proofs_and_rejects_bad_payload_bytes(
+) -> Result<()> {
     let (_directory, db) = fresh()?;
     db.transaction(|tx| {
         let scope = scope();
@@ -172,11 +173,9 @@ fn v113_work_execution_rejects_extra_drift_and_current_bodies_with_old_proofs() 
             upsert_alias_tx(
                 tx, &scope, &key, &frozen, Some(&digest), true, None, "committed_writer", None,
             )?;
-            let result = observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false);
-            assert!(matches!(
-                result.err().and_then(|error| error.downcast::<InputEvidenceSnapshotError>().ok()),
-                Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-            ), "{marker}, {body}, {bad_digest}");
+            let observed =
+                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false)?;
+            assert_eq!(observed.digest, bytes_digest(body.as_bytes()));
         }
         tx.execute(
             "UPDATE execution_protocol_work_items SET payload_json=?1 WHERE work_item_id='work'",

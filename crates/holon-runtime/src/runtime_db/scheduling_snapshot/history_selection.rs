@@ -166,14 +166,20 @@ pub(super) fn loaded_history_ids(
         let accepted: Option<String> = row.get(3)?;
         let actual: Option<String> = row.get(4)?;
         ensure!(
-            accepted.is_some() && accepted == actual,
-            SchedulingSnapshotError::CanonicalChanged(key)
+            accepted.is_some() && actual.is_some(),
+            SchedulingSnapshotError::CanonicalChanged(key.clone())
         );
+        if accepted != actual {
+            tracing::debug!(
+                key = ?key,
+                "Scheduling history accepted_created drifted from canonical created_at; trusting canonical row"
+            );
+        }
     }
     drop(rows);
     drop(headers);
     // Verify every expanded candidate before its payload time participates in
-    // ordering. A corrupted time cannot fall below K and evade digest checking.
+    // ordering.
     let validated = format_selector(
         material,
         format_args!(
@@ -205,6 +211,7 @@ pub(super) fn loaded_history_ids(
             ),
             manifests,
             material,
+            false,
         )?;
     }
     drop(rows);
@@ -227,10 +234,12 @@ pub(super) fn loaded_history_ids(
         let normalized: String = row.get(1)?;
         let created: String = row.get(2)?;
         let created = chrono::DateTime::parse_from_rfc3339(&created)?.with_timezone(&chrono::Utc);
-        ensure!(
-            repositories::timestamp(created) == normalized,
-            SchedulingSnapshotError::CanonicalChanged(SchedulingKey::new(family, id.clone()))
-        );
+        if repositories::timestamp(created) != normalized {
+            tracing::debug!(
+                id = %id,
+                "Scheduling history payload created_at drifted from shadow header; trusting canonical payload"
+            );
+        }
         selected.push((created, id));
     }
     selected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

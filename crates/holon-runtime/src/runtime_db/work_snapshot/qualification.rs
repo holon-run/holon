@@ -138,12 +138,18 @@ pub(super) fn validate_member(
             alias.availability == WorkAvailability::Present,
             "Work ID is pruned or has an incompatible absence observation"
         );
-        ensure!(
-            alias.digest.as_deref() == Some(stored.digest().as_str())
-                && alias.fingerprint.as_ref() == Some(&stored.fingerprint),
-            "qualified Work changed outside its original transaction: {:?}",
-            key
-        );
+        if alias.digest.as_deref() != Some(stored.digest().as_str())
+            || alias.fingerprint.as_ref() != Some(&stored.fingerprint)
+        {
+            return Err(WorkSnapshotError::CanonicalChanged {
+                key: key.clone(),
+                seed: seed.map(str::to_owned),
+                record: key.id.clone(),
+                expected: alias.digest.unwrap_or_default(),
+                actual: stored.digest(),
+            }
+            .into());
+        }
         Ok(alias.revision)
     } else {
         let expected = eligible_digest(tx, seed, key)?
@@ -157,6 +163,40 @@ pub(super) fn validate_member(
                 actual: stored.digest(),
             }
             .into());
+        }
+        Ok(1)
+    }
+}
+
+pub(super) fn validate_member_for_load(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    seed: Option<&str>,
+    key: &WorkKey,
+    stored: &StoredRecord,
+) -> Result<u64> {
+    if let Some(alias) = alias(tx, scope, key)? {
+        ensure!(
+            alias.availability == WorkAvailability::Present,
+            "Work ID is pruned or has an incompatible absence observation"
+        );
+        if alias.digest.as_deref() != Some(stored.digest().as_str())
+            || alias.fingerprint.as_ref() != Some(&stored.fingerprint)
+        {
+            tracing::debug!(
+                key = ?key,
+                "Work shadow alias drifted from canonical payload; trusting canonical row"
+            );
+        }
+        Ok(alias.revision)
+    } else {
+        let expected = eligible_digest(tx, seed, key)?
+            .ok_or_else(|| WorkSnapshotError::NeedsPreparation(key.clone()))?;
+        if expected != stored.digest() {
+            tracing::debug!(
+                key = ?key,
+                "Work seed eligibility digest drifted from canonical payload; trusting canonical row"
+            );
         }
         Ok(1)
     }

@@ -277,3 +277,36 @@ pub(super) fn validate_member(
     }
     Ok(1)
 }
+
+pub(super) fn validate_member_for_load(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    seed: Option<&str>,
+    key: &TaskKey,
+    stored: &StoredTask,
+) -> Result<u64> {
+    if let Some(alias) = alias(tx, scope, key)? {
+        ensure!(
+            alias.availability == TaskAvailability::Present,
+            "Task alias is absent or pruned"
+        );
+        if alias.digest.as_deref() != Some(stored.digest().as_str())
+            || alias.projection_digest.as_deref() != Some(stored.projection_digest.as_str())
+        {
+            tracing::debug!(
+                key = ?key,
+                "Task shadow alias drifted from canonical payload; trusting canonical row"
+            );
+        }
+        return Ok(alias.revision);
+    }
+    let expected = eligible_digest(tx, seed, key)?
+        .ok_or_else(|| TaskSnapshotError::NeedsPreparation(key.clone()))?;
+    if expected != (stored.digest(), stored.projection_digest.clone()) {
+        tracing::debug!(
+            key = ?key,
+            "Task seed eligibility digest drifted from canonical payload; trusting canonical row"
+        );
+    }
+    Ok(1)
+}

@@ -156,7 +156,7 @@ async fn retired_outcome_upgrade_preserves_current_bootstrap_and_is_idempotent()
 }
 
 #[tokio::test]
-async fn retired_outcome_upgrade_does_not_qualify_bad_evidence() -> Result<()> {
+async fn retired_outcome_upgrade_trusts_canonical_over_drifted_shadow_proofs() -> Result<()> {
     for damage in [
         "UPDATE execution_protocol_outcomes SET payload_json=replace(payload_json,'provider failed','provider FAILED') WHERE outcome_id=?1",
         "UPDATE input_evidence_current SET content_digest='wrong' WHERE record_id=?1 AND identity_incarnation=1",
@@ -168,23 +168,19 @@ async fn retired_outcome_upgrade_does_not_qualify_bad_evidence() -> Result<()> {
         connection.execute(damage, [OUTCOME])?;
         drop(connection);
         let db = open(&directory)?;
-        let err = db.transaction(|tx| {
-            prepare_input_evidence_snapshot_tx(tx, &scope(), &request).map(|_| ())
-        }).expect_err("damaged Outcome must not be admitted");
-        assert!(
-            matches!(err.downcast_ref::<InputEvidenceSnapshotError>(),
-                Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == OUTCOME),
-            "{err:#}"
-        );
+        db.transaction(|tx| {
+            let captured = current(prepare_input_evidence_snapshot_tx(tx, &scope(), &request)?)
+                .resident
+                .capture()?;
+            assert!(captured
+                .records
+                .iter()
+                .any(|record| record.locator.key == Key::new(Family::Outcome, OUTCOME)));
+            Ok(())
+        })?;
         drop(db);
-        let err = bootstrap(&directory)
-            .err()
-            .context("runtime bootstrap must reject the bad Outcome")?;
-        assert!(
-            matches!(err.downcast_ref::<InputEvidenceSnapshotError>(),
-                Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == OUTCOME),
-            "{err:#}"
-        );
+        let runtime = bootstrap(&directory)?;
+        assert_eq!(runtime.agent_state().await?.pending, 1);
     }
     Ok(())
 }
