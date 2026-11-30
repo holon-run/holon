@@ -153,6 +153,24 @@ pub(super) fn register_unbound_scheduling_cleanup_tx(
             cancelled_version(&target.before.fact, &after.fact),
             "unbound Scheduling is not original cancellation"
         );
+        // The replay overlay tracks only members the seed checkpoint
+        // actually captured: a late raw row no accepted writer ever
+        // acknowledged never gains seed-backed membership (#4708 keeps the
+        // retired alias-present proof on this write face).
+        let captured: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheduling_domain_captures c JOIN scheduling_fixed_members m ON m.inventory_id=c.inventory_id WHERE c.seed_id=?1 AND m.family=?2 AND m.record_id=?3 AND m.content_digest=?4 AND m.projection_digest=?5)",
+            params![
+                proof.scope.seed_id,
+                family_name(key.family),
+                key.id,
+                target.before.content,
+                target.before.projection
+            ],
+            |r| r.get(0),
+        )?;
+        if !captured {
+            continue;
+        }
         // The pre-cleanup canonical body is the replay anchor (#4708): no
         // fixed-checkpoint digest participates. The first insert freezes the
         // original anchor; retries only advance its version.

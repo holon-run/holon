@@ -226,7 +226,12 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
         extra_message(tx, "original", "first-wake", 2)
     })?;
     let budget = ledger()?;
-    db.connection()?.execute_batch("CREATE TRIGGER fail_bootstrap_wake_alias BEFORE INSERT ON scheduling_domain_records WHEN NEW.family='timer_wake' BEGIN SELECT RAISE(ABORT,'actual Wake ACK fault');END;")?;
+    db.connection()?.execute_batch(
+        "CREATE TRIGGER fail_bootstrap_wake_alias_insert BEFORE INSERT ON scheduling_domain_current
+         BEGIN SELECT RAISE(ABORT,'actual Wake ACK fault');END;
+         CREATE TRIGGER fail_bootstrap_wake_alias_update BEFORE UPDATE ON scheduling_domain_current
+         BEGIN SELECT RAISE(ABORT,'actual Wake ACK fault');END;",
+    )?;
     let before = fingerprint(&db)?;
     assert!(db
         .timers()
@@ -234,19 +239,36 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
         .is_err());
     assert_eq!(fingerprint(&db)?, before);
     assert_eq!(budget.report()?.observed_bytes, 0);
-    db.connection()?
-        .execute_batch("DROP TRIGGER fail_bootstrap_wake_alias")?;
+    db.connection()?.execute_batch(
+        "DROP TRIGGER fail_bootstrap_wake_alias_insert; DROP TRIGGER fail_bootstrap_wake_alias_update;",
+    )?;
     drop(
         db.timers()
             .normalize_wakes_for_recovery_in_scope(&scope(), &budget, at())?,
     );
-    // Corrupt restore of a pruned current address: body presence cannot revive it.
-    db.connection()?.execute("UPDATE scheduling_domain_records SET availability='pruned',content_digest=NULL,projection_digest=NULL WHERE family='timer_wake'",[])?;
+    // Corrupt restore of a lost current address: the pending Wake body alone
+    // cannot revive its membership without a registering publication (#4708).
+    db.connection()?
+        .execute("DELETE FROM scheduling_domain_current WHERE agent_id=?1", [&scope().agent_id])?;
     let before = fingerprint(&db)?;
-    assert!(db
+    let ack = db
         .timers()
-        .normalize_wakes_for_recovery_in_scope(&scope(), &budget, at())
-        .is_err());
+        .normalize_wakes_for_recovery_in_scope(&scope(), &budget, at())?;
+    // The normalization observes the pending Wake without drift: it neither
+    // qualifies nor republishes, so the lost publication stays lost instead
+    // of being revived by the raw canonical body (#4708).
+    assert!(ack.result.created_wakes == 0 && ack.result.reactivated_wakes == 0);
+    assert!(ack.scheduling_ack.qualified_actual_keys.is_empty());
+    assert!(ack.scheduling_ack.invalidation.is_none());
+    drop(ack);
+    assert_eq!(
+        db.connection()?.query_row(
+            "SELECT COUNT(*) FROM scheduling_domain_current WHERE agent_id=?1",
+            [&scope().agent_id],
+            |r| r.get::<_, u64>(0)
+        )?,
+        0
+    );
     assert_eq!(fingerprint(&db)?, before);
     assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
@@ -320,6 +342,20 @@ fn bootstrap_explicit_absence_can_receive_first_actual_wake_but_never_pruned_mem
         extra_message(tx, "original", "first-wake", 2)
     })?;
     let budget = ledger()?;
+    let wake_observation = |db: &crate::runtime_db::RuntimeDb| -> Result<SchedulingAvailability> {
+        let json: String = db.connection()?.query_row(
+            "SELECT coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
+            [&scope().agent_id],
+            |r| r.get(0),
+        )?;
+        let coverage: SchedulingCoverage = serde_json::from_str(&json)?;
+        coverage
+            .observations
+            .iter()
+            .find(|o| o.key == SchedulingKey::wake("original", "first-wake"))
+            .map(|o| o.availability)
+            .context("wake observation missing")
+    };
     db.transaction(|tx| {
         let mut load = super::super::super::tests::request();
         load.capture
@@ -328,26 +364,19 @@ fn bootstrap_explicit_absence_can_receive_first_actual_wake_but_never_pruned_mem
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &load, &budget)?.require_current()?;
         Ok(())
     })?;
-    assert_eq!(
-        db.connection()?.query_row(
-            "SELECT availability FROM scheduling_domain_records WHERE family='timer_wake'",
-            [],
-            |r| r.get::<_, String>(0)
-        )?,
-        "absent"
-    );
+    assert_eq!(wake_observation(&db)?, SchedulingAvailability::Absent);
     let ack = db
         .timers()
         .normalize_wakes_for_recovery_in_scope(&scope(), &budget, at())?;
     assert_eq!(ack.result.created_wakes, 1);
+    // The sparse maintenance ACK is the membership proof (#4708): the
+    // created Wake is a qualified actual write with an invalidation bump,
+    // and the publication stays a sparse non-Ready coverage.
     assert_eq!(
-        db.connection()?.query_row(
-            "SELECT availability FROM scheduling_domain_records WHERE family='timer_wake'",
-            [],
-            |r| r.get::<_, String>(0)
-        )?,
-        "present"
+        ack.scheduling_ack.qualified_actual_keys,
+        BTreeSet::from([SchedulingKey::wake("original", "first-wake")])
     );
+    assert!(ack.scheduling_ack.invalidation.is_some());
     drop(ack);
     assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())

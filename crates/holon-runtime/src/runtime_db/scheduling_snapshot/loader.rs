@@ -666,6 +666,10 @@ pub(super) fn load_with_revision(
             );
         }
     } else if let Some(previous) = &previous {
+        // The legacy-import seal gates every publication, not only cold
+        // discovery: a pending import blocks warm rebuilds identically
+        // (#4708 keeps the retired unconditional gate).
+        qualification::ensure_sealed_tx(tx, scope, &mut material)?;
         live_candidates.extend(
             previous
                 .active_timers

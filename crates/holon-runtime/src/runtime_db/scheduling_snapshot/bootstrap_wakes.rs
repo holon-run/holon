@@ -359,6 +359,62 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
             };
             possible_new.insert(wake_key, (expected, message.clone()));
         }
+        // Wake adoption is not raw-canonical authority (#4708): a queued
+        // source may only gain a new Wake when its owning Timer is already an
+        // acknowledged member — a published coverage observation or a retained
+        // fixed seed member (the retired alias-present proof). A late raw
+        // Timer that no writer ever accepted fails loudly instead.
+        if !possible_new.is_empty() {
+            let seed_checkpoints = qualification::manifests(tx, &self.scope, &mut material)?;
+            let mut acknowledged: BTreeSet<SchedulingKey> = BTreeSet::new();
+            for checkpoint in &seed_checkpoints {
+                let bytes: usize = tx.query_row(
+                    "SELECT COALESCE(SUM(length(CAST(f.family AS BLOB))+length(CAST(f.record_id AS BLOB))+64),0) FROM scheduling_fixed_members f WHERE f.inventory_id=?1",
+                    [&checkpoint.inventory_id],
+                    |r| r.get(0),
+                )?;
+                material.charge(bytes, 1)?;
+                let mut statement = tx.prepare(
+                    "SELECT family,record_id FROM scheduling_fixed_members WHERE inventory_id=?1",
+                )?;
+                let members = statement
+                    .query_map([&checkpoint.inventory_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (family, id) in members {
+                    let family = match family.as_str() {
+                        "timer" => SchedulingFamily::Timer,
+                        "timer_wake" => SchedulingFamily::TimerWake,
+                        "external_trigger" => SchedulingFamily::ExternalTrigger,
+                        _ => anyhow::bail!("invalid fixed Scheduling family"),
+                    };
+                    acknowledged.insert(SchedulingKey::new(family, id));
+                }
+            }
+            if let Some(previous) = loader::current(tx, &self.scope, &mut material)? {
+                acknowledged.extend(
+                    previous
+                        .active_timers
+                        .iter()
+                        .chain(&previous.pending_wakes)
+                        .chain(&previous.active_triggers)
+                        .cloned(),
+                );
+                for history in previous.history.values() {
+                    acknowledged.extend(history.keys.iter().chain(&history.loaded_keys).cloned());
+                }
+                acknowledged.extend(previous.observations.iter().map(|o| o.key.clone()));
+            }
+            for key in possible_new.keys() {
+                let (timer, _) = key.wake_pair()?;
+                let timer_key = SchedulingKey::new(SchedulingFamily::Timer, timer);
+                ensure!(
+                    acknowledged.contains(&timer_key),
+                    SchedulingSnapshotError::NeedsPreparation(timer_key)
+                );
+            }
+        }
         material.charge(
             usize::try_from(serialized_bytes(&(
                 &existing_keys,

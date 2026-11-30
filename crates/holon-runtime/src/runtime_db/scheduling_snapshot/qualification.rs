@@ -207,20 +207,34 @@ pub(super) fn manifests(
     scope: &InputEvidenceScope,
     material: &mut Material<'_, '_>,
 ) -> Result<Vec<SchedulingContinuityCheckpoint>> {
-    manifests_inner(tx, scope, material, true)
+    let seed = continuity_sealed(tx, scope, material)?;
+    let Some(seed) = seed else { return Ok(Vec::new()) };
+    manifests_for_seed(tx, &scope.agent_id, &seed, material)
 }
-fn manifests_inner(
+
+/// Continuity binding plus the legacy-import seal gate. Every load pays this
+/// small row read: a pending legacy import blocks warm publications exactly
+/// like cold discovery (#4708 keeps the retired unconditional gate while the
+/// fixed-manifest loading stays cold-only).
+pub(super) fn ensure_sealed_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     material: &mut Material<'_, '_>,
-    require_sealed: bool,
-) -> Result<Vec<SchedulingContinuityCheckpoint>> {
+) -> Result<()> {
+    continuity_sealed(tx, scope, material).map(|_| ())
+}
+
+fn continuity_sealed(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    material: &mut Material<'_, '_>,
+) -> Result<Option<String>> {
     let size:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(mode AS BLOB))+COALESCE(length(CAST(seed_id AS BLOB)),0)),0) FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
     material.charge(size, 1)?;
     let (mode,seed):(String,Option<String>)=tx.query_row("SELECT mode,seed_id FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",params![scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if mode == "fresh_empty" {
         ensure!(seed.is_none(), "Fresh Scheduling binding has a seed");
-        return Ok(Vec::new());
+        return Ok(None);
     }
     ensure!(
         mode == "legacy_adopted",
@@ -230,10 +244,29 @@ fn manifests_inner(
     let (seed_matches,sealed):(bool,bool)=tx.query_row("SELECT agent_id=?2 AND (identity_incarnation IS NULL OR identity_incarnation=?3),NOT import_required OR EXISTS(SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id=s.seed_id) FROM episode_continuity_seeds s WHERE seed_id=?1",params![seed,scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?)))?;
     ensure!(seed_matches, "Scheduling original seed scope differs");
     ensure!(
-        !require_sealed || sealed,
+        sealed,
         SchedulingSnapshotError::LegacyImportPending
     );
-    manifests_for_seed(tx, &scope.agent_id, &seed, material)
+    Ok(Some(seed))
+}
+
+fn continuity_binding(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    material: &mut Material<'_, '_>,
+) -> Result<Option<String>> {
+    let size:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(mode AS BLOB))+COALESCE(length(CAST(seed_id AS BLOB)),0)),0) FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
+    material.charge(size, 1)?;
+    let (mode,seed):(String,Option<String>)=tx.query_row("SELECT mode,seed_id FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",params![scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    if mode == "fresh_empty" {
+        ensure!(seed.is_none(), "Fresh Scheduling binding has a seed");
+        return Ok(None);
+    }
+    ensure!(
+        mode == "legacy_adopted",
+        "invalid Scheduling continuity mode"
+    );
+    Ok(Some(seed.context("legacy Scheduling seed missing")?))
 }
 pub(super) fn manifests_for_seed(
     tx: &Transaction<'_>,
