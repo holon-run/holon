@@ -25,18 +25,11 @@ pub(super) fn prepare_tx(
         "SELECT high_water FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
         params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
     ).optional()?;
-    let cursor = match cursor {
-        Some(cursor) => cursor,
-        None => tx.query_row(
-            "SELECT COALESCE(MAX(birth_seq),0) FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id, scope.identity_incarnation],
-            |row| row.get(0),
-        )?,
-    };
     let highest: u64 = tx.query_row(
         "SELECT COALESCE(MAX(birth_seq),0) FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2",
         params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
     )?;
+    let cursor = cursor.unwrap_or(highest);
     ensure!(highest == cursor, InputQueryError::Incomplete);
     let (rows, raw): (usize, usize) = if let Some(after) = selection.birth_after {
         ensure!(after <= cursor, InputQueryError::FrontierNotPrepared);

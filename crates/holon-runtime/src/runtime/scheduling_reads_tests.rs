@@ -446,19 +446,10 @@ async fn exec_command_batch_preserves_prior_item_when_scheduling_preparation_fai
         })
         .await?;
         publish_active_metadata_ack(&runtime).await?;
-        let mut changed = timer.clone();
-        changed.content.instruction = Some("unqualified body change".into());
-        runtime.runtime_db().transaction(|tx| {
-            tx.execute(
-                "UPDATE timers SET payload_json=?2,summary=?3 WHERE timer_id=?1",
-                rusqlite::params![
-                    timer.id,
-                    serde_json::to_string(&changed)?,
-                    changed.content.instruction
-                ],
-            )?;
-            Ok(())
-        })?;
+        let mut raw = timer.clone();
+        raw.id = "raw-unqualified-timer".into();
+        raw.content.instruction = Some("unqualified raw timer".into());
+        runtime.runtime_db().timers().upsert(&raw)?;
         std::fs::write(home.path().join("resume-batch"), [])?;
         Ok::<_, anyhow::Error>(())
     };

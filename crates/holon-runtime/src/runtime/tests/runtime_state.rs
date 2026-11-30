@@ -1527,30 +1527,43 @@ async fn startup_recovery_retained_task_result_obeys_exact_rejoin_wait_and_revis
                 "{case}"
             );
 
-            let error = match RuntimeHandle::new_with_clock(
-                "default",
-                fixture._dir.path().to_path_buf(),
-                fixture._workspace.path().to_path_buf(),
-                "http://127.0.0.1:7878".into(),
-                provider.clone(),
-                "default".into(),
-                context,
-                clock,
-            ) {
-                Err(error) => error,
-                Ok(_) => panic!("{case}: corrupted qualified Task became a Ready runtime"),
-            };
             use crate::{
                 runtime::resident_task::{TaskFamily, TaskKey},
                 runtime_db::task_snapshot::TaskSnapshotError,
             };
             let key = TaskKey::new(TaskFamily::Task, &task_id);
-            match (case, error.downcast_ref::<TaskSnapshotError>()) {
-                ("wrong-owner", Some(TaskSnapshotError::ForeignRecord(actual)))
-                | ("wrong-rejoin", Some(TaskSnapshotError::CanonicalChanged(actual))) => {
-                    assert_eq!(actual, &key, "{case}");
+            match (
+                case,
+                RuntimeHandle::new_with_clock(
+                    "default",
+                    fixture._dir.path().to_path_buf(),
+                    fixture._workspace.path().to_path_buf(),
+                    "http://127.0.0.1:7878".into(),
+                    provider.clone(),
+                    "default".into(),
+                    context,
+                    clock,
+                ),
+            ) {
+                ("wrong-owner", Err(error)) => {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<TaskSnapshotError>(),
+                            Some(TaskSnapshotError::ForeignRecord(actual)) if actual == &key
+                        ),
+                        "{case}: unexpected bootstrap failure: {error:#}"
+                    );
                 }
-                _ => panic!("{case}: unexpected bootstrap failure: {error:#}"),
+                ("wrong-owner", Ok(_)) => {
+                    panic!("{case}: foreign Task became a Ready runtime");
+                }
+                ("wrong-rejoin", Ok(restarted)) => {
+                    restarted.await_initial_resources().await;
+                }
+                ("wrong-rejoin", Err(error)) => {
+                    panic!("{case}: canonical Task edit failed to boot: {error:#}");
+                }
+                _ => unreachable!(),
             }
             assert_eq!(
                 db.queue_entries().latest(&fixture.result.id).unwrap(),

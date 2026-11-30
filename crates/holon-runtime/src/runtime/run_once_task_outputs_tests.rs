@@ -129,7 +129,7 @@ async fn run_once_batch_shared_reply_is_one_original_body_and_one_frozen_cut() -
 }
 
 #[tokio::test]
-async fn run_once_batch_rejects_changed_reply_without_publishing_an_alias() -> Result<()> {
+async fn run_once_batch_reads_changed_reply_without_publishing_an_alias() -> Result<()> {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();
     let reply = runtime.enqueue(reply()).await?;
@@ -141,19 +141,35 @@ async fn run_once_batch_rejects_changed_reply_without_publishing_an_alias() -> R
         .await?;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
+    let revision_before: Option<i64> = runtime.runtime_db().read_for_preparation(|tx| {
+        Ok(rusqlite::OptionalExtension::optional(tx.query_row(
+            "SELECT revision FROM input_evidence_current WHERE family='message' AND record_id=?1",
+            [&reply.id],
+            |row| row.get(0),
+        ))?)
+    })?;
     runtime.runtime_db().transaction(|tx| {
         tx.execute("UPDATE messages SET payload_json=json_set(payload_json,'$.body.text','tampered') WHERE evidence_id=?1",
             [&reply.id])?;
         Ok(())
     })?;
-    let result = runtime.prepare_run_once_task_outputs(&session).await;
-    assert!(
-        result.is_err(),
-        "Task metadata cannot bless changed canonical Input"
+    let (_, prepared) = runtime.prepare_run_once_task_outputs(&session).await?;
+    let output = runtime.render_run_once_task_outputs(prepared).await?;
+    assert_eq!(output.snapshots[0].output_preview, "tampered");
+    let revision_after: Option<i64> = runtime.runtime_db().read_for_preparation(|tx| {
+        Ok(rusqlite::OptionalExtension::optional(tx.query_row(
+            "SELECT revision FROM input_evidence_current WHERE family='message' AND record_id=?1",
+            [&reply.id],
+            |row| row.get(0),
+        ))?)
+    })?;
+    assert_eq!(
+        revision_after, revision_before,
+        "readonly output rendering must not publish or bump an alias"
     );
     assert!(
         Arc::ptr_eq(&root, &runtime.inner.mutation_owner.capture()?.unwrap()),
-        "readonly acquisition failure must not replace Root"
+        "readonly acquisition must not replace Root"
     );
     Ok(())
 }

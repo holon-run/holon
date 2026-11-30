@@ -331,12 +331,15 @@ async fn image_read_initializes_a_missing_empty_query_cursor() -> Result<()> {
         .tools
         .is_empty());
     runtime.runtime_db().read_for_preparation(|tx| {
-        let cursor: u64 = tx.query_row(
-            "SELECT high_water FROM input_query_birth_cursors WHERE agent_id='image-inputs'",
+        let count: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM input_query_birth_cursors WHERE agent_id='image-inputs'",
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(cursor, 0);
+        assert_eq!(
+            count, 0,
+            "read path must derive missing cursor without sidecar backfill"
+        );
         Ok(())
     })?;
     assert_eq!(

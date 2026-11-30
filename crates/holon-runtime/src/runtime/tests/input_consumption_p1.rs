@@ -5593,6 +5593,7 @@ async fn p1_recovery_rejects_missing_or_foreign_snapshot_admission() {
         let current_integrity = match invalid_evidence {
             "queue_missing" => Some("Current absent address needs preparation"),
             "queue_agent" => Some("Current body needs original writer preparation"),
+            "message_agent" => Some("message payload scope mismatch"),
             _ => None,
         };
         if let Some(expected) = current_integrity {

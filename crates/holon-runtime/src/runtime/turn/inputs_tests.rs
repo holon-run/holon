@@ -196,16 +196,43 @@ async fn qualified_terminal_refuses_raw_and_changed_members_without_partial_publ
 
 #[tokio::test]
 async fn finite_terminal_read_treats_deleted_turn_as_absent_member() -> Result<()> {
+    use crate::runtime_db::input_evidence_snapshot::{
+        optional_turn_present_tx, InputEvidenceSnapshotError,
+    };
+
     let (runtime, _home, terminal) = started().await?;
+    let root = runtime.inner.mutation_owner.capture()?.unwrap();
+    let token = root.token;
+    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+        agent_id: "terminal-inputs".into(),
+        identity_incarnation: root.token.identity_incarnation,
+    };
+    drop(root);
+
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
             "DELETE FROM turn_records WHERE turn_id=?1",
             [&terminal.turn_id],
         )?;
+        assert!(
+            !optional_turn_present_tx(tx, &scope, &terminal.turn_id)?,
+            "optional turn selection observes canonical Turn absence directly"
+        );
         Ok(())
     })?;
-    let prepared = runtime.prepare_turn_record_read(&terminal.turn_id).await?;
-    assert!(prepared.members.absent_turns.contains(&terminal.turn_id));
+    let error = runtime
+        .prepare_turn_record_read(&terminal.turn_id)
+        .await
+        .err()
+        .context("dangling started Attempt Turn deletion was accepted")?;
+    assert!(matches!(
+        error.downcast_ref::<InputEvidenceSnapshotError>(),
+        Some(InputEvidenceSnapshotError::UnprovableAttemptTurn(_))
+    ));
+    assert_eq!(
+        runtime.inner.mutation_owner.capture()?.unwrap().token,
+        token
+    );
     Ok(())
 }
 
