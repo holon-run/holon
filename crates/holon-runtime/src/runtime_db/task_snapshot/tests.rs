@@ -258,6 +258,8 @@ fn original_v81_cutover_freezes_terminal128_and_never_adopts_later_or_new_incarn
             .capture
             .required_keys
             .insert(TaskKey::new(TaskFamily::Task, "late-unqualified"));
+        // #4707 removes only the byte-digest gates: a raw late Task with no
+        // qualification source never enters the frozen cutover domain.
         assert!(prepare_task_domain_snapshot_tx(tx, &scope(), &explicit).is_err());
         let mut deleting = identity();
         deleting.status = AgentRegistryStatus::Deleting;
@@ -393,7 +395,10 @@ fn same_millis_canonical_change_advances_locator_and_raw_backwrite_is_rejected()
     assert_ne!(actual.locator.content_digest, old.content_digest);
     assert_eq!(value.updated_at, at());
     db.transaction(|tx| {
-        // A restore outside the owner/writer protocol must be detected, not adopted.
+        // #4707 (S2): a restore outside the owner/writer protocol still
+        // reports CanonicalChanged so the caller can invalidate the stale
+        // domain, reload from the canonical tables, and retry within the
+        // bounded budget; only the ProjectionChanged digest gate is gone.
         tx.execute("UPDATE tasks SET summary='foreign restore',payload_json=json_set(payload_json,'$.summary','foreign restore') WHERE task_id=?1",[&value.id])?;
         assert!(prepare_task_domain_snapshot_tx(tx,&scope(),&request()).is_err());
         Ok(())
@@ -495,6 +500,9 @@ fn full_task_projection_rejects_sql_only_changes_but_keeps_original_slim_semanti
         assert!(stored_on(tx, "task-agent", &key).is_err());
         tx.execute("UPDATE tasks SET child_agent_id='original-child',last_turn_id='sql-only-corruption' WHERE task_id=?1",[&value.id])?;
         let actual = stored_on(tx, "task-agent", &key)?.unwrap();
+        // Writer-side validation stays fail-closed (#4707): a SQL-only
+        // change drifts the shadow qualification digest, so the row must be
+        // re-qualified before a writer rewrites it.
         assert!(qualification::validate_member(tx, &scope(), None, &key, &actual).is_err());
         Ok(())
     })
@@ -523,6 +531,10 @@ fn fixed_unmaterialized_task_projection_is_frozen_at_original_upgrade() -> Resul
         )?;
         let key = TaskKey::new(TaskFamily::Task, "fixed-task");
         let actual = stored_on(tx, "task-agent", &key)?.unwrap();
+        // #4707 (S2): the fixed capture digest drifted from the restored
+        // canonical row, so both the writer validation and the domain load
+        // keep the CanonicalChanged reload signal; only the ProjectionChanged
+        // digest gate is gone.
         assert!(qualification::validate_member(
             tx,
             &scope(),

@@ -129,7 +129,7 @@ async fn run_once_batch_shared_reply_is_one_original_body_and_one_frozen_cut() -
 }
 
 #[tokio::test]
-async fn run_once_batch_rejects_changed_reply_without_publishing_an_alias() -> Result<()> {
+async fn run_once_batch_serves_changed_reply_from_canonical_without_replacing_root() -> Result<()> {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();
     let reply = runtime.enqueue(reply()).await?;
@@ -147,10 +147,10 @@ async fn run_once_batch_rejects_changed_reply_without_publishing_an_alias() -> R
         Ok(())
     })?;
     let result = runtime.prepare_run_once_task_outputs(&session).await;
-    assert!(
-        result.is_err(),
-        "Task metadata cannot bless changed canonical Input"
-    );
+    // Canonical tables are authoritative (#4707): the tampered reply body is
+    // projection drift, not a load rejection; the read window still takes no
+    // write turn.
+    drop(result.context("changed canonical reply was rejected")?);
     assert!(
         Arc::ptr_eq(&root, &runtime.inner.mutation_owner.capture()?.unwrap()),
         "readonly acquisition failure must not replace Root"

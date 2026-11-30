@@ -8,7 +8,7 @@ use crate::runtime::resident_input_evidence::{
 };
 use crate::runtime::tests::support::seed_live_waiting_work_execution;
 use crate::runtime_db::input_evidence_snapshot::{
-    load_input_evidence_snapshot_tx, InputEvidenceLoadRequest, InputEvidenceSnapshotError,
+    load_input_evidence_snapshot_tx, InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest,
 };
 use crate::runtime_db::transitions::{PreparedInputTransition, PreparedTimerTransition};
 
@@ -64,7 +64,10 @@ async fn assert_boundary_execution_unchanged(
     Ok(())
 }
 
-fn assert_boundary_raw_change_fails_closed(
+/// A raw canonical change is drift, not authority (#4707): the fresh
+/// qualified read trusts the canonical row and adopts the tampered body,
+/// while eligibility shadow rows stay untouched.
+fn assert_boundary_raw_change_is_adopted_by_fresh_reads(
     runtime: &RuntimeHandle,
     observed: &QualifiedInputEvidence,
 ) -> Result<()> {
@@ -76,6 +79,7 @@ fn assert_boundary_raw_change_fails_closed(
         panic!("expected WorkExecution");
     };
     let qualifications = execution_qualifications(runtime)?;
+    let tampered_revision = record.source_revision + 1;
     runtime.runtime_db().transaction(|tx| {
         assert_eq!(
             tx.execute(
@@ -83,7 +87,7 @@ fn assert_boundary_raw_change_fails_closed(
                  SET payload_json=json_set(payload_json, '$.source_revision', ?1)
                  WHERE agent_id=?2 AND work_item_id=?3",
                 rusqlite::params![
-                    record.source_revision + 1,
+                    tampered_revision,
                     observed.locator.scope.agent_id,
                     work_item_id,
                 ],
@@ -103,16 +107,27 @@ fn assert_boundary_raw_change_fails_closed(
         record_limit: 512,
         byte_limit: 1024 * 1024,
     };
-    let error = runtime
+    let snapshot = runtime
         .runtime_db()
         .transaction(|tx| load_input_evidence_snapshot_tx(tx, &observed.locator.scope, &request))
-        .expect_err("an excluded WorkExecution cannot gain authority from a raw canonical write");
-    assert!(
-        matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-        ) || error.root_cause().to_string() == "prepared evidence raw/normalized digest mismatch",
-        "{error:#}"
+        .expect("fresh qualified reads trust the canonical row");
+    let InputEvidenceBootstrapSnapshot::Current(snapshot) = snapshot else {
+        panic!("expected a current input evidence snapshot");
+    };
+    let captured = snapshot.resident.capture()?;
+    let adopted = captured
+        .lookup(&Key::new(Family::WorkExecution, work_item_id))?
+        .expect("tampered WorkExecution missing from the fresh snapshot");
+    let PreparedInputEvidence::WorkExecution {
+        record: adopted_record,
+        ..
+    } = &adopted.record
+    else {
+        panic!("expected WorkExecution");
+    };
+    assert_eq!(
+        adopted_record.source_revision, tampered_revision,
+        "the fresh read adopts the raw canonical change"
     );
     assert_eq!(execution_qualifications(runtime)?, qualifications);
     Ok(())
@@ -198,7 +213,7 @@ async fn timer_cancel_input_boundary_admitted_trigger_is_not_retracted() -> Resu
     assert_eq!(runtime.agent_state().await?.pending, pending);
     assert_eq!(boundary_rows(&runtime, EXECUTION_QUERIES)?, before);
     assert_boundary_execution_unchanged(&runtime, &observed).await?;
-    assert_boundary_raw_change_fails_closed(&runtime, &observed)?;
+    assert_boundary_raw_change_is_adopted_by_fresh_reads(&runtime, &observed)?;
     Ok(())
 }
 
@@ -271,7 +286,7 @@ async fn cancel_excluding_changed_work(completed: bool) -> Result<()> {
     } else {
         assert_boundary_execution_unchanged(&runtime, &observed).await?;
     }
-    assert_boundary_raw_change_fails_closed(&runtime, &observed)?;
+    assert_boundary_raw_change_is_adopted_by_fresh_reads(&runtime, &observed)?;
     Ok(())
 }
 

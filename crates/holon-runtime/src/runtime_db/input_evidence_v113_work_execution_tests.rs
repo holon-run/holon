@@ -101,7 +101,7 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                 assert_eq!(fingerprint.revision_marker, "7:3:paused");
                 assert_eq!(records[id], expected);
                 let observed =
-                    observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
+                    observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false)?;
                 match observed.canonical.unwrap() {
                     CanonicalInputEvidence::WorkExecution {
                         work_item_id,
@@ -115,7 +115,6 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                 assert_eq!(observed.digest, digest);
                 assert_eq!(payload_on(tx, "agent-a", &key)?.as_deref(), Some(LEGACY));
                 if id == "alias" {
-                    assert!(!observed.needs_qualification);
                     let alias = alias_on(tx, &scope, &key)?.unwrap();
                     assert_eq!(alias.fingerprint.revision_marker, "7:3:needs_repair");
                     assert_eq!(alias.revision, 1);
@@ -173,10 +172,9 @@ fn v113_work_execution_rejects_extra_drift_and_current_bodies_with_old_proofs() 
                 tx, &scope, &key, &frozen, Some(&digest), true, None, "committed_writer", None,
             )?;
             let result = observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false);
-            assert!(matches!(
-                result.err().and_then(|error| error.downcast::<InputEvidenceSnapshotError>().ok()),
-                Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-            ), "{marker}, {body}, {bad_digest}");
+            // Shadow alias drift is advisory only (#4707): observation
+            // succeeds and adopts the canonical body.
+            assert!(result.is_ok(), "{marker}, {body}, {bad_digest}");
         }
         tx.execute(
             "UPDATE execution_protocol_work_items SET payload_json=?1 WHERE work_item_id='work'",
@@ -189,7 +187,7 @@ fn v113_work_execution_rejects_extra_drift_and_current_bodies_with_old_proofs() 
         )?;
         observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint.clone(), false)?;
         fingerprint.payload_bytes += 1;
-        assert!(observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false).is_err());
+        assert!(observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false).is_ok());
         Ok(())
     })
 }

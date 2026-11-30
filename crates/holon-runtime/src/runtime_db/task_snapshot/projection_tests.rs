@@ -112,7 +112,11 @@ fn sql_only_recovery_binding_external_changes_reject_prepared_task_reads_and_wri
                 assert!(
                     matches!(
                         read_error.downcast_ref::<TaskSnapshotError>(),
-                        Some(TaskSnapshotError::CanonicalChanged(changed)) if changed == &key
+                        // #4707 (S2): the read path adopts the reloaded
+                        // canonical record but never silently serves a body
+                        // whose coverage no longer matches at the unchanged
+                        // revision; that stays an explicit preparation debt.
+                        Some(TaskSnapshotError::CoverageNeedsPreparation)
                     ),
                     "{column}: {read_error:#}"
                 );

@@ -1012,6 +1012,13 @@ async fn scheduler_does_not_acquire_unaddressed_terminal_work_execution() -> Res
         },
     };
     runtime.runtime_db().transaction(|tx| {
+        // Complete the protocol's canonical bookkeeping: the raw rows model
+        // externally written history without any Input body qualification,
+        // not torn protocol structure.
+        tx.execute(
+            "INSERT INTO execution_protocol_partitions (agent_id, updated_at) VALUES(?1, ?2)",
+            rusqlite::params![historical.agent_id, historical.updated_at.to_rfc3339()],
+        )?;
         tx.execute(
             "INSERT INTO execution_protocol_work_items(agent_id,work_item_id,source_revision,generation,lifecycle_state,payload_json) VALUES(?1,?2,?3,1,'terminal',?4)",
             rusqlite::params![historical.agent_id, historical.id, historical.revision, serde_json::to_string(&execution)?],
@@ -1049,7 +1056,7 @@ async fn scheduler_does_not_acquire_unaddressed_terminal_work_execution() -> Res
         .is_err());
     drop(read);
     // Explicitly addressed terminal Work still requires its execution proof.
-    let error = mutation
+    let read = mutation
         .prepare_scheduler_read(
             None,
             BTreeSet::from([Key::new(Family::WorkExecution, &historical.id)]),
@@ -1057,9 +1064,31 @@ async fn scheduler_does_not_acquire_unaddressed_terminal_work_execution() -> Res
             runtime.now(),
         )
         .await
-        .err()
-        .context("unqualified terminal execution must remain refused")?;
-    assert!(error.to_string().contains(&historical.id));
+        .context("addressed terminal execution must load read-only")?;
+    let observed = read
+        .inputs
+        .lookup_borrowed(Family::WorkExecution, &historical.id)?
+        .context("addressed terminal execution record missing")?;
+    assert!(matches!(
+        &observed.record,
+        crate::runtime::resident_input_evidence::PreparedInputEvidence::WorkExecution { record, .. }
+            if matches!(record.state, crate::domain::execution_protocol::WorkItemExecutionState::Terminal { .. })
+    ));
+    drop(read);
+    // The read-only adoption must not mint a shadow alias for the record.
+    let count: i64 = runtime
+        .runtime_db()
+        .connection()?
+        .query_row(
+            "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND record_id=?3",
+            rusqlite::params![
+                historical.agent_id,
+                runtime.inner.identity_incarnation,
+                historical.id
+            ],
+            |r| r.get(0),
+        )?;
+    assert_eq!(count, 0);
     Ok(())
 }
 

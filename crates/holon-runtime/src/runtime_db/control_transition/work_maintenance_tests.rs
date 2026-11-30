@@ -427,6 +427,8 @@ fn control_stop_cleans_unqualified_historical_wait_without_adopting_it() -> Resu
             .capture
             .mandatory_roots
             .insert(WorkKey::new(WorkFamily::Wait, &wait.id));
+        // #4707 removes only the byte-digest gates: an unqualified raw wait
+        // remains preparation debt instead of being served or adopted.
         let error = work_snapshot::prepare_work_domain_snapshot_tx(tx, &scope(&fixture), &selected)
             .unwrap_err();
         assert!(matches!(

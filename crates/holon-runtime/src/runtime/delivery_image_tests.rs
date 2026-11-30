@@ -220,6 +220,9 @@ async fn image_inputs_refuse_raw_and_changed_tools_without_publication() -> Resu
     let record = tool(&turn, 1);
     runtime.storage().append_tool_execution(&record)?;
     let token = runtime.inner.mutation_owner.capture()?.unwrap().token;
+    // #4707 keeps the adoption barrier: a raw Tool row without published
+    // qualification never enters the image read, and the read window takes
+    // no write turn while reporting the debt.
     let error = runtime
         .read_generated_image_inputs(&turn)
         .await
@@ -247,15 +250,15 @@ async fn image_inputs_refuse_raw_and_changed_tools_without_publication() -> Resu
                     WHERE evidence_id=?1", [&record.id])?;
         Ok(())
     })?;
+    // #4707 replaced the ProjectionChanged digest gate with the pinned
+    // admission loan: a changed Tool body is rejected against the accepted
+    // digest without a write turn.
     let error = runtime
         .read_generated_image_inputs(&turn)
         .await
         .err()
         .context("changed Tool accepted")?;
-    assert!(matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    ));
+    assert!(error.to_string().contains("digest changed"), "{error:#}");
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         token
@@ -310,7 +313,7 @@ async fn qualified_prompt_observations_finish_while_the_writer_is_held() -> Resu
 }
 
 #[tokio::test]
-async fn image_read_initializes_a_missing_empty_query_cursor() -> Result<()> {
+async fn image_read_treats_a_missing_query_cursor_as_empty_without_writing() -> Result<()> {
     let (runtime, _home, turn) = fixture().await?;
     runtime.runtime_db().transaction(|tx| {
         // Model a preexisting agent with no birth inventory for this query.
@@ -331,12 +334,14 @@ async fn image_read_initializes_a_missing_empty_query_cursor() -> Result<()> {
         .tools
         .is_empty());
     runtime.runtime_db().read_for_preparation(|tx| {
-        let cursor: u64 = tx.query_row(
-            "SELECT high_water FROM input_query_birth_cursors WHERE agent_id='image-inputs'",
+        // The read window stays read-only (#4707): a missing cursor row is
+        // an empty baseline, and the read must not initialize it.
+        let initialized: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM input_query_birth_cursors WHERE agent_id='image-inputs')",
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(cursor, 0);
+        assert!(!initialized);
         Ok(())
     })?;
     assert_eq!(

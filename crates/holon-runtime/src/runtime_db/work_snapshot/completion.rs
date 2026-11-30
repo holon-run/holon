@@ -190,13 +190,20 @@ fn qualified_payload(
         _ => anyhow::bail!("invalid completion source family"),
     };
     let alias:Option<(u64,Option<String>,String)>=tx.query_row("SELECT revision,content_digest,availability FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",params![scope.agent_id,scope.identity_incarnation,key.family.as_str(),key.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
-    let (revision, expected, status) =
-        alias.context("completion owner was not qualified before observing its edge")?;
-    ensure!(
-        status == "present" && revision > 0,
-        "completion source is pruned or unprepared"
-    );
-    let expected = expected.context("completion source digest absent")?;
+    // #4707: a completion owner without a shadow alias is served from the
+    // canonical table and its digest is derived from the stored body.
+    // Shadow digest drift is advisory on observation and never fails the
+    // read; writers keep alias and canonical aligned in one transaction.
+    let (revision, expected) = match alias {
+        None => (0, None),
+        Some((revision, expected, status)) => {
+            ensure!(
+                status == "present" && revision > 0,
+                "completion source is pruned or unprepared"
+            );
+            (revision, expected)
+        }
+    };
     let (agent, bytes): (String, usize) = tx.query_row(
         &format!("SELECT agent_id,length(CAST(payload_json AS BLOB)) FROM {table} WHERE {id}=?1"),
         [&key.id],
@@ -212,10 +219,16 @@ fn qualified_payload(
         [&key.id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    ensure!(
-        digest(payload.as_bytes()) == expected,
-        "completion source raw body changed without a qualified writer"
-    );
+    let content_digest = digest(payload.as_bytes());
+    if expected
+        .as_deref()
+        .is_some_and(|expected| expected != content_digest)
+    {
+        tracing::debug!(
+            key = %key.id,
+            "completion source shadow digest drift observed; serving canonical body"
+        );
+    }
     super::super::input_evidence_snapshot::validate_completion_payload_hash_tx(
         tx,
         scope,
@@ -228,7 +241,7 @@ fn qualified_payload(
             scope: scope.clone(),
             key: key.clone(),
             revision,
-            content_digest: expected,
+            content_digest,
         },
         payload,
     ))

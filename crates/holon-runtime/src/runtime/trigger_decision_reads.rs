@@ -126,11 +126,23 @@ impl RuntimeHandle {
         let read = match owner.capture_scheduling_read(&request) {
             Ok(read) => read,
             Err(error) if command_scheduling_needs_preparation(&error) => {
-                // Preparation replaces the shared domain, including its history coverage.
-                owner
+                // Preparation replaces the shared domain, including its
+                // history coverage. A CanonicalChanged race means the
+                // resident domain is stale relative to canonical (#4707):
+                // reload once from the canonical tables before reporting
+                // the bounded failure.
+                if let Err(prepare_error) = owner
                     .prepare_owner_scheduling_request(&SchedulingCaptureRequest::current())
                     .await
-                    .map_err(command_scheduling_preparation_error)?;
+                {
+                    if !command_scheduling_canonical_changed(&prepare_error) {
+                        return Err(command_scheduling_preparation_error(prepare_error));
+                    }
+                    owner
+                        .prepare_owner_scheduling_request(&SchedulingCaptureRequest::current())
+                        .await
+                        .map_err(command_scheduling_preparation_error)?;
+                }
                 owner
                     .capture_scheduling_read(&request)
                     .map_err(command_scheduling_preparation_error)?
@@ -186,6 +198,15 @@ fn command_scheduling_preparation_error(error: anyhow::Error) -> anyhow::Error {
         );
     }
     error.context("failed to prepare Scheduling before command start")
+}
+
+fn command_scheduling_canonical_changed(error: &anyhow::Error) -> bool {
+    use crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError;
+    error.chain().any(|source| {
+        source
+            .downcast_ref::<SchedulingSnapshotError>()
+            .is_some_and(|error| matches!(error, SchedulingSnapshotError::CanonicalChanged(_)))
+    })
 }
 
 #[cfg(holon_lib_test_shard = "a")]

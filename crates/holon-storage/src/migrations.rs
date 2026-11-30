@@ -5913,8 +5913,9 @@ WHERE json_extract(payload_json, '$.destructive_operation_id') IS NOT NULL;
 ///
 /// v121 removed `$.destructive_operation_id` from `turn_records.payload_json`
 /// (and added `$.external_side_effect_possible` to unfinished turns) without
-/// refreshing the frozen Turn fingerprints, so read-time qualification fails
-/// with `ProjectionChanged` and quarantines agents at runtime construction.
+/// refreshing the frozen Turn fingerprints; that drift used to fail
+/// read-time qualification and quarantine agents at runtime construction
+/// (before #4707 made reads trust canonical rows).
 /// Only drift attributable to that rewrite is repaired: the current payload no
 /// longer carries the fence key and every non-body fingerprint field still
 /// matches the row. Other drifted rows are counted, logged, and left

@@ -2554,7 +2554,7 @@ fn stale_execution_binding_on(
 }
 
 /// Only this constructor boundary can certify a scope-local preparation failure.
-/// A ProjectionChanged anywhere else, including bootstrap_wait, is not eligible.
+/// A scoped busy-snapshot rejection anywhere else, including bootstrap_wait, is not eligible.
 #[derive(Debug, thiserror::Error)]
 #[error("agent-local input preparation could not be completed")]
 pub(crate) struct AgentConstructorQuarantine {
@@ -2590,12 +2590,9 @@ struct ScopedInputPreparationRejected {
 
 impl ScopedInputPreparationRejected {
     fn tag(error: anyhow::Error) -> anyhow::Error {
-        use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
-        if matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-        ) || is_sqlite_busy_snapshot(&error)
-        {
+        // Shadow-digest drift no longer rejects scoped preparation (#4707);
+        // only a rolled-back deferred-write race stays scoped.
+        if is_sqlite_busy_snapshot(&error) {
             let message = error.to_string();
             error.context(Self { message })
         } else {
@@ -4756,7 +4753,6 @@ mod view_image_candidate_health_tests {
 #[cfg(test)]
 mod derived_bootstrap_snapshot_tests {
     use super::*;
-    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     fn open_derived_db(temp: &tempfile::TempDir) -> Result<RuntimeDb> {
@@ -4957,9 +4953,10 @@ mod derived_bootstrap_snapshot_tests {
         Ok(())
     }
 
-    /// A scoped consistency rejection observed on the read-only path is
-    /// marked definitely-not-committed, so the quarantine gate in
+    /// A scoped SQLITE_BUSY_SNAPSHOT rejection observed on the read-only path
+    /// is marked definitely-not-committed, so the quarantine gate in
     /// `prepare_runtime_storage_owned` keeps its writer-channel semantics.
+    /// Shadow-digest drift no longer produces scoped rejections (#4707).
     #[test]
     fn reader_scoped_rejection_is_marked_definitely_not_committed() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -4967,8 +4964,9 @@ mod derived_bootstrap_snapshot_tests {
         let before = write_admissions(&db);
         let body = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
             read_identity_count(tx)?;
-            Err(anyhow!(InputEvidenceSnapshotError::ProjectionChanged(
-                "fixture-projection".into(),
+            Err(anyhow!(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+                None,
             )))
             .map_err(ScopedInputPreparationRejected::tag)
         };
@@ -4983,11 +4981,7 @@ mod derived_bootstrap_snapshot_tests {
             ScopedInputPreparationRejected::is_rolled_back(&error),
             "the reader rejection must be marked definitely-not-committed"
         );
-        assert!(matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(record))
-                if record == "fixture-projection"
-        ));
+        assert!(is_sqlite_busy_snapshot(&error));
         assert_eq!(
             write_admissions(&db),
             before,
@@ -5005,31 +4999,31 @@ mod mutation_bootstrap_tests {
 
     #[test]
     fn scoped_input_preparation_tag_preserves_domain_error_and_requires_rollback() {
-        use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
         use crate::runtime_db::{PersistenceCertainty, PersistenceFailurePhase};
         use holon_storage::persistence::mark_persistence_failure;
 
-        let projection_changed =
-            || InputEvidenceSnapshotError::ProjectionChanged("synthetic-record".into()).into();
-        let tag = ScopedInputPreparationRejected::tag(projection_changed());
+        let busy_snapshot = || -> anyhow::Error {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+                None,
+            )
+            .into()
+        };
+        let tag = ScopedInputPreparationRejected::tag(busy_snapshot());
         let mark = |error, certainty| {
             mark_persistence_failure(error, certainty, PersistenceFailurePhase::Rollback, None)
         };
         assert!(!ScopedInputPreparationRejected::is_rolled_back(&tag));
         let rolled_back = mark(tag, PersistenceCertainty::DefinitelyNotCommitted);
         assert!(ScopedInputPreparationRejected::is_rolled_back(&rolled_back));
-        assert!(matches!(
-            rolled_back.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(record))
-                if record == "synthetic-record"
-        ));
+        assert!(is_sqlite_busy_snapshot(&rolled_back));
         let unscoped = mark(
-            projection_changed(),
+            busy_snapshot(),
             PersistenceCertainty::DefinitelyNotCommitted,
         );
         assert!(!ScopedInputPreparationRejected::is_rolled_back(&unscoped));
         let indeterminate = mark(
-            ScopedInputPreparationRejected::tag(projection_changed()),
+            ScopedInputPreparationRejected::tag(busy_snapshot()),
             PersistenceCertainty::Indeterminate,
         );
         assert!(!ScopedInputPreparationRejected::is_rolled_back(

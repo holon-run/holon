@@ -82,7 +82,9 @@ fn canonical_execution(runtime: &RuntimeHandle, work_id: &str) -> Result<WorkIte
     })
 }
 
-pub(super) fn assert_qualified_canonical(
+/// The observed WorkExecution record must match the canonical
+/// execution_protocol row: canonical tables are the source of truth (#4707).
+fn assert_observed_canonical_execution(
     runtime: &RuntimeHandle,
     observed: &QualifiedInputEvidence,
 ) -> Result<()> {
@@ -94,6 +96,17 @@ pub(super) fn assert_qualified_canonical(
         panic!("expected observed WorkExecution");
     };
     assert_eq!(record, &canonical_execution(runtime, work_item_id)?);
+    Ok(())
+}
+
+pub(super) fn assert_qualified_canonical(
+    runtime: &RuntimeHandle,
+    observed: &QualifiedInputEvidence,
+) -> Result<()> {
+    assert_observed_canonical_execution(runtime, observed)?;
+    let PreparedInputEvidence::WorkExecution { work_item_id, .. } = &observed.record else {
+        panic!("expected observed WorkExecution");
+    };
     let alias: (u64, String, String) = runtime.runtime_db().transaction(|tx| {
         Ok(tx.query_row(
             "SELECT revision, content_digest, availability FROM input_evidence_current
@@ -125,6 +138,38 @@ pub(super) async fn observe_execution(
     let captured = mutation.capture_input_evidence()?;
     let observed = captured.lookup(&key)?.unwrap().clone();
     assert_qualified_canonical(runtime, &observed)?;
+    Ok(observed)
+}
+
+/// Observe a WorkExecution no business commit has registered yet: the read
+/// trusts the canonical row, stays qualified in memory, and must not mint a
+/// shadow alias row (#4707 read-only preparation).
+pub(super) async fn observe_execution_without_alias(
+    runtime: &RuntimeHandle,
+    work_id: &str,
+) -> Result<Arc<QualifiedInputEvidence>> {
+    let key = Key::new(Family::WorkExecution, work_id);
+    let mut mutation = runtime.begin_mutation().await?;
+    mutation
+        .prepare_owner_inputs([key.clone()].into_iter().collect(), Default::default())
+        .await?;
+    let captured = mutation.capture_input_evidence()?;
+    let observed = captured.lookup(&key)?.unwrap().clone();
+    assert_observed_canonical_execution(runtime, &observed)?;
+    let scope = &observed.locator.scope;
+    let aliases: usize = runtime.runtime_db().transaction(|tx| {
+        Ok(tx.query_row(
+            "SELECT COUNT(*) FROM input_evidence_current
+             WHERE agent_id=?1 AND identity_incarnation=?2
+               AND family='work_execution' AND record_id=?3",
+            rusqlite::params![scope.agent_id, scope.identity_incarnation, work_id],
+            |row| row.get::<_, i64>(0).map(|count| count as usize),
+        )?)
+    })?;
+    assert_eq!(
+        aliases, 0,
+        "read-only preparation must not register shadow aliases"
+    );
     Ok(observed)
 }
 
@@ -228,7 +273,7 @@ async fn timer_cancel_input_observed_fresh_work_execution_remains_qualified() ->
     let key = Key::new(Family::WorkExecution, &work.id);
     let after = captured.lookup(&key)?.unwrap().clone();
     // Exercise ordinary ingress/selection before diagnostic comparisons, so
-    // the regression exposes ProjectionChanged through the runtime path.
+    // the drift observation covers the ordinary runtime path (#4707).
     let message = runtime.enqueue(operator_input()).await?;
     runtime
         .begin_interactive_turn_with_provenance(Some(&message), None, None, None)
@@ -429,9 +474,9 @@ async fn timer_cancel_input_without_work_preserves_empty_authority_and_repeat() 
 }
 
 #[tokio::test]
-async fn timer_cancel_input_raw_canonical_change_still_fails_closed() -> Result<()> {
+async fn timer_cancel_input_raw_canonical_change_is_adopted_by_fresh_reads() -> Result<()> {
     use crate::runtime_db::input_evidence_snapshot::{
-        load_input_evidence_snapshot_tx, InputEvidenceLoadRequest, InputEvidenceSnapshotError,
+        load_input_evidence_snapshot_tx, InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest,
     };
 
     let (_home, _workspace, runtime, timer) = fixture().await?;
@@ -466,17 +511,31 @@ async fn timer_cancel_input_raw_canonical_change_still_fails_closed() -> Result<
         byte_limit: 1024 * 1024,
     };
     // An already prepared resident request intentionally does no SQL. Use the
-    // normal fresh qualified read to exercise the canonical mismatch guard.
-    let error = runtime
+    // normal fresh qualified read: canonical rows are the source of truth
+    // (#4707), so the raw canonical change is adopted without error, while
+    // the published owner root and its captured evidence stay untouched.
+    let snapshot = runtime
         .runtime_db()
         .transaction(|tx| load_input_evidence_snapshot_tx(tx, &before.locator.scope, &request))
-        .expect_err("raw canonical changes must not acquire Input authority");
-    assert!(
-        matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-        ) || error.root_cause().to_string() == "prepared evidence raw/normalized digest mismatch",
-        "{error:#}"
+        .expect("fresh qualified reads trust the canonical row");
+    let InputEvidenceBootstrapSnapshot::Current(snapshot) = snapshot else {
+        panic!("expected a current input evidence snapshot");
+    };
+    let captured = snapshot.resident.capture()?;
+    let adopted = captured
+        .lookup(&Key::new(Family::WorkExecution, &work.id))?
+        .expect("tampered WorkExecution missing from the fresh snapshot");
+    let PreparedInputEvidence::WorkExecution {
+        record: adopted_record,
+        ..
+    } = &adopted.record
+    else {
+        panic!("expected WorkExecution");
+    };
+    assert_eq!(
+        adopted_record.source_revision,
+        work.revision + 1,
+        "the fresh read adopts the raw canonical change"
     );
     assert_eq!(execution_qualifications(&runtime)?, qualifications);
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
@@ -608,10 +667,12 @@ async fn timer_cancel_input_observed_legacy_work_execution_remains_qualified() -
         )?)
     })?;
     assert_eq!(mode, "legacy_adopted");
-    let before = observe_execution(&runtime, &work.id).await?;
+    let before = observe_execution_without_alias(&runtime, &work.id).await?;
+    // Reads no longer pre-qualify adopted legacy evidence into the shadow
+    // table: only the timer-cancel business commit below may register it.
     assert!(execution_qualifications(&runtime)?
         .iter()
-        .any(|row| row.0 == work.id && row.3 == "legacy_prepared"));
+        .all(|row| row.0 != work.id));
     let original = runtime.inner.mutation_owner.capture()?.unwrap();
     let before_protocol = protocol_counts(&runtime)?;
     let before_pending = runtime.agent_state().await?.pending;
@@ -630,6 +691,8 @@ async fn timer_cancel_input_observed_legacy_work_execution_remains_qualified() -
         .begin_interactive_turn_with_provenance(Some(&message), None, None, None)
         .await?;
     assert_qualified_canonical(&runtime, after)?;
+    // The unregistered observe carries revision 0; the timer-cancel commit
+    // registers the first committed alias revision (0 + 1).
     assert_eq!(after.locator.revision, before.locator.revision + 1);
     assert_ne!(after.locator.content_digest, before.locator.content_digest);
     assert!(execution_qualifications(&runtime)?

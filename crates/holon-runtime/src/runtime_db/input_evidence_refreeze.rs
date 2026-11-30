@@ -2,9 +2,10 @@
 //! repairs (#4699).
 //!
 //! A repair that rewrites a record's stored payload also has to advance the
-//! frozen input-evidence proofs, or admission recomputes the fingerprint,
-//! misses the frozen set, and fails closed with `ProjectionChanged` — the
-//! post-repair agent quarantine this module exists to prevent. The contract
+//! frozen input-evidence proofs, or admission recomputes the fingerprint and
+//! observes frozen-set drift. Reads trust canonical rows (#4707) and no
+//! longer quarantine over that drift; consistent proofs keep writer-side
+//! validation and audits meaningful. The contract
 //! mirrors the v119 `refresh_retired_work_item_input_evidence` migration:
 //! a frozen proof advances only when its stored bytes are exactly the
 //! pre-repair proof (Current: plus the pre-repair body digest in its

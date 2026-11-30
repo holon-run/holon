@@ -1,5 +1,5 @@
 use super::*;
-use qualification::{eligible_digest, manifests, validate_member};
+use qualification::{eligible_digest, manifests, validate_member_for_load};
 
 pub(crate) fn load_work_domain_snapshot_tx(
     tx: &Transaction<'_>,
@@ -294,7 +294,8 @@ fn load_with_scope_facts(
 
         let stored = stored_on(tx, &scope.agent_id, &key)?
             .context("Work body disappeared in read transaction")?;
-        let record_revision = validate_member(tx, scope, seed.as_deref(), &key, &stored)?;
+        let record_revision =
+            validate_member_for_load(tx, scope, seed.as_deref(), &key, &stored, !prepare)?;
         if !prepare && !preflight && alias.is_none() {
             return Err(WorkSnapshotError::NeedsPreparation(key).into());
         }

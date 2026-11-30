@@ -300,6 +300,27 @@ impl Fixture {
             Ok(())
         })
     }
+    /// Prepare in a scope that has no Episode anchor yet: identity/queue load
+    /// from the agent-level canonical tables (#4707), while the Episode domain
+    /// stays empty and never inherits another incarnation's anchors.
+    fn prepare_cleanup_without_episodes(&self, incarnation: u64) -> Result<usize> {
+        let budget = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
+        let state = self.state()?;
+        let request = self.request();
+        self.db.transaction(|tx| {
+            let prepared = prepare_existing_admission_cleanup_domains_tx(
+                tx,
+                &input_scope(incarnation),
+                &state,
+                &request,
+                12,
+                &budget,
+            )?;
+            assert_eq!(prepared.pending.len(), 1);
+            assert_eq!(prepared.pending[0].id, MESSAGE);
+            Ok(prepared.episodes.selected(12)?.len())
+        })
+    }
     fn cleanup(&self, incarnation: u64, nonce: &str) -> Result<PreparedInputTransition> {
         let expected: QueueEntryRecord = serde_json::from_str(&self.db.connection()?.query_row(
             "SELECT payload_json FROM queue_entries WHERE message_id=?1",
@@ -608,7 +629,11 @@ fn fixed_upgrade_skips_deleted_and_reincarnation_never_inherits_deleting_seed() 
         .require_current()?;
     assert_eq!(current.continuity, EpisodeContinuityBinding::FreshEmpty);
     assert!(current.episodes.is_empty());
-    assert!(fixture.prepare_cleanup(8).is_err());
+    // #4707: the new incarnation loads agent-level canonical rows (queue,
+    // identity) read-only instead of failing on missing shadow qualification.
+    // Generation isolation is preserved by never inheriting the previous
+    // incarnation's Episode anchors: the Episode domain stays empty.
+    assert_eq!(fixture.prepare_cleanup_without_episodes(8)?, 0);
     assert!(fixture
         .db
         .transitions_in_scope(&input_scope(7))

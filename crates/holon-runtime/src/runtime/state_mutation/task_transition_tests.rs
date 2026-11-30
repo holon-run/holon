@@ -552,16 +552,16 @@ async fn generic_transition_adapter_rejects_task_before_sql_or_owner_begin() -> 
 }
 
 #[tokio::test]
-async fn task_status_reducer_reports_canonical_mismatch_without_committing() -> Result<()> {
-    use crate::runtime_db::task_snapshot::TaskSnapshotError;
-    use crate::runtime_error::{describe_runtime_error, RuntimeErrorDomain};
-
+async fn task_status_reducer_reloads_canonical_drift_and_completes_transition() -> Result<()> {
     let f = Fixture::new()?;
     let mut task = f.command(false, None).task;
     task.status = TaskStatus::Running;
     f.runtime.reduce_task_status_message(task.clone()).await?;
     let db = f.runtime.runtime_db();
-    // The projection changes independently of the canonical body and writer proof.
+    // The canonical row changes independently of the resident Task domain
+    // (#4707): settlement reloads the domain from the canonical tables and
+    // completes the transition instead of aborting with a non-retryable
+    // canonical-mismatch error.
     db.transaction(|tx| {
         assert_eq!(
             tx.execute(
@@ -573,26 +573,24 @@ async fn task_status_reducer_reports_canonical_mismatch_without_committing() -> 
         Ok(())
     })?;
     let before = db.tasks().latest(&task.id)?.expect("original Task");
-    let events = f.runtime.storage().read_recent_events(100)?;
 
     task.status = TaskStatus::Cancelling;
     task.updated_at = Utc::now();
-    let error = f
-        .runtime
-        .reduce_task_status_message(task)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<TaskSnapshotError>(),
-        Some(TaskSnapshotError::CanonicalChanged(_))
-    ));
-    let descriptor = describe_runtime_error(&error);
-    assert_eq!(descriptor.domain, RuntimeErrorDomain::Task);
-    assert_eq!(descriptor.code, "task_status_canonical_mismatch");
-    assert!(!descriptor.retryable);
-    assert!(descriptor.recovery_hint.is_some());
-    assert_eq!(db.tasks().latest(&before.id)?, Some(before));
-    assert_eq!(f.runtime.storage().read_recent_events(100)?, events);
+    f.runtime.reduce_task_status_message(task).await?;
+    let after = db
+        .tasks()
+        .latest(&before.id)?
+        .expect("task survives settlement");
+    assert_eq!(after.status, TaskStatus::Cancelling);
+    // The retry re-prepared from the fresh canonical row, so the external
+    // drift survives instead of being overwritten by the stale baseline.
+    let drifted: Option<String> = db.connection()?.query_row(
+        "SELECT correlation_id FROM tasks WHERE task_id=?1",
+        [&before.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(drifted.as_deref(), Some("external-drift"));
+    assert_ne!(after.updated_at, before.updated_at);
     Ok(())
 }
 

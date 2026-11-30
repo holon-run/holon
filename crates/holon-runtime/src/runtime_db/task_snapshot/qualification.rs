@@ -277,3 +277,69 @@ pub(super) fn validate_member(
     }
     Ok(1)
 }
+
+/// #4707 load-side variant. Raw members without a qualification source stay
+/// an explicit adoption barrier. Digest drift adopts the reloaded canonical
+/// record (S2): the stale in-memory domain is invalidated, reloaded from the
+/// canonical tables, and the caller retries to completion. Writer-side
+/// prepared-vs-current checks keep the CanonicalChanged signal via
+/// `validate_member`.
+pub(super) fn validate_member_for_load(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    seed: Option<&str>,
+    key: &TaskKey,
+    stored: &StoredTask,
+    adopt: bool,
+) -> Result<u64> {
+    if let Some(alias) = alias(tx, scope, key)? {
+        ensure!(
+            alias.availability == TaskAvailability::Present,
+            "Task ID is pruned or has an incompatible absence observation"
+        );
+        let drifted = alias.digest.as_deref() != Some(stored.digest().as_str())
+            || alias.projection_digest.as_deref() != Some(stored.projection_digest.as_str());
+        if drifted && !adopt {
+            return Err(TaskSnapshotError::CanonicalChanged(key.clone()).into());
+        }
+        // #4707 (S2): the canonical tables are the source of truth. A shadow
+        // alias whose digest drifted from the canonical body is stale, not an
+        // error: the load serves the reloaded canonical record and lets the
+        // caller retry the operation to completion. Only writer-side
+        // prepared-vs-current checks keep the CanonicalChanged signal.
+        if drifted {
+            tracing::debug!(
+                key = %key.id,
+                "Task alias digest drift observed on load; serving canonical record"
+            );
+        }
+        return Ok(alias.revision);
+    }
+    // A raw member with no qualification source is an adoption barrier:
+    // never-qualified tasks cannot enter a prepared domain (#4707 removes
+    // only the digest comparison, not the raw-evidence barrier).
+    let expected = eligible_digest(tx, seed, key)?
+        .ok_or_else(|| TaskSnapshotError::NeedsPreparation(key.clone()))?;
+    if expected != (stored.digest(), stored.projection_digest.clone()) {
+        if !adopt {
+            return Err(TaskSnapshotError::CanonicalChanged(key.clone()).into());
+        }
+        tracing::debug!(
+            key = %key.id,
+            "Task eligibility digest drift observed on load; serving canonical record"
+        );
+    }
+    Ok(1)
+}
+
+/// #4707: whether a stored canonical member already carries a shadow alias
+/// or eligibility source. A read serves canonical-only members from the
+/// canonical table without adopting them into the shadow domain.
+pub(super) fn has_qualification_source(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    seed: Option<&str>,
+    key: &TaskKey,
+) -> Result<bool> {
+    Ok(alias(tx, scope, key)?.is_some() || eligible_digest(tx, seed, key)?.is_some())
+}

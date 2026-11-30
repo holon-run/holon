@@ -482,7 +482,14 @@ fn unchanged_legacy_attempt_bytes(typed_interrupt: bool) -> Result<()> {
     let after = capture()?;
     // Rewriting legal pretty/default encodings would invalidate the frozen
     // fingerprint or current digest even though this row was not repaired.
-    assert_eq!(after, before);
+    // #4707: the load itself no longer registers the row (revision stays 0
+    // until a business writer commits), so the maintenance fallback may
+    // register the unchanged legacy attempt (0 -> 1). The canonical payload
+    // and digest stay byte-identical and the revision only advances.
+    assert_eq!(after.0, before.0);
+    assert_eq!(after.1.key, before.1.key);
+    assert_eq!(after.1.content_digest, before.1.content_digest);
+    assert!(after.1.revision >= before.1.revision);
     db.transaction(|tx| validate_existing_input_evidence_tx(tx, &scope(), &key))?;
     Ok(())
 }

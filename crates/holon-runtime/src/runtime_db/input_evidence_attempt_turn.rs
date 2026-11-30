@@ -438,6 +438,37 @@ pub(super) fn for_current(
     Ok(observed)
 }
 
+/// Load-path variant of `for_current` (#4707): canonical rows are authoritative,
+/// so a prior proof that no longer matches the canonical Attempt is recorded
+/// as projection drift and re-derived instead of failing the read. Admission
+/// semantics downstream still decide whether the recovered proof may act.
+pub(super) fn for_load(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    binding: &Binding,
+    attempt: &ExecutionAttempt,
+) -> Result<AttemptTurnProof> {
+    let prior = match fixed_proof_on(tx, scope, binding, attempt) {
+        Ok(prior) => prior,
+        Err(_) => {
+            super::observed_projection_drift(&attempt.attempt_id);
+            None
+        }
+    };
+    let observed = observe(tx, Some(scope), attempt, prior.as_ref())?;
+    if prior.is_none() && observed.turn_keys.is_empty() {
+        let source = attempt
+            .source_message_id
+            .as_ref()
+            .context("unstarted Attempt has no exact source")?;
+        ensure!(
+            is_existing_member_on(tx, scope, binding, &Key::new(Family::Message, source))?,
+            "unstarted Attempt source is not qualified in this incarnation"
+        );
+    }
+    Ok(observed)
+}
+
 fn fixed_proof_on(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

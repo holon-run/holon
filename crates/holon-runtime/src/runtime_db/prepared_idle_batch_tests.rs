@@ -289,8 +289,7 @@ fn idle_recovery_rejects_scope_prior_and_current_turn_drift_without_receipts() -
             _ => assert!(matches!(
                 error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
                 Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(id)
-                    | crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::ProjectionChanged(id))
-                    if id == &prior.turn_id
+                    ) if id == &prior.turn_id
             )),
         }
         assert_eq!(

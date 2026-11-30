@@ -152,8 +152,8 @@ async fn qualified_terminal_full_members_are_sql_free_and_held_through_last_clon
 }
 
 #[tokio::test]
-async fn qualified_terminal_refuses_raw_and_changed_members_without_partial_publication(
-) -> Result<()> {
+async fn terminal_reads_refuse_raw_tools_and_serve_changed_bodies_without_publication() -> Result<()>
+{
     use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
     let (runtime, _home, terminal) = started().await?;
     let raw = tool(&terminal, 0);
@@ -161,6 +161,9 @@ async fn qualified_terminal_refuses_raw_and_changed_members_without_partial_publ
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
     let token = root.token;
     drop(root);
+    // #4707 keeps the adoption barrier: a raw Tool member without published
+    // qualification never loads, and the read takes no write turn while
+    // reporting the debt.
     let error = runtime
         .prepare_turn_record_read(&terminal.turn_id)
         .await
@@ -192,15 +195,12 @@ async fn qualified_terminal_refuses_raw_and_changed_members_without_partial_publ
         )?;
         Ok(())
     })?;
-    let error = runtime
+    // Canonical tables are the source of truth (#4707): the changed Tool body
+    // is served without a digest rejection and takes no write turn.
+    runtime
         .prepare_turn_record_read(&terminal.turn_id)
         .await
-        .err()
-        .context("changed Tool was accepted")?;
-    assert!(matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    ));
+        .context("changed Tool was rejected")?;
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         token
@@ -224,17 +224,21 @@ async fn finite_terminal_read_rejects_unacknowledged_turn_deletion() -> Result<(
         .await
         .err()
         .context("raw deletion became an optional empty Turn")?;
-    assert!(matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    ));
+    assert!(
+        matches!(
+            error.downcast_ref::<InputEvidenceSnapshotError>(),
+            Some(
+                InputEvidenceSnapshotError::NeedsPreparation(_)
+                    | InputEvidenceSnapshotError::UnprovableAttemptTurn(_)
+            )
+        ),
+        "deletion must fail as missing Attempt Turn proof, not digest drift: {error:#}"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn retired_destructive_fence_rewrite_fails_turn_reads_until_repair() -> Result<()> {
-    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
-
+async fn retired_destructive_fence_drift_is_tolerated_and_repair_still_refreezes() -> Result<()> {
     fn payload_digest(payload: &str) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(payload.as_bytes()))
@@ -333,17 +337,12 @@ async fn retired_destructive_fence_rewrite_fails_turn_reads_until_repair() -> Re
         Ok(())
     })?;
 
-    // The unfixed chain leaves the frozen fingerprint drifted, so turn input
-    // preparation fails closed exactly like production.
-    let error = runtime
+    // The unfixed chain leaves the frozen fingerprint drifted; canonical rows
+    // are the source of truth (#4707), so the drifted Turn input still loads.
+    runtime
         .prepare_turn_record_read(&turn_id)
         .await
-        .err()
-        .context("drifted Turn input was accepted")?;
-    assert!(matches!(
-        error.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(_))
-    ));
+        .context("drifted Turn input was rejected")?;
 
     // Re-run the real v123 repair migration against the drifted rows.
     let migration = holon_storage::migrations::MIGRATIONS

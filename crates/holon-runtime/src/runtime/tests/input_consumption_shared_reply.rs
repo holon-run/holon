@@ -1257,6 +1257,9 @@ async fn p1_shared_reply_recovery_scope_requires_durable_source_binding_and_cons
     let error = runtime
         .idle_reply_recovery_source_valid(&forged, &unbound)
         .expect_err("unproven absence must not become an eligible recovery source");
+    // #4707 removes the ProjectionChanged byte-digest gate, not the
+    // data-integrity guard: a referenced source without a canonical row or
+    // tombstone stays an explicit preparation debt.
     assert!(matches!(
         error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
         Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(_))

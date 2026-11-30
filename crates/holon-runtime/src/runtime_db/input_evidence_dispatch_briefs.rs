@@ -26,9 +26,11 @@ pub(crate) fn qualified_dispatch_briefs_tx(
             .context("qualified dispatch Brief disappeared")?;
         let alias = alias_on(tx, scope, &key)?;
         let fixed_digests = if let Some(alias) = &alias {
-            ensure!(alias.present, "pruned dispatch Brief reappeared");
+            if !alias.present {
+                super::observed_projection_drift(&key.id);
+            }
             if alias.fingerprint != fingerprint {
-                return Err(InputEvidenceSnapshotError::ProjectionChanged(key.id.clone()).into());
+                super::observed_projection_drift(&key.id);
             }
             FixedBodyDigests::default()
         } else {
@@ -47,10 +49,9 @@ pub(crate) fn qualified_dispatch_briefs_tx(
             &actual_digest,
         )?;
         if let Some(alias) = alias {
-            ensure!(
-                alias.digest.as_deref() == Some(actual_digest.as_str()),
-                "dispatch Brief raw/normalized digest mismatch"
-            );
+            if alias.digest.as_deref() != Some(actual_digest.as_str()) {
+                super::observed_projection_drift(&key.id);
+            }
         } else if requires_frozen_body_digest(&key, &fingerprint) {
             validate_fixed_body_digest(
                 &key,

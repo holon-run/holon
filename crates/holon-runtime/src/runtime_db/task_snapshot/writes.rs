@@ -190,6 +190,7 @@ impl PreparedTaskDefer {
             &proof.scope,
             seed.as_deref(),
             before,
+            false,
             request,
             material,
         )?;

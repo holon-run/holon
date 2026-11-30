@@ -205,6 +205,7 @@ pub(super) fn loaded_history_ids(
             ),
             manifests,
             material,
+            true,
         )?;
     }
     drop(rows);

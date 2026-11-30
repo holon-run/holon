@@ -263,6 +263,7 @@ pub(super) fn finish_snapshot_tx(
                                 .get(&task_key)
                                 .or_else(|| selected.get(&task_key))
                                 .map(|task| &task.locator),
+                            false,
                             request,
                             material,
                         )?;

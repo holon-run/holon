@@ -3352,10 +3352,15 @@ mod tests {
                 [&task.id],
             )?;
             let error = tasks::load_task_domain_snapshot_tx(tx, &scope, &request).unwrap_err();
+            // #4707 (S2): the read trusts the canonical tables, so an external
+            // body rewrite at the unchanged revision no longer surfaces as an
+            // alias digest `CanonicalChanged`. It re-derives coverage that no
+            // longer matches the stored metadata, which stays fail-closed as an
+            // explicit preparation debt rather than silently serving drift.
             assert!(
                 matches!(
                     error.downcast_ref::<tasks::TaskSnapshotError>(),
-                    Some(tasks::TaskSnapshotError::CanonicalChanged(_)),
+                    Some(tasks::TaskSnapshotError::CoverageNeedsPreparation),
                 ),
                 "{error:#}"
             );

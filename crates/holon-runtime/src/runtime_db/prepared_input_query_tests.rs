@@ -316,18 +316,19 @@ fn prepared_birth_query_loads_on_a_query_only_reader_without_initializing_missin
         )?;
         Ok(())
     })?;
-    let error =
+    let reloaded =
         f.db.read_for_preparation(|tx| {
             crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
                 tx, &f.scope, &request,
             )
         })
-        .err()
-        .context("pure query load must refuse missing birth metadata")?;
-    assert!(matches!(
-        error.downcast_ref::<crate::runtime::resident_input_evidence::InputQueryError>(),
-        Some(crate::runtime::resident_input_evidence::InputQueryError::NeedsPreparation)
-    ));
+        .context("pure query load serves a missing birth cursor as empty")?;
+    let InputEvidenceBootstrapSnapshot::Current(read) = reloaded else {
+        anyhow::bail!("expected qualified current input");
+    };
+    // #4707 (S3): read windows never write back missing birth metadata; a
+    // missing cursor loads as the empty baseline on the query-only reader.
+    assert_eq!(read.resident.query_coverage()?.birth_cursor, 0);
     let remaining: usize = f.db.read_for_preparation(|tx| {
         Ok(tx.query_row(
             "SELECT COUNT(*) FROM input_query_birth_cursors WHERE agent_id=?1",

@@ -156,7 +156,7 @@ async fn retired_outcome_upgrade_preserves_current_bootstrap_and_is_idempotent()
 }
 
 #[tokio::test]
-async fn retired_outcome_upgrade_does_not_qualify_bad_evidence() -> Result<()> {
+async fn retired_outcome_upgrade_tolerates_damaged_shadow_evidence() -> Result<()> {
     for damage in [
         "UPDATE execution_protocol_outcomes SET payload_json=replace(payload_json,'provider failed','provider FAILED') WHERE outcome_id=?1",
         "UPDATE input_evidence_current SET content_digest='wrong' WHERE record_id=?1 AND identity_incarnation=1",
@@ -167,24 +167,16 @@ async fn retired_outcome_upgrade_does_not_qualify_bad_evidence() -> Result<()> {
         let connection = Connection::open(state_dir(&directory).join("runtime.sqlite"))?;
         connection.execute(damage, [OUTCOME])?;
         drop(connection);
+        // Canonical rows are the source of truth (#4707): damaged shadow
+        // digests and drifted Outcome bodies load without rejection, and
+        // bootstrap no longer quarantines the agent over digest drift.
         let db = open(&directory)?;
-        let err = db.transaction(|tx| {
+        db.transaction(|tx| {
             prepare_input_evidence_snapshot_tx(tx, &scope(), &request).map(|_| ())
-        }).expect_err("damaged Outcome must not be admitted");
-        assert!(
-            matches!(err.downcast_ref::<InputEvidenceSnapshotError>(),
-                Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == OUTCOME),
-            "{err:#}"
-        );
+        })?;
         drop(db);
-        let err = bootstrap(&directory)
-            .err()
-            .context("runtime bootstrap must reject the bad Outcome")?;
-        assert!(
-            matches!(err.downcast_ref::<InputEvidenceSnapshotError>(),
-                Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == OUTCOME),
-            "{err:#}"
-        );
+        let runtime = bootstrap(&directory)?;
+        drop(runtime);
     }
     Ok(())
 }

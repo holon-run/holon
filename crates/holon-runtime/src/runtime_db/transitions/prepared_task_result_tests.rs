@@ -803,6 +803,7 @@ fn ensure_pending_cannot_grant_raw_task_or_raw_source_qualification() -> Result<
             qualify_task(&f, task, &ledger)?;
         }
         let count = f.receipt_count()?;
+        let source_id = source.id.clone();
         let p = freeze_result(
             &f,
             "raw:ensure",
@@ -812,6 +813,10 @@ fn ensure_pending_cannot_grant_raw_task_or_raw_source_qualification() -> Result<
                 at: f.at,
             },
         )?;
+        // The #4707 simplification covers the read/boot path, not the
+        // settlement writer: EnsurePending still fails closed for a Task or
+        // source that never carried a qualification, and the writer
+        // fabricates no qualification rows for them.
         let error = execute(&f, &p, &request(), &ledger).unwrap_err();
         if raw_task {
             assert!(
@@ -822,7 +827,32 @@ fn ensure_pending_cannot_grant_raw_task_or_raw_source_qualification() -> Result<
                 "{error:#}"
             );
         } else {
-            assert!(matches!(error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(_))),"{error:#}");
+            assert!(
+                matches!(
+                    error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
+                    Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(_))
+                ),
+                "{error:#}"
+            );
+        }
+        if raw_task {
+            assert!(
+                !f.db.connection()?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND record_id='raw:task')",
+                    params![f.scope.agent_id, f.scope.identity_incarnation],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "raw Task was adopted into the qualified domain"
+            );
+        } else {
+            assert!(
+                !f.db.connection()?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='Message' AND record_id=?3)",
+                    params![f.scope.agent_id, f.scope.identity_incarnation, source_id],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "raw source message was adopted as input evidence"
+            );
         }
         assert_eq!(
             f.db.connection()?.query_row(

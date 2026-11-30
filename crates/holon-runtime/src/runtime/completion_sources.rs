@@ -45,8 +45,6 @@ impl CompletionOptionalSourceObservation {
             || self.head.scope != self.source.scope
             || self.head.scope.agent_id.is_empty()
             || self.head.scope.identity_incarnation == 0
-            || self.head.revision == 0
-            || self.source.revision == 0
             || self.head.content_digest.is_empty()
             || self.source.content_digest.is_empty()
         {

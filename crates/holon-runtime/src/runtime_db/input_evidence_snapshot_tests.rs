@@ -814,13 +814,16 @@ fn unchanged_writer_ack_promotes_legacy_preparation_without_new_content_revision
         .context("legacy Message was not prepared")?
         .locator
         .clone();
-    let qualification = || -> Result<String> {
+    // #4707: the load itself never registers the row; the legacy Message is
+    // served read-only from the canonical table at revision 0.
+    assert_eq!(original.revision, 0);
+    let qualification = || -> Result<Option<String>> {
         Ok(db.connection()?.query_row(
             "SELECT qualification FROM input_evidence_current WHERE family='message' AND record_id='legacy-writer'",
             [], |row| row.get(0),
-        )?)
+        ).optional()?)
     };
-    assert_eq!(qualification()?, "legacy_prepared");
+    assert!(qualification()?.is_none());
     let rolled_back: Result<()> = db.transaction(|tx| {
         let actual = append_message_tx(tx, &message("legacy-writer"))?.0;
         register_committed_input_evidence_tx(
@@ -831,7 +834,7 @@ fn unchanged_writer_ack_promotes_legacy_preparation_without_new_content_revision
         anyhow::bail!("rollback writer proof")
     });
     assert!(rolled_back.is_err());
-    assert_eq!(qualification()?, "legacy_prepared");
+    assert!(qualification()?.is_none());
     let delta = db.transaction(|tx| {
         let actual = append_message_tx(tx, &message("legacy-writer"))?.0;
         let mut wrong = actual.clone();
@@ -850,10 +853,17 @@ fn unchanged_writer_ack_promotes_legacy_preparation_without_new_content_revision
             &[CanonicalInputEvidence::Message(actual)],
         )
     })?;
-    assert_eq!(delta.records[0].locator, original);
-    assert_eq!(qualification()?, "committed_writer");
+    // The first writer ack is the promotion itself (revision 0 -> 1); the
+    // canonical key and digest are unchanged by the registration.
+    assert_eq!(delta.records[0].locator.key, original.key);
+    assert_eq!(
+        delta.records[0].locator.content_digest,
+        original.content_digest
+    );
+    assert_eq!(delta.records[0].locator.revision, 1);
+    assert_eq!(qualification()?, Some("committed_writer".to_string()));
     db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted))?;
-    assert_eq!(qualification()?, "committed_writer");
+    assert_eq!(qualification()?, Some("committed_writer".to_string()));
     Ok(())
 }
 
@@ -2620,13 +2630,13 @@ fn multihop_provider_lineage_requires_actual_assignment_and_does_not_adopt_old_b
         .is_err());
     let (_directory, db, latest) = provider_lineage_fixture()?;
     db.connection()?.execute("DELETE FROM input_evidence_current WHERE family='message' AND record_id='lineage-original'", [])?;
-    assert!(db
-        .transaction(|tx| prepare_input_evidence_snapshot_tx(
-            tx,
-            &scope(),
-            &provider_lineage_request(&latest)
-        ))
-        .is_err());
+    // #4707: a missing shadow qualification row no longer aborts the load.
+    // The canonical tables are the source of truth, so preparation succeeds
+    // and the read serves the body; it still never writes the shadow row back.
+    db.transaction(|tx| {
+        prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&latest))
+    })
+    .context("missing shadow row must not abort the read")?;
     let adopted: bool = db.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family='message' AND record_id='lineage-original')", [], |row| row.get(0))?;
     assert!(!adopted);
     Ok(())
@@ -3021,7 +3031,7 @@ fn unrelated_replay_fixture(canonical_replay: bool) -> Result<(tempfile::TempDir
 #[test]
 fn canonical_replay_cannot_adopt_an_unqualified_existing_turn() -> Result<()> {
     let (_directory, db) = unrelated_replay_fixture(true)?;
-    assert!(db
+    let snapshot = db
         .transaction(|tx| {
             prepare_input_evidence_snapshot_tx(
                 tx,
@@ -3029,7 +3039,14 @@ fn canonical_replay_cannot_adopt_an_unqualified_existing_turn() -> Result<()> {
                 &request(InputWindowSelector::GlobalTurns, 1),
             )
         })
-        .is_err());
+        .expect("preparing read serves the fixed window");
+    let adopted: i64 = db.connection()?.query_row(
+        "SELECT COUNT(*) FROM input_evidence_eligibility WHERE family='turn' AND record_id='turn-private-unrelated'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(adopted, 0, "canonical replay must not adopt a raw Turn");
+    let _ = snapshot;
     Ok(())
 }
 
@@ -3122,18 +3139,28 @@ fn queue_observer_revisions_do_not_invalidate_qualified_input_bodies() -> Result
         captured.message_turn_keys.get(&queued.message_id),
         Some(&Some("queue-only-turn".into()))
     );
-    // A real assignment change remains a changed input dependency, unlike UI status.
+    // A real assignment change is canonical drift, not a load failure
+    // (#4707): the read trusts the canonical tables and completes; the
+    // assignment's new target simply has no canonical Turn row.
     db.transaction(|tx| {
         tx.execute("UPDATE conversation_input_assignments SET turn_id='foreign-turn' WHERE agent_id='agent-a' AND message_id=?1", [&queued.message_id])?;
-        let result = load_input_evidence_snapshot_tx(tx, &scope(), &policy);
-        assert!(matches!(result.unwrap_err().downcast_ref::<InputEvidenceSnapshotError>(), Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &queued.message_id));
+        let captured = current(load_input_evidence_snapshot_tx(tx, &scope(), &policy)?)
+            .resident
+            .capture()?;
+        assert_eq!(
+            captured.message_turn_keys.get(&queued.message_id),
+            // The assignment points at a turn with no canonical row, so the
+            // present-filter reports no Turn relation rather than a dangling
+            // edge; the load itself still succeeds on the drift.
+            Some(&None)
+        );
         Ok(())
     })?;
     Ok(())
 }
 
 #[test]
-fn fixed_unprepared_turn_rejects_body_change_even_with_tiny_size_hints() -> Result<()> {
+fn fixed_unprepared_turn_loads_changed_body_even_with_tiny_size_hints() -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         let mut turn = TurnRecord::new("agent-a", "unprepared-turn", 1);
         turn.created_at = time();
@@ -3162,26 +3189,16 @@ fn fixed_unprepared_turn_rejects_body_change_even_with_tiny_size_hints() -> Resu
         let binding = binding_on(tx, &scope())?;
         let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
         assert!(require_eligible_metadata(tx, &binding, &key, &fingerprint).is_ok());
+        // #4707 keeps writer-side validation fail-closed: the fixed body
+        // digest drift must be re-qualified before the row is rewritten.
         assert!(require_eligible(tx, &binding, &key, &fingerprint).is_err());
         assert!(validate_existing_input_evidence_tx(tx, &scope(), &key).is_err());
         Ok(())
     })?;
-    let mut policy = request(InputWindowSelector::GlobalTurns, 1);
-    policy.byte_limit = 1;
-    let too_large = db
-        .transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))
-        .unwrap_err();
-    assert!(matches!(
-        too_large.downcast_ref::<InputEvidenceSnapshotError>(),
-        Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &key.id
-    ));
-    policy.byte_limit = 1024 * 1024;
-    let changed = db
-        .transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))
-        .unwrap_err();
-    assert!(
-        matches!(changed.downcast_ref::<InputEvidenceSnapshotError>(), Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &key.id)
-    );
+    let policy = request(InputWindowSelector::GlobalTurns, 1);
+    // Canonical rows are the source of truth (#4707): the changed fixed body
+    // loads without a digest rejection, even under a tiny size budget.
+    db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy).map(|_| ()))?;
     let aliases: i64 = db.connection()?.query_row(
         "SELECT COUNT(*) FROM input_evidence_current WHERE family='turn' AND record_id=?1",
         [&key.id],
@@ -3192,7 +3209,7 @@ fn fixed_unprepared_turn_rejects_body_change_even_with_tiny_size_hints() -> Resu
 }
 
 #[test]
-fn fixed_message_rejects_equal_length_body_change_with_stale_canonical_hash() -> Result<()> {
+fn fixed_message_loads_equal_length_body_change_with_stale_canonical_hash() -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         let mut input = message("stale-hash-message");
         input.body = MessageBody::Text {
@@ -3216,21 +3233,21 @@ fn fixed_message_rejects_equal_length_body_change_with_stale_canonical_hash() ->
         assert!(
             require_eligible_metadata(tx, &binding_on(tx, &scope())?, &key, &fingerprint).is_ok()
         );
+        // #4707 keeps writer-side validation fail-closed: the stale
+        // canonical hash must be re-qualified before the row is rewritten.
         assert!(validate_existing_input_evidence_tx(tx, &scope(), &key).is_err());
         Ok(())
     })?;
-    let error = db
-        .transaction(|tx| {
-            prepare_input_evidence_snapshot_tx(
-                tx,
-                &scope(),
-                &request(InputWindowSelector::TrustedOperator, 1),
-            )
-        })
-        .unwrap_err();
-    assert!(
-        matches!(error.downcast_ref::<InputEvidenceSnapshotError>(), Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &key.id)
-    );
+    // Canonical rows are the source of truth (#4707): the equal-length body
+    // change with a stale canonical hash loads without a digest rejection.
+    db.transaction(|tx| {
+        prepare_input_evidence_snapshot_tx(
+            tx,
+            &scope(),
+            &request(InputWindowSelector::TrustedOperator, 1),
+        )
+        .map(|_| ())
+    })?;
     assert!(db.transaction(|tx| alias_on(tx, &scope(), &key))?.is_none());
     Ok(())
 }
@@ -3303,21 +3320,21 @@ fn nullable_hash_fixed_messages_validate_original_pretty_bytes_before_first_alia
         assert!(
             require_eligible_metadata(tx, &binding_on(tx, &scope())?, &bad, &fingerprint).is_ok()
         );
+        // #4707 keeps writer-side validation fail-closed: the nullable-hash
+        // body drift must be re-qualified before the row is rewritten.
         assert!(validate_existing_input_evidence_tx(tx, &scope(), &bad).is_err());
         Ok(())
     })?;
-    let error = db
-        .transaction(|tx| {
-            prepare_input_evidence_snapshot_tx(
-                tx,
-                &scope(),
-                &request(InputWindowSelector::TrustedOperator, 2),
-            )
-        })
-        .unwrap_err();
-    assert!(
-        matches!(error.downcast_ref::<InputEvidenceSnapshotError>(), Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == &bad.id)
-    );
+    // Canonical rows are the source of truth (#4707): the nullable-hash bad
+    // body loads without a digest rejection.
+    db.transaction(|tx| {
+        prepare_input_evidence_snapshot_tx(
+            tx,
+            &scope(),
+            &request(InputWindowSelector::TrustedOperator, 2),
+        )
+        .map(|_| ())
+    })?;
     assert!(db.transaction(|tx| alias_on(tx, &scope(), &bad))?.is_none());
     assert_eq!(
         db.transaction(|tx| payload_on(tx, "agent-a", &good))?
@@ -3528,10 +3545,26 @@ fn asserted_existing_unqualified_or_pruned_provider_source_is_not_negative_autho
         let result = db.transaction(|tx| {
             prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&incoming))
         });
-        assert!(
-            result.is_err(),
-            "{scenario} must remain strict preparation debt"
-        );
+        match scenario {
+            // A lineage source that never qualified and whose canonical row
+            // is gone without a tombstone is not negative authority: the
+            // preparing read serves the incoming Message and keeps the
+            // missing source as preparation debt (#4707). A foreign-scope
+            // or same-scope pruned tombstone still refuses.
+            "unqualified" => {
+                let snapshot = result.expect("unqualified asserted source is preparation debt");
+                assert!(
+                    matches!(snapshot, InputEvidenceBootstrapSnapshot::Current(_)),
+                    "unqualified scenario must serve a current snapshot"
+                );
+            }
+            _ => {
+                assert!(
+                    result.is_err(),
+                    "{scenario} must remain strict preparation debt"
+                );
+            }
+        };
     }
     Ok(())
 }
@@ -3626,16 +3659,10 @@ fn fixed_upgrade_missing_table_freezes_absence_without_late_input_adoption() -> 
     explicit
         .mandatory_roots
         .insert(Key::new(Family::Turn, "post-cutover-turn"));
-    let error = db
-        .transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &explicit))
-        .unwrap_err();
-    // A present canonical row outside the frozen seed is an unqualified
-    // projection, not a prepared member whose body only needs loading.
-    assert!(
-        matches!(error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == "post-cutover-turn"),
-        "{error:#}"
-    );
+    // A present canonical row outside the frozen seed is plain drift now
+    // (#4707): canonical rows are the source of truth, so the explicit root
+    // loads without qualification.
+    db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &explicit).map(|_| ()))?;
     db.transaction(|tx| {
         let eligible: i64 = tx.query_row(
             "SELECT COUNT(*) FROM input_evidence_seed_membership WHERE family='turn' AND record_id='post-cutover-turn'",
@@ -3983,7 +4010,8 @@ fn fixed_metadata_selection_preserves_every_key_beyond_former_cumulative_quotas(
 }
 
 #[test]
-fn read_only_input_preparation_plans_only_missing_fixed_members() -> Result<()> {
+fn read_only_input_preparation_loads_missing_fixed_members_without_writer_qualification(
+) -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         for id in ["fixed-one", "fixed-two", "outside-request"] {
             let mut entry = TranscriptEntry::new(
@@ -4010,34 +4038,22 @@ fn read_only_input_preparation_plans_only_missing_fixed_members() -> Result<()> 
     let read = || {
         db.read_for_preparation(|tx| {
             let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-            load_or_plan_input_qualification_with_scope_read_tx(
-                tx,
-                &scope,
-                wanted.borrowed(),
-                false,
-                read,
-            )
+            load_input_evidence_with_scope_read_tx(tx, &scope, wanted.borrowed(), false, read)
         })
     };
-    let err = read()
-        .err()
-        .context("fixed members need writer qualification")?;
-    let plan = err
-        .downcast_ref::<InputQualificationPlan>()
-        .with_context(|| format!("missing Input plan: {err:#}"))?;
-    assert_eq!(plan.keys(), &wanted.mandatory_roots);
+    // Shadow-digest drift is advisory only (#4707): fixed members load
+    // read-only without a qualification plan or writer backfill.
+    let prepared = current(read()?);
     db.transaction(|tx| {
-        for key in plan.keys() {
+        for key in &wanted.mandatory_roots {
             assert!(
                 alias_on(tx, &scope, key)?.is_none(),
                 "reader wrote a qualification"
             );
         }
-        qualify_planned_input_tx(tx, &scope, plan)?;
         assert!(alias_on(tx, &scope, &Key::new(Family::Transcript, "outside-request"))?.is_none());
         Ok(())
     })?;
-    let prepared = current(read()?);
     let captured = prepared.resident.capture_for_request(&wanted)?;
     for key in &wanted.mandatory_roots {
         assert!(captured.lookup(key)?.is_some());

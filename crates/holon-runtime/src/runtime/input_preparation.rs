@@ -230,17 +230,22 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
         tracing::trace!(
             agent_id = %scope.agent_id,
             elapsed_us = started.elapsed().as_micros(),
-            qualification_miss = ?result.as_ref().err().and_then(qualification_miss),
             success = result.is_ok(),
             "input preparation reader finished"
         );
         result
     };
     let mut loaded = read();
-    if matches!(
-        loaded.as_ref().err().and_then(qualification_miss),
-        Some(QualificationMiss::SchedulingCoverage | QualificationMiss::SchedulingEvidence)
-    ) {
+    // Scheduling coverage is canonical domain materialization, not Input
+    // qualification backfill: a cold live window still needs one preparation
+    // write so the resident Scheduling domain can be published. Input
+    // qualification, birth-cursor baselines, and the canonical projection
+    // byte gate stay read-only (#4707).
+    if loaded
+        .as_ref()
+        .err()
+        .is_some_and(scheduling_coverage_missing)
+    {
         db.transaction_with_context(
             crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
                 "runtime_db.input_preparation",
@@ -260,28 +265,6 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
         )?;
         loaded = read();
     }
-    if loaded.as_ref().err().and_then(qualification_miss) == Some(QualificationMiss::BirthCursor) {
-        use super::resident_input_evidence::InputQueryError;
-        ensure!(
-            request
-                .query
-                .as_ref()
-                .and_then(|query| query.selection.birth_after)
-                .unwrap_or(0)
-                == 0,
-            InputQueryError::FrontierNotPrepared
-        );
-        initialize_input_birth_cursor(db, &scope, &published.state, original_recovery)?;
-        loaded = read();
-    }
-    let loaded = qualify_and_reload_input(
-        db,
-        &scope,
-        &published.state,
-        original_recovery,
-        loaded,
-        read,
-    );
     let (prepared, current) = loaded?;
     // Sidecar preparation is idempotent and cannot change canonical facts.
     // A failed/indeterminate transaction leaves the old published root intact;
@@ -325,60 +308,11 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
     }))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum QualificationMiss {
-    BirthCursor,
-    InputEvidence,
-    SchedulingEvidence,
-    SchedulingCoverage,
-    InputQuery,
-}
-
-/// Retry an owner-held read only when it identifies exact, eligible Input keys.
-fn qualify_and_reload_input<T>(
-    db: &RuntimeDb,
-    scope: &InputEvidenceScope,
-    state: &AgentState,
-    original_recovery: bool,
-    mut loaded: Result<T>,
-    mut read: impl FnMut() -> Result<T>,
-) -> Result<T> {
-    let mut attempted_keys = std::collections::BTreeSet::new();
-    while let Some(plan) = loaded.as_ref().err().and_then(|error| {
-        error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputQualificationPlan>()
-    }) {
-        // Completion edges require the previous batch to be qualified before
-        // the reader can discover another batch. Repeated keys cannot progress.
-        if !plan
-            .keys()
-            .iter()
-            .all(|key| attempted_keys.insert(key.clone()))
-        {
-            break;
-        }
-        tracing::debug!(agent_id = %scope.agent_id, keys = plan.keys().len(), "qualifying selected Input evidence");
-        db.transaction_with_context(
-            crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
-                "runtime_db.input_preparation",
-                "input_evidence_qualification",
-            ),
-            |tx| {
-                crate::runtime_db::input_preparation::qualify_input_for_preparation_tx(
-                    tx,
-                    scope,
-                    state,
-                    plan,
-                    original_recovery,
-                )
-            },
-        )?;
-        loaded = read();
-    }
-    loaded
-}
-
-/// The caller holds the same owner through the read and any sidecar repair.
-/// A reader lease ends before any writer ticket is acquired.
+/// The caller holds the same owner through the read. Window hydration is
+/// read-only for Input qualification (#4707): loaders trust canonical rows and
+/// this wrapper never acquires a writer ticket for birth-cursor or
+/// qualification backfill. Missing Scheduling live coverage still needs one
+/// canonical materialization write before the caller can observe the domain.
 pub(super) fn read_owner_input<T>(
     db: &RuntimeDb,
     scope: &InputEvidenceScope,
@@ -386,78 +320,38 @@ pub(super) fn read_owner_input<T>(
     original_recovery: bool,
     mut observe: impl FnMut(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
-    let mut read = || db.read_for_preparation(&mut observe);
-    let mut loaded = read();
-    if loaded.as_ref().err().and_then(qualification_miss) == Some(QualificationMiss::BirthCursor) {
-        // These finite selections never request a birth range.
-        initialize_input_birth_cursor(db, scope, state, original_recovery)?;
-        loaded = read();
-    }
-    qualify_and_reload_input(db, scope, state, original_recovery, loaded, read)
-}
-
-fn initialize_input_birth_cursor(
-    db: &RuntimeDb,
-    scope: &InputEvidenceScope,
-    state: &AgentState,
-    original_recovery: bool,
-) -> Result<()> {
-    db.transaction_with_context(
-        crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
-            "runtime_db.input_preparation",
-            "input_query_birth_cursors",
-        ),
-        |tx| {
-            crate::runtime_db::input_preparation::initialize_input_birth_cursor_tx(
-                tx,
-                scope,
-                state,
-                original_recovery,
-            )
-        },
-    )
-}
-
-fn qualification_miss(error: &anyhow::Error) -> Option<QualificationMiss> {
-    use crate::runtime::{
-        resident_input_evidence::InputQueryError, resident_scheduling::SchedulingReadError,
-    };
-    use crate::runtime_db::{
-        input_evidence_snapshot::{
-            InputEvidenceSnapshotError, InputQualificationPlan, MissingInputBirthCursor,
-        },
-        scheduling_snapshot::SchedulingSnapshotError,
-    };
-    if error.is::<MissingInputBirthCursor>() {
-        Some(QualificationMiss::BirthCursor)
-    } else if error.is::<InputQualificationPlan>()
-        || matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(
-                InputEvidenceSnapshotError::NeedsPreparation(_)
-                    | InputEvidenceSnapshotError::UnprovableAttemptTurn(_)
-            )
-        )
+    let mut loaded = db.read_for_preparation(&mut observe);
+    if loaded
+        .as_ref()
+        .err()
+        .is_some_and(scheduling_coverage_missing)
     {
-        Some(QualificationMiss::InputEvidence)
-    } else if matches!(
-        error.downcast_ref::<SchedulingSnapshotError>(),
-        Some(SchedulingSnapshotError::NeedsPreparation(_))
-    ) {
-        Some(QualificationMiss::SchedulingEvidence)
-    } else if matches!(
-        error.downcast_ref::<SchedulingReadError>(),
-        Some(SchedulingReadError::IncompleteLive)
-    ) {
-        Some(QualificationMiss::SchedulingCoverage)
-    } else if matches!(
-        error.downcast_ref::<InputQueryError>(),
-        Some(InputQueryError::NeedsPreparation)
-    ) {
-        Some(QualificationMiss::InputQuery)
-    } else {
-        None
+        db.transaction_with_context(
+            crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
+                "runtime_db.input_preparation",
+                "scheduling_qualification",
+            ),
+            |tx| {
+                crate::runtime_db::input_preparation::prepare_scheduling_scope_for_read_tx(
+                    tx,
+                    scope,
+                    state,
+                    original_recovery,
+                )
+            },
+        )?;
+        loaded = db.read_for_preparation(&mut observe);
     }
+    loaded
+}
+
+/// Only a missing Scheduling live window upgrades to a preparation write.
+/// Input qualification misses and birth-cursor baselines never do (#4707).
+fn scheduling_coverage_missing(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<super::resident_scheduling::SchedulingReadError>(),
+        Some(super::resident_scheduling::SchedulingReadError::IncompleteLive)
+    )
 }
 
 fn validate_ready_root(

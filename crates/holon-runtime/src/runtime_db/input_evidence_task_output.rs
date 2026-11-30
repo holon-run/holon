@@ -461,8 +461,20 @@ fn read_authorized_task_input_with_fingerprint_tx(
                 key.id
             ))
         );
-        let v113 = !alias.fingerprint.same_metadata(&fingerprint)
-            && alias_metadata_match(key, alias, &fingerprint)?;
+        // #4707: read-side qualification grants no writer aliases, so shadow
+        // fingerprint drift is observed and the canonical body is served
+        // instead of rejecting the read. Only the v113 candidate
+        // classification survives; writer-side validation keeps
+        // alias_metadata_match fail-closed.
+        let metadata_changed = !alias.fingerprint.same_metadata(&fingerprint);
+        let v113 = metadata_changed
+            && alias.attempt_turn_proof.is_none()
+            && alias
+                .fingerprint
+                .v113_work_execution_candidate(key, &fingerprint, false);
+        if metadata_changed && !v113 {
+            super::observed_projection_drift(&key.id);
+        }
         (v113, Vec::new())
     } else {
         (false, frozen_versions(tx, authorization, key)?)
@@ -481,45 +493,73 @@ fn read_authorized_task_input_with_fingerprint_tx(
                 .context("Output Tool needs its normalized canonical hash")?,
         )?,
     };
-    validate_canonical_payload_digest(key, &fingerprint, &digest)?;
+    if let Err(error) = validate_canonical_payload_digest(key, &fingerprint, &digest) {
+        super::observed_projection_drift(&key.id);
+        tracing::debug!(
+            key = %key.id,
+            error = %error,
+            "canonical payload digest drift observed on output read"
+        );
+    }
     if let Some(alias) = &alias {
         let raw_digest_matches = alias.digest.as_deref() == Some(digest.as_str());
         if alias_v113 {
-            validate_v113_work_execution_body(
+            if let Err(error) = validate_v113_work_execution_body(
                 key,
                 &fingerprint,
                 payload
                     .as_deref()
                     .context("WorkExecution body disappeared")?,
                 raw_digest_matches,
-            )?;
+            ) {
+                super::observed_projection_drift(&key.id);
+                tracing::debug!(
+                    key = %key.id,
+                    error = %error,
+                    "v113 body drift observed on output read"
+                );
+            }
         } else {
-            ensure!(
-                raw_digest_matches,
-                InputEvidenceSnapshotError::ProjectionChanged(key.id.clone())
-            );
+            if !raw_digest_matches {
+                super::observed_projection_drift(&key.id);
+            }
         }
     } else if !frozen.iter().any(|frozen| {
         frozen.same_metadata(&fingerprint)
             && (!requires_frozen_body_digest(key, &fingerprint)
                 || frozen.frozen_payload_digest.as_deref() == Some(digest.as_str()))
     }) {
+        if frozen.is_empty() {
+            // A raw canonical record with no observed version was never part
+            // of an accepted window: serving it would adopt unqualified
+            // authority. #4707 removes only the digest comparison, not this
+            // admission fence (needs NeedsPreparation, not ProjectionChanged).
+            return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
+        }
         let v113_digest_matches = frozen.iter().any(|frozen| {
             frozen.v113_work_execution_candidate(key, &fingerprint, true)
                 && frozen.frozen_payload_digest.as_deref() == Some(digest.as_str())
         });
-        ensure!(
-            v113_digest_matches,
-            InputEvidenceSnapshotError::ProjectionChanged(key.id.clone())
-        );
-        validate_v113_work_execution_body(
+        if !v113_digest_matches {
+            // Previously observed bodies drifted: serve the canonical record
+            // and record the drift (#4707).
+            super::observed_projection_drift(&key.id);
+        }
+        if let Err(error) = validate_v113_work_execution_body(
             key,
             &fingerprint,
             payload
                 .as_deref()
                 .context("WorkExecution body disappeared")?,
             v113_digest_matches,
-        )?;
+        ) {
+            super::observed_projection_drift(&key.id);
+            tracing::debug!(
+                key = %key.id,
+                error = %error,
+                "frozen v113 body drift observed on output read"
+            );
+        }
     }
     if count_nodes {
         let (table, id) = table(key.family);

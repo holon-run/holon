@@ -413,7 +413,7 @@ async fn exec_command_batch_prepares_missing_scheduling_without_default_trigger(
 }
 
 #[tokio::test]
-async fn exec_command_batch_preserves_prior_item_when_scheduling_preparation_fails() -> Result<()> {
+async fn exec_command_batch_reloads_scheduling_drift_and_completes_remaining_items() -> Result<()> {
     use crate::{tool::tools::exec_command_batch, types::ExecCommandBatchResult};
     use std::time::Duration;
 
@@ -438,7 +438,7 @@ async fn exec_command_batch_preserves_prior_item_when_scheduling_preparation_fai
         &input,
         &context,
     );
-    let invalidate = async {
+    let drift = async {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !home.path().join("command-launches").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -462,20 +462,18 @@ async fn exec_command_batch_preserves_prior_item_when_scheduling_preparation_fai
         std::fs::write(home.path().join("resume-batch"), [])?;
         Ok::<_, anyhow::Error>(())
     };
-    let (result, invalidated) = tokio::join!(execute, invalidate);
-    invalidated?;
+    let (result, drifted) = tokio::join!(execute, drift);
+    drifted?;
     let result: ExecCommandBatchResult = serde_json::from_value(result?.envelope.result.unwrap())?;
-    assert_eq!(result.completed_count, 1);
-    assert_eq!(result.failed_count, 1);
-    assert_eq!(
-        result.items[1].error_kind.as_deref(),
-        Some("command_scheduling_unavailable"),
-        "{:?}",
-        result.items[1].error_message
-    );
+    // #4707: a concurrent canonical change to the Timer body is drift, not a
+    // fatal scheduling mismatch. Command admission reloads the scheduling
+    // domain from the canonical tables and completes the remaining item
+    // instead of aborting it with command_scheduling_unavailable.
+    assert_eq!(result.completed_count, 2);
+    assert_eq!(result.failed_count, 0);
     assert_eq!(
         std::fs::read_to_string(home.path().join("command-launches"))?,
-        "first\n"
+        "first\nsecond\n"
     );
     Ok(())
 }

@@ -221,6 +221,8 @@ fn qualified_result_missing_foreign_and_invalid_task_relations_preserve_original
                     .lookup(&TaskKey::new(TaskFamily::Task, &value.id))?
                     .is_none());
             } else {
+                // #4707 removes only the byte-digest gates; a raw or foreign
+                // Task stays outside the qualified domain.
                 assert!(prepare_task_domain_snapshot_tx(tx, &scope(), &explicit).is_err());
             }
             Ok(())
@@ -373,8 +375,9 @@ fn task_only_writer_refreshes_result_predicate_and_rejects_old_revision() -> Res
         }
     ));
     db.transaction(|tx| {
-        // Explicit corruption of a qualified body cannot be downgraded into a
-        // harmless invalid predicate observation.
+        // #4707 (S2): explicit corruption of a qualified body keeps the
+        // CanonicalChanged reload signal; only the ProjectionChanged digest
+        // gate is gone.
         tx.execute("UPDATE tasks SET payload_json=json_set(payload_json,'$.detail.rejoin_generation',3) WHERE task_id=?1",[&value.id])?;
         let error=prepare_task_domain_snapshot_tx(tx,&scope(),&request()).unwrap_err();
         assert!(matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::CanonicalChanged(key)) if key.id==value.id));

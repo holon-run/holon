@@ -723,18 +723,44 @@ async fn settled_recovery_rejects_task_body_drift_without_original_projection_ac
             Ok(())
         })
         .unwrap();
-    let before = harness.snapshot();
-    let error = SchedulerDecisionExecutor::new(runtime)
+    let turns_before = runtime
+        .storage()
+        .read_recent_turns(usize::MAX)
+        .unwrap()
+        .len();
+    let messages_before = runtime
+        .storage()
+        .read_recent_messages(usize::MAX)
+        .unwrap()
+        .len();
+    // Task body drift reloads from the canonical table instead of aborting
+    // the poll (#4707). The rejoin revision fence and the settled-source
+    // digest still refuse to admit the corrupted generation: no new Turn
+    // runs, the result message is not re-admitted, and the recovery source
+    // is retained in the queue with bounded defers instead of being
+    // consumed as acknowledged progress.
+    SchedulerDecisionExecutor::new(runtime)
         .poll()
         .await
-        .err()
-        .expect("unacknowledged Task body drift must fail closed");
-    assert!(matches!(
-        error.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>(),
-        Some(crate::runtime_db::task_snapshot::TaskSnapshotError::CanonicalChanged(key))
-            if key.id == task.id
-    ));
-    harness.assert_unchanged(&before);
+        .expect("drift reload must converge without a snapshot error");
+    assert_eq!(
+        runtime
+            .storage()
+            .read_recent_turns(usize::MAX)
+            .unwrap()
+            .len(),
+        turns_before,
+        "drifted task body must not replay a new Turn"
+    );
+    assert_eq!(
+        runtime
+            .storage()
+            .read_recent_messages(usize::MAX)
+            .unwrap()
+            .len(),
+        messages_before,
+        "drifted task body must not re-admit the result message"
+    );
     assert_eq!(
         runtime
             .runtime_db()

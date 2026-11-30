@@ -1,8 +1,7 @@
 use super::*;
 use crate::runtime_db::input_evidence_snapshot::{
-    load_or_plan_input_qualification_with_scope_read_tx, prepare_input_evidence_snapshot_tx,
-    qualify_planned_input_tx, InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest,
-    InputQualificationPlan,
+    load_input_evidence_with_scope_read_tx, prepare_input_evidence_snapshot_tx,
+    InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest,
 };
 
 fn input_request(heads: &[&str]) -> InputEvidenceLoadRequest {
@@ -233,32 +232,18 @@ fn two_fixed_heads_can_materialize_aliases_in_order_without_adopting_new_sources
 }
 
 #[test]
-fn read_only_qualification_batches_fixed_completion_heads() -> Result<()> {
+fn read_only_loads_fixed_completion_heads_without_writer_qualification() -> Result<()> {
     let (_dir, db) = two_fixed_heads()?;
     let scope = scope();
     let request = input_request(&["a-head", "z-head"]);
     let read = || {
         db.read_for_preparation(|tx| {
             let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-            load_or_plan_input_qualification_with_scope_read_tx(
-                tx,
-                &scope,
-                request.borrowed(),
-                false,
-                read,
-            )
+            load_input_evidence_with_scope_read_tx(tx, &scope, request.borrowed(), false, read)
         })
     };
-    let error = read().err().context("fixed heads need qualification")?;
-    let plan = error
-        .downcast_ref::<InputQualificationPlan>()
-        .with_context(|| format!("missing qualification plan: {error:#}"))?;
-    let expected = ["a-head", "z-head"]
-        .into_iter()
-        .map(|id| InputEvidenceKey::new(InputEvidenceFamily::Brief, id))
-        .collect::<BTreeSet<_>>();
-    assert_eq!(plan.keys(), &expected);
-    db.transaction(|tx| qualify_planned_input_tx(tx, &scope, plan))?;
+    // Shadow-digest drift is advisory only (#4707): fixed completion heads
+    // load read-only without a qualification plan or writer backfill.
     let InputEvidenceBootstrapSnapshot::Current(snapshot) = read()? else {
         anyhow::bail!("fixture unexpectedly retired");
     };
@@ -290,24 +275,55 @@ fn fixed_linkage_completion_keeps_hash_and_qualification_unchanged() -> Result<(
         Ok(())
     })?;
     db.transaction(|tx| {
-        let mut policy=request();
-        policy.capture.latest_result_work_ids.insert("fixed-link-work".into());
+        let mut policy = request();
+        policy
+            .capture
+            .latest_result_work_ids
+            .insert("fixed-link-work".into());
         prepare_work_domain_snapshot_tx(tx, &scope(), &policy)?.require_current()?;
-        let before:(String,String)=tx.query_row("SELECT content_hash,payload_json FROM briefs WHERE evidence_id=?1",[&head.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        assert_ne!(before.0, crate::runtime_db::evidence::content_hash(&before.1));
-        let captured=input_resident(tx,&input_request(&[&head.id]))?.capture()?;
-        assert_eq!(captured.completion_source_observations.len(),1);
-        let before_alias:(i64,String,String)=tx.query_row("SELECT revision,content_digest,fingerprint_json FROM input_evidence_current WHERE family='brief' AND record_id=?1",[&head.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        let selected=BTreeSet::from([head.id.clone()]);
-        let key=InputEvidenceKey::new(InputEvidenceFamily::Brief,&head.id);
+        let before: (String, String) = tx.query_row(
+            "SELECT content_hash,payload_json FROM briefs WHERE evidence_id=?1",
+            [&head.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_ne!(
+            before.0,
+            crate::runtime_db::evidence::content_hash(&before.1)
+        );
+        let captured = input_resident(tx, &input_request(&[&head.id]))?.capture()?;
+        assert_eq!(captured.completion_source_observations.len(), 1);
+        // #4707: the completion observation serves the canonical head; the
+        // qualification state stays untouched (no alias backfill on load).
+        let before_alias: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM input_evidence_current WHERE family='brief' AND record_id=?1",
+            [&head.id],
+            |r| r.get(0),
+        )?;
+        let selected = BTreeSet::from([head.id.clone()]);
+        let key = InputEvidenceKey::new(InputEvidenceFamily::Brief, &head.id);
         for _ in 0..2 {
-            assert_eq!(completion_source_observations_tx(tx,&scope(),&selected,&key)?.len(),1);
+            assert_eq!(
+                completion_source_observations_tx(tx, &scope(), &selected, &key)?.len(),
+                1
+            );
         }
-        let after:(String,String)=tx.query_row("SELECT content_hash,payload_json FROM briefs WHERE evidence_id=?1",[&head.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let after_alias:(i64,String,String)=tx.query_row("SELECT revision,content_digest,fingerprint_json FROM input_evidence_current WHERE family='brief' AND record_id=?1",[&head.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        assert_eq!(before,after); assert_eq!(before_alias,after_alias);
-        tx.execute("DELETE FROM audit_events WHERE agent_id='agent-a' AND event_seq=?1", [i64::try_from(head.created_event_seq.unwrap())?])?;
-        assert!(completion_source_observations_tx(tx,&scope(),&selected,&key).is_err());
+        let after: (String, String) = tx.query_row(
+            "SELECT content_hash,payload_json FROM briefs WHERE evidence_id=?1",
+            [&head.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let after_alias: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM input_evidence_current WHERE family='brief' AND record_id=?1",
+            [&head.id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(before, after);
+        assert_eq!(before_alias, after_alias);
+        tx.execute(
+            "DELETE FROM audit_events WHERE agent_id='agent-a' AND event_seq=?1",
+            [i64::try_from(head.created_event_seq.unwrap())?],
+        )?;
+        assert!(completion_source_observations_tx(tx, &scope(), &selected, &key).is_err());
         Ok(())
     })
 }

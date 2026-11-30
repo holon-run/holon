@@ -218,6 +218,7 @@ fn incremental_changed_result_reuses_prepared_target_body() -> Result<()> {
                 binding(tx, &owner)?.as_deref(),
                 &result,
                 Some(&stale),
+                false,
                 &load,
                 &mut material,
             )

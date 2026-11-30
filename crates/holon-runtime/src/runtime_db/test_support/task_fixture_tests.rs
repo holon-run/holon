@@ -149,6 +149,8 @@ fn unqualified_task_is_not_adopted_and_rejection_preserves_original_cause() -> R
     let mut required = request(4096);
     let key = TaskKey::new(TaskFamily::Task, &task.id);
     required.capture.required_keys.insert(key.clone());
+    // #4707 removes only the byte-digest gates; a raw Task with no
+    // qualification source stays an explicit adoption barrier.
     let error = f
         .prepare("unqualified negative", &required, &ledger)
         .unwrap_err();

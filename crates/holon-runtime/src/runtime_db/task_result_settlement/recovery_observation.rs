@@ -78,6 +78,15 @@ pub(in crate::runtime_db) fn observe_recovery_source_tx(
             },
         );
     }
+    let settled = obligation::settled_recovery_source_tx(tx, source)?;
+    // #4707: canonical tables still serve reads, but a settled recovery
+    // source whose Task body drifted away from what the settlement record
+    // acknowledged (owner, work, terminal status, or rejoin fence) is drift,
+    // not acknowledged progress. A missing Task row is normal cleanup, not
+    // drift. The judgment is independent of the settled gate above: a
+    // corrupted Task body breaks that gate itself, so the drift flag reads
+    // the settlement record and the canonical body directly.
+    let task_body_drift = settled_task_body_drift_tx(tx, source)?;
     Ok(TaskRecoverySourceObservation {
         time_independent: true,
         exact_source_digest: Some(exact_recovery_source_digest(source)?),
@@ -90,7 +99,57 @@ pub(in crate::runtime_db) fn observe_recovery_source_tx(
         wait_has_successor,
         queue_interrupted,
         agent_not_stopped,
-        settled: obligation::settled_recovery_source_tx(tx, source)?,
+        settled,
+        task_body_drift,
         paused_replays,
     })
+}
+
+fn settled_task_body_drift_tx(tx: &Transaction<'_>, source: &MessageEnvelope) -> Result<bool> {
+    let Some(result_id) = source.source_refs.get("task_result_message_id") else {
+        return Ok(false);
+    };
+    let Some(record) = super::latest_for_message_tx(tx, result_id)? else {
+        return Ok(false);
+    };
+    if record.agent_id != source.agent_id
+        || record.state != TaskResultSettlementState::Settled
+        || source.source_refs.get("task_result_identity") != Some(&record.result_identity)
+    {
+        return Ok(false);
+    }
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM tasks WHERE task_id=?1",
+            [&record.task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let task = crate::runtime_db::repositories::decode_task_payload(&payload)?;
+    let semantic_match = task.agent_id == record.agent_id
+        && task.effective_work_item_id() == record.work_item_id.as_deref()
+        && crate::runtime_db::repositories::is_terminal_task_status(&task.status)
+        && task.rejoin_fence().is_ok_and(|fence| {
+            fence.generation == record.rejoin_generation && fence.source == record.source
+        });
+    if semantic_match {
+        return Ok(false);
+    }
+    // The settlement record and the canonical body disagree. Distinguish a
+    // qualified replacement (the shadow alias was rewritten in the same
+    // writer transaction; the rejoin fence then refuses the stale source as
+    // reducer-only) from raw corruption (the alias still carries the
+    // pre-drift digest, so the source is not acknowledged progress).
+    let canonical_digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let alias_agrees: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_domain_records
+          WHERE agent_id=?1 AND family='task' AND record_id=?2
+            AND availability='present' AND content_digest=?3)",
+        params![record.agent_id, record.task_id, canonical_digest],
+        |row| row.get(0),
+    )?;
+    Ok(!alias_agrees)
 }

@@ -161,3 +161,71 @@ pub(super) fn validate_member(
         Ok(1)
     }
 }
+
+/// #4707 load-side variant. Raw members without a qualification source stay
+/// an explicit adoption barrier; a shadow alias or eligibility digest that
+/// drifted from the canonical body is served from the canonical tables so the
+/// caller's bounded reload-and-retry converges. Writer-side prepared-vs-current
+/// checks keep the CanonicalChanged signal.
+pub(super) fn validate_member_for_load(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    seed: Option<&str>,
+    key: &WorkKey,
+    stored: &StoredRecord,
+    adopt: bool,
+) -> Result<u64> {
+    if let Some(alias) = alias(tx, scope, key)? {
+        ensure!(
+            alias.availability == WorkAvailability::Present,
+            "Work ID is pruned or has an incompatible absence observation"
+        );
+        let drifted = !(alias.digest.as_deref() == Some(stored.digest().as_str())
+            && alias.fingerprint.as_ref() == Some(&stored.fingerprint));
+        if drifted && !adopt {
+            return Err(WorkSnapshotError::CanonicalChanged {
+                key: key.clone(),
+                seed: seed.map(str::to_owned),
+                record: key.id.clone(),
+                expected: alias.digest.clone().unwrap_or_default(),
+                actual: stored.digest(),
+            }
+            .into());
+        }
+        // #4707 (S2): the canonical tables are the source of truth. A drifted
+        // shadow alias is stale, not fatal: the load serves the canonical
+        // record and lets the caller retry to completion. Writer-side
+        // prepared-vs-current checks keep the CanonicalChanged signal.
+        if drifted {
+            tracing::debug!(
+                key = %key.id,
+                "Work alias drift observed on load; serving canonical record"
+            );
+        }
+        Ok(alias.revision)
+    } else {
+        // A raw record with no qualification source is an adoption barrier
+        // (never-qualified evidence cannot enter a prepared domain); an
+        // eligibility digest that drifted from the canonical body is served
+        // from the canonical tables (#4707).
+        let expected = eligible_digest(tx, seed, key)?
+            .ok_or_else(|| WorkSnapshotError::NeedsPreparation(key.clone()))?;
+        if expected != stored.digest() {
+            if !adopt {
+                return Err(WorkSnapshotError::CanonicalChanged {
+                    key: key.clone(),
+                    seed: seed.map(str::to_owned),
+                    record: key.id.clone(),
+                    expected,
+                    actual: stored.digest(),
+                }
+                .into());
+            }
+            tracing::debug!(
+                key = %key.id,
+                "Work eligibility drift observed on load; serving canonical record"
+            );
+        }
+        Ok(1)
+    }
+}

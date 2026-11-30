@@ -114,6 +114,8 @@ fn original_query_inventory_qualifies_only_fixed_old_task_without_expanding_resi
         assert!(prepare_task_domain_snapshot_tx(tx,&scope(),&selected("late-unreceived")).is_err());
         let mut changed=task("old-task-198");changed.summary=Some("valid canonical drift".into());
         tx.execute("UPDATE tasks SET summary=?1,payload_json=?2 WHERE task_id=?3",params![changed.summary,serde_json::to_string(&changed)?,changed.id])?;
+        // #4707 (S2): digest drift keeps the CanonicalChanged reload signal;
+        // the caller reloads and retries within the bounded budget.
         assert!(matches!(prepare_task_domain_snapshot_tx(tx,&scope(),&selected("old-task-198")).err().unwrap().downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::CanonicalChanged(_))));
         assert!(tx.execute("UPDATE task_query_fixed_tasks SET content_digest=?1 WHERE inventory_id=?2 AND task_id='old-task-197'",params!["0".repeat(64),fixed.id]).is_err());
         Ok(())

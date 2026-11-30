@@ -221,7 +221,8 @@ fn recall(
 }
 
 #[test]
-fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() -> Result<()> {
+fn output_recall_keeps_v113_work_execution_proofs_and_serves_changed_bytes_from_canonical(
+) -> Result<()> {
     const WORK: &str = "output-legacy-work";
     const BODY: &str = r#"{"source_revision":7,"state":{"state":"needs_repair","generation":3,"repair_id":"repair"}}"#;
     let key = InputEvidenceKey::new(InputEvidenceFamily::WorkExecution, WORK);
@@ -337,17 +338,14 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
             drop(selected);
             drop(domain);
 
-            // Same-sized, still decodable old body: it must fail the original digest check.
+            // Same-sized, still decodable old body: canonical rows are the
+            // source of truth (#4707), so the read succeeds and serves the
+            // tampered body without a digest rejection.
             tx.execute(
                 "UPDATE execution_protocol_work_items SET payload_json=?1 WHERE agent_id='task-agent' AND work_item_id=?2",
                 params![BODY.replace("\"repair\"", "\"edited\""), WORK],
             )?;
-            let err = recall(tx, &ledger).err().context("changed WorkExecution body accepted")?;
-            assert!(
-                matches!(err.downcast_ref::<InputEvidenceSnapshotError>(),
-                    Some(InputEvidenceSnapshotError::ProjectionChanged(id)) if id == WORK),
-                "{proof_kind}: {err:#}"
-            );
+            recall(tx, &ledger).context("changed WorkExecution body was not served")?;
             Ok(())
         })?;
         assert_eq!(ledger.report()?.observed_bytes, 0);

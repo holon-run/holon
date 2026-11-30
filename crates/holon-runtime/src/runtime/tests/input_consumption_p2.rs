@@ -1756,24 +1756,34 @@ async fn assert_mixed_operator_live_restart_with_evidence(
         let error = processing.await.unwrap_err();
         if qualified_tamper {
             use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
+            // #4707: the byte-digest gate no longer returns ProjectionChanged.
+            // Unacknowledged drift on a qualified row surfaces as an explicit
+            // writer-side re-prepare requirement, and a vanished transcript
+            // row reports its preparation debt instead.
             let expected = match defect.unwrap() {
-                "missing_transcript" => InputEvidenceSnapshotError::NeedsPreparation(format!(
-                    "transcript:{transcript_id} unavailable without tombstone"
-                )),
+                "missing_transcript" => {
+                    format!("transcript:{transcript_id} unavailable without tombstone")
+                }
                 "foreign_transcript" => {
-                    InputEvidenceSnapshotError::ProjectionChanged(transcript_id)
+                    format!("alias fingerprint drifted for {transcript_id}; writer must re-prepare")
                 }
                 "wrong_authority" => {
-                    InputEvidenceSnapshotError::ProjectionChanged(operator_id.clone())
+                    format!("alias fingerprint drifted for {operator_id}; writer must re-prepare")
                 }
                 _ => unreachable!(),
             };
-            assert_eq!(
-                error.downcast_ref::<InputEvidenceSnapshotError>(),
-                Some(&expected),
-                "{error:#}"
+            assert!(
+                matches!(
+                    error.downcast_ref::<InputEvidenceSnapshotError>(),
+                    Some(InputEvidenceSnapshotError::NeedsPreparation(message))
+                        if message == &expected
+                ),
+                "{defect:?}: {error:#}"
             );
         } else {
+            // The raw Queue rewrite does not masquerade as a re-deliverable
+            // input: the live recovery comparison against canonical
+            // predecessor evidence rejects it before the mutation applies.
             assert_eq!(
                 error.to_string(),
                 "live input recovery does not match canonical predecessor evidence",

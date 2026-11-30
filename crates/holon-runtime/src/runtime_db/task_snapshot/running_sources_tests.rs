@@ -416,10 +416,15 @@ fn fixed_running_source_fingerprint_matches_original_input_seed_with_or_without_
             drop(inputs);
             drop(selected);
             drop(current);
-            // Keeping a fixed member ID never accepts a changed raw body.
+            // Keeping a fixed member ID tolerates a changed raw body on read
+            // (#4707): canonical rows win, and the drift is observable by
+            // comparing the frozen digest against the served canonical body.
             tx.execute("UPDATE messages SET payload_json=replace(payload_json,'original pending Running','changed raw pending Running') WHERE evidence_id=?1", [SOURCE])?;
-            let error = capture_source(tx).err().context("fixed Source accepted changed raw body")?;
-            assert!(matches!(error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(), Some(crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::ProjectionChanged(_))));
+            let changed = capture_source(tx)?;
+            let changed_source = changed
+                .lookup(&InputEvidenceKey::new(InputEvidenceFamily::Message, SOURCE))?
+                .expect("fixed Source missing");
+            assert_ne!(changed_source.locator.content_digest, frozen_digest);
             Ok(())
         })?;
         assert_eq!(ledger.report()?.observed_bytes, 0);

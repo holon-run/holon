@@ -2537,6 +2537,18 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         Some(&message.id),
                     )?;
                 }
+                // #4707: the reloaded canonical table serves reads, but a
+                // settled recovery source whose Task body drifted away from
+                // what the settlement record acknowledged is not consumed as
+                // progress. Bounded defers escalate instead of silently
+                // swallowing the drift.
+                if super::task_reads::settled_recovery_source_drift(message, captured_tasks)? {
+                    return Ok(CanonicalClaimOutcome::RetainQueued {
+                        scenario_class:
+                            crate::domain::scheduler::SchedulerScenarioClass::Settlement,
+                        reason: "settled_recovery_source_drift_without_projection_ack",
+                    });
+                }
                 if super::task_reads::settled_recovery_source(message, captured_tasks)? {
                     return Ok(CanonicalClaimOutcome::ConsumeSettledRecoverySource);
                 }

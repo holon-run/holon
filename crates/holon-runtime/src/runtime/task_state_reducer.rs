@@ -293,7 +293,7 @@ impl RuntimeHandle {
     ) -> Result<TaskRecord> {
         for attempt in 0..TASK_TRANSITION_MAX_ATTEMPTS {
             match self
-                .apply_task_transition_attempt(&transition, emit_event)
+                .apply_task_transition_attempt(&transition, emit_event, attempt > 0)
                 .await
             {
                 Ok(record) => return Ok(record),
@@ -314,6 +314,24 @@ impl RuntimeHandle {
                 Err(error) if task_transition_error_is_retryable_conflict(&error) => {
                     return Err(TaskTransitionRetryExhausted { source: error }.into());
                 }
+                Err(error)
+                    if task_transition_error_is_canonical_conflict(&error)
+                        && attempt + 1 < TASK_TRANSITION_MAX_ATTEMPTS =>
+                {
+                    // The resident Task domain is stale relative to canonical
+                    // (#4707): the next attempt reloads the domain from the
+                    // canonical tables and re-prepares the transition.
+                    tracing::warn!(
+                        task_id = %transition.task.id,
+                        error = %error,
+                        attempt = attempt + 1,
+                        "Task settlement observed a canonical change; reloading domain and retrying"
+                    );
+                    continue;
+                }
+                Err(error) if task_transition_error_is_canonical_conflict(&error) => {
+                    return Err(TaskTransitionRetryExhausted { source: error }.into());
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -324,6 +342,7 @@ impl RuntimeHandle {
         &self,
         transition: &TaskTransition<'_>,
         emit_event: bool,
+        reload_domain: bool,
     ) -> Result<TaskRecord> {
         let task = transition.task;
         if let Some(source) = &transition.original_child_diagnostic {
@@ -355,7 +374,11 @@ impl RuntimeHandle {
             )]),
         };
         let mutation = agent_guard.as_mut().expect("prepared mutation");
-        mutation.prepare_owner_task_request(&request).await?;
+        if reload_domain {
+            mutation.reload_owner_task_request(&request).await?;
+        } else {
+            mutation.prepare_owner_task_request(&request).await?;
+        }
         let task_read = mutation.capture_task_read(&request)?;
         let latest_task = super::task_reads::task_record(&task_read.tasks, &task.id)?.cloned();
         if transition.admit_result_message
@@ -669,7 +692,7 @@ impl RuntimeHandle {
                 && is_terminal_task_status(&task.status),
             fault: self.take_transition_fault(),
         };
-        let (commit, _original_deletion) = agent_guard
+        let commit = agent_guard
             .as_mut()
             .expect("prepared mutation")
             .commit_task_transition(
@@ -685,7 +708,20 @@ impl RuntimeHandle {
                 true,
                 transition.original_command_creation.clone(),
             )
-            .await?;
+            .await;
+        // #4707 (S2): a commit-time CanonicalChanged is the identical
+        // stale-baseline signal as the reload path above — the published
+        // domain drifted from the canonical tables. Surface it as a
+        // retryable conflict so the outer loop reloads and re-prepares
+        // instead of aborting the settlement. The prepared mutation (and its
+        // local agent guard) is dropped before the retry re-locks.
+        let (commit, _original_deletion) = match commit {
+            Ok(committed) => committed,
+            Err(error) => {
+                drop(agent_guard);
+                return Err(error);
+            }
+        };
         #[cfg(test)]
         if let Some(pause) = snapshot_pause.as_ref() {
             pause
@@ -1305,6 +1341,19 @@ impl RuntimeHandle {
 
 fn task_transition_error_is_retryable_conflict(error: &anyhow::Error) -> bool {
     crate::runtime_db::retryable_state_transition_conflict(error).is_some()
+}
+
+/// A `CanonicalChanged` observed by Task settlement: the resident domain is
+/// stale relative to the canonical tables. The caller reloads the domain and
+/// retries the operation with a bounded budget (#4707) instead of aborting
+/// the parent Turn with a non-retryable error.
+fn task_transition_error_is_canonical_conflict(error: &anyhow::Error) -> bool {
+    use crate::runtime_db::task_snapshot::TaskSnapshotError;
+    error.chain().any(|source| {
+        source
+            .downcast_ref::<TaskSnapshotError>()
+            .is_some_and(|error| matches!(error, TaskSnapshotError::CanonicalChanged(_)))
+    })
 }
 
 fn should_emit_task_result_brief(task: &TaskRecord) -> bool {

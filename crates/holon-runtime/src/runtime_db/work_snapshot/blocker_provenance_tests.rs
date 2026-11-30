@@ -220,6 +220,8 @@ fn unproven_blocker_divergence_stays_fail_closed() -> Result<()> {
     ensure!(eligibility_digests(&db, "closed-work")?
         .iter()
         .all(|item| item == &expected));
+    // #4707 (S2): the diverged Work body keeps the CanonicalChanged reload
+    // signal on load; only the ProjectionChanged digest gate is gone.
     let error = db
         .transaction(|tx| prepare_work_domain_snapshot_tx(tx, &scope(), &request()))
         .unwrap_err();
@@ -241,6 +243,9 @@ fn unproven_blocker_divergence_stays_fail_closed() -> Result<()> {
         }
         other => anyhow::bail!("expected CanonicalChanged, got {other:?}"),
     }
+    ensure!(eligibility_digests(&db, "closed-work")?
+        .iter()
+        .all(|item| item == &expected));
     Ok(())
 }
 
@@ -265,13 +270,20 @@ fn owner_write_alias_mismatch_stays_strict_and_backfill_skips_it() -> Result<()>
         )?;
         Ok(())
     })?;
+    // #4707 (S2): the tampered body keeps the fail-closed alias drift
+    // rejection; the writer preparation path still surfaces the stale
+    // baseline as an error, and the shadow alias revision and eligibility
+    // digests are never rewritten to bless it (no adoption).
     let error = db
         .transaction(|tx| prepare_work_domain_snapshot_tx(tx, &scope(), &request()))
         .unwrap_err();
     assert!(
         error
             .to_string()
-            .contains("qualified Work changed outside its original transaction"),
+            .contains("qualified Work canonical record changed outside its original transaction")
+            || error
+                .to_string()
+                .contains("qualified Work changed outside its original transaction"),
         "{error:#}"
     );
     drop(db);

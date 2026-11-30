@@ -101,6 +101,11 @@ fn task_message_actual_assignment_length_is_reserved_before_projection_read() ->
     let original = freeze(&f, "task:assignment-material", next)?;
     let mut request = load_request();
     request.byte_limit = 1024 * 1024;
+    // Writer-side validation stays fail-closed (#4707): the assignment drift
+    // must be re-qualified before the row is rewritten, so the write fails
+    // on the drifted proof instead of charging the budget with the 256KiB
+    // assignment. The assignment stays a SQL charge, never a materialized
+    // observation.
     let error = execute(&f, &original, &request, &ledger).unwrap_err();
     assert!(
         !matches!(

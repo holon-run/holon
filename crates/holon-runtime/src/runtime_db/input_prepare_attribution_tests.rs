@@ -55,7 +55,7 @@ fn prepare_context(
 ) -> Result<ResidentInputEvidence> {
     db.transaction(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        prepare_named_input_evidence_tx(tx, &scope(), request, &read, false)
+        prepare_named_input_evidence_tx(tx, &scope(), request, &read)
     })
 }
 
@@ -114,7 +114,7 @@ fn owner_change_bootstrap_prepare_is_attributed() -> Result<()> {
 }
 
 #[test]
-fn legacy_first_delivery_backfill_is_attributed() -> Result<()> {
+fn legacy_first_delivery_loads_without_writer_backfill() -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         append_message_tx(tx, &message("legacy-msg"))?;
         Ok(())
@@ -130,14 +130,24 @@ fn legacy_first_delivery_backfill_is_attributed() -> Result<()> {
     let run = prepare_attribution::take_last_run().expect("published run");
     assert_eq!(run.source, "owner_change");
     assert_eq!(run.records, 1);
+    // #4707: snapshot loads never perform in-transaction qualification
+    // backfills. The legacy row is served read-only from the canonical
+    // table, no alias row is minted, and no re-read is attributed.
     assert_eq!(
-        run.qualification_backfills, 1,
-        "legacy first delivery backfills the missing qualification"
+        run.qualification_backfills, 0,
+        "loads must not backfill qualification"
     );
-    assert!(
-        stage_count("db.input.prepare.op.qualification_reread") >= before + 1,
-        "a qualification backfill is followed by a counted re-read"
+    assert_eq!(
+        stage_count("db.input.prepare.op.qualification_reread"),
+        before,
+        "no backfill means no re-read"
     );
+    let aliases: i64 = db.connection()?.query_row(
+        "SELECT COUNT(*) FROM input_evidence_current WHERE family='message' AND record_id='legacy-msg'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(aliases, 0, "the read mints no alias row");
     Ok(())
 }
 

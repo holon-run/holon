@@ -1,4 +1,4 @@
-use super::qualification::{eligible_digest, manifests, validate_member};
+use super::qualification::{eligible_digest, manifests, validate_member_for_load};
 use super::*;
 use crate::runtime_db::task_result_settlement::{
     TaskResultSettlementRecord, TaskResultSettlementState,
@@ -433,13 +433,14 @@ fn load_selected_with_scope_material(
         let item = stored_on(tx, &scope.agent_id, &key)?;
         match item {
             Some(item) => {
-                validate_member(tx, scope, seed.as_deref(), &key, &item)?;
+                validate_member_for_load(tx, scope, seed.as_deref(), &key, &item, !prepare)?;
                 let related_task = if matches!(item.fact, CanonicalTaskFact::ResultSettlement(_)) {
                     let observation = result_relation::observe_result_dependency_tx(
                         tx,
                         scope,
                         seed.as_deref(),
                         &item,
+                        true,
                         request,
                         material,
                     )?;
@@ -638,7 +639,7 @@ fn load_selected_with_scope_material(
     }
     let mut records = Vec::new();
     for (key, item) in &stored {
-        let r = validate_member(tx, scope, seed.as_deref(), key, item)?;
+        let r = validate_member_for_load(tx, scope, seed.as_deref(), key, item, !prepare)?;
         let content_digest = item.digest();
         let value = Alias {
             revision: r,
@@ -647,7 +648,10 @@ fn load_selected_with_scope_material(
             projection_digest: Some(item.projection_digest.clone()),
         };
         records.push(item.qualified(scope, r)?);
-        if prepare {
+        // #4707: a member without any qualification source stays an adoption
+        // barrier upstream in validate_member_for_load; only members that
+        // already carry a shadow/eligibility source sync their alias here.
+        if prepare && qualification::has_qualification_source(tx, scope, seed.as_deref(), key)? {
             upsert_alias(tx, scope, key, &value)?;
         }
         if let Some(qualification) = qualification.as_deref_mut() {

@@ -24,6 +24,12 @@ pub(crate) struct TaskRecoverySourceObservation {
     pub queue_interrupted: bool,
     pub agent_not_stopped: bool,
     pub settled: bool,
+    /// #4707: the settled Task body drifted away from what the settlement
+    /// record acknowledged (owner, work, terminal status, or rejoin fence).
+    /// Canonical rows still serve reads, but drift is not acknowledged
+    /// progress and must not consume the source.
+    #[serde(default)]
+    pub task_body_drift: bool,
     /// Current-epoch observations for paused candidates, using this source's
     /// canonical root. Missing entries must not become negative observations.
     pub paused_replays: BTreeMap<String, TaskRecoveryReplayObservation>,
@@ -229,6 +235,28 @@ pub(in crate::runtime) fn settled_recovery_source(
     Ok(observed.settled
         && observed.durable_source_digest.as_deref()
             == Some(durable_recovery_source_digest(source)?.as_str()))
+}
+
+/// #4707: a settled recovery source whose Task body drifted away from what
+/// the settlement record acknowledged is canonical drift, not a consume
+/// admission. The poll still converges (the canonical table is reloaded),
+/// but the drifted source is retained with bounded defers instead of being
+/// consumed as acknowledged progress.
+pub(in crate::runtime) fn settled_recovery_source_drift(
+    source: &MessageEnvelope,
+    tasks: &CapturedTasks,
+) -> Result<bool> {
+    if !recovery_source_shape(source)
+        || source.source_refs.contains_key("wait_id")
+        || !source.source_refs.contains_key("task_result_owner_key")
+    {
+        return Ok(false);
+    }
+    let observed = recovery_source_observation(source, tasks)?;
+    // The drift judgment is independent of the settled gate: a corrupted
+    // Task body breaks that gate itself, so the flag reads the settlement
+    // record and the canonical body directly (#4707).
+    Ok(observed.task_body_drift)
 }
 
 pub(in crate::runtime) fn scheduler_recovery_source_required(source: &MessageEnvelope) -> bool {
@@ -811,6 +839,7 @@ mod tests {
             queue_interrupted: false,
             agent_not_stopped: false,
             settled: false,
+            task_body_drift: false,
             paused_replays: BTreeMap::new(),
         };
         assert!(observed.ensure_prepared().is_ok());

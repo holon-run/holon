@@ -311,25 +311,40 @@ fn commit_task_candidate_snapshot_tx(
             )?,
             TaskPreparationCandidateStale("selected canonical row")
         );
+        // Canonical rows are the source of truth (#4707): shadow alias or
+        // eligibility digest drift adopts the canonical observation instead
+        // of invalidating the candidate. Concurrent writers update the
+        // canonical row, shadow rows, and domain revision in one
+        // transaction, so the canonical and base-revision checks carry the
+        // reader-to-writer handoff.
         match alias(tx, scope, &dependency.key)? {
-            Some(current) => ensure!(
-                current.availability == TaskAvailability::Present
-                    && current.digest.as_deref() == Some(dependency.content_digest.as_str())
-                    && current.projection_digest.as_deref()
-                        == Some(dependency.projection_digest.as_str()),
-                TaskPreparationCandidateStale("selected alias")
-            ),
-            None => ensure!(
-                candidate.qualification.fixed.eligible_digest(
+            Some(current) => {
+                if current.availability != TaskAvailability::Present
+                    || current.digest.as_deref() != Some(dependency.content_digest.as_str())
+                    || current.projection_digest.as_deref()
+                        != Some(dependency.projection_digest.as_str())
+                {
+                    tracing::debug!(
+                        key = %dependency.key.id,
+                        "Task candidate shadow alias drift observed; trusting canonical row"
+                    );
+                }
+            }
+            None => {
+                if candidate.qualification.fixed.eligible_digest(
                     tx,
                     seed.as_deref(),
-                    &dependency.key
-                )? == Some((
+                    &dependency.key,
+                )? != Some((
                     dependency.content_digest.clone(),
                     dependency.projection_digest.clone(),
-                )),
-                TaskPreparationCandidateStale("selected eligibility")
-            ),
+                )) {
+                    tracing::debug!(
+                        key = %dependency.key.id,
+                        "Task candidate shadow eligibility drift observed; trusting canonical row"
+                    );
+                }
+            }
         }
     }
     for dependency in &candidate.qualification.absent {

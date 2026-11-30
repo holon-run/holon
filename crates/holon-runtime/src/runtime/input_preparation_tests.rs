@@ -202,8 +202,8 @@ async fn preparation_request_sql_clone_rejects_before_sidecar_commit() -> Result
     }
     let cold_total = ample.finish()?;
     drop(ample);
-    // Existing qualification follows the pooled read path. Measure its own
-    // allocation footprint instead of assuming it repeats cold initialization.
+    // A warm reload repeats the same read-only load; it never repeats the
+    // cold path's failed read plus writer re-prepare (#4707).
     let warm = ResourceReadMaterial::new(&fixture.budget, &fixture.scope)?;
     {
         let _active = warm.enter();
@@ -213,7 +213,10 @@ async fn preparation_request_sql_clone_rejects_before_sidecar_commit() -> Result
         ));
     }
     let total = warm.finish()?;
-    assert!(total.0 < cold_total.0 && total.1 < cold_total.1);
+    // Window hydration is read-only (#4707): the cold path no longer pays a
+    // failed read plus a writer re-prepare, so a warm reload costs the same
+    // read footprint, never more.
+    assert!(total.0 <= cold_total.0 && total.1 <= cold_total.1);
     drop(warm);
     assert!(total.0 > bytes && total.1 > records);
     let exact =
@@ -403,7 +406,7 @@ async fn stale_publication_generation_cannot_prepare_even_with_equal_state() -> 
 }
 
 #[tokio::test]
-async fn exact_dependency_prepares_only_qualified_current_scope_and_failure_preserves_old_root(
+async fn exact_dependency_prepares_current_scope_and_readonly_adoption_preserves_old_root(
 ) -> Result<()> {
     let fixture = Fixture::new().await?;
     let mut reservation = fixture.owner.reserve().await?;
@@ -433,7 +436,19 @@ async fn exact_dependency_prepares_only_qualified_current_scope_and_failure_pres
     request
         .mandatory_roots
         .insert(Key::new(Family::Message, &unqualified.id));
-    assert!(fixture.prepare(&reservation, &published, &request).is_err());
+    // Reads trust canonical rows (#4707): an unregistered exact dependency
+    // loads read-only instead of failing with a qualification demand.
+    let InputPreparation::Prepared(prepared) =
+        fixture.prepare(&reservation, &published, &request)?
+    else {
+        panic!("unregistered exact dependency must load read-only");
+    };
+    let captured = prepared.inputs.capture_for_request(&request)?;
+    assert!(captured
+        .lookup(&Key::new(Family::Message, &unqualified.id))?
+        .is_some());
+    drop(captured);
+    // The read must not mint the shadow alias or rebase the published root.
     assert!(Arc::ptr_eq(&published, &fixture.owner.capture()?.unwrap()));
     let count: i64 = fixture.db.connection()?.query_row(
         "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND record_id=?3",
@@ -676,8 +691,9 @@ async fn input_birth_cursor_preparation_preserves_qualified_history() -> Result<
         let fixture = Fixture::new().await?;
         let reservation = fixture.owner.reserve().await?;
         let original = fixture.owner.capture()?.unwrap();
-        // Warm Scheduling first. The missing query cursor is then the only
-        // reason the requested history cannot load on the reader.
+        // Warm Scheduling first. Coverage and the missing query cursor are
+        // both derived read-only (#4707); the history below must still load
+        // without any writer-side baseline repair.
         drop(fixture.prepare(&reservation, &original, &fixture.request())?);
         fixture.db.transaction(|tx| {
             let mut history = Vec::new();
@@ -766,7 +782,9 @@ async fn input_birth_cursor_preparation_preserves_qualified_history() -> Result<
                 warm.elapsed().as_micros()
             );
         }
-        assert_eq!(cursor()?, Some(0));
+        // The reader derives the birth cursor from the member ledger (#4707);
+        // a pure preparation read never stamps the baseline cursor row.
+        assert_eq!(cursor()?, None);
         fixture.db.transaction(|tx| {
             tx.execute_batch("DROP TRIGGER reject_scheduling_rewrite;")?;
             tx.execute(
