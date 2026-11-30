@@ -348,6 +348,7 @@ holon config credentials remove deepseek
 | OpenRouter | `OPENROUTER_API_KEY` |
 | Fireworks | `FIREWORKS_API_KEY` |
 | Together | `TOGETHER_API_KEY` |
+| TrustedRouter | `TRUSTEDROUTER_API_KEY` |
 | Mistral | `MISTRAL_API_KEY` |
 | xAI | `XAI_API_KEY` |
 | Moonshot | `MOONSHOT_API_KEY` |
@@ -472,7 +473,7 @@ holon config set providers.my-gateway.endpoints.anthropic.discovery.path /v1/mod
 - `providers.<id>.discovery` 是提供商级默认配置；`providers.<id>.endpoints.<endpoint_id>.discovery` 可按端点覆盖。
 - `kind`：`openai_models` 或 `disabled`。`disabled` 会关闭包括 `openai_chat_completions` 默认 `/v1/models` 回退在内的自动发现。
 - `path`：相对于生效端点的 `base_url`。配置加载时会拒绝绝对 URL、`..` 路径段、查询串、片段和百分号转义，拼接后的 URL 不会离开端点所在源。
-- `decoder`：可选，指定如何解析模型列表响应。默认为 `openai_compatible`。内置 `magpie` 提供商已默认启用 `magpie` 解码器；若自定义网关返回带 `display_name`/`owned_by`/`context_window`/`kind` 的 Magpie 形态列表，也可显式设为 `magpie`。支持的解码器包括 `openai_compatible`、`magpie`、`hugging_face`、`kilo`、`near_ai`、`open_code_go`、`open_router`、`synthetic`、`tencent_token_hub`、`venice`、`vercel_ai_gateway`、`arcee`；`ollama` 由专用路径处理，不可配置。设置 `decoder` 时必须同时配置 `kind`，且 `disabled` 不能搭配 `decoder`；未知值或 `disabled` + `decoder` 属于配置错误。
+- `decoder`：可选，指定如何解析模型列表响应。默认为 `openai_compatible`。内置 `magpie` 提供商已默认启用 `magpie` 解码器；若自定义网关返回带 `display_name`/`owned_by`/`context_window`/`kind` 的 Magpie 形态列表，也可显式设为 `magpie`。支持的解码器包括 `openai_compatible`、`magpie`、`hugging_face`、`kilo`、`near_ai`、`open_code_go`、`open_router`、`synthetic`、`tencent_token_hub`、`trusted_router`、`venice`、`vercel_ai_gateway`、`arcee`；`ollama` 由专用路径处理，不可配置。设置 `decoder` 时必须同时配置 `kind`，且 `disabled` 不能搭配 `decoder`；未知值或 `disabled` + `decoder` 属于配置错误。
 - 未配置 `discovery` 时保持原有行为。未知 `kind` 值与未知字段会直接报配置错误，不会静默回退。
 - 发现缓存按 `provider@endpoint` 隔离；修改某端点的 `base_url` 或 `discovery.path` 只会让该端点的缓存失效。
 

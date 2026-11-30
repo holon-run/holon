@@ -1960,6 +1960,86 @@ fn magpie_explicit_config_overrides_built_in_defaults() {
 }
 
 #[test]
+fn built_in_trustedrouter_provider_uses_openai_chat_and_public_discovery() {
+    use holon_domain::model_values::{
+        provider_definition, ModelDiscoveryAuth, ModelDiscoveryDecoder, ModelDiscoveryRoute,
+        ProviderCatalogPolicy,
+    };
+
+    let definition = provider_definition("trustedrouter").expect("built-in trustedrouter");
+    assert_eq!(
+        definition.catalog_policy,
+        ProviderCatalogPolicy::DiscoveryOnly
+    );
+    let discovery = definition
+        .discovery
+        .expect("trustedrouter discovery definition");
+    assert_eq!(discovery.auth, ModelDiscoveryAuth::Public);
+    assert_eq!(discovery.route, ModelDiscoveryRoute::OpenAiV1);
+    assert_eq!(discovery.decoder, ModelDiscoveryDecoder::TrustedRouter);
+
+    let empty_env = HashMap::new();
+    let providers = super::built_in_provider_registry_with_settings(&empty_env).unwrap();
+    let trustedrouter = providers
+        .get(&ProviderId::parse("trustedrouter").unwrap())
+        .expect("built-in trustedrouter provider");
+
+    assert_eq!(
+        trustedrouter.transport,
+        ProviderTransportKind::OpenAiChatCompletions
+    );
+    assert_eq!(trustedrouter.base_url, "https://api.trustedrouter.com/v1");
+    assert_eq!(trustedrouter.auth.source, CredentialSource::Env);
+    assert_eq!(trustedrouter.auth.kind, CredentialKind::ApiKey);
+    assert_eq!(
+        trustedrouter.auth.env.as_deref(),
+        Some("TRUSTEDROUTER_API_KEY")
+    );
+    assert!(trustedrouter.credential.is_none());
+    assert!(!provider_has_usable_auth(trustedrouter));
+
+    // Public discovery remains refreshable without an inference API key.
+    let status = holon_provider::model_discovery::discovery_cache_status_for_provider(
+        trustedrouter,
+        None,
+        &holon_provider::model_discovery::ModelDiscoveryCacheFile::default(),
+        std::time::Duration::from_secs(3600),
+        false,
+    );
+    assert!(status.supports_auto_refresh);
+    assert_eq!(
+        status.state,
+        holon_provider::model_discovery::ModelDiscoveryCacheState::Missing
+    );
+
+    let with_key = HashMap::from([(
+        "TRUSTEDROUTER_API_KEY".to_string(),
+        "tr-test-key".to_string(),
+    )]);
+    let providers_with_key = super::built_in_provider_registry_with_settings(&with_key).unwrap();
+    let configured = providers_with_key
+        .get(&ProviderId::parse("trustedrouter").unwrap())
+        .expect("built-in trustedrouter provider");
+    assert_eq!(configured.credential.as_deref(), Some("tr-test-key"));
+    assert!(provider_has_usable_auth(configured));
+
+    let doc_entries = super::built_in_provider_doc_entries().unwrap();
+    let entry = doc_entries
+        .iter()
+        .find(|entry| entry.legacy_provider.as_str() == "trustedrouter")
+        .expect("trustedrouter should be projected into the provider catalog");
+    assert_eq!(entry.provider.as_str(), "trustedrouter");
+    assert_eq!(entry.endpoint.as_str(), "default");
+    assert_eq!(
+        entry.transport,
+        ProviderTransportKind::OpenAiChatCompletions
+    );
+    assert_eq!(entry.base_url, "https://api.trustedrouter.com/v1");
+    assert_eq!(entry.auth_env.as_deref(), Some("TRUSTEDROUTER_API_KEY"));
+    assert!(!entry.credential_optional);
+}
+
+#[test]
 fn materialize_provider_config_preserves_builtin_runtime_fields() {
     let settings_env = HashMap::new();
     let mut built_ins = super::built_in_provider_registry_with_settings(&settings_env).unwrap();

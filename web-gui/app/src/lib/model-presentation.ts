@@ -19,7 +19,8 @@ const brands: Record<string, [string, string]> = {
   venice: ["Venice AI", ""], "minimax-cn": ["MiniMax · 国内", "海螺"], typesafe: ["Typesafe", "Decision JEV"],
   xai: ["xAI", "Grok"], mistral: ["Mistral", ""], nvidia: ["NVIDIA", "英伟达"],
   huggingface: ["Hugging Face", "HF"], fireworks: ["Fireworks", ""],
-  together: ["Together AI", ""], "vercel-ai-gateway": ["Vercel AI Gateway", ""],
+  together: ["Together AI", ""], trustedrouter: ["TrustedRouter", "gateway 聚合"],
+  "vercel-ai-gateway": ["Vercel AI Gateway", ""],
 };
 const variants: Record<string, [string, string]> = {
   "dashscope-coding-plan": ["dashscope", "Coding Plan"],

@@ -733,6 +733,7 @@ fn config_inspection_loads_provider_state_without_resolved_model() {
             "SYNTHETIC_API_KEY",
             "TOKENHUB_API_KEY",
             "TOGETHER_API_KEY",
+            "TRUSTEDROUTER_API_KEY",
             "VENICE_API_KEY",
             "VOLCENGINE_API_KEY",
             "VOLCENGINE_IMAGE_OPENAI_API_KEY",

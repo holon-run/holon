@@ -10,8 +10,8 @@ summary: Holon 内置支持的所有模型和提供商的完整参考。
 
 # Supported Models
 
-Holon includes built-in configuration for **38 provider accounts**
-across **52 endpoints** and **429 models**.
+Holon includes built-in configuration for **39 provider accounts**
+across **53 endpoints** and **429 models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -77,6 +77,7 @@ used in existing `provider/model` refs and config shortcuts.
 | `tencent-tokenhub` | `messages` | `tencent-tokenhub-messages` | Anthropic Messages | `https://tokenhub.tencentmaas.com` | `TOKENHUB_API_KEY` |
 | `tencent-tokenhub` | `responses` | `tencent-tokenhub-responses` | OpenAI Responses | `https://tokenhub.tencentmaas.com/v1` | `TOKENHUB_API_KEY` |
 | `together` | `default` | `together` | OpenAI Chat Completions | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` |
+| `trustedrouter` | `default` | `trustedrouter` | OpenAI Chat Completions | `https://api.trustedrouter.com/v1` | `TRUSTEDROUTER_API_KEY` |
 | `typesafe` | `default` | `typesafe` | AI Evaluation Model | `https://api.typesafe.ai/v1/systemone` | `TYPESAFE_API_KEY` |
 | `venice` | `default` | `venice` | OpenAI Chat Completions | `https://api.venice.ai/api/v1` | `VENICE_API_KEY` |
 | `vercel-ai-gateway` | `default` | `vercel-ai-gateway` | Anthropic Messages | `https://ai-gateway.vercel.sh` | `VERCEL_OIDC_TOKEN or AI_GATEWAY_API_KEY or VERCEL_AI_GATEWAY_API_KEY` |
