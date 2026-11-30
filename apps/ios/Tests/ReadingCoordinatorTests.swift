@@ -2625,6 +2625,45 @@ final class ReadingCoordinatorTests: XCTestCase {
         coordinator.disconnect()
     }
 
+    func testRetryReplacesConflictingCachedHistoryWithValidatedLiveSnapshot() async throws {
+        let cache = ReadingCache(file: nil)
+        let authority = identity()
+        let partition = try seed(cache, authority: authority)
+        let fake = ReadingFakeTransport(authority: authority)
+        let cachedTurn = readingTurn("turn", index: 1)
+        let liveTurn = readingTurn("turn", index: 1,
+                                   detailCoverage: .object(["kind": .string("complete")]))
+        // A single server response with inconsistent turns must still fail validation.
+        await fake.setLiveTurns([cachedTurn, liveTurn])
+        let coordinator = ReadingCoordinator(cache: cache, prefetchBriefLimit: 0)
+        coordinator.activate(transport: fake, identity: authority, apiBaseURL: url)
+        coordinator.selectAgent("A")
+        try await wait { coordinator.status == .incompatible && !coordinator.isRefreshing }
+        XCTAssertEqual(turnIDs(coordinator), ["old", "turn"])
+        XCTAssertEqual(coordinator.readingPosition, "old")
+        XCTAssertNotNil(coordinator.briefs["brief"])
+        XCTAssertTrue(coordinator.isShowingCachedContent)
+
+        // Both windows are individually valid now, but their overlap still conflicts.
+        await fake.setLiveTurns([liveTurn])
+        await coordinator.refresh()
+        XCTAssertEqual(coordinator.status, .live)
+        XCTAssertFalse(coordinator.isShowingCachedContent)
+        XCTAssertEqual(coordinator.snapshot?.raw["turns"], .array([liveTurn]))
+        XCTAssertNil(coordinator.readingPosition)
+        XCTAssertTrue(coordinator.briefs.isEmpty)
+        XCTAssertTrue(coordinator.canLoadHistory)
+        XCTAssertEqual(cache.load(partition, agentID: "A")?.snapshot?["turns"], .array([liveTurn]))
+        try await wait { await fake.openedAfter == ["live-1"] }
+
+        await fake.setHistoryTurns([readingTurn("old", index: 0)])
+        await coordinator.loadHistory()
+        XCTAssertEqual(turnIDs(coordinator), ["old", "turn"])
+        let requestedCursors = await fake.historyCursors
+        XCTAssertEqual(requestedCursors, ["older-1"])
+        coordinator.disconnect()
+    }
+
     func testConversationRefreshFailurePreservesCacheAndStillPublishesRoster() async throws {
         let failures: [any Error] = [ReadingFakeTransport.Failure.offline, HolonConversationError.malformedProtocol]
         for error in failures {
