@@ -21454,7 +21454,7 @@
       "review": null
     },
     {
-      "route_ref": "opencode-go@default/hy4-flash-free",
+      "route_ref": "opencode-go@default/hy4-flash",
       "facts": {
         "context_window_tokens": 1048576,
         "default_max_output_tokens": null,
@@ -23455,7 +23455,7 @@
       "review": null
     },
     {
-      "route_ref": "opencode-go@default/step-5-preview",
+      "route_ref": "opencode-go@default/step-5",
       "facts": {
         "context_window_tokens": 1000000,
         "default_max_output_tokens": 65536,
@@ -25020,7 +25020,7 @@
       }
     },
     {
-      "route_ref": "opencode-go@messages/hy4-flash-free",
+      "route_ref": "opencode-go@messages/hy4-flash",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -25343,113 +25343,6 @@
           "models.dev/endpoint-review.md",
           "models.dev/metadata-evidence.md",
           "https://opencode.ai/inference/go/v1/models"
-        ]
-      }
-    },
-    {
-      "route_ref": "opencode-go@messages/kimi-k2.7-code",
-      "facts": {
-        "context_window_tokens": null,
-        "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
-        "runtime_max_output_tokens": 8192,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": false,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "auto_compact_token_limit": null,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": true,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          },
-          "context_window_tokens": 262144,
-          "default_max_output_tokens": 262144,
-          "default_verbosity": null,
-          "effective_context_window_percent": 95,
-          "max_output_tokens_upper_limit": 262144,
-          "tool_output_truncation_estimated_tokens": 2500
-        },
-        "route": {
-          "auto_compact_token_limit": null,
-          "capabilities": {
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
-          },
-          "context_window_tokens": null,
-          "default_max_output_tokens": null,
-          "default_verbosity": null,
-          "effective_context_window_percent": null,
-          "max_output_tokens_upper_limit": null,
-          "reasoning_effort_options": []
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "route_builtin",
-            "context_window_tokens": "route_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "route_builtin",
-            "prompt_budget_estimated_tokens": "runtime_default",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "route_builtin",
-            "verbosity": "route_builtin",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "route_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
-          },
-          "constraints": [
-            {
-              "field": "image_input",
-              "kind": "disabled",
-              "source": "endpoint_policy",
-              "requested": "true",
-              "effective": "false"
-            },
-            {
-              "field": "supports_reasoning",
-              "kind": "disabled",
-              "source": "endpoint_policy",
-              "requested": "true",
-              "effective": "false"
-            }
-          ]
-        }
-      },
-      "context_status": "unknown",
-      "output_status": "unknown",
-      "review": {
-        "owner": "holon-model-provider",
-        "reviewed_at": "2026-10-28",
-        "reason": "Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools.",
-        "recheck": "Recheck exact Go endpoint limits and translated capabilities.",
-        "evidence": [
-          "models.dev/endpoint-review.md",
-          "models.dev/metadata-evidence.md"
         ]
       }
     },
@@ -27268,7 +27161,7 @@
       "review": null
     },
     {
-      "route_ref": "opencode-go@messages/step-5-preview",
+      "route_ref": "opencode-go@messages/step-5",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -28697,7 +28590,7 @@
       }
     },
     {
-      "route_ref": "opencode-go@responses/hy4-flash-free",
+      "route_ref": "opencode-go@responses/hy4-flash",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,
@@ -29020,113 +28913,6 @@
           "models.dev/endpoint-review.md",
           "models.dev/metadata-evidence.md",
           "https://opencode.ai/inference/go/v1/models"
-        ]
-      }
-    },
-    {
-      "route_ref": "opencode-go@responses/kimi-k2.7-code",
-      "facts": {
-        "context_window_tokens": null,
-        "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
-        "prompt_budget_estimated_tokens": 128000,
-        "runtime_max_output_tokens": 8192,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": false,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "auto_compact_token_limit": null,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": true,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          },
-          "context_window_tokens": 262144,
-          "default_max_output_tokens": 262144,
-          "default_verbosity": null,
-          "effective_context_window_percent": 95,
-          "max_output_tokens_upper_limit": 262144,
-          "tool_output_truncation_estimated_tokens": 2500
-        },
-        "route": {
-          "auto_compact_token_limit": null,
-          "capabilities": {
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
-          },
-          "context_window_tokens": null,
-          "default_max_output_tokens": null,
-          "default_verbosity": null,
-          "effective_context_window_percent": null,
-          "max_output_tokens_upper_limit": null,
-          "reasoning_effort_options": []
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "route_builtin",
-            "context_window_tokens": "route_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "route_builtin",
-            "prompt_budget_estimated_tokens": "runtime_default",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "route_builtin",
-            "verbosity": "route_builtin",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "route_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
-          },
-          "constraints": [
-            {
-              "field": "image_input",
-              "kind": "disabled",
-              "source": "endpoint_policy",
-              "requested": "true",
-              "effective": "false"
-            },
-            {
-              "field": "supports_reasoning",
-              "kind": "disabled",
-              "source": "endpoint_policy",
-              "requested": "true",
-              "effective": "false"
-            }
-          ]
-        }
-      },
-      "context_status": "unknown",
-      "output_status": "unknown",
-      "review": {
-        "owner": "holon-model-provider",
-        "reviewed_at": "2026-10-28",
-        "reason": "Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools.",
-        "recheck": "Recheck exact Go endpoint limits and translated capabilities.",
-        "evidence": [
-          "models.dev/endpoint-review.md",
-          "models.dev/metadata-evidence.md"
         ]
       }
     },
@@ -30717,7 +30503,7 @@
       }
     },
     {
-      "route_ref": "opencode-go@responses/step-5-preview",
+      "route_ref": "opencode-go@responses/step-5",
       "facts": {
         "context_window_tokens": null,
         "default_max_output_tokens": null,

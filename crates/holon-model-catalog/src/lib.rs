@@ -1742,7 +1742,7 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
                         image_generation: Some(false),
                         supports_reasoning: Some(false),
                         interactive_exec: Some(false),
-                        agent_turn: matches!(id, "hy4" | "hy4-flash-free" | "crouton-alpha-free" | "longcat-2.5-free")
+                        agent_turn: matches!(id, "hy4" | "hy4-flash" | "crouton-alpha-free" | "longcat-2.5-free")
                             .then_some(false),
                         ..ModelCapabilityOverride::default()
                     },

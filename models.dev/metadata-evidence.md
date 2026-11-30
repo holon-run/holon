@@ -5,6 +5,65 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-01
+
+The December 1 Beijing cycle pinned the live `models.dev` payload
+(`8941cc1098f31a496c2bc14c6d6eab1dae039f496f64e6c52a120a13e248e86e`,
+6,898,484 bytes, sampled **November 30, 2026 20:31 UTC**) against main
+`95cae4fcd`. The first pinned refresh omitted `--supplement-path`; its fresh
+49-model draft was discarded and the checked-in supplement was refreshed in
+place: 9 drafted, 56 retained, 2 removed, 147 deferred. Every drafted candidate
+was declined under a recorded boundary, so the supplement is restored to HEAD
+unchanged.
+
+Adopted route changes (all from the official
+[Go model listing](https://opencode.ai/inference/go/v1/models), 2026-11-30
+20:39 UTC, SHA-256
+`252329e67deebfade76d1c8f7959d76da762608de2377ae0d07e215585dcb551`):
+
+| Change | Facts |
+|---|---|
+| `opencode-go@{default,messages,responses}/hy4-flash-free` → `hy4-flash` | Free→paid ($0.07/$0.281); reviewed facts unchanged: 1048576 context, 983040 input, 65536 output, efforts `none`/`high`, image input. |
+| `opencode-go@{default,messages,responses}/step-5-preview` → `step-5` | Pure rename; 1000000/65536 and pricing identical. `step-5-preview-free` untouched. |
+| `opencode-go@{messages,responses}/kimi-k2.7-code` removed; `@default` retained as a historical mapping | Mirrors `kimi-k2.6`/`deepseek-v4-flash`/`glm-5.1`/`longcat-2.5-preview-free`; listing 37→35 members, `hungerg-free` also gone (never had routes). |
+
+Evaluated and not adopted: the three `macaron-v1.1` drafts (Singapore-only
+scope), the four `gpt-6*` healthcare variants (absent from the
+[OpenAI model index](https://developers.openai.com/api/docs/models.md), SHA-256
+`17ccdfe4098e838f457e2b6b104dd7ba934382220db78f7e11946d90b1af0687`),
+`stepfun/step-5` (no official StepFun source captured this cycle),
+`volcengine/kimi-k3-1-pro-261024` (internal response-only identifier), and the
+`dashscope/kimi-k3.1-pro-prime` capacity claim null→1048576/1048576 plus the
+`dashscope/kimi-k3` description tweak (aggregator-only, no Alibaba evidence).
+`openai/gpt-realtime-2.1` and `xiaomi/mimo-v2.5-pro-ultraspeed` stay
+MissingUpstream-retained: the OpenAI index still lists Realtime 2.1 and
+Xiaomi's pages still list the ultraspeed model.
+
+Scheduled retirements recorded with no route change: Tencent
+[2602](https://cloud.tencent.com/announce/detail/2602) retires `hy3`,
+`hunyuan-t1-vision-20250916`, `hy-vision-2.0-instruct`, `hy-role`, and
+`hunyuan-role-latest` at Beijing 2026-12-30 00:00 (nine `tencent-tokenhub`
+routes affected; `opencode-go@*/hy3` unaffected while the Go listing serves
+`hy3`); Mistral models.md (Wayback capture, byte-identical to the 11-18
+archive) deprecates `mistral-medium-3-5`/`mistral-large-2512` with retirement
+2027-04-30 and no in-ledger routes, while upstream `codestral-latest`/
+`mistral-medium-latest` deprecated flags stay uncorroborated because the
+official table carries no `-latest` alias rows.
+
+Re-verified unchanged: all five in-ledger Venice routes match the live
+[models API](https://api.venice.ai/api/v1/models) fields exactly
+(`venice-uncensored-1-2` 128000/8192 included); lightning lost `betaModel` but
+keeps `traits: []`, so decision #092 still blocks admission (capacity now
+262144/32768). DashScope `qwen4-max-preview` is confirmed retired with
+automatic routing to `qwen4-max`
+([qwen4-max page](https://www.alibabacloud.com/help/en/model-studio/qwen4-max));
+no in-ledger route. `gemini-4-argon`: Google's
+[models index](https://ai.google.dev/gemini-api/docs/models) prose "Max output
+64K / 1M tokens" conflicts with the upstream `google` entry's 32768; ambiguous
+prose is not converted and `gemini@default/gemini-4-argon` keeps 32768 pending
+a precise google@default contract; the Go promo-price expiry is a cost change
+only.
+
 ## Incremental review: 2026-11-30
 
 The November 30 Beijing cycle pinned the live `models.dev` payload

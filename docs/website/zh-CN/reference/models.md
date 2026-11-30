@@ -328,11 +328,11 @@ and capabilities.
 | `opencode-go` | `grok-4.7` | `opencode-go/grok-4.7` | 500000 | 500000 | ✅ | ✅ |
 | `opencode-go` | `hy3` | `opencode-go/hy3` | 256000 | 128000 | ✅ | — |
 | `opencode-go` | `hy4` | `opencode-go/hy4` | 1048576 | — | ✅ | ✅ |
-| `opencode-go` | `hy4-flash-free` | `opencode-go/hy4-flash-free` | 1048576 | — | ✅ | ✅ |
+| `opencode-go` | `hy4-flash` | `opencode-go/hy4-flash` | 1048576 | — | ✅ | ✅ |
 | `opencode-go` | `hy4-preview` | `opencode-go/hy4-preview` | 1024000 | 64000 | ✅ | — |
 | `opencode-go` | `iceman-contributor-free` | `opencode-go/iceman-contributor-free` | 262144 | — | ✅ | — |
 | `opencode-go` | `kimi-k2.6` | `opencode-go@default/kimi-k2.6` | 262144 | 262144 | ✅ | ✅ |
-| `opencode-go` | `kimi-k2.7-code` | `opencode-go/kimi-k2.7-code` | 262144 | 262144 | ✅ | ✅ |
+| `opencode-go` | `kimi-k2.7-code` | `opencode-go@default/kimi-k2.7-code` | 262144 | 262144 | ✅ | ✅ |
 | `opencode-go` | `kimi-k3` | `opencode-go/kimi-k3` | 1048576 | 131072 | ✅ | ✅ |
 | `opencode-go` | `kimi-k3.1-pro` | `opencode-go/kimi-k3.1-pro` | 1048576 | — | ✅ | ✅ |
 | `opencode-go` | `longcat-2.0` | `opencode-go/longcat-2.0` | 1000000 | 131072 | ✅ | — |
@@ -356,7 +356,7 @@ and capabilities.
 | `opencode-go` | `qwen3.8-flash` | `opencode-go/qwen3.8-flash` | 1000000 | 131072 | ✅ | ✅ |
 | `opencode-go` | `qwen3.8-max` | `opencode-go/qwen3.8-max` | 1000000 | 131072 | ✅ | ✅ |
 | `opencode-go` | `space-bunny` | `opencode-go@default/space-bunny` | 1048576 | 524288 | ✅ | ✅ |
-| `opencode-go` | `step-5-preview` | `opencode-go/step-5-preview` | 1000000 | 65536 | ✅ | ✅ |
+| `opencode-go` | `step-5` | `opencode-go/step-5` | 1000000 | 65536 | ✅ | ✅ |
 | `opencode-go` | `step-5-preview-free` | `opencode-go@default/step-5-preview-free` | 1000000 | 65536 | ✅ | ✅ |
 | `openrouter` | `auto` | `openrouter/auto` | 2000000 | — | ✅ | ✅ |
 | `qianfan` | `deepseek-v4-flash-0731` | `qianfan/deepseek-v4-flash-0731` | — | — | ✅ | — |

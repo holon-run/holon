@@ -9,6 +9,90 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-01 incremental review
+
+The December 1 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `8941cc1098f31a496c2bc14c6d6eab1dae039f496f64e6c52a120a13e248e86e`,
+6,898,484 bytes, sampled **November 30, 2026 20:31 UTC**) against main
+`95cae4fcd`. A first pinned refresh run omitted `--supplement-path` and its
+fresh 49-model draft was discarded; the reviewed supplement was then refreshed
+in place (9 drafted, 56 retained, 2 removed, 147 deferred).
+
+Adopted from the official [Go model listing](https://opencode.ai/inference/go/v1/models)
+(2026-11-30 20:39 UTC, SHA-256
+`252329e67deebfade76d1c8f7959d76da762608de2377ae0d07e215585dcb551`, byte-identical
+across the OpenAI/Anthropic/Zen views), which went from 37 to 35 members:
+
+- `hy4-flash-free` → `hy4-flash` (free → paid, $0.07/$0.281): the reviewed
+  facts are unchanged (1048576 context, 983040 input, 65536 output, efforts
+  `none`/`high`, image input). `opencode-go@{default,messages,responses}/hy4-flash-free`
+  is renamed `hy4-flash`.
+- `step-5-preview` → `step-5` (pure rename; 1000000/65536 and pricing
+  unchanged): `opencode-go@{default,messages,responses}/step-5-preview` is
+  renamed `step-5`. `step-5-preview-free` stays untouched — the listing still
+  serves it.
+- `kimi-k2.7-code` left the listing and the reviewed text table exactly like
+  `kimi-k2.6` before it: the translated `@messages` and `@responses` routes
+  are removed and `opencode-go@default/kimi-k2.7-code` is retained as a
+  historical mapping. DashScope, Moonshot, and Tencent TokenHub routes for the
+  same model are unaffected; no Alibaba/Moonshot/Tencent retirement evidence
+  appeared this cycle.
+- `hungerg-free` left the listing too, but never had a route.
+
+Recorded, no route change this cycle:
+
+- Tencent announcement [2602](https://cloud.tencent.com/announce/detail/2602)
+  (November 30) retires `hy3` (auto-switch `hy4-flash`),
+  `hunyuan-t1-vision-20250916`, `hy-vision-2.0-instruct`, `hy-role`, and
+  `hunyuan-role-latest` on TokenHub/ADP/CloudBase at Beijing time
+  **2026-12-30 00:00**. Nine `tencent-tokenhub@{default,messages,responses}`
+  routes are affected and stay until the effective date;
+  `opencode-go@*/hy3` is unaffected while the Go listing still serves `hy3`.
+- DashScope `qwen4-max-preview`: the [qwen4-max page](https://www.alibabacloud.com/help/en/model-studio/qwen4-max)
+  now states directly that the preview is retired with automatic routing to
+  `qwen4-max`; no in-ledger route exists.
+- Mistral upstream flags `codestral-latest` and `mistral-medium-latest` as
+  deprecated. The official [models.md](https://docs.mistral.ai/models.md) is
+  byte-identical to the November 18 archive and carries no `-latest` alias rows,
+  so this stays an aggregator-only signal. The same page deprecates
+  `mistral-medium-3-5` and `mistral-large-2512` with retirement 2027-04-30;
+  neither has an in-ledger route.
+- `gemini-4-argon`: the Go listing limit is unchanged for the third
+  consecutive sample and the 50% promo pricing expired as documented (cost
+  change only). Google's [models index](https://ai.google.dev/gemini-api/docs/models)
+  still reads "Max output 64K / 1M tokens" while the upstream `google` entry
+  says 32768; the ambiguous prose is not converted (stepfun 64K precedent), and
+  `gemini@default/gemini-4-argon` keeps 32768 pending a precise google@default
+  contract. Translated opencode-go routes stay null/8192 (native-protocol
+  boundary).
+- Venice [models API](https://api.venice.ai/api/v1/models): all five
+  in-ledger routes match the live entries exactly (128000/16384, 256000/65536,
+  128000/16384, 128000/8192, 198000/16384; all `offline:false`).
+  `nvidia-nemotron-3-5-lightning-30b-a3b` lost its `betaModel` marker but
+  `traits` remains empty, so decision #092 admission still fails; its capacity
+  now reads 262144/32768. Pareto remains on the marketing page but absent from
+  the API list.
+
+Evaluated and not adopted:
+
+- `dashscope/mindlab/macaron-v1.1-{coding-venti,venti,venti-pro}`: unchanged
+  international (Singapore) deployment scope; no Beijing default-route
+  admission.
+- `openai/gpt-6-astra-healthcare`, `openai/gpt-6.1-sol-healthcare`,
+  `openai/gpt-6.2-astra-healthcare`, `openai/gpt-6.2-sol-healthcare`: still
+  absent from the [OpenAI model index](https://developers.openai.com/api/docs/models.md).
+- `stepfun/step-5`: the upstream `stepfun` entry adds `step-5` beside
+  `step-5-preview`, but no official StepFun source was captured this cycle
+  (known coverage gap); no admission without endpoint evidence.
+- `volcengine/kimi-k3-1-pro-261024`: the dated internal response-only
+  identifier boundary is unchanged.
+- `dashscope/kimi-k3.1-pro-prime` capacity null→1048576/1048576 and the
+  `dashscope/kimi-k3` description tweak: aggregator-only claims without
+  Alibaba evidence this cycle; the supplement is restored.
+- `openai/gpt-realtime-2.1` and `xiaomi/mimo-v2.5-pro-ultraspeed` remain
+  MissingUpstream but stay: the OpenAI index still lists Realtime 2.1 and
+  Xiaomi's pages still list the ultraspeed model.
+
 ## 2026-11-30 incremental review
 
 The November 30 Beijing cycle pinned the live `models.dev` payload

@@ -125,7 +125,7 @@ fn opencode_go_models_dev_entries() -> Vec<BuiltInModelMetadata> {
         ("longcat-2.5-preview-free", "LongCat 2.5 Preview Free", 1_000_000, 131_072, true, None),
         ("step-5-preview-free", "Step 5 Preview Free", 1_000_000, 65_536, true, None),
         ("cat-jam-free", "Cat Jam Free", 262_144, 131_072, false, None),
-        ("step-5-preview", "Step 5 Preview", 1_000_000, 65_536, true, None),
+        ("step-5", "Step 5", 1_000_000, 65_536, true, None),
         ("beam-free", "Beam Free", 1_048_576, 131_072, false, None),
         ("minimax-m3.1-flash", "MiniMax M3.1 Flash", 1_000_000, 512_000, true, None),
         ("minimax-m3.1-flash-free", "MiniMax M3.1 Flash Free", 1_000_000, 512_000, true, None),
@@ -291,9 +291,9 @@ pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
         ..opencode_go_model("hy4", "Hy4", 1_048_576, Some(65_536), true, true, None)
     });
     entries.push(BuiltInModelMetadata {
-        description: "OpenCode Go native Chat Hy4 Flash Free; capacity, vision and effort follow the official Go listing; output default and account eligibility remain unconfirmed.".into(),
+        description: "OpenCode Go native Chat Hy4 Flash; capacity, vision and effort follow the official Go listing; output default and account eligibility remain unconfirmed.".into(),
         default_max_output_tokens: None,
-        ..opencode_go_model("hy4-flash-free", "Hy4 Flash Free", 1_048_576, Some(65_536), true, true, None)
+        ..opencode_go_model("hy4-flash", "Hy4 flash", 1_048_576, Some(65_536), true, true, None)
     });
     entries.push(BuiltInModelMetadata {
         description: "OpenCode Go native Chat Kimi K3; the official output ceiling does not replace the existing conservative output default.".into(),
@@ -416,12 +416,12 @@ pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
             }
             "deepseek-v4-pro" => &["high", "max"],
             "hy3" => &["none", "low", "high"],
-            "hy4" | "hy4-preview" | "hy4-flash-free" => &["none", "high"],
+            "hy4" | "hy4-preview" | "hy4-flash" => &["none", "high"],
             "kimi-k3" => &["max"],
             "minimax-m3.1-flash" | "beam-free" | "claude-haiku-5-5" => {
                 &["low", "medium", "high", "xhigh", "max"]
             }
-            "step-5-preview" => &["low", "medium", "high"],
+            "step-5" => &["low", "medium", "high"],
             "qwen3.8-max" | "qwen3.8-flash" => &["low", "medium", "xhigh"],
             "grok-4.7" => &["low", "medium", "high", "xhigh"],
             "muse-spark-1.2-contributor" | "muse-spark-1.3-contributor" => {
