@@ -131,6 +131,72 @@ fn runtime_timezone_configuration_validation_and_compatibility() {
 }
 
 #[test]
+fn auth_whole_section_set_is_atomic_and_validated() {
+    let mut config = HolonConfigFile::default();
+    let section = r#"{
+        "mode": "oidc",
+        "oidc": {
+            "issuer_url": "https://auth.example.com/realms/holon",
+            "client_id": "holon-client",
+            "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+            "redirect_uri": "http://localhost:7878/api/auth/oidc/callback"
+        },
+        "session": {"idle_ttl_seconds": 43200}
+    }"#;
+    set_config_key(&mut config, "auth", section).unwrap();
+    assert_eq!(config.auth.mode, Some(AuthenticationMode::Oidc));
+    assert_eq!(config.auth.oidc.as_ref().unwrap().client_id, "holon-client");
+    let read_back = get_config_key(&config, "auth").unwrap();
+    assert_eq!(read_back["mode"], json!("oidc"));
+    assert_eq!(read_back["oidc"]["client_id"], json!("holon-client"));
+    assert_eq!(read_back["session"]["idle_ttl_seconds"], json!(43200));
+
+    // An invalid replacement (local + oidc section) is rejected and leaves
+    // the previously stored section untouched.
+    let before = config.auth.clone();
+    let error = set_config_key(
+        &mut config,
+        "auth",
+        r#"{"mode":"local","oidc":{"issuer_url":"https://auth.example.com","client_id":"x"}}"#,
+    )
+    .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("not a valid auth section"), "{message}");
+    assert_eq!(config.auth, before);
+
+    // Malformed JSON is rejected without touching the stored section.
+    let error = set_config_key(&mut config, "auth", "{not json").unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("expects a JSON object with the auth section"),
+        "{message}"
+    );
+    assert_eq!(config.auth, before);
+
+    // A minimal local section resets auth to the default mode atomically.
+    set_config_key(&mut config, "auth", r#"{"mode":"local"}"#).unwrap();
+    assert_eq!(config.auth.mode, Some(AuthenticationMode::Local));
+    assert!(config.auth.oidc.is_none());
+}
+
+#[test]
+fn auth_single_key_leaves_candidate_validation_to_the_write_path() {
+    // Leaf writes keep their permissive store semantics; candidate-level
+    // rejection lives in validate_auth_candidate, called by both write paths
+    // before persistence (issue #4725).
+    let mut config = HolonConfigFile::default();
+    set_config_key(&mut config, "auth.oidc.issuer_url", "https://s.example.com").unwrap();
+    assert!(crate::authentication::validate_auth_candidate(&config.auth).is_err());
+    set_config_key(&mut config, "auth.oidc.client_id", "holon").unwrap();
+    assert!(crate::authentication::validate_auth_candidate(&config.auth).is_err());
+    set_config_key(&mut config, "auth.mode", "oidc").unwrap();
+    assert!(crate::authentication::validate_auth_candidate(&config.auth).is_ok());
+    // Emptying a required OIDC leaf invalidates the candidate again.
+    unset_config_key(&mut config, "auth.oidc.client_id").unwrap();
+    assert!(crate::authentication::validate_auth_candidate(&config.auth).is_err());
+}
+
+#[test]
 fn built_in_openai_codex_defaults_to_holon_oauth_profile() {
     let settings_env = HashMap::new();
     let registry = built_in_provider_registry_with_settings(&settings_env).unwrap();

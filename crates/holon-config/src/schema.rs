@@ -85,6 +85,13 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
             allowed_values: vec!["local", "oidc"],
         },
         ConfigSchemaEntry {
+            key: "auth",
+            kind: "object",
+            description: "Whole auth section, written atomically via `holon config set auth --file <path>` (or an equivalent JSON value): the complete section is validated before it replaces the persisted auth, so the config never passes through an invalid local/oidc combination.",
+            default: Value::Null,
+            allowed_values: vec![],
+        },
+        ConfigSchemaEntry {
             key: "auth.oidc.issuer_url",
             kind: "string",
             description: "OIDC issuer URL.",
@@ -1119,6 +1126,7 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
 pub fn get_config_key(config: &HolonConfigFile, key: &str) -> Result<Value> {
     match key {
         "tailscale_serve_desired_enabled" => Ok(json!(config.tailscale_serve_desired_enabled)),
+        "auth" => Ok(serde_json::to_value(&config.auth)?),
         "auth.mode" => Ok(json!(config.auth.mode)),
         "auth.oidc.issuer_url" => Ok(config
             .auth
@@ -1804,6 +1812,17 @@ pub fn set_config_key(config: &mut HolonConfigFile, key: &str, raw_value: &str) 
                 "oidc" => AuthenticationMode::Oidc,
                 _ => return Err(anyhow!("{key} expects one of: local, oidc")),
             });
+        }
+        "auth" => {
+            // Atomic whole-section write (issue #4725): the value is a
+            // complete auth section, validated before it replaces the
+            // persisted auth so no invalid intermediate state persists.
+            let parsed: AuthConfigFile = serde_json::from_str(raw_value).with_context(|| {
+                format!("{key} expects a JSON object with the auth section (mode, optional oidc, optional session)")
+            })?;
+            crate::authentication::materialize_auth_config(&parsed)
+                .with_context(|| format!("{key} candidate is not a valid auth section"))?;
+            config.auth = parsed;
         }
         "auth.oidc.issuer_url" => ensure_auth_oidc(config).issuer_url = raw_value.to_owned(),
         "auth.oidc.client_id" => ensure_auth_oidc(config).client_id = raw_value.to_owned(),

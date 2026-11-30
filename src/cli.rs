@@ -556,7 +556,15 @@ pub enum ConfigCommands {
     },
     Set {
         key: String,
-        value: String,
+        /// New value for the key; omit it only when using `--file` with the
+        /// `auth` key.
+        #[arg(required_unless_present = "file")]
+        value: Option<String>,
+        /// Path to a JSON file holding a complete, valid `auth` section
+        /// (`mode` + `oidc` + optional `session`); only the `auth` key
+        /// supports this atomic migration form.
+        #[arg(long, value_name = "PATH", conflicts_with = "value")]
+        file: Option<PathBuf>,
     },
     Unset {
         key: String,

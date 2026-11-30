@@ -72,12 +72,24 @@ With OIDC enabled:
   membership changes.
 
 ```bash
-# Switch to OIDC authentication
-holon config set auth.mode "oidc"
-holon config set auth.oidc.issuer_url "https://auth.example.com/realms/team"
-holon config set auth.oidc.client_id "holon"
-holon config set auth.oidc.client_secret_env "HOLON_OIDC_CLIENT_SECRET"
+# Write the complete auth section to a file, then replace it atomically.
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://auth.example.com/realms/team",
+    "client_id": "holon",
+    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
+
+The `auth` section is replaced in one atomic, fully validated write; issuing
+`config set auth.*` keys one at a time would be rejected in the intermediate
+`local`-and-`oidc` state.
 
 For step-by-step IdP registration and session tuning, see
 [Configure OIDC authentication](./configure-oidc-authentication.md) or the

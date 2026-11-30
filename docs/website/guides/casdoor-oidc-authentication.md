@@ -143,14 +143,23 @@ Choose either approach:
 Global issuer (default configuration from Step 1):
 
 ```bash
-holon config set auth.oidc.issuer_url https://casdoor.example.com:9445
-holon config set auth.oidc.client_id holon-rp-<your-suffix>
-holon config set auth.oidc.client_secret_env CASDOOR_OIDC_CLIENT_SECRET
-holon config set auth.oidc.redirect_uri http://localhost:7880/api/auth/oidc/callback
-holon config set auth.mode oidc
+# Write the complete auth section to a file, then replace it atomically.
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://casdoor.example.com:9445",
+    "client_id": "holon-rp-<your-suffix>",
+    "client_secret_env": "CASDOOR_OIDC_CLIENT_SECRET",
+    "redirect_uri": "http://localhost:7880/api/auth/oidc/callback"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
 
-Organization-level path issuer (optional): only `issuer_url` differs, pointing directly to the organization discovery root:
+Organization-level path issuer (optional): only `issuer_url` differs, pointing directly to the organization discovery root. Because the persisted section is already a valid `oidc` configuration after the atomic migration above, this single-key update is accepted:
 
 ```bash
 holon config set auth.oidc.issuer_url https://casdoor.example.com:9445/orgs/holon-org

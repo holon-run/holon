@@ -453,6 +453,87 @@ mod setup_tests {
         assert_eq!(effective["setup"]["provider"], "openai");
     }
 
+    #[tokio::test]
+    async fn runtime_config_update_rejects_partial_auth_and_accepts_atomic_section() {
+        let (home, host) = host();
+        let path = home.path().join("config.json");
+
+        // A single-key write that would leave auth invalid (issue #4725
+        // order B): rejected, nothing persisted.
+        let before = std::fs::read_to_string(&path).unwrap();
+        let (status, rejected) = request(
+            &host,
+            "PATCH",
+            json!({"updates":[{"key":"auth.mode","value":"oidc"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rejected["changed"], false, "{rejected}");
+        let results = rejected["results"].as_array().unwrap();
+        assert_eq!(results[0]["effect"], "rejected", "{rejected}");
+        let reason = results[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("OIDC configuration is required when auth mode is oidc"),
+            "{reason}"
+        );
+        assert!(reason.contains("holon config set auth --file"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // The atomic whole-section write is accepted and persisted.
+        let (status, accepted) = request(
+            &host,
+            "PATCH",
+            json!({"updates":[{"key":"auth","value":{
+                "mode": "oidc",
+                "oidc": {
+                    "issuer_url": "https://auth.example.com/realms/holon",
+                    "client_id": "holon-client",
+                    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+                    "redirect_uri": "http://localhost:7878/api/auth/oidc/callback"
+                }
+            }}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(accepted["changed"], true, "{accepted}");
+        let generation = accepted["reload"]["requested_generation"].as_u64().unwrap();
+        assert!(generation > 0, "{accepted}");
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted["auth"]["mode"], json!("oidc"));
+        assert_eq!(
+            persisted["auth"]["oidc"]["client_id"],
+            json!("holon-client")
+        );
+
+        // The reload of the accepted candidate must converge: a persisted
+        // auth section that cannot be reloaded would lock the daemon.
+        await_reload_convergence(&host, generation).await;
+        let (status, effective) = request(&host, "GET", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(effective["reload"]["state"], "completed");
+
+        // An invalid whole-section candidate (local + oidc) is rejected
+        // without persisting.
+        let valid_before = std::fs::read_to_string(&path).unwrap();
+        let (_, rejected_section) = request(
+            &host,
+            "PATCH",
+            json!({"updates":[{"key":"auth","value":{
+                "mode": "local",
+                "oidc": {"issuer_url": "https://auth.example.com", "client_id": "x"}
+            }}]}),
+        )
+        .await;
+        assert_eq!(rejected_section["changed"], false, "{rejected_section}");
+        assert_eq!(
+            rejected_section["results"].as_array().unwrap()[0]["effect"],
+            "rejected"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), valid_before);
+        host.shutdown().await.unwrap();
+    }
+
     // #4563: `providers.<id>.transport` declares (creates) a custom provider.
 
     async fn await_reload_convergence(host: &RuntimeHost, generation: u64) {
@@ -1313,6 +1394,10 @@ fn validate_runtime_config_candidate(
     config: &crate::config::AppConfig,
     candidate: &HolonConfigFile,
 ) -> Result<()> {
+    // Auth joins the candidate validation so both write surfaces (daemon
+    // update API and offline CLI) reject an invalid auth section before it
+    // is persisted (issue #4725).
+    crate::config::authentication::validate_auth_candidate(&candidate.auth)?;
     candidate.runtime.db_readers.resolve()?;
     let credentials = load_credential_store_at(&credential_store_path(&config.home_dir))?;
     crate::web::materialize_web_config(&candidate.web, &credentials)?;
@@ -1348,6 +1433,7 @@ fn is_runtime_mutable_config_key(key: &str) -> bool {
     matches!(
         key,
         "auth.mode"
+            | "auth"
             | "auth.oidc.issuer_url"
             | "auth.oidc.client_id"
             | "auth.oidc.client_secret_env"

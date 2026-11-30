@@ -1063,6 +1063,216 @@ fn config_set_unset_reports_offline_application_path_on_stderr() {
 }
 
 #[test]
+fn config_set_auth_single_key_writes_fail_closed_without_persisting() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let config_path = home.path().join("config.json");
+
+    // Issue #4725 order A: the first OIDC sub-key write on the default local
+    // mode is rejected instead of persisting an invalid section. Order B
+    // (mode first) is rejected by the same candidate validation.
+    for (key, value) in [
+        ("auth.oidc.issuer_url", "https://sso.example.com"),
+        ("auth.mode", "oidc"),
+    ] {
+        let (stdout, stderr) = run_failure_with_env(&home, &["config", "set", key, value], &[]);
+        assert!(
+            stdout.is_empty(),
+            "failed auth set should not emit JSON stdout: {stdout}"
+        );
+        assert!(
+            stderr.contains("single-key auth writes cannot reach this state"),
+            "stderr should explain the rejection for {key}: {stderr}"
+        );
+        assert!(
+            stderr.contains("holon config set auth --file"),
+            "stderr should point at the atomic migration for {key}: {stderr}"
+        );
+    }
+
+    // Rejected writes never persist: the fresh home has no config.json and
+    // the effective auth mode is still the unset local default.
+    assert!(
+        !config_path.exists(),
+        "rejected auth writes must not create config.json"
+    );
+    let mode = run_json(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!(null));
+}
+
+#[test]
+fn config_set_auth_file_migrates_oidc_atomically_and_back() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let auth_path = home.path().join("auth-oidc.json");
+    std::fs::write(
+        &auth_path,
+        r#"{
+            "mode": "oidc",
+            "oidc": {
+                "issuer_url": "https://auth.example.com/realms/holon",
+                "client_id": "holon-client",
+                "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+                "redirect_uri": "http://localhost:7878/api/auth/oidc/callback"
+            }
+        }"#,
+    )
+    .expect("write auth section file");
+    let auth_file = auth_path.to_string_lossy().into_owned();
+
+    let (set, set_stderr) =
+        run_json_with_stderr(&home, &["config", "set", "auth", "--file", &auth_file]);
+    assert_eq!(set_stderr, "applied_via=offline_store\n");
+    assert_eq!(set["mode"], json!("oidc"));
+    assert_eq!(set["oidc"]["client_id"], json!("holon-client"));
+
+    let mode = run_json(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!("oidc"));
+    let section = run_json(&home, &["config", "get", "auth"]);
+    assert_eq!(
+        section["oidc"]["issuer_url"],
+        json!("https://auth.example.com/realms/holon")
+    );
+
+    // The persisted file holds the complete, valid section in one write.
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["auth"]["mode"], json!("oidc"));
+    assert_eq!(
+        persisted["auth"]["oidc"]["client_secret_env"],
+        json!("HOLON_OIDC_CLIENT_SECRET")
+    );
+
+    // A minimal local section migrates back atomically.
+    let local_path = home.path().join("auth-local.json");
+    std::fs::write(&local_path, r#"{"mode":"local"}"#).expect("write local auth section");
+    let local_file = local_path.to_string_lossy().into_owned();
+    let (set, set_stderr) =
+        run_json_with_stderr(&home, &["config", "set", "auth", "--file", &local_file]);
+    assert_eq!(set_stderr, "applied_via=offline_store\n");
+    assert_eq!(set["mode"], json!("local"));
+    assert!(set.get("oidc").is_none());
+    let mode = run_json(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!("local"));
+}
+
+#[test]
+fn config_commands_repair_invalid_persisted_auth() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    // The locked state from issue #4725: local mode with an oidc section,
+    // hand-written to simulate the pre-fix partial write.
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"auth":{"mode":"local","oidc":{"issuer_url":"https://sso.example.com","client_id":"holon"}}}"#,
+    )
+    .expect("write broken config");
+
+    // config get stays usable and reports the diagnostic on stderr.
+    let (mode, stderr) = run_json_with_stderr(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!("local"));
+    assert!(
+        stderr.contains("persisted auth config is invalid"),
+        "stderr should carry the invalid-auth diagnostic: {stderr}"
+    );
+    assert!(
+        stderr.contains("holon config set auth --file"),
+        "stderr should point at the atomic repair: {stderr}"
+    );
+
+    // The atomic --file write repairs the broken config.
+    let auth_path = home.path().join("auth-oidc.json");
+    std::fs::write(
+        &auth_path,
+        r#"{"mode":"oidc","oidc":{"issuer_url":"https://auth.example.com/realms/holon","client_id":"holon"}}"#,
+    )
+    .expect("write auth section file");
+    let auth_file = auth_path.to_string_lossy().into_owned();
+    let (set, _) = run_json_with_stderr(&home, &["config", "set", "auth", "--file", &auth_file]);
+    assert_eq!(set["mode"], json!("oidc"));
+
+    // After the repair the diagnostic disappears and the mode reads back.
+    let mode = run_json(&home, &["config", "get", "auth.mode"]);
+    assert_eq!(mode, json!("oidc"));
+}
+
+#[test]
+fn serve_stays_fail_closed_with_actionable_error_on_invalid_auth() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4","fallbacks":[]},"auth":{"mode":"local","oidc":{"issuer_url":"https://sso.example.com","client_id":"holon"}}}"#,
+    )
+    .expect("write broken config");
+
+    let (stdout, stderr) = run_failure_with_env(&home, &["serve"], &[]);
+    assert!(
+        stdout.is_empty(),
+        "failed serve should not emit stdout: {stdout}"
+    );
+    assert!(
+        stderr.contains("persisted auth config is invalid"),
+        "serve should fail closed with a diagnostic: {stderr}"
+    );
+    assert!(
+        stderr.contains("holon config set auth --file"),
+        "serve error should point at the atomic repair: {stderr}"
+    );
+}
+
+#[test]
+fn config_set_auth_file_flag_validates_usage() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let auth_path = home.path().join("auth.json");
+    std::fs::write(&auth_path, r#"{"mode":"oidc"}"#).expect("write auth section file");
+    let auth_file = auth_path.to_string_lossy().into_owned();
+
+    // --file is reserved for the auth key.
+    let (stdout, stderr) = run_failure_with_env(
+        &home,
+        &["config", "set", "model.default", "--file", &auth_file],
+        &[],
+    );
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("`--file` is only supported for the 'auth' key"),
+        "stderr should reject non-auth --file usage: {stderr}"
+    );
+
+    // A missing file fails without writing.
+    let missing = home
+        .path()
+        .join("missing.json")
+        .to_string_lossy()
+        .into_owned();
+    let (stdout, stderr) =
+        run_failure_with_env(&home, &["config", "set", "auth", "--file", &missing], &[]);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("failed to read auth section file"),
+        "stderr should name the unreadable file: {stderr}"
+    );
+
+    // An invalid section file is rejected before any write.
+    let invalid_path = home.path().join("invalid.json");
+    std::fs::write(
+        &invalid_path,
+        r#"{"mode":"local","oidc":{"issuer_url":"https://s.example.com","client_id":"x"}}"#,
+    )
+    .expect("write invalid auth section");
+    let invalid_file = invalid_path.to_string_lossy().into_owned();
+    let (stdout, stderr) = run_failure_with_env(
+        &home,
+        &["config", "set", "auth", "--file", &invalid_file],
+        &[],
+    );
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("not a valid auth section"),
+        "stderr should reject the invalid section: {stderr}"
+    );
+    assert!(!home.path().join("config.json").exists());
+}
+
+#[test]
 fn config_set_prefers_running_daemon_runtime_config_api() {
     let _serve_guard = serve_test_lock()
         .lock()

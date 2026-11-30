@@ -1,6 +1,6 @@
 use std::{collections::HashMap, env, path::PathBuf, time::Duration};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 
 use crate::{
     authentication::AuthConfig,
@@ -294,7 +294,29 @@ impl AppConfig {
             .map(|value| ControlAuthMode::parse(&value))
             .transpose()?
             .unwrap_or(ControlAuthMode::Auto);
-        let auth = holon_config::authentication::materialize_auth_config(&stored_config.auth)?;
+        // Runtime loads stay fail-closed on invalid persisted auth, pointing at
+        // the atomic migration. Config-inspection commands (config
+        // get/set/unset) degrade to local auth so the broken config stays
+        // repairable through `holon config set auth --file` (issue #4725).
+        let auth = match holon_config::authentication::materialize_auth_config(&stored_config.auth)
+        {
+            Ok(auth) => auth,
+            Err(error) if mode == ConfigLoadMode::ConfigInspection => {
+                tracing::warn!(
+                    target: "holon::config",
+                    error = %error,
+                    "persisted auth config is invalid; config inspection degrades to local auth and runtime startup stays fail-closed; {}",
+                    holon_config::authentication::AUTH_ATOMIC_MIGRATION_HINT
+                );
+                AuthConfig::default()
+            }
+            Err(error) => {
+                return Err(error).context(format!(
+                    "persisted auth config is invalid; {}",
+                    holon_config::authentication::AUTH_ATOMIC_MIGRATION_HINT
+                ))
+            }
+        };
         let runtime_max_output_tokens = env::var("HOLON_MAX_OUTPUT_TOKENS")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())

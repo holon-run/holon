@@ -142,14 +142,23 @@ curl -s https://casdoor.example.com:9445/.well-known/openid-configuration | jq -
 全局 issuer（上面第 1 步的默认形态）：
 
 ```bash
-holon config set auth.oidc.issuer_url https://casdoor.example.com:9445
-holon config set auth.oidc.client_id holon-rp-<你的后缀>
-holon config set auth.oidc.client_secret_env CASDOOR_OIDC_CLIENT_SECRET
-holon config set auth.oidc.redirect_uri http://localhost:7880/api/auth/oidc/callback
-holon config set auth.mode oidc
+# 先把完整的 auth 段写入文件，再一次性原子替换。
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://casdoor.example.com:9445",
+    "client_id": "holon-rp-<你的后缀>",
+    "client_secret_env": "CASDOOR_OIDC_CLIENT_SECRET",
+    "redirect_uri": "http://localhost:7880/api/auth/oidc/callback"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
 
-组织级路径 issuer（可选）：只有 `issuer_url` 不同，指向组织的 discovery 根即可：
+组织级路径 issuer（可选）：只有 `issuer_url` 不同，指向组织的 discovery 根即可。上面的原子迁移完成后磁盘上已是合法的 `oidc` 段，因此这条单键写入会被接受：
 
 ```bash
 holon config set auth.oidc.issuer_url https://casdoor.example.com:9445/orgs/holon-org

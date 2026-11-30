@@ -47,6 +47,62 @@ fn runtime_db_readers_load_validation_and_restart_boundary() {
 }
 
 #[test]
+fn invalid_persisted_auth_degrades_for_inspection_and_fails_closed_for_runtime() {
+    let home = tempdir().unwrap();
+    let path = persisted_config_path(home.path());
+    // The locked state from issue #4725: local mode with an oidc section.
+    std::fs::write(
+        &path,
+        r#"{"model":{"default":"openai/gpt-5.4","fallbacks":[]},"auth":{"mode":"local","oidc":{"issuer_url":"https://sso.example.com","client_id":"holon"}}}"#,
+    )
+    .unwrap();
+
+    // Runtime loads stay fail-closed and point at the atomic migration.
+    let error = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("persisted auth config is invalid"),
+        "{message}"
+    );
+    assert!(
+        message.contains("OIDC configuration is not allowed when auth mode is local"),
+        "{message}"
+    );
+    assert!(
+        message.contains("holon config set auth --file"),
+        "{message}"
+    );
+
+    // Config-inspection loads degrade to local auth so config
+    // get/set/unset stay usable for repairs.
+    let config =
+        AppConfig::load_with_home_for_config_inspection(Some(home.path().to_path_buf())).unwrap();
+    assert_eq!(
+        config.auth.mode,
+        holon_config::authentication::AuthenticationMode::Local
+    );
+    assert!(config.auth.oidc.is_none());
+
+    // The atomic whole-section write repairs the section and runtime loads
+    // succeed again.
+    let mut stored = HolonConfigFile::default();
+    set_config_key(&mut stored, "model.default", "openai/gpt-5.4").unwrap();
+    set_config_key(
+        &mut stored,
+        "auth",
+        r#"{"mode":"oidc","oidc":{"issuer_url":"https://auth.example.com/realms/holon","client_id":"holon"}}"#,
+    )
+    .unwrap();
+    save_persisted_config_at(&path, &stored).unwrap();
+    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    assert_eq!(
+        config.auth.mode,
+        holon_config::authentication::AuthenticationMode::Oidc
+    );
+    assert_eq!(config.auth.oidc.as_ref().unwrap().client_id, "holon");
+}
+
+#[test]
 fn app_config_budget_defaults_match_context_and_catalog_defaults() {
     let mut env = EnvVarGuard::unset_many(&[
         "HOLON_PROMPT_BUDGET_ESTIMATED_TOKENS",

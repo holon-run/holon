@@ -77,11 +77,20 @@ curl -s -X POST "$BASE/admin/realms/holon-test/users" -H "Authorization: Bearer 
 ## 第 3 步：配置 Holon
 
 ```bash
-holon config set auth.oidc.issuer_url https://keycloak.example.com:9444/realms/holon-test
-holon config set auth.oidc.client_id holon-rp-test
-holon config set auth.oidc.client_secret_env KEYCLOAK_OIDC_CLIENT_SECRET
-holon config set auth.oidc.redirect_uri http://localhost:7880/api/auth/oidc/callback
-holon config set auth.mode oidc
+# 先把完整的 auth 段写入文件，再一次性原子替换。
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://keycloak.example.com:9444/realms/holon-test",
+    "client_id": "holon-rp-test",
+    "client_secret_env": "KEYCLOAK_OIDC_CLIENT_SECRET",
+    "redirect_uri": "http://localhost:7880/api/auth/oidc/callback"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
 
 两个容易踩的坑：
@@ -93,7 +102,12 @@ holon config set auth.mode oidc
 KEYCLOAK_OIDC_CLIENT_SECRET="<Client Secret>" holon serve --port 7880
 ```
 
-已知限制（与 GitLab 相同）：当前版本 `holon config set` 每次写入后都会对整份认证配置做校验，因此**先设置 `auth.mode oidc` 再补 `auth.oidc.*` 子键会被拒绝**。按本文顺序（先子键后 mode）可以避开；如果已经设置过 mode，直接编辑 `config.json` 后重启即可。
+为什么不能用一串 `holon config set auth.*` 命令（与 GitLab 相同）：每次写入都会
+先对整份认证配置做校验再持久化。因此 `local` → `oidc` 的切换必然会经过一个
+既不是合法 `local` 也不是合法 `oidc` 的中间状态，该写入会被拒绝且不写入任何
+内容。`holon config set auth --file` 一次性原子替换整个 auth 段，不会经过这种
+状态。如果磁盘上的 auth 段已经非法，`holon config get`/`set`/`unset` 仍可用
+（会给出诊断），可用 `--file` 完成修复；`holon serve` 保持 fail-closed。
 
 ## 第 4 步：验证
 

@@ -99,12 +99,25 @@ For systemd or containerized deployments, inject the secret using service enviro
 ### 2. Configure Authentication Settings
 
 ```bash
-holon config set auth.mode "oidc"
-holon config set auth.oidc.issuer_url "https://accounts.google.com"
-holon config set auth.oidc.client_id "1234567890-xxxx.apps.googleusercontent.com"
-holon config set auth.oidc.client_secret_env "HOLON_OIDC_CLIENT_SECRET"
-holon config set auth.oidc.redirect_uri "https://holon.example.com/api/auth/oidc/callback"
+# Write the complete auth section to a file, then replace it atomically.
+cat > auth-section.json <<'JSON'
+{
+  "mode": "oidc",
+  "oidc": {
+    "issuer_url": "https://accounts.google.com",
+    "client_id": "1234567890-xxxx.apps.googleusercontent.com",
+    "client_secret_env": "HOLON_OIDC_CLIENT_SECRET",
+    "redirect_uri": "https://holon.example.com/api/auth/oidc/callback"
+  }
+}
+JSON
+
+holon config set auth --file auth-section.json
 ```
+
+Every config write is validated as a whole, so the `local` → `oidc` switch must
+replace the complete section (a step-by-step `config set auth.*` sequence hits
+an intermediate state that is rejected with nothing written).
 
 The `auth.oidc.redirect_uri` setting must match the authorized redirect URI registered in Google Cloud **byte-for-byte** (scheme, host, port, and path). Any mismatch causes Google to reject the request with `redirect_uri_mismatch`.
 
