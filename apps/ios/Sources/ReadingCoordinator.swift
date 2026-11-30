@@ -636,21 +636,32 @@ final class ReadingCoordinator {
                             self.conversationRefreshing = false
                             let value = try result.get()
                             try self.validate(value)
-                            let previousActivities = self.activities
-                            let displayed = try ReadingSnapshotWindow.merging(value, history: self.snapshot)
-                            self.observeResourceEpoch(value.eventLogEpoch)
-                            if let old = self.snapshot, old.eventLogEpoch != value.eventLogEpoch {
-                                self.clearBriefCache()
-                                self.readingPosition = nil
+                            let old = self.snapshot
+                            let displayed: HolonConversationSnapshot
+                            let historyConflict: Bool
+                            do {
+                                displayed = try ReadingSnapshotWindow.merging(value, history: old)
+                                historyConflict = false
+                            } catch HolonConversationError.malformedProtocol {
+                                // Both snapshots have already been validated. If their
+                                // overlapping turns disagree, rebuild from the server's
+                                // window and cursor rather than retrying the same merge.
+                                displayed = value
+                                historyConflict = true
                             }
-                            // A same-epoch refresh keeps expanded activity panels whose turn
-                            // did not change; only an epoch replacement clears confirmed history.
-                            if let old = self.snapshot, old.eventLogEpoch == value.eventLogEpoch {
+                            let previousActivities = self.activities
+                            self.observeResourceEpoch(value.eventLogEpoch)
+                            if let old, old.eventLogEpoch == value.eventLogEpoch, !historyConflict {
                                 self.activities = self.preservedActivities(old: old, new: displayed, invalidations: [:])
                             } else {
+                                if old != nil {
+                                    self.clearBriefCache()
+                                    self.readingPosition = nil
+                                }
                                 self.activities.removeAll()
                             }
-                            if previousActivities != self.activities { self.clearActivityDetails() }
+                            if historyConflict { self.failedActivities.removeAll() }
+                            if historyConflict || previousActivities != self.activities { self.clearActivityDetails() }
                             self.snapshot = displayed
                             self.reducer = HolonConversationReducer(snapshot: value, maximumTurns: 180)
                             self.before = displayed.nextBeforeCursor
