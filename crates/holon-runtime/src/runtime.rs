@@ -1,4 +1,6 @@
 mod acp;
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+pub(crate) use acp::real_agy_smoke::Observation as AcpSmokeObservation;
 pub use acp::AcpInteractionOutcome;
 mod agent_message_delivery;
 mod agent_services;

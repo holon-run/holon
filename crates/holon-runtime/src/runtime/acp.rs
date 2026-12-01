@@ -2237,6 +2237,8 @@ impl super::RuntimeHandle {
                     == profile.dangerously_skip_permissions
                 && acp_resident_is_alive(&resident).await
             {
+                #[cfg(all(test, holon_lib_test_shard = "a"))]
+                observe_session_path(self, SessionPath::ReuseResident);
                 return Ok(AcpSessionAcquire {
                     session: *resident,
                     new_session: false,
@@ -2274,6 +2276,8 @@ impl super::RuntimeHandle {
             process,
             group,
         } = spawned;
+        #[cfg(all(test, holon_lib_test_shard = "a"))]
+        real_agy_smoke::observe_spawn(self, &process, group.as_ref());
         // Plan and subagents are read-only observation. Elicitation is only
         // advertised when this turn can actually wait for an operator answer.
         let mut capabilities = ClientCapabilities::trimmed()
@@ -2294,10 +2298,15 @@ impl super::RuntimeHandle {
             }
         };
 
+        #[cfg(all(test, holon_lib_test_shard = "a"))]
+        real_agy_smoke::observe_initialize(self, &handshake);
+
         let mut new_session = !persisted_matches;
         let mut rebuilt_session = had_persisted_session && !persisted_matches;
         let session = if let Some(persisted) = persisted.filter(|_| persisted_matches) {
             if handshake.supports_resume() {
+                #[cfg(all(test, holon_lib_test_shard = "a"))]
+                observe_session_path(self, SessionPath::ResumeRequested);
                 match client
                     .resume_session(session_resume_params(
                         &persisted.resume_session_id,
@@ -2306,8 +2315,14 @@ impl super::RuntimeHandle {
                     ))
                     .await
                 {
-                    Ok(session) => session,
+                    Ok(session) => {
+                        #[cfg(all(test, holon_lib_test_shard = "a"))]
+                        observe_session_path(self, SessionPath::ResumeSucceeded);
+                        session
+                    }
                     Err(AcpError::SessionNotFound { .. }) => {
+                        #[cfg(all(test, holon_lib_test_shard = "a"))]
+                        observe_session_path(self, SessionPath::NewAfterResumeNotFound);
                         rebuilt_session = true;
                         new_session = true;
                         self.rotate_acp_session_state(
@@ -2328,7 +2343,11 @@ impl super::RuntimeHandle {
                             })?
                     }
                     Err(AcpError::UnsupportedByPeer { .. }) if handshake.supports_load() => {
+                        #[cfg(all(test, holon_lib_test_shard = "a"))]
+                        observe_session_path(self, SessionPath::ResumeUnsupportedUseLoad);
                         new_session = false;
+                        #[cfg(all(test, holon_lib_test_shard = "a"))]
+                        observe_session_path(self, SessionPath::LoadRequested);
                         match client
                             .load_session(session_load_params(
                                 &persisted.resume_session_id,
@@ -2338,12 +2357,16 @@ impl super::RuntimeHandle {
                             .await
                         {
                             Ok(session) => {
+                                #[cfg(all(test, holon_lib_test_shard = "a"))]
+                                observe_session_path(self, SessionPath::LoadSucceeded);
                                 client
                                     .drain_session_updates(&persisted.resume_session_id)
                                     .await;
                                 session
                             }
                             Err(AcpError::SessionNotFound { .. }) => {
+                                #[cfg(all(test, holon_lib_test_shard = "a"))]
+                                observe_session_path(self, SessionPath::NewAfterLoadNotFound);
                                 rebuilt_session = true;
                                 new_session = true;
                                 self.rotate_acp_session_state(
@@ -2364,6 +2387,8 @@ impl super::RuntimeHandle {
                                     })?
                             }
                             Err(error) => {
+                                #[cfg(all(test, holon_lib_test_shard = "a"))]
+                                observe_session_path(self, SessionPath::LoadFailed);
                                 reap_process(&process, group.as_ref()).await;
                                 return Err(acp_client_error(
                                     &profile.spec.name,
@@ -2374,6 +2399,8 @@ impl super::RuntimeHandle {
                         }
                     }
                     Err(error) => {
+                        #[cfg(all(test, holon_lib_test_shard = "a"))]
+                        observe_session_path(self, SessionPath::ResumeFailed);
                         reap_process(&process, group.as_ref()).await;
                         return Err(acp_client_error(
                             &profile.spec.name,
@@ -2384,6 +2411,8 @@ impl super::RuntimeHandle {
                 }
             } else if handshake.supports_load() {
                 new_session = false;
+                #[cfg(all(test, holon_lib_test_shard = "a"))]
+                observe_session_path(self, SessionPath::LoadRequested);
                 match client
                     .load_session(session_load_params(
                         &persisted.resume_session_id,
@@ -2393,12 +2422,16 @@ impl super::RuntimeHandle {
                     .await
                 {
                     Ok(session) => {
+                        #[cfg(all(test, holon_lib_test_shard = "a"))]
+                        observe_session_path(self, SessionPath::LoadSucceeded);
                         client
                             .drain_session_updates(&persisted.resume_session_id)
                             .await;
                         session
                     }
                     Err(AcpError::SessionNotFound { .. }) => {
+                        #[cfg(all(test, holon_lib_test_shard = "a"))]
+                        observe_session_path(self, SessionPath::NewAfterLoadNotFound);
                         rebuilt_session = true;
                         new_session = true;
                         self.rotate_acp_session_state(
@@ -2419,6 +2452,8 @@ impl super::RuntimeHandle {
                             })?
                     }
                     Err(error) => {
+                        #[cfg(all(test, holon_lib_test_shard = "a"))]
+                        observe_session_path(self, SessionPath::LoadFailed);
                         reap_process(&process, group.as_ref()).await;
                         return Err(acp_client_error(
                             &profile.spec.name,
@@ -2428,6 +2463,8 @@ impl super::RuntimeHandle {
                     }
                 }
             } else {
+                #[cfg(all(test, holon_lib_test_shard = "a"))]
+                observe_session_path(self, SessionPath::NewNoContinuationCapability);
                 rebuilt_session = true;
                 new_session = true;
                 self.rotate_acp_session_state(
@@ -2444,6 +2481,15 @@ impl super::RuntimeHandle {
                     })?
             }
         } else {
+            #[cfg(all(test, holon_lib_test_shard = "a"))]
+            observe_session_path(
+                self,
+                if had_persisted_session {
+                    SessionPath::NewBindingMismatch
+                } else {
+                    SessionPath::NewNoPersistedSession
+                },
+            );
             client
                 .new_session(session_new_params(execution, profile, &handshake))
                 .await
@@ -2612,6 +2658,8 @@ impl super::RuntimeHandle {
                 .flatten()
                 .as_deref(),
         );
+        #[cfg(all(test, holon_lib_test_shard = "a"))]
+        real_agy_smoke::observe_prompt(self, &handoff);
         let mut updates: Vec<SessionUpdate> = Vec::new();
         let outcome = {
             let prompt_future = session
@@ -2826,6 +2874,13 @@ pub(crate) struct AcpTurnResult {
     pub(crate) text: String,
     pub(crate) transcript_entry_id: String,
 }
+
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+#[path = "acp_real_agy_smoke.rs"]
+pub(super) mod real_agy_smoke;
+
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+use real_agy_smoke::{observe_session_path, SessionPath};
 
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]

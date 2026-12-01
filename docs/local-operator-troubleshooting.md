@@ -295,6 +295,46 @@ observable updates into its ledger.
 Never copy or scrape `agy` private session files. Holon passes only allowlisted
 environment variables to the harness process.
 
+### Manual real-model smoke test
+
+Run this from a clean Holon checkout on a host with `agy` on `PATH`, existing
+Antigravity authentication, network access, and model quota. The probe uses
+the built-in Antigravity profile and may consume quota. It skips by default
+without starting `agy` or checking its login:
+
+```sh
+HOLON_ACP_REAL_AGY=1 cargo test --locked \
+  --manifest-path crates/holon-runtime/Cargo.toml --lib \
+  runtime::acp::real_agy_smoke::real_agy_acp_smoke -- --exact --nocapture
+```
+
+The test allows at most two model turns and five minutes from test start
+(excluding compilation), including cleanup, with no automatic retry. It
+checks the exact bytes of a file in a temporary workspace, retires the first
+peer, verifies that it has exited, then requires a successful ACP
+`session/resume` response from the new peer and recall of a marker that is
+absent from the second prompt. `session/load`, a new session, and a correct
+model reply without a successful `session/resume` do not pass.
+
+The probe records both peers on the temporary Holon host because Holon may
+replace the agent runtime between turns. It checks the text sent in the
+second ACP `session/prompt`, not just the input to Holon: a recovery handoff
+that includes the marker would invalidate the recall check.
+
+Use the printed verdict: `PASS` means both turns and cleanup passed;
+`SKIPPED` means not enabled; `BLOCKED` means an environmental prerequisite
+was positively identified (for example, missing `agy` or explicit
+authentication rejection); `FAIL` includes protocol or assertion failures
+and errors without established environmental cause. `BLOCKED` and `FAIL`
+both exit unsuccessfully. The first turn's `RunOnceResponse.changed_files`
+is recorded for comparison only: real ACP writes are not included in that
+projection. The file criterion is the on-disk bytes, not tool updates or the
+projection. `handshakes` gives the protocol and capabilities per observed peer.
+`second_turn_session_paths` records the runtime's selected branches and
+observed outcomes; an empty list means no path was observed, not that no
+request was sent. Share only the sanitized evidence line, not raw logs or
+session identifiers.
+
 ### Error codes
 
 - `-32000` authentication required: the peer has no usable credential. Log in
