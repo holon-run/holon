@@ -4,13 +4,20 @@ use crate::runtime_db::task_result_settlement::{
     TaskResultSettlementRecord, TaskResultSettlementState,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskLoadMode {
+    LoadOnly,
+    Preflight,
+    Publish,
+}
+
 #[cfg(test)]
 pub(crate) fn prepare_task_domain_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, true, false, false, None)
+    load(tx, scope, request, TaskLoadMode::Publish, false, None)
 }
 #[cfg(test)]
 pub(crate) fn load_task_domain_snapshot_tx(
@@ -18,45 +25,64 @@ pub(crate) fn load_task_domain_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, false, false, false, None)
+    load(tx, scope, request, TaskLoadMode::LoadOnly, false, None)
 }
-pub(super) fn load_original(
+pub(super) fn preflight_original(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    prepare: bool,
     original_recovery: bool,
 ) -> Result<TaskBootstrapSnapshot> {
     load(
         tx,
         scope,
         request,
-        prepare,
+        TaskLoadMode::Preflight,
         original_recovery,
-        !prepare,
         None,
     )
 }
-/// The original writer selects/validates the same namespace without a second
-/// connection, charging material before body decode. Preflight never writes aliases.
-pub(super) fn load_original_with_budget(
+
+pub(super) fn publish_original(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    prepare: bool,
     original_recovery: bool,
-    budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<TaskBootstrapSnapshot> {
     load(
         tx,
         scope,
         request,
-        prepare,
+        TaskLoadMode::Publish,
         original_recovery,
-        !prepare,
-        Some(budget),
+        None,
     )
 }
+
+/// The original writer preflights the same namespace without writing aliases.
+pub(super) fn preflight_original_with_budget<'a>(
+    tx: &Transaction<'_>,
+    scope: &'a InputEvidenceScope,
+    request: &'a TaskDomainLoadRequest,
+    original_recovery: bool,
+    budget: &'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+    memory_budget: Option<
+        &'a mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
+    >,
+) -> Result<TaskBootstrapSnapshot> {
+    load_selected(
+        tx,
+        scope,
+        request,
+        TaskLoadMode::Preflight,
+        original_recovery,
+        Some(budget),
+        memory_budget,
+        None,
+        None,
+    )
+}
+
 /// Production read-preparation charges owned decode/metadata copies before SQL body reads.
 pub(crate) fn prepare_task_domain_snapshot_with_budget_tx(
     tx: &Transaction<'_>,
@@ -64,7 +90,14 @@ pub(crate) fn prepare_task_domain_snapshot_with_budget_tx(
     request: &TaskDomainLoadRequest,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, true, false, false, Some(budget))
+    load(
+        tx,
+        scope,
+        request,
+        TaskLoadMode::Publish,
+        false,
+        Some(budget),
+    )
 }
 
 pub(crate) fn load_task_domain_snapshot_with_budget_tx(
@@ -73,7 +106,14 @@ pub(crate) fn load_task_domain_snapshot_with_budget_tx(
     request: &TaskDomainLoadRequest,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, false, false, false, Some(budget))
+    load(
+        tx,
+        scope,
+        request,
+        TaskLoadMode::LoadOnly,
+        false,
+        Some(budget),
+    )
 }
 
 /// A finite read reuses its unchanged transaction's already qualified scope
@@ -90,9 +130,8 @@ pub(crate) fn preflight_named_task_snapshot_tx(
         tx,
         scope,
         request,
+        TaskLoadMode::Preflight,
         false,
-        false,
-        true,
         Some(budget),
         None,
         None,
@@ -109,87 +148,42 @@ pub(crate) fn prepare_original_task_recovery_snapshot_with_budget_tx(
     request: &TaskDomainLoadRequest,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
 ) -> Result<TaskBootstrapSnapshot> {
-    load(tx, scope, request, true, true, false, Some(budget))
+    load(
+        tx,
+        scope,
+        request,
+        TaskLoadMode::Publish,
+        true,
+        Some(budget),
+    )
 }
 
 fn load(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    prepare: bool,
+    mode: TaskLoadMode,
     original_recovery: bool,
-    preflight: bool,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
 ) -> Result<TaskBootstrapSnapshot> {
-    load_with_memory_budget(
+    load_selected(
         tx,
         scope,
         request,
-        prepare,
+        mode,
         original_recovery,
-        preflight,
         budget,
+        None,
+        None,
         None,
     )
 }
 
-pub(super) fn load_with_memory_budget<'a>(
+pub(super) fn publish_with_stop_result_observation<'a>(
     tx: &Transaction<'_>,
     scope: &'a InputEvidenceScope,
     request: &'a TaskDomainLoadRequest,
-    prepare: bool,
     original_recovery: bool,
-    preflight: bool,
-    budget: Option<&'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
-    memory_budget: Option<
-        &'a mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
-    >,
-) -> Result<TaskBootstrapSnapshot> {
-    load_with_stop_observation(
-        tx,
-        scope,
-        request,
-        prepare,
-        original_recovery,
-        preflight,
-        budget,
-        memory_budget,
-        None,
-    )
-}
-pub(super) fn load_with_stop_observation<'a>(
-    tx: &Transaction<'_>,
-    scope: &'a InputEvidenceScope,
-    request: &'a TaskDomainLoadRequest,
-    prepare: bool,
-    original_recovery: bool,
-    preflight: bool,
-    budget: Option<&'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
-    memory_budget: Option<
-        &'a mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
-    >,
-    inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
-) -> Result<TaskBootstrapSnapshot> {
-    load_with_stop_result_observation(
-        tx,
-        scope,
-        request,
-        prepare,
-        original_recovery,
-        preflight,
-        budget,
-        memory_budget,
-        inserted,
-        None,
-    )
-}
-pub(super) fn load_with_stop_result_observation<'a>(
-    tx: &Transaction<'_>,
-    scope: &'a InputEvidenceScope,
-    request: &'a TaskDomainLoadRequest,
-    prepare: bool,
-    original_recovery: bool,
-    preflight: bool,
     budget: Option<&'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     memory_budget: Option<
         &'a mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
@@ -201,9 +195,8 @@ pub(super) fn load_with_stop_result_observation<'a>(
         tx,
         scope,
         request,
-        prepare,
+        TaskLoadMode::Publish,
         original_recovery,
-        preflight,
         budget,
         memory_budget,
         inserted,
@@ -226,9 +219,8 @@ fn load_selected<'a>(
     tx: &Transaction<'_>,
     scope: &'a InputEvidenceScope,
     request: &'a TaskDomainLoadRequest,
-    prepare: bool,
+    mode: TaskLoadMode,
     original_recovery: bool,
-    preflight: bool,
     budget: Option<&'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     memory_budget: Option<
         &'a mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
@@ -238,29 +230,28 @@ fn load_selected<'a>(
 ) -> Result<TaskBootstrapSnapshot> {
     let mut material = read_preparation::TaskReadMaterial::new(scope, request, budget)
         .with_memory_budget(memory_budget);
-    load_selected_using_material(
+    load_selected_with_scope_material(
         tx,
         scope,
         request,
-        prepare,
+        mode,
         original_recovery,
-        preflight,
         budget,
         inserted,
         result,
         &mut material,
+        None,
+        None,
     )
 }
 
 /// Only an enclosing original producer uses this shared phase allowance.
 /// The material grants no alias, mutation, State or related-scope authority.
-pub(in crate::runtime_db) fn load_selected_using_material(
+pub(in crate::runtime_db) fn publish_using_material(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    prepare: bool,
     original_recovery: bool,
-    preflight: bool,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
@@ -270,9 +261,8 @@ pub(in crate::runtime_db) fn load_selected_using_material(
         tx,
         scope,
         request,
-        prepare,
+        TaskLoadMode::Publish,
         original_recovery,
-        preflight,
         budget,
         inserted,
         result,
@@ -286,9 +276,8 @@ fn load_selected_with_scope_material(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &TaskDomainLoadRequest,
-    prepare: bool,
+    mode: TaskLoadMode,
     original_recovery: bool,
-    preflight: bool,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
@@ -329,7 +318,7 @@ fn load_selected_with_scope_material(
     );
     observe_material(0, 0, Some(request))?;
     let seed = binding(tx, scope)?;
-    if prepare {
+    if mode == TaskLoadMode::Publish {
         query_sources::initialize_fresh_source_inventory_tx(tx, scope)?;
     }
     material.charge_checkpoint_metadata(tx, seed.as_deref())?;
@@ -393,7 +382,7 @@ fn load_selected_with_scope_material(
         .iter()
         .filter_map(|m| m.terminal.as_ref())
         .all(|w| w.is_exhaustive);
-    if prepare && !preflight {
+    if mode == TaskLoadMode::Publish {
         query_relations::initialize_tx(tx, scope, &fixed)?;
     }
     let query_coverage = query_relations::observe_tx(tx, scope, &request.query, &mut material)?;
@@ -648,7 +637,7 @@ fn load_selected_with_scope_material(
             projection_digest: Some(item.projection_digest.clone()),
         };
         records.push(item.qualified(scope, r)?);
-        if prepare {
+        if mode == TaskLoadMode::Publish {
             upsert_alias(tx, scope, key, &value)?;
         }
         if let Some(qualification) = qualification.as_deref_mut() {
@@ -671,7 +660,7 @@ fn load_selected_with_scope_material(
     coverage.stop = stop_coverage;
     // The ordinary current policy owns bounded heads/window metadata for
     // every selected Task. Body acquisition remains a separate Input request.
-    if prepare && !preflight {
+    if mode == TaskLoadMode::Publish {
         query_sources::initialize_source_inventory_tx(tx, scope, seed.as_deref(), &fixed)?;
     }
     if query_sources::source_inventory_complete_tx(tx, scope)? {
@@ -700,7 +689,7 @@ fn load_selected_with_scope_material(
         tx,
         scope,
         &records,
-        if prepare || preflight {
+        if mode != TaskLoadMode::LoadOnly {
             previous.as_mut().map(|old| &mut old.status)
         } else {
             None
@@ -713,14 +702,14 @@ fn load_selected_with_scope_material(
         coverage.recovery_at = request.recovery_at;
     }
     if let Some(previous) = &previous {
-        if !prepare && !preflight && previous != &coverage {
+        if mode == TaskLoadMode::LoadOnly && previous != &coverage {
             // A changed selector/metadata view at the same revision needs
             // named preparation; it is not the concurrent-revision retry case.
             return Err(TaskSnapshotError::CoverageNeedsPreparation.into());
         }
     }
     // Explicit absence is acquired only after global canonical + every-scope membership checks.
-    if prepare || qualification.is_some() {
+    if mode == TaskLoadMode::Publish || qualification.is_some() {
         for (key, availability) in &coverage.observations {
             if *availability == TaskAvailability::Present {
                 continue;
@@ -741,7 +730,7 @@ fn load_selected_with_scope_material(
                     digest: None,
                     projection_digest: None,
                 };
-                if prepare {
+                if mode == TaskLoadMode::Publish {
                     upsert_alias(tx, scope, key, &value)?;
                 }
                 if let Some(qualification) = qualification.as_deref_mut() {
@@ -764,7 +753,7 @@ fn load_selected_with_scope_material(
     } else {
         material.charge_final_metadata(bytes, coverage.owned_metadata_record_count()?)?;
     }
-    if prepare {
+    if mode == TaskLoadMode::Publish {
         sync_child_observers_tx(tx, scope, &records)?;
     }
     if let Some(qualification) = qualification {
@@ -782,7 +771,7 @@ fn load_selected_with_scope_material(
         Some(budget) => resident.with_budget(budget.clone())?,
         None => resident,
     };
-    if prepare {
+    if mode == TaskLoadMode::Publish {
         persist_coverage(tx, scope, &coverage)?;
     }
     Ok(TaskBootstrapSnapshot::Current(Box::new(
@@ -814,9 +803,8 @@ pub(super) fn load_preparation_candidate_tx(
         tx,
         scope,
         request,
-        false,
+        TaskLoadMode::Preflight,
         original_recovery,
-        true,
         Some(budget),
         None,
         None,

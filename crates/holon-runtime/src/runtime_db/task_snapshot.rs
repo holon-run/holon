@@ -29,7 +29,7 @@ mod deletion_maintenance;
 mod loader;
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 pub(crate) mod test_probe;
-pub(in crate::runtime_db) use loader::load_selected_using_material;
+pub(in crate::runtime_db) use loader::publish_using_material;
 mod maintenance;
 mod original_cleanup;
 mod original_result_predicate;

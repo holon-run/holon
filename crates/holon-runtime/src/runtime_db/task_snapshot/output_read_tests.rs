@@ -867,7 +867,7 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
         assert!(task_alias(tx)?.is_none());
         let load = request(&ledger)?;
         let preflight =
-            loader::load_original_with_budget(tx, &scope(), &load.load, false, false, &ledger)?
+            loader::preflight_original_with_budget(tx, &scope(), &load.load, false, &ledger, None)?
                 .require_current()?;
         let captured = preflight.resident.capture_query(&load.query)?;
         let fact = captured

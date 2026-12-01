@@ -780,13 +780,11 @@ fn prepare(
         byte_limit,
     };
     let prepared = if let Some(material) = selector_material.phase.as_deref_mut() {
-        task_snapshot::load_selected_using_material(
+        task_snapshot::publish_using_material(
             tx,
             scope,
             &request,
             true,
-            true,
-            false,
             Some(budget),
             None,
             None,
