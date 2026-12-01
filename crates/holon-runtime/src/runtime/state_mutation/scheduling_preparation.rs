@@ -144,8 +144,8 @@ impl RuntimeMutation {
         use crate::runtime_db::{
             context_inputs::ContextDurableRead,
             scheduling_snapshot::{
-                load_scheduling_domain_snapshot_tx,
-                prepare_original_scheduling_recovery_snapshot_tx, SchedulingDomainLoadRequest,
+                prepare_original_scheduling_recovery_snapshot_tx,
+                prepare_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
             },
         };
 
@@ -196,7 +196,7 @@ impl RuntimeMutation {
                         &self.runtime.inner.input_evidence_budget,
                     )?
                 } else {
-                    load_scheduling_domain_snapshot_tx(
+                    prepare_scheduling_domain_snapshot_tx(
                         tx,
                         &scope,
                         &load_request,

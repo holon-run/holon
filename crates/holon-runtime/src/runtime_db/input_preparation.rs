@@ -401,7 +401,7 @@ pub(crate) fn prepare_scheduling_for_input_tx(
         request.byte_limit,
         budget,
     )?;
-    super::scheduling_snapshot::load_scheduling_with_context_scope_tx(
+    super::scheduling_snapshot::prepare_scheduling_with_context_scope_tx(
         tx,
         scope,
         &scheduling.request,
