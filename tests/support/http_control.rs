@@ -40,7 +40,7 @@ use super::{
     spawn_server, spawn_server_for_host, spawn_server_with_config,
     spawn_server_with_runtime_config, spawn_unix_server, tempdir, test_config,
     test_config_with_paths, test_work_item, unix_request, wait_until, RuntimeFailureProvider,
-    TestConfigBuilder,
+    TestConfigBuilder, TestServerHandle,
 };
 
 pub async fn control_prompt_is_open_on_loopback_auto_without_token() -> Result<()> {
@@ -4428,6 +4428,178 @@ async fn wait_for_runtime_config_reload(
         );
         sleep(Duration::from_millis(25)).await;
     }
+}
+
+pub async fn runtime_config_disk_monitor_keys_reload_without_restart() -> Result<()> {
+    use holon::{
+        client::wire::{DaemonDiskSampleResult, DaemonDiskStorageRole, RuntimeHealthResponse},
+        config::{DaemonDiskMonitorConfig, DaemonDiskThresholdSource},
+    };
+    use serde_json::json;
+
+    let fixture = TestConfigBuilder::new().build();
+    let config = fixture.config();
+    std::fs::create_dir_all(&config.workspace_dir)?;
+    init_git_repo(&config.workspace_dir)?;
+    // Reload resolves the model from disk even when the test host uses a stub.
+    std::fs::write(
+        &config.config_file_path,
+        serde_json::to_vec(&json!({
+            "model": { "default": "ollama/qwen3:latest" }
+        }))?,
+    )?;
+    let host = RuntimeHost::new_with_provider(config.clone(), Arc::new(StubProvider::new("ok")))?;
+    attach_default_workspace(&host).await?;
+    let service = RuntimeServiceHandle::new(config)?;
+    let router = http::router(AppState::for_tcp_with_runtime_service(
+        host.clone(),
+        Some(service.clone()),
+    ));
+    let listener = TcpListener::bind(&config.http_addr).await?;
+    let addr = connect_addr(listener.local_addr()?);
+    let server = TestServerHandle::new(
+        tokio::spawn(async move {
+            axum::serve(listener, router).await?;
+            Ok(())
+        }),
+        None,
+    );
+    let monitor = tokio::spawn({
+        let service = service.clone();
+        async move {
+            let shutdown = service.shutdown_signal();
+            host.run_daemon_disk_monitor(service, shutdown).await;
+        }
+    });
+
+    let enabled = "runtime.daemon_disk_monitor_enabled";
+    let interval = "runtime.daemon_disk_monitor_interval_secs";
+    let bytes = "runtime.daemon_disk_warn_free_bytes";
+    let percent = "runtime.daemon_disk_warn_free_percent";
+    let legacy_bytes = "runtime.command_task_min_free_disk_bytes";
+    let legacy_percent = "runtime.command_task_min_free_disk_percent";
+    let defaults = DaemonDiskMonitorConfig::default();
+    let legacy = DaemonDiskMonitorConfig {
+        interval_secs: 120,
+        warn_free_bytes: 1024,
+        warn_free_percent: 1,
+        warn_free_bytes_source: DaemonDiskThresholdSource::LegacyKey,
+        warn_free_percent_source: DaemonDiskThresholdSource::LegacyKey,
+        ..defaults
+    };
+
+    let client = Client::builder().timeout(Duration::from_secs(5)).build()?;
+    for (updates, expected) in [
+        (vec![], defaults),
+        (
+            vec![
+                json!({"key": enabled, "value": false}),
+                json!({"key": interval, "value": 120}),
+                json!({"key": legacy_bytes, "value": 1024}),
+                json!({"key": legacy_percent, "value": 1}),
+            ],
+            DaemonDiskMonitorConfig {
+                enabled: false,
+                ..legacy
+            },
+        ),
+        (
+            vec![
+                json!({"key": enabled, "value": true}),
+                json!({"key": bytes, "value": 0}),
+                json!({"key": percent, "value": 0}),
+            ],
+            DaemonDiskMonitorConfig {
+                warn_free_bytes: 0,
+                warn_free_percent: 0,
+                warn_free_bytes_source: DaemonDiskThresholdSource::NewKey,
+                warn_free_percent_source: DaemonDiskThresholdSource::NewKey,
+                ..legacy
+            },
+        ),
+        (
+            vec![
+                json!({"key": bytes, "unset": true}),
+                json!({"key": percent, "unset": true}),
+            ],
+            legacy,
+        ),
+        (
+            vec![
+                json!({"key": enabled, "unset": true}),
+                json!({"key": interval, "unset": true}),
+                json!({"key": legacy_bytes, "unset": true}),
+                json!({"key": legacy_percent, "unset": true}),
+            ],
+            defaults,
+        ),
+    ] {
+        if !updates.is_empty() {
+            let payload: serde_json::Value = client
+                .patch(format!("http://{addr}/api/control/runtime/config"))
+                .bearer_auth("secret")
+                .json(&json!({"updates": updates}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let results = payload["results"].as_array().expect("update results");
+            assert_eq!(results.len(), updates.len());
+            for (result, update) in results.iter().zip(&updates) {
+                assert_eq!(result["key"], update["key"]);
+                assert_eq!(result["effect"], "accepted_reload_scheduled", "{result}");
+            }
+            assert_eq!(payload["changed"], true);
+            wait_for_runtime_config_reload(&client, addr, &payload).await?;
+        }
+
+        // The monitor publishes config before the first sample on reload.
+        // Wait for both the new settings and a sample with the new threshold.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let health: RuntimeHealthResponse = client
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let matches = health.disk_monitor.as_ref().is_some_and(|status| {
+                status.enabled == expected.enabled
+                    && status.interval_secs == expected.interval_secs
+                    && status.warn_free_bytes == expected.warn_free_bytes
+                    && status.warn_free_bytes_source == expected.warn_free_bytes_source
+                    && status.warn_free_percent == expected.warn_free_percent
+                    && status.warn_free_percent_source == expected.warn_free_percent_source
+                    && (!expected.enabled
+                        || status.filesystems.iter().any(|fs| {
+                            fs.roles.contains(&DaemonDiskStorageRole::RuntimeState)
+                                && fs.result == DaemonDiskSampleResult::Ok
+                                && fs.total_bytes.is_some_and(|total| {
+                                    let percent =
+                                        u128::from(total) * u128::from(expected.warn_free_percent);
+                                    let threshold =
+                                        expected.warn_free_bytes.max(percent.div_ceil(100) as u64);
+                                    fs.threshold_bytes == Some(threshold)
+                                })
+                        }))
+            });
+            if matches {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected disk monitor {expected:?}; last /health response: {health:?}"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    service.request_shutdown()?;
+    monitor.await?;
+    server.abort();
+    Ok(())
 }
 
 pub async fn runtime_config_route_reads_and_updates_persisted_runtime_config() -> Result<()> {
