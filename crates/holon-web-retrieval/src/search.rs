@@ -359,6 +359,7 @@ fn search_api_key<'a>(id: &str, provider: &'a WebProviderConfig) -> Result<&'a s
         WebProviderKind::Tavily => "Tavily",
         WebProviderKind::Exa => "Exa",
         WebProviderKind::SearchApi => "SearchApi",
+        WebProviderKind::Tapline => "Tapline",
         WebProviderKind::Perplexity => "Perplexity",
         _ => return Ok(key),
     };
@@ -985,6 +986,9 @@ async fn search_configured_provider(
             )
             .await
         }
+        WebProviderKind::Tapline => {
+            tapline_search(query, max_results, provider_id, provider_config, fetch_config).await
+        }
         WebProviderKind::TencentCloudWsa => {
             tencent_cloud_wsa_search(query, max_results, provider_id, provider_config, fetch_config)
                 .await
@@ -1039,7 +1043,7 @@ async fn search_configured_provider(
             "provider_unavailable",
             format!("WebSearch provider kind `{kind:?}` is reserved for future provider support"),
             provider_id,
-            "configure a duckduckgo, searxng, brave, google, searchapi, tencent_cloud_wsa, bocha, tavily, keenable, deepseek, zai, bigmodel, exa, perplexity, or firecrawl provider for this Holon version",
+            "configure a duckduckgo, searxng, brave, google, searchapi, tapline, tencent_cloud_wsa, bocha, tavily, keenable, deepseek, zai, bigmodel, exa, perplexity, or firecrawl provider for this Holon version",
         )),
     }?;
     Ok(ProviderSearchOutput::new(results))
@@ -1828,6 +1832,108 @@ async fn searchapi_search(
             "SearchApi returned no parseable search results",
             provider_id,
             "try a different query or check the API subscription",
+        ));
+    }
+    Ok(results)
+}
+
+const TAPLINE_USER_AGENT: &str = "holon-web-search";
+
+/// Brave web results through Tapline (`/v1/brave-search/search`): one GET
+/// request with the key in `X-API-Key`; the page holds up to 20 results.
+async fn tapline_search(
+    query: &str,
+    max_results: usize,
+    provider_id: &str,
+    provider: &WebProviderConfig,
+    fetch_config: &WebFetchConfig,
+) -> Result<Vec<WebSearchResult>> {
+    let api_key = search_api_key(provider_id, provider)?;
+    let client = Client::builder().timeout(timeout(fetch_config)).build()?;
+    let base_url = provider
+        .base_url
+        .as_deref()
+        .unwrap_or("https://api.tapline.sh");
+    let url = format!(
+        "{}/v1/brave-search/search?query={}",
+        base_url.trim_end_matches('/'),
+        form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>(),
+    );
+    let response = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("User-Agent", TAPLINE_USER_AGENT)
+        .header("X-API-Key", api_key)
+        .send()
+        .await
+        .map_err(|error| {
+            search_error(
+                "network_failed",
+                format!("Tapline request failed: {error}"),
+                provider_id,
+                "retry later or check the API key",
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let kind = if status == reqwest::StatusCode::UNAUTHORIZED {
+            "provider_unavailable"
+        } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            "rate_limited"
+        } else {
+            "network_failed"
+        };
+        return Err(search_error(
+            kind,
+            format!("Tapline returned HTTP {status}"),
+            provider_id,
+            "check the API key or retry later",
+        ));
+    }
+    let body = read_search_response(response, provider_id).await?;
+    let payload: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
+        search_error(
+            "parse_failed",
+            format!("Tapline returned invalid JSON: {error}"),
+            provider_id,
+            "check the API key or retry later",
+        )
+    })?;
+    let results = payload
+        .get("results")
+        .and_then(|results| results.as_array())
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let title = entry.get("title")?.as_str()?.trim().to_string();
+            let url = entry.get("url")?.as_str()?.trim().to_string();
+            normalize_search_result(
+                provider_id,
+                index + 1,
+                ProviderRawSearchResult {
+                    title,
+                    url,
+                    snippet: entry
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    published_at: entry
+                        .get("published_at")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    ..ProviderRawSearchResult::default()
+                },
+            )
+        })
+        .take(max_results)
+        .collect::<Vec<_>>();
+    if results.is_empty() {
+        return Err(search_error(
+            "parse_failed",
+            "Tapline returned no parseable search results",
+            provider_id,
+            "try a different query or check the API key",
         ));
     }
     Ok(results)

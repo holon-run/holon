@@ -1118,6 +1118,10 @@ const zh: Record<string, any> = {
         label: "SearchApi",
         description: "通过 SearchApi 的 Google 引擎以结构化 JSON 获取 Google 结果页。",
       },
+      tapline: {
+        label: "Tapline",
+        description: "通过 Tapline API 获取 Brave 网页结果。",
+      },
       tavily: {
         label: "Tavily",
         description: "面向智能体和 RAG 工作流优化的搜索 API。",

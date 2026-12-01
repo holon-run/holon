@@ -177,6 +177,10 @@ take precedence over this chain.
   set via credential profile. Configure with
   `holon config set web.providers.searchapi.kind searchapi` and
   `holon config set web.providers.searchapi.credential_profile <profile>`.
+- **Tapline** — Brave web results through the Tapline API. Requires an API key
+  set via credential profile. Configure with
+  `holon config set web.providers.tapline.kind tapline` and
+  `holon config set web.providers.tapline.credential_profile <profile>`.
 - **Keenable** — an independent web index for agents. The public endpoint works
   without an API key; a key switches it to the authenticated endpoint. Configure
   with `holon config set web.providers.keenable.kind keenable` and, for keyed
