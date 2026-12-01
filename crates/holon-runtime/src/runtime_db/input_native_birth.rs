@@ -151,8 +151,7 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             )?
         };
         ensure!(current, InputEvidenceSnapshotError::RetiredScope);
-        ensure_cursor_tx(tx, scope)?;
-        let base_cursor = cursor_tx(tx, scope)?;
+        let base_cursor = cursor_tx(tx, scope)?.unwrap_or(0);
         let mut copied_bytes = base_bytes;
         let mut copied_records = 16usize;
         let mut first = BTreeMap::new();
@@ -265,8 +264,10 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         // Validate the original phase even when no allocation remains. The
         // pre-admitted slots become the ACK; no second map/locator is built.
         self.with_input_phase(tx, ledger, memory.as_deref_mut(), |_| Ok(()))?;
+        let original_cursor = cursor_tx(tx, &self.scope)?;
+        let mut cursor_exists = original_cursor.is_some();
         ensure!(
-            cursor_tx(tx, &self.scope)? == self.base_cursor,
+            original_cursor.unwrap_or(0) == self.base_cursor,
             "Input birth cursor changed within original transaction"
         );
         for record in &delta.records {
@@ -294,6 +295,14 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             )?;
             if existing {
                 continue;
+            }
+            if !cursor_exists {
+                // The first member needs its foreign-key parent even at sequence zero.
+                tx.execute(
+                    "INSERT INTO input_query_birth_cursors(agent_id,identity_incarnation,high_water) VALUES(?1,?2,0)",
+                    params![self.scope.agent_id, self.scope.identity_incarnation],
+                )?;
+                cursor_exists = true;
             }
             let seq: u64 = if self.first.contains_key(&locator.key) {
                 tx.query_row(
@@ -324,7 +333,7 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         }
         self.first.retain(|_, birth| birth.is_some());
         let born = std::mem::take(&mut self.first);
-        let cursor = cursor_tx(tx, &self.scope)?;
+        let cursor = cursor_tx(tx, &self.scope)?.unwrap_or(0);
         ensure!(
             self.base_cursor.checked_add(u64::try_from(born.len())?) == Some(cursor),
             "Input birth advance is not the complete original transaction frontier"
@@ -513,19 +522,11 @@ fn address_bytes(scope: &InputEvidenceScope, id: &str) -> Result<usize> {
         .context("Input birth address overflow")
 }
 
-pub(super) fn ensure_cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<()> {
-    tx.execute(
-        "INSERT INTO input_query_birth_cursors(agent_id,identity_incarnation,high_water) VALUES(?1,?2,0) ON CONFLICT(agent_id,identity_incarnation) DO NOTHING",
-        params![scope.agent_id, scope.identity_incarnation],
-    )?;
-    Ok(())
-}
-
-fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<u64> {
+fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<u64>> {
     Ok(tx.query_row(
         "SELECT high_water FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
         params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
-    )?)
+    ).optional()?)
 }
 
 pub(in crate::runtime_db) fn visit_execution_commands(

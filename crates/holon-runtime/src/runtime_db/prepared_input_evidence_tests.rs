@@ -571,7 +571,13 @@ fn native_input_phase_rejects_foreign_tx_and_ledger_without_losing_original_guar
             .expect("empty actual cut")
             .validate_delta(&f.scope, &[])?;
         Ok(())
-    })
+    })?;
+    assert_eq!(
+        f.count("input_query_birth_cursors")?,
+        0,
+        "an empty committed cut must not initialize a birth cursor"
+    );
+    Ok(())
 }
 impl Fixture {
     fn new() -> Result<Self> {
