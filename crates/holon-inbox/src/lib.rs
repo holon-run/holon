@@ -4,8 +4,8 @@
 //!
 //! The retained floor is the inclusive end of the pruned prefix. List reads and
 //! new wait registrations reject cursors below it (including zero once the
-//! floor advances). A cursor at the floor is valid. Sparse deletions above the
-//! floor do not invalidate cursors.
+//! floor advances). A cursor at the floor is valid. Retention stops at the
+//! first ineligible entry, leaving no holes above the floor.
 
 mod bindings;
 mod intake;

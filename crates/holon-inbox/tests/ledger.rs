@@ -604,7 +604,45 @@ fn each_backpressure_limit_rejects_the_new_entry_without_evicting_unread_data() 
 }
 
 #[test]
-fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
+fn retention_keeps_later_acks_until_the_unread_prefix_ages_out() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "hook-a");
+    let first = put(&mut store, scope, "first", 1);
+    let second = put(&mut store, scope, "second", 2);
+    store.ack_ids("alice", &[&second.entry_id], at(3)).unwrap();
+
+    let retention = TimeDelta::milliseconds(100);
+    let assert_blocked = |store: &mut InboxStore, now| {
+        let result = store.prune_retained(now, retention).unwrap();
+        assert_eq!((result.entries_deleted, result.floors_advanced), (0, 0));
+        assert_eq!(
+            store.agent_status("alice").unwrap().retained_floor_position,
+            0
+        );
+        assert_eq!(
+            store
+                .read_entry_detail("alice", &second.entry_id)
+                .unwrap()
+                .metadata
+                .acked_at,
+            Some(at(3)),
+        );
+    };
+    assert_blocked(&mut store, at(1_000));
+    store
+        .ack_through("alice", first.position, at(1_100))
+        .unwrap();
+    assert_blocked(&mut store, at(1_199));
+
+    let result = store.prune_retained(at(1_200), retention).unwrap();
+    assert_eq!((result.entries_deleted, result.floors_advanced), (2, 1));
+    let status = store.agent_status("alice").unwrap();
+    assert_eq!(status.retained_floor_position, second.position);
+    assert_eq!(status.retained_floor_position, status.head_position);
+}
+
+#[test]
+fn retention_stops_at_active_claim_then_prunes_the_newly_eligible_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inbox.db");
     let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
@@ -613,10 +651,10 @@ fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
     let claim_wait = wait(scope, "protect", blocker.position, None);
     store.arm_wait_claim(claim_wait, at(2)).unwrap();
     let claimed = put(&mut store, scope, "claimed", 3);
-    let sparse = put(&mut store, scope, "sparse", 4);
+    let later = put(&mut store, scope, "later", 4);
     let newest = put(&mut store, scope, "newest", 5);
     store
-        .ack_ids("alice", &[&claimed.entry_id, &sparse.entry_id], at(6))
+        .ack_ids("alice", &[&claimed.entry_id, &later.entry_id], at(6))
         .unwrap();
 
     let db = Connection::open(&path).unwrap();
@@ -629,15 +667,12 @@ fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
         .unwrap()
     };
     let retention = TimeDelta::milliseconds(100);
-    store.prune_retained(at(1_000), retention).unwrap();
+    let result = store.prune_retained(at(1_000), retention).unwrap();
+    assert_eq!((result.entries_deleted, result.floors_advanced), (0, 0));
     let status = store.agent_status("alice").unwrap();
     assert_eq!(status.retained_floor_position, 0);
     assert_eq!(status.unread_count, 2);
-    assert!(matches!(
-        store.read_entry_detail("alice", &sparse.entry_id),
-        Err(InboxError::EntryNotFound)
-    ));
-    assert!(!payload_exists(&sparse));
+    assert!(payload_exists(&later));
     assert!(payload_exists(&claimed));
     assert!(payload_exists(&blocker));
     assert_eq!(
@@ -652,45 +687,30 @@ fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
     store
         .ack_through("alice", blocker.position, at(1_001))
         .unwrap();
-    store.prune_retained(at(1_200), retention).unwrap();
+    let result = store.prune_retained(at(1_200), retention).unwrap();
+    assert_eq!((result.entries_deleted, result.floors_advanced), (1, 1));
     assert_eq!(
         store.agent_status("alice").unwrap().retained_floor_position,
         blocker.position,
     );
     assert!(!payload_exists(&blocker));
     assert!(payload_exists(&claimed));
-    let hole_page = store
-        .read_entries(
-            "alice",
-            ReadQuery {
-                after_position: sparse.position,
-                ..ReadQuery::default()
-            },
-            at(1_200),
-        )
-        .unwrap();
-    assert_eq!(hole_page.entries.len(), 1);
-    assert_eq!(hole_page.entries[0].latest.entry, newest);
-    let hole_wait = store
-        .arm_wait_claim(
-            wait(scope, "sparse-anchor", sparse.position, Some("no-match")),
-            at(1_200),
-        )
-        .unwrap();
-    assert_eq!(hole_wait.admission_status, WaitStatus::Armed);
+    assert!(payload_exists(&later));
 
     store
         .mark_wait_admitted(key(scope, claim_wait.wait_id), at(1_201))
         .unwrap();
-    store.prune_retained(at(1_202), retention).unwrap();
+    let result = store.prune_retained(at(1_202), retention).unwrap();
+    assert_eq!((result.entries_deleted, result.floors_advanced), (2, 1));
     assert_eq!(
         store.agent_status("alice").unwrap().retained_floor_position,
-        sparse.position,
+        later.position,
     );
     assert!(!payload_exists(&claimed));
+    assert!(!payload_exists(&later));
     assert!(payload_exists(&newest));
 
-    for after_position in [0, sparse.position - 1] {
+    for after_position in [0, later.position - 1] {
         let below = ReadQuery {
             after_position,
             ..ReadQuery::default()
@@ -698,19 +718,19 @@ fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
         assert!(matches!(
             store.read_entries("alice", below, at(1_203)),
             Err(InboxError::GapDetected { retained_floor_position })
-                if retained_floor_position == sparse.position
+                if retained_floor_position == later.position
         ));
         assert!(matches!(
             store.arm_wait_claim(wait(scope, "old-anchor", after_position, None), at(1_203)),
             Err(InboxError::GapDetected { retained_floor_position })
-                if retained_floor_position == sparse.position
+                if retained_floor_position == later.position
         ));
     }
     let page = store
         .read_entries(
             "alice",
             ReadQuery {
-                after_position: sparse.position,
+                after_position: later.position,
                 ..ReadQuery::default()
             },
             at(1_203),
@@ -719,10 +739,7 @@ fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
     assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].latest.entry, newest);
     let floor_wait = store
-        .arm_wait_claim(
-            wait(scope, "floor-anchor", sparse.position, None),
-            at(1_203),
-        )
+        .arm_wait_claim(wait(scope, "floor-anchor", later.position, None), at(1_203))
         .unwrap();
     assert_eq!(floor_wait.matched, Some(newest));
 }
