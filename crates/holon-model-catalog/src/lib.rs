@@ -1717,11 +1717,16 @@ fn built_in_entries() -> Vec<BuiltInModelMetadata> {
 fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
     let mut definitions = providers::route_definitions();
     let provider = provider_id("opencode-go");
-    for &(id, preferred) in holon_domain::model_values::OPENCODE_GO_TEXT_MODELS {
+    // Translated text routes are reviewed opt-in pairs, not a membership
+    // table: only (model, endpoint) combinations that have passed review and
+    // remain in the official listing keep translation permission. New or
+    // renamed IDs do not inherit it. Retired IDs (crouton-alpha-free,
+    // longcat-2.0, longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro) are dropped
+    // from the legacy reviewed table because they no longer appear in the
+    // listing.
+    let reviewed_pairs = providers::OPENCODE_GO_TRANSLATION_OPT_IN;
+    for &(id, _preferred) in reviewed_pairs {
         for endpoint in ["default", "messages", "responses"] {
-            if endpoint == preferred {
-                continue;
-            }
             definitions.push(BuiltInModelRouteDefinition {
                 legacy_provider: provider.clone(),
                 model_ref: ModelRef::new(provider.clone(), id),
@@ -1734,7 +1739,11 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
                     context_window_tokens: Some(None),
                     auto_compact_token_limit: Some(None),
                     default_max_output_tokens: Some(None),
-                    max_output_tokens_upper_limit: Some(None),
+                    // Deliberately unset: an explicit null would outrank the
+                    // v1/models listing on the model's native endpoint, which
+                    // is the authoritative source for discovered limits.
+                    // Translated endpoints keep no upper limit either way.
+                    max_output_tokens_upper_limit: None,
                     default_verbosity: Some(None),
                     capabilities: ModelCapabilityOverride {
                         parallel_tool_calls: Some(false),
@@ -1742,7 +1751,7 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
                         image_generation: Some(false),
                         supports_reasoning: Some(false),
                         interactive_exec: Some(false),
-                        agent_turn: matches!(id, "hy4" | "hy4-flash" | "crouton-alpha-free" | "longcat-2.5-free")
+                        agent_turn: matches!(id, "hy4" | "hy4-flash")
                             .then_some(false),
                         ..ModelCapabilityOverride::default()
                     },

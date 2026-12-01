@@ -800,7 +800,6 @@ fn resolves_anthropic_compatible_provider_model_policy() {
         "glm-5.3",
         "glm-5.3-flash",
         "glm-5.2",
-        "glm-5.1",
         "glm-5",
         "glm-4.7",
         "glm-4.6",
@@ -1847,7 +1846,6 @@ fn byteplus_catalog_does_not_infer_models_from_volcengine() {
         "kimi-k2.5",
         "gpt-oss-120b",
         "deepseek-v4.1-flash",
-        "deepseek-v4-flash",
         "deepseek-v4-pro",
     ] {
         let coding = ModelRouteRef::parse(&format!("byteplus@coding/{model}")).unwrap();
@@ -3377,18 +3375,14 @@ fn opencode_iceman_preserves_training_warning_with_native_metadata() {
     for catalog in [curated_catalog(), BuiltInModelCatalog::new()] {
         let model_ref = ModelRef::parse("opencode-go/iceman-contributor-free").unwrap();
         let model = catalog.get(&model_ref).unwrap();
-        assert_eq!(model.context_window_tokens, Some(262_144));
+        // Static metadata is a translation opt-in shell only: native limits and
+        // capabilities come from the official listing at runtime.
+        assert_eq!(model.context_window_tokens, None);
         assert_eq!(model.default_max_output_tokens, None);
-        assert_eq!(model.max_output_tokens_upper_limit, Some(131_072));
-        assert_eq!(
-            model.capabilities,
-            ModelCapabilityFlags {
-                supports_reasoning: true,
-                ..ModelCapabilityFlags::default()
-            }
-        );
+        assert_eq!(model.max_output_tokens_upper_limit, None);
+        assert_eq!(model.capabilities, ModelCapabilityFlags::default());
         assert!(model.reasoning_effort_options.is_empty());
-        assert!(model.description.contains("not ZDR"));
+        assert!(model.description.contains("reviewed translation opt-in"));
         assert_eq!(
             catalog
                 .preferred_route_for_model(&model_ref)
@@ -3420,136 +3414,58 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         .filter(|model| model.model_ref.provider == provider)
         .collect::<Vec<_>>();
 
-    assert_eq!(models.len(), 46);
+    // The static catalog no longer tracks Go membership: only the 27 reviewed
+    // translation opt-in pairs remain as conservative shells.
+    assert_eq!(models.len(), 27);
     for model in &models {
-        assert_eq!(
-            catalog
-                .preferred_route_for_model(&model.model_ref)
-                .unwrap()
-                .endpoint
-                .as_str(),
-            "messages",
-            "{}",
-            model.model_ref.as_string()
-        );
-        assert_eq!(
-            model.capabilities.supports_reasoning,
-            !matches!(model.model_ref.model.as_str(), "gemini-4-argon")
-        );
+        assert_eq!(model.capabilities, ModelCapabilityFlags::default());
+        assert!(model.reasoning_effort_options.is_empty());
         assert_eq!(model.source, ModelMetadataSource::ConservativeBuiltin);
+        assert_eq!(model.context_window_tokens, None);
+        assert_eq!(model.max_output_tokens_upper_limit, None);
+        assert!(model.description.contains("reviewed translation opt-in"));
     }
-    assert_eq!(
-        models
-            .iter()
-            .filter(|model| !model.reasoning_effort_options.is_empty())
-            .count(),
-        22
-    );
-
+    for &(model, preferred) in crate::providers::OPENCODE_GO_TRANSLATION_OPT_IN {
+        assert_eq!(
+            catalog
+                .preferred_routes_by_model
+                .get(&ModelRef::new(provider.clone(), model))
+                .unwrap()
+                .endpoint
+                .as_str(),
+            preferred,
+            "{model}"
+        );
+    }
     for model in [
-        "iceman-contributor-free",
-        "deepseek-v4.1-flash",
-        "deepseek-v4-pro",
-        "deepseek-v4-flash",
-        "glm-5.3",
-        "glm-5.3-flash",
-        "glm-5.1",
-        "kimi-k3",
-        "kimi-k3.1-pro",
+        "grok-4.6",
+        "gemini-4-argon-contributor",
         "kimi-k2.7-code",
-        "kimi-k2.6",
         "longcat-2.0",
-        "longcat-2.5",
-        "longcat-2.5-preview-free",
-        "mimo-v2.6-pro",
-        "mimo-v2.6-flash",
-        "mimo-v2.5-pro",
+        "longcat-2.5-free",
+        "crouton-alpha-free",
         "mimo-v2.5",
-        "hy4",
-        "hy4-preview",
-        "hy3",
-        "space-bunny",
+        "mimo-v2.5-pro",
         "step-5-preview-free",
-        "cat-jam-free",
-        "step-5",
-        "beam-free",
-        "minimax-m3.1-flash",
-        "minimax-m3.1-flash-free",
     ] {
-        assert_eq!(
+        assert!(
             catalog
-                .preferred_routes_by_model
                 .get(&ModelRef::new(provider.clone(), model))
-                .unwrap()
-                .endpoint
-                .as_str(),
-            "default",
-            "{model}"
+                .is_none(),
+            "{model} is retired and must not stay in the static catalog"
         );
-    }
-    for model in [
-        "claude-haiku-5-5",
-        "minimax-m3",
-        "minimax-m2.7",
-        "minimax-m2.5",
-        "qwen3.8-max",
-        "qwen3.8-flash",
-        "qwen3.7-max",
-        "qwen3.7-plus",
-        "qwen3.6-plus",
-    ] {
-        assert_eq!(
-            catalog
-                .preferred_routes_by_model
-                .get(&ModelRef::new(provider.clone(), model))
-                .unwrap()
-                .endpoint
-                .as_str(),
-            "messages",
-            "{model}"
-        );
-    }
-    for model in [
-        "grok-4.7",
-        "gpt-6-luna",
-        "gpt-5.6-luna",
-        "muse-spark-1.3-contributor",
-        "muse-spark-1.2-contributor",
-    ] {
-        assert_eq!(
-            catalog
-                .preferred_routes_by_model
-                .get(&ModelRef::new(provider.clone(), model))
-                .unwrap()
-                .endpoint
-                .as_str(),
-            "responses",
-            "{model}"
-        );
-    }
-    for model in ["grok-4.6", "gemini-4-argon-contributor"] {
-        assert!(catalog
-            .get(&ModelRef::new(provider.clone(), model))
-            .is_none());
     }
     for endpoint in ["messages", "responses"] {
         assert!(catalog
             .get_route(
-                &ModelRouteRef::parse(&format!("opencode-go@{endpoint}/minimax-m3.1-flash"))
-                    .unwrap()
+                &ModelRouteRef::parse(&format!("opencode-go@{endpoint}/minimax-m3")).unwrap()
             )
             .is_some());
-        assert!(catalog
-            .get_route(
-                &ModelRouteRef::parse(&format!("opencode-go@{endpoint}/minimax-m3.1-flash-free"))
-                    .unwrap()
-            )
-            .is_none());
     }
 }
 
 #[test]
-fn opencode_go_preserves_historical_ids_without_aliasing_current_ids() {
+fn opencode_go_retired_historical_ids_stay_absent_without_aliasing_current_ids() {
     let catalog = curated_catalog();
     let provider = provider_id("opencode-go");
     for (id, older_id) in [
@@ -3562,9 +3478,10 @@ fn opencode_go_preserves_historical_ids_without_aliasing_current_ids() {
         assert_eq!(metadata.model_ref, model_ref);
         assert_eq!(catalog.canonicalize_model_ref(&model_ref), model_ref);
 
-        // Missing from today's public list is not retirement evidence.
+        // Retirement is listing-driven: historical IDs no longer published
+        // upstream disappear instead of being preserved as peers or aliases.
         let older_ref = ModelRef::new(provider.clone(), older_id);
-        assert!(catalog.get(&older_ref).is_some(), "{older_id}");
+        assert!(catalog.get(&older_ref).is_none(), "{older_id}");
         assert_eq!(catalog.canonicalize_model_ref(&older_ref), older_ref);
         assert_ne!(older_ref, model_ref);
     }
@@ -3614,13 +3531,13 @@ fn opencode_go_k31_supports_translation_without_inheriting_native_specs() {
         let route = ModelRouteRef::parse("opencode-go@default/kimi-k3.1-pro").unwrap();
         assert!(catalog.get_route(&route).is_some());
         let metadata = catalog.get(&route.model_ref()).unwrap();
-        assert_eq!(metadata.context_window_tokens, Some(1_048_576));
+        // Static shells carry no native specs; the listing is authoritative.
+        assert_eq!(metadata.context_window_tokens, None);
         assert_eq!(metadata.default_max_output_tokens, None);
-        assert_eq!(metadata.max_output_tokens_upper_limit, Some(1_048_576));
+        assert_eq!(metadata.max_output_tokens_upper_limit, None);
         assert_eq!(metadata.auto_compact_token_limit, None);
-        assert!(metadata.capabilities.image_input);
-        assert!(metadata.capabilities.supports_reasoning);
-        assert_eq!(metadata.reasoning_effort_options, ["low", "high", "max"]);
+        assert_eq!(metadata.capabilities, ModelCapabilityFlags::default());
+        assert!(metadata.reasoning_effort_options.is_empty());
         for endpoint in ["messages", "responses"] {
             assert!(catalog
                 .get_route(
@@ -3634,60 +3551,34 @@ fn opencode_go_k31_supports_translation_without_inheriting_native_specs() {
 
 #[test]
 fn opencode_go_current_text_models_have_conservative_translated_routes() {
-    let ids = [
-        "grok-4.7",
-        "gpt-6-luna",
-        "gpt-5.6-luna",
-        "claude-haiku-5-5",
-        "gemini-4-argon",
-        "glm-5.3-flash",
-        "glm-5.3",
-        "kimi-k3.1-pro",
-        "kimi-k3",
-        "longcat-2.0",
-        "deepseek-v4.1-flash",
-        "deepseek-v4-pro",
-        "mimo-v2.6-flash",
-        "mimo-v2.6-pro",
-        "mimo-v2.5",
-        "mimo-v2.5-pro",
-        "minimax-m3.1-flash",
-        "minimax-m3",
-        "muse-spark-1.3-contributor",
-        "muse-spark-1.2-contributor",
-        "qwen3.8-max",
-        "qwen3.8-flash",
-        "qwen3.7-plus",
-        "hy4-preview",
-        "hy3",
-        "step-5",
-        "beam-free",
-        "iceman-contributor-free",
-    ];
     for catalog in [curated_catalog(), BuiltInModelCatalog::new()] {
-        for id in ids {
+        for &(id, preferred) in crate::providers::OPENCODE_GO_TRANSLATION_OPT_IN {
             let model = ModelRef::new(provider_id("opencode-go"), id);
-            let preferred = catalog.preferred_route_for_model(&model).unwrap();
-            let native = match id {
-                "grok-4.7"
-                | "gpt-6-luna"
-                | "gpt-5.6-luna"
-                | "muse-spark-1.3-contributor"
-                | "muse-spark-1.2-contributor" => "responses",
-                "claude-haiku-5-5" | "minimax-m3" | "qwen3.8-max" | "qwen3.8-flash"
-                | "qwen3.7-plus" => "messages",
-                _ => "default",
-            };
-            assert_eq!(preferred.endpoint.as_str(), "messages", "{id}");
+            let route = catalog
+                .preferred_route_for_model(&model)
+                .unwrap_or_else(|| panic!("{id} must have a preferred route"));
+            // The promoted provider default protocol wins over the reviewed
+            // per-pair endpoint when both routes exist.
+            assert_eq!(route.endpoint.as_str(), "messages", "{id}");
+            assert_eq!(
+                catalog
+                    .preferred_routes_by_model
+                    .get(&model)
+                    .unwrap()
+                    .endpoint
+                    .as_str(),
+                preferred,
+                "{id}"
+            );
             for endpoint in ["default", "messages", "responses"] {
                 let route = ModelRouteRef::parse(&format!("opencode-go@{endpoint}/{id}")).unwrap();
                 let route_entry = catalog.get_route(&route).expect("reviewed Go text route");
-                if endpoint == native {
-                    continue;
-                }
                 assert_eq!(route_entry.context_window_tokens, Some(None));
                 assert_eq!(route_entry.default_max_output_tokens, Some(None));
-                assert_eq!(route_entry.max_output_tokens_upper_limit, Some(None));
+                // The upper limit stays unset so listing-discovered limits
+                // keep winning on the model's native endpoint; translated
+                // endpoints still resolve to no limit without discovery.
+                assert_eq!(route_entry.max_output_tokens_upper_limit, None);
                 assert_eq!(route_entry.default_verbosity, Some(None));
                 assert_eq!(
                     route_entry
@@ -3715,49 +3606,39 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
                 assert!(policy.reasoning_effort_options.is_empty());
             }
         }
+        // Translation permission is not a membership table: IDs without a
+        // reviewed pair keep no translated routes.
+        for id in ["longcat-2.5", "qwen4-max", "future-model"] {
+            for endpoint in ["default", "messages", "responses"] {
+                assert!(
+                    catalog
+                        .get_route(
+                            &ModelRouteRef::parse(&format!("opencode-go@{endpoint}/{id}")).unwrap()
+                        )
+                        .is_none(),
+                    "{id} must not inherit translation permission"
+                );
+            }
+        }
     }
 }
 
 #[test]
-fn opencode_go_new_metadata_uses_advisory_go_specific_models_dev_limits() {
+fn opencode_go_static_entries_carry_no_native_listing_facts() {
     let catalog = curated_catalog();
-    for (id, context, output, image_input) in [
-        ("grok-4.7", 500_000, 500_000, true),
-        ("gpt-6-luna", 1_050_000, 128_000, true),
-        ("gpt-5.6-luna", 1_050_000, 128_000, true),
-        ("claude-haiku-5-5", 1_000_000, 128_000, true),
-        ("glm-5.3-flash", 1_000_000, 131_072, true),
-        ("glm-5.3", 1_000_000, 131_072, false),
-        ("longcat-2.0", 1_000_000, 131_072, false),
-        ("deepseek-v4.1-flash", 1_000_000, 384_000, true),
-        ("mimo-v2.6-flash", 1_048_576, 131_072, true),
-        ("mimo-v2.6-pro", 1_048_576, 131_072, true),
-        ("muse-spark-1.3-contributor", 1_048_576, 131_072, true),
-        ("muse-spark-1.2-contributor", 1_048_576, 131_072, true),
-        ("qwen3.8-max", 1_000_000, 131_072, true),
-        ("qwen3.8-flash", 1_000_000, 131_072, true),
-        ("hy4-preview", 1_024_000, 64_000, false),
-        ("hy3", 256_000, 128_000, false),
-        ("space-bunny", 1_048_576, 524_288, true),
-        ("longcat-2.5-preview-free", 1_000_000, 131_072, true),
-        ("step-5-preview-free", 1_000_000, 65_536, true),
-        ("cat-jam-free", 262_144, 131_072, false),
-        ("step-5", 1_000_000, 65_536, true),
-        ("beam-free", 1_048_576, 131_072, false),
-        ("minimax-m3.1-flash", 1_000_000, 512_000, true),
-        ("minimax-m3.1-flash-free", 1_000_000, 512_000, true),
-    ] {
+    for &(id, _) in crate::providers::OPENCODE_GO_TRANSLATION_OPT_IN {
         let metadata = catalog
             .get(&ModelRef::new(provider_id("opencode-go"), id))
             .unwrap();
-        assert_eq!(metadata.context_window_tokens, Some(context), "{id}");
-        assert_eq!(metadata.max_output_tokens_upper_limit, Some(output), "{id}");
-        assert_eq!(metadata.default_max_output_tokens, Some(output), "{id}");
-        assert_eq!(metadata.capabilities.image_input, image_input, "{id}");
-        assert!(metadata.description.contains("models.dev's opencode-go"));
-        assert!(metadata
-            .description
-            .contains("not independently verified service hard limits"));
+        assert_eq!(metadata.context_window_tokens, None, "{id}");
+        assert_eq!(metadata.max_output_tokens_upper_limit, None, "{id}");
+        assert_eq!(metadata.default_max_output_tokens, None, "{id}");
+        assert_eq!(
+            metadata.capabilities,
+            ModelCapabilityFlags::default(),
+            "{id}"
+        );
+        assert!(metadata.description.contains("official listing"), "{id}");
     }
 }
 
@@ -3943,9 +3824,12 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
         catalog.preferred_route_for_provider(&provider_id("tencent-tokenhub")),
         Some(ModelRouteRef::parse("tencent-tokenhub@messages/hy3").unwrap())
     );
+    // OpenCode Go static entries are translation opt-in shells without
+    // native facts, so the provider has no default turn candidate offline;
+    // per-model routes stay explicitly selectable.
     assert_eq!(
         catalog.preferred_route_for_provider(&provider_id("opencode-go")),
-        Some(ModelRouteRef::parse("opencode-go@messages/minimax-m3").unwrap())
+        None
     );
 
     // The original protocols stay routable as explicit sub-endpoints.
@@ -3965,21 +3849,19 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
         );
     }
 
-    // The promoted routes keep the reviewed per-model facts; the unreviewed
-    // placeholder is the one that narrows capabilities to false.
-    for route in [
-        "tencent-tokenhub@messages/hy3",
-        "opencode-go@messages/minimax-m3",
-    ] {
+    // The promoted TokenHub route keeps the reviewed per-model facts; Go
+    // translated routes stay conservative placeholders.
+    {
         let policy = catalog
-            .get_route(&ModelRouteRef::parse(route).unwrap())
+            .get_route(&ModelRouteRef::parse("tencent-tokenhub@messages/hy3").unwrap())
             .expect("promoted route");
-        assert_ne!(
-            policy.capabilities.supports_reasoning,
-            Some(false),
-            "{route}"
-        );
-        assert_ne!(policy.capabilities.image_input, Some(false), "{route}");
+        assert_ne!(policy.capabilities.supports_reasoning, Some(false));
+        assert_ne!(policy.capabilities.image_input, Some(false));
+        let go_policy = catalog
+            .get_route(&ModelRouteRef::parse("opencode-go@messages/minimax-m3").unwrap())
+            .expect("promoted Go translated route");
+        assert_eq!(go_policy.capabilities.supports_reasoning, Some(false));
+        assert_eq!(go_policy.capabilities.image_input, Some(false));
     }
 
     // The compatibility endpoints keep their explicit limitations: TokenHub's

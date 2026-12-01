@@ -269,7 +269,7 @@ async fn messages_responses_comparison_matrix() -> anyhow::Result<()> {
         "repetitions must be 1..=10"
     );
     let selected_model = std::env::var("HOLON_LIVE_OPENCODE_GO_MODEL").ok();
-    let free_models = ["beam-free", "iceman-contributor-free", "longcat-2.5-free"];
+    let free_models = ["beam-free", "iceman-contributor-free", "longcat-2.5"];
     let models = match selected_model.as_deref() {
         None => vec!["glm-5.3-flash", "kimi-k3"],
         Some("free") => free_models.to_vec(),

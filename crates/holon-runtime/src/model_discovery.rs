@@ -48,13 +48,13 @@ mod tests {
                 vec!["low", "medium", "high", "xhigh"],
             ),
             (
-                "crouton-alpha-free",
+                "muse-spark-1.2-contributor",
                 "responses",
                 "responses",
                 "https://opencode.ai/inference/go/openai/v1",
                 1_048_576,
-                270_000,
-                vec!["minimal", "low", "medium", "high", "xhigh", "max"],
+                131_072,
+                vec!["minimal", "low", "medium", "high", "xhigh"],
             ),
         ] {
             let decoded = decode_opencode_go_models(

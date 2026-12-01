@@ -6,6 +6,7 @@ pub(super) mod common;
 mod core;
 #[cfg(test)]
 mod gateways;
+pub(crate) use gateways::OPENCODE_GO_TRANSLATION_OPT_IN;
 #[cfg(test)]
 mod hosted;
 #[cfg(test)]

@@ -4,7 +4,7 @@ use super::*;
 #[ignore = "writes the checked-in built-in registry snapshot"]
 fn regenerate_builtin_snapshot() {
     let catalog = BuiltInModelCatalog::from_legacy_definitions();
-    let snapshot = RegistrySnapshot::from_catalog("builtin-2026-08-28", &catalog);
+    let snapshot = RegistrySnapshot::from_catalog("builtin-2026-12-01", &catalog);
     let json = serde_json::to_string_pretty(&snapshot).expect("snapshot must serialize");
     std::fs::write(
         concat!(
