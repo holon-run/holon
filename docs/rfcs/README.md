@@ -55,6 +55,7 @@ implementation and tests.
 - [Waiting Plane And Reactivation](./waiting-plane-and-reactivation.md)
 - [Scheduler Wait State And Recoverable Agent Continuation](./scheduler-wait-state.md)
 - [External Trigger Capability And Providerless Ingress](./external-trigger-capability.md)
+- [Holon Event Inbox and Coalesced External Ingress (draft)](./holon-event-inbox.md)
 - [Runtime ID Generation](./runtime-id-generation.md)
 - [Runtime Ledger Sequences and Object Revisions](./runtime-ledger-sequences-and-revisions.md)
 - [Runtime Ledger Files and Relations](./runtime-ledger-files-and-relations.md)
