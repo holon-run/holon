@@ -501,10 +501,8 @@ async fn handle_memory_index_command(
         } => {
             let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
             let agent_home = config.data_dir.join("agents").join(&agent);
-            let runtime_db = RuntimeDb::open_and_migrate(
-                config.runtime_db_path(),
-                config.runtime_db_lock_path(),
-            )?;
+            let runtime_db =
+                RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
             if offline {
                 let storage = AppStorage::new_for_agent(&agent_home, agent.clone(), runtime_db)?;
                 rebuild_memory_index(&storage, workspace.as_deref())?;
@@ -5015,7 +5013,7 @@ fn offline_event_page(
 ) -> Result<holon::client::EventPageResponse> {
     let limit = limit.clamp(1, holon::http::MAX_EVENT_STREAM_WINDOW);
     let runtime_db =
-        RuntimeDb::open_and_migrate(config.runtime_db_path(), config.runtime_db_lock_path())?;
+        RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
     let descending = matches!(order, holon::cli::EventPageOrderCli::Desc);
     let mut events = runtime_db.audit_events().range(
         Some(agent_id),
@@ -5802,23 +5800,21 @@ fn handle_runtime_db_debug_command(
                         .context("runtime database maintenance is already running")
                 })
                 .transpose()?;
-            let inspection_db = RuntimeDb::open_for_agent_relation_backfill(
-                config.runtime_db_path(),
-                config.runtime_db_lock_path(),
-            )?;
+            let path = config.runtime_db_path();
+            let db = if apply {
+                anyhow::ensure!(
+                    path.is_file(),
+                    "agent relation backfill requires an existing runtime database: {}",
+                    path.display()
+                );
+                RuntimeDb::open_for_cli(path, config.runtime_db_lock_path())?
+            } else {
+                RuntimeDb::open_for_agent_relation_backfill(path, config.runtime_db_lock_path())?
+            };
             let backup_path = if apply && !no_backup {
-                Some(inspection_db.create_agent_relation_backfill_backup()?)
+                Some(db.create_agent_relation_backfill_backup()?)
             } else {
                 None
-            };
-            let db = if apply {
-                drop(inspection_db);
-                RuntimeDb::open_and_migrate(
-                    config.runtime_db_path(),
-                    config.runtime_db_lock_path(),
-                )?
-            } else {
-                inspection_db
             };
             let report = db.agent_canonical_relations().backfill_with_backup(
                 apply,
@@ -5879,10 +5875,8 @@ fn handle_runtime_db_debug_command(
                         .map(|value| value.with_timezone(&chrono::Utc))
                 })
                 .transpose()?;
-            let db = RuntimeDb::open_and_migrate(
-                config.runtime_db_path(),
-                config.runtime_db_lock_path(),
-            )?;
+            let db =
+                RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
             let report = db.audit(RuntimeDbAuditOptions {
                 check,
                 baseline_through,
@@ -5900,10 +5894,8 @@ fn handle_runtime_db_debug_command(
         }
         holon::cli::RuntimeDbDebugCommands::Retention { dry_run, json } => {
             let policy = config.runtime_db_retention_policy()?;
-            let db = RuntimeDb::open_and_migrate(
-                config.runtime_db_path(),
-                config.runtime_db_lock_path(),
-            )?;
+            let db =
+                RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
             let report = if dry_run {
                 db.plan_retention(policy, chrono::Utc::now())?
             } else {
@@ -5981,10 +5973,8 @@ fn handle_runtime_db_debug_command(
             diagnostic_sample_limit,
             json,
         } => {
-            let db = RuntimeDb::open_and_migrate(
-                config.runtime_db_path(),
-                config.runtime_db_lock_path(),
-            )?;
+            let db =
+                RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
             let mut progress =
                 |progress: &holon::runtime_db::WaitFinalBriefPublicationRepairProgress| {
                     eprintln!("WaitFor final Brief publication repair: {progress}");
@@ -6578,7 +6568,7 @@ fn print_latency_diagnostics(
     let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
     let agent_home = config.data_dir.join("agents").join(&agent);
     let runtime_db =
-        RuntimeDb::open_and_migrate(config.runtime_db_path(), config.runtime_db_lock_path())?;
+        RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
     let storage = AppStorage::new_for_agent(&agent_home, agent.clone(), runtime_db)?;
     let events = storage.read_recent_events(events_limit)?;
     let diagnostics = build_latency_diagnostics(&events, limit);
@@ -8408,10 +8398,8 @@ async fn config_migrate_model_routes_command(write: bool) -> Result<()> {
         .then(|| RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path()))
         .transpose()
         .context("model route migration write requires holon serve to be stopped")?;
-    let runtime_db = holon::runtime_db::RuntimeDb::open_and_migrate(
-        config.runtime_db_path(),
-        config.runtime_db_lock_path(),
-    )?;
+    let runtime_db =
+        RuntimeDb::open_for_cli(config.runtime_db_path(), config.runtime_db_lock_path())?;
     let report = holon::model_config_migration::migrate_model_config_routes(
         &config.config_file_path,
         &runtime_db,
