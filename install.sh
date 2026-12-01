@@ -251,14 +251,15 @@ if ! path_has_prefix "$prefix"; then
     echo
     echo "install: ${prefix} is not on your PATH. Add it to your shell profile:"
     path_hint="${prefix}"
+    path_hint_home=
     if [ -n "${HOME:-}" ] && [ "${prefix#"$HOME"/}" != "$prefix" ]; then
-        # Prefix lives under $HOME: show the readable, copy-pastable form.
-        path_hint="\$HOME/${prefix#"$HOME"/}"
-    else
-        # Escape characters that are special inside double quotes.
-        path_hint=$(printf '%s' "$prefix" | sed 's/["$`\\]/\\&/g')
+        # Keep the $HOME reference expandable, but quote the literal suffix.
+        path_hint_home="\$HOME/"
+        path_hint="${prefix#"$HOME"/}"
     fi
-    echo "  export PATH=\"${path_hint}:\$PATH\"" >&2
+    # Escape characters that are special inside double quotes.
+    path_hint=$(printf '%s' "$path_hint" | sed 's/["$`\\]/\\&/g')
+    printf '  export PATH="%s:%s"\n' "${path_hint_home}${path_hint}" "\$PATH" >&2
 fi
 
 echo
