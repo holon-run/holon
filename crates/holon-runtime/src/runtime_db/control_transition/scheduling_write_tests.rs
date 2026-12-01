@@ -267,7 +267,10 @@ fn control_stop_raw_existing_cleanup_never_adopts_scheduling_body() -> Result<()
         BTreeSet::from([
             SchedulingKey::new(SchedulingFamily::Timer, "original-active-timer"),
             SchedulingKey::wake("original-completed-timer", "original-completed-wake"),
-            SchedulingKey::new(SchedulingFamily::ExternalTrigger, "original-scheduling-trigger"),
+            SchedulingKey::new(
+                SchedulingFamily::ExternalTrigger,
+                "original-scheduling-trigger"
+            ),
         ])
     );
     let change = delta
@@ -285,7 +288,10 @@ fn control_stop_raw_existing_cleanup_never_adopts_scheduling_body() -> Result<()
             SchedulingKey::new(SchedulingFamily::Timer, "original-active-timer"),
             SchedulingKey::new(SchedulingFamily::Timer, "original-completed-timer"),
             SchedulingKey::wake("original-completed-timer", "original-completed-wake"),
-            SchedulingKey::new(SchedulingFamily::ExternalTrigger, "original-scheduling-trigger"),
+            SchedulingKey::new(
+                SchedulingFamily::ExternalTrigger,
+                "original-scheduling-trigger"
+            ),
         ])
     );
     assert!(change.coverage.active_timers.is_empty());
