@@ -1,6 +1,7 @@
 ---
 title: RFC: Command Task Output Safety
 date: 2026-09-15
+updated: 2026-12-01
 status: accepted
 issue:
   - 2984
@@ -20,15 +21,19 @@ These limits must not share one value. Retention protects host storage,
 execution quota limits producer behavior, and token projection limits model
 context.
 
+Free-space monitoring is a separate daemon health concern, not a fourth
+command output limit. Captured stdout and stderr do not account for writes a
+child makes directly to files, caches, or other mounts. A filesystem sample
+does not reserve space. Polling on the output path cannot enforce a storage
+quota for the child.
+
 ## Bounded artifact
 
 Each command task freezes its effective output policy when it starts. The
 default policy is:
 
 - `8 MiB` combined retained bytes;
-- `64 MiB` combined emitted-byte execution quota;
-- a free-space waterline of the greater of `512 MiB` and `5%` of the output
-  filesystem.
+- `64 MiB` combined emitted-byte execution quota.
 
 Before truncation, stdout and stderr chunks are appended in collection order.
 After the retention limit is reached, the runtime continues draining both
@@ -57,7 +62,7 @@ Command task status and output projections expose an optional
 - `dropped_bytes`: `emitted_bytes - retained_bytes`;
 - the frozen retention and execution limits;
 - an explicit truncation flag;
-- an optional typed failure code and disk-waterline evidence.
+- an optional typed failure code.
 
 The retained HTTP task-output DTO's `output_truncated` field describes only API
 preview truncation, not a model tool contract. The former model tool
@@ -74,10 +79,13 @@ draining output and allows the process to finish normally.
 Crossing the execution quota terminates the producer and settles the task with
 `output_limit_exceeded`.
 
-Falling below the configured free-space waterline terminates the producer and
-settles the task with `low_disk_space`. An output open, write, seek, or flush
-failure settles it with `output_persistence_failed`, except that `ENOSPC` is
-classified as `low_disk_space`.
+The command capture path does not probe filesystem free space. A daemon
+low-space warning does not reject or terminate a command or change its result.
+An output open, write, seek, or flush failure settles the task with
+`output_persistence_failed`, except that an actual `ENOSPC` from output
+persistence is classified as `low_disk_space`. Previously recorded
+`low_disk_space` outcomes and disk-waterline evidence remain readable; new
+capture does not produce predictive waterline evidence.
 
 Once an output failure occurs, the runtime stops further persistence attempts
 but continues draining already-open pipes for the bounded post-exit drain
@@ -89,15 +97,103 @@ guess a path. Use `TaskStatus` for lifecycle and bounded file reads for retained
 output, not the retired model/CLI output short wait. The HTTP output route and
 internal capture/result services remain.
 
-## Configuration
+## Command output configuration
 
 The runtime-mutable configuration keys are:
 
 - `runtime.command_task_output_retention_bytes`;
-- `runtime.command_task_output_quota_bytes`;
-- `runtime.command_task_min_free_disk_bytes`;
-- `runtime.command_task_min_free_disk_percent`.
+- `runtime.command_task_output_quota_bytes`.
 
 The effective execution quota is never lower than the retention limit.
 Configuration reloads affect future command tasks only; an in-progress task
 keeps its frozen policy.
+
+## Daemon disk monitoring
+
+The daemon samples free space on startup and then periodically in its health
+loop, independently of command activity. It monitors the local filesystems
+backing the runtime state store and the command output artifact root. Resolve
+these storage locations to filesystem identities and sample each distinct
+filesystem once per cycle, even if both locations share it. A sample gets
+user-available bytes and total bytes from the same filesystem query. Do not
+overlap sampling cycles or block command capture on a sample. If the artifact
+directory has not been created, sample its nearest existing parent and
+resolve the location again on the next cycle.
+
+### Configuration and compatibility
+
+The runtime-mutable monitor keys are:
+
+| Key | Default |
+| --- | --- |
+| `runtime.daemon_disk_monitor_enabled` | `true` |
+| `runtime.daemon_disk_monitor_interval_secs` | `60` (positive integer) |
+| `runtime.daemon_disk_warn_free_bytes` | `5368709120` (`5 GiB`; nonnegative integer) |
+| `runtime.daemon_disk_warn_free_percent` | `0` (integer from `0` to `100`; `0` turns this component off) |
+
+Resolve each threshold component independently: an explicit new value wins,
+otherwise use the corresponding explicitly configured legacy
+`runtime.command_task_min_free_disk_bytes` or
+`runtime.command_task_min_free_disk_percent`, otherwise use the new default.
+An explicit zero overrides a legacy value and disables that component. Use the
+effective configured values after normal config precedence, not the old
+compiled-in `512 MiB` or `5%` defaults. Legacy keys remain accepted as
+compatibility inputs for this monitor only; they no longer affect commands.
+Reloads apply to the daemon monitor, not to frozen command output limits.
+
+The warning threshold per filesystem is the greater of the effective byte
+threshold and the configured percentage of total bytes. Free space strictly
+below the threshold is low; free space at or above it is healthy. Disabling
+the monitor stops sampling and does not imply recovery. Setting both
+threshold components to zero leaves sampling on but disables low-space
+warnings.
+
+### Health and notification delivery
+
+Expose monitor status through daemon health/status: enabled state, interval,
+effective threshold components and their sources (new key, legacy key, or
+default), and each monitored filesystem's storage roles, latest sample time
+and result, available and total bytes, effective threshold, and pressure
+state. An unsuccessful probe is observable as a failed or stale sample; it
+does not fabricate a low-space or recovery transition.
+
+Emit one structured low-space event when a filesystem first samples low or
+transitions into low space, and one recovery event when a later successful
+sample is healthy after being low. Do not repeat notifications for an
+unchanged state. Deduplication is per filesystem for the running daemon; a
+restart may report existing low space once.
+
+Write each transition to structured daemon logs whether or not agent delivery
+succeeds. Route a best-effort, system-origin notification to the configured
+`default_agent_id`, with the event type, storage roles, sampled time,
+available bytes, and threshold. It is visible in the agent's conversation but
+does not schedule a turn, interrupt work, or satisfy a wait. Do not fall back
+to another agent when the default is unset or unavailable. Record delivery
+failure in daemon diagnostics; a full disk can prevent durable message
+delivery, so the agent notification is not the only signal. Do not replay a
+failed delivery on every sample.
+
+### Non-goals
+
+The monitor does not evict, clean up, reject commands, or enforce storage
+quotas. It does not discover arbitrary workspace, cache, or remote execution
+mounts. Operators that need to bound direct writes by subprocesses must use
+filesystem quotas or storage isolation. Wake-on-alert is outside this change.
+
+## Verification
+
+- With an injected filesystem sampler and clock, verify startup sampling,
+  the interval, mount deduplication, disable/reload behavior, threshold
+  equality, precedence including explicit zero and legacy-only overrides, and
+  the default `5 GiB` warning without legacy defaults.
+- Verify healthy → low → low → failed sample → healthy yields exactly one
+  low-space and one recovery event. Check first-sample-low, no configured
+  agent, and delivery failure; transition logs must remain independent of
+  delivery and a delivered notification must not wake the recipient.
+- With the daemon reporting low space, verify command output keeps flowing
+  until the normal retention or execution limits apply. Capture, truncation,
+  and quota settlement must not call the filesystem sampler.
+- Inject actual `ENOSPC` and a non-`ENOSPC` persistence error to verify
+  `low_disk_space` and `output_persistence_failed` respectively, together with
+  the bounded output fallback. Use test doubles rather than filling a real
+  disk.
