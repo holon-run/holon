@@ -460,5 +460,10 @@ fn persist_notice(
         })
 }
 
+#[cfg(holon_lib_test_shard = "d")]
 #[cfg(test)]
 mod tests;
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+mod test_fixture;
