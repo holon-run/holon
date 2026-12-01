@@ -250,7 +250,15 @@ path_has_prefix() {
 if ! path_has_prefix "$prefix"; then
     echo
     echo "install: ${prefix} is not on your PATH. Add it to your shell profile:"
-    echo "  export PATH=\"\$HOME/.local/bin:\$PATH\"" >&2
+    path_hint="${prefix}"
+    if [ -n "${HOME:-}" ] && [ "${prefix#"$HOME"/}" != "$prefix" ]; then
+        # Prefix lives under $HOME: show the readable, copy-pastable form.
+        path_hint="\$HOME/${prefix#"$HOME"/}"
+    else
+        # Escape characters that are special inside double quotes.
+        path_hint=$(printf '%s' "$prefix" | sed 's/["$`\\]/\\&/g')
+    fi
+    echo "  export PATH=\"${path_hint}:\$PATH\"" >&2
 fi
 
 echo

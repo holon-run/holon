@@ -109,6 +109,48 @@ else
     bad "HOLON_INSTALL_DIR run failed"
 fi
 
+# --- PATH hint follows the actual prefix --------------------------------------
+
+# The copy-pastable export line, without the literal-path banner line above it.
+hint_line() {
+    # shellcheck disable=SC2016  # the hint must contain literal $PATH/$HOME
+    printf '%s\n' "$1" | grep '^  export PATH=' || true
+}
+
+hint_dir="$work/out/hint-bin"
+expect_success "custom prefix install succeeds" \
+    --version "$STUB_VERSION" --prefix "$hint_dir"
+printf '%s\n' "$LAST_OUTPUT" | grep -qF "export PATH=\"$hint_dir:\$PATH\"" \
+    || bad "PATH hint does not use the custom prefix"
+if printf '%s\n' "$LAST_OUTPUT" | grep -q '\.local/bin'; then
+    bad "PATH hint mentions the default ~/.local/bin for a custom prefix"
+else
+    ok "PATH hint follows the custom prefix"
+fi
+
+special_dir="$work/out/we ird\$bin"
+special_dir_esc="$(printf '%s' "$special_dir" | sed 's/["$`\\]/\\&/g')"
+expect_success "prefix with special characters succeeds" \
+    --version "$STUB_VERSION" --prefix "$special_dir"
+[ -x "$special_dir/holon" ] || bad "special-character prefix not created"
+special_hint="$(hint_line "$LAST_OUTPUT")"
+[ "$special_hint" = "  export PATH=\"${special_dir_esc}:\$PATH\"" ] \
+    || bad "PATH hint does not escape the special-character prefix"
+ok "PATH hint escapes spaces and dollar signs in the prefix"
+
+# Default prefix under a scratch HOME renders as the readable $HOME/... form.
+mkdir -p "$work/home"
+if out="$(HOLON_DOWNLOAD_BASE="file://$stub_dir" HOME="$work/home" \
+    sh "$install_script" --version "$STUB_VERSION" 2>&1)"; then
+    # shellcheck disable=SC2016  # the hint must contain literal $HOME/$PATH
+    [ "$(hint_line "$out")" = '  export PATH="$HOME/.local/bin:$PATH"' ] \
+        || bad "default-prefix PATH hint is not the readable \$HOME form"
+    ok "default-prefix PATH hint uses the readable \$HOME form"
+else
+    printf '%s\n' "$out" >&2
+    bad "default-prefix scratch-HOME install failed"
+fi
+
 # --- stdin execution (curl | sh) --------------------------------------------
 
 stdin_bin_dir="$work/out/stdin-bin"
