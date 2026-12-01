@@ -785,20 +785,32 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 
 ## ACP 托管代理设置
 
-使用 `acp` 执行驱动的 Agent 会在外部托管进程（如 `agy acp`，内置 profile 为 `antigravity`）中运行模型轮次。可在 `acp` 下配置默认行为与按 profile 的覆盖项：
+使用 `acp` 执行驱动的 Agent 会在外部托管进程（如 `agy acp`，内置 profile 为 `antigravity`）中运行模型轮次。在 Holon home 下的 `config.json` 中，默认行为配置在 `runtime.acp`，按 profile 的覆盖项配置在 `runtime.acp.profiles.<name>`。旧的顶层 `acp` 会触发警告，继续被忽略，不会自动迁移。
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `acp.default_harness_profile` | string | 未设置（`antigravity`） | 当 ACP 驱动的 Agent 未指定 profile 时使用的默认配置 |
-| `acp.interaction_timeout_ms` | positive_integer | `120000` | `interactive` 模式下等待操作者权限或表单回复的最长时间（毫秒），超时后自动拒绝；不允许设为 `0` |
-| `acp.profiles.<name>.program` | string | profile 默认值（`antigravity` 为 `agy`） | 托管进程的可执行文件名或绝对路径 |
-| `acp.profiles.<name>.args` | string_list | `[]` | 放在 profile 默认参数之前的额外命令行参数 |
-| `acp.profiles.<name>.sandbox` | string | profile 默认值 | 沙箱模式覆盖项：`read_only`、`workspace_write` 或 `full_access` |
-| `acp.profiles.<name>.env` | object | `{}` | 与宿主白名单环境变量一同注入托管进程的额外环境变量 |
-| `acp.profiles.<name>.role` | string | 未设置 | 通过托管进程 persona 通道下发的角色文本 |
-| `acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` 直接按静态工作区策略裁决；`interactive` 通过 [HTTP 控制平面](/zh-CN/reference/http-control-plane.md) 处理权限审批与表单输入 |
-| `acp.profiles.<name>.disable_telemetry` | boolean | `true` | 通过传入 profile 声明的遥测开关抑制 Harness 自身的上游遥测；设为 `false` 可恢复上游遥测。未声明该开关的 profile 行为不变 |
-| `acp.profiles.<name>.dangerously_skip_permissions` | boolean | `unattended` 为 `true`，`interactive` 为 `false` | 传入 profile 声明的权限绕过开关（`antigravity` 为 `--dangerously-skip-permissions`）。`interactive` 默认关闭，因为该开关会让 Harness 自动批准所有权限请求、绕过人工审批；显式配置始终优先，设为 `false` 可恢复静态权限门禁。每次放开权限门的 turn 都会记录一条 `acp_permission_gate_disabled` 审计事件 |
+| `runtime.acp.default_harness_profile` | string | 未设置（`antigravity`） | 当 ACP 驱动的 Agent 未指定 profile 时使用的默认配置 |
+| `runtime.acp.interaction_timeout_ms` | positive_integer | `120000` | `interactive` 模式下等待操作者权限或表单回复的最长时间（毫秒），超时后自动拒绝；不允许设为 `0` |
+| `runtime.acp.profiles.<name>.program` | string | profile 默认值（`antigravity` 为 `agy`） | 托管进程的可执行文件名或绝对路径 |
+| `runtime.acp.profiles.<name>.args` | string_list | `[]` | 放在 profile 默认参数之前的额外命令行参数 |
+| `runtime.acp.profiles.<name>.sandbox` | string | profile 默认值 | 沙箱模式覆盖项：`read_only`、`workspace_write` 或 `full_access` |
+| `runtime.acp.profiles.<name>.env` | object | `{}` | 与宿主白名单环境变量一同注入托管进程的额外环境变量 |
+| `runtime.acp.profiles.<name>.role` | string | 未设置 | 通过托管进程 persona 通道下发的角色文本 |
+| `runtime.acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` 直接按静态工作区策略裁决；`interactive` 通过 [HTTP 控制平面](/zh-CN/reference/http-control-plane.md) 处理权限审批与表单输入 |
+| `runtime.acp.profiles.<name>.disable_telemetry` | boolean | `true` | 通过传入 profile 声明的遥测开关抑制 Harness 自身的上游遥测；设为 `false` 可恢复上游遥测。未声明该开关的 profile 行为不变 |
+| `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `unattended` 为 `true`，`interactive` 为 `false` | 传入 profile 声明的权限绕过开关（`antigravity` 为 `--dangerously-skip-permissions`）。`interactive` 默认关闭，因为该开关会让 Harness 自动批准所有权限请求、绕过人工审批；显式配置始终优先，设为 `false` 可恢复静态权限门禁。每次放开权限门的 turn 都会记录一条 `acp_permission_gate_disabled` 审计事件 |
+
+`holon config schema` 会列出规范键。`holon config get runtime.acp`、`holon config get runtime.acp.profiles.antigravity` 和对具体叶子键的读取都返回**持久化覆盖值**，而不是生效的默认值。未设置的叶子键返回 `null`。只有叶子键可写；`set` 会整体替换 `args` 或 `env` 的 JSON 值，`unset` 会清除覆盖项。例如：
+
+```bash
+holon config set runtime.acp.profiles.antigravity.permission_mode interactive
+holon config set runtime.acp.profiles.antigravity.args '[]'
+holon config unset runtime.acp.profiles.antigravity.args
+```
+
+daemon 正在运行时，写入走现有的运行时配置 PATCH 和授权流程。`accepted_reload_scheduled` 表示配置已保存并安排重载，不代表进行中的交互已改变。重载完成后，后续启动的 ACP 托管进程会使用新值。HTTP 响应不返回 ACP 覆盖值。
+
+在 Unix 上，Cargo 依赖已缓存时，运行 `cargo test --locked --offline --test acp_persistent_config` 即可复跑 CI 中的验收。测试使用临时 Holon home、隔离 daemon 与模拟 ACP 进程，只通过本机 socket 通信，不需要真实 provider、密钥或外部网络。
 
 在 `interactive` 模式下，所有权限请求（包括工作区根目录内的操作）都会通过 `GET/POST /api/control/agents/:id/acp-interactions` 等待人工答复，超时自动拒绝。只有 `allow_always` 会在当前 ACP 会话和工作区信任域内保留授权，并在会话轮换时清除；`reject_always` 仅拒绝当前请求。登录、错误码与观测事件详情见 [ACP 托管代理排障](/zh-CN/guides/troubleshooting.md#acp-托管代理agy-acp)。
 

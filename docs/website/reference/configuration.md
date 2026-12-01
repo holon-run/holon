@@ -890,20 +890,32 @@ When your deployment serves cookie-authenticated sessions across origins, popula
 
 ## ACP Harness Settings
 
-Agents using the `acp` execution driver run model turns inside an external harness process such as `agy acp` (built-in profile: `antigravity`). Configure harness defaults and per-profile overrides under `acp`:
+Agents using the `acp` execution driver run model turns inside an external harness process such as `agy acp` (built-in profile: `antigravity`). Configure harness defaults under `runtime.acp` and per-profile overrides under `runtime.acp.profiles.<name>` in `config.json` in Holon home. A legacy top-level `acp` is ignored with a warning and is not migrated automatically.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `acp.default_harness_profile` | string | unset (`antigravity`) | Default harness profile used when an ACP-driven agent does not specify one |
-| `acp.interaction_timeout_ms` | positive_integer | `120000` | Maximum wait for an operator permission or elicitation reply in `interactive` mode before rejecting; `0` is rejected |
-| `acp.profiles.<name>.program` | string | profile default (`agy` for `antigravity`) | Executable name or absolute path for the harness process |
-| `acp.profiles.<name>.args` | string_list | `[]` | Arguments prepended before the profile's default arguments |
-| `acp.profiles.<name>.sandbox` | string | profile default | Sandbox mode override: `read_only`, `workspace_write`, or `full_access` |
-| `acp.profiles.<name>.env` | object | `{}` | Extra environment variables injected alongside the allowlisted host environment |
-| `acp.profiles.<name>.role` | string | unset | Role text delivered through the harness persona channel |
-| `acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` applies static workspace rules immediately; `interactive` routes permissions and elicitation prompts through the [HTTP Control Plane](/reference/http-control-plane.md) |
-| `acp.profiles.<name>.disable_telemetry` | boolean | `true` | Suppress the harness' own upstream telemetry by passing the profile's telemetry flag; set `false` to restore upstream telemetry. Profiles that declare no telemetry flag are unchanged |
-| `acp.profiles.<name>.dangerously_skip_permissions` | boolean | `true` for `unattended`, `false` for `interactive` | Pass the profile-declared permission-bypass flag (`--dangerously-skip-permissions` for `antigravity`). `interactive` defaults to `false` because the flag also auto-approves every permission request and would bypass operator approval; an explicit value always wins, and `false` restores the static permission gate. Each turn that opens the gate records one `acp_permission_gate_disabled` audit event |
+| `runtime.acp.default_harness_profile` | string | unset (`antigravity`) | Default harness profile used when an ACP-driven agent does not specify one |
+| `runtime.acp.interaction_timeout_ms` | positive_integer | `120000` | Maximum wait for an operator permission or elicitation reply in `interactive` mode before rejecting; `0` is rejected |
+| `runtime.acp.profiles.<name>.program` | string | profile default (`agy` for `antigravity`) | Executable name or absolute path for the harness process |
+| `runtime.acp.profiles.<name>.args` | string_list | `[]` | Arguments prepended before the profile's default arguments |
+| `runtime.acp.profiles.<name>.sandbox` | string | profile default | Sandbox mode override: `read_only`, `workspace_write`, or `full_access` |
+| `runtime.acp.profiles.<name>.env` | object | `{}` | Extra environment variables injected alongside the allowlisted host environment |
+| `runtime.acp.profiles.<name>.role` | string | unset | Role text delivered through the harness persona channel |
+| `runtime.acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` applies static workspace rules immediately; `interactive` routes permissions and elicitation prompts through the [HTTP Control Plane](/reference/http-control-plane.md) |
+| `runtime.acp.profiles.<name>.disable_telemetry` | boolean | `true` | Suppress the harness' own upstream telemetry by passing the profile's telemetry flag; set `false` to restore upstream telemetry. Profiles that declare no telemetry flag are unchanged |
+| `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `true` for `unattended`, `false` for `interactive` | Pass the profile-declared permission-bypass flag (`--dangerously-skip-permissions` for `antigravity`). `interactive` defaults to `false` because the flag also auto-approves every permission request and would bypass operator approval; an explicit value always wins, and `false` restores the static permission gate. Each turn that opens the gate records one `acp_permission_gate_disabled` audit event |
+
+`holon config schema` lists the canonical keys. `holon config get runtime.acp`, `holon config get runtime.acp.profiles.antigravity`, and leaf reads show **persisted overrides**, not effective defaults. An unset leaf returns `null`. Only leaves can be written. `set` replaces `args` and `env` as whole JSON values; `unset` removes the override. For example:
+
+```bash
+holon config set runtime.acp.profiles.antigravity.permission_mode interactive
+holon config set runtime.acp.profiles.antigravity.args '[]'
+holon config unset runtime.acp.profiles.antigravity.args
+```
+
+When the daemon is running, writes use the authorized runtime config PATCH. `accepted_reload_scheduled` means the file was saved and reload was scheduled, not that running interactions changed. Subsequent ACP launches use the new values after reload completes. The HTTP response does not return the ACP overrides.
+
+On Unix, run `cargo test --locked --offline --test acp_persistent_config` to rerun the CI acceptance tests with cached Cargo dependencies, temporary Holon homes, an isolated daemon, and a fake ACP process. Only local sockets are used; no provider credentials or external network access are needed.
 
 In `interactive` mode, every permission prompt (including in-root requests) waits for an operator response via `GET/POST /api/control/agents/:id/acp-interactions` and falls back to rejection on timeout. Only `allow_always` is saved for the current ACP session and workspace trust domain (and cleared when the session rotates); `reject_always` rejects only that request. See [Troubleshooting ACP harness agents](/guides/troubleshooting.md#acp-harness-agents-agy-acp) for login, error codes, and event details.
 

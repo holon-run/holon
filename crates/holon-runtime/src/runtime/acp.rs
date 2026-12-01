@@ -1535,8 +1535,8 @@ fn resolve_profile(
     };
 
     let mut env = spec.filter_env(&current_process_env());
-    if let Some(overrides) = overrides {
-        for (name, value) in &overrides.env {
+    if let Some(overrides) = overrides.and_then(|profile| profile.env.as_ref()) {
+        for (name, value) in overrides {
             env.insert(name.clone(), value.clone());
         }
     }

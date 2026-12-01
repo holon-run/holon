@@ -1509,6 +1509,7 @@ fn resolve_recorded_daemon_serve_plan(
 }
 
 async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
+    warn_legacy_acp_config(&config.config_file_path);
     let (options, registration_lock) = if std::env::var_os(PRE_SERVER_PREPARED_ENV).is_some() {
         // The lifecycle parent holds the lock and already accepted this exact plan.
         if let Ok(summary) = std::env::var(DAEMON_SERVE_RESOLUTION_ENV) {
@@ -8509,6 +8510,7 @@ async fn get_json(config: &AppConfig, path: &str) -> Result<serde_json::Value> {
 }
 
 async fn handle_config_command(command: ConfigCommands) -> Result<()> {
+    warn_legacy_acp_config(&config_file_path());
     match command {
         ConfigCommands::Get { key } => config_get_command(key).await,
         ConfigCommands::Set { key, value, file } => match (value, file) {
@@ -9225,6 +9227,12 @@ async fn handle_config_credentials_command(command: ConfigCredentialCommands) ->
                 "credential": status,
             }))
         }
+    }
+}
+
+fn warn_legacy_acp_config(path: &std::path::Path) {
+    if holon::config::has_legacy_acp_config_at(path) {
+        eprintln!("warning: {}", holon::config::LEGACY_ACP_CONFIG_WARNING);
     }
 }
 

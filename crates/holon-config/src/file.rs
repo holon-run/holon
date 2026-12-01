@@ -738,7 +738,7 @@ impl AcpConfigFile {
     /// Whether the harness launch suppresses upstream telemetry.
     ///
     /// Defaults to `true`; profiles that declare no telemetry flag ignore it.
-    /// Set `acp.profiles.<name>.disable_telemetry = false` to opt back into
+    /// Set `runtime.acp.profiles.<name>.disable_telemetry = false` to opt back into
     /// the harness' own telemetry reporting.
     pub fn disable_telemetry(&self, profile: &str) -> bool {
         self.profile(profile)
@@ -746,7 +746,7 @@ impl AcpConfigFile {
             .unwrap_or(true)
     }
 
-    /// The explicit `acp.profiles.<name>.dangerously_skip_permissions` value.
+    /// The explicit `runtime.acp.profiles.<name>.dangerously_skip_permissions` value.
     ///
     /// The effective default is resolved by the caller because it depends on
     /// `permission_mode`: unattended turns open the gate, while interactive
@@ -775,8 +775,8 @@ pub struct AcpHarnessProfileConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
     /// Environment variables injected into the harness process.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
     /// Role text delivered through the negotiated persona channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -799,7 +799,7 @@ impl AcpHarnessProfileConfigFile {
         self.program.is_none()
             && self.args.is_none()
             && self.sandbox.is_none()
-            && self.env.is_empty()
+            && self.env.is_none()
             && self.role.is_none()
             && self.permission_mode.is_none()
             && self.disable_telemetry.is_none()
@@ -1083,6 +1083,7 @@ impl RuntimeConfigFile {
             && self.reclamation.is_empty()
             && self.diagnostics.is_empty()
             && self.observability.is_empty()
+            && self.acp.is_empty()
     }
 }
 

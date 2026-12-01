@@ -1,5 +1,8 @@
 use super::*;
 
+mod acp;
+pub use acp::{runtime_acp_write_key, set_runtime_acp_json_key};
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigSchemaEntry {
     pub key: &'static str,
@@ -1145,9 +1148,15 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
             allowed_values: vec![],
         },
     ]
+    .into_iter()
+    .chain(acp::schema_entries())
+    .collect()
 }
 
 pub fn get_config_key(config: &HolonConfigFile, key: &str) -> Result<Value> {
+    if let Some(key) = acp::parse_key(key)? {
+        return key.get(&config.runtime.acp);
+    }
     match key {
         "tailscale_serve_desired_enabled" => Ok(json!(config.tailscale_serve_desired_enabled)),
         "auth" => Ok(serde_json::to_value(&config.auth)?),
@@ -1844,6 +1853,13 @@ pub fn stage_runtime_db_reader_update(
 }
 
 pub fn set_config_key(config: &mut HolonConfigFile, key: &str, raw_value: &str) -> Result<()> {
+    if let Some(field) = acp::parse_key(key)? {
+        return field.set(
+            &mut config.runtime.acp,
+            key,
+            Value::String(raw_value.into()),
+        );
+    }
     match key {
         "tailscale_serve_desired_enabled" => {
             config.tailscale_serve_desired_enabled = Some(
@@ -2484,6 +2500,9 @@ pub fn set_config_key(config: &mut HolonConfigFile, key: &str, raw_value: &str) 
 }
 
 pub fn unset_config_key(config: &mut HolonConfigFile, key: &str) -> Result<()> {
+    if let Some(field) = acp::parse_key(key)? {
+        return field.unset(&mut config.runtime.acp, key);
+    }
     match key {
         "tailscale_serve_desired_enabled" => config.tailscale_serve_desired_enabled = None,
         "auth.mode" => config.auth.mode = None,
