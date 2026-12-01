@@ -151,6 +151,25 @@ else
     bad "default-prefix scratch-HOME install failed"
 fi
 
+# shellcheck disable=SC2016  # use literal shell metacharacters in the directory name
+home_special_dir="$work/home/"'we ird$NAME"and\test`dir'
+if out="$(HOLON_DOWNLOAD_BASE="file://$stub_dir" HOME="$work/home" \
+    sh "$install_script" --version "$STUB_VERSION" --prefix "$home_special_dir" 2>&1)"; then
+    home_special_hint="$(hint_line "$out")"
+    # Check the literal hint before passing it to a fresh shell.
+    # shellcheck disable=SC2016
+    if [ "$home_special_hint" = '  export PATH="$HOME/we ird\$NAME\"and\\test\`dir:$PATH"' ] &&
+        [ "$(HOME="$work/home" sh -c "$home_special_hint
+            printf '%s\n' \"\$PATH\"")" = "$home_special_dir:$PATH" ]; then
+        ok "PATH hint for a special-character prefix under HOME is copy-pastable"
+    else
+        bad "PATH hint for a special-character prefix under HOME does not round-trip"
+    fi
+else
+    printf '%s\n' "$out" >&2
+    bad "special-character prefix under HOME install failed"
+fi
+
 # --- stdin execution (curl | sh) --------------------------------------------
 
 stdin_bin_dir="$work/out/stdin-bin"
