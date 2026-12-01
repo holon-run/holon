@@ -1,0 +1,20 @@
+{
+  "utc": "2026-01-01T00:00:00Z",
+  "holon_sha": "0123456789abcdef0123456789abcdef01234567",
+  "agy_version": "1.5.21",
+  "elapsed_ms": 1729,
+  "verdict": "PASS",
+  "stage": "resume_assertions",
+  "reason": "FIXTURE_RAW_REASON",
+  "file": "FIXTURE_PRIVATE_FILE",
+  "expected_content": "FIXTURE_PROMPT",
+  "changed_files": ["FIXTURE_SESSION_ID"],
+  "raw_model_response": "FIXTURE_MODEL_RESPONSE",
+  "credential": "FIXTURE_SECRET",
+  "disk_match": true,
+  "old_peer_exited": true,
+  "resume_ok": true,
+  "second_prompt_excludes_marker": true,
+  "context_match": true,
+  "cleanup_ok": true
+}
