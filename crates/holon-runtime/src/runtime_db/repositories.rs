@@ -237,8 +237,10 @@ impl WorkItemRepository<'_> {
     }
 
     pub fn insert_new(&self, record: &WorkItemRecord) -> Result<bool> {
-        self.db
-            .transaction(|tx| insert_new_work_item_tx(tx, record))
+        self.db.transaction_with_context(
+            RuntimeDbWriteContext::sync("work_items.insert_new", "work_items"),
+            |tx| insert_new_work_item_tx(tx, record),
+        )
     }
 
     pub fn insert_new_with_index_changes(
@@ -246,7 +248,8 @@ impl WorkItemRepository<'_> {
         record: &WorkItemRecord,
         changes: &[RuntimeIndexChange],
     ) -> Result<bool> {
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync("work_items.insert_new", "work_items");
+        self.db.transaction_with_context(context, |tx| {
             let inserted = insert_new_work_item_tx(tx, record)?;
             if inserted {
                 insert_runtime_index_changes_tx(tx, changes)?;
@@ -270,7 +273,8 @@ impl WorkItemRepository<'_> {
         use crate::runtime_db::transitions::{
             ExecutionProtocolTransition, WorkItemMutation, WorkItemTransitionCommand,
         };
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync("work_items.update_expected", "work_items");
+        self.db.transaction_with_context(context, |tx| {
             super::work_snapshot::validate_unscoped_work_item_write_tx(tx, &record.id)?;
             Ok(self
                 .db
@@ -3271,7 +3275,9 @@ impl OperatorDeliveryRepository<'_> {
 impl TaskRepository<'_> {
     pub fn upsert(&self, record: &TaskRecord) -> Result<()> {
         self.db
-            .transaction(|tx| upsert_task_tx(tx, record).map(|_| ()))
+            .transaction_with_context(RuntimeDbWriteContext::sync("tasks.upsert", "tasks"), |tx| {
+                upsert_task_tx(tx, record).map(|_| ())
+            })
     }
 
     pub fn upsert_with_index_changes(
@@ -3279,7 +3285,8 @@ impl TaskRepository<'_> {
         record: &TaskRecord,
         changes: &[RuntimeIndexChange],
     ) -> Result<()> {
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync("tasks.upsert", "tasks");
+        self.db.transaction_with_context(context, |tx| {
             let _ = upsert_task_tx(tx, record)?;
             insert_runtime_index_changes_tx(tx, changes)
         })
@@ -4707,7 +4714,8 @@ impl TimerRepository<'_> {
             &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
         )>,
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<TimerFireResult>> {
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync("timers.fire_with_wait", "timers");
+        self.db.transaction_with_context(context, |tx| {
             self.fire_with_wait_tx(
                 tx,
                 command,
@@ -6073,7 +6081,8 @@ impl EvidenceRepository<'_> {
         &self,
         record: &ToolExecutionRecord,
     ) -> Result<ToolExecutionRecord> {
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync("tool_executions.append", "tool_executions");
+        self.db.transaction_with_context(context, |tx| {
             insert_tool_evidence_tx(tx, record)?;
             committed_tool_tx(tx, &record.agent_id, &record.id)
         })
@@ -6093,7 +6102,8 @@ impl EvidenceRepository<'_> {
         record: &ToolExecutionRecord,
         changes: &[RuntimeIndexChange],
     ) -> Result<ToolExecutionRecord> {
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync("tool_executions.append", "tool_executions");
+        self.db.transaction_with_context(context, |tx| {
             insert_tool_evidence_tx(tx, record)?;
             insert_runtime_index_changes_tx(tx, changes)?;
             committed_tool_tx(tx, &record.agent_id, &record.id)
@@ -9320,7 +9330,8 @@ impl EvidenceRepository<'_> {
         record: &ToolExecutionRecord,
         changes: &[RuntimeIndexChange],
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<()>> {
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync("tool_executions.append", "tool_executions");
+        self.db.transaction_with_context(context, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
