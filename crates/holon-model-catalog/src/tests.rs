@@ -3610,7 +3610,9 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
             }
             assert!(
                 catalog
-                    .get_route(&ModelRouteRef::parse(&format!("opencode-go@responses/{id}")).unwrap())
+                    .get_route(
+                        &ModelRouteRef::parse(&format!("opencode-go@responses/{id}")).unwrap()
+                    )
                     .is_none(),
                 "{id} has no responses route"
             );
@@ -3859,11 +3861,9 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
 
     // OpenCode Go has no registered responses endpoint, so its responses
     // route must stay absent (#4789).
-    assert!(
-        catalog
-            .get_route(&ModelRouteRef::parse("opencode-go@responses/minimax-m3").unwrap())
-            .is_none()
-    );
+    assert!(catalog
+        .get_route(&ModelRouteRef::parse("opencode-go@responses/minimax-m3").unwrap())
+        .is_none());
 
     // The promoted TokenHub route keeps the reviewed per-model facts; Go
     // translated routes stay conservative placeholders.
