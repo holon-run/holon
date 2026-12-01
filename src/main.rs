@@ -5511,12 +5511,31 @@ async fn handle_models_dev_command(command: ModelsDevCommands) -> Result<()> {
     };
     use sha2::Digest;
 
+    // Canonical checked-in supplement consumed by the runtime include_str! and CI;
+    // refresh never derives a supplement path from --output-dir.
+    const CANONICAL_SUPPLEMENT_PATH: &str =
+        "crates/holon-model-catalog/data/supplemental_catalog.json";
+
     match command {
         ModelsDevCommands::Refresh {
             url,
             output_dir,
             supplement_path,
         } => {
+            let supplement_path = match supplement_path {
+                Some(path) => path,
+                None => {
+                    let canonical = std::path::PathBuf::from(CANONICAL_SUPPLEMENT_PATH);
+                    if !canonical.is_file() {
+                        anyhow::bail!(
+                            "canonical supplement catalog not found at {}; pass \
+                             --supplement-path explicitly to target a supplement file",
+                            canonical.display()
+                        );
+                    }
+                    canonical
+                }
+            };
             println!("Fetching models.dev snapshot from {url} …");
             let response = reqwest::get(&url)
                 .await
@@ -5559,8 +5578,6 @@ async fn handle_models_dev_command(command: ModelsDevCommands) -> Result<()> {
             let report = audit_mappings(&parsed_snapshot, &ProviderMapping::default_mappings());
 
             // Draft the supplemental catalog for allowlisted providers.
-            let supplement_path =
-                supplement_path.unwrap_or_else(|| output_dir.join("supplemental_catalog.json"));
             let previous_supplement = match std::fs::read_to_string(&supplement_path) {
                 Ok(raw) => Some(
                     holon::model_catalog::models_dev::ModelsDevSupplement::parse(&raw)

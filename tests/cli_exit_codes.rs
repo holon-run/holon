@@ -326,7 +326,7 @@ fn models_dev_refresh_retains_only_matching_capacity_reviews() {
         })
         .expect("catalog contains a route with unknown capacities");
 
-    for (stale, separate_supplement) in [(false, false), (true, true)] {
+    for stale in [false, true] {
         let (mut command, home) = isolated_holon_command();
         let output_dir = home.path().join("models-dev");
         std::fs::create_dir(&output_dir).unwrap();
@@ -387,14 +387,8 @@ fn models_dev_refresh_retains_only_matching_capacity_reviews() {
         command
             .args(["models-dev", "refresh", "--url", &url, "--output-dir"])
             .arg(&output_dir);
-        let default_supplement = output_dir.join("supplemental_catalog.json");
-        let supplement = if separate_supplement {
-            let path = home.path().join("reviewed-supplement.json");
-            command.arg("--supplement-path").arg(&path);
-            path
-        } else {
-            default_supplement.clone()
-        };
+        let supplement = home.path().join("reviewed-supplement.json");
+        command.arg("--supplement-path").arg(&supplement);
         let output = command.output().unwrap();
         server.join().unwrap_or_else(|_| {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -406,8 +400,11 @@ fn models_dev_refresh_retains_only_matching_capacity_reviews() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(supplement.is_file());
-        assert_eq!(default_supplement.exists(), !separate_supplement);
-        if separate_supplement {
+        assert!(
+            !output_dir.join("supplemental_catalog.json").exists(),
+            "refresh must not write a supplement copy into --output-dir"
+        );
+        {
             let (mut validate, _home) = isolated_holon_command();
             let validation = validate
                 .args(["models-dev", "validate", "--input-dir"])
@@ -429,6 +426,38 @@ fn models_dev_refresh_retains_only_matching_capacity_reviews() {
         assert_eq!(retained, !stale);
         assert_eq!(std::fs::read_to_string(review_path).unwrap(), review_json);
     }
+}
+
+#[test]
+fn models_dev_refresh_fails_closed_without_supplement_target() {
+    let (mut command, home) = isolated_holon_command();
+    let output_dir = home.path().join("models-dev");
+    std::fs::create_dir(&output_dir).unwrap();
+    // Run from an isolated cwd so the canonical repo-relative supplement is
+    // unavailable and refresh must fail closed instead of deriving a target.
+    command.current_dir(home.path()).args([
+        "models-dev",
+        "refresh",
+        "--url",
+        "http://127.0.0.1:1/api.json",
+        "--output-dir",
+    ]);
+    command.arg(&output_dir);
+    let output = command.output().unwrap();
+    let (stdout, stderr) = output_text(&output);
+    assert_ne!(output.status.code(), Some(0), "stdout:\n{stdout}");
+    assert!(
+        stderr.contains("canonical supplement catalog not found"),
+        "stderr should name the canonical path: {stderr}"
+    );
+    assert!(
+        stderr.contains("--supplement-path"),
+        "stderr should suggest an explicit supplement path: {stderr}"
+    );
+    assert!(
+        !output_dir.join("supplemental_catalog.json").exists(),
+        "refresh must not write a supplement copy into --output-dir"
+    );
 }
 
 #[test]
