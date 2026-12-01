@@ -82,7 +82,7 @@ brew install holon
 holon --help
 ```
 
-也可以安装 npm 元包（Node.js 18+，自 `v0.63.0` 稳定版起可用；发布前请使用 Homebrew 或从 GitHub Releases 下载二进制）：
+也可以安装 npm 元包（Node.js 18+）：
 
 ```bash
 npm i -g @holon-run/holon
@@ -95,7 +95,7 @@ npm 通过 `optionalDependencies` 自动选择当前平台的二进制包
 `npm i -g @holon-run/holon@latest`。Linux 需要 glibc 2.35 或更新版本；
 musl（Alpine）与 linux-arm64 构建暂未发布。
 
-也可以使用一条命令安装最新稳定版（Linux amd64、macOS amd64/arm64，自 `v0.63.0` 稳定版起可用；发布前请使用 Homebrew 或从 GitHub Releases 下载二进制）：
+也可以使用一条命令安装最新稳定版（Linux amd64、macOS amd64/arm64）：
 
 ```bash
 curl -fsSL https://get.holon.run/install.sh | sh
@@ -199,7 +199,7 @@ Holon 把 Agent 工作拆成几个明确的运行时对象：
 ## 状态与兼容性
 
 Holon 正在积极开发中。当前推荐版本为
-[`v0.62.0`](https://github.com/holon-run/holon/releases/tag/v0.62.0)。
+[`v0.63.0`](https://github.com/holon-run/holon/releases/tag/v0.63.0)。
 
 当前项目重心仍是 Rust 运行时：agent 生命周期、队列、WaitFor/wake、task、WorkItem、
 信任边界、本地 workspace 和结构化交付。

@@ -36,21 +36,17 @@ brew install holon
 
 <a id="option-b-one-command-installer"></a>
 
-### 方式 B：一键安装脚本（`install.sh`，自 v0.63.0 稳定版起提供）
-
-> 仅在 `v0.63.0` 稳定版及之后可用；发布前请使用[方式 A（Homebrew）](#option-a-homebrew-recommended)或[方式 D（直接下载二进制）](#option-d-direct-binary-download)。
+### 方式 B：一键安装脚本（`install.sh`）
 
 ```bash
 curl -fsSL https://get.holon.run/install.sh | sh
 ```
 
-支持 Linux amd64 与 macOS（Intel 与 Apple Silicon），自 `v0.63.0` 稳定版起随正式发布提供（`https://github.com/holon-run/holon/releases/latest/download/install.sh` 也可直接获取同一脚本）。脚本会下载最新稳定版压缩包、校验 SHA-256，并在无需 `sudo` 的情况下将 `holon` 安装到 `~/.local/bin`。如需更改安装目录，可传入 `--prefix <dir>` 或设置 `HOLON_INSTALL_DIR`；设置 `HOLON_DOWNLOAD_BASE` 可指向镜像地址；传入 `--version vX.Y.Z` 可固定版本。在未安装 Homebrew cask 的 macOS 上，交互式运行还会询问是否顺带安装 `Holon.app`（可通过 `--yes` 或 `--no-app` 控制）。
+支持 Linux amd64 与 macOS（Intel 与 Apple Silicon，也可从 `https://github.com/holon-run/holon/releases/latest/download/install.sh` 直接获取同一脚本）。脚本会下载最新稳定版压缩包、校验 SHA-256，并在无需 `sudo` 的情况下将 `holon` 安装到 `~/.local/bin`。如需更改安装目录，可传入 `--prefix <dir>` 或设置 `HOLON_INSTALL_DIR`；设置 `HOLON_DOWNLOAD_BASE` 可指向镜像地址；传入 `--version vX.Y.Z` 可固定版本。在未安装 Homebrew cask 的 macOS 上，交互式运行还会询问是否顺带安装 `Holon.app`（可通过 `--yes` 或 `--no-app` 控制）。
 
 <a id="option-c-npm"></a>
 
-### 方式 C：npm 安装（`@holon-run/holon`，自 v0.63.0 稳定版起提供）
-
-> 仅在 `v0.63.0` 稳定版及之后可用；发布前请使用[方式 A（Homebrew）](#option-a-homebrew-recommended)或[方式 D（直接下载二进制）](#option-d-direct-binary-download)。
+### 方式 C：npm 安装（`@holon-run/holon`）
 
 需要 Node.js 18 或更高版本：
 
@@ -58,7 +54,7 @@ curl -fsSL https://get.holon.run/install.sh | sh
 npm i -g @holon-run/holon
 ```
 
-自 `v0.63.0` 稳定版起发布。npm 通过 `optionalDependencies` 选择对应的平台二进制包（`@holon-run/holon-darwin-arm64`、`@holon-run/holon-darwin-x64` 或 `@holon-run/holon-linux-x64-gnu`），安装阶段不执行脚本也不额外下载文件。Linux 需要 glibc 2.35 或更高版本；暂不支持 musl（Alpine）、Linux arm64 与 Windows。
+npm 通过 `optionalDependencies` 选择对应的平台二进制包（`@holon-run/holon-darwin-arm64`、`@holon-run/holon-darwin-x64` 或 `@holon-run/holon-linux-x64-gnu`），安装阶段不执行脚本也不额外下载文件。Linux 需要 glibc 2.35 或更高版本；暂不支持 musl（Alpine）、Linux arm64 与 Windows。
 
 <a id="option-d-direct-binary-download"></a>
 

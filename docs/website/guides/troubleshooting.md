@@ -128,7 +128,7 @@ Built-in tools with Function calling.`). The runtime recorded the attempt as
 `contract_error` and finished the turn on a fallback model, so tasks still
 completed while the Gemini route kept failing. v0.63.0 sends the required
 opt-in automatically when both tool kinds are present: upgrade to
-v0.63.0-beta.20261129 or later, no configuration change needed.
+v0.63.0 or later, no configuration change needed.
 
 ### "No available model" or credential errors
 
