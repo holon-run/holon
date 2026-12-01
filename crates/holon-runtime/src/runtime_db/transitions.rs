@@ -1863,11 +1863,11 @@ fn startup_operator_dispatch_uncertain_tx(
         return Ok(false);
     };
     let actual_dispatch = turn.operator_dispatch_fenced
-        || tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM dispatch_memory_checkpoints
-          WHERE agent_id=?1 AND turn_id=?2 AND source_message_id=?3)",
-            params![turn.agent_id, turn.turn_id, source],
-            |row| row.get::<_, bool>(0),
+        || holon_storage::dispatch_memory::has_checkpoint_for_source_on(
+            tx,
+            &turn.agent_id,
+            &turn.turn_id,
+            source,
         )?;
     if !actual_dispatch
         || super::dispatch_memory::operator_dispatch_can_replay_tx(tx, turn)?

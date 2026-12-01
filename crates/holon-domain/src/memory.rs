@@ -6,6 +6,19 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EpisodeMemoryKey {
+    pub agent_id: String,
+    pub identity_incarnation: u64,
+    pub actual_dispatch_turn_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EpisodeMemoryInvocation {
+    pub message_id: String,
+    pub turn_index: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct WorkingMemorySnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]

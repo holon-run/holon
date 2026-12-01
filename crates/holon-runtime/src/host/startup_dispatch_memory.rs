@@ -1,5 +1,6 @@
 //! Synchronous preactivation phases keep each original SQL responsibility.
 use super::*;
+use holon_storage::dispatch_memory as checkpoint_storage;
 use std::{collections::BTreeSet, ops::Deref};
 
 use crate::{
@@ -974,10 +975,7 @@ impl RuntimeHost {
         let mut count = 0usize;
         let mut bytes = 0usize;
         for scope in scopes {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND state!='done')",
-                params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
-            if !exists {
+            if !checkpoint_storage::has_unfinished_checkpoint_on(&tx, scope)? {
                 continue;
             }
             let current: Option<(String, String, u64, String)> = tx.query_row(
@@ -1024,9 +1022,8 @@ impl RuntimeHost {
                 matches!(status.as_str(), "active" | "deleting"),
                 "startup memory has an unsupported identity status"
             );
-            let (scope_count,scope_bytes):(usize,usize)=tx.query_row(
-                "SELECT count(*),COALESCE(sum(length(CAST(c.agent_id AS BLOB))+length(CAST(c.turn_id AS BLOB))+length(CAST(c.source_message_id AS BLOB))+96),0) FROM dispatch_memory_checkpoints c WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.state!='done' AND NOT EXISTS(SELECT 1 FROM dispatch_memory_retired_handoffs h WHERE h.agent_id=c.agent_id AND h.identity_incarnation=c.identity_incarnation AND h.turn_id=c.turn_id)",
-                params![scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (scope_count, scope_bytes) =
+                checkpoint_storage::startup_checkpoint_address_material_on(&tx, scope)?;
             count = count
                 .checked_add(scope_count)
                 .context("unfinished startup count overflow")?;
@@ -1039,32 +1036,35 @@ impl RuntimeHost {
         let mut addresses = Vec::with_capacity(count);
         let mut guards = Vec::new();
         for scope in current_scopes {
-            let mut query=tx.prepare("SELECT turn_id,source_message_id,turn_index FROM dispatch_memory_checkpoints c WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.state!='done' AND NOT EXISTS(SELECT 1 FROM dispatch_memory_retired_handoffs h WHERE h.agent_id=c.agent_id AND h.identity_incarnation=c.identity_incarnation AND h.turn_id=c.turn_id) ORDER BY c.turn_index,c.turn_id")?;
-            let mut rows = query.query(params![scope.agent_id, scope.identity_incarnation])?;
-            while let Some(row) = rows.next()? {
-                let address = CheckpointAddress {
-                    scope: scope.clone(),
-                    turn_id: row.get(0)?,
-                    source_message_id: row.get(1)?,
-                    turn_index: row.get(2)?,
-                };
-                anyhow::ensure!(
-                    address.turn_index > 0
-                        && !address.turn_id.is_empty()
-                        && !address.source_message_id.is_empty(),
-                    "invalid unfinished memory address"
-                );
-                guards.push(observe(
-                    &self.inner.input_evidence_budget,
-                    &address.scope,
-                    address.scope.agent_id.len()
-                        + address.turn_id.len()
-                        + address.source_message_id.len()
-                        + 256,
-                    InputMemoryCategory::Candidate,
-                )?);
-                addresses.push(address);
-            }
+            checkpoint_storage::visit_startup_checkpoint_addresses_on(
+                &tx,
+                scope,
+                &mut |turn_id, invocation| {
+                    let address = CheckpointAddress {
+                        scope: scope.clone(),
+                        turn_id,
+                        source_message_id: invocation.message_id,
+                        turn_index: invocation.turn_index,
+                    };
+                    anyhow::ensure!(
+                        address.turn_index > 0
+                            && !address.turn_id.is_empty()
+                            && !address.source_message_id.is_empty(),
+                        "invalid unfinished memory address"
+                    );
+                    guards.push(observe(
+                        &self.inner.input_evidence_budget,
+                        &address.scope,
+                        address.scope.agent_id.len()
+                            + address.turn_id.len()
+                            + address.source_message_id.len()
+                            + 256,
+                        InputMemoryCategory::Candidate,
+                    )?);
+                    addresses.push(address);
+                    Ok(())
+                },
+            )?;
         }
         Ok((addresses, guards))
     }
