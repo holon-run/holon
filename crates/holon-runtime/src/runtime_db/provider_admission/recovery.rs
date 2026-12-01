@@ -13,7 +13,7 @@ use crate::types::{
 
 use super::*;
 
-const MAX_REQUESTS: u32 = 3;
+pub(crate) const MAX_REQUESTS: u32 = 3;
 
 /// Construct from the validated root attempt, never current focus or a recovery
 /// message's newly allocated attempt. The runtime must still validate lifecycle.

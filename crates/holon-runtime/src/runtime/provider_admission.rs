@@ -176,9 +176,33 @@ fn is_scope_already_attempted(denial: Option<LocalDispatchDenial>) -> bool {
     )
 }
 
-/// Build the credential/scope explanation from sanitized safe-context fields
-/// (`cause_code`, `model_ref`, `status`, `next_retry_at`). Missing fields
-/// degrade to a generic "already failed" message and never invent a retry time.
+/// A provider response that stopped at the output token limit while carrying
+/// no usable text and no complete tool call.
+fn is_empty_output_truncation(response: &ProviderTurnResponse) -> bool {
+    // The transport reports the provider's own output-limit stop reason. The
+    // empty-response classifiers keep the wire value ("length" for OpenAI chat
+    // completions); only runtime-created responses use the normalized ones.
+    if !matches!(
+        response.stop_reason.as_deref(),
+        Some("max_tokens") | Some("max_output_tokens") | Some("length")
+    ) {
+        return false;
+    }
+    !response.blocks.iter().any(|block| match block {
+        crate::provider::ModelBlock::Text { text } => !text.trim().is_empty(),
+        crate::provider::ModelBlock::ToolUse { id, name, .. } => !id.is_empty() && !name.is_empty(),
+        _ => false,
+    })
+}
+
+/// Build the same-scope repeat explanation from sanitized safe-context fields
+/// (`cause_code`, `model_ref`, `status`, `next_retry_at`).
+///
+/// Without retained evidence the summary may only state that local admission
+/// stopped this send before provider IO. A same-scope repeat is not proof of an
+/// earlier channel failure, so it never infers one or promises a cooldown
+/// window. Retained cause and server `Retry-After` evidence keep the #4300
+/// 401/403/429 explanation.
 fn scope_already_attempted_summary(
     descriptor: &crate::runtime_error::RuntimeErrorDescriptor,
 ) -> String {
@@ -192,35 +216,34 @@ fn scope_already_attempted_summary(
         .get("next_retry_at")
         .map(String::as_str);
     let status = descriptor.safe_context.get("status").map(String::as_str);
+    let Some(cause) = cause else {
+        return "This model request was stopped by local admission before any provider \
+                request was sent."
+            .to_string();
+    };
 
-    let mut text = match (cause, route) {
-        (Some("auth_error"), Some(route)) => {
+    let mut text = match route {
+        Some(route) if cause == "auth_error" => {
             format!("The provider rejected the credential for model route {route}.")
         }
-        (Some("auth_error"), None) => {
+        None if cause == "auth_error" => {
             "The provider rejected the credential for this model route.".to_string()
         }
-        (Some(cause), Some(route)) => {
+        Some(route) => {
             format!("Model route {route} already failed in this recovery episode (cause: {cause}).")
         }
-        (Some(cause), None) => {
+        None => {
             format!("This model route already failed in this recovery episode (cause: {cause}).")
         }
-        (None, Some(route)) => {
-            format!("Model route {route} already failed in this recovery episode.")
-        }
-        (None, None) => "This model route already failed in this recovery episode.".to_string(),
     };
     if let Some(status) = status {
         text.push_str(&format!(" The upstream returned HTTP {status}."));
     }
-    match retry_at {
-        Some(retry_at) => text.push_str(&format!(
-            " The same quota scope is already cooling down in this episode; retry after {retry_at}."
-        )),
-        None => text.push_str(
-            " The same quota scope is already cooling down in this episode and must recover before another attempt.",
-        ),
+    text.push_str(
+        " This send was stopped by local admission before any provider request was sent.",
+    );
+    if let Some(retry_at) = retry_at {
+        text.push_str(&format!(" The provider asked to retry after {retry_at}."));
     }
     text
 }
@@ -573,17 +596,37 @@ impl ProviderTurnAdmission {
         &self.candidate.model
     }
 
-    /// Candidate admission scopes, read only for sanitized diagnostics.
-    fn candidate_scopes(&self) -> &[ProviderAdmissionScope] {
-        &self.candidate.scopes
+    /// Evidence for a same-scope repeat: the retained cause recorded for one of
+    /// this candidate's own scopes, together with a server-provided retry time.
+    ///
+    /// The cooldown deadline of some other scope is not evidence for this
+    /// rejection, so it is never surfaced as `retry_at`.
+    fn scope_attempt_evidence(&self) -> Option<(ProviderAdmissionScope, ProviderCooldownCause)> {
+        let mut scopes = self.candidate.scopes.iter();
+        scopes.find_map(|scope| {
+            self.db
+                .provider_cooldown_cause(scope)
+                .ok()
+                .flatten()
+                .map(|cause| (scope.clone(), cause))
+        })
     }
 
-    /// Sanitized prior-failure metadata for the credential (rate-limit) scope.
-    fn credential_failure_cause(&self) -> Option<ProviderCooldownCause> {
+    /// True when this dispatch is an operator-budget send truncated at the
+    /// output token limit without usable content.
+    ///
+    /// The budget kind is read from the episode this real dispatch belongs to,
+    /// never inferred from the caller's identity or a dispatch label.
+    fn is_empty_operator_output_truncation(&self, response: &ProviderTurnResponse) -> bool {
+        if !is_empty_output_truncation(response) {
+            return false;
+        }
+
         self.db
-            .provider_cooldown_cause(&self.candidate.rate_limit)
+            .provider_recovery_episode(&self.episode_key)
             .ok()
             .flatten()
+            .is_some_and(|episode| episode.kind == ProviderRecoveryBudgetKind::Operator)
     }
 
     pub(super) fn recovery_reselection_reason(&self) -> Option<&'static str> {
@@ -834,6 +877,17 @@ impl ProviderDispatchGuard for ProviderTurnAdmission {
                         ProviderRecoveryRequestOutcome::NonRecoveryResponse
                     }
                 }
+            }
+            // An operator-budget send that the provider truncated at the output
+            // token limit without any usable content is not a channel failure.
+            // Settling it as `OtherFailure` would consume the whole candidate
+            // for the epoch and the in-turn continuation would be denied by
+            // `ScopeAlreadyAttempted`. Settle it as a non-recovery response
+            // instead: the probe (if any) is released, no failure scope is
+            // recorded, and the earlier charge keeps counting.
+            Ok(Some(response)) if self.is_empty_operator_output_truncation(response) => {
+                self.db.release_provider_admission(&lease)?;
+                ProviderRecoveryRequestOutcome::NonRecoveryResponse
             }
             _ => {
                 self.db.release_provider_admission(&lease)?;
@@ -1203,23 +1257,21 @@ impl RuntimeHandle {
             if let Some(admission) = admission.as_ref() {
                 runtime_error =
                     runtime_error.with_safe_context("model_ref", admission.model().as_string());
-                if let Some(cause) = admission.credential_failure_cause() {
+                // Only a cause recorded for one of this candidate's own scopes
+                // is evidence for this rejection. An unrelated scope's fresh
+                // cooldown must not be presented as the reason or as a retry
+                // deadline for this send.
+                if let Some((_, cause)) = admission.scope_attempt_evidence() {
                     runtime_error =
                         runtime_error.with_safe_context("cause_code", cause.failure_kind.clone());
                     if let Some(status) = cause.http_status {
                         runtime_error =
                             runtime_error.with_safe_context("status", status.to_string());
                     }
-                }
-                if let Some(blocked) = self
-                    .inner
-                    .runtime_db
-                    .provider_admission_blocked(admission.candidate_scopes(), self.now())
-                    .ok()
-                    .flatten()
-                {
-                    runtime_error = runtime_error
-                        .with_safe_context("next_retry_at", blocked.not_before.to_rfc3339());
+                    if let Some(server_not_before) = cause.server_not_before {
+                        runtime_error = runtime_error
+                            .with_safe_context("next_retry_at", server_not_before.to_rfc3339());
+                    }
                 }
             }
         }

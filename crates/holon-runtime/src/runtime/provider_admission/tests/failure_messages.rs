@@ -189,6 +189,7 @@ fn scope_already_attempted_summary_explains_provider_credential_failure() {
     assert!(summary.contains("openai-codex@default/gpt-6.2-sol"));
     assert!(summary.contains("2026-11-19T07:46:00Z"));
     assert!(summary.contains("HTTP 401"));
+    assert!(summary.contains("before any provider request was sent"));
     // The misleading local-blocker direction must be gone too.
     assert!(!summary.contains("blocker is cleared"));
 }
@@ -216,8 +217,53 @@ fn scope_already_attempted_summary_degrades_without_inventing_retry_time() {
     let error = scope_already_attempted_rejection(&[], "execution_reentry");
     let summary = RuntimeHandle::concise_runtime_failure_text(&operator(), &error);
     assert!(!summary.contains("local safety check"));
-    assert!(summary.contains("already failed in this recovery episode"));
+    // Without retained evidence a same-scope repeat may not infer a channel
+    // failure or promise a cooldown window.
+    assert!(summary.contains("stopped by local admission"));
+    assert!(summary.contains("before any provider request was sent"));
+    assert!(!summary.contains("already failed"));
+    assert!(!summary.contains("cooling down"));
     // No retry time was supplied, so none may be fabricated.
     assert!(!summary.contains("retry after"));
+    assert!(!summary.contains("asked to retry"));
     assert!(!summary.contains("blocker is cleared"));
+}
+
+#[test]
+fn scope_already_attempted_summary_matches_for_both_rejection_surfaces() {
+    for surface in ["dispatch", "reservation"] {
+        let denial = if surface == "dispatch" {
+            LocalDispatchDenial::Dispatch(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted)
+        } else {
+            LocalDispatchDenial::Reservation(ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted)
+        };
+        let diagnostic = anyhow::Error::new(DispatchDeferred(denial, None));
+        let error = diagnostic.context(
+            RuntimeError::new(
+                RuntimeErrorDomain::Conflict,
+                "provider_dispatch_rejected",
+                "Local provider dispatch admission rejected this send before IO.",
+            )
+            .with_safe_context("recovery_disposition", "execution_reentry"),
+        );
+        assert_eq!(
+            RuntimeHandle::concise_runtime_failure_text(&operator(), &error),
+            "This model request was stopped by local admission before any provider request was sent."
+        );
+        // Adding unrelated cause fields for another scope's cooldown is not
+        // evidence for this rejection, so those fields are still honoured only
+        // when they name the repeated scope's cause.
+        let explained = scope_already_attempted_rejection(
+            &[
+                ("cause_code", "rate_limited"),
+                ("model_ref", "route-a"),
+                ("status", "429"),
+            ],
+            "execution_reentry",
+        );
+        let summary = RuntimeHandle::concise_runtime_failure_text(&operator(), &explained);
+        assert!(summary.contains("cause: rate_limited"));
+        assert!(summary.contains("HTTP 429"));
+        assert!(!summary.contains("cooling down"));
+    }
 }
