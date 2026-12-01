@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
+use holon_storage::dispatch_memory as checkpoint_storage;
+pub(crate) use holon_storage::dispatch_memory::has_dispatch_memory_checkpoint_on;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
@@ -544,29 +546,18 @@ fn load_dispatch_memory_in(
     invocation: &EpisodeMemoryInvocation,
 ) -> Result<Option<DispatchMemoryRecord>> {
     validate_key(key, invocation)?;
-    let row: Option<(String, u64, String, String, String, usize)> = tx.query_row(
-        "SELECT source_message_id,turn_index,state,seed_digest,record_digest,length(CAST(payload_json AS BLOB)) FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3",
-        params![key.agent_id,key.identity_incarnation,key.actual_dispatch_turn_id],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
-    ).optional()?;
-    let Some((source, index, status, seed_digest, record_digest, _bytes)) = row else {
+    let Some(row) = checkpoint_storage::load_checkpoint_on(tx, key)? else {
         return Ok(None);
     };
-
-    let payload: String = tx.query_row(
-        "SELECT payload_json FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3",
-        params![key.agent_id,key.identity_incarnation,key.actual_dispatch_turn_id], |row| row.get(0),
-    )?;
-    let record: DispatchMemoryRecord = serde_json::from_str(&payload)?;
+    let record: DispatchMemoryRecord = serde_json::from_str(&row.payload_json)?;
     record.validate()?;
     ensure!(
         record.key() == key
             && record.invocation() == invocation
-            && source == invocation.message_id
-            && index == invocation.turn_index
-            && status == record.state()
-            && seed_digest == record.seed_digest()
-            && record_digest == canonical_command_digest(&record)?,
+            && row.invocation == *invocation
+            && row.state == record.state()
+            && row.seed_digest == record.seed_digest()
+            && row.record_digest == canonical_command_digest(&record)?,
         "dispatch memory columns and payload disagree"
     );
     Ok(Some(record))
@@ -648,8 +639,7 @@ pub(crate) fn validate_new_dispatch_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
 ) -> Result<()> {
-    let unfinished: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND state!='done')",
-        params![scope.agent_id,scope.identity_incarnation], |row| row.get(0))?;
+    let unfinished = checkpoint_storage::has_unfinished_checkpoint_on(tx, scope)?;
     ensure!(!unfinished, DispatchMemoryError::Unfinished);
     Ok(())
 }
@@ -715,10 +705,15 @@ pub(crate) fn mark_dispatch_memory_done_tx(
 fn persist_record(tx: &Transaction<'_>, record: &DispatchMemoryRecord) -> Result<()> {
     record.validate()?;
     let payload = bounded_json(record)?;
-    tx.execute("INSERT INTO dispatch_memory_checkpoints(agent_id,identity_incarnation,turn_id,source_message_id,turn_index,state,seed_digest,record_digest,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(agent_id,identity_incarnation,turn_id) DO UPDATE SET state=excluded.state,record_digest=excluded.record_digest,payload_json=excluded.payload_json",
-        params![record.key().agent_id,record.key().identity_incarnation,record.key().actual_dispatch_turn_id,
-            record.invocation().message_id,record.invocation().turn_index,record.state(),record.seed_digest(),
-            canonical_command_digest(record)?,payload])?;
+    checkpoint_storage::write_checkpoint_tx(
+        tx,
+        record.key(),
+        record.invocation(),
+        record.state(),
+        record.seed_digest(),
+        &canonical_command_digest(record)?,
+        &payload,
+    )?;
     ensure!(
         load_dispatch_memory_tx(tx, record.key(), record.invocation())?.as_ref() == Some(record),
         "dispatch memory write/readback mismatch"
@@ -932,10 +927,9 @@ pub(crate) use budget::{AdmittedFinalWork, DispatchMemoryTransactionBudget};
 
 pub(crate) use binding::{
     dispatch_memory_retention_roots_in, finish_dispatch_memory_tx,
-    has_dispatch_memory_checkpoint_on, load_dispatch_memory_binding_by_turn_tx,
-    load_dispatch_memory_binding_tx, prepare_dispatch_memory_finish_tx, validate_detached_binding,
-    DispatchMemoryBinding, DispatchMemoryCommandPolicy, DispatchMemoryIntent,
-    ValidatedDispatchMemoryFinish,
+    load_dispatch_memory_binding_by_turn_tx, load_dispatch_memory_binding_tx,
+    prepare_dispatch_memory_finish_tx, validate_detached_binding, DispatchMemoryBinding,
+    DispatchMemoryCommandPolicy, DispatchMemoryIntent, ValidatedDispatchMemoryFinish,
 };
 
 pub(super) fn validate_existing_dispatch_identity_tx(

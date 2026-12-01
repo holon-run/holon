@@ -11,6 +11,7 @@ pub mod connection;
 pub mod content_reports;
 pub mod conversation;
 pub mod diagnostics;
+pub mod dispatch_memory;
 pub mod episode_continuity;
 pub mod evidence;
 pub mod execution;

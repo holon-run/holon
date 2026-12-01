@@ -27,18 +27,7 @@ use crate::{
 
 pub(crate) use holon_storage::episode_continuity::EPISODE_MEMORY_PHASE;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct EpisodeMemoryKey {
-    pub agent_id: String,
-    pub identity_incarnation: u64,
-    pub actual_dispatch_turn_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct EpisodeMemoryInvocation {
-    pub message_id: String,
-    pub turn_index: u64,
-}
+pub(crate) use holon_domain::{EpisodeMemoryInvocation, EpisodeMemoryKey};
 
 #[derive(Debug, Clone)]
 pub(crate) struct EpisodeMemoryTransitionCommand {

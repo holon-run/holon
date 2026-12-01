@@ -20,22 +20,6 @@ use crate::{
     types::{AuditEvent, WaitConditionRecord, WaitConditionStatus},
 };
 
-/// Retention metadata only: persisted dispatch state may still reference a
-/// completed memory checkpoint. Retaining the binding grants no read/finish
-/// authority; startup recovery must still validate the original checkpoint.
-pub(crate) fn has_dispatch_memory_checkpoint_on(
-    connection: &rusqlite::Connection,
-    scope: &InputEvidenceScope,
-    turn_id: &str,
-) -> Result<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM dispatch_memory_checkpoints
-         WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3)",
-        params![scope.agent_id, scope.identity_incarnation, turn_id],
-        |row| row.get(0),
-    )?)
-}
-
 /// Addresses a seed, never a latest State or a caller-invented Turn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -448,47 +432,14 @@ fn recent_events_tx(
 pub(crate) fn dispatch_memory_retention_roots_in(
     connection: &Connection,
 ) -> Result<BTreeSet<InputEvidenceKey>> {
-    let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_memory_checkpoints')",[],|r|r.get(0))?;
-    if !exists {
+    let Some((_count, _bytes)) = checkpoint_storage::unfinished_retention_material_on(connection)?
+    else {
         return Ok(BTreeSet::new());
-    }
-    let handoffs_exist: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_memory_retired_handoffs')", [], |r| r.get(0))?;
-    // Disposed retired checkpoints remain immutable history. Only still-live
-    // responsibilities require the old full-record preparation budget; every
-    // excluded handoff is validated below before any roots can be released.
-    let budget_sql = if handoffs_exist {
-        "SELECT COUNT(*),COALESCE(SUM(length(CAST(c.payload_json AS BLOB))),0) FROM dispatch_memory_checkpoints c WHERE c.state!='done' AND NOT EXISTS(SELECT 1 FROM dispatch_memory_retired_handoffs h WHERE h.agent_id=c.agent_id AND h.identity_incarnation=c.identity_incarnation AND h.turn_id=c.turn_id)"
-    } else {
-        "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM dispatch_memory_checkpoints WHERE state!='done'"
     };
-    let (_count, _bytes): (usize, usize) =
-        connection.query_row(budget_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-
-    let mut statement=connection.prepare("SELECT agent_id,identity_incarnation,turn_id,source_message_id,turn_index FROM dispatch_memory_checkpoints WHERE state!='done' ORDER BY agent_id,identity_incarnation,turn_index,turn_id")?;
     let mut roots = BTreeSet::new();
-    for row in statement.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, u64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, u64>(4)?,
-        ))
-    })? {
-        let (agent_id, identity_incarnation, actual_dispatch_turn_id, message_id, turn_index) =
-            row?;
-        let key = EpisodeMemoryKey {
-            agent_id,
-            identity_incarnation,
-            actual_dispatch_turn_id,
-        };
-        let invocation = EpisodeMemoryInvocation {
-            message_id,
-            turn_index,
-        };
+    checkpoint_storage::visit_unfinished_checkpoints_on(connection, &mut |key, invocation| {
         if super::retired::validated_retired_handoff_in(connection, &key, &invocation)? {
-            continue;
+            return Ok(());
         }
         let record = load_dispatch_memory_in(connection, &key, &invocation)?
             .context("unfinished dispatch disappeared")?;
@@ -496,7 +447,8 @@ pub(crate) fn dispatch_memory_retention_roots_in(
         for key in record.input_roots() {
             roots.insert(key);
         }
-    }
+        Ok(())
+    })?;
     Ok(roots)
 }
 
@@ -599,9 +551,8 @@ pub(crate) fn load_dispatch_memory_binding_by_turn_tx(
         agent == original_scope.agent_id && payload_agent == agent && payload_index == index,
         "original memory Turn address differs from canonical owner/index"
     );
-    let address:Option<(String,u64)>=tx.query_row(
-        "SELECT source_message_id,turn_index FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3",
-        params![key.agent_id,key.identity_incarnation,key.actual_dispatch_turn_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let address = checkpoint_storage::checkpoint_invocation_on(tx, &key)?
+        .map(|invocation| (invocation.message_id, invocation.turn_index));
     let address=match address {
         Some(address)=>address,
         None=>tx.query_row(
@@ -627,8 +578,7 @@ pub(super) fn load_binding_header_tx(
     invocation: &EpisodeMemoryInvocation,
     expected_run: &Option<String>,
 ) -> Result<Option<DispatchMemoryBinding>> {
-    let header_sql="json_object('key',json_extract(payload_json,'$.start.key'),'invocation',json_extract(payload_json,'$.start.invocation'),'source_sequence',json_extract(payload_json,'$.start.source_sequence'),'source_kind',json_extract(payload_json,'$.start.source_kind'),'digest',json_extract(payload_json,'$.start.digest'),'original_start',json_extract(payload_json,'$.original_start'))";
-    let found:Option<(String,usize)>=tx.query_row(&format!("SELECT state,CASE WHEN state='done' THEN length(CAST(payload_json AS BLOB)) ELSE length(CAST({header_sql} AS BLOB)) END FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3"),params![key.agent_id,key.identity_incarnation,key.actual_dispatch_turn_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let found = checkpoint_storage::binding_header_material_on(tx, key)?;
     let Some((record_state, size)) = found else {
         ensure!(
             is_legacy_dispatch_tx(tx, &key, &invocation)?,
@@ -663,19 +613,16 @@ pub(super) fn load_binding_header_tx(
         digest: String,
         original_start: PreparedInputMutation,
     }
-    let (source,index,seed,status,record_status,payload):(String,u64,String,String,String,String)=tx.query_row(
-        &format!("SELECT source_message_id,turn_index,seed_digest,state,json_extract(payload_json,'$.state'),{header_sql} FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3"),
-        params![key.agent_id,key.identity_incarnation,key.actual_dispatch_turn_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
-    let header: Header = serde_json::from_str(&payload)?;
+    let row = checkpoint_storage::load_binding_header_on(tx, key)?;
+    let header: Header = serde_json::from_str(&row.header_json)?;
     ensure!(
         header.key == *key
             && header.invocation == *invocation
-            && source == invocation.message_id
-            && index == invocation.turn_index
-            && seed == header.digest
-            && valid_digest(&seed)
-            && status == record_status
-            && matches!(status.as_str(), "started" | "pending"),
+            && row.invocation == *invocation
+            && row.seed_digest == header.digest
+            && valid_digest(&row.seed_digest)
+            && row.state == row.payload_state
+            && matches!(row.state.as_str(), "started" | "pending"),
         "memory Start header columns and payload disagree"
     );
     validate_descriptor(&header.original_start)?;
@@ -707,7 +654,7 @@ pub(super) fn load_binding_header_tx(
     Ok(Some(DispatchMemoryBinding {
         key: key.clone(),
         invocation: invocation.clone(),
-        seed_digest: seed,
+        seed_digest: row.seed_digest,
     }))
 }
 

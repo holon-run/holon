@@ -59,9 +59,8 @@ pub(crate) fn load_retired_dispatch_memory_binding_tx(
         agent == original_scope.agent_id && payload_agent == agent && index == payload_index,
         "retired memory Turn address differs"
     );
-    let address: Option<(String, u64)> = tx.query_row(
-        "SELECT source_message_id,turn_index FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3",
-        params![key.agent_id,key.identity_incarnation,key.actual_dispatch_turn_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let address = checkpoint_storage::checkpoint_invocation_on(tx, &key)?
+        .map(|invocation| (invocation.message_id, invocation.turn_index));
     let address = match address {
         Some(address) => address,
         None => tx.query_row(
@@ -246,8 +245,7 @@ fn original_header_in(
     invocation: &EpisodeMemoryInvocation,
 ) -> Result<OriginalHeader> {
     validate_key(key, invocation)?;
-    let header_sql = "json_object('key',json_extract(payload_json,'$.start.key'),'invocation',json_extract(payload_json,'$.start.invocation'),'digest',json_extract(payload_json,'$.start.digest'),'source_sequence',json_extract(payload_json,'$.start.source_sequence'),'original_start',json_extract(payload_json,'$.original_start'))";
-    let size: usize = connection.query_row(&format!("SELECT length(CAST({header_sql} AS BLOB)) FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3"), params![key.agent_id,key.identity_incarnation,key.actual_dispatch_turn_id], |r| r.get(0))?;
+    let size = checkpoint_storage::retired_header_bytes_on(connection, key)?;
     ensure!(
         size <= ADDRESS_BYTES,
         DispatchMemoryError::ResourceExhausted
@@ -260,21 +258,18 @@ fn original_header_in(
         source_sequence: u64,
         original_start: PreparedInputMutation,
     }
-    let (source,index,seed,checkpoint,status,payload_status,payload): (String,u64,String,String,String,String,String) = connection.query_row(
-        &format!("SELECT source_message_id,turn_index,seed_digest,record_digest,state,json_extract(payload_json,'$.state'),{header_sql} FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3"),
-        params![key.agent_id,key.identity_incarnation,key.actual_dispatch_turn_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
-    let header: Header = serde_json::from_str(&payload)?;
+    let (row, checkpoint) = checkpoint_storage::load_retired_header_on(connection, key)?;
+    let header: Header = serde_json::from_str(&row.header_json)?;
     ensure!(
         header.key == *key
             && header.invocation == *invocation
-            && source == invocation.message_id
-            && index == invocation.turn_index
-            && header.digest == seed
-            && valid_digest(&seed)
+            && row.invocation == *invocation
+            && header.digest == row.seed_digest
+            && valid_digest(&row.seed_digest)
             && valid_digest(&checkpoint)
             && header.source_sequence > 0
-            && status == payload_status
-            && matches!(status.as_str(), "started" | "pending"),
+            && row.state == row.payload_state
+            && matches!(row.state.as_str(), "started" | "pending"),
         "retired memory original header differs"
     );
     validate_descriptor(&header.original_start)?;
@@ -296,7 +291,7 @@ fn original_header_in(
         "retired memory original Start receipt differs"
     );
     Ok(OriginalHeader {
-        seed_digest: seed,
+        seed_digest: row.seed_digest,
         checkpoint_digest: checkpoint,
         original_start: header.original_start,
         source_sequence: header.source_sequence,

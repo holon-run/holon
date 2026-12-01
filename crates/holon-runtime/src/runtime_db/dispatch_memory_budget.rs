@@ -158,18 +158,11 @@ impl DispatchMemoryTransactionBudget {
             }
             DispatchMemoryIntent::Deferred { binding, .. }
             | DispatchMemoryIntent::Finish { binding, .. } => {
-                let bytes:usize=tx.query_row(
-                    "SELECT length(CAST(payload_json AS BLOB)) FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3",
-                    params![binding.key().agent_id,binding.key().identity_incarnation,binding.key().actual_dispatch_turn_id],
-                    |r|r.get(0))?;
-
-                let members:usize=tx.query_row(
-                    "SELECT COUNT(*) FROM dispatch_memory_checkpoints c,json_each(json_extract(c.payload_json,'$.obligation.members')) WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.turn_id=?3",
-                    params![binding.key().agent_id,binding.key().identity_incarnation,binding.key().actual_dispatch_turn_id],|r|r.get(0))?;
+                let (bytes, members) =
+                    checkpoint_storage::checkpoint_material_on(tx, binding.key())?;
                 result.charge(bytes, members.saturating_add(1), 12)?;
-                let receipt_bytes:usize=tx.query_row(
-                    "SELECT COALESCE(MAX(length(CAST(r.prepared_json AS BLOB))+length(CAST(r.outcome_json AS BLOB))),0) FROM input_mutation_receipts r WHERE r.command_nonce IN (SELECT json_extract(c.payload_json,'$.original_start.command_nonce') FROM dispatch_memory_checkpoints c WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.turn_id=?3 UNION ALL SELECT json_extract(j.value,'$.original.command_nonce') FROM dispatch_memory_checkpoints c,json_each(json_extract(c.payload_json,'$.obligation.members')) j WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.turn_id=?3)",
-                    params![binding.key().agent_id,binding.key().identity_incarnation,binding.key().actual_dispatch_turn_id],|r|r.get(0))?;
+                let receipt_bytes =
+                    checkpoint_storage::max_checkpoint_receipt_bytes_on(tx, binding.key())?;
                 // Member receipts are validated sequentially, only one is live.
                 result.charge(receipt_bytes, usize::from(receipt_bytes > 0), 6)?;
             }

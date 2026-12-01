@@ -221,6 +221,11 @@ ProviderInput   = render(BuiltContext, ProviderFormat)
   canonical writers that advance or invalidate resident windows so pruned
   records are not served as available to new captures.
 
+Storage reads and writes Dispatch Memory checkpoints on the caller's SQLite
+view, including the metadata used before decoding. Runtime owns the budget
+guards and validates the original Turn, Work writes, and Episode Memory
+receipt before committing the checkpoint with its business effects.
+
 ## Retired Over-Defense Mechanisms
 
 To keep upgrades, offline repairs, and steady-state writes simple and resilient,
