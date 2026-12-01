@@ -7,7 +7,7 @@ pub use holon_client::wire::{
 
 use super::*;
 use crate::{
-    config::{ApiPromptConfigFile, AppConfig},
+    config::{runtime_acp_write_key, set_runtime_acp_json_key, ApiPromptConfigFile, AppConfig},
     daemon::RuntimeStatusResponse,
     runtime::AcpInteractionOutcome,
     runtime_db::RuntimeDbProtectionStatus,
@@ -1247,10 +1247,14 @@ fn runtime_config_update_blocking(
 
     for update in request.updates {
         if !is_runtime_mutable_config_key(&update.key) {
+            let reason = match runtime_acp_write_key(&update.key) {
+                Some(Err(error)) => error.to_string(),
+                _ => "unsupported or startup-only config key".into(),
+            };
             results.push(RuntimeConfigUpdateResult {
                 key: update.key,
                 effect: RuntimeConfigUpdateEffect::Rejected,
-                reason: "unsupported or startup-only config key".into(),
+                reason,
             });
             continue;
         }
@@ -1263,6 +1267,9 @@ fn runtime_config_update_blocking(
             }
         } else {
             match update.value {
+                Some(value) if runtime_acp_write_key(&update.key).is_some() => {
+                    set_runtime_acp_json_key(&mut candidate, &update.key, value)
+                }
                 Some(value) => {
                     let raw = config_value_as_raw(value);
                     if crate::config::is_runtime_db_reader_config_key(&update.key) {
@@ -1490,7 +1497,8 @@ fn is_runtime_mutable_config_key(key: &str) -> bool {
             | "decision.tools.max_calls_per_turn"
             | "decision.tools.timeout_ms"
             | "decision.tools.min_confidence"
-    ) || key.starts_with("runtime.retention.")
+    ) || matches!(runtime_acp_write_key(key), Some(Ok(())))
+        || key.starts_with("runtime.retention.")
         || key.starts_with("providers.")
         || key.starts_with("agent_templates.")
         || key.starts_with("web.")

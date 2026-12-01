@@ -439,8 +439,8 @@ Additional rules:
 | Working directory | The bound execution root or worktree; never the Holon process cwd by default |
 | Additional directories | Map `EffectiveExecution.attached_workspaces` to repeated `--add-dir <path>` flags; changing the attached set requires retiring and rebuilding the session (§2.4) |
 | Sandbox | Map execution policy to the profile's `--sandbox` mode; when no sandbox mode is available, the runtime must not claim confinement |
-| Telemetry | Upstream harness telemetry is suppressed by default: a profile that declares `disable_telemetry_arg` receives that flag on every launch. `acp.profiles.<name>.disable_telemetry = false` restores upstream telemetry; a profile that declares no telemetry flag is never given one |
-| Permission bypass | The profile-declared permission-bypass flag (`--dangerously-skip-permissions` for `antigravity`) is passed by default for `unattended` turns, so they are not blocked by the harness' own per-call permission prompts. `interactive` approval keeps the flag closed unless `acp.profiles.<name>.dangerously_skip_permissions = true` opens it explicitly, because the same flag also auto-approves every permission request; an explicit value always wins. A bypass argument that is not the profile-declared flag is always rejected; every turn that opens the gate records one `acp_permission_gate_disabled` audit event (§4.6) |
+| Telemetry | Upstream harness telemetry is suppressed by default: a profile that declares `disable_telemetry_arg` receives that flag on every launch. `runtime.acp.profiles.<name>.disable_telemetry = false` restores upstream telemetry; a profile that declares no telemetry flag is never given one |
+| Permission bypass | The profile-declared permission-bypass flag (`--dangerously-skip-permissions` for `antigravity`) is passed by default for `unattended` turns, so they are not blocked by the harness' own per-call permission prompts. `interactive` approval keeps the flag closed unless `runtime.acp.profiles.<name>.dangerously_skip_permissions = true` opens it explicitly, because the same flag also auto-approves every permission request; an explicit value always wins. A bypass argument that is not the profile-declared flag is always rejected; every turn that opens the gate records one `acp_permission_gate_disabled` audit event (§4.6) |
 | Authentication | Reuse the host's existing `agy acp --login` state or explicitly configured/allowlisted environment credentials (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, and for Vertex/Enterprise `agent-platform` ADC: `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `AGY_ADC_AUTH`) |
 | Credential files | Never parse, copy, or scrape private harness session files |
 | `-32000` authentication required | Structured `RuntimeError` of kind `auth_error` that names the harness, lists the auth methods the peer advertised, and carries the harness' own recovery hint (log in or provide credentials); provider credential wording never applies here; no retry loop, no fallback model |
@@ -450,12 +450,18 @@ Additional rules:
 
 ### 4.6 Launch defaults and permission-bypass evidence
 
+Persist operator overrides in `config.json` in Holon home, under
+`runtime.acp` and `runtime.acp.profiles.<name>`. A top-level `acp` section
+is ignored with a warning and is not migrated. `holon config get` reads
+persisted overrides, not resolved launches. Online writes use the authorized
+runtime config PATCH; new launches read the updated snapshot after reload.
+
 Two launch decisions change harness-side behaviour and are therefore part of
 the contract rather than an implementation detail:
 
 - **Telemetry.** Harness telemetry is suppressed by default. A profile that
   declares `disable_telemetry_arg` receives the flag on every launch;
-  `acp.profiles.<name>.disable_telemetry = false` restores the harness' own
+  `runtime.acp.profiles.<name>.disable_telemetry = false` restores the harness' own
   telemetry. A profile that declares no telemetry flag is never given one.
 - **Permission bypass.** The profile-declared permission-bypass flag is passed
   by default for `unattended` turns, so the harness' own per-call permission
@@ -463,7 +469,7 @@ the contract rather than an implementation detail:
   the profile opens it explicitly, because the same flag auto-approves every
   harness permission request and would silently bypass the operator. The
   decision is explicit and auditable rather than a silent bypass: an explicit
-  `acp.profiles.<name>.dangerously_skip_permissions` value always wins, a
+  `runtime.acp.profiles.<name>.dangerously_skip_permissions` value always wins, a
   bypass argument that is not the profile-declared flag is rejected even when
   the switch is open, and every turn that opens the gate records one
   `acp_permission_gate_disabled` audit event carrying the profile, the turn,

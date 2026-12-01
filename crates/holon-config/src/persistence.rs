@@ -4,6 +4,23 @@ pub fn persisted_config_path(home_dir: &Path) -> PathBuf {
     home_dir.join("config.json")
 }
 
+pub const LEGACY_ACP_CONFIG_WARNING: &str =
+    "top-level `acp` in config.json is ignored; move its settings to `runtime.acp` manually";
+
+pub fn has_legacy_acp_config_at(path: &Path) -> bool {
+    legacy_acp_config_at(path).is_ok_and(|value| value.is_some())
+}
+
+fn legacy_acp_config_at(path: &Path) -> Result<Option<Value>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(serde_json::from_str::<Value>(&content)
+            .ok()
+            .and_then(|mut document| document.as_object_mut()?.remove("acp"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
 pub fn load_persisted_config_at(path: &Path) -> Result<HolonConfigFile> {
     match fs::read_to_string(path) {
         Ok(content) => {
@@ -72,7 +89,19 @@ impl PersistedConfigTransaction {
     }
 
     pub fn save(&self, config: &HolonConfigFile) -> Result<()> {
-        let content = serde_json::to_vec_pretty(config).context("failed to serialize config")?;
+        // Preserve the ignored legacy section on disk only. Do not put it in
+        // the typed configuration, runtime snapshot, or operator surfaces.
+        #[derive(Serialize)]
+        struct ConfigWithIgnoredAcp<'a> {
+            #[serde(flatten)]
+            config: &'a HolonConfigFile,
+            acp: Value,
+        }
+        let content = match legacy_acp_config_at(&self.path)? {
+            Some(acp) => serde_json::to_vec_pretty(&ConfigWithIgnoredAcp { config, acp }),
+            None => serde_json::to_vec_pretty(config),
+        }
+        .context("failed to serialize config")?;
         let parent = config_parent(&self.path);
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(&content)?;
