@@ -28,3 +28,10 @@ translated-only. Retired IDs (`kimi-k2.7-code`, `crouton-alpha-free`,
 `longcat-2.0`, `longcat-2.5-free`, `mimo-v2.5`, `mimo-v2.5-pro`, and similar)
 are net-deleted from the built-in catalog with no auto-aliasing or silent
 redirection. #4754
+
+Follow-up: translated route entries keep `max_output_tokens_upper_limit`
+unset instead of writing an explicit null. An explicit null is a reviewed
+"unknown" that outranks `RemoteDiscovered` for this field (unlike
+`context_window_tokens`, where discovery wins), which silently capped the
+listing-derived output limit on a model's native endpoint. Translated
+endpoints still resolve to no limit without discovery. #4754

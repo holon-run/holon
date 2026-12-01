@@ -1739,7 +1739,11 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
                     context_window_tokens: Some(None),
                     auto_compact_token_limit: Some(None),
                     default_max_output_tokens: Some(None),
-                    max_output_tokens_upper_limit: Some(None),
+                    // Deliberately unset: an explicit null would outrank the
+                    // v1/models listing on the model's native endpoint, which
+                    // is the authoritative source for discovered limits.
+                    // Translated endpoints keep no upper limit either way.
+                    max_output_tokens_upper_limit: None,
                     default_verbosity: Some(None),
                     capabilities: ModelCapabilityOverride {
                         parallel_tool_calls: Some(false),

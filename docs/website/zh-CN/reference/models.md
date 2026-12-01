@@ -313,7 +313,7 @@ and capabilities.
 | `openai-codex` | `gpt-6.2-sol` | `openai-codex/gpt-6.2-sol` | 500000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-daybreak-blue-latest` | `openai-codex/gpt-daybreak-blue-latest` | 272000 | — | ✅ | ✅ |
 | `openai-codex` | `gpt-daybreak-red-latest` | `openai-codex/gpt-daybreak-red-latest` | 372000 | — | ✅ | ✅ |
-<!-- opencode-go 的成员、限额与能力由运行时官方 https://opencode.ai/inference/go/v1/models listing 推导；下方静态表有意不包含 OpenCode Go 模型行。翻译文本路由仅覆盖已评审的 (model, endpoint) 组合。 -->
+<!-- opencode-go membership, limits, and capabilities are derived at runtime from the official https://opencode.ai/inference/go/v1/models listing; the static table below intentionally carries no OpenCode Go model rows. Translated text routes exist only for reviewed (model, endpoint) pairs. -->
 | `openrouter` | `auto` | `openrouter/auto` | 2000000 | — | ✅ | ✅ |
 | `qianfan` | `deepseek-v4-flash-0731` | `qianfan/deepseek-v4-flash-0731` | — | — | ✅ | — |
 | `qianfan` | `deepseek-v4-pro` | `qianfan/deepseek-v4-pro` | — | — | ✅ | — |

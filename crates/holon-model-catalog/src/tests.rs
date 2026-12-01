@@ -3575,7 +3575,10 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
                 let route_entry = catalog.get_route(&route).expect("reviewed Go text route");
                 assert_eq!(route_entry.context_window_tokens, Some(None));
                 assert_eq!(route_entry.default_max_output_tokens, Some(None));
-                assert_eq!(route_entry.max_output_tokens_upper_limit, Some(None));
+                // The upper limit stays unset so listing-discovered limits
+                // keep winning on the model's native endpoint; translated
+                // endpoints still resolve to no limit without discovery.
+                assert_eq!(route_entry.max_output_tokens_upper_limit, None);
                 assert_eq!(route_entry.default_verbosity, Some(None));
                 assert_eq!(
                     route_entry

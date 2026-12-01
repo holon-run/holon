@@ -356,8 +356,7 @@ fn opencode_go_standard_refs_use_messages_and_preserve_explicit_routes() {
     // provider has no default turn candidate offline; per-model routes stay
     // explicitly selectable.
     assert_eq!(
-        catalog
-            .preferred_route_for_provider(&ProviderId::parse("opencode-go").unwrap()),
+        catalog.preferred_route_for_provider(&ProviderId::parse("opencode-go").unwrap()),
         None
     );
 }

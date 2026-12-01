@@ -9742,7 +9742,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9766,7 +9765,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9790,7 +9788,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9814,7 +9811,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9838,7 +9834,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9862,7 +9857,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9886,7 +9880,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9910,7 +9903,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9934,7 +9926,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9958,7 +9949,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -9982,7 +9972,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10006,7 +9995,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "agent_turn": false,
@@ -10031,7 +10019,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "agent_turn": false,
@@ -10056,7 +10043,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10080,7 +10066,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10104,7 +10089,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10128,7 +10112,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10152,7 +10135,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10176,7 +10158,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10200,7 +10181,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10224,7 +10204,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10248,7 +10227,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10272,7 +10250,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10296,7 +10273,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10320,7 +10296,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10344,7 +10319,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10368,7 +10342,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10392,7 +10365,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10416,7 +10388,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10440,7 +10411,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10464,7 +10434,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10488,7 +10457,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10512,7 +10480,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10536,7 +10503,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10560,7 +10526,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10584,7 +10549,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10608,7 +10572,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10632,7 +10595,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10656,7 +10618,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "agent_turn": false,
@@ -10681,7 +10642,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "agent_turn": false,
@@ -10706,7 +10666,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10730,7 +10689,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10754,7 +10712,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10778,7 +10735,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10802,7 +10758,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10826,7 +10781,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10850,7 +10804,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10874,7 +10827,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10898,7 +10850,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10922,7 +10873,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10946,7 +10896,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10970,7 +10919,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -10994,7 +10942,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11018,7 +10965,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11042,7 +10988,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11066,7 +11011,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11090,7 +11034,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11114,7 +11057,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11138,7 +11080,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11162,7 +11103,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11186,7 +11126,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11210,7 +11149,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11234,7 +11172,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11258,7 +11195,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11282,7 +11218,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11306,7 +11241,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "agent_turn": false,
@@ -11331,7 +11265,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "agent_turn": false,
@@ -11356,7 +11289,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11380,7 +11312,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11404,7 +11335,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11428,7 +11358,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11452,7 +11381,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11476,7 +11404,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11500,7 +11427,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11524,7 +11450,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11548,7 +11473,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11572,7 +11496,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11596,7 +11519,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11620,7 +11542,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11644,7 +11565,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
@@ -11668,7 +11588,6 @@
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
         "default_max_output_tokens": null,
-        "max_output_tokens_upper_limit": null,
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
