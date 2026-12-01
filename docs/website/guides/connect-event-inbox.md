@@ -29,13 +29,18 @@ Direct webhooks covered in [Connect external events](connect-external-events.md)
 
 ### 1. Enable the `agentinbox` skill and bind the agent in conversation
 
-Start in the Web GUI chat of the agent that will own the triage workflow. If the agent does not already have the `agentinbox` skill enabled, ask it to install/enable the skill and register itself with Agent Inbox:
+Start in the Web GUI chat of the agent that will own the triage workflow. If the agent does not already have the `agentinbox` skill enabled, ask it to install and enable it:
 
-> "Check if you have the `agentinbox` skill enabled; if not, install and enable `holon-run/agentinbox` (`skills/agentinbox`) first. Then check your local `agentinbox` and `uxc` availability, import my local `gh` authentication into `uxc` if needed, and register yourself with AgentInbox using your default external wake ingress."
+> "Check whether you have the `agentinbox` skill enabled. If not, install and enable `holon-run/agentinbox` (`skills/agentinbox`). Then check that `agentinbox` and `uxc` are available on the host. For GitHub, import my local `gh` authentication into `uxc` if needed."
+
+Register the agent in two steps, using the CLI recipe below:
+
+1. Run `holon agent trigger url --agent <agent_id>` to retrieve the agent's active default `wake_hint` URL or create one if none is active. The CLI calls the authenticated control-plane endpoint `POST /api/control/agents/{agent_id}/external-triggers/ensure`; API clients can call it directly and use the `trigger_url` field from the response.
+2. Pass that URL and the same agent ID to `agentinbox agent register` with `--webhook-url` and `--agent-id`. The URL is a **capability secret**: pass it directly between local commands and keep it out of chat, tool output, and logs. If the agent cannot call the control plane with its current permissions or cannot keep the URL private, run the recipe yourself in an authorized private terminal.
 
 **What happens behind the scenes:**
-- Holon automatically exposes `HOLON_AGENT_ID` and `HOLON_EXTERNAL_TRIGGER_URL` (the agent's `default_external_ingress` wake-hint endpoint) inside command tasks, so `agentinbox agent register` binds the agent directly without you pasting capability URLs into chat.
-- By default, webhook registration uses **`activation_only`** (`wake_hint`) mode: external events wake the agent as a lightweight signal rather than dumping raw webhook bodies straight into the conversation queue.
+- Regular turns and prompt previews neither create a default wake capability nor include its URL in model context. Holon sets `HOLON_AGENT_ID` in command tasks, but supplies `HOLON_EXTERNAL_TRIGGER_URL` only if a usable default trigger already exists when the command task is prepared. Command tasks never create that trigger, so do not rely on bare `agentinbox agent register` for first-time setup.
+- Agent Inbox registration with a webhook defaults to **`activation_only`**: it sends a lightweight `wake_hint` to Holon rather than adding raw event bodies to the conversation queue.
 
 ### 2. Record trust and approval boundaries in `AGENTS.md`
 
@@ -110,12 +115,25 @@ agentinbox --version
 uxc --version
 gh auth status
 uxc auth credential import github --from gh
+```
 
-# 2. Register inside a Holon agent environment (uses HOLON_AGENT_ID & HOLON_EXTERNAL_TRIGGER_URL)
-agentinbox agent register
+For the binding step, use Bash with `jq` in an authorized private terminal. Replace `my-agent` with the Holon agent ID. The example suppresses registration output because it can contain the webhook URL.
 
-# Or bind explicitly from an external shell
-agentinbox agent register --agent-id <holonAgentId> --webhook-url <externalTriggerUrl>
+```bash
+(
+  set +x
+  set -o pipefail
+  agent_id='my-agent'
+
+  # 2. Retrieve or create the wake URL without printing it
+  wake_url=$(holon agent trigger url --agent "$agent_id" 2>/dev/null |
+    jq -er '.trigger_url | strings | select(length > 0)' 2>/dev/null) ||
+    { printf '%s\n' 'Could not get the Holon wake URL.' >&2; exit 1; }
+
+  # 3. Bind Agent Inbox to the agent's wake endpoint
+  agentinbox agent register --agent-id "$agent_id" --webhook-url "$wake_url" >/dev/null 2>&1 ||
+    { printf '%s\n' 'Could not register the agent with Agent Inbox.' >&2; exit 1; }
+)
 ```
 
 ### Add follows, inspect inbox, and clean up
@@ -137,7 +155,7 @@ agentinbox subscription remove <subscriptionId>
 
 ### Common issues
 
-- **Agent stopped receiving wakes even though events exist in the inbox:** Check `agentinbox daemon status` and `agentinbox agent target list <agentId>`. If the Holon agent's callback URL was rotated or the session changed, rebind with `agentinbox agent register --agent-id <agentId> --force-rebind` (or `--webhook-url <newUrl> --force-rebind`).
+- **Agent stopped receiving wakes even though events exist in the inbox:** Check `agentinbox daemon status` and inspect `agentinbox agent target list <agentId>` privately. If the Holon callback URL changed, rerun the binding recipe to get the current URL and add `--force-rebind` to the registration command.
 - **GitHub source fails with auth errors:** Confirm `gh auth status` is valid and re-import credentials via `uxc auth credential import github --from gh`.
 - **Too many duplicate wakes on one PR:** Inspect `agentinbox subscription list --agent-id <agentId>` to clean up overlapping temporary follows, and review `inbox policy show --agent-id <agentId>`.
 

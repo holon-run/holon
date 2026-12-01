@@ -29,13 +29,18 @@ order: 105
 
 ### 1. 在对话中启用 `agentinbox` Skill 并完成 Agent 注册
 
-打开目标 Agent 的 Web GUI 对话窗口。如果该 Agent 尚未启用 `agentinbox` Skill，直接让它在对话里完成安装启用并向本地 Agent Inbox 注册：
+打开负责分拣的 Agent 的 Web GUI 对话窗口。如果该 Agent 尚未启用 `agentinbox` Skill，请让它安装并启用：
 
-> “先检查你是否已启用 `agentinbox` Skill；如果没有，请安装并启用 `holon-run/agentinbox`（`skills/agentinbox`）。随后检查宿主机 `agentinbox` 与 `uxc` 是否可用，必要时把本地 `gh` 认证导入 `uxc`，并用你的默认外部唤醒端点向 AgentInbox 完成注册。”
+> “先检查你是否已启用 `agentinbox` Skill；如果没有，请安装并启用 `holon-run/agentinbox`（`skills/agentinbox`）。随后检查宿主机的 `agentinbox` 和 `uxc` 是否可用。接入 GitHub 时，如有需要，把本地 `gh` 认证导入 `uxc`。”
+
+按下方 CLI 示例分两步注册：
+
+1. 执行 `holon agent trigger url --agent <agent_id>`，获取该 Agent 当前有效的默认 `wake_hint` URL；如果没有有效的默认端点，就按需创建。CLI 调用需要认证的控制面端点 `POST /api/control/agents/{agent_id}/external-triggers/ensure`；API 客户端也可以直接调用并使用响应中的 `trigger_url` 字段。
+2. 执行 `agentinbox agent register`，用 `--webhook-url` 传入该 URL，并用 `--agent-id` 指定同一个 Agent ID。这个 URL 是 **Capability Secret**，应直接在本地命令之间传递，不得写入聊天、工具输出或日志。如果 Agent 当前无权调用控制面，或无法确保 URL 不外泄，请由操作者在有权限的私密终端执行示例。
 
 **后台实际发生了什么：**
-- Holon 在调度命令任务时会自动注入 `HOLON_AGENT_ID` 与 `HOLON_EXTERNAL_TRIGGER_URL`（即该 Agent 的 `default_external_ingress` 唤醒端点），因此 `agentinbox agent register` 能直接完成绑定，无需你手动复制包含 Capability Secret 的回调 URL 到聊天框。
-- Webhook 目标默认采用 **`activation_only`**（`wake_hint`）模式：外部事件到达时只向 Holon 发送轻量唤醒信号，不会把原始 Webhook 正文直接塞进对话队列。
+- 普通 Turn 分发和提示词预览都不会创建默认唤醒 capability，也不会把 URL 放入模型上下文。Holon 会为命令任务设置 `HOLON_AGENT_ID`，但只有准备命令任务时已经存在可用的默认触发器，才会提供 `HOLON_EXTERNAL_TRIGGER_URL`。命令任务不会补建触发器，因此首次配置不能依赖不带参数的 `agentinbox agent register`。
+- Agent Inbox 使用 Webhook 注册时默认采用 **`activation_only`** 模式：只向 Holon 发送轻量的 `wake_hint`，不会把原始事件正文加入对话队列。
 
 ### 2. 在 `AGENTS.md` 中先写清信任与审批边界
 
@@ -110,12 +115,25 @@ agentinbox --version
 uxc --version
 gh auth status
 uxc auth credential import github --from gh
+```
 
-# 2. 在 Holon Agent 命令环境中注册（自动读取 HOLON_AGENT_ID 与 HOLON_EXTERNAL_TRIGGER_URL）
-agentinbox agent register
+绑定时，请在有权限的私密终端中使用 Bash 和 `jq`，将 `my-agent` 换成 Holon Agent ID。注册输出可能包含 Webhook URL，因此示例不显示这部分输出。
 
-# 或在外部终端显式指定 Agent ID 与回调地址绑定
-agentinbox agent register --agent-id <holonAgentId> --webhook-url <externalTriggerUrl>
+```bash
+(
+  set +x
+  set -o pipefail
+  agent_id='my-agent'
+
+  # 2. 获取或创建唤醒 URL，不打印它
+  wake_url=$(holon agent trigger url --agent "$agent_id" 2>/dev/null |
+    jq -er '.trigger_url | strings | select(length > 0)' 2>/dev/null) ||
+    { printf '%s\n' '无法获取 Holon 唤醒 URL。' >&2; exit 1; }
+
+  # 3. 将 Agent Inbox 绑定到该 Agent 的唤醒端点
+  agentinbox agent register --agent-id "$agent_id" --webhook-url "$wake_url" >/dev/null 2>&1 ||
+    { printf '%s\n' '无法在 Agent Inbox 中注册该 Agent。' >&2; exit 1; }
+)
 ```
 
 ### 添加跟踪、读取收件箱与清理订阅
@@ -137,7 +155,7 @@ agentinbox subscription remove <subscriptionId>
 
 ### 常见问题排查
 
-- **收件箱里有新条目，但 Agent 没有被唤醒**：运行 `agentinbox daemon status` 与 `agentinbox agent target list <agentId>` 检查守护进程与目标绑定；若 Holon 轮换过回调 URL 或重建过绑定，执行 `agentinbox agent register --agent-id <agentId> --force-rebind`（或带新 `--webhook-url`）刷新。
+- **收件箱里有新条目，但 Agent 没有被唤醒**：运行 `agentinbox daemon status` 检查守护进程，并在私密终端用 `agentinbox agent target list <agentId>` 查看目标绑定。如果 Holon 回调 URL 已变更，重新执行绑定示例获取当前 URL，并在注册命令中加上 `--force-rebind`。
 - **GitHub 事件源报认证失败**：运行 `gh auth status` 确认令牌有效后，重新执行 `uxc auth credential import github --from gh`。
 - **同一个 PR 收到重复唤醒**：运行 `agentinbox subscription list --agent-id <agentId>` 排查是否残留了重叠的临时订阅，并检查 `inbox policy show --agent-id <agentId>`。
 
