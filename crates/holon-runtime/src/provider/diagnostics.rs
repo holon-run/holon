@@ -788,6 +788,119 @@ mod tests {
     }
 
     #[test]
+    fn opencode_go_responses_only_models_stay_members_without_native_routes() {
+        // #4789: no `opencode-go@responses` endpoint is registered, so the
+        // Responses protocol must not confirm native metadata. Responses-only
+        // models stay members without native limits, the `@responses` route
+        // stays unresolvable, and listings must not show a phantom duplicate
+        // `model_ref` entry falling back to `@default`.
+        let mut fixture = test_config(None);
+        let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
+        for legacy_provider in ["opencode-go", "opencode-go-messages"] {
+            let provider = ProviderId::parse(legacy_provider).unwrap();
+            fixture
+                .config
+                .providers
+                .insert(provider.clone(), built_ins.get(&provider).unwrap().clone());
+        }
+        let opencode = ProviderId::parse("opencode-go").unwrap();
+        let responses_only = [
+            "grok-4.7",
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "muse-spark-1.2-contributor",
+            "muse-spark-1.3-contributor",
+        ];
+        // Discovery cache as the fixed decoder records it: the listing
+        // declares only the Responses protocol, which is not confirmable, so
+        // the entries carry membership without an endpoint or native limits.
+        fixture.config.model_discovery_cache.providers.insert(
+            holon_provider::model_discovery::ModelDiscoveryCacheKey::new(
+                opencode.clone(),
+                crate::config::ProviderEndpointId::default_endpoint(),
+            ),
+            ProviderModelDiscoveryCache {
+                provider: opencode.clone(),
+                fetched_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                source_url: Some("https://opencode.ai/inference/go/v1/models".into()),
+                response_hash: Some("sha256:test".into()),
+                models: responses_only
+                    .iter()
+                    .map(|id| BuiltInModelMetadata {
+                        model_ref: ModelRef::parse(&format!("opencode-go/{id}")).unwrap(),
+                        display_name: (*id).into(),
+                        description: "Remote discovered OpenCode Go model.".into(),
+                        context_window_tokens: None,
+                        effective_context_window_percent: 95,
+                        auto_compact_token_limit: None,
+                        default_max_output_tokens: None,
+                        max_output_tokens_upper_limit: None,
+                        default_verbosity: None,
+                        tool_output_truncation_estimated_tokens: None,
+                        capabilities: Default::default(),
+                        reasoning_effort_options: Vec::new(),
+                        source: ModelMetadataSource::RemoteDiscovered,
+                        endpoint: None,
+                    })
+                    .collect(),
+            },
+        );
+
+        let entries = resolved_provider_models(&fixture.config, "opencode-go");
+        for id in responses_only {
+            let model_entries: Vec<_> = entries.iter().filter(|entry| entry.id == id).collect();
+            assert_eq!(
+                model_entries.len(),
+                1,
+                "{id} must appear exactly once in `config models list`"
+            );
+            let entry = model_entries[0];
+            assert_eq!(entry.metadata_source, "remote_discovered", "{id}");
+            assert_eq!(
+                entry.policy.source,
+                ModelMetadataSource::RemoteDiscovered,
+                "{id}"
+            );
+            assert_eq!(entry.policy.context_window_tokens, None, "{id}");
+            assert_eq!(entry.policy.max_output_tokens_upper_limit, None, "{id}");
+            assert_eq!(
+                entry.policy.capabilities,
+                crate::model_catalog::ModelCapabilityFlags::default(),
+                "{id}"
+            );
+        }
+        assert!(
+            entries
+                .windows(2)
+                .all(|pair| pair[0].model_ref != pair[1].model_ref),
+            "no two entries may share a model_ref"
+        );
+
+        let catalog = RuntimeModelCatalog::from_config(&fixture.config);
+        let context = base_context_config(&fixture.config);
+        assert!(
+            catalog
+                .resolve_explicit_model_route(
+                    &context,
+                    &ModelRouteRef::parse("opencode-go@responses/grok-4.7").unwrap(),
+                    crate::config::ModelRouteCapability::Turn,
+                )
+                .is_none(),
+            "the unregistered responses endpoint must stay unresolvable"
+        );
+        // The reviewed translated path still resolves responses-only members.
+        let translated = catalog
+            .resolve_model_route(
+                &context,
+                &ModelRef::parse("opencode-go/grok-4.7").unwrap(),
+                crate::config::ModelRouteCapability::Turn,
+            )
+            .expect("translated messages route should resolve");
+        assert_eq!(translated.endpoint.provider.as_str(), "opencode-go");
+        assert_eq!(translated.endpoint.endpoint.as_str(), "messages");
+    }
+
+    #[test]
     fn resolved_model_availability_marks_configured_model_ready() {
         let fixture = test_config(Some("openai-key"));
         let models = resolved_model_availability(&fixture.config);

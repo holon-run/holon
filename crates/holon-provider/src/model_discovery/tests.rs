@@ -750,7 +750,9 @@ fn maps_opencode_go_models_to_the_published_transport_endpoints() {
             ],
         ),
         (
-            Some("responses"),
+            // No `opencode-go@responses` endpoint is registered, so the
+            // responses-only members carry no confirmed endpoint preference.
+            None,
             ("responses", go_chat),
             vec![
                 "grok-4.7",
@@ -866,10 +868,13 @@ fn opencode_go_native_metadata_discovery_requires_exact_protocol_and_host() {
     let mut responses = native.clone();
     responses["id"] = serde_json::json!("grok-4.7");
     responses["api"] = serde_json::json!({"responses": {"base_url": "https://opencode.ai/inference/go/openai/v1"}});
-    assert_eq!(
-        decode(responses).unwrap().context_window_tokens,
-        Some(1_048_576)
-    );
+    let model = decode(responses).unwrap();
+    // No responses endpoint is registered, so the Responses protocol is not
+    // confirmed native even on the matching Chat base.
+    assert_eq!(model.endpoint, None);
+    assert_eq!(model.context_window_tokens, None);
+    assert_eq!(model.max_output_tokens_upper_limit, None);
+    assert_eq!(model.capabilities, ModelCapabilityFlags::default());
 
     // A mismatching host keeps the record translated-only.
     for (api, base_url) in [
@@ -967,14 +972,26 @@ fn opencode_go_ambiguous_protocols_do_not_guess_a_default_preference() {
     // does not determine a unique route: no default preference is guessed and
     // native metadata stays withheld, but the model remains a member.
     let ambiguous = decode(serde_json::json!({
-        "chat-completions": {"base_url": go_chat},
-        "responses": {"base_url": go_chat}
+        "messages": {"base_url": go_messages},
+        "chat-completions": {"base_url": go_chat}
     }));
     assert_eq!(ambiguous.endpoint, None);
     assert_eq!(ambiguous.context_window_tokens, None);
     assert_eq!(ambiguous.max_output_tokens_upper_limit, None);
     assert_eq!(ambiguous.capabilities, ModelCapabilityFlags::default());
     assert!(ambiguous.reasoning_effort_options.is_empty());
+    // An unregistered protocol does not create ambiguity: chat-completions
+    // stays the only confirmed protocol and keeps native metadata.
+    let chat_plus_responses = decode(serde_json::json!({
+        "chat-completions": {"base_url": go_chat},
+        "responses": {"base_url": go_chat}
+    }));
+    assert_eq!(chat_plus_responses.endpoint, None);
+    assert_eq!(chat_plus_responses.context_window_tokens, Some(1_000_000));
+    assert_eq!(
+        chat_plus_responses.max_output_tokens_upper_limit,
+        Some(262_144)
+    );
     // A unique confirmed protocol still yields its endpoint preference.
     let unique = decode(serde_json::json!({
         "messages": {"base_url": go_messages}
