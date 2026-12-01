@@ -92,6 +92,11 @@ const PROJECTION_READ_TIMEOUT_MS = 20_000;
 const HYDRATION_READ_TIMEOUT_MS = 15_000;
 const USER_ACTION_TIMEOUT_MS = 15_000;
 const CONTROL_MUTATION_TIMEOUT_MS = 30_000;
+// POST /models/refresh sweeps every opted-in provider serially on the server
+// (each provider discovery GET is capped at 30s) and then returns the whole
+// catalog, so remote refreshes legitimately run tens of seconds. The flat 8s
+// default aborted the sweep mid-flight while the UI reported a timeout.
+const MODEL_REFRESH_TIMEOUT_MS = 120_000;
 
 /**
  * True when the error is a client-side timeout abort (a per-class timeout
@@ -1235,6 +1240,7 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         "/models/refresh",
         {},
         requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
       );
       return {
         source: "http",
