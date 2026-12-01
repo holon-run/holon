@@ -426,14 +426,12 @@ fn register_work_writes_inner_tx(
         coverage.revision = revision;
         loader::persist_coverage(tx, &proof.scope, coverage)?;
     }
-    let snapshot = loader::load_with_scope_read(
+    let snapshot = loader::publish_with_scope_read(
         tx,
         &proof.scope,
         request,
-        true,
         proof.original_recovery,
-        false,
-        Some(scope_read),
+        scope_read,
     )?
     .require_current()?;
     // Only ACK bodies outside the ordinary final selection need an extra
