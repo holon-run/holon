@@ -26,8 +26,8 @@ use super::{
     load_daemon_desired_running, load_daemon_metadata, persist_daemon_desired_running,
     persist_daemon_lifecycle_failure, read_daemon_log_excerpt, runtime_activity_message,
     stale_files, DaemonLifecycleAction, DaemonLifecycleOwner, DaemonLifecycleResult,
-    DaemonLifecycleState, DaemonStatusView, RuntimeServiceMetadata, RuntimeStartupPhase,
-    RuntimeStatusResponse, DAEMON_CONTROL_PROTOCOL_VERSION,
+    DaemonLifecycleState, DaemonStatusActivity, DaemonStatusView, RuntimeServiceMetadata,
+    RuntimeStartupPhase, RuntimeStatusResponse, DAEMON_CONTROL_PROTOCOL_VERSION,
 };
 use super::{
     load_serve_profile, persist_serve_profile, DaemonDesiredServe, DaemonServeProfile,
@@ -88,8 +88,13 @@ pub(crate) async fn daemon_status_with_probe_timeout(
     probe_timeout: Duration,
 ) -> Result<DaemonStatusView> {
     let desired_serve = desired_serve_status(config)?;
-    let probe = probe_runtime_with_timeout(config, probe_timeout).await;
-    daemon_status_from_probe(config, &probe, desired_serve)
+    let mut invalid_count = false;
+    let probe = probe_runtime_with_detail(config, probe_timeout, Some(&mut invalid_count)).await;
+    let mut view = daemon_status_from_probe(config, &probe, desired_serve)?;
+    if invalid_count {
+        view.activity = Some(DaemonStatusActivity::InvalidQuarantineCount {});
+    }
+    Ok(view)
 }
 
 fn daemon_status_from_probe(
@@ -130,7 +135,7 @@ fn daemon_status_from_probe(
                 control_connectivity: true,
                 runtime_config_fingerprint: Some(status.config_fingerprint.clone()),
                 config_fingerprint_match: Some(status.config_fingerprint == fingerprint),
-                activity: status.activity.clone(),
+                activity: status.activity.clone().map(DaemonStatusActivity::Summary),
                 tunnel: status.tunnel.clone(),
                 last_failure,
                 last_failure_from_previous_run,
@@ -1478,14 +1483,24 @@ pub(crate) async fn probe_runtime_with_timeout(
     config: &dyn DaemonConfig,
     probe_timeout: Duration,
 ) -> ProbeRuntime {
-    // One absolute deadline shared by every probe step: unix readiness, the
-    // metadata identity check, the TCP fallback, and their response reads.
+    probe_runtime_with_detail(config, probe_timeout, None).await
+}
+
+async fn probe_runtime_with_detail(
+    config: &dyn DaemonConfig,
+    probe_timeout: Duration,
+    invalid_count: Option<&mut bool>,
+) -> ProbeRuntime {
+    // One absolute deadline shared by every probe step, including optional
+    // unix activity enrichment, the metadata identity check and TCP fallback.
     // Only the unix readiness probe reports Unresponsive on budget
     // exhaustion: a socket file is positive evidence of a control surface.
     // The TCP fallback has no such evidence, so it stays bounded but reports
     // Stopped; the eventual bind attempt arbitrates the address.
     let deadline = tokio::time::Instant::now() + probe_timeout;
     let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    #[cfg(not(unix))]
+    let _ = invalid_count;
     #[cfg(unix)]
     if config.socket_path().exists() {
         if let Ok(metadata) = fs::symlink_metadata(config.socket_path()) {
@@ -1504,7 +1519,26 @@ pub(crate) async fn probe_runtime_with_timeout(
             }
         };
         match tokio::time::timeout(remaining(), client.runtime_readiness_unix_only()).await {
-            Ok(Ok(status)) => return compatible_runtime(status),
+            Ok(Ok(status)) => {
+                let mut probe = compatible_runtime(status);
+                if let Some(invalid_count) = invalid_count {
+                    if let ProbeRuntime::Running(status) = &mut probe {
+                        status.activity = None;
+                        if status.healthy {
+                            match read_unix_status_activity(&client, status, deadline).await {
+                                Some(DaemonStatusActivity::Summary(activity)) => {
+                                    status.activity = Some(activity);
+                                }
+                                Some(DaemonStatusActivity::InvalidQuarantineCount {}) => {
+                                    *invalid_count = true;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                return probe;
+            }
             Ok(Err(err)) => {
                 return match unix_probe_stopped_socket_occupancy(err.root_cause()) {
                     Some(occupied_socket) => {
@@ -1557,6 +1591,33 @@ pub(crate) async fn probe_runtime_with_timeout(
             occupied_socket: false,
         },
     }
+}
+
+#[cfg(unix)]
+async fn read_unix_status_activity(
+    client: &LocalClient,
+    readiness: &RuntimeStatusResponse,
+    deadline: tokio::time::Instant,
+) -> Option<DaemonStatusActivity> {
+    let (detail, activity) = tokio::time::timeout_at(deadline, client.runtime_status_unix_only())
+        .await
+        .ok()?
+        .ok()?;
+    // Keep readiness authoritative; a restart may race the two requests.
+    if !detail.healthy || detail.pid != readiness.pid || detail.started_at != readiness.started_at {
+        return None;
+    }
+    let activity = activity?;
+    if activity["quarantined_agent_count"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .is_none()
+    {
+        return Some(DaemonStatusActivity::InvalidQuarantineCount {});
+    }
+    serde_json::from_value(activity)
+        .ok()
+        .map(DaemonStatusActivity::Summary)
 }
 
 async fn metadata_status_if_pid_alive(

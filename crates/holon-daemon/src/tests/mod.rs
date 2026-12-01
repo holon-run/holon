@@ -1482,6 +1482,97 @@ async fn probe_runtime_treats_non_socket_path_as_stale() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn daemon_status_only_merges_explicit_counts_from_the_same_boot() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    async fn respond(listener: &UnixListener, endpoint: &str, body: serde_json::Value) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim_end(), format!("GET {endpoint} HTTP/1.1"));
+        let mut authenticated = false;
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            let header = line.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            authenticated |= header == "Authorization: Bearer secret";
+        }
+        assert!(authenticated);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.to_string().len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    use serde_json::json;
+    for (activity, same_boot, expected) in [
+        (Some(json!(2)), true, json!(2)),
+        (Some(json!(-1)), true, json!({})),
+        (Some(json!("0")), true, json!({})),
+        (Some(json!(null)), true, json!({})),
+        (None, true, json!(null)),
+        (Some(json!(0)), false, json!(null)),
+    ] {
+        let config = test_config();
+        fs::create_dir_all(config.run_dir()).unwrap();
+        let listener = UnixListener::bind(&config.socket_path).unwrap();
+        let readiness = serde_json::json!({
+            "ok": true,
+            "healthy": true,
+            "pid": 42,
+            "home_dir": config.home_dir,
+            "socket_path": config.socket_path,
+            "http_addr": config.http_addr,
+            "started_at": "2026-04-15T00:00:00Z",
+            "config_fingerprint": config.config_fingerprint().unwrap(),
+            "control_protocol_version": crate::DAEMON_CONTROL_PROTOCOL_VERSION
+        });
+        let mut detail = readiness.clone();
+        if let Some(count) = activity {
+            detail["activity"] = json!({
+                "state": "idle",
+                "active_agent_count": 0,
+                "active_task_count": 0,
+                "processing_agent_count": 0,
+                "waiting_agent_count": 0
+            });
+            if !count.is_null() {
+                detail["activity"]["quarantined_agent_count"] = count;
+            }
+        }
+        if !same_boot {
+            detail["started_at"] = "2026-04-15T00:00:01Z".into();
+        }
+
+        let server = tokio::spawn(async move {
+            respond(&listener, "/api/control/runtime/readiness", readiness).await;
+            respond(&listener, "/api/control/runtime/status", detail).await;
+        });
+        let status = daemon_status_with_probe_timeout(&config, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.healthy);
+        let activity = &serde_json::to_value(status).unwrap()["activity"];
+        if expected.is_number() {
+            assert_eq!(activity["quarantined_agent_count"], expected);
+        } else {
+            assert_eq!(*activity, expected);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn probe_runtime_reports_unresponsive_when_readiness_times_out() {
     let config = test_config();
     fs::create_dir_all(config.run_dir()).unwrap();

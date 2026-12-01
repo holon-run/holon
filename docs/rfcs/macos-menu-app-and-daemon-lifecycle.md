@@ -132,7 +132,15 @@ Every status or mutation result identifies:
 The default `daemon status` path is layered the same way: health comes from
 the control-plane readiness probe under one shared, bounded probe budget, and
 the status command never opens the runtime database or scans agent
-directories. `last_failure` covers only the daemon-persisted failure summary,
+directories. After a healthy Unix readiness response, it uses the remaining
+budget to read activity from the authenticated runtime status endpoint on the
+same socket. Only activity from the same daemon boot is included; if it is
+unavailable, the readiness result is unchanged and no zero count is inferred.
+If the activity is present but its quarantine count is missing or invalid,
+status emits an empty `activity` object so the upgrader can diagnose that
+separately from an unavailable activity probe.
+Starting phases still come from readiness without querying runtime activity.
+`last_failure` covers only the daemon-persisted failure summary,
 with an explicit `failure_diagnostics` scope (`persisted_daemon_only`) and
 availability reason; full failure diagnostics stay on `daemon logs` and agent
 status surfaces.

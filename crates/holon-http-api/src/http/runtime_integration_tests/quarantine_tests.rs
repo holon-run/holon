@@ -22,8 +22,13 @@ async fn quarantine_rejects_operator_control_and_peer_delivery_without_target_ch
     let before_queue = storage.latest_queue_entries().unwrap();
     reject_constructor(&host, target);
 
-    let app = crate::http::router(crate::http::AppState::for_unix(host.clone()));
+    let runtime_service = crate::daemon::RuntimeServiceHandle::new(host.config().as_ref()).unwrap();
+    let app = crate::http::router(crate::http::AppState::for_unix_with_runtime_service(
+        host.clone(),
+        Some(runtime_service),
+    ));
     let response = app
+        .clone()
         .oneshot(
             Request::post(format!("/api/control/agents/{target}/control"))
                 .header("content-type", "application/json")
@@ -37,6 +42,20 @@ async fn quarantine_rejects_operator_control_and_peer_delivery_without_target_ch
     let body = std::str::from_utf8(&body).unwrap();
     assert!(body.contains("agent_quarantined"));
     assert!(!body.contains(target));
+
+    let response = app
+        .oneshot(
+            Request::get("/api/control/runtime/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["healthy"], true);
+    assert_eq!(status["activity"]["quarantined_agent_count"], 1);
 
     let error = sender
         .agent_messaging_service()

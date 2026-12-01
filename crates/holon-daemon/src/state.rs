@@ -109,6 +109,14 @@ pub enum DaemonDesiredServe {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum DaemonStatusActivity {
+    Summary(RuntimeActivitySummary),
+    /// Activity was present, but its quarantine count cannot be verified.
+    InvalidQuarantineCount {},
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonStatusView {
     pub ok: bool,
     pub state: DaemonLifecycleState,
@@ -138,7 +146,7 @@ pub struct DaemonStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_fingerprint_match: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity: Option<RuntimeActivitySummary>,
+    pub activity: Option<DaemonStatusActivity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<RuntimeFailureSummary>,
     /// Whether `last_failure` belongs to an earlier daemon generation than the

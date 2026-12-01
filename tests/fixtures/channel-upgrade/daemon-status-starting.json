@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "command": "daemon.status",
+  "status": "ok",
+  "data": {
+    "config_fingerprint_match": true,
+    "control_connectivity": true,
+    "control_protocol_version": 1,
+    "desired_running": true,
+    "desired_serve": {
+      "access": "local",
+      "advertise": null,
+      "authentication": {
+        "mode": "none"
+      },
+      "control_auth_mode": "auto",
+      "desktop_integration": false,
+      "host": null,
+      "listen": "127.0.0.1:0",
+      "port": null,
+      "schema_version": 1,
+      "source": "profile",
+      "web_dist": null
+    },
+    "executable_path": "/tmp/holon-upgrade-fixture/install/holon",
+    "failure_diagnostics": {
+      "scope": "persisted_daemon_only",
+      "status": "available"
+    },
+    "healthy": false,
+    "home_dir": "/tmp/holon-upgrade-fixture/runtime",
+    "http_addr": "127.0.0.1:12345",
+    "lifecycle_owner": "standalone",
+    "message": "runtime is starting; startup recovery is still in progress",
+    "ok": true,
+    "pid": 4242,
+    "product_version": "9.9.9 (fixture)",
+    "runtime_config_fingerprint": "85f1df96d166a3b9ed16645ab69820b87ec7c6424a08fdff143112fa7214991e",
+    "socket_path": "/tmp/holon-upgrade-fixture/runtime/run/holon.sock",
+    "startup": {
+      "elapsed_ms": 62,
+      "phase": "reconciling",
+      "phase_elapsed_ms": 52,
+      "progress": {
+        "candidates": 0,
+        "completed": 0,
+        "failed": 0,
+        "pending": 0,
+        "quarantined": 0,
+        "skipped": 0
+      }
+    },
+    "state": "degraded",
+    "web_url": "http://127.0.0.1:12345"
+  },
+  "error": null
+}
