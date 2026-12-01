@@ -1,6 +1,11 @@
 //! Owner-scoped, standalone SQLite inbox ledger. Callers authorize owners and
 //! bindings before calling this store; it does not dispatch, poll, or open the
 //! runtime database. All timestamps used in state transitions are caller supplied.
+//!
+//! The retained floor is the inclusive end of the pruned prefix. List reads and
+//! new wait registrations reject cursors below it (including zero once the
+//! floor advances). A cursor at the floor is valid. Sparse deletions above the
+//! floor do not invalidate cursors.
 
 mod bindings;
 mod intake;

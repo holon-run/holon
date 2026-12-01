@@ -286,6 +286,7 @@ pub struct ReadPage {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentStatus {
     pub head_position: u64,
+    /// Highest position in the contiguous pruned prefix; zero if none.
     pub retained_floor_position: u64,
     pub eligible_wake_position: u64,
     pub discharged_position: u64,

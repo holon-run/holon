@@ -659,6 +659,26 @@ fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
     );
     assert!(!payload_exists(&blocker));
     assert!(payload_exists(&claimed));
+    let hole_page = store
+        .read_entries(
+            "alice",
+            ReadQuery {
+                after_position: sparse.position,
+                ..ReadQuery::default()
+            },
+            at(1_200),
+        )
+        .unwrap();
+    assert_eq!(hole_page.entries.len(), 1);
+    assert_eq!(hole_page.entries[0].latest.entry, newest);
+    let hole_wait = store
+        .arm_wait_claim(
+            wait(scope, "sparse-anchor", sparse.position, Some("no-match")),
+            at(1_200),
+        )
+        .unwrap();
+    assert_eq!(hole_wait.admission_status, WaitStatus::Armed);
+
     store
         .mark_wait_admitted(key(scope, claim_wait.wait_id), at(1_201))
         .unwrap();
@@ -670,20 +690,22 @@ fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
     assert!(!payload_exists(&claimed));
     assert!(payload_exists(&newest));
 
-    let below = ReadQuery {
-        after_position: claimed.position,
-        ..ReadQuery::default()
-    };
-    assert!(matches!(
-        store.read_entries("alice", below, at(1_203)),
-        Err(InboxError::GapDetected { retained_floor_position })
-            if retained_floor_position == sparse.position
-    ));
-    assert!(matches!(
-        store.arm_wait_claim(wait(scope, "old-anchor", claimed.position, None), at(1_203)),
-        Err(InboxError::GapDetected { retained_floor_position })
-            if retained_floor_position == sparse.position
-    ));
+    for after_position in [0, sparse.position - 1] {
+        let below = ReadQuery {
+            after_position,
+            ..ReadQuery::default()
+        };
+        assert!(matches!(
+            store.read_entries("alice", below, at(1_203)),
+            Err(InboxError::GapDetected { retained_floor_position })
+                if retained_floor_position == sparse.position
+        ));
+        assert!(matches!(
+            store.arm_wait_claim(wait(scope, "old-anchor", after_position, None), at(1_203)),
+            Err(InboxError::GapDetected { retained_floor_position })
+                if retained_floor_position == sparse.position
+        ));
+    }
     let page = store
         .read_entries(
             "alice",
@@ -696,6 +718,13 @@ fn retention_prunes_sparse_acks_but_only_advances_a_contiguous_floor() {
         .unwrap();
     assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].latest.entry, newest);
+    let floor_wait = store
+        .arm_wait_claim(
+            wait(scope, "floor-anchor", sparse.position, None),
+            at(1_203),
+        )
+        .unwrap();
+    assert_eq!(floor_wait.matched, Some(newest));
 }
 
 #[test]
