@@ -23,8 +23,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Admit first scheduled attempt only
+      - name: Admit first scheduled attempt without a broader-scope credential
         id: gate
+        # No Environment here: this checks only repo/org scope, never exports the value.
+        env:
+          ACP_NIGHTLY_HAS_BROAD_CREDENTIAL: ${{ github.event_name == 'schedule' && github.run_attempt == '1' && secrets.ACP_NIGHTLY_GEMINI_API_KEY != '' }}
         run: python3 scripts/acp_nightly.py gate
       - name: Exercise checksum rejection without credentials
         if: failure() && github.event_name == 'workflow_dispatch'

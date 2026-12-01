@@ -34,7 +34,7 @@ def entrypoint(command, directory, **overrides):
     env = {
         "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": "holon-run/holon", "GITHUB_REF": "refs/heads/main",
         "GITHUB_EVENT_NAME": "schedule", "GITHUB_RUN_ATTEMPT": "1",
-        "GITHUB_OUTPUT": str(destination), **overrides,
+        "GITHUB_OUTPUT": str(destination), "ACP_NIGHTLY_HAS_BROAD_CREDENTIAL": "false", **overrides,
     }
     proc = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/acp_nightly.py"), command],
                           env=env, capture_output=True, text=True, timeout=10)
@@ -44,6 +44,15 @@ def entrypoint(command, directory, **overrides):
 
 def exercise(directory):
     assert entrypoint("gate", directory) == (0, "", "scheduled=true\n")
+    for broader_scope in ("true", ""):
+        status, stdout, output = entrypoint(
+            "gate", directory, ACP_NIGHTLY_HAS_BROAD_CREDENTIAL=broader_scope,
+        )
+        denied = json.loads(stdout)
+        assert (status, output, denied["stage"], denied["verdict"], denied["model_calls"]) == (
+            1, "", "credential_scope", "FAIL", 0,
+        )
+    print("broader-scope credential or missing scope check: FAIL; model_calls=0")
     status, stdout, output = entrypoint("credential", directory)
     skip = json.loads(stdout)
     assert (status, output, skip["verdict"], skip["model_calls"], skip["resume_ok"]) == (

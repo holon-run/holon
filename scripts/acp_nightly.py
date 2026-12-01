@@ -276,6 +276,8 @@ def main():
     if command == "gate":
         if not eligible:
             return finish(report(sha, "trigger", model_calls=0))
+        if os.environ.get("ACP_NIGHTLY_HAS_BROAD_CREDENTIAL") != "false":
+            return finish(report(sha, "credential_scope", model_calls=0))
         output("scheduled", "true")
         return 0
     if not eligible:
