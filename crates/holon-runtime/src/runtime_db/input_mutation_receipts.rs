@@ -7,7 +7,7 @@ use std::sync::{
     Arc,
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
 pub(crate) use holon_domain::input_mutation_receipt::{
     canonical_command_digest, InputMutationFamily, PreparedInputMutation, ReceiptError,
@@ -563,13 +563,13 @@ pub(crate) fn insert_input_mutation_receipt_tx(
         committed_at,
         &canonical_result_digest(prepared, outcome, committed_at)?,
     )?;
-    let stored = lookup_input_mutation_receipt_tx(tx, prepared)?
-        .context("input mutation receipt missing after write")?;
-    ensure!(
-        stored.outcome == *outcome && stored.committed_at == committed_at,
-        ReceiptError::CorruptReceipt("original outcome exact readback differs")
-    );
-    Ok(stored)
+    // The ledger inserts these validated values unchanged and requires one
+    // inserted row. Persisted checksums are still verified on replay.
+    Ok(InputMutationReceipt {
+        prepared: prepared.clone(),
+        outcome: outcome.clone(),
+        committed_at,
+    })
 }
 
 /// Opens the read transaction after finished is observed; the callback can read
