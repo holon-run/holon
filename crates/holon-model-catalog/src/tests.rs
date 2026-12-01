@@ -800,7 +800,6 @@ fn resolves_anthropic_compatible_provider_model_policy() {
         "glm-5.3",
         "glm-5.3-flash",
         "glm-5.2",
-        "glm-5.1",
         "glm-5",
         "glm-4.7",
         "glm-4.6",
@@ -1847,7 +1846,6 @@ fn byteplus_catalog_does_not_infer_models_from_volcengine() {
         "kimi-k2.5",
         "gpt-oss-120b",
         "deepseek-v4.1-flash",
-        "deepseek-v4-flash",
         "deepseek-v4-pro",
     ] {
         let coding = ModelRouteRef::parse(&format!("byteplus@coding/{model}")).unwrap();
@@ -3420,7 +3418,7 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         .filter(|model| model.model_ref.provider == provider)
         .collect::<Vec<_>>();
 
-    assert_eq!(models.len(), 46);
+    assert_eq!(models.len(), 29);
     for model in &models {
         assert_eq!(
             catalog
@@ -3450,31 +3448,19 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         "iceman-contributor-free",
         "deepseek-v4.1-flash",
         "deepseek-v4-pro",
-        "deepseek-v4-flash",
         "glm-5.3",
         "glm-5.3-flash",
-        "glm-5.1",
         "kimi-k3",
         "kimi-k3.1-pro",
-        "kimi-k2.7-code",
-        "kimi-k2.6",
-        "longcat-2.0",
         "longcat-2.5",
-        "longcat-2.5-preview-free",
         "mimo-v2.6-pro",
         "mimo-v2.6-flash",
-        "mimo-v2.5-pro",
-        "mimo-v2.5",
         "hy4",
         "hy4-preview",
         "hy3",
-        "space-bunny",
-        "step-5-preview-free",
-        "cat-jam-free",
         "step-5",
         "beam-free",
         "minimax-m3.1-flash",
-        "minimax-m3.1-flash-free",
     ] {
         assert_eq!(
             catalog
@@ -3490,13 +3476,10 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
     for model in [
         "claude-haiku-5-5",
         "minimax-m3",
-        "minimax-m2.7",
-        "minimax-m2.5",
         "qwen3.8-max",
         "qwen3.8-flash",
-        "qwen3.7-max",
         "qwen3.7-plus",
-        "qwen3.6-plus",
+        "qwen4-max",
     ] {
         assert_eq!(
             catalog
@@ -3548,8 +3531,7 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
     }
 }
 
-#[test]
-fn opencode_go_preserves_historical_ids_without_aliasing_current_ids() {
+fn opencode_go_retired_historical_ids_stay_absent_without_aliasing_current_ids() {
     let catalog = curated_catalog();
     let provider = provider_id("opencode-go");
     for (id, older_id) in [
@@ -3562,9 +3544,10 @@ fn opencode_go_preserves_historical_ids_without_aliasing_current_ids() {
         assert_eq!(metadata.model_ref, model_ref);
         assert_eq!(catalog.canonicalize_model_ref(&model_ref), model_ref);
 
-        // Missing from today's public list is not retirement evidence.
+        // Retirement is listing-driven: historical IDs no longer published
+        // upstream disappear instead of being preserved as peers or aliases.
         let older_ref = ModelRef::new(provider.clone(), older_id);
-        assert!(catalog.get(&older_ref).is_some(), "{older_id}");
+        assert!(catalog.get(&older_ref).is_none(), "{older_id}");
         assert_eq!(catalog.canonicalize_model_ref(&older_ref), older_ref);
         assert_ne!(older_ref, model_ref);
     }
@@ -3644,13 +3627,11 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
         "glm-5.3",
         "kimi-k3.1-pro",
         "kimi-k3",
-        "longcat-2.0",
+        "longcat-2.5",
         "deepseek-v4.1-flash",
         "deepseek-v4-pro",
         "mimo-v2.6-flash",
         "mimo-v2.6-pro",
-        "mimo-v2.5",
-        "mimo-v2.5-pro",
         "minimax-m3.1-flash",
         "minimax-m3",
         "muse-spark-1.3-contributor",
@@ -3658,6 +3639,7 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
         "qwen3.8-max",
         "qwen3.8-flash",
         "qwen3.7-plus",
+        "qwen4-max",
         "hy4-preview",
         "hy3",
         "step-5",
@@ -3675,7 +3657,7 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
                 | "muse-spark-1.3-contributor"
                 | "muse-spark-1.2-contributor" => "responses",
                 "claude-haiku-5-5" | "minimax-m3" | "qwen3.8-max" | "qwen3.8-flash"
-                | "qwen3.7-plus" => "messages",
+                | "qwen3.7-plus" | "qwen4-max" => "messages",
                 _ => "default",
             };
             assert_eq!(preferred.endpoint.as_str(), "messages", "{id}");
@@ -3728,7 +3710,6 @@ fn opencode_go_new_metadata_uses_advisory_go_specific_models_dev_limits() {
         ("claude-haiku-5-5", 1_000_000, 128_000, true),
         ("glm-5.3-flash", 1_000_000, 131_072, true),
         ("glm-5.3", 1_000_000, 131_072, false),
-        ("longcat-2.0", 1_000_000, 131_072, false),
         ("deepseek-v4.1-flash", 1_000_000, 384_000, true),
         ("mimo-v2.6-flash", 1_048_576, 131_072, true),
         ("mimo-v2.6-pro", 1_048_576, 131_072, true),
@@ -3738,14 +3719,9 @@ fn opencode_go_new_metadata_uses_advisory_go_specific_models_dev_limits() {
         ("qwen3.8-flash", 1_000_000, 131_072, true),
         ("hy4-preview", 1_024_000, 64_000, false),
         ("hy3", 256_000, 128_000, false),
-        ("space-bunny", 1_048_576, 524_288, true),
-        ("longcat-2.5-preview-free", 1_000_000, 131_072, true),
-        ("step-5-preview-free", 1_000_000, 65_536, true),
-        ("cat-jam-free", 262_144, 131_072, false),
         ("step-5", 1_000_000, 65_536, true),
         ("beam-free", 1_048_576, 131_072, false),
         ("minimax-m3.1-flash", 1_000_000, 512_000, true),
-        ("minimax-m3.1-flash-free", 1_000_000, 512_000, true),
     ] {
         let metadata = catalog
             .get(&ModelRef::new(provider_id("opencode-go"), id))

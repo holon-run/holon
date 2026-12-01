@@ -1717,14 +1717,27 @@ fn built_in_entries() -> Vec<BuiltInModelMetadata> {
 fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
     let mut definitions = providers::route_definitions();
     let provider = provider_id("opencode-go");
-    for &(id, preferred) in holon_domain::model_values::OPENCODE_GO_TEXT_MODELS {
+    // Translated text routes follow catalog membership directly: every
+    // OpenCode Go model gets the two non-preferred endpoints as conservative
+    // translated routes, derived from each entry's preferred endpoint rather
+    // than a hand-maintained ID whitelist.
+    for entry in built_in_entries()
+        .into_iter()
+        .filter(|entry| entry.model_ref.provider == provider)
+    {
+        let id = entry.model_ref.model.as_str().to_string();
+        let preferred = entry
+            .endpoint
+            .as_ref()
+            .map_or("default", ProviderEndpointId::as_str)
+            .to_string();
         for endpoint in ["default", "messages", "responses"] {
-            if endpoint == preferred {
+            if endpoint == preferred.as_str() {
                 continue;
             }
             definitions.push(BuiltInModelRouteDefinition {
                 legacy_provider: provider.clone(),
-                model_ref: ModelRef::new(provider.clone(), id),
+                model_ref: ModelRef::new(provider.clone(), &id),
                 endpoint: ProviderEndpointId::parse(endpoint).expect("valid Go endpoint"),
                 policy: BuiltInModelRoutePolicy {
                     description: Some(
@@ -1742,7 +1755,7 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
                         image_generation: Some(false),
                         supports_reasoning: Some(false),
                         interactive_exec: Some(false),
-                        agent_turn: matches!(id, "hy4" | "hy4-flash" | "crouton-alpha-free" | "longcat-2.5-free")
+                        agent_turn: matches!(id.as_str(), "hy4" | "hy4-flash" | "crouton-alpha-free" | "longcat-2.5-free")
                             .then_some(false),
                         ..ModelCapabilityOverride::default()
                     },

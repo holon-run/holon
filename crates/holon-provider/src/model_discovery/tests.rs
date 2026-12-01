@@ -710,51 +710,50 @@ fn maps_kilocode_models_from_published_gateway_metadata() {
 
 #[test]
 fn maps_opencode_go_models_to_the_published_transport_endpoints() {
+    let go_chat = "https://opencode.ai/inference/go/openai/v1";
+    let go_messages = "https://opencode.ai/inference/go/anthropic/v1";
     let routes = [
         (
             None,
+            ("chat-completions", go_chat),
             vec![
                 "deepseek-v4.1-flash",
                 "deepseek-v4-pro",
-                "deepseek-v4-flash",
                 "glm-5.3-flash",
                 "glm-5.3",
-                "glm-5.1",
                 "kimi-k3",
-                "kimi-k2.7-code",
-                "kimi-k2.6",
-                "longcat-2.0",
-                "longcat-2.5-preview-free",
                 "mimo-v2.6-flash",
                 "mimo-v2.6-pro",
-                "mimo-v2.5",
-                "mimo-v2.5-pro",
                 "hy4-preview",
                 "hy3",
-                "space-bunny",
-                "step-5-preview-free",
-                "cat-jam-free",
+                "hy4",
+                "hy4-flash",
+                "step-5",
+                "beam-free",
+                "iceman-contributor-free",
+                // Previously dropped by the reviewed whitelist.
+                "longcat-2.5",
+                "future-model",
             ],
         ),
         (
             Some("messages"),
+            ("messages", go_messages),
             vec![
                 "claude-haiku-5-5",
                 "minimax-m3",
-                "minimax-m2.7",
-                "minimax-m2.5",
                 "qwen3.8-max",
                 "qwen3.8-flash",
                 "qwen3.7-plus",
-                "qwen3.7-max",
-                "qwen3.6-plus",
+                // Previously dropped by the reviewed whitelist.
+                "qwen4-max",
             ],
         ),
         (
             Some("responses"),
+            ("responses", go_chat),
             vec![
                 "grok-4.7",
-                "grok-4.6",
                 "gpt-6-luna",
                 "gpt-5.6-luna",
                 "muse-spark-1.3-contributor",
@@ -764,26 +763,33 @@ fn maps_opencode_go_models_to_the_published_transport_endpoints() {
     ];
     let mut data = routes
         .iter()
-        .flat_map(|(_, ids)| ids)
-        .map(|id| serde_json::json!({"id": id}))
+        .flat_map(|(_, (api, base_url), ids)| {
+            ids.iter()
+                .map(|id| serde_json::json!({"id": id, "api": {*api: {"base_url": *base_url}}}))
+        })
         .collect::<Vec<_>>();
-    for id in [
-        "gemini-4-argon-contributor",
-        "omen-alpha",
-        "glm-5",
-        "kimi-k2.5",
-        " ",
+    data.push(serde_json::json!({
+        "id": "gemini-4-argon",
+        "api": {"generate-content": {"base_url": "https://opencode.ai/inference/go/google/v1beta"}}
+    }));
+    // Non-chat API families are not text chat routes.
+    for (id, api) in [
+        ("text-embedding-3-small", "embeddings"),
+        ("jev-1.14", "systemone"),
     ] {
-        data.push(serde_json::json!({"id": id}));
+        data.push(serde_json::json!({"id": id, "api": {api: {"base_url": go_chat}}}));
     }
+    data.push(serde_json::json!({"id": " ", "api": {"chat-completions": {"base_url": go_chat}}}));
     let payload: OpenCodeGoModelsResponse =
         serde_json::from_value(serde_json::json!({"data": data})).unwrap();
     let models = payload.into_model_metadata(&ProviderId::parse("opencode-go").unwrap());
-    assert_eq!(models.len(), 35);
+    let expected_total: usize = routes.iter().map(|(_, _, ids)| ids.len()).sum();
+    // gemini-4-argon is admitted with its translated default endpoint.
+    assert_eq!(models.len(), expected_total + 1);
     assert!(models
         .windows(2)
         .all(|pair| pair[0].model_ref.model < pair[1].model_ref.model));
-    for (endpoint, ids) in routes {
+    for (endpoint, _, ids) in routes {
         for id in ids {
             assert_eq!(
                 models
@@ -798,6 +804,12 @@ fn maps_opencode_go_models_to_the_published_transport_endpoints() {
             );
         }
     }
+    let gemini = models
+        .iter()
+        .find(|metadata| metadata.model_ref.model == "gemini-4-argon")
+        .unwrap();
+    assert_eq!(gemini.endpoint, None);
+    assert_eq!(gemini.context_window_tokens, None);
     assert!(models.iter().all(|model| {
         model.source == ModelMetadataSource::RemoteDiscovered
             && model.context_window_tokens.is_none()
@@ -821,9 +833,8 @@ fn opencode_go_native_metadata_discovery_requires_exact_protocol_and_host() {
             .unwrap()
             .into_model_metadata(&provider)
             .pop()
-            .unwrap()
     };
-    let model = decode(native.clone());
+    let model = decode(native.clone()).unwrap();
     assert_eq!(model.context_window_tokens, Some(1_048_576));
     assert_eq!(model.max_output_tokens_upper_limit, Some(131_072));
     assert_eq!(model.default_max_output_tokens, None);
@@ -836,108 +847,61 @@ fn opencode_go_native_metadata_discovery_requires_exact_protocol_and_host() {
     messages["id"] = serde_json::json!("minimax-m3");
     messages["api"] = serde_json::json!({"messages": {"base_url": "https://opencode.ai/inference/go/anthropic/v1"}});
     assert_eq!(
-        decode(messages).max_output_tokens_upper_limit,
+        decode(messages).unwrap().max_output_tokens_upper_limit,
         Some(131_072)
     );
 
     let mut responses = native.clone();
     responses["id"] = serde_json::json!("grok-4.7");
     responses["api"] = serde_json::json!({"responses": {"base_url": "https://opencode.ai/inference/go/openai/v1"}});
-    assert_eq!(decode(responses).context_window_tokens, Some(1_048_576));
-
-    let mut crouton = native.clone();
-    crouton["id"] = serde_json::json!("crouton-alpha-free");
-    crouton["modalities"]["input"] = serde_json::json!(["text", "image"]);
-    crouton["limit"]["output"] = serde_json::json!(270_000);
-    crouton["capabilities"]["reasoning"]["effort"] =
-        serde_json::json!(["minimal", "low", "medium", "high", "xhigh", "max"]);
-    crouton["api"] = serde_json::json!({"responses": {"base_url": "https://opencode.ai/inference/go/openai/v1"}});
-    let model = decode(crouton);
     assert_eq!(
-        model.endpoint,
-        Some(ProviderEndpointId::parse("responses").unwrap())
-    );
-    assert_eq!(model.context_window_tokens, Some(1_048_576));
-    assert_eq!(model.max_output_tokens_upper_limit, Some(270_000));
-    assert_eq!(model.default_max_output_tokens, None);
-    assert!(model.capabilities.image_input);
-    assert!(model.capabilities.supports_reasoning);
-    assert_eq!(
-        model.reasoning_effort_options,
-        ["minimal", "low", "medium", "high", "xhigh", "max"]
+        decode(responses).unwrap().context_window_tokens,
+        Some(1_048_576)
     );
 
-    for (id, api) in [
+    // A mismatching host keeps the record translated-only.
+    for (api, base_url) in [
+        ("messages", "https://opencode.ai/inference/go/openai/v1"),
+        ("responses", "https://opencode.ai/inference/zen/openai/v1"),
         (
-            "crouton-alpha-free",
-            serde_json::json!({"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}}),
+            "chat-completions",
+            "https://opencode.ai/inference/openai/v1",
         ),
         (
-            "crouton-alpha-free",
-            serde_json::json!({"messages": {"base_url": "https://opencode.ai/inference/go/anthropic/v1"}}),
-        ),
-        (
-            "crouton-alpha-free",
-            serde_json::json!({"responses": {"base_url": "https://example.invalid/inference/go/openai/v1"}}),
-        ),
-        (
-            "crouton-alpha-free",
-            serde_json::json!({"responses": {"base_url": "https://opencode.ai/inference/zen/openai/v1"}}),
-        ),
-        (
-            "kimi-k3.1-pro",
-            serde_json::json!({"messages": {"base_url": "https://opencode.ai/inference/go/anthropic/v1"}}),
-        ),
-        (
-            "kimi-k3.1-pro",
-            serde_json::json!({"chat-completions": {"base_url": "https://example.invalid/v1"}}),
-        ),
-        (
-            "kimi-k3.1-pro",
-            serde_json::json!({"chat-completions": {"base_url": "https://opencode.ai/inference/go/anthropic/v1"}}),
-        ),
-        (
-            "grok-4.7",
-            serde_json::json!({"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}}),
-        ),
-        (
-            "gemini-4-argon",
-            serde_json::json!({"generate-content": {"base_url": "https://opencode.ai/inference/go/google/v1beta"}}),
-        ),
-        (
-            "gemini-4-argon",
-            serde_json::json!({"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}}),
+            "chat-completions",
+            "https://opencode.ai/inference/go/anthropic/v1",
         ),
     ] {
         let mut record = native.clone();
-        record["id"] = serde_json::json!(id);
-        record["api"] = api;
-        let model = decode(record);
-        assert_eq!(model.context_window_tokens, None, "{id}");
-        assert_eq!(model.max_output_tokens_upper_limit, None, "{id}");
-        assert_eq!(model.capabilities, ModelCapabilityFlags::default(), "{id}");
-        assert!(model.reasoning_effort_options.is_empty(), "{id}");
+        record["api"] = serde_json::json!({api: {"base_url": base_url}});
+        let model = decode(record).unwrap();
+        assert_eq!(model.context_window_tokens, None, "{api}");
+        assert_eq!(model.max_output_tokens_upper_limit, None, "{api}");
+        assert_eq!(model.capabilities, ModelCapabilityFlags::default(), "{api}");
+        assert!(model.reasoning_effort_options.is_empty(), "{api}");
     }
     let mut absent = native.clone();
     absent.as_object_mut().unwrap().remove("api");
-    assert_eq!(decode(absent).context_window_tokens, None);
+    // A listing entry without any chat API is not a text chat route.
+    assert!(decode(absent).is_none());
     let missing = decode(serde_json::json!({
         "id": "kimi-k3.1-pro",
         "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}}
-    }));
+    }))
+    .unwrap();
     assert_eq!(missing.context_window_tokens, None);
     assert_eq!(missing.max_output_tokens_upper_limit, None);
     assert_eq!(missing.capabilities, ModelCapabilityFlags::default());
     assert!(missing.reasoning_effort_options.is_empty());
     let mut no_reasoning = native;
     no_reasoning["capabilities"]["reasoning"]["supported"] = serde_json::json!(false);
-    let model = decode(no_reasoning);
+    let model = decode(no_reasoning).unwrap();
     assert!(!model.capabilities.supports_reasoning);
     assert!(model.reasoning_effort_options.is_empty());
 }
 
 #[test]
-fn opencode_go_longcat_25_requires_the_native_chat_contract() {
+fn opencode_go_longcat_25_membership_follows_the_listing_not_a_reviewed_contract() {
     let provider = ProviderId::parse("opencode-go").unwrap();
     let decode = |api| {
         serde_json::from_value::<OpenCodeGoModel>(serde_json::json!({
@@ -954,28 +918,25 @@ fn opencode_go_longcat_25_requires_the_native_chat_contract() {
     let model = decode(serde_json::json!({"chat-completions": {"base_url": go_chat}})).unwrap();
     assert_eq!(model.endpoint, None);
     assert_eq!(model.context_window_tokens, Some(1_000_000));
-    assert_eq!(model.default_max_output_tokens, None);
     assert_eq!(model.max_output_tokens_upper_limit, Some(262_144));
     assert!(model.capabilities.image_input);
     assert!(model.capabilities.supports_reasoning);
-    assert!(model.reasoning_effort_options.is_empty());
-    for (api, base_url) in [
-        ("messages", go_chat),
-        ("responses", go_chat),
-        (
-            "chat-completions",
-            "https://opencode.ai/inference/openai/v1",
-        ),
-    ] {
-        assert!(decode(serde_json::json!({api: {"base_url": base_url}})).is_none());
-    }
+    // The retired native-chat-only contract no longer drops the record when
+    // the listing publishes another API; it stays translated-only metadata.
+    let translated = decode(serde_json::json!({"messages": {"base_url": go_chat}})).unwrap();
+    assert_eq!(
+        translated.endpoint,
+        Some(ProviderEndpointId::parse("messages").unwrap())
+    );
+    assert_eq!(translated.context_window_tokens, None);
+    assert_eq!(translated.max_output_tokens_upper_limit, None);
 }
 
 #[test]
-fn opencode_go_longcat_native_contract_is_chat_and_host_scoped() {
+fn opencode_go_native_contract_is_host_scoped_for_every_listed_id() {
     let provider = ProviderId::parse("opencode-go").unwrap();
     let native = serde_json::json!({
-        "id": "longcat-2.5-free",
+        "id": "hy4",
         "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}},
         "modalities": {"input": ["text", "image"], "output": ["text"]},
         "capabilities": {"reasoning": {"supported": true, "toggle": true}},
@@ -997,7 +958,7 @@ fn opencode_go_longcat_native_contract_is_chat_and_host_scoped() {
     assert!(model.reasoning_effort_options.is_empty());
     for (api, host) in [
         ("messages", "https://opencode.ai/inference/go/openai/v1"),
-        ("responses", "https://opencode.ai/inference/go/openai/v1"),
+        ("responses", "https://opencode.ai/inference/go/zen/v1"),
         (
             "chat-completions",
             "https://opencode.ai/inference/openai/v1",
@@ -1020,50 +981,46 @@ fn opencode_go_longcat_native_contract_is_chat_and_host_scoped() {
         assert!(!model.capabilities.supports_reasoning);
         assert!(model.reasoning_effort_options.is_empty());
     }
+    // Membership is listing-driven: an unreviewed future ID is admitted when
+    // the listing publishes a recognized chat API.
     let mut unknown = native;
-    unknown["id"] = serde_json::json!("longcat-2.5-free-future");
-    assert!(serde_json::from_value::<OpenCodeGoModel>(unknown)
-        .unwrap()
-        .into_model_metadata(&provider)
-        .is_none());
+    unknown["id"] = serde_json::json!("hy5-future");
+    let model = decode(unknown);
+    assert_eq!(model.context_window_tokens, Some(1_000_000));
 }
 
 #[test]
-fn opencode_go_discovery_accepts_reviewed_text_ids_without_inventing_capabilities() {
-    assert_eq!(OPENCODE_GO_TEXT_MODELS.len(), 32);
-    let mut data = OPENCODE_GO_TEXT_MODELS
-        .iter()
-        .map(|(id, _)| serde_json::json!({"id": id}))
-        .collect::<Vec<_>>();
-    for id in [
-        "future-model",
-        "gemini-4-argon-contributor",
-        "gpt-6-luna-future",
-        " ",
-    ] {
-        data.push(serde_json::json!({"id": id}));
-    }
+fn opencode_go_discovery_derives_membership_without_inventing_capabilities() {
+    let go_chat = "https://opencode.ai/inference/go/openai/v1";
+    let data = [
+        "hy4",
+        "gemini-4-argon",
+        "kimi-k3.1-pro",
+        "iceman-contributor-free",
+        "minimax-m3.1-flash",
+        "step-5",
+        "beam-free",
+    ]
+    .iter()
+    .map(|id| {
+        let api = if *id == "gemini-4-argon" {
+            serde_json::json!({"generate-content": {"base_url": "https://opencode.ai/inference/go/google/v1beta"}})
+        } else {
+            serde_json::json!({"chat-completions": {"base_url": go_chat}})
+        };
+        serde_json::json!({"id": id, "api": api})
+    })
+    .collect::<Vec<_>>();
     let payload: OpenCodeGoModelsResponse =
         serde_json::from_value(serde_json::json!({"data": data})).unwrap();
     let models = payload.into_model_metadata(&ProviderId::parse("opencode-go").unwrap());
     // Discovery is model-keyed, not route-keyed: retain one preferred record.
-    assert_eq!(models.len(), OPENCODE_GO_TEXT_MODELS.len());
+    assert_eq!(models.len(), 7);
     assert!(models
         .windows(2)
         .all(|pair| pair[0].model_ref.model < pair[1].model_ref.model));
-    for (id, preferred) in OPENCODE_GO_TEXT_MODELS {
-        let model = models
-            .iter()
-            .find(|model| model.model_ref.model == *id)
-            .unwrap();
-        assert_eq!(
-            model
-                .endpoint
-                .as_ref()
-                .map_or("default", ProviderEndpointId::as_str),
-            *preferred,
-            "{id}"
-        );
+    for model in &models {
+        assert_eq!(model.endpoint, None, "{}", model.model_ref.model);
         assert_eq!(model.source, ModelMetadataSource::RemoteDiscovered);
         assert_eq!(model.context_window_tokens, None);
         assert_eq!(model.auto_compact_token_limit, None);
@@ -1073,22 +1030,7 @@ fn opencode_go_discovery_accepts_reviewed_text_ids_without_inventing_capabilitie
         assert_eq!(model.capabilities, ModelCapabilityFlags::default());
         assert!(model.reasoning_effort_options.is_empty());
     }
-    for id in [
-        "hy4",
-        "gemini-4-argon",
-        "kimi-k3.1-pro",
-        "iceman-contributor-free",
-        "minimax-m3.1-flash",
-        "step-5",
-        "beam-free",
-    ] {
-        assert!(
-            models.iter().any(|model| model.model_ref.model == id),
-            "{id}"
-        );
-    }
 }
-
 #[test]
 fn maps_only_current_tencent_tokenhub_turn_models() {
     let payload: TencentTokenHubModelsResponse = serde_json::from_str(

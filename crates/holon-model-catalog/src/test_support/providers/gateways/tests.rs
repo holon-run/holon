@@ -74,47 +74,7 @@ fn opencode_go_hy4_native_metadata_does_not_certify_translation() {
 }
 
 #[test]
-fn opencode_go_crouton_alpha_free_native_responses_metadata_does_not_certify_translation() {
-    for catalog in [
-        BuiltInModelCatalog::from_legacy_definitions(),
-        BuiltInModelCatalog::new(),
-    ] {
-        let route = ModelRouteRef::parse("opencode-go@responses/crouton-alpha-free").unwrap();
-        assert!(catalog.get_route(&route).is_some());
-        let metadata = catalog.get(&route.model_ref()).unwrap();
-        assert_eq!(metadata.context_window_tokens, Some(1_048_576));
-        assert_eq!(metadata.default_max_output_tokens, None);
-        assert_eq!(metadata.max_output_tokens_upper_limit, Some(270_000));
-        assert_eq!(
-            metadata.reasoning_effort_options,
-            ["minimal", "low", "medium", "high", "xhigh", "max"]
-        );
-        assert!(metadata.capabilities.image_input);
-        assert!(metadata.capabilities.supports_reasoning);
-        for endpoint in ["default", "messages"] {
-            let route = ModelRouteRef::parse(&format!("opencode-go@{endpoint}/crouton-alpha-free"))
-                .unwrap();
-            assert!(catalog.get_route(&route).is_some());
-            let policy = catalog.resolve_route_policy(
-                &route,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &ContextConfig::default(),
-                8_192,
-            );
-            assert_eq!(policy.context_window_tokens, None);
-            assert_eq!(policy.max_output_tokens_upper_limit, None);
-            assert!(!policy.capabilities.supports_reasoning);
-            assert!(!policy.capabilities.image_input);
-            assert!(!policy.agent_turn);
-            assert!(policy.reasoning_effort_options.is_empty());
-        }
-    }
-}
-
-#[test]
-fn opencode_go_longcat_25_is_native_chat_only() {
+fn opencode_go_longcat_25_is_a_regular_discovery_member() {
     for catalog in [
         BuiltInModelCatalog::from_legacy_definitions(),
         BuiltInModelCatalog::new(),
@@ -132,48 +92,27 @@ fn opencode_go_longcat_25_is_native_chat_only() {
             catalog.preferred_route_for_model(&route.model_ref()),
             Some(ModelRouteRef::parse("opencode-go@messages/longcat-2.5").unwrap())
         );
-        let resolve = |route: &ModelRouteRef, discovered: &HashMap<_, _>| {
-            catalog
-                .try_resolve_route_policy(
-                    route,
-                    &HashMap::new(),
-                    discovered,
-                    None,
-                    &ContextConfig::default(),
-                    8_192,
-                )
-                .unwrap()
-        };
-        let chat = resolve(&route, &HashMap::new());
-        assert_eq!(chat.context_window_tokens, Some(1_000_000));
-        assert_eq!(chat.max_output_tokens_upper_limit, Some(262_144));
-        assert!(chat.capabilities.image_input);
-        assert!(chat.capabilities.supports_reasoning);
-
-        let discovered = discovered_by_route([(route.model_ref(), metadata.clone())]);
+        // The retired native-chat-only contract is gone: LongCat 2.5 gets the
+        // same conservative translated routes as every other listing member.
         for endpoint in ["messages", "responses"] {
             let route =
                 ModelRouteRef::parse(&format!("opencode-go@{endpoint}/longcat-2.5")).unwrap();
-            assert!(catalog.get_route(&route).is_none());
-            for discovered in [&HashMap::new(), &discovered] {
-                let policy = resolve(&route, discovered);
-                assert_eq!(policy.context_window_tokens, None);
-                assert_eq!(policy.max_output_tokens_upper_limit, None);
-                assert!(!policy.capabilities.image_input);
-                assert!(!policy.capabilities.supports_reasoning);
-                assert!(policy.reasoning_effort_options.is_empty());
-            }
+            let policy = catalog.get_route(&route).unwrap();
+            assert_eq!(policy.context_window_tokens, Some(None));
+            assert_eq!(policy.max_output_tokens_upper_limit, Some(None));
+            assert_eq!(policy.capabilities.image_input, Some(false));
+            assert_eq!(policy.capabilities.supports_reasoning, Some(false));
         }
     }
 }
 
 #[test]
-fn opencode_go_longcat_25_free_native_chat_does_not_certify_translation() {
+fn opencode_go_qwen4_max_is_admitted_from_the_listing() {
     for catalog in [
         BuiltInModelCatalog::from_legacy_definitions(),
         BuiltInModelCatalog::new(),
     ] {
-        let route = ModelRouteRef::parse("opencode-go@default/longcat-2.5-free").unwrap();
+        let route = ModelRouteRef::parse("opencode-go@messages/qwen4-max").unwrap();
         assert!(catalog.get_route(&route).is_some());
         let metadata = catalog.get(&route.model_ref()).unwrap();
         assert_eq!(metadata.context_window_tokens, Some(1_000_000));
@@ -181,31 +120,61 @@ fn opencode_go_longcat_25_free_native_chat_does_not_certify_translation() {
         assert_eq!(metadata.max_output_tokens_upper_limit, Some(262_144));
         assert!(metadata.capabilities.image_input);
         assert!(metadata.capabilities.supports_reasoning);
-        assert!(metadata.reasoning_effort_options.is_empty());
+        assert_eq!(metadata.reasoning_effort_options, ["low", "high", "xhigh"]);
         assert_eq!(
-            catalog
-                .preferred_route_for_model(&route.model_ref())
-                .unwrap(),
-            ModelRouteRef::parse("opencode-go@messages/longcat-2.5-free").unwrap()
+            catalog.preferred_route_for_model(&route.model_ref()),
+            Some(ModelRouteRef::parse("opencode-go@messages/qwen4-max").unwrap())
         );
-        for endpoint in ["messages", "responses"] {
-            let route =
-                ModelRouteRef::parse(&format!("opencode-go@{endpoint}/longcat-2.5-free")).unwrap();
+        for endpoint in ["default", "responses"] {
+            let route = ModelRouteRef::parse(&format!("opencode-go@{endpoint}/qwen4-max")).unwrap();
             assert!(catalog.get_route(&route).is_some());
-            let policy = catalog.resolve_route_policy(
-                &route,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &ContextConfig::default(),
-                8_192,
+        }
+    }
+}
+
+#[test]
+fn opencode_go_upstream_removals_disappear_from_the_catalog() {
+    for catalog in [
+        BuiltInModelCatalog::from_legacy_definitions(),
+        BuiltInModelCatalog::new(),
+    ] {
+        for id in [
+            "crouton-alpha-free",
+            "longcat-2.5-free",
+            "longcat-2.0",
+            "longcat-2.5-preview-free",
+            "mimo-v2.5",
+            "mimo-v2.5-pro",
+            "minimax-m2.7",
+            "minimax-m2.5",
+            "minimax-m3.1-flash-free",
+            "qwen3.7-max",
+            "qwen3.6-plus",
+            "space-bunny",
+            "step-5-preview-free",
+            "cat-jam-free",
+            "deepseek-v4-flash",
+            "glm-5.1",
+            "kimi-k2.6",
+            "kimi-k2.7-code",
+            "grok-4.6",
+        ] {
+            assert!(
+                catalog
+                    .get(&ModelRef::new(provider_id("opencode-go"), id))
+                    .is_none(),
+                "{id} should be retired"
             );
-            assert_eq!(policy.context_window_tokens, None);
-            assert_eq!(policy.max_output_tokens_upper_limit, None);
-            assert!(!policy.capabilities.supports_reasoning);
-            assert!(!policy.capabilities.image_input);
-            assert!(!policy.agent_turn);
-            assert!(policy.reasoning_effort_options.is_empty());
+            for endpoint in ["default", "messages", "responses"] {
+                assert!(
+                    catalog
+                        .get_route(
+                            &ModelRouteRef::parse(&format!("opencode-go@{endpoint}/{id}")).unwrap()
+                        )
+                        .is_none(),
+                    "{id}@{endpoint} should be retired"
+                );
+            }
         }
     }
 }
@@ -287,11 +256,7 @@ fn opencode_go_native_metadata_preserves_defaults_and_exact_efforts() {
             "responses",
             &["none", "low", "medium", "high", "xhigh", "max"][..],
         ),
-        (
-            "crouton-alpha-free",
-            "responses",
-            &["minimal", "low", "medium", "high", "xhigh", "max"][..],
-        ),
+        ("qwen4-max", "messages", &["low", "high", "xhigh"][..]),
     ] {
         let model = find(id);
         assert_eq!(
@@ -303,12 +268,7 @@ fn opencode_go_native_metadata_preserves_defaults_and_exact_efforts() {
         );
         assert_eq!(model.reasoning_effort_options, expected, "{id}");
     }
-    for id in [
-        "iceman-contributor-free",
-        "minimax-m3",
-        "gemini-4-argon",
-        "minimax-m3.1-flash-free",
-    ] {
+    for id in ["iceman-contributor-free", "minimax-m3", "gemini-4-argon"] {
         assert!(find(id).reasoning_effort_options.is_empty(), "{id}");
     }
 }
@@ -334,6 +294,14 @@ fn opencode_go_gemini_uses_exact_id_without_inventing_capabilities() {
     assert_eq!(model.default_verbosity, None);
     assert_eq!(model.capabilities, ModelCapabilityFlags::default());
     assert!(model.reasoning_effort_options.is_empty());
-    assert!(holon_domain::model_values::OPENCODE_GO_TEXT_MODELS
-        .contains(&("gemini-4-argon", "default")));
+    // Membership is derived from the listing's native API map: Gemini's
+    // generate-content contract is not registered, so it stays a translated
+    // text route without native capabilities.
+    let catalog = BuiltInModelCatalog::from_legacy_definitions();
+    assert!(catalog
+        .get_route(&ModelRouteRef::parse("opencode-go@messages/gemini-4-argon").unwrap())
+        .is_some());
+    assert!(catalog
+        .get_route(&ModelRouteRef::parse("opencode-go@responses/gemini-4-argon").unwrap())
+        .is_some());
 }

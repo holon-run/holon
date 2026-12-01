@@ -1859,8 +1859,6 @@ fn volcengine_retired_subscription_ids_preserve_peers_and_live_aliases() {
             "dashscope@token-plan/kimi-k2.6",
             "dashscope@token-plan/kimi-k2.7-code",
             "tencent-tokenhub@default/kimi-k2.7-code",
-            "opencode-go@default/kimi-k2.6",
-            "opencode-go@default/kimi-k2.7-code",
             "tencent-tokenhub@default/minimax-m3",
             "tencent-tokenhub@messages/minimax-m3",
             "tencent-tokenhub@responses/minimax-m3",
@@ -2016,9 +2014,6 @@ fn qianfan_light_and_xiaomi_flash_use_only_exact_endpoint_contracts() {
                 )
                 .is_none());
         }
-        assert!(catalog
-            .get_route(&ModelRouteRef::parse("opencode-go@messages/qwen4-max").unwrap())
-            .is_none());
     }
 }
 

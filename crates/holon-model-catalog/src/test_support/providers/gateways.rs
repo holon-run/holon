@@ -111,7 +111,6 @@ fn opencode_go_models_dev_entries() -> Vec<BuiltInModelMetadata> {
         ("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000, 128_000, true, Some("messages")),
         ("glm-5.3-flash", "GLM-5.3-Flash", 1_000_000, 131_072, true, None),
         ("glm-5.3", "GLM-5.3", 1_000_000, 131_072, false, None),
-        ("longcat-2.0", "LongCat-2.0", 1_000_000, 131_072, false, None),
         ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 1_000_000, 384_000, true, None),
         ("mimo-v2.6-flash", "MiMo-V2.6-Flash", 1_048_576, 131_072, true, None),
         ("mimo-v2.6-pro", "MiMo-V2.6-Pro", 1_048_576, 131_072, true, None),
@@ -121,14 +120,9 @@ fn opencode_go_models_dev_entries() -> Vec<BuiltInModelMetadata> {
         ("qwen3.8-flash", "Qwen3.8 Flash", 1_000_000, 131_072, true, Some("messages")),
         ("hy4-preview", "Hy4 preview", 1_024_000, 64_000, false, None),
         ("hy3", "Hy3", 256_000, 128_000, false, None),
-        ("space-bunny", "Space Bunny", 1_048_576, 524_288, true, None),
-        ("longcat-2.5-preview-free", "LongCat 2.5 Preview Free", 1_000_000, 131_072, true, None),
-        ("step-5-preview-free", "Step 5 Preview Free", 1_000_000, 65_536, true, None),
-        ("cat-jam-free", "Cat Jam Free", 262_144, 131_072, false, None),
         ("step-5", "Step 5", 1_000_000, 65_536, true, None),
         ("beam-free", "Beam Free", 1_048_576, 131_072, false, None),
         ("minimax-m3.1-flash", "MiniMax M3.1 Flash", 1_000_000, 512_000, true, None),
-        ("minimax-m3.1-flash-free", "MiniMax M3.1 Flash Free", 1_000_000, 512_000, true, None),
     ]
     .into_iter()
     .map(|(id, name, context, output, image_input, endpoint)| {
@@ -155,60 +149,6 @@ pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
             None,
         ),
         opencode_go_model(
-            "deepseek-v4-flash",
-            "DeepSeek V4 Flash",
-            1_000_000,
-            Some(384_000),
-            true,
-            false,
-            None,
-        ),
-        opencode_go_model(
-            "glm-5.1",
-            "GLM-5.1",
-            202_800,
-            Some(131_072),
-            true,
-            false,
-            None,
-        ),
-        opencode_go_model(
-            "kimi-k2.7-code",
-            "Kimi K2.7 Code",
-            262_144,
-            Some(262_144),
-            true,
-            true,
-            None,
-        ),
-        opencode_go_model(
-            "kimi-k2.6",
-            "Kimi K2.6",
-            262_144,
-            Some(262_144),
-            true,
-            true,
-            None,
-        ),
-        opencode_go_model(
-            "mimo-v2.5-pro",
-            "MiMo V2.5 Pro",
-            1_048_576,
-            Some(131_072),
-            true,
-            false,
-            None,
-        ),
-        opencode_go_model(
-            "mimo-v2.5",
-            "MiMo V2.5",
-            1_048_576,
-            Some(131_072),
-            true,
-            true,
-            None,
-        ),
-        opencode_go_model(
             "minimax-m3",
             "MiniMax M3",
             1_000_000,
@@ -218,44 +158,8 @@ pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
             Some("messages"),
         ),
         opencode_go_model(
-            "minimax-m2.7",
-            "MiniMax M2.7",
-            204_800,
-            None,
-            true,
-            false,
-            Some("messages"),
-        ),
-        opencode_go_model(
-            "minimax-m2.5",
-            "MiniMax M2.5",
-            196_608,
-            Some(32_768),
-            true,
-            false,
-            Some("messages"),
-        ),
-        opencode_go_model(
-            "qwen3.7-max",
-            "Qwen3.7 Max",
-            1_000_000,
-            Some(65_536),
-            true,
-            false,
-            Some("messages"),
-        ),
-        opencode_go_model(
             "qwen3.7-plus",
             "Qwen3.7 Plus",
-            1_000_000,
-            Some(65_536),
-            true,
-            true,
-            Some("messages"),
-        ),
-        opencode_go_model(
-            "qwen3.6-plus",
-            "Qwen3.6 Plus",
             1_000_000,
             Some(65_536),
             true,
@@ -362,32 +266,6 @@ pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
         endpoint: None,
     });
     entries.push(BuiltInModelMetadata {
-        description: "OpenCode Go native Responses Crouton Alpha Free; context, output ceiling, vision and effort follow the official Go listing; service output default remains unconfirmed.".into(),
-        default_max_output_tokens: None,
-        ..opencode_go_model(
-            "crouton-alpha-free",
-            "Crouton Alpha Free",
-            1_048_576,
-            Some(270_000),
-            true,
-            true,
-            Some("responses"),
-        )
-    });
-    entries.push(BuiltInModelMetadata {
-        description: "OpenCode Go native Chat LongCat 2.5 Free, available for a limited time; context, output ceiling, vision and reasoning follow the official Go listing; output default and effort controls remain unconfirmed.".into(),
-        default_max_output_tokens: None,
-        ..opencode_go_model(
-            "longcat-2.5-free",
-            "LongCat 2.5 Free",
-            1_000_000,
-            Some(262_144),
-            true,
-            true,
-            None,
-        )
-    });
-    entries.push(BuiltInModelMetadata {
         description: "OpenCode Go native Chat LongCat 2.5; output ceiling, vision and reasoning follow the official Go listing. The service output default and effort controls are unconfirmed.".into(),
         default_max_output_tokens: None,
         ..opencode_go_model(
@@ -398,6 +276,19 @@ pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
             true,
             true,
             None,
+        )
+    });
+    entries.push(BuiltInModelMetadata {
+        description: "OpenCode Go native Messages Qwen4 Max; capacity, vision, and reasoning controls follow the official Go model listing; the service output default remains unconfirmed.".into(),
+        default_max_output_tokens: None,
+        ..opencode_go_model(
+            "qwen4-max",
+            "Qwen4 Max",
+            1_000_000,
+            Some(262_144),
+            true,
+            true,
+            Some("messages"),
         )
     });
     entries.extend(opencode_go_models_dev_entries());
@@ -428,7 +319,7 @@ pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
                 &["minimal", "low", "medium", "high", "xhigh"]
             }
             "gpt-5.6-luna" | "gpt-6-luna" => &["none", "low", "medium", "high", "xhigh", "max"],
-            "crouton-alpha-free" => &["minimal", "low", "medium", "high", "xhigh", "max"],
+            "qwen4-max" => &["low", "high", "xhigh"],
             _ => &[],
         };
         entry.reasoning_effort_options = efforts.iter().map(|effort| (*effort).into()).collect();
