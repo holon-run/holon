@@ -9,6 +9,45 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-02 incremental review
+
+The December 2 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `772fe26ea4013217abdef44bff09958c4358db1a48067d85066ff9825acf70f3`,
+6,617,971 bytes, sampled **December 1, 2026 20:44 UTC**) against main
+`02d44fa32`. The pinned refresh (with `--supplement-path`) reported 9 drafted,
+56 retained, 2 removed, 147 deferred; every drafted candidate was a repeat of
+a December 1 declined entry (3 macaron international variants, 4 openai
+healthcare variants, `stepfun/step-5`, one volcengine internal id), so the
+supplement stays at HEAD unchanged. The 2 removals are the familiar
+MissingUpstream pair (`openai/gpt-realtime-2.1`, `xiaomi/mimo-v2.5-pro-ultraspeed`);
+the OpenAI public model index still lists GPT-Realtime-2.1 and the Xiaomi page
+still lists the mimo variant, so both routes are preserved.
+
+The upstream `alibaba-coding-plan(-cn)` entries dropped `glm-4.7` in this
+window and the official Aliyun [Coding Plan page](https://help.aliyun.com/zh/model-studio/coding-plan)
+(fetched December 1, 20:53 UTC) lists the other six plan models but no
+`glm-4.7` (it also omits `qwen3-max-2026-01-23` and the qwen3-coder ids that
+were previously ruled retained). Under the recorded boundary "absence from the
+official plan list is not retirement evidence for routes already reviewed",
+`dashscope@coding-plan/glm-4.7` is retained.
+
+Volcengine's official plan JSON and plan tables now state a 128000 output
+limit for `kimi-k2.8-preview` uniformly, confirming the 128K value adopted on
+November 29; no further change is needed. Tencent announcement 2602 (verified
+again this cycle) retires only vision/role models off the reviewed chat routes.
+
+The official [Go model listing](https://opencode.ai/inference/go/v1/models)
+held at 35 members with no additions or removals versus December 1. Mistral's
+docs now show a hosted third-party `deepseek-v4.1-flash-1017` (beta) and
+Venice's changelog removes `nemotron-cascade-2-30b` / marks
+`nemotron-3.5-lightning-30b` New, but none of those ids are reviewed routes
+here (evidence via search snapshots; docs.mistral.ai and api.venice.ai were
+network-reset from this host), so no route changes follow. Mistral's
+`codestral-latest` / `mistral-medium-latest` deprecation flags remain
+unconfirmed by any official `-latest` contract line and stay retained.
+
+Result: zero route changes this cycle.
+
 ## 2026-12-01 incremental review
 
 The December 1 Beijing cycle pinned the live `models.dev` payload
