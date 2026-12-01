@@ -5,6 +5,35 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-02
+
+The December 2 Beijing cycle pinned the live `models.dev` payload
+(`772fe26ea4013217abdef44bff09958c4358db1a48067d85066ff9825acf70f3`,
+6,617,971 bytes, sampled **December 1, 2026 20:44 UTC**) against main
+`02d44fa32`. The pinned refresh (with `--supplement-path`) reported 9 drafted,
+56 retained, 2 removed, 147 deferred. Every drafted candidate repeated a
+December 1 declined entry, and both removals are the retained MissingUpstream
+pair (`openai/gpt-realtime-2.1` — still in the public OpenAI model index with
+its own model page; `xiaomi/mimo-v2.5-pro-ultraspeed` — still on the official
+Xiaomi page), so no capacity or route fact changes and the supplement stays at
+HEAD.
+
+Volcengine's official plan JSON and plan tables now uniformly state a
+128000 max output for `kimi-k2.8-preview` (context 1024000 unchanged),
+confirming the value adopted on November 29. The official Aliyun
+Coding Plan page omits `glm-4.7` (and the previously ruled retained
+qwen3-max/qwen3-coder ids); under the recorded boundary that plan-page absence
+is not retirement evidence, `dashscope@coding-plan/glm-4.7` keeps its reviewed
+capacity facts. The Go model listing held at 35 members with no capacity edits.
+Mistral's newly hosted beta `deepseek-v4.1-flash-1017` and Venice's
+nemotron-cascade-2 removal / nemotron-3.5-lightning New flags touch no
+reviewed route (search-snapshot evidence; both vendor domains were
+network-reset from this host), and Mistral's `-latest` deprecation flags
+remain without any official contract line, so all reviewed capacities are
+preserved unchanged.
+
+Result: zero route changes this cycle.
+
 ## Incremental review: 2026-12-01
 
 The December 1 Beijing cycle pinned the live `models.dev` payload
