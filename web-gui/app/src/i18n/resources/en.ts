@@ -679,6 +679,7 @@ const en = {
     conversationError: "Conversation read failed.",
     retry: "Retry",
     pendingInputs: "Pending inputs",
+    systemNotices: "System notices",
     structuredEvent: "Structured event",
     wakeNotification: "Wake notification",
     eventPreview: "Message preview",

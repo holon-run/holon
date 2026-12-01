@@ -11,11 +11,11 @@ use holon_domain::conversation::{
     map_result, message_presentation_class, presentation_class, ActivityItem, ActivityKey,
     Attention, ConversationActivity, ConversationActivityPage, ConversationChange,
     ConversationShadowDiagnostics, ConversationShadowMetadata, ConversationShadowMismatch,
-    ConversationShadowMismatchKind, ConversationSummaryPage, ConversationTurnSummary,
-    CursorBinding, CursorCodec, CursorDecodeError, DetailCoverage, DetailCoverageReason,
-    ExecutionState, HistoryCursor, PendingInput, PendingInputState, PresentationClass,
-    StreamCursor, TerminalOutcome, TurnInputSummary, TurnKey, CONVERSATION_QUERY_VERSION,
-    CONVERSATION_SCHEMA_VERSION,
+    ConversationShadowMismatchKind, ConversationSummaryPage, ConversationSystemNotice,
+    ConversationTurnSummary, CursorBinding, CursorCodec, CursorDecodeError, DetailCoverage,
+    DetailCoverageReason, ExecutionState, HistoryCursor, PendingInput, PendingInputState,
+    PresentationClass, StreamCursor, TerminalOutcome, TurnInputSummary, TurnKey,
+    CONVERSATION_QUERY_VERSION, CONVERSATION_SCHEMA_VERSION,
 };
 use holon_domain::{
     ContinuationTriggerKind, MessageKind, TranscriptEntryKind, TurnRecord, TurnTerminalKind,
@@ -1092,10 +1092,40 @@ pub fn summary_page_in_with_pending_target(
         turns,
         active_turns: active_turn_rows(connection, agent_id)?,
         pending_inputs: pending_input_rows_with_target(connection, agent_id, pending_target)?,
+        system_notices: system_notice_rows(connection, agent_id)?,
         membership_upper_bound,
         next_before,
         has_more,
     })
+}
+
+// Runtime-only ticks do not become conversation notices by default. Allowlist
+// the evidence producer and use the existing (agent, turn, time) index.
+pub fn system_notice_rows(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Vec<ConversationSystemNotice>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT evidence_id, created_at, json_extract(payload_json, '$.origin.subsystem'),
+                substr(json_extract(payload_json, '$.body.text'), 1, 1024)
+           FROM messages
+          WHERE agent_id = ?1 AND turn_id IS NULL AND kind = 'system_tick'
+            AND json_extract(payload_json, '$.origin.kind') = 'system'
+            AND json_extract(payload_json, '$.origin.subsystem') = 'daemon_disk_monitor'
+            AND json_extract(payload_json, '$.body.type') = 'text'
+            AND json_type(payload_json, '$.body.text') = 'text'
+          ORDER BY created_at DESC, evidence_id DESC
+          LIMIT 8",
+    )?;
+    let rows = statement.query_map([agent_id], |row| {
+        Ok(ConversationSystemNotice {
+            message_id: row.get(0)?,
+            created_at: row.get(1)?,
+            subsystem: row.get(2)?,
+            text: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn activities_in(
@@ -2375,6 +2405,7 @@ pub fn locate_source_in(
         turns,
         active_turns: active_turn_rows(tx, agent_id)?,
         pending_inputs: pending_input_rows(tx, agent_id)?,
+        system_notices: system_notice_rows(tx, agent_id)?,
         membership_upper_bound: Some(upper),
         next_before: None,
         has_more: false,

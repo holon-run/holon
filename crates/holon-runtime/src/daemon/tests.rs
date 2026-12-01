@@ -90,8 +90,7 @@ fn test_config() -> AppConfig {
         max_tool_output_tokens: crate::tool::helpers::MAX_TOOL_OUTPUT_TOKENS as u32,
         command_task_output_retention_bytes: 8 * 1024 * 1024,
         command_task_output_quota_bytes: 64 * 1024 * 1024,
-        command_task_min_free_disk_bytes: 512 * 1024 * 1024,
-        command_task_min_free_disk_percent: 5,
+        daemon_disk_monitor: Default::default(),
         disable_provider_fallback: false,
         tui_alternate_screen: crate::config::AltScreenMode::Auto,
         validated_model_overrides: std::collections::HashMap::new(),
@@ -239,6 +238,7 @@ fn effective_config_mismatch_summary_lists_actionable_differences() {
         last_failure: None,
         last_failure_from_previous_run: None,
         runtime_db_protection: None,
+        disk_monitor: None,
         startup: None,
     };
 

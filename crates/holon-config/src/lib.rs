@@ -241,6 +241,102 @@ pub fn parse_anthropic_cache_strategy(raw_value: &str) -> Result<AnthropicCacheS
 pub const DEFAULT_X_SEARCH_MODEL: &str = "grok-4.3";
 pub const DEFAULT_X_SEARCH_TIMEOUT_SECONDS: u64 = 60;
 
+pub const DEFAULT_DAEMON_DISK_MONITOR_ENABLED: bool = true;
+pub const DEFAULT_DAEMON_DISK_MONITOR_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_DAEMON_DISK_WARN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const DEFAULT_DAEMON_DISK_WARN_FREE_PERCENT: u8 = 0;
+
+/// Where an effective daemon disk warning threshold came from. Resolution
+/// picks, per component independently, the first configured value in the
+/// order new key, legacy key, built-in default.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonDiskThresholdSource {
+    NewKey,
+    LegacyKey,
+    #[default]
+    Default,
+}
+
+/// Effective daemon disk monitor configuration after threshold resolution.
+///
+/// Compatibility: the legacy `runtime.command_task_min_free_disk_bytes` /
+/// `runtime.command_task_min_free_disk_percent` keys are only read here; they
+/// no longer affect command output limits.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+pub struct DaemonDiskMonitorConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub warn_free_bytes: u64,
+    pub warn_free_percent: u8,
+    pub warn_free_bytes_source: DaemonDiskThresholdSource,
+    pub warn_free_percent_source: DaemonDiskThresholdSource,
+}
+
+impl Default for DaemonDiskMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_DAEMON_DISK_MONITOR_ENABLED,
+            interval_secs: DEFAULT_DAEMON_DISK_MONITOR_INTERVAL_SECS,
+            warn_free_bytes: DEFAULT_DAEMON_DISK_WARN_FREE_BYTES,
+            warn_free_percent: DEFAULT_DAEMON_DISK_WARN_FREE_PERCENT,
+            warn_free_bytes_source: DaemonDiskThresholdSource::Default,
+            warn_free_percent_source: DaemonDiskThresholdSource::Default,
+        }
+    }
+}
+
+/// Resolve one threshold component: explicit new key, then explicitly
+/// configured legacy key, then the new default. An explicit zero disables
+/// the component and wins over a legacy value.
+fn resolve_daemon_disk_threshold<T: Copy>(
+    new_value: Option<T>,
+    legacy_value: Option<T>,
+    default_value: T,
+) -> (T, DaemonDiskThresholdSource) {
+    match (new_value, legacy_value) {
+        (Some(value), _) => (value, DaemonDiskThresholdSource::NewKey),
+        (None, Some(value)) => (value, DaemonDiskThresholdSource::LegacyKey),
+        (None, None) => (default_value, DaemonDiskThresholdSource::Default),
+    }
+}
+
+#[doc(hidden)]
+pub fn resolve_daemon_disk_monitor_config(
+    stored_config: &HolonConfigFile,
+) -> DaemonDiskMonitorConfig {
+    let runtime = &stored_config.runtime;
+    let (warn_free_bytes, warn_free_bytes_source) = resolve_daemon_disk_threshold(
+        runtime.daemon_disk_warn_free_bytes,
+        runtime.command_task_min_free_disk_bytes,
+        DEFAULT_DAEMON_DISK_WARN_FREE_BYTES,
+    );
+    let (warn_free_percent, warn_free_percent_source) = resolve_daemon_disk_threshold(
+        runtime
+            .daemon_disk_warn_free_percent
+            .map(|value| value.min(100)),
+        runtime
+            .command_task_min_free_disk_percent
+            .map(|value| value.min(100)),
+        DEFAULT_DAEMON_DISK_WARN_FREE_PERCENT,
+    );
+    DaemonDiskMonitorConfig {
+        enabled: runtime
+            .daemon_disk_monitor_enabled
+            .unwrap_or(DEFAULT_DAEMON_DISK_MONITOR_ENABLED),
+        interval_secs: runtime
+            .daemon_disk_monitor_interval_secs
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_DAEMON_DISK_MONITOR_INTERVAL_SECS),
+        warn_free_bytes,
+        warn_free_percent,
+        warn_free_bytes_source,
+        warn_free_percent_source,
+    }
+}
+
 #[doc(hidden)]
 pub fn resolve_runtime_db_retention_policy(
     stored_config: &HolonConfigFile,

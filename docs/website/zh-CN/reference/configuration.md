@@ -669,14 +669,15 @@ DeepSeek、Z.AI 与 BigModel 的独立搜索服务同样支持零配置发现。
 
 ## 命令任务输出安全
 
-为后台命令任务配置磁盘输出上限、执行配额以及文件系统剩余空间水位：
+为后台命令任务配置磁盘输出上限与执行配额。文件系统剩余空间监控已移至
+daemon 磁盘监控（见下文）；旧水位键仅作为该监控的兼容输入继续接受：
 
 | 键 | 类型 | 默认值 | 说明 |
 |-----|------|---------|-------------|
 | `runtime.command_task_output_retention_bytes` | integer bytes | `8388608` (8 MiB) | 单个命令任务在磁盘上保留的最大 stdout/stderr 合并字节数。超出后保留有界的头部和尾部，并插入显式截断标记。最小 4096 字节。 |
 | `runtime.command_task_output_quota_bytes` | integer bytes | `67108864` (64 MiB) | 命令任务 stdout/stderr 累计输出的总字节数硬性执行配额。超出此配额将终止该命令任务以防失控。必须 $\ge$ 保留字节数。 |
-| `runtime.command_task_min_free_disk_bytes` | integer bytes | `536870912` (512 MiB) | 任务产物文件系统所需保留的最小磁盘空闲字节数。低于此限制时任务终止以保护宿主磁盘。 |
-| `runtime.command_task_min_free_disk_percent` | integer (0-100) | `5` | 任务产物文件系统所需保留的最小磁盘空闲百分比（0–100）。 |
+| `runtime.command_task_min_free_disk_bytes` | integer bytes | 未设置 | 旧版磁盘空闲字节水位。仅作为 `runtime.daemon_disk_warn_free_bytes` 的兼容输入接受；不再限制命令输出。 |
+| `runtime.command_task_min_free_disk_percent` | integer (0-100) | 未设置 | 旧版磁盘空闲百分比水位。仅作为 `runtime.daemon_disk_warn_free_percent` 的兼容输入接受；不再限制命令输出。 |
 
 ### 环境变量
 
@@ -686,8 +687,27 @@ DeepSeek、Z.AI 与 BigModel 的独立搜索服务同样支持零配置发现。
 |----------|------|
 | `HOLON_COMMAND_TASK_OUTPUT_RETENTION_BYTES` | 覆盖 `runtime.command_task_output_retention_bytes` |
 | `HOLON_COMMAND_TASK_OUTPUT_QUOTA_BYTES` | 覆盖 `runtime.command_task_output_quota_bytes` |
-| `HOLON_COMMAND_TASK_MIN_FREE_DISK_BYTES` | 覆盖 `runtime.command_task_min_free_disk_bytes` |
-| `HOLON_COMMAND_TASK_MIN_FREE_DISK_PERCENT` | 覆盖 `runtime.command_task_min_free_disk_percent` |
+| `HOLON_COMMAND_TASK_MIN_FREE_DISK_BYTES` | 覆盖 daemon 磁盘监控的旧版兼容输入 `runtime.command_task_min_free_disk_bytes` |
+| `HOLON_COMMAND_TASK_MIN_FREE_DISK_PERCENT` | 覆盖 daemon 磁盘监控的旧版兼容输入 `runtime.command_task_min_free_disk_percent` |
+
+## Daemon 磁盘监控
+
+daemon 独立于命令活动，对承载运行时状态存储与命令输出产物根目录的文件系统
+采样剩余空间，并通过 daemon health/status 以及向默认 agent 的尽力通知报告
+低空间与恢复转换。这些配置支持运行时变更：配置 reload 直接作用于监控，
+无需重启 daemon。
+
+| 键 | 类型 | 默认值 | 说明 |
+|-----|------|---------|-------------|
+| `runtime.daemon_disk_monitor_enabled` | boolean | `true` | 在 daemon 健康循环中采样运行时状态与命令输出文件系统的剩余空间。禁用会停止采样，但不代表已恢复。 |
+| `runtime.daemon_disk_monitor_interval_secs` | positive integer | `60` | daemon 磁盘监控采样周期的间隔秒数。 |
+| `runtime.daemon_disk_warn_free_bytes` | nonnegative integer | `5368709120` (5 GiB) | 以空闲字节数表示的低空间告警阈值。零禁用该分量。显式值优先于旧键 `runtime.command_task_min_free_disk_bytes`。 |
+| `runtime.daemon_disk_warn_free_percent` | integer (0-100) | `0` | 以文件系统总容量百分比表示的低空间告警阈值。零禁用该分量，并优先于旧键 `runtime.command_task_min_free_disk_percent`。 |
+
+每个阈值分量独立解析：显式新键优先，其次是对应显式配置的旧键（配置文件或
+`HOLON_COMMAND_TASK_MIN_FREE_DISK_*` 环境变量），最后是上述默认值。显式零
+会覆盖旧值并禁用该分量。单个文件系统的告警阈值取字节阈值与总容量百分比
+两者中的较大值；两个分量都设为零时仍继续采样，但不再产生低空间告警。
 
 ## Agent 模板远程源
 

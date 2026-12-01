@@ -950,7 +950,7 @@ pub async fn runtime_status(
 /// window (#4713). Answers 200 while the runtime serves, reporting the
 /// structured startup phase instead of refusing connections during startup
 /// recovery. Requires no control token: it exposes only liveness, phase
-/// names, elapsed time, and recovery counters.
+/// names, elapsed time, recovery counters, and path-free disk monitor diagnostics.
 pub async fn health(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<RuntimeHealthResponse>, (StatusCode, Json<Value>)> {
@@ -963,6 +963,7 @@ pub async fn health(
         ok: true,
         healthy: runtime_service.healthy(),
         startup,
+        disk_monitor: runtime_service.disk_monitor_status(),
     }))
 }
 

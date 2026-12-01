@@ -363,8 +363,6 @@ impl ConfigSnapshot {
             command_task_output_policy: crate::types::CommandTaskOutputPolicy {
                 retention_bytes: config.command_task_output_retention_bytes,
                 execution_quota_bytes: config.command_task_output_quota_bytes,
-                min_free_disk_bytes: config.command_task_min_free_disk_bytes,
-                min_free_disk_percent: config.command_task_min_free_disk_percent,
             },
             web_config: config.web_config.clone(),
             x_search_config: crate::config::XSearchRuntimeConfig::from_app_config(config)?,
@@ -738,8 +736,6 @@ impl RuntimeHandle {
             .map(|reconfig| crate::types::CommandTaskOutputPolicy {
                 retention_bytes: reconfig.config.command_task_output_retention_bytes,
                 execution_quota_bytes: reconfig.config.command_task_output_quota_bytes,
-                min_free_disk_bytes: reconfig.config.command_task_min_free_disk_bytes,
-                min_free_disk_percent: reconfig.config.command_task_min_free_disk_percent,
             })
             .unwrap_or_default();
         let config_snapshot = Arc::new(ConfigSnapshot {

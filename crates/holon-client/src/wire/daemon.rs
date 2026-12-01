@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use holon_config::web_config::WebProviderCapabilityMetadata;
+pub use holon_config::DaemonDiskThresholdSource;
 use holon_domain::RuntimeFailureSummary;
 use holon_storage::RuntimeDbProtectionStatus;
 use schemars::JsonSchema;
@@ -88,6 +89,54 @@ pub struct RuntimeHealthResponse {
     pub ok: bool,
     pub healthy: bool,
     pub startup: RuntimeStartupProgress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_monitor: Option<DaemonDiskMonitorStatus>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonDiskStorageRole {
+    RuntimeState,
+    CommandOutput,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonDiskPressure {
+    Unknown,
+    Healthy,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonDiskSampleResult {
+    Ok,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonDiskFilesystemStatus {
+    pub roles: Vec<DaemonDiskStorageRole>,
+    pub sampled_at: DateTime<Utc>,
+    pub result: DaemonDiskSampleResult,
+    /// Measurements and pressure are from the last successful sample;
+    /// when result is `failed` they are stale, not a new measurement.
+    pub available_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub threshold_bytes: Option<u64>,
+    pub pressure: DaemonDiskPressure,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonDiskMonitorStatus {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub warn_free_bytes: u64,
+    pub warn_free_bytes_source: DaemonDiskThresholdSource,
+    pub warn_free_percent: u8,
+    pub warn_free_percent_source: DaemonDiskThresholdSource,
+    pub filesystems: Vec<DaemonDiskFilesystemStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,6 +175,8 @@ pub struct RuntimeStatusResponse {
     /// still starting. Absent on surfaces without a startup tracker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<RuntimeStartupProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_monitor: Option<DaemonDiskMonitorStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -680,6 +680,7 @@ const zh: Record<string, any> = {
     conversationError: "会话读取失败。",
     retry: "重试",
     pendingInputs: "待处理输入",
+    systemNotices: "系统告警",
     structuredEvent: "结构化事件",
     wakeNotification: "唤醒通知",
     eventPreview: "消息预览",

@@ -109,9 +109,20 @@ pub struct ConversationSummaryPage {
     pub turns: Vec<ConversationTurnSummary>,
     pub active_turns: Vec<ConversationTurnSummary>,
     pub pending_inputs: Vec<PendingInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_notices: Vec<ConversationSystemNotice>,
     pub membership_upper_bound: Option<TurnKey>,
     pub next_before: Option<TurnKey>,
     pub has_more: bool,
+}
+
+/// Display-only evidence from a system subsystem, not an input or a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConversationSystemNotice {
+    pub message_id: String,
+    pub created_at: String,
+    pub subsystem: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

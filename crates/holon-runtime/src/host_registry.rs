@@ -41,6 +41,7 @@ impl Drop for WorkspaceCleanupLeaseGuard {
 
 struct RuntimeRegistryInner {
     config: ArcSwap<RegistryConfigSnapshot>,
+    disk_monitor_config: tokio::sync::watch::Sender<crate::config::DaemonDiskMonitorConfig>,
     host_storage: AppStorage,
     agent_identities: StdRwLock<HashMap<String, AgentIdentityRecord>>,
     workspace_cleanup_leases: StdMutex<HashSet<String>>,
@@ -88,6 +89,7 @@ impl RuntimeRegistry {
             .collect();
         Ok(Self {
             inner: Arc::new(RuntimeRegistryInner {
+                disk_monitor_config: tokio::sync::watch::channel(config.daemon_disk_monitor).0,
                 config: ArcSwap::from_pointee(RegistryConfigSnapshot::new(config)),
                 host_storage,
                 agent_identities: StdRwLock::new(agent_identities),
@@ -105,9 +107,21 @@ impl RuntimeRegistry {
     }
 
     pub(crate) fn replace_config(&self, config: AppConfig) {
+        let disk_monitor_config = config.daemon_disk_monitor;
         self.inner
             .config
             .store(Arc::new(RegistryConfigSnapshot::new(config)));
+        self.inner.disk_monitor_config.send_if_modified(|current| {
+            let modified = *current != disk_monitor_config;
+            *current = disk_monitor_config;
+            modified
+        });
+    }
+
+    pub(crate) fn subscribe_disk_monitor_config(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::config::DaemonDiskMonitorConfig> {
+        self.inner.disk_monitor_config.subscribe()
     }
 
     /// Host-scoped storage backing shared, non-agent-scoped indexes.

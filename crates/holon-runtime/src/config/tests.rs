@@ -222,11 +222,12 @@ use crate::config::{
     load_persisted_config_at, persisted_config_path, provider_registry_for_tests,
     save_persisted_config_at, set_config_key, set_credential_profile_at, unset_config_key,
     AppConfig, ControlAuthMode, ControlTransportKind, CredentialKind, CredentialSource,
-    CredentialStoreFile, HolonConfigFile, ModelConfigFile, ModelRouteCapability, ModelRouteRef,
-    ModelsConfigFile, ProviderAuthConfig, ProviderConfigFile, ProviderEndpointConfigFile,
-    ProviderEndpointId, ProviderId, ProviderPlanConfigFile, ProviderRuntimeConfig,
-    ProviderTransportKind, RuntimeModelCatalog, XSearchRuntimeConfig, DEFAULT_LOCAL_AGENT_ID,
-    DEFAULT_X_SEARCH_MODEL, OPENAI_CODEX_CREDENTIAL_PROFILE,
+    CredentialStoreFile, DaemonDiskMonitorConfig, DaemonDiskThresholdSource, HolonConfigFile,
+    ModelConfigFile, ModelRouteCapability, ModelRouteRef, ModelsConfigFile, ProviderAuthConfig,
+    ProviderConfigFile, ProviderEndpointConfigFile, ProviderEndpointId, ProviderId,
+    ProviderPlanConfigFile, ProviderRuntimeConfig, ProviderTransportKind, RuntimeModelCatalog,
+    XSearchRuntimeConfig, DEFAULT_LOCAL_AGENT_ID, DEFAULT_X_SEARCH_MODEL,
+    OPENAI_CODEX_CREDENTIAL_PROFILE,
 };
 
 struct EnvVarSnapshot {
@@ -364,8 +365,7 @@ fn test_app_config(default_model: &str, fallback_models: &[&str]) -> TestAppConf
         max_tool_output_tokens: crate::tool::helpers::MAX_TOOL_OUTPUT_TOKENS as u32,
         command_task_output_retention_bytes: 8 * 1024 * 1024,
         command_task_output_quota_bytes: 64 * 1024 * 1024,
-        command_task_min_free_disk_bytes: 512 * 1024 * 1024,
-        command_task_min_free_disk_percent: 5,
+        daemon_disk_monitor: Default::default(),
         disable_provider_fallback: false,
         tui_alternate_screen: crate::config::AltScreenMode::Auto,
         validated_model_overrides: HashMap::new(),
@@ -463,6 +463,103 @@ fn app_config_honors_explicit_default_agent_env() {
     let config = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
 
     assert_eq!(config.default_agent_id, "release-bot");
+}
+
+#[test]
+fn app_config_daemon_disk_monitor_defaults_and_legacy_env_precedence() {
+    let dir = tempdir().unwrap();
+    let mut env = EnvVarGuard::unset_many(&[
+        "HOLON_COMMAND_TASK_MIN_FREE_DISK_BYTES",
+        "HOLON_COMMAND_TASK_MIN_FREE_DISK_PERCENT",
+    ]);
+    env.set_var("HOLON_MODEL", "openai@default/gpt-5.4");
+    save_persisted_config_at(
+        &persisted_config_path(dir.path()),
+        &HolonConfigFile::default(),
+    )
+    .unwrap();
+
+    let config = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
+    assert_eq!(
+        config.daemon_disk_monitor,
+        DaemonDiskMonitorConfig::default()
+    );
+
+    // Legacy env waterlines feed the monitor when no explicit key is set.
+    env.set_var("HOLON_COMMAND_TASK_MIN_FREE_DISK_BYTES", "1048576");
+    env.set_var("HOLON_COMMAND_TASK_MIN_FREE_DISK_PERCENT", "3");
+    let config = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
+    assert_eq!(config.daemon_disk_monitor.warn_free_bytes, 1_048_576);
+    assert_eq!(
+        config.daemon_disk_monitor.warn_free_bytes_source,
+        DaemonDiskThresholdSource::LegacyKey
+    );
+    assert_eq!(config.daemon_disk_monitor.warn_free_percent, 3);
+    assert_eq!(
+        config.daemon_disk_monitor.warn_free_percent_source,
+        DaemonDiskThresholdSource::LegacyKey
+    );
+
+    // An explicit new key (including zero) wins over the legacy env value.
+    let mut stored = HolonConfigFile::default();
+    set_config_key(&mut stored, "runtime.daemon_disk_warn_free_bytes", "0").unwrap();
+    save_persisted_config_at(&persisted_config_path(dir.path()), &stored).unwrap();
+    let config = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
+    assert_eq!(config.daemon_disk_monitor.warn_free_bytes, 0);
+    assert_eq!(
+        config.daemon_disk_monitor.warn_free_bytes_source,
+        DaemonDiskThresholdSource::NewKey
+    );
+    assert_eq!(config.daemon_disk_monitor.warn_free_percent, 3);
+    assert_eq!(
+        config.daemon_disk_monitor.warn_free_percent_source,
+        DaemonDiskThresholdSource::LegacyKey
+    );
+}
+
+#[test]
+fn app_config_daemon_disk_monitor_reloads_from_persisted_config() {
+    let dir = tempdir().unwrap();
+    let mut env = EnvVarGuard::unset_many(&[
+        "HOLON_COMMAND_TASK_MIN_FREE_DISK_BYTES",
+        "HOLON_COMMAND_TASK_MIN_FREE_DISK_PERCENT",
+    ]);
+    env.set_var("HOLON_MODEL", "openai@default/gpt-5.4");
+    let path = persisted_config_path(dir.path());
+    let mut stored = HolonConfigFile::default();
+    set_config_key(&mut stored, "runtime.daemon_disk_monitor_enabled", "false").unwrap();
+    set_config_key(
+        &mut stored,
+        "runtime.daemon_disk_monitor_interval_secs",
+        "30",
+    )
+    .unwrap();
+    set_config_key(&mut stored, "runtime.daemon_disk_warn_free_bytes", "2048").unwrap();
+    save_persisted_config_at(&path, &stored).unwrap();
+
+    let initial = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
+    assert!(!initial.daemon_disk_monitor.enabled);
+    assert_eq!(initial.daemon_disk_monitor.interval_secs, 30);
+    assert_eq!(initial.daemon_disk_monitor.warn_free_bytes, 2048);
+
+    set_config_key(&mut stored, "runtime.daemon_disk_monitor_enabled", "true").unwrap();
+    set_config_key(&mut stored, "runtime.daemon_disk_warn_free_bytes", "4096").unwrap();
+    set_config_key(&mut stored, "runtime.daemon_disk_warn_free_percent", "7").unwrap();
+    save_persisted_config_at(&path, &stored).unwrap();
+
+    let reloaded = initial.reload_runtime_config().unwrap();
+    assert!(reloaded.daemon_disk_monitor.enabled);
+    assert_eq!(reloaded.daemon_disk_monitor.interval_secs, 30);
+    assert_eq!(reloaded.daemon_disk_monitor.warn_free_bytes, 4096);
+    assert_eq!(
+        reloaded.daemon_disk_monitor.warn_free_bytes_source,
+        DaemonDiskThresholdSource::NewKey
+    );
+    assert_eq!(reloaded.daemon_disk_monitor.warn_free_percent, 7);
+    assert_eq!(
+        reloaded.daemon_disk_monitor.warn_free_percent_source,
+        DaemonDiskThresholdSource::NewKey
+    );
 }
 
 #[test]

@@ -1030,15 +1030,186 @@ fn set_get_and_unset_round_trip_command_task_output_safety_policy() {
         json!(100)
     );
 
+    set_config_key(&mut config, "runtime.daemon_disk_monitor_enabled", "false").unwrap();
+    set_config_key(
+        &mut config,
+        "runtime.daemon_disk_monitor_interval_secs",
+        "120",
+    )
+    .unwrap();
+    set_config_key(&mut config, "runtime.daemon_disk_warn_free_bytes", "0").unwrap();
+    set_config_key(&mut config, "runtime.daemon_disk_warn_free_percent", "150").unwrap();
+    assert_eq!(
+        get_config_key(&config, "runtime.daemon_disk_monitor_enabled").unwrap(),
+        json!(false)
+    );
+    assert_eq!(
+        get_config_key(&config, "runtime.daemon_disk_monitor_interval_secs").unwrap(),
+        json!(120)
+    );
+    assert_eq!(
+        get_config_key(&config, "runtime.daemon_disk_warn_free_bytes").unwrap(),
+        json!(0)
+    );
+    assert_eq!(
+        get_config_key(&config, "runtime.daemon_disk_warn_free_percent").unwrap(),
+        json!(100)
+    );
+    assert!(set_config_key(
+        &mut config,
+        "runtime.daemon_disk_monitor_interval_secs",
+        "0"
+    )
+    .is_err());
+    assert!(set_config_key(&mut config, "runtime.daemon_disk_warn_free_bytes", "-1").is_err());
+    assert!(set_config_key(&mut config, "runtime.daemon_disk_monitor_enabled", "maybe").is_err());
+
     for key in [
         "runtime.command_task_output_retention_bytes",
         "runtime.command_task_output_quota_bytes",
         "runtime.command_task_min_free_disk_bytes",
         "runtime.command_task_min_free_disk_percent",
+        "runtime.daemon_disk_monitor_enabled",
+        "runtime.daemon_disk_monitor_interval_secs",
+        "runtime.daemon_disk_warn_free_bytes",
+        "runtime.daemon_disk_warn_free_percent",
     ] {
         unset_config_key(&mut config, key).unwrap();
         assert_eq!(get_config_key(&config, key).unwrap(), Value::Null);
     }
+}
+
+#[test]
+fn daemon_disk_monitor_defaults_without_any_configuration() {
+    let config = HolonConfigFile::default();
+    let resolved = resolve_daemon_disk_monitor_config(&config);
+    assert_eq!(
+        resolved,
+        DaemonDiskMonitorConfig {
+            enabled: true,
+            interval_secs: 60,
+            warn_free_bytes: 5 * 1024 * 1024 * 1024,
+            warn_free_percent: 0,
+            warn_free_bytes_source: DaemonDiskThresholdSource::Default,
+            warn_free_percent_source: DaemonDiskThresholdSource::Default,
+        }
+    );
+    assert_eq!(resolved, DaemonDiskMonitorConfig::default());
+}
+
+#[test]
+fn daemon_disk_monitor_prefers_new_keys_over_legacy_keys() {
+    let mut config = HolonConfigFile::default();
+    config.runtime.command_task_min_free_disk_bytes = Some(512 * 1024 * 1024);
+    config.runtime.command_task_min_free_disk_percent = Some(5);
+    config.runtime.daemon_disk_warn_free_bytes = Some(2 * 1024 * 1024 * 1024);
+    config.runtime.daemon_disk_warn_free_percent = Some(7);
+
+    let resolved = resolve_daemon_disk_monitor_config(&config);
+    assert_eq!(resolved.warn_free_bytes, 2 * 1024 * 1024 * 1024);
+    assert_eq!(
+        resolved.warn_free_bytes_source,
+        DaemonDiskThresholdSource::NewKey
+    );
+    assert_eq!(resolved.warn_free_percent, 7);
+    assert_eq!(
+        resolved.warn_free_percent_source,
+        DaemonDiskThresholdSource::NewKey
+    );
+}
+
+#[test]
+fn daemon_disk_monitor_uses_legacy_keys_when_new_keys_are_unset() {
+    let mut config = HolonConfigFile::default();
+    config.runtime.command_task_min_free_disk_bytes = Some(1024 * 1024);
+    config.runtime.command_task_min_free_disk_percent = Some(3);
+
+    let resolved = resolve_daemon_disk_monitor_config(&config);
+    assert_eq!(resolved.warn_free_bytes, 1024 * 1024);
+    assert_eq!(
+        resolved.warn_free_bytes_source,
+        DaemonDiskThresholdSource::LegacyKey
+    );
+    assert_eq!(resolved.warn_free_percent, 3);
+    assert_eq!(
+        resolved.warn_free_percent_source,
+        DaemonDiskThresholdSource::LegacyKey
+    );
+}
+
+#[test]
+fn daemon_disk_monitor_explicit_zero_overrides_legacy_thresholds() {
+    let mut config = HolonConfigFile::default();
+    config.runtime.command_task_min_free_disk_bytes = Some(512 * 1024 * 1024);
+    config.runtime.command_task_min_free_disk_percent = Some(5);
+    config.runtime.daemon_disk_warn_free_bytes = Some(0);
+    config.runtime.daemon_disk_warn_free_percent = Some(0);
+
+    let resolved = resolve_daemon_disk_monitor_config(&config);
+    assert_eq!(resolved.warn_free_bytes, 0);
+    assert_eq!(
+        resolved.warn_free_bytes_source,
+        DaemonDiskThresholdSource::NewKey
+    );
+    assert_eq!(resolved.warn_free_percent, 0);
+    assert_eq!(
+        resolved.warn_free_percent_source,
+        DaemonDiskThresholdSource::NewKey
+    );
+}
+
+#[test]
+fn daemon_disk_monitor_resolves_each_component_independently() {
+    let mut config = HolonConfigFile::default();
+    config.runtime.command_task_min_free_disk_percent = Some(4);
+    config.runtime.daemon_disk_warn_free_bytes = Some(1024);
+    config.runtime.daemon_disk_monitor_enabled = Some(false);
+    config.runtime.daemon_disk_monitor_interval_secs = Some(30);
+
+    let resolved = resolve_daemon_disk_monitor_config(&config);
+    assert!(!resolved.enabled);
+    assert_eq!(resolved.interval_secs, 30);
+    assert_eq!(resolved.warn_free_bytes, 1024);
+    assert_eq!(
+        resolved.warn_free_bytes_source,
+        DaemonDiskThresholdSource::NewKey
+    );
+    assert_eq!(resolved.warn_free_percent, 4);
+    assert_eq!(
+        resolved.warn_free_percent_source,
+        DaemonDiskThresholdSource::LegacyKey
+    );
+}
+
+#[test]
+fn daemon_disk_monitor_interval_zero_falls_back_to_default() {
+    let mut config = HolonConfigFile::default();
+    config.runtime.daemon_disk_monitor_interval_secs = Some(0);
+    let resolved = resolve_daemon_disk_monitor_config(&config);
+    assert_eq!(
+        resolved.interval_secs,
+        DEFAULT_DAEMON_DISK_MONITOR_INTERVAL_SECS
+    );
+}
+
+#[test]
+fn daemon_disk_monitor_percent_above_100_is_clamped() {
+    let mut config = HolonConfigFile::default();
+    config.runtime.daemon_disk_warn_free_percent = Some(150);
+    config.runtime.command_task_min_free_disk_percent = Some(120);
+    let resolved = resolve_daemon_disk_monitor_config(&config);
+    assert_eq!(resolved.warn_free_percent, 100);
+    assert_eq!(
+        resolved.warn_free_percent_source,
+        DaemonDiskThresholdSource::NewKey
+    );
+    config.runtime.daemon_disk_warn_free_percent = None;
+    let resolved = resolve_daemon_disk_monitor_config(&config);
+    assert_eq!(resolved.warn_free_percent, 100);
+    assert_eq!(
+        resolved.warn_free_percent_source,
+        DaemonDiskThresholdSource::LegacyKey
+    );
 }
 
 #[test]
@@ -2472,6 +2643,10 @@ fn schema_contains_expected_keys() {
     assert!(keys.contains(&"runtime.command_task_output_quota_bytes"));
     assert!(keys.contains(&"runtime.command_task_min_free_disk_bytes"));
     assert!(keys.contains(&"runtime.command_task_min_free_disk_percent"));
+    assert!(keys.contains(&"runtime.daemon_disk_monitor_enabled"));
+    assert!(keys.contains(&"runtime.daemon_disk_monitor_interval_secs"));
+    assert!(keys.contains(&"runtime.daemon_disk_warn_free_bytes"));
+    assert!(keys.contains(&"runtime.daemon_disk_warn_free_percent"));
     assert!(keys.contains(&"runtime.disable_provider_fallback"));
     assert!(!keys.contains(&"runtime.scheduler"));
     assert!(keys.contains(&"tui.alternate_screen"));
