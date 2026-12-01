@@ -1,5 +1,6 @@
 #!/bin/sh
 # Holon CLI installer.
+# Temporary comment for the installer CI path-filter check.
 #
 # Install the latest stable holon CLI release:
 #
