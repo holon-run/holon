@@ -2131,6 +2131,7 @@ describe("per-endpoint timeout classes", () => {
         { name: "search", abortedAtMs: 15_000, start: (client) => client.search("hello") },
         { name: "credential PUT", abortedAtMs: 30_000, start: (client) => client.setCredential("openai:default", "api_key", "secret") },
         { name: "credential DELETE", abortedAtMs: 30_000, start: (client) => client.deleteCredential("openai:default") },
+        { name: "model refresh", abortedAtMs: 120_000, start: (client) => client.refreshModels() },
       ];
       for (const testCase of cases) {
         const captured: { signal?: AbortSignal } = {};
