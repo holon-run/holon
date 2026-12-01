@@ -77,7 +77,7 @@ pub fn callback_base_url_is_loopback(base_url: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 mod loopback_tests {
     #[test]
     fn detects_loopback_callback_hosts_only() {
