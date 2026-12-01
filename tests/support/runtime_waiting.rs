@@ -194,6 +194,17 @@ impl AgentProvider for WaitForDispatchProvider {
             request.tools.iter().any(|tool| tool.name == "WaitFor"),
             "WaitFor must be exposed to the provider tool surface"
         );
+        for text in std::iter::once(request.prompt_frame.system_prompt.as_str()).chain(
+            request
+                .prompt_frame
+                .system_blocks
+                .iter()
+                .chain(&request.prompt_frame.context_blocks)
+                .map(|block| block.text.as_str()),
+        ) {
+            assert!(!text.contains("Default external ingress:"));
+            assert!(!text.contains("/api/callbacks/"));
+        }
 
         let mut blocks = Vec::new();
         if let Some(text) = self.assistant_text {
@@ -415,6 +426,8 @@ pub async fn tool_only_wait_for_persists_turn_without_result_brief() -> Result<(
     let provider = Arc::new(WaitForDispatchProvider::new(None));
     let host = RuntimeHost::new_with_provider(test_config(), provider.clone())?;
     let runtime = host.default_runtime().await?;
+    let triggers = runtime.runtime_db().external_triggers();
+    assert!(triggers.latest_for_agent("default")?.is_empty());
     let message = runtime
         .enqueue(admitted_operator_prompt("default", "wait for the checks"))
         .await?;
@@ -434,6 +447,12 @@ pub async fn tool_only_wait_for_persists_turn_without_result_brief() -> Result<(
         .active_wait_conditions_for_agent("default")?;
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0].kind, WaitConditionKind::External);
+    assert!(matches!(
+        waits[0].wake_sources.as_slice(),
+        [holon::types::WakeSource::ExternalIngress {
+            external_trigger_id: None
+        }]
+    ));
     assert_eq!(waits[0].waiting_for, "waiting for PR checks");
     assert_eq!(
         waits[0].subject_ref.as_deref(),
@@ -463,6 +482,11 @@ pub async fn tool_only_wait_for_persists_turn_without_result_brief() -> Result<(
             || event.data["related_message_id"].as_str() != Some(message.id.as_str())
     }));
 
+    assert!(triggers.latest_for_agent("default")?.is_empty());
+    runtime
+        .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
+        .await?;
+    assert_eq!(triggers.latest_for_agent("default")?.len(), 1);
     Ok(())
 }
 

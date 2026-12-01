@@ -245,17 +245,6 @@ fn test_wait_for_and_timer_sections_preserve_ownership_and_wake_invariants() {
 }
 
 #[test]
-fn test_external_trigger_section_prefers_canonical_names() {
-    let sections = tool_sections(&[spec("CreateExternalTrigger")]);
-    let section = sections
-        .iter()
-        .find(|s| s.name == "tool_external_trigger")
-        .expect("external trigger section");
-    assert!(section.content.contains("CreateExternalTrigger"));
-    assert!(section.content.contains("CancelExternalTrigger"));
-}
-
-#[test]
 fn test_apply_patch_surface_exclusivity_between_json_and_codex_dsl() {
     let json_sections = tool_sections(&[spec("ApplyPatch")]);
     assert!(

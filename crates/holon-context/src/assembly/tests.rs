@@ -73,7 +73,6 @@ impl Fixture {
             episodes: &[],
             work_queue: &self.work_queue,
             current_work_item: self.work_queue.current.as_ref(),
-            default_ingress: None,
             active_task_count: 0,
             active_tasks: &[],
             plan_observations: &self.plans,
@@ -84,7 +83,6 @@ impl Fixture {
             render_pending_task_results: &|| None,
             operator_inputs: &|_| CapturedRecords::empty(),
             command_preview: |_| panic!("unexpected command preview"),
-            callback_url: |_, _, _| panic!("unexpected callback URL"),
             current_work_scheduling: |item, _| WorkItemSchedulingProjection {
                 work_item: item.clone(),
                 scheduling_state: WorkItemSchedulingState::Runnable,

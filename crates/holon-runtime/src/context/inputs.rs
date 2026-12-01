@@ -239,7 +239,6 @@ pub(crate) trait ContextInputs {
     fn active_waits(&self, agent_id: &str) -> Result<Vec<WaitConditionRecord>>;
     fn work_queue(&self) -> Result<WorkQueueReadModel>;
     fn work_item(&self, id: &str) -> Result<Option<WorkItemRecord>>;
-    fn external_triggers(&self) -> Result<Vec<ExternalTriggerRecord>>;
     /// Existing active_for_agent ordering, unbounded so count and display share a view.
     fn active_tasks(&self, agent_id: &str) -> Result<Vec<TaskRecord>>;
     fn completion_delivery_summaries<'a>(
@@ -390,9 +389,6 @@ impl ContextInputs for AppStorage {
     fn work_item(&self, id: &str) -> Result<Option<WorkItemRecord>> {
         self.latest_work_item(id)
     }
-    fn external_triggers(&self) -> Result<Vec<ExternalTriggerRecord>> {
-        self.latest_external_triggers()
-    }
     fn active_tasks(&self, agent_id: &str) -> Result<Vec<TaskRecord>> {
         self.latest_active_task_records_for_agent(agent_id, usize::MAX)
     }
@@ -498,9 +494,6 @@ impl ContextInputs for ContextDurableRead<'_> {
     }
     fn work_item(&self, id: &str) -> Result<Option<WorkItemRecord>> {
         ContextDurableRead::work_item(self, id)
-    }
-    fn external_triggers(&self) -> Result<Vec<ExternalTriggerRecord>> {
-        ContextDurableRead::external_triggers(self)
     }
     fn active_tasks(&self, agent_id: &str) -> Result<Vec<TaskRecord>> {
         ContextDurableRead::active_tasks(self, agent_id)
@@ -1183,10 +1176,6 @@ impl ContextInputs for ResidentContextInputs<'_> {
     }
     fn work_item(&self, id: &str) -> Result<Option<WorkItemRecord>> {
         work::work_item(self.work, id)
-    }
-    fn external_triggers(&self) -> Result<Vec<ExternalTriggerRecord>> {
-        // Frozen by the explicit D6 adapter and revalidated in this read view.
-        Ok(self.triggers.to_vec())
     }
     fn active_tasks(&self, agent_id: &str) -> Result<Vec<TaskRecord>> {
         self.resident_active_tasks(agent_id)

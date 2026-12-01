@@ -32,8 +32,8 @@ use anyhow::Result;
 
 use crate::{
     context::{
-        build_context_from_snapshot, build_context_with_default_external_ingress,
-        reproject_recent_turns, reproject_work_item_scoped_with_limit, BuiltContext, ContextConfig,
+        build_context, build_context_from_snapshot, reproject_recent_turns,
+        reproject_work_item_scoped_with_limit, BuiltContext, ContextConfig,
         ContextHistoryPreparation, ContextPlanEvidence, ContextSnapshot, RecentTurnsReprojection,
         WorkItemScopedReprojection,
     },
@@ -46,8 +46,8 @@ use crate::{
     system::{execution_policy_summary_lines, ExecutionSnapshot},
     tool::{ApplyPatchSurface, ToolSpec},
     types::{
-        AgentIdentityView, AgentState, ContinuationResolution, ExternalTriggerRecord,
-        LoadedAgentMemory, LoadedAgentsMd, MessageEnvelope, SkillsRuntimeView,
+        AgentIdentityView, AgentState, ContinuationResolution, LoadedAgentMemory, LoadedAgentsMd,
+        MessageEnvelope, SkillsRuntimeView,
     },
 };
 
@@ -630,41 +630,7 @@ pub fn build_effective_prompt(
     available_tools: &[ToolSpec],
     continuation: Option<&ContinuationResolution>,
 ) -> Result<EffectivePrompt> {
-    build_effective_prompt_with_default_external_ingress(
-        storage,
-        session,
-        execution,
-        current_message,
-        config,
-        workspace_root,
-        agent_home,
-        identity,
-        loaded_agents_md,
-        loaded_agent_memory,
-        skills,
-        available_tools,
-        continuation,
-        None,
-    )
-}
-
-pub fn build_effective_prompt_with_default_external_ingress(
-    storage: &AppStorage,
-    session: &AgentState,
-    execution: &ExecutionSnapshot,
-    current_message: &MessageEnvelope,
-    config: &ContextConfig,
-    workspace_root: &Path,
-    agent_home: &Path,
-    identity: &AgentIdentityView,
-    loaded_agents_md: LoadedAgentsMd,
-    loaded_agent_memory: LoadedAgentMemory,
-    skills: &SkillsRuntimeView,
-    available_tools: &[ToolSpec],
-    continuation: Option<&ContinuationResolution>,
-    default_external_ingress: Option<&ExternalTriggerRecord>,
-) -> Result<EffectivePrompt> {
-    build_effective_prompt_with_tool_prompt_context_and_default_external_ingress(
+    build_effective_prompt_with_tool_prompt_context(
         storage,
         session,
         execution,
@@ -679,7 +645,6 @@ pub fn build_effective_prompt_with_default_external_ingress(
         available_tools,
         ToolPromptContext::default(),
         continuation,
-        default_external_ingress,
     )
 }
 
@@ -699,43 +664,7 @@ pub fn build_effective_prompt_with_apply_patch_surface(
     apply_patch_surface: ApplyPatchSurface,
     continuation: Option<&ContinuationResolution>,
 ) -> Result<EffectivePrompt> {
-    build_effective_prompt_with_apply_patch_surface_and_default_external_ingress(
-        storage,
-        session,
-        execution,
-        current_message,
-        config,
-        workspace_root,
-        agent_home,
-        identity,
-        loaded_agents_md,
-        loaded_agent_memory,
-        skills,
-        available_tools,
-        apply_patch_surface,
-        continuation,
-        None,
-    )
-}
-
-pub fn build_effective_prompt_with_apply_patch_surface_and_default_external_ingress(
-    storage: &AppStorage,
-    session: &AgentState,
-    execution: &ExecutionSnapshot,
-    current_message: &MessageEnvelope,
-    config: &ContextConfig,
-    workspace_root: &Path,
-    agent_home: &Path,
-    identity: &AgentIdentityView,
-    loaded_agents_md: LoadedAgentsMd,
-    loaded_agent_memory: LoadedAgentMemory,
-    skills: &SkillsRuntimeView,
-    available_tools: &[ToolSpec],
-    apply_patch_surface: ApplyPatchSurface,
-    continuation: Option<&ContinuationResolution>,
-    default_external_ingress: Option<&ExternalTriggerRecord>,
-) -> Result<EffectivePrompt> {
-    build_effective_prompt_with_tool_prompt_context_and_default_external_ingress(
+    build_effective_prompt_with_tool_prompt_context(
         storage,
         session,
         execution,
@@ -752,11 +681,10 @@ pub fn build_effective_prompt_with_apply_patch_surface_and_default_external_ingr
             apply_patch_surface: Some(apply_patch_surface),
         },
         continuation,
-        default_external_ingress,
     )
 }
 
-fn build_effective_prompt_with_tool_prompt_context_and_default_external_ingress(
+fn build_effective_prompt_with_tool_prompt_context(
     storage: &AppStorage,
     session: &AgentState,
     execution: &ExecutionSnapshot,
@@ -771,14 +699,13 @@ fn build_effective_prompt_with_tool_prompt_context_and_default_external_ingress(
     available_tools: &[ToolSpec],
     tool_prompt_context: ToolPromptContext,
     continuation: Option<&ContinuationResolution>,
-    default_external_ingress: Option<&ExternalTriggerRecord>,
 ) -> Result<EffectivePrompt> {
     let mut time_reserved_config = config.clone();
     time_reserved_config.prompt_budget_estimated_tokens = config
         .prompt_budget_estimated_tokens
         .checked_sub(time::RUNTIME_TIME_RESERVED_TOKENS)
         .ok_or_else(|| anyhow::anyhow!("context budget cannot reserve runtime time"))?;
-    let built_context = build_context_with_default_external_ingress(
+    let built_context = build_context(
         storage,
         session,
         execution,
@@ -787,7 +714,6 @@ fn build_effective_prompt_with_tool_prompt_context_and_default_external_ingress(
         continuation,
         &time_reserved_config,
         agent_home,
-        default_external_ingress,
     )
     .map_err(|error| {
         if error.is::<crate::context::ContextPlanningError>() {

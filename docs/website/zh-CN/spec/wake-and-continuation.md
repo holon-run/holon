@@ -66,10 +66,10 @@ Agent 队列，并保留来源信息。
 
 ## 外部触发能力
 
-Holon 在初始化时为每个 Agent 分配一个**默认外部 ingress 能力**。这是一个带密钥
-token 的能力 URL：
+Holon 按需为 Agent 创建**默认外部 ingress 能力**。`holon agent trigger url`
+会获取或创建该能力，并打印包含密钥 token 的 URL。
 
-- URL 作为 `default_external_ingress` 暴露在 Agent 的上下文中。
+- URL 不会注入 Agent 的上下文。
 - 外部系统向该 URL POST，以投递唤醒提示或事件。
 - 该能力以 Agent 为范围；可以跨 WorkItem 复用。
 - 撤销能力是管理动作，不是按周期调用的模型工具。
@@ -85,7 +85,8 @@ token 的能力 URL：
 | `scope` | `Agent` |
 | `status` | `Active` 或 `Revoked` |
 
-外部触发器在 Agent 初始化时分配。Agent 不会在运行时创建或撤销触发器。
+使用 `holon agent trigger status` 查看脱敏状态，使用 `holon agent trigger rotate`
+替换默认能力，或使用 `holon agent trigger revoke` 禁用它。
 
 ## 延续解析
 
