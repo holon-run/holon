@@ -357,14 +357,16 @@ fn history_keeps_late_raw_tail_unqualified_and_rejects_foreign_missing_or_pruned
                     )?,
                     0
                 ),
-                "pruned" => assert_eq!(
+                "pruned" => {
+                    assert_eq!(
                     db.connection()?.query_row(
                         "SELECT agent_id,payload_json FROM timers WHERE timer_id='timer-z-newest'",
                         [],
                         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                     )?,
                     ("foreign-successor".into(), "must-not-read-successor-body".into())
-                ),
+                )
+                }
                 _ => unreachable!(),
             }
         }

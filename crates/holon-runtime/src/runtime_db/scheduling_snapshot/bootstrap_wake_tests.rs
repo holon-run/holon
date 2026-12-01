@@ -248,8 +248,10 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
     );
     // Corrupt restore of a lost current address: the pending Wake body alone
     // cannot revive its membership without a registering publication (#4708).
-    db.connection()?
-        .execute("DELETE FROM scheduling_domain_current WHERE agent_id=?1", [&scope().agent_id])?;
+    db.connection()?.execute(
+        "DELETE FROM scheduling_domain_current WHERE agent_id=?1",
+        [&scope().agent_id],
+    )?;
     let before = fingerprint(&db)?;
     let ack = db
         .timers()

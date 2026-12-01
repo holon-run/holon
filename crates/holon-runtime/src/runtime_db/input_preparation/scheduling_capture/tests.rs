@@ -1,5 +1,5 @@
 use super::*;
-use crate::diagnostics::resource_io::ResourceReadMaterial;
+use crate::diagnostics::resource_io::{assert_retryable_resource_error, ResourceReadMaterial};
 use crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError;
 use crate::{
     config::StateMemoryLimits,
@@ -459,9 +459,8 @@ fn scheduling_loader_copies_share_context_remainder_and_rollback() -> Result<()>
 }
 
 #[test]
-fn scheduling_loader_worklist_gates_precede_alias_writes() -> Result<()> {
+fn scheduling_loader_worklist_gates_precede_publication_writes() -> Result<()> {
     use crate::runtime::resident_scheduling::SchedulingFamily;
-    use crate::runtime_db::scheduling_snapshot::material_cost_fixture::ExpectedSqlMaterial;
     let (_home, db, scope, _state, ledger) = fixture()?;
     let request = SchedulingDomainLoadRequest {
         capture: SchedulingCaptureRequest {
@@ -475,112 +474,82 @@ fn scheduling_loader_worklist_gates_precede_alias_writes() -> Result<()> {
         record_limit: 4096,
         byte_limit: 16 * 1024 * 1024,
     };
-    let coverage = db.connection()?.query_row(
-        "SELECT coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
-        [&scope.agent_id],
-        |row| row.get::<_, String>(0),
-    )?;
-    let coverage = serde_json::from_str(&coverage)?;
-    let sql = ExpectedSqlMaterial::new(&db, &scope);
-    let measure = ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
-    let mut prefix = Vec::new();
-    {
-        let _entry = measure.enter();
-        // required_keys -> coverage, selected, core, pending. There are no
-        // live/history/prior keys, so all four copies have identical shape.
-        sql.before_selection(&request, &coverage)?;
-        for index in 0..4 {
-            if index == 2 {
-                for family in [
-                    SchedulingFamily::Timer,
-                    SchedulingFamily::TimerWake,
-                    SchedulingFamily::ExternalTrigger,
-                ] {
-                    sql.ids(family, true, None, &BTreeSet::new())?;
-                    sql.ids(
-                        family,
-                        false,
-                        Some(request.capture.history_limit + 1),
-                        &BTreeSet::new(),
-                    )?;
-                }
-            }
-            charge_single_key_selector_clone(&request.capture.required_keys)?;
-            prefix.push(measure.finish()?);
-        }
-        // The missing required key is checked against each fixed checkpoint.
-        let manifests: usize = db.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_captures WHERE seed_id=(SELECT seed_id FROM agent_episode_continuity WHERE agent_id=?1)",
-            [&scope.agent_id], |row| row.get(0),
-        )?;
-        for _ in 0..manifests {
-            sql.charge(128, 0)?;
-        }
-        prefix[3] = measure.finish()?;
-    }
-    drop(measure);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    db.connection()?.execute_batch(
-        "CREATE TRIGGER worklist_alias_sentinel BEFORE INSERT ON scheduling_domain_records
-         BEGIN SELECT RAISE(ABORT, 'worklist alias sentinel reached'); END;",
-    )?;
     let before: (u64, String) = db.connection()?.query_row(
         "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
         [&scope.agent_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    // Exhaust bytes and records independently at each worklist boundary.
-    // Sufficient credit must reach the sentinel, not fail in qualification.
-    for (copies, exhausted) in [(2, true), (3, true), (4, false)] {
-        for byte_bound in [false, true] {
-            let (bytes, records) = prefix[copies - 1];
-            let phase = ResourceReadMaterial::with_test_limits(
-                &ledger,
-                &scope,
-                if byte_bound { bytes } else { 16 * 1024 * 1024 },
-                if byte_bound { 4096 } else { records },
-            )?;
-            {
-                let _entry = phase.enter();
-                let error = db
-                    .transaction(|tx| {
-                        prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
-                    })
-                    .err()
-                    .context("alias sentinel did not stop loader")?;
-                let text = format!("{error:#}").to_lowercase();
-                if exhausted {
-                    assert!(
-                        text.contains("resourceexhausted: context resource read material"),
-                        "{text}"
-                    );
-                    assert!(!text.contains("worklist alias sentinel reached"), "{text}");
-                } else {
-                    assert!(text.contains("worklist alias sentinel reached"), "{text}");
-                }
-            }
+    // #4708: the loader's only SQL write is the current publication. The
+    // sentinel run measures the exact pre-write admission total; the matrix
+    // then proves every worklist admission precedes that write and that any
+    // bound below the total fails retryably without touching the database.
+    db.connection()?.execute_batch(
+        "CREATE TRIGGER worklist_publication_insert BEFORE INSERT ON scheduling_domain_current
+         BEGIN SELECT RAISE(ABORT, 'worklist publication sentinel reached'); END;
+         CREATE TRIGGER worklist_publication_update BEFORE UPDATE ON scheduling_domain_current
+         BEGIN SELECT RAISE(ABORT, 'worklist publication sentinel reached'); END;",
+    )?;
+    let total = {
+        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1 << 52, 1 << 32)?;
+        let _entry = phase.enter();
+        let error = db
+            .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger))
+            .err()
+            .context("publication sentinel did not stop the loader")?;
+        assert!(
+            format!("{error:#}").contains("worklist publication sentinel reached"),
+            "{error:#}"
+        );
+        phase.finish()?
+    };
+    assert!(ResourceReadMaterial::active_guard()?.is_none());
+    for (bytes, records) in [
+        (total.0, 1 << 32),
+        (total.0 - 8, 1 << 32),
+        (1 << 52, total.1),
+        (1 << 52, total.1 - 8),
+    ] {
+        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, bytes, records)?;
+        {
+            let _entry = phase.enter();
+            let error = db
+                .transaction(|tx| {
+                    prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &ledger)
+                })
+                .err()
+                .context("sentinel or budget must stop the loader")?;
+            let text = format!("{error:#}");
+            let reached = text.contains("worklist publication sentinel reached");
+            let exhausted = bytes < total.0 || records < total.1;
             if exhausted {
-                assert!(phase.finish().is_err());
+                assert!(!reached, "{text}");
+                assert_retryable_resource_error(&error);
+                assert_retryable_resource_error(&phase.finish().unwrap_err());
             } else {
-                assert_eq!(phase.finish()?, prefix[3]);
+                assert!(reached, "{text}");
+                assert_eq!(phase.finish()?, total);
             }
-            assert!(ResourceReadMaterial::active_guard()?.is_none());
-            let after: (u64, String) = db.connection()?.query_row(
-                "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
-                [&scope.agent_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            assert_eq!(after, before);
-            let aliases: usize = db.connection()?.query_row(
-                "SELECT COUNT(*) FROM scheduling_domain_records WHERE agent_id=?1",
-                [&scope.agent_id],
-                |row| row.get(0),
-            )?;
-            assert_eq!(aliases, 0);
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
         }
+        assert!(ResourceReadMaterial::active_guard()?.is_none());
+        let after: (u64, String) = db.connection()?.query_row(
+            "SELECT revision,coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
+            [&scope.agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(after, before);
+        let aliases: usize = db.connection()?.query_row(
+            "SELECT COUNT(*) FROM scheduling_domain_records WHERE agent_id=?1",
+            [&scope.agent_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(aliases, 0);
+        drop(phase);
+        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
+    db.connection()?.execute_batch(
+        "DROP TRIGGER worklist_publication_insert;
+         DROP TRIGGER worklist_publication_update;",
+    )?;
     Ok(())
 }
 

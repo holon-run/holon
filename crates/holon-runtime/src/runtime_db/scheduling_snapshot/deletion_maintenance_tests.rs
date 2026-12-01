@@ -267,10 +267,7 @@ fn raw_late_deletion_timer_is_cleaned_without_new_alias_and_invalidates_old_cove
     // prior publication, and no shadow alias row is written.
     assert_eq!(
         ack.qualified_actual_keys,
-        BTreeSet::from([SchedulingKey::new(
-            SchedulingFamily::Timer,
-            "raw-late"
-        )])
+        BTreeSet::from([SchedulingKey::new(SchedulingFamily::Timer, "raw-late")])
     );
     assert!(ack.invalidation.is_some());
     drop(ack);

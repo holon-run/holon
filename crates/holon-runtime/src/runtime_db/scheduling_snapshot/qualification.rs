@@ -208,7 +208,9 @@ pub(super) fn manifests(
     material: &mut Material<'_, '_>,
 ) -> Result<Vec<SchedulingContinuityCheckpoint>> {
     let seed = continuity_sealed(tx, scope, material)?;
-    let Some(seed) = seed else { return Ok(Vec::new()) };
+    let Some(seed) = seed else {
+        return Ok(Vec::new());
+    };
     manifests_for_seed(tx, &scope.agent_id, &seed, material)
 }
 
@@ -243,10 +245,7 @@ fn continuity_sealed(
     let seed = seed.context("legacy Scheduling seed missing")?;
     let (seed_matches,sealed):(bool,bool)=tx.query_row("SELECT agent_id=?2 AND (identity_incarnation IS NULL OR identity_incarnation=?3),NOT import_required OR EXISTS(SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id=s.seed_id) FROM episode_continuity_seeds s WHERE seed_id=?1",params![seed,scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?)))?;
     ensure!(seed_matches, "Scheduling original seed scope differs");
-    ensure!(
-        sealed,
-        SchedulingSnapshotError::LegacyImportPending
-    );
+    ensure!(sealed, SchedulingSnapshotError::LegacyImportPending);
     Ok(Some(seed))
 }
 

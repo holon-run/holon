@@ -864,11 +864,18 @@ pub(super) fn load_with_revision(
             // Pruned observation so callers distinguish a retired member
             // from a never-observed key; seed-era gaps stay historical, and
             // everything else records plain absence (#4708).
+            // Only member observations (Present or the retired Pruned) make
+            // the key a former member; a prior Absent observation must stay
+            // Absent instead of escalating into a retired-member view.
             let was_member = declared_keys.contains(&key)
                 || previous.as_ref().is_some_and(|prev| {
-                    prev.observations
-                        .iter()
-                        .any(|observation| observation.key == key)
+                    prev.observations.iter().any(|observation| {
+                        observation.key == key
+                            && matches!(
+                                observation.availability,
+                                SchedulingAvailability::Present | SchedulingAvailability::Pruned
+                            )
+                    })
                 });
             let unavailable = !seed_manifests.is_empty()
                 && seed_manifests

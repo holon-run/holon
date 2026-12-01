@@ -30,14 +30,16 @@ fn assert_measured_write_gate(
     // The sentinel run observes the exact pre-write total: the write itself
     // never lands, so the database stays untouched by every matrix run.
     let total = {
-        let phase =
-            ResourceReadMaterial::with_test_limits(ledger, &scope(), 1 << 52, 1 << 32)?;
+        let phase = ResourceReadMaterial::with_test_limits(ledger, &scope(), 1 << 52, 1 << 32)?;
         let _entry = phase.enter();
         let error = db
             .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), load, ledger))
             .err()
             .context("SQL sentinel did not stop the loader")?;
-        assert!(format!("{error:#}").contains("collection sentinel reached"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("collection sentinel reached"),
+            "{error:#}"
+        );
         phase.finish()?
     };
     assert!(ResourceReadMaterial::active_guard()?.is_none());

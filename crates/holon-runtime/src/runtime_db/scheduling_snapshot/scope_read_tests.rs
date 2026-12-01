@@ -14,9 +14,10 @@ fn input_preparation_reuses_canonical_context_state_and_rejects_drift() -> Resul
         let _entry = phase.enter();
         db.transaction(|tx| {
             let read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-            let prepared =
-                prepare_scheduling_with_context_scope_tx(tx, &scope, &request, &ledger, false, &read)?
-                    .require_current()?;
+            let prepared = prepare_scheduling_with_context_scope_tx(
+                tx, &scope, &request, &ledger, false, &read,
+            )?
+            .require_current()?;
             assert!(Arc::ptr_eq(
                 prepared.facts.state.as_ref().unwrap(),
                 read.facts().state.as_ref().unwrap(),
@@ -30,9 +31,10 @@ fn input_preparation_reuses_canonical_context_state_and_rejects_drift() -> Resul
                 "UPDATE agent_states SET control_revision=control_revision+1",
                 [],
             )?;
-            let error =
-                prepare_scheduling_with_context_scope_tx(tx, &scope, &request, &ledger, false, &read)
-                    .unwrap_err();
+            let error = prepare_scheduling_with_context_scope_tx(
+                tx, &scope, &request, &ledger, false, &read,
+            )
+            .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "context scope changed after its validated read"
