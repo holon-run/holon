@@ -29252,6 +29252,7 @@ mod tests {
             phase: RuntimeFailurePhase::RuntimeTurn,
             detail_hint: Some("settled after failure".into()),
             failure_artifact: None,
+            daemon_pid: None,
         });
         let diagnostic = state.last_runtime_failure.clone();
         host.runtime_db()

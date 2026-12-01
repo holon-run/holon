@@ -961,6 +961,7 @@ fn apply_candidate(
                 phase: RuntimeFailurePhase::RuntimeTurn,
                 detail_hint: Some(REPAIR_REASON.into()),
                 failure_artifact: None,
+                daemon_pid: Some(std::process::id()),
             });
             upsert_agent_state_tx(tx, &agent_state)?;
         }

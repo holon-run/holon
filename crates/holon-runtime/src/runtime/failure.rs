@@ -467,6 +467,7 @@ impl RuntimeHandle {
                 phase: RuntimeFailurePhase::RuntimeTurn,
                 detail_hint: Some("run `holon daemon logs` for details".into()),
                 failure_artifact: Some(failure_artifact),
+                daemon_pid: Some(std::process::id()),
             },
         })
     }

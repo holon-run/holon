@@ -1215,6 +1215,7 @@ mod tests {
                     .map(|index| (format!("{index}-{long_text}"), long_text.clone()))
                     .collect(),
             }),
+            daemon_pid: None,
         };
 
         let slimmed = super::slim_state_runtime_failure(failure);

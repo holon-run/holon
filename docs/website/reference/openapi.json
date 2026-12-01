@@ -3279,6 +3279,15 @@
                   },
                   "last_runtime_failure": {
                     "properties": {
+                      "daemon_pid": {
+                        "description": "OS process id that produced this summary.\n\n Older persisted summaries predate this field and deserialize as\n `None`; status surfaces then fall back to comparing `occurred_at`\n with the current daemon generation's start time.",
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
                       "detail_hint": {
                         "type": [
                           "string",

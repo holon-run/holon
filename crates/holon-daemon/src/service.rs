@@ -278,6 +278,8 @@ impl RuntimeServiceHandle {
         startup_surface: RuntimeStartupSurface,
         runtime_surface: RuntimeConfigSurface,
     ) -> RuntimeStatusResponse {
+        let last_failure_from_previous_run =
+            self.last_failure_from_previous_run(last_failure.as_ref());
         RuntimeStatusResponse {
             ok: true,
             healthy: self.inner.healthy.load(Ordering::Acquire),
@@ -295,10 +297,26 @@ impl RuntimeServiceHandle {
             startup_surface: Some(startup_surface),
             runtime_surface: Some(runtime_surface),
             activity: Some(activity),
+            last_failure_from_previous_run,
             last_failure,
             runtime_db_protection: None,
             startup: Some(self.inner.startup.snapshot()),
         }
+    }
+
+    /// Whether `failure` was produced by this daemon generation. Agent state
+    /// persists across restarts, so a live status query can surface a summary
+    /// reloaded from an earlier generation; the recorded pid decides.
+    pub(crate) fn last_failure_from_previous_run(
+        &self,
+        failure: Option<&RuntimeFailureSummary>,
+    ) -> Option<bool> {
+        failure.map(|failure| {
+            failure.is_from_previous_daemon_run(
+                Some(self.inner.metadata.pid),
+                Some(self.inner.metadata.started_at),
+            )
+        })
     }
 
     pub fn readiness_response(
@@ -323,6 +341,7 @@ impl RuntimeServiceHandle {
             startup_surface: Some(startup_surface),
             runtime_surface: Some(runtime_surface),
             activity: None,
+            last_failure_from_previous_run: None,
             last_failure: None,
             runtime_db_protection: None,
             startup: Some(self.inner.startup.snapshot()),

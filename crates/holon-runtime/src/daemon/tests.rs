@@ -145,6 +145,7 @@ async fn daemon_status_reports_persisted_daemon_scope_without_db_agent_aggregati
         phase: RuntimeFailurePhase::RuntimeTurn,
         detail_hint: Some("runtime artifact".into()),
         failure_artifact: None,
+        daemon_pid: None,
     };
     let mut agent = AgentState::new("public-agent");
     agent.last_runtime_failure = Some(failure.clone());
@@ -236,6 +237,7 @@ fn effective_config_mismatch_summary_lists_actionable_differences() {
         }),
         runtime_surface: Some(actual_surface),
         last_failure: None,
+        last_failure_from_previous_run: None,
         runtime_db_protection: None,
         startup: None,
     };
