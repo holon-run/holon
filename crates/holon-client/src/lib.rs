@@ -571,6 +571,24 @@ impl LocalClient {
         })
     }
 
+    #[cfg(unix)]
+    pub async fn runtime_status_unix_only(&self) -> Result<(RuntimeStatusResponse, Option<Value>)> {
+        let body = self
+            .send_unix(RequestSpec::get("/api/control/runtime/status"), true)
+            .await?;
+        let mut response: Value = serde_json::from_slice(&body)
+            .context("failed to decode GET /control/runtime/status over unix socket")?;
+        // Keep the raw activity separate: the general wire type defaults an
+        // omitted quarantine count to zero for older servers.
+        let activity = response
+            .as_object_mut()
+            .and_then(|fields| fields.remove("activity"))
+            .filter(|activity| !activity.is_null());
+        let status = serde_json::from_value(response)
+            .context("invalid response for GET /control/runtime/status over unix socket")?;
+        Ok((status, activity))
+    }
+
     pub async fn runtime_shutdown(&self) -> Result<RuntimeShutdownResponse> {
         self.post_control_json("/control/runtime/shutdown", &serde_json::json!({}))
             .await

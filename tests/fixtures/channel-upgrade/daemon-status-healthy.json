@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "command": "daemon.status",
+  "status": "ok",
+  "data": {
+    "activity": {
+      "active_agent_count": 0,
+      "active_task_count": 0,
+      "needs_attention_deletion_count": 0,
+      "processing_agent_count": 0,
+      "quarantined_agent_count": 0,
+      "state": "idle",
+      "waiting_agent_count": 0
+    },
+    "config_fingerprint_match": false,
+    "control_connectivity": true,
+    "control_protocol_version": 1,
+    "desired_running": true,
+    "desired_serve": {
+      "access": "local",
+      "advertise": null,
+      "authentication": {
+        "mode": "external_required"
+      },
+      "control_auth_mode": "required",
+      "desktop_integration": false,
+      "host": null,
+      "listen": "127.0.0.1:50123",
+      "port": null,
+      "schema_version": 1,
+      "source": "profile",
+      "web_dist": null
+    },
+    "executable_path": "/tmp/holon-upgrade-fixture/install/holon",
+    "failure_diagnostics": {
+      "scope": "persisted_daemon_only",
+      "status": "available"
+    },
+    "healthy": true,
+    "home_dir": "/tmp/holon-upgrade-fixture/runtime",
+    "http_addr": "127.0.0.1:12345",
+    "lifecycle_owner": "standalone",
+    "message": "runtime is healthy and idle",
+    "ok": true,
+    "pid": 4242,
+    "product_version": "9.9.9 (fixture)",
+    "runtime_config_fingerprint": "1b4dcc86b0eee15ce9f361b0ab27486bfa48b41ae9a98ce9180fb786c67eb076",
+    "socket_path": "/tmp/holon-upgrade-fixture/runtime/run/holon.sock",
+    "startup": {
+      "elapsed_ms": 227,
+      "phase": "ready",
+      "phase_elapsed_ms": 118,
+      "progress": {
+        "candidates": 0,
+        "completed": 0,
+        "failed": 0,
+        "pending": 0,
+        "quarantined": 0,
+        "skipped": 0
+      }
+    },
+    "state": "running",
+    "web_url": "http://127.0.0.1:12345"
+  },
+  "error": null
+}

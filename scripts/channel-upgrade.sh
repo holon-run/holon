@@ -116,7 +116,10 @@ wait_for_readiness() {
         if [ -n "$version" ] && [ "$version" != "$CANDIDATE" ]; then
           readiness_failure "$phase" "running daemon reports version ${version}, expected ${CANDIDATE}"
         fi
-        if ! count="$(jq -er '.activity.quarantined_agent_count | numbers | select(. >= 0 and . == floor)' <<<"$payload")"; then
+        if jq -e '.activity == null' <<<"$payload" >/dev/null; then
+          readiness_failure "$phase" "healthy status did not include runtime activity"
+        fi
+        if ! count="$(jq -er '.activity | objects | .quarantined_agent_count | numbers | select(. >= 0 and . == floor)' <<<"$payload")"; then
           readiness_failure "$phase" "healthy status did not include a valid quarantined_agent_count"
         fi
         [ "$count" = 0 ] || readiness_failure "$phase" "quarantined_agent_count=${count} (expected 0)"

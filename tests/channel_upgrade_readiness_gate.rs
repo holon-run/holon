@@ -15,7 +15,8 @@
 //!    hint in the failure message;
 //! 3. `healthy == true` with `quarantined_agent_count > 0` fails instead of
 //!    announcing a healthy upgrade;
-//! 4. a missing network or service mock aborts before the upgrader starts.
+//! 4. unavailable activity and invalid counts fail closed with distinct errors;
+//! 5. a missing network or service mock aborts before the upgrader starts.
 //!
 //! Linux-only: the default restart path under test is `systemctl --user`.
 
@@ -30,6 +31,10 @@ use sha2::{Digest, Sha256};
 
 const SCRIPT: &str = "scripts/channel-upgrade.sh";
 const ASSET: &str = "holon-linux-amd64.tar.gz";
+// Captured from `holon daemon status --json` against an isolated daemon,
+// with process identity, endpoints and version normalized for these tests.
+const STARTING_STATUS: &str = include_str!("fixtures/channel-upgrade/daemon-status-starting.json");
+const HEALTHY_STATUS: &str = include_str!("fixtures/channel-upgrade/daemon-status-healthy.json");
 
 // Check the actual child environment before handing control to the upgrader.
 // The wrapper accepts no fallback PATH and does not execute the resolved mocks.
@@ -325,31 +330,10 @@ fn write_status_response(run: &UpgraderRun, seq: Option<u32>, body: &str) {
     file.write_all(body.as_bytes()).unwrap();
 }
 
-fn envelope(data: &str) -> String {
-    format!(
-        r#"{{"schema_version":1,"command":"daemon.status","status":"ok","data":{data},"error":null}}"#
-    )
-}
-
-fn starting_payload() -> String {
-    envelope(
-        r#"{"ok":true,"state":"starting","healthy":false,"product_version":"9.9.9 (newmock)",
-           "activity":{"state":"idle","active_agent_count":0,"active_task_count":0,
-                       "processing_agent_count":0,"waiting_agent_count":0,
-                       "quarantined_agent_count":0,"needs_attention_deletion_count":0},
-           "startup":{"phase":"starting","phase_elapsed_ms":100,"elapsed_ms":100,
-                      "progress":{"discovered":1,"completed":0,"skipped":0,
-                                  "quarantined":0,"failed":0,"pending":1}}}"#,
-    )
-}
-
-fn healthy_payload(quarantined: u64) -> String {
-    envelope(&format!(
-        r#"{{"ok":true,"state":"running","healthy":true,"product_version":"9.9.9 (newmock)",
-           "activity":{{"state":"idle","active_agent_count":0,"active_task_count":0,
-                       "processing_agent_count":0,"waiting_agent_count":0,
-                       "quarantined_agent_count":{quarantined},"needs_attention_deletion_count":0}}}}"#
-    ))
+fn healthy_status_variant(change: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut status: serde_json::Value = serde_json::from_str(HEALTHY_STATUS).unwrap();
+    change(&mut status["data"]);
+    serde_json::to_string(&status).unwrap()
 }
 
 #[test]
@@ -382,9 +366,9 @@ fn missing_mock_fails_before_the_upgrader_runs() {
 #[test]
 fn starting_then_healthy_with_zero_quarantine_passes() {
     let run = UpgraderRun::new();
-    write_status_response(&run, Some(1), &starting_payload());
-    write_status_response(&run, Some(2), &starting_payload());
-    write_status_response(&run, None, &healthy_payload(0));
+    write_status_response(&run, Some(1), STARTING_STATUS);
+    write_status_response(&run, Some(2), STARTING_STATUS);
+    write_status_response(&run, None, HEALTHY_STATUS);
 
     let (code, stdout, stderr) = run.run(15);
 
@@ -406,7 +390,10 @@ fn starting_then_healthy_with_zero_quarantine_passes() {
 #[test]
 fn timing_out_in_starting_fails_with_phase_and_recovery_hint() {
     let run = UpgraderRun::new();
-    write_status_response(&run, None, &starting_payload());
+    write_status_response(&run, None, STARTING_STATUS);
+    let status: serde_json::Value = serde_json::from_str(STARTING_STATUS).unwrap();
+    let phase = status["data"]["startup"]["phase"].as_str().unwrap();
+    assert_ne!(phase, "ready");
 
     let (code, stdout, stderr) = run.run(2);
 
@@ -417,7 +404,7 @@ fn timing_out_in_starting_fails_with_phase_and_recovery_hint() {
         "stderr must name the timeout:\n{stderr}"
     );
     assert!(
-        stderr.contains("phase=starting"),
+        stderr.contains(&format!("phase={phase}")),
         "stderr must name the stuck phase:\n{stderr}"
     );
     assert!(
@@ -434,7 +421,10 @@ fn timing_out_in_starting_fails_with_phase_and_recovery_hint() {
 #[test]
 fn healthy_with_quarantined_agents_fails() {
     let run = UpgraderRun::new();
-    write_status_response(&run, None, &healthy_payload(2));
+    let payload = healthy_status_variant(|data| {
+        data["activity"]["quarantined_agent_count"] = 2.into();
+    });
+    write_status_response(&run, None, &payload);
 
     let (code, stdout, stderr) = run.run(15);
 
@@ -460,4 +450,46 @@ fn healthy_with_quarantined_agents_fails() {
         1,
         "the quarantine assertion must fail on the first healthy status"
     );
+}
+
+#[test]
+fn healthy_with_unavailable_activity_fails() {
+    let payload = healthy_status_variant(|data| {
+        data.as_object_mut().unwrap().remove("activity");
+    });
+    assert_healthy_gate_rejects(&payload, "healthy status did not include runtime activity");
+}
+
+#[test]
+fn healthy_with_invalid_quarantine_count_fails() {
+    for count in [
+        None,
+        Some(serde_json::json!("0")),
+        Some(serde_json::json!(-1)),
+        Some(serde_json::json!(0.5)),
+    ] {
+        let payload = healthy_status_variant(|data| {
+            let activity = data["activity"].as_object_mut().unwrap();
+            if let Some(count) = count {
+                activity.insert("quarantined_agent_count".into(), count);
+            } else {
+                activity.remove("quarantined_agent_count");
+            }
+        });
+        assert_healthy_gate_rejects(
+            &payload,
+            "healthy status did not include a valid quarantined_agent_count",
+        );
+    }
+}
+
+fn assert_healthy_gate_rejects(payload: &str, reason: &str) {
+    let run = UpgraderRun::new();
+    write_status_response(&run, None, payload);
+    let (code, stdout, stderr) = run.run(15);
+    assert_ne!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stdout.contains("daemon healthy"), "{stdout}");
+    assert!(stderr.contains(reason), "{stderr}");
+    assert!(run.restarted());
+    assert_eq!(run.status_calls(), 1);
 }
