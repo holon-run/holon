@@ -2237,6 +2237,8 @@ impl super::RuntimeHandle {
                     == profile.dangerously_skip_permissions
                 && acp_resident_is_alive(&resident).await
             {
+                #[cfg(test)]
+                observe_session_path(self, SessionPath::ReuseResident);
                 return Ok(AcpSessionAcquire {
                     session: *resident,
                     new_session: false,
@@ -2297,12 +2299,14 @@ impl super::RuntimeHandle {
         };
 
         #[cfg(test)]
-        real_agy_smoke::observe_initialize(self, handshake.protocol_version);
+        real_agy_smoke::observe_initialize(self, &handshake);
 
         let mut new_session = !persisted_matches;
         let mut rebuilt_session = had_persisted_session && !persisted_matches;
         let session = if let Some(persisted) = persisted.filter(|_| persisted_matches) {
             if handshake.supports_resume() {
+                #[cfg(test)]
+                observe_session_path(self, SessionPath::ResumeRequested);
                 match client
                     .resume_session(session_resume_params(
                         &persisted.resume_session_id,
@@ -2313,10 +2317,12 @@ impl super::RuntimeHandle {
                 {
                     Ok(session) => {
                         #[cfg(test)]
-                        real_agy_smoke::observe_resume(self);
+                        observe_session_path(self, SessionPath::ResumeSucceeded);
                         session
                     }
                     Err(AcpError::SessionNotFound { .. }) => {
+                        #[cfg(test)]
+                        observe_session_path(self, SessionPath::NewAfterResumeNotFound);
                         rebuilt_session = true;
                         new_session = true;
                         self.rotate_acp_session_state(
@@ -2337,7 +2343,11 @@ impl super::RuntimeHandle {
                             })?
                     }
                     Err(AcpError::UnsupportedByPeer { .. }) if handshake.supports_load() => {
+                        #[cfg(test)]
+                        observe_session_path(self, SessionPath::ResumeUnsupportedUseLoad);
                         new_session = false;
+                        #[cfg(test)]
+                        observe_session_path(self, SessionPath::LoadRequested);
                         match client
                             .load_session(session_load_params(
                                 &persisted.resume_session_id,
@@ -2347,12 +2357,16 @@ impl super::RuntimeHandle {
                             .await
                         {
                             Ok(session) => {
+                                #[cfg(test)]
+                                observe_session_path(self, SessionPath::LoadSucceeded);
                                 client
                                     .drain_session_updates(&persisted.resume_session_id)
                                     .await;
                                 session
                             }
                             Err(AcpError::SessionNotFound { .. }) => {
+                                #[cfg(test)]
+                                observe_session_path(self, SessionPath::NewAfterLoadNotFound);
                                 rebuilt_session = true;
                                 new_session = true;
                                 self.rotate_acp_session_state(
@@ -2373,6 +2387,8 @@ impl super::RuntimeHandle {
                                     })?
                             }
                             Err(error) => {
+                                #[cfg(test)]
+                                observe_session_path(self, SessionPath::LoadFailed);
                                 reap_process(&process, group.as_ref()).await;
                                 return Err(acp_client_error(
                                     &profile.spec.name,
@@ -2383,6 +2399,8 @@ impl super::RuntimeHandle {
                         }
                     }
                     Err(error) => {
+                        #[cfg(test)]
+                        observe_session_path(self, SessionPath::ResumeFailed);
                         reap_process(&process, group.as_ref()).await;
                         return Err(acp_client_error(
                             &profile.spec.name,
@@ -2393,6 +2411,8 @@ impl super::RuntimeHandle {
                 }
             } else if handshake.supports_load() {
                 new_session = false;
+                #[cfg(test)]
+                observe_session_path(self, SessionPath::LoadRequested);
                 match client
                     .load_session(session_load_params(
                         &persisted.resume_session_id,
@@ -2402,12 +2422,16 @@ impl super::RuntimeHandle {
                     .await
                 {
                     Ok(session) => {
+                        #[cfg(test)]
+                        observe_session_path(self, SessionPath::LoadSucceeded);
                         client
                             .drain_session_updates(&persisted.resume_session_id)
                             .await;
                         session
                     }
                     Err(AcpError::SessionNotFound { .. }) => {
+                        #[cfg(test)]
+                        observe_session_path(self, SessionPath::NewAfterLoadNotFound);
                         rebuilt_session = true;
                         new_session = true;
                         self.rotate_acp_session_state(
@@ -2428,6 +2452,8 @@ impl super::RuntimeHandle {
                             })?
                     }
                     Err(error) => {
+                        #[cfg(test)]
+                        observe_session_path(self, SessionPath::LoadFailed);
                         reap_process(&process, group.as_ref()).await;
                         return Err(acp_client_error(
                             &profile.spec.name,
@@ -2437,6 +2463,8 @@ impl super::RuntimeHandle {
                     }
                 }
             } else {
+                #[cfg(test)]
+                observe_session_path(self, SessionPath::NewNoContinuationCapability);
                 rebuilt_session = true;
                 new_session = true;
                 self.rotate_acp_session_state(
@@ -2453,6 +2481,15 @@ impl super::RuntimeHandle {
                     })?
             }
         } else {
+            #[cfg(test)]
+            observe_session_path(
+                self,
+                if had_persisted_session {
+                    SessionPath::NewBindingMismatch
+                } else {
+                    SessionPath::NewNoPersistedSession
+                },
+            );
             client
                 .new_session(session_new_params(execution, profile, &handshake))
                 .await
@@ -2839,6 +2876,9 @@ pub(crate) struct AcpTurnResult {
 #[cfg(test)]
 #[path = "acp_real_agy_smoke.rs"]
 pub(super) mod real_agy_smoke;
+
+#[cfg(test)]
+use real_agy_smoke::{observe_session_path, SessionPath};
 
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]

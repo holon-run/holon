@@ -870,7 +870,7 @@ struct RuntimeInner {
     #[cfg(test)]
     acp_test_harness: Mutex<Option<acp::AcpTestHarnessFactory>>,
     #[cfg(test)]
-    acp_smoke_peers: std::sync::Mutex<Option<Vec<acp::real_agy_smoke::ObservedPeer>>>,
+    acp_smoke: std::sync::Mutex<Option<acp::real_agy_smoke::Observation>>,
     // Fault/cancellation fixtures block the original post-SQL install seam.
     #[cfg(test)]
     installation_barrier: Mutex<()>,

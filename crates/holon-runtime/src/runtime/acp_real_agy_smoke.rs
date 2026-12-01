@@ -23,11 +23,42 @@ const TOTAL: Duration = Duration::from_secs(300);
 const CLEANUP: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
-pub(in crate::runtime) struct ObservedPeer {
+struct ObservedPeer {
     process: Arc<tokio::sync::Mutex<Box<dyn RunningProcess>>>,
     group: Option<Arc<dyn RegisteredProcessGroupProbe>>,
-    protocol: Option<u32>,
+    handshake: Option<ObservedHandshake>,
     resumed: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct ObservedHandshake {
+    protocol: u32,
+    session_resume: bool,
+    load_session: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SessionPath {
+    ReuseResident,
+    NewNoPersistedSession,
+    NewBindingMismatch,
+    NewNoContinuationCapability,
+    ResumeRequested,
+    ResumeSucceeded,
+    NewAfterResumeNotFound,
+    ResumeUnsupportedUseLoad,
+    ResumeFailed,
+    LoadRequested,
+    LoadSucceeded,
+    NewAfterLoadNotFound,
+    LoadFailed,
+}
+
+#[derive(Default)]
+pub(in crate::runtime) struct Observation {
+    peers: Vec<ObservedPeer>,
+    second_turn_session_paths: Option<Vec<SessionPath>>,
 }
 
 pub(super) fn observe_spawn(
@@ -35,51 +66,61 @@ pub(super) fn observe_spawn(
     process: &Arc<tokio::sync::Mutex<Box<dyn RunningProcess>>>,
     group: Option<&Arc<dyn RegisteredProcessGroupProbe>>,
 ) {
-    if let Some(peers) = runtime.inner.acp_smoke_peers.lock().unwrap().as_mut() {
-        peers.push(ObservedPeer {
+    if let Some(observation) = runtime.inner.acp_smoke.lock().unwrap().as_mut() {
+        observation.peers.push(ObservedPeer {
             process: Arc::clone(process),
             group: group.cloned(),
-            protocol: None,
+            handshake: None,
             resumed: false,
         });
     }
 }
 
-pub(super) fn observe_initialize(runtime: &RuntimeHandle, protocol: u32) {
+pub(super) fn observe_initialize(runtime: &RuntimeHandle, handshake: &holon_acp::Handshake) {
     if let Some(peer) = runtime
         .inner
-        .acp_smoke_peers
+        .acp_smoke
         .lock()
         .unwrap()
         .as_mut()
-        .and_then(|peers| peers.last_mut())
+        .and_then(|observation| observation.peers.last_mut())
     {
-        peer.protocol = Some(protocol);
+        peer.handshake = Some(ObservedHandshake {
+            protocol: handshake.protocol_version,
+            session_resume: handshake.supports_resume(),
+            load_session: handshake.supports_load(),
+        });
     }
 }
 
-pub(super) fn observe_resume(runtime: &RuntimeHandle) {
-    if let Some(peer) = runtime
-        .inner
-        .acp_smoke_peers
-        .lock()
-        .unwrap()
-        .as_mut()
-        .and_then(|peers| peers.last_mut())
-    {
-        peer.resumed = true;
+pub(super) fn observe_session_path(runtime: &RuntimeHandle, path: SessionPath) {
+    if let Some(observation) = runtime.inner.acp_smoke.lock().unwrap().as_mut() {
+        if matches!(path, SessionPath::ResumeSucceeded) {
+            if let Some(peer) = observation.peers.last_mut() {
+                peer.resumed = true;
+            }
+        }
+        if let Some(paths) = observation.second_turn_session_paths.as_mut() {
+            paths.push(path);
+        }
     }
 }
 
 fn peers(runtime: &RuntimeHandle) -> Vec<ObservedPeer> {
     runtime
         .inner
-        .acp_smoke_peers
+        .acp_smoke
         .lock()
         .unwrap()
         .as_ref()
         .unwrap()
+        .peers
         .clone()
+}
+
+fn initialized(peer: &ObservedPeer) -> bool {
+    peer.handshake
+        .is_some_and(|handshake| handshake.protocol == holon_acp::ACP_PROTOCOL_VERSION)
 }
 
 async fn exited(peer: &ObservedPeer) -> bool {
@@ -96,7 +137,8 @@ struct Evidence {
     verdict: &'static str,
     stage: &'static str,
     reason: &'static str,
-    handshake_protocols: Vec<Option<u32>>,
+    handshakes: Vec<Option<ObservedHandshake>>,
+    second_turn_session_paths: Option<Vec<SessionPath>>,
     file: &'static str,
     expected_content: &'static str,
     disk_match: Option<bool>,
@@ -190,7 +232,7 @@ async fn two_turns(
     let [old] = first_peers.as_slice() else {
         return Err(("FAIL", "first turn did not spawn exactly one peer"));
     };
-    if old.protocol != Some(holon_acp::ACP_PROTOCOL_VERSION) || !disk_match {
+    if !initialized(old) || !disk_match {
         return Err(("FAIL", "first handshake or file bytes did not match"));
     }
 
@@ -203,6 +245,14 @@ async fn two_turns(
     }
 
     evidence.stage = "second_turn";
+    runtime
+        .inner
+        .acp_smoke
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .second_turn_session_paths = Some(Vec::new());
     let second = run_once_with_host(
         host.clone(),
         request("Without using tools, reply with only the exact conversation marker I asked you to remember.".into()),
@@ -210,8 +260,7 @@ async fn two_turns(
     .await
     .map_err(|_| ("FAIL", "run_once failed"))?;
     let observed = peers(runtime);
-    let resumed = matches!(observed.as_slice(), [_, new]
-        if new.protocol == Some(holon_acp::ACP_PROTOCOL_VERSION) && new.resumed);
+    let resumed = matches!(observed.as_slice(), [_, new] if initialized(new) && new.resumed);
     evidence.resume_ok = Some(resumed);
     check_turn(&second)?;
     evidence.stage = "resume_assertions";
@@ -323,7 +372,7 @@ async fn real_agy_acp_smoke() {
             })
             .await
             .map_err(|_| setup_error)?;
-        *runtime.inner.acp_smoke_peers.lock().unwrap() = Some(Vec::new());
+        *runtime.inner.acp_smoke.lock().unwrap() = Some(Observation::default());
         two_turns(host, runtime, workspace_path, &mut evidence).await
     })
     .await
@@ -344,13 +393,14 @@ async fn real_agy_acp_smoke() {
     };
     let observed = runtime
         .as_ref()
-        .and_then(|runtime| runtime.inner.acp_smoke_peers.lock().unwrap().take())
+        .and_then(|runtime| runtime.inner.acp_smoke.lock().unwrap().take())
         .unwrap_or_default();
-    evidence.handshake_protocols = observed.iter().map(|peer| peer.protocol).collect();
+    evidence.handshakes = observed.peers.iter().map(|peer| peer.handshake).collect();
+    evidence.second_turn_session_paths = observed.second_turn_session_paths;
     let processes_stopped = matches!(
         timeout_at(deadline, async {
             let mut stopped = true;
-            for peer in &observed {
+            for peer in &observed.peers {
                 if !exited(peer).await {
                     reap_process(&peer.process, peer.group.as_ref()).await;
                 }

@@ -316,6 +316,16 @@ peer, verifies that it has exited, then requires a successful ACP
 absent from the second prompt. `session/load`, a new session, and a correct
 model reply without a successful `session/resume` do not pass.
 
+**Known result:** The December 1, 2026 run on Holon `d453edc8f` with
+`agy 1.5.18` took 60.644 seconds and returned `FAIL` at `resume_assertions`.
+The file bytes, first-peer exit, marker recall, and cleanup matched, but
+Holon's probe did not record successful resume on a second peer. Existing
+harness logs show that a second peer advertised resume and load support,
+received `session/resume`, then accepted a prompt after restoring the session.
+The logs do not include the resume response itself; they are not a substitute
+for the probe's assertion. The added diagnostics have not been retested
+against real `agy`.
+
 Use the printed verdict: `PASS` means both turns and cleanup passed;
 `SKIPPED` means not enabled; `BLOCKED` means an environmental prerequisite
 was positively identified (for example, missing `agy` or explicit
@@ -324,8 +334,11 @@ and errors without established environmental cause. `BLOCKED` and `FAIL`
 both exit unsuccessfully. The first turn's `RunOnceResponse.changed_files`
 is recorded for comparison only: real ACP writes are not included in that
 projection. The file criterion is the on-disk bytes, not tool updates or the
-projection. Share only the sanitized evidence line, not raw logs or session
-identifiers.
+projection. `handshakes` gives the protocol and capabilities per observed peer.
+`second_turn_session_paths` records the runtime's selected branches and
+observed outcomes; an empty list means no path was observed, not that no
+request was sent. Share only the sanitized evidence line, not raw logs or
+session identifiers.
 
 ### Error codes
 
