@@ -332,7 +332,7 @@ impl RuntimeDb {
         let started = Instant::now();
         let _maintenance_lock = RuntimeDbLock::try_lock(maintenance_lock_path)
             .context("runtime database compact requires the daemon to be stopped")?;
-        let db = RuntimeDb::open_and_migrate(db_path, migration_lock_path)?;
+        let db = RuntimeDb::open_for_cli(db_path, migration_lock_path)?;
         let connection = db.connection()?;
         compact_database(db_path, &connection, started_at, started)
     }

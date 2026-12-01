@@ -308,6 +308,59 @@ impl fmt::Debug for RuntimeDb {
     }
 }
 
+fn cli_db_needs_initialization(path: &Path) -> Result<bool> {
+    if !path.try_exists()? {
+        return Ok(true);
+    }
+
+    // Inspect before the normal writer open, which configures SQLite and may
+    // change the database. Do not ignore committed migrations in a live WAL.
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("inspecting runtime db schema at {}", path.display()))?;
+    // Test for existence before preparing a query against the ledger.
+    // `current_schema_version` would create it as a side effect.
+    let has_migration_ledger: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table'
+                       AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    let current: i64 = if has_migration_ledger {
+        connection.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?
+    } else {
+        0
+    };
+    let supported = max_known_migration_version();
+    if current == supported {
+        return Ok(false);
+    }
+    if current == 0 {
+        let empty: bool = connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema
+             WHERE name NOT GLOB 'sqlite_*' AND name != 'schema_migrations')",
+            [],
+            |row| row.get(0),
+        )?;
+        if empty {
+            return Ok(true);
+        }
+    }
+    if current > supported {
+        bail!(
+            "runtime db schema version {current} is newer than this binary supports ({supported})"
+        );
+    }
+    bail!(
+        "runtime db schema version {current} requires an upgrade to {supported}; \
+         restart `holon serve` with the new binary, or stop the daemon and run \
+         `holon daemon validate-startup --migrate`"
+    );
+}
+
 impl RuntimeDb {
     pub fn open_and_migrate(
         path: impl Into<PathBuf>,
@@ -321,13 +374,38 @@ impl RuntimeDb {
         lock_path: impl Into<PathBuf>,
         readers: RuntimeDbReaderConfig,
     ) -> Result<Self> {
+        let db = Self::open(path.into(), lock_path.into(), readers)?;
+        db.migrate()?;
+        db.finish_open(readers)?;
+        Ok(db)
+    }
+
+    /// Opens the current schema for a CLI command, initializing only an empty
+    /// database. An older library can still belong to a running older daemon.
+    pub fn open_for_cli(path: impl Into<PathBuf>, lock_path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
+        let lock_path = lock_path.into();
+        let readers = RuntimeDbReaderConfig::default();
+        // Keep the version check and any first-time initialization under the
+        // same lock used by host and explicit migrations.
+        let lock = RuntimeDbLock::lock(&lock_path)?;
+        let initialize = cli_db_needs_initialization(&path)?;
+        let db = Self::open(path, lock_path, readers)?;
+        if initialize {
+            db.migrate_under_lock()?;
+        }
+        drop(lock);
+        db.finish_open(readers)?;
+        Ok(db)
+    }
+
+    fn open(path: PathBuf, lock_path: PathBuf, readers: RuntimeDbReaderConfig) -> Result<Self> {
         let writer = RuntimeDbWriter::open_starting(
             path.clone(),
             open_connection(&path)?,
             &storage_diagnostics::DIAGNOSTICS,
         )?;
-        let db = Self {
+        Ok(Self {
             readers: reader_pool::RuntimeDbReaderPool::with_capacity(
                 std::sync::Arc::clone(writer.state()),
                 readers.ordinary_max_connections(),
@@ -340,20 +418,22 @@ impl RuntimeDb {
             ),
             writer,
             path,
-            lock_path: lock_path.into(),
+            lock_path,
             observer_sync_self_heal_last_attempt_ms: std::sync::Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
             ),
-        };
-        db.migrate()?;
-        db.writer.activate_sidecar_protection()?;
+        })
+    }
+
+    fn finish_open(&self, readers: RuntimeDbReaderConfig) -> Result<()> {
+        self.writer.activate_sidecar_protection()?;
         tracing::info!(
-            path = %db.path.display(),
+            path = %self.path.display(),
             ordinary_max_connections = readers.ordinary_max_connections(),
             preparation_max_connections = readers.preparation_max_connections(),
             "runtime db reader pool limits initialized"
         );
-        Ok(db)
+        Ok(())
     }
 
     /// Opens an existing database for the offline scheduler recovery command.
@@ -1490,6 +1570,10 @@ impl RuntimeDb {
 
     pub fn migrate(&self) -> Result<()> {
         let _lock = RuntimeDbLock::lock(&self.lock_path)?;
+        self.migrate_under_lock()
+    }
+
+    fn migrate_under_lock(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating runtime db directory {}", parent.display()))?;

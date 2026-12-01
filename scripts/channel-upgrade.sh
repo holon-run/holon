@@ -52,8 +52,12 @@ usage() {
 }
 
 on_error() {
-  status=$?
-  heartbeat "FAILED (exit ${status}) during step '${CURRENT_STEP}'; no changes were rolled back automatically — see the upgrader log." || true
+  local status=$?
+  if [ "$CURRENT_STEP" = "restart-daemon" ]; then
+    heartbeat "FAILED (exit ${status}) during step '${CURRENT_STEP}'. $(recovery_hint)" || true
+  else
+    heartbeat "FAILED (exit ${status}) during step '${CURRENT_STEP}'; no changes were rolled back automatically — see the upgrader log." || true
+  fi
   exit "$status"
 }
 trap on_error ERR
@@ -62,6 +66,66 @@ heartbeat() {
   [ -n "$ISSUE" ] || return 0
   command -v gh >/dev/null 2>&1 || return 0
   gh issue comment "$ISSUE" --repo "$REPO" --body "channel-upgrade (${CHANNEL}): $*" >/dev/null 2>&1
+}
+
+recovery_hint() {
+  local backup latest=""
+  local state_dir="${HOLON_HOME:-$HOME/.holon}/state"
+  # Names emitted by RuntimeDb's verified backup helper. These are recovery
+  # candidates, not evidence that an automatic rollback would be safe.
+  for backup in "$state_dir"/runtime.sqlite.*.*Z.bak; do
+    if [ -f "$backup" ] && [ -s "$backup" ] && { [ -z "$latest" ] || [ "$backup" -nt "$latest" ]; }; then
+      latest="$backup"
+    fi
+  done
+  printf 'No rollback attempted. Previous binary: %s/holon.prev. See the daemon and upgrader logs.' "$INSTALL_DIR"
+  if [ -n "$latest" ]; then
+    printf ' Latest runtime backup candidate (verify before restoring): %s.' "$latest"
+  fi
+}
+
+readiness_failure() {
+  local message="daemon health check failed after upgrading ${INSTALLED:-none} -> ${CANDIDATE}: phase=$1; $2. $(recovery_hint)"
+  heartbeat "FAILED during step '${CURRENT_STEP}': $message" || true
+  die "$message"
+}
+
+wait_for_readiness() {
+  local deadline=$((SECONDS + HEALTH_TIMEOUT))
+  local phase=unavailable status payload version count
+  while (( SECONDS < deadline )); do
+    if [ "$OS" = "Linux" ] && [ -z "${HOLON_RESTART_CMD:-}" ]; then
+      case "$(systemctl --user is-active "$STATE_UNIT" 2>/dev/null || true)" in
+        active|activating|reloading) ;;
+        *) readiness_failure "$phase" "systemd unit ${STATE_UNIT} is no longer active" ;;
+      esac
+    fi
+    pgrep -f -- "$INSTALL_DIR/holon serve" >/dev/null 2>&1 ||
+      readiness_failure "$phase" "daemon process exited"
+
+    # The status command probes the configured local daemon, including the
+    # pre-recovery listener. A blocked status can still carry phase data.
+    status="$("$INSTALL_DIR/holon" daemon status --json 2>/dev/null || true)"
+    if payload="$(jq -ce '.data | objects' <<<"$status" 2>/dev/null)"; then
+      phase="$(jq -r '.startup.phase // .state // "unavailable"' <<<"$payload")"
+      if (( SECONDS < deadline )) && jq -e '.healthy == true' <<<"$payload" >/dev/null; then
+        # `HOLON_VERSION` is "<semver> (<git sha>)" for release builds; the
+        # upgrader compares only the leading version token, like
+        # `installed_version` does for `holon --version`.
+        version="$(jq -r '.product_version // empty' <<<"$payload" | awk '{print $1}')"
+        if [ -n "$version" ] && [ "$version" != "$CANDIDATE" ]; then
+          readiness_failure "$phase" "running daemon reports version ${version}, expected ${CANDIDATE}"
+        fi
+        if ! count="$(jq -er '.activity.quarantined_agent_count | numbers | select(. >= 0 and . == floor)' <<<"$payload")"; then
+          readiness_failure "$phase" "healthy status did not include a valid quarantined_agent_count"
+        fi
+        [ "$count" = 0 ] || readiness_failure "$phase" "quarantined_agent_count=${count} (expected 0)"
+        return 0
+      fi
+    fi
+    (( SECONDS < deadline )) && sleep 1
+  done
+  readiness_failure "$phase" "readiness timed out after ${HEALTH_TIMEOUT}s"
 }
 
 latest_for_channel() {
@@ -100,6 +164,7 @@ case "$CHANNEL" in
   stable|beta) ;;
   *) die "HOLON_CHANNEL must be 'stable' or 'beta'" ;;
 esac
+[[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]{0,8}$ ]] || die "SMOKE_TIMEOUT_SECS must be a positive number of seconds"
 command -v jq >/dev/null 2>&1 || die "jq is required"
 command -v curl >/dev/null 2>&1 || die "curl is required"
 
@@ -187,19 +252,7 @@ else
 fi
 
 CURRENT_STEP="health-check"
-DEAD=1
-for _ in $(seq 1 "$HEALTH_TIMEOUT"); do
-  if [ "$OS" = "Linux" ]; then
-    [ "$(systemctl --user is-active "$STATE_UNIT" 2>/dev/null || true)" = "active" ] || { DEAD=0; break; }
-  fi
-  pgrep -f "$INSTALL_DIR/holon serve" >/dev/null 2>&1 || { DEAD=0; break; }
-  DEAD=1
-  sleep 1
-done
-if [ "$DEAD" -eq 0 ]; then
-  heartbeat "daemon is NOT healthy after upgrading ${INSTALLED:-none} -> ${CANDIDATE}. Manual attention required; the previous binary is at ${INSTALL_DIR}/holon.prev."
-  die "daemon health check failed after upgrade"
-fi
+wait_for_readiness
 
 log "daemon healthy on ${CANDIDATE}"
 heartbeat "upgraded ${INSTALLED:-none} -> ${CANDIDATE} (${TAG}, ${ASSET}); daemon healthy."
