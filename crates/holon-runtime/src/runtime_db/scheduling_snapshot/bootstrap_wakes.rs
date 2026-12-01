@@ -490,8 +490,12 @@ impl BootstrapWakeCleanup<'_, '_> {
             .filter(|key| self.existing.targets.contains_key(*key))
             .cloned()
             .collect();
-        let (mut selected, mut changed) =
-            validate_actual(tx, &mut self.existing, &existing_actual, &self.request)?;
+        let ValidatedMaintenance {
+            mut selected,
+            mut changed,
+            current,
+            reactivated,
+        } = validate_actual(tx, &mut self.existing, &existing_actual, &self.request)?;
         let mut material = Material::new(
             &self.existing.inner.scope,
             &self.request,
@@ -499,26 +503,7 @@ impl BootstrapWakeCleanup<'_, '_> {
         );
         material.bytes = self.existing.inner.material_bytes;
         material.records = self.existing.inner.material_records;
-        for (key, before) in &self.existing.inner.before {
-            let value = stored::read_stored(
-                tx,
-                key,
-                &self.existing.inner.scope.agent_id,
-                Some(&mut material),
-            )?
-            .context("bootstrap removed an original qualified row")?;
-            let before = before
-                .as_ref()
-                .context("bootstrap original member missing")?;
-            let differs = before.content != value.content || before.projection != value.projection;
-            ensure!(
-                !differs || selected.contains(key),
-                "bootstrap changed undeclared qualified row"
-            );
-            if selected.contains(key) {
-                changed |= differs;
-            }
-        }
+        let mut first_wakes = BTreeSet::new();
         for (key, (expected, source)) in &self.new_wakes {
             let value = stored::read_stored(
                 tx,
@@ -539,6 +524,7 @@ impl BootstrapWakeCleanup<'_, '_> {
             );
             message_material(tx, &self.existing.inner.scope, source, &mut material)?;
             validate_source(tx, &self.existing.inner.scope, source)?;
+            first_wakes.insert(key.clone());
             selected.insert(key.clone());
             changed = true;
         }
@@ -549,12 +535,14 @@ impl BootstrapWakeCleanup<'_, '_> {
             .checked_add(u64::from(changed))
             .context("bootstrap Wake revision overflow")?;
         let invalidation = if changed {
-            let mut coverage = SchedulingCoverage::empty(revision);
-            coverage.active_timers_complete = false;
-            coverage.pending_wakes_complete = false;
-            coverage.active_triggers_complete = false;
-            material.charge(usize::try_from(serialized_bytes(&coverage)?)?, 1)?;
-            tx.execute("INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",params![self.existing.inner.scope.agent_id,self.existing.inner.scope.identity_incarnation,revision,serde_json::to_string(&coverage)?])?;
+            invalidate_coverage_tx(
+                tx,
+                current,
+                revision,
+                reactivated,
+                first_wakes,
+                &mut material,
+            )?;
             Some(SchedulingScopeInvalidation {
                 base_revision: self.existing.inner.base_revision,
                 revision,

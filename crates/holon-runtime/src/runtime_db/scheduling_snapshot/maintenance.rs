@@ -96,12 +96,19 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
         targets,
     })
 }
+struct ValidatedMaintenance {
+    selected: BTreeSet<SchedulingKey>,
+    changed: bool,
+    current: Option<SchedulingCoverage>,
+    reactivated: BTreeSet<SchedulingKey>,
+}
+
 fn validate_actual(
     tx: &Transaction<'_>,
     proof: &mut ExistingSchedulingMaintenanceProof<'_, '_>,
     actual: &BTreeSet<SchedulingKey>,
     request: &SchedulingDomainLoadRequest,
-) -> Result<(BTreeSet<SchedulingKey>, bool)> {
+) -> Result<ValidatedMaintenance> {
     ensure!(
         std::ptr::eq(tx, proof.inner.tx),
         "Scheduling maintenance crossed transaction"
@@ -122,7 +129,9 @@ fn validate_actual(
         "Scheduling maintenance base coverage changed"
     );
     let mut selected = BTreeSet::new();
-    let mut raw_changed = false;
+    let mut changed_any = false;
+    let mut reactivated = BTreeSet::new();
+    let mut manifests = None;
     for (key, target) in &proof.targets {
         if actual.contains(key) {
             selected.insert(key.clone());
@@ -134,12 +143,67 @@ fn validate_actual(
             !changed || actual.contains(key),
             "Scheduling maintenance changed an undeclared target"
         );
-        raw_changed |= actual.contains(key) && changed;
+        if changed {
+            changed_any = true;
+            let before = proof.inner.before[key]
+                .as_ref()
+                .context("Scheduling maintenance original row missing")?;
+            if !before.is_live() && after.is_live() {
+                if current.as_ref().is_some_and(|coverage| {
+                    coverage
+                        .observations
+                        .iter()
+                        .any(|o| o.key == *key && o.availability == SchedulingAvailability::Pruned)
+                }) {
+                    continue;
+                }
+                let mut known = current
+                    .as_ref()
+                    .is_some_and(|coverage| loader::acknowledged_member(coverage, key));
+                if !known {
+                    if let Some(coverage) =
+                        current.as_ref().filter(|c| loader::unpublished_history(c))
+                    {
+                        known = loader::legacy_present_member(
+                            tx,
+                            key,
+                            Some(before),
+                            coverage.revision,
+                            &mut material,
+                        )?;
+                    }
+                }
+                if !known {
+                    if manifests.is_none() {
+                        manifests = Some(qualification::manifests(
+                            tx,
+                            &proof.inner.scope,
+                            &mut material,
+                        )?);
+                    }
+                    for manifest in manifests.iter().flatten().rev() {
+                        material.charge(128, 0)?;
+                        if qualification::fixed_digest(tx, manifest, key)?.is_some() {
+                            known = true;
+                            break;
+                        }
+                    }
+                }
+                if known {
+                    reactivated.insert(key.clone());
+                }
+            }
+        }
     }
     proof.inner.material_bytes = material.bytes;
     proof.inner.material_records = material.records;
     proof.inner.guards.extend(material.guards);
-    Ok((selected, raw_changed))
+    Ok(ValidatedMaintenance {
+        selected,
+        changed: changed_any,
+        current,
+        reactivated,
+    })
 }
 /// Current actor only: its actual final State and all complete live frontiers
 /// are validated by the same ordinary finalizer. Raw cleanup never adds aliases.
@@ -150,15 +214,15 @@ pub(crate) fn register_existing_scheduling_cleanup_tx(
     final_state: &AgentState,
     request: &SchedulingDomainLoadRequest,
 ) -> Result<CommittedSchedulingFacts> {
-    let (selected, raw_changed) = validate_actual(tx, &mut proof, actual, request)?;
+    let validated = validate_actual(tx, &mut proof, actual, request)?;
     register_scheduling_writes_inner(
         tx,
         &proof.inner,
-        &selected,
+        &validated.selected,
         final_state,
         request,
         None,
-        raw_changed,
+        validated.changed,
     )
 }
 /// Sparse original-scope maintenance ACK; it cannot install a Ready domain.
@@ -168,41 +232,29 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
     actual: &BTreeSet<SchedulingKey>,
     request: &SchedulingDomainLoadRequest,
 ) -> Result<SchedulingMaintenanceAck> {
-    let (selected, raw_changed) = validate_actual(tx, &mut proof, actual, request)?;
+    let ValidatedMaintenance {
+        selected,
+        changed,
+        current,
+        reactivated,
+    } = validate_actual(tx, &mut proof, actual, request)?;
     let mut material = Material::new(&proof.inner.scope, request, &proof.inner.ledger);
     material.bytes = proof.inner.material_bytes;
     material.records = proof.inner.material_records;
-    let mut after = BTreeMap::new();
-    let mut changed = raw_changed;
-    for (key, before) in &proof.inner.before {
-        let value = stored::read_stored(tx, key, &proof.inner.scope.agent_id, Some(&mut material))?
-            .context("Scheduling maintenance actual row missing")?;
-        let before = before
-            .as_ref()
-            .context("Scheduling original member missing")?;
-        let different = before.content != value.content || before.projection != value.projection;
-        ensure!(
-            !different || selected.contains(key),
-            "Scheduling maintenance changed an undeclared qualified target"
-        );
-        if selected.contains(key) {
-            changed |= different;
-            after.insert(key, value);
-        }
-    }
     let revision = proof
         .inner
         .base_revision
         .checked_add(u64::from(changed))
         .context("Scheduling maintenance revision overflow")?;
     let invalidation = if changed {
-        let mut coverage = SchedulingCoverage::empty(revision);
-        coverage.active_timers_complete = false;
-        coverage.pending_wakes_complete = false;
-        coverage.active_triggers_complete = false;
-        material.charge(usize::try_from(serialized_bytes(&coverage)?)?, 1)?;
-        tx.execute("INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
-            params![proof.inner.scope.agent_id,proof.inner.scope.identity_incarnation,revision,serde_json::to_string(&coverage)?])?;
+        invalidate_coverage_tx(
+            tx,
+            current,
+            revision,
+            reactivated,
+            BTreeSet::new(),
+            &mut material,
+        )?;
         Some(SchedulingScopeInvalidation {
             base_revision: proof.inner.base_revision,
             revision,
@@ -218,4 +270,43 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
         invalidation,
         guards,
     })
+}
+
+/// A sparse ACK invalidates completeness, not membership. Only an actual
+/// reactivation of a known member or a source-validated first Wake can
+/// extend the live frontier.
+fn invalidate_coverage_tx(
+    tx: &Transaction<'_>,
+    current: Option<SchedulingCoverage>,
+    revision: u64,
+    reactivated: BTreeSet<SchedulingKey>,
+    first_wakes: BTreeSet<SchedulingKey>,
+    material: &mut Material<'_, '_>,
+) -> Result<()> {
+    let mut coverage = current.unwrap_or_else(|| SchedulingCoverage::empty(revision));
+    coverage.revision = revision;
+    coverage.active_timers_complete = false;
+    coverage.pending_wakes_complete = false;
+    coverage.active_triggers_complete = false;
+    for key in reactivated {
+        match key.family {
+            SchedulingFamily::Timer => coverage.active_timers.insert(key),
+            SchedulingFamily::TimerWake => coverage.pending_wakes.insert(key),
+            SchedulingFamily::ExternalTrigger => coverage.active_triggers.insert(key),
+        };
+    }
+    coverage.pending_wakes.extend(first_wakes);
+    material.charge(usize::try_from(serialized_bytes(&coverage)?)?, 1)?;
+    tx.execute(
+        "INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json)
+         VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation)
+         DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
+        params![
+            material.scope.agent_id,
+            material.scope.identity_incarnation,
+            revision,
+            serde_json::to_string(&coverage)?
+        ],
+    )?;
+    Ok(())
 }

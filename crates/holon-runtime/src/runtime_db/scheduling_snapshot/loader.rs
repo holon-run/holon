@@ -512,8 +512,20 @@ pub(super) fn load_with_revision(
         SchedulingLoadMode::Publish => None,
         SchedulingLoadMode::Register { keys } => Some(*keys),
     };
-    let cold_discovery = previous.is_none() && !matches!(mode, SchedulingLoadMode::LoadOnly);
+    let unpublished = previous.as_ref().filter(|c| unpublished_history(c));
+    let cold_discovery = !matches!(mode, SchedulingLoadMode::LoadOnly)
+        && (previous.is_none() || unpublished.is_some());
     let mut live_candidates: BTreeSet<SchedulingKey> = BTreeSet::new();
+    if let Some(previous) = &previous {
+        live_candidates.extend(
+            previous
+                .active_timers
+                .iter()
+                .chain(&previous.pending_wakes)
+                .chain(&previous.active_triggers)
+                .cloned(),
+        );
+    }
     let mut next_history: BTreeMap<SchedulingFamily, SchedulingHistory> = BTreeMap::new();
     let mut selected = request.capture.required_keys.clone();
     // Other incarnations' published coverage owns their observed keys, and
@@ -594,16 +606,22 @@ pub(super) fn load_with_revision(
             SchedulingFamily::TimerWake,
             SchedulingFamily::ExternalTrigger,
         ] {
-            let live: Vec<_> = ids(tx, scope, family, true, None, &mut material)?
-                .into_iter()
-                .filter(|key| !foreign_keys.contains(key))
-                .collect();
+            let live = ids(tx, scope, family, true, None, &mut material)?;
             // Cold discovery never adopts on its own: only the fixed seed
             // grants cross-incarnation membership, and any remaining
             // discovered row fails loudly instead of joining the domain
             // silently (#4708 replaces the retired alias-present proof).
             for key in live {
-                if !live_candidates.contains(&key) {
+                if live_candidates.contains(&key) {
+                    continue;
+                }
+                if let Some(coverage) = unpublished {
+                    if legacy_present_member(tx, &key, None, coverage.revision, &mut material)? {
+                        live_candidates.insert(key);
+                        continue;
+                    }
+                }
+                if !foreign_keys.contains(&key) {
                     return Err(SchedulingSnapshotError::NeedsPreparation(key).into());
                 }
             }
@@ -670,14 +688,6 @@ pub(super) fn load_with_revision(
         // discovery: a pending import blocks warm rebuilds identically
         // (#4708 keeps the retired unconditional gate).
         qualification::ensure_sealed_tx(tx, scope, &mut material)?;
-        live_candidates.extend(
-            previous
-                .active_timers
-                .iter()
-                .chain(&previous.pending_wakes)
-                .chain(&previous.active_triggers)
-                .cloned(),
-        );
         if let Some(keys) = rebuild_keys {
             for key in keys {
                 live_candidates.insert(key.clone());
@@ -694,7 +704,7 @@ pub(super) fn load_with_revision(
         ] {
             let discovered = ids(tx, scope, family, true, None, &mut material)?;
             for key in discovered {
-                if foreign_keys.contains(&key) {
+                if foreign_keys.contains(&key) && !acknowledged_member(previous, &key) {
                     continue;
                 }
                 if !live_candidates.contains(&key) {
@@ -1020,6 +1030,77 @@ fn demote_history_key(
 /// their qualification crosses incarnations, so a cold discovery admits them
 /// as live candidates for their canonical rows (#4708 keeps the seed
 /// checkpoint system as the only cross-incarnation membership grant).
+pub(super) fn acknowledged_member(coverage: &SchedulingCoverage, key: &SchedulingKey) -> bool {
+    coverage.active_timers.contains(key)
+        || coverage.pending_wakes.contains(key)
+        || coverage.active_triggers.contains(key)
+        || coverage
+            .history
+            .get(&key.family)
+            .is_some_and(|history| history.keys.contains(key) || history.loaded_keys.contains(key))
+        || coverage
+            .observations
+            .iter()
+            .any(|o| &o.key == key && o.availability == SchedulingAvailability::Present)
+}
+
+/// Sparse recovery before the first full publication (including the old
+/// empty incomplete ACK) has no history window to carry forward.
+pub(super) fn unpublished_history(coverage: &SchedulingCoverage) -> bool {
+    coverage.revision > 1
+        && !coverage.active_timers_complete
+        && !coverage.pending_wakes_complete
+        && !coverage.active_triggers_complete
+        && coverage.history.is_empty()
+        && coverage.required_keys.is_empty()
+        && coverage.observations.is_empty()
+}
+
+/// Read-only bridge for old sparse ACKs. A frozen alias must describe the
+/// exact canonical version in this scope and must not postdate its ACK.
+pub(super) fn legacy_present_member(
+    tx: &Transaction<'_>,
+    key: &SchedulingKey,
+    known_version: Option<&stored::StoredScheduling>,
+    revision: u64,
+    material: &mut Material<'_, '_>,
+) -> Result<bool> {
+    const MATCH: &str = "agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4
+        AND revision<=?5 AND availability='present'";
+    let scope = material.scope;
+    let loaded_version;
+    let version = if let Some(version) = known_version {
+        version
+    } else {
+        let exists: bool = tx.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE {MATCH})"),
+            params![
+                scope.agent_id,
+                scope.identity_incarnation,
+                family_name(key.family),
+                key.id,
+                revision
+            ],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        loaded_version = stored::read_stored(tx, key, &scope.agent_id, Some(material))?;
+        let Some(version) = loaded_version.as_ref() else {
+            return Ok(false);
+        };
+        version
+    };
+    Ok(tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE {MATCH}
+            AND content_digest=?6 AND projection_digest=?7 AND status=?8 AND sort_at=?9 AND created_at=?10)"),
+        params![scope.agent_id, scope.identity_incarnation, family_name(key.family), key.id, revision,
+            version.content, version.projection, version.status, version.sort_at, version.created_at],
+        |r| r.get(0),
+    )?)
+}
+
 fn fixed_live_keys(
     tx: &Transaction<'_>,
     checkpoints: &[SchedulingContinuityCheckpoint],
