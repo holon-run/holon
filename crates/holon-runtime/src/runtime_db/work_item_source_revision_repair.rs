@@ -999,6 +999,7 @@ mod tests {
             )?;
             tx.execute(
                 "INSERT INTO input_evidence_eligibility
+                    (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
                  VALUES(?1,'upgrade','work_execution',?2,?3,1)",
                 rusqlite::params![seed_id, work_item_id, seed_proof],
             )?;

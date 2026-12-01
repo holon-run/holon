@@ -1371,6 +1371,7 @@ mod tests {
 
     fn downgrade_before_execution_protocol(db_path: &std::path::Path) -> Result<()> {
         let connection = open_connection(db_path)?;
+        crate::runtime_db::migrations::rewind_canonical_work_schema_for_test(&connection)?;
         connection.execute_batch(
             "DELETE FROM schema_migrations WHERE version >= 41;
              DROP TABLE operator_inbox_causes;
@@ -2826,8 +2827,16 @@ INSERT INTO storage_domains (
 );
 "#,
             )?;
-            // Materialize the foundation migration recorded below.
-            connection.execute_batch(MIGRATIONS[0].sql)?;
+            // Materialize the foundation and canonical Work projections recorded below.
+            for version in [1, 2, 6, 12] {
+                connection.execute_batch(
+                    MIGRATIONS
+                        .iter()
+                        .find(|step| step.version == version)
+                        .unwrap()
+                        .sql,
+                )?;
+            }
             for migration in &MIGRATIONS[..12] {
                 connection.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
@@ -4524,8 +4533,16 @@ INSERT INTO queue_entries (
   );
 "#,
             )?;
-            // Materialize the foundation migration recorded below.
-            connection.execute_batch(MIGRATIONS[0].sql)?;
+            // Materialize the foundation and canonical Work projections recorded below.
+            for version in [1, 2, 6, 12] {
+                connection.execute_batch(
+                    MIGRATIONS
+                        .iter()
+                        .find(|step| step.version == version)
+                        .unwrap()
+                        .sql,
+                )?;
+            }
             for migration in &MIGRATIONS[..17] {
                 connection.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
@@ -5101,8 +5118,16 @@ CREATE TABLE working_memory_deltas (
         {
             let connection = open_connection(&db_path)?;
             ensure_migration_table(&connection)?;
-            // Materialize the foundation migration recorded below.
-            connection.execute_batch(MIGRATIONS[0].sql)?;
+            // Materialize the foundation and canonical Work projections recorded below.
+            for version in [1, 2, 6, 12] {
+                connection.execute_batch(
+                    MIGRATIONS
+                        .iter()
+                        .find(|step| step.version == version)
+                        .unwrap()
+                        .sql,
+                )?;
+            }
             for migration in MIGRATIONS
                 .iter()
                 .filter(|migration| migration.version <= 14)

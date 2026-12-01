@@ -13,7 +13,7 @@ fn canonical_work_ownership_copies_bodyless_prunes_and_keeps_old_rows() -> Resul
     ensure_migration_table(&conn)?;
     conn.execute_batch(
         "PRAGMA foreign_keys=ON;
-         CREATE TABLE work_items(work_item_id TEXT PRIMARY KEY, agent_id TEXT, payload_json TEXT);
+         CREATE TABLE work_items(work_item_id TEXT PRIMARY KEY, agent_id TEXT, state TEXT NOT NULL, payload_json TEXT);
          CREATE TABLE wait_conditions(wait_condition_id TEXT PRIMARY KEY, agent_id TEXT, payload_json TEXT);
          CREATE TABLE work_item_continuations(continuation_id TEXT PRIMARY KEY, agent_id TEXT, payload_json TEXT);
          CREATE TABLE episode_continuity_seeds(seed_id TEXT PRIMARY KEY);
@@ -22,12 +22,27 @@ fn canonical_work_ownership_copies_bodyless_prunes_and_keeps_old_rows() -> Resul
            agent_id TEXT, identity_incarnation INTEGER, family TEXT, record_id TEXT,
            revision INTEGER, availability TEXT
          );
-         INSERT INTO work_items VALUES('existing', 'agent', '{}');
          INSERT INTO work_domain_records VALUES
            ('agent', 3, 'work', 'bodyless', 41, 'pruned'),
            ('agent', 3, 'wait', 'bodyless', 42, 'pruned'),
            ('agent', 3, 'frame', 'bodyless', 43, 'pruned'),
            ('agent', 3, 'work', 'unobserved', 44, 'absent');",
+    )?;
+    let payload = serde_json::json!({
+        "id": "existing",
+        "agent_id": "agent",
+        "workspace_id": "ws-test",
+        "revision": 1,
+        "objective": "Test work item",
+        "state": "open",
+        "plan_status": "draft",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    });
+    conn.execute(
+        "INSERT INTO work_items (work_item_id, agent_id, state, payload_json)
+         VALUES ('existing', 'agent', 'open', ?1)",
+        [payload.to_string()],
     )?;
     conn.execute_batch(holon_storage::schema::INPUT_EVIDENCE_SCHEMA)?;
     let migration = MIGRATIONS.iter().find(|row| row.version == 125).unwrap();
@@ -53,7 +68,8 @@ fn canonical_work_ownership_copies_bodyless_prunes_and_keeps_old_rows() -> Resul
         [],
     )?;
     conn.execute(
-        "UPDATE work_items SET payload_json='{\"changed\":true}' WHERE work_item_id='existing'",
+        "UPDATE work_items SET payload_json=json_set(payload_json, '$.revision', 2)
+         WHERE work_item_id='existing'",
         [],
     )?;
     assert!(conn.query_row(

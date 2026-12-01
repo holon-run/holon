@@ -187,6 +187,7 @@ fn loaded_seed_repository_binding_failure_rolls_back_and_retries_in_same_phase()
     )?;
     db.transaction(|tx| {
         seed(tx, "loaded-seed")?;
+        work_checkpoint::set_empty_upgrade_capture_for_test(tx, AGENT, "loaded-seed")?;
         tx.execute_batch(
             "CREATE TRIGGER reject_loaded_identity BEFORE INSERT ON agent_identities
              BEGIN SELECT RAISE(ABORT, 'after loaded seed binding'); END;",
@@ -217,7 +218,10 @@ fn loaded_seed_repository_binding_failure_rolls_back_and_retries_in_same_phase()
             .agent_identities()
             .create_legacy_materialized_with_relations(&identity, &Default::default())
             .unwrap_err();
-        assert!(format!("{error:#}").contains("after loaded seed binding"));
+        assert!(
+            format!("{error:#}").contains("after loaded seed binding"),
+            "{error:#}"
+        );
         let cost = cost("loaded-seed");
         assert_eq!(
             phase.finish()?,

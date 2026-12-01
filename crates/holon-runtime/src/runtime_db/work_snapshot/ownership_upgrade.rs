@@ -322,7 +322,7 @@ fn matches_fixed_body(
     Ok(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "b"))]
 mod tests {
     use super::*;
     use rusqlite::Connection;

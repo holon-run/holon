@@ -236,6 +236,7 @@ pub(crate) fn strip_retired_work_tables(db: &RuntimeDb) -> Result<()> {
 }
 
 #[test]
+#[cfg(holon_lib_test_shard = "b")]
 fn upgraded_work_load_write_and_prune_do_not_touch_retired_shadow_tables() -> Result<()> {
     let (dir, db) = legacy(|tx| {
         raw_legacy_work(tx, &work("fixed-open", WorkItemState::Open))?;

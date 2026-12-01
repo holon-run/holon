@@ -5162,6 +5162,11 @@ fn apply_migration_transaction(
     if migration.name == "destructive_operation_command_digest" {
         ensure_destructive_operation_command_digest_schema(transaction)?;
     }
+    if migration.name == "canonical_work_ownership" {
+        // Match the released baseline's column order before extending it.
+        backfill_wait_condition_payload_columns(transaction)?;
+        backfill_work_item_recheck_columns(transaction)?;
+    }
     transaction.execute_batch(migration.sql)?;
     if migration.name == "retire_work_item_in_flight" {
         refresh_retired_work_item_input_evidence(transaction)?;

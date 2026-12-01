@@ -295,6 +295,7 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
                 } else if proof_kind == "overlay" {
                     tx.execute(
                         "INSERT INTO input_evidence_eligibility
+                            (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
                          VALUES (?1,'upgrade','work_execution',?2,'{}',1)",
                         params![seed, WORK],
                     )?;

@@ -12,6 +12,32 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
     migrations::apply_migration(connection, migration, apply_runtime_backfill)
 }
 
+/// Remove v125's schema before a test rewinds a fully migrated fixture's ledger.
+#[cfg(test)]
+pub(crate) fn rewind_canonical_work_schema_for_test(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "DROP VIEW input_evidence_seed_membership;
+         ALTER TABLE input_evidence_eligibility DROP COLUMN normalized_revision_marker;
+         DROP TRIGGER work_item_pending_seed_invalidate;
+         DROP TRIGGER wait_condition_pending_seed_invalidate;
+         DROP TRIGGER work_frame_pending_seed_invalidate;
+         ALTER TABLE work_items DROP COLUMN work_pending_seed_id;
+         ALTER TABLE work_items DROP COLUMN work_publication_revision;
+         ALTER TABLE work_items DROP COLUMN identity_incarnation;
+         ALTER TABLE wait_conditions DROP COLUMN work_pending_seed_id;
+         ALTER TABLE wait_conditions DROP COLUMN work_publication_revision;
+         ALTER TABLE wait_conditions DROP COLUMN identity_incarnation;
+         ALTER TABLE work_item_continuations DROP COLUMN work_pending_seed_id;
+         ALTER TABLE work_item_continuations DROP COLUMN work_publication_revision;
+         ALTER TABLE work_item_continuations DROP COLUMN identity_incarnation;
+         DROP TABLE work_seed_members;
+         DROP TABLE work_seed_captures;
+         DROP TABLE work_prune_tombstones;",
+    )?;
+    connection.execute_batch(holon_storage::schema::INPUT_EVIDENCE_SCHEMA)?;
+    Ok(())
+}
+
 pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
     migrations::migrate(connection, apply_runtime_backfill)
 }
@@ -51,8 +77,6 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
             super::work_snapshot::capture_work_domain_upgrade_tx(transaction)?;
         }
         RuntimeBackfill::CanonicalWorkOwnership => {
-            migrations::backfill_wait_condition_payload_columns(transaction)?;
-            migrations::backfill_work_item_recheck_columns(transaction)?;
             super::work_snapshot::backfill_canonical_work_ownership_tx(transaction)?;
             migrations::backfill_work_item_blocker_wait_provenance_tx(transaction)?;
             super::input_evidence_snapshot::work_execution_upgrade::normalize_tx(transaction)?;
