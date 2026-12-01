@@ -242,7 +242,7 @@ fn prove_empty_summary_domains(tx: &Transaction<'_>, scope: &InputEvidenceScope)
         ("tool_executions", "agent_id"),
         ("execution_protocol_attempts", "agent_id"),
         ("execution_protocol_work_items", "agent_id"),
-        ("work_domain_records", "agent_id"),
+        ("work_prune_tombstones", "agent_id"),
         ("task_domain_records", "agent_id"),
         ("input_evidence_current", "agent_id"),
         ("task_domain_import_inventory", "agent_id"),
@@ -262,10 +262,10 @@ fn prove_empty_summary_domains(tx: &Transaction<'_>, scope: &InputEvidenceScope)
           AND EXISTS(SELECT 1 FROM episode_continuity_seeds s WHERE s.seed_id=c.seed_id
               AND s.agent_id=c.agent_id AND s.identity_incarnation=c.identity_incarnation
               AND s.import_required=0)
-          AND EXISTS(SELECT 1 FROM work_domain_captures w WHERE w.seed_id=c.seed_id)
+          AND EXISTS(SELECT 1 FROM work_seed_captures w WHERE w.seed_id=c.seed_id)
           AND EXISTS(SELECT 1 FROM task_domain_captures t WHERE t.seed_id=c.seed_id)
           AND EXISTS(SELECT 1 FROM input_evidence_captures i WHERE i.seed_id=c.seed_id)
-          AND NOT EXISTS(SELECT 1 FROM work_domain_eligibility w WHERE w.seed_id=c.seed_id)
+          AND NOT EXISTS(SELECT 1 FROM work_seed_members w WHERE w.seed_id=c.seed_id)
           AND NOT EXISTS(SELECT 1 FROM task_domain_eligibility t WHERE t.seed_id=c.seed_id)
           AND NOT EXISTS(SELECT 1 FROM input_evidence_eligibility i WHERE i.seed_id=c.seed_id)
           AND NOT EXISTS(SELECT 1 FROM episode_continuity_members e WHERE e.seed_id=c.seed_id))))",

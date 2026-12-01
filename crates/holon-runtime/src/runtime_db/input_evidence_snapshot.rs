@@ -55,6 +55,9 @@ mod provider_replay;
 #[path = "input_evidence_legacy_brief.rs"]
 mod legacy_brief;
 
+#[path = "input_evidence_work_execution_upgrade.rs"]
+pub(super) mod work_execution_upgrade;
+
 #[path = "input_evidence_dispatch_briefs.rs"]
 mod dispatch_briefs;
 pub(crate) use dispatch_briefs::{
@@ -380,27 +383,6 @@ impl Fingerprint {
         left.frozen_payload_digest = None;
         right.frozen_payload_digest = None;
         left == right
-    }
-
-    /// Only a candidate until that proof's original bytes and legacy body
-    /// have both been checked. Do not normalize either persisted fingerprint.
-    fn v113_work_execution_candidate(&self, key: &Key, current: &Self, fixed: bool) -> bool {
-        if key.family != Family::WorkExecution {
-            return false;
-        }
-        let Some(prefix) = current.revision_marker.strip_suffix(":paused") else {
-            return false;
-        };
-        if self.revision_marker != format!("{prefix}:needs_repair") {
-            return false;
-        }
-        let mut candidate = current.clone();
-        candidate.revision_marker.clone_from(&self.revision_marker);
-        if fixed {
-            self.same_metadata(&candidate)
-        } else {
-            *self == candidate
-        }
     }
 }
 #[derive(Debug, Clone)]
@@ -2807,18 +2789,12 @@ fn binding_on(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Bindin
 }
 /// Metadata qualification can run before the request's body budget check.
 /// The returned digest set is checked after its one selected materialization.
-#[derive(Default)]
-struct FixedBodyDigests {
-    exact: BTreeSet<String>,
-    v113: BTreeSet<String>,
-}
-
 fn require_eligible_metadata(
     tx: &Transaction<'_>,
     binding: &Binding,
     key: &Key,
     current: &Fingerprint,
-) -> Result<FixedBodyDigests> {
+) -> Result<BTreeSet<String>> {
     let seed = binding
         .seed_id
         .as_deref()
@@ -2829,28 +2805,20 @@ fn require_eligible_metadata(
         r.get::<_, String>(0)
     })?;
     let mut matched = false;
-    let mut digests = FixedBodyDigests::default();
+    let mut digests = BTreeSet::new();
     for row in rows {
         let frozen: Fingerprint = serde_json::from_str(&row?)?;
         if frozen.same_metadata(current) {
             matched = true;
             if let Some(digest) = frozen.frozen_payload_digest {
-                digests.exact.insert(digest);
-            }
-        } else if frozen.v113_work_execution_candidate(key, current, true) {
-            matched = true;
-            if let Some(digest) = frozen.frozen_payload_digest {
-                digests.v113.insert(digest);
+                digests.insert(digest);
             }
         }
     }
     if !matched {
         return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
-    if requires_frozen_body_digest(key, current)
-        && digests.exact.is_empty()
-        && digests.v113.is_empty()
-    {
+    if requires_frozen_body_digest(key, current) && digests.is_empty() {
         return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
             "fixed input {} has no frozen body digest",
             key.id
@@ -2858,32 +2826,6 @@ fn require_eligible_metadata(
         .into());
     }
     Ok(digests)
-}
-fn validate_fixed_body_digest(
-    key: &Key,
-    current: &Fingerprint,
-    digests: &FixedBodyDigests,
-    payload: &str,
-    actual: &str,
-) -> Result<()> {
-    if digests.exact.contains(actual) {
-        return Ok(());
-    }
-    validate_v113_work_execution_body(key, current, payload, digests.v113.contains(actual))
-}
-
-fn validate_v113_work_execution_body(
-    key: &Key,
-    current: &Fingerprint,
-    payload: &str,
-    raw_digest_matches: bool,
-) -> Result<()> {
-    if !raw_digest_matches
-        || !holon_storage::execution::is_v113_work_item_payload(payload, &current.revision_marker)
-    {
-        return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
-    }
-    Ok(())
 }
 /// Writers and unbound/offline recovery validate before rewriting the row.
 /// Their finite proof is not a request materialization, so use the fixed actor
@@ -2907,8 +2849,8 @@ fn require_eligible(
         let payload = bounded_body_payload(tx, &agent, key, current)?;
         let digest = prepare_attribution::hash(payload.as_bytes());
         legacy_brief::validate_payload_digest(tx, &agent, key, current, &payload, &digest)?;
-        if requires_frozen_body_digest(key, current) {
-            validate_fixed_body_digest(key, current, &digests, &payload, &digest)?;
+        if requires_frozen_body_digest(key, current) && !digests.contains(&digest) {
+            return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
         }
     }
     Ok(())
@@ -2931,17 +2873,9 @@ fn bounded_body_payload(
 ) -> Result<String> {
     payload_on(tx, agent, key)?.context("qualified input body missing")
 }
-/// Returns whether the raw body must also prove the v113 marker change.
-fn alias_metadata_match(key: &Key, alias: &Alias, current: &Fingerprint) -> Result<bool> {
+fn alias_metadata_match(key: &Key, alias: &Alias, current: &Fingerprint) -> Result<()> {
     if alias.fingerprint == *current {
-        return Ok(false);
-    }
-    if alias.attempt_turn_proof.is_none()
-        && alias
-            .fingerprint
-            .v113_work_execution_candidate(key, current, false)
-    {
-        return Ok(true);
+        return Ok(());
     }
     Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into())
 }
@@ -2953,15 +2887,11 @@ fn validate_alias_body(
     fingerprint: &Fingerprint,
     alias: &Alias,
 ) -> Result<()> {
-    let v113 = alias_metadata_match(key, alias, fingerprint)?;
+    alias_metadata_match(key, alias, fingerprint)?;
     let payload = bounded_body_payload(tx, agent, key, fingerprint)?;
     let actual = prepare_attribution::hash(payload.as_bytes());
     legacy_brief::validate_payload_digest(tx, agent, key, fingerprint, &payload, &actual)?;
-    let raw_digest_matches = alias.digest.as_deref() == Some(actual.as_str());
-    if v113 {
-        return validate_v113_work_execution_body(key, fingerprint, &payload, raw_digest_matches);
-    }
-    if !raw_digest_matches {
+    if alias.digest.as_deref() != Some(actual.as_str()) {
         return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
     Ok(())

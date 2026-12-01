@@ -84,6 +84,7 @@ fn capture(
 #[test]
 fn bounded_wait_witness_accepts_nanosecond_original_write_from_work_snapshot() -> Result<()> {
     let f = Fixture::new()?;
+    crate::runtime_db::work_snapshot::tests::strip_retired_work_tables(&f.db)?;
     let mut live = namespace_wait(&f.scope.agent_id, f.at);
     live.expires_at = Some(f.at + chrono::Duration::seconds(60));
     let mut predecessor = live.clone();
@@ -337,33 +338,18 @@ fn resolved_exact_result_claim_survives_history_window_without_body_decode() -> 
             [&resolved.id],
         )?;
         assert!(wait_task_result::has_resolved_claim_tx(tx, &guard)?);
-        let (digest, fingerprint): (String, String) = tx.query_row(
-            "SELECT content_digest,fingerprint_json FROM work_domain_records
-             WHERE agent_id=?1 AND identity_incarnation=?2
-               AND family='wait' AND record_id=?3",
-            params![f.scope.agent_id, f.scope.identity_incarnation, resolved.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
         tx.execute(
-            "UPDATE work_domain_records SET availability='pruned',
-               content_digest=NULL,fingerprint_json=NULL
-             WHERE agent_id=?1 AND identity_incarnation=?2
-               AND family='wait' AND record_id=?3",
+            "INSERT INTO work_prune_tombstones
+               (agent_id,identity_incarnation,family,record_id,prune_revision)
+             VALUES(?1,?2,'wait',?3,1)",
             params![f.scope.agent_id, f.scope.identity_incarnation, resolved.id],
         )?;
         assert!(!wait_task_result::has_resolved_claim_tx(tx, &guard)?);
         tx.execute(
-            "UPDATE work_domain_records SET availability='present',
-               content_digest=?4,fingerprint_json=?5
+            "DELETE FROM work_prune_tombstones
              WHERE agent_id=?1 AND identity_incarnation=?2
                AND family='wait' AND record_id=?3",
-            params![
-                f.scope.agent_id,
-                f.scope.identity_incarnation,
-                resolved.id,
-                digest,
-                fingerprint
-            ],
+            params![f.scope.agent_id, f.scope.identity_incarnation, resolved.id],
         )?;
         guard.waiter_work_item_id = None;
         assert!(!wait_task_result::has_resolved_claim_tx(tx, &guard)?);

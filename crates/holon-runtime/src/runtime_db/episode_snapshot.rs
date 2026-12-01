@@ -490,7 +490,17 @@ pub(super) fn bind_unbound_episode_continuity_tx(
     identity: &AgentIdentityRecord,
     bound_at: DateTime<Utc>,
 ) -> Result<bool> {
-    EPISODE_STORAGE.bind_unbound_episode_continuity_tx(tx, identity, bound_at)
+    let did_bind = EPISODE_STORAGE.bind_unbound_episode_continuity_tx(tx, identity, bound_at)?;
+    if did_bind {
+        super::work_snapshot::bind_fixed_work_seed_tx(
+            tx,
+            &crate::runtime::resident_input_evidence::InputEvidenceScope {
+                agent_id: identity.agent_id.clone(),
+                identity_incarnation: identity.incarnation,
+            },
+        )?;
+    }
+    Ok(did_bind)
 }
 
 #[cfg(test)]

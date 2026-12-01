@@ -250,11 +250,13 @@ fn scoped_timer_fire_refuses_unqualified_wait_instead_of_adopting_it() -> Result
         |row| row.get(0),
     )?;
     assert_eq!(status, "active");
-    let aliases: i64 = f.db.connection()?.query_row(
-        "SELECT count(*) FROM work_domain_records WHERE agent_id=?1 AND family='wait' AND record_id=?2",
-        rusqlite::params![f.scope.agent_id, wait.id], |row|row.get(0),
+    let qualified: bool = f.db.connection()?.query_row(
+        "SELECT identity_incarnation IS NOT NULL OR work_pending_seed_id IS NOT NULL
+         FROM wait_conditions WHERE agent_id=?1 AND wait_condition_id=?2",
+        rusqlite::params![f.scope.agent_id, wait.id],
+        |row| row.get(0),
     )?;
-    assert_eq!(aliases, 0);
+    assert!(!qualified);
     Ok(())
 }
 

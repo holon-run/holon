@@ -38,21 +38,26 @@ pub(crate) fn prepare_unbound_work_wait_cleanup_tx<'a, 'lease>(
     let mut bytes = 0usize;
     for id in wait_ids {
         let key = WorkKey::new(WorkFamily::Wait, id);
-        let Some(expected) = qualification::eligible_digest(tx, Some(&scope.seed_id), &key)? else {
+        if !qualification::fixed_member(tx, &scope.seed_id, &key)? {
             // Historical global cleanup keeps its old write set. A late row
             // outside this fixed seed gains no current qualification.
             continue;
-        };
+        }
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wait_conditions WHERE wait_condition_id=?1 AND agent_id=?2 AND work_pending_seed_id=?3)",
+            params![id, scope.agent_id, scope.seed_id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            pending && !is_pruned_anywhere(tx, &key)?,
+            "fixed startup Wait lacks its original pending grant"
+        );
         let length: usize = tx.query_row("SELECT length(CAST(payload_json AS BLOB)) FROM wait_conditions WHERE wait_condition_id=?1",
             [id], |row| row.get(0))?;
         bytes = bytes.saturating_add(length);
 
         let stored =
             stored_on(tx, &scope.agent_id, &key)?.context("fixed startup Wait disappeared")?;
-        ensure!(
-            stored.digest() == expected,
-            "fixed startup Wait changed without its original writer"
-        );
         let CanonicalWorkRecord::Wait(wait) = &stored.record else {
             unreachable!()
         };
@@ -119,52 +124,16 @@ pub(crate) fn register_unbound_work_wait_cleanup_tx(
             current.id == prior.id && current.agent_id == prior.agent_id,
             "unbound startup Wait scope changed"
         );
-        let original: Option<(String, i64)> = tx.query_row(
-            "SELECT original_digest,revision FROM work_domain_seed_recovery_current WHERE seed_id=?1 AND family='wait' AND record_id=?2",
-            params![proof.scope.seed_id,id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-        let (anchor, revision) = original.map_or_else(
-            || Ok::<_, anyhow::Error>((before.digest(), 1i64)),
-            |(digest, revision)| {
-                Ok((
-                    digest,
-                    revision
-                        .checked_add(1)
-                        .context("unbound Work revision overflow")?,
-                ))
-            },
+        let affected = tx.execute(
+            "UPDATE wait_conditions SET work_pending_seed_id=?3
+             WHERE wait_condition_id=?1 AND agent_id=?2 AND identity_incarnation IS NULL
+               AND work_pending_seed_id IS NULL",
+            params![id, proof.scope.agent_id, proof.scope.seed_id],
         )?;
-        let actual = after.digest();
-        tx.execute("INSERT INTO work_domain_seed_recovery_current(seed_id,family,record_id,original_digest,content_digest,revision)
-            VALUES(?1,'wait',?2,?3,?4,?5) ON CONFLICT(seed_id,family,record_id) DO UPDATE SET content_digest=excluded.content_digest,revision=excluded.revision",
-            params![proof.scope.seed_id,id,anchor,actual,revision])?;
-        let readback: String = tx.query_row("SELECT content_digest FROM work_domain_seed_recovery_current WHERE seed_id=?1 AND family='wait' AND record_id=?2",
-            params![proof.scope.seed_id,id], |row| row.get(0))?;
-        ensure!(readback == actual, "unbound Work Wait overlay ACK differs");
+        ensure!(
+            affected == 1,
+            "typed startup Wait did not restore its pending grant"
+        );
     }
     Ok(())
-}
-
-pub(super) fn digest_override_tx(
-    tx: &Transaction<'_>,
-    seed: &str,
-    key: &WorkKey,
-    fixed: Option<String>,
-) -> Result<Option<String>> {
-    if key.family != WorkFamily::Wait {
-        return Ok(fixed);
-    }
-    let overlay: Option<(String,String)> = tx.query_row(
-        "SELECT original_digest,content_digest FROM work_domain_seed_recovery_current WHERE seed_id=?1 AND family='wait' AND record_id=?2",
-        params![seed,key.id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-    let Some((original, current)) = overlay else {
-        return Ok(fixed);
-    };
-    let fixed = fixed.context("unbound Work overlay has no original fixed member")?;
-    ensure!(
-        fixed == original || fixed == current,
-        "unbound Work overlay conflicts with a later fixed import version"
-    );
-    ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM work_domain_eligibility WHERE seed_id=?1 AND family='wait' AND record_id=?2 AND content_digest=?3)",
-        params![seed,key.id,original], |row| row.get::<_,bool>(0))?, "unbound Work overlay anchor is not a fixed member");
-    Ok(Some(current))
 }

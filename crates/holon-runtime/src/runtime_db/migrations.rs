@@ -50,6 +50,13 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         RuntimeBackfill::WorkDomain => {
             super::work_snapshot::capture_work_domain_upgrade_tx(transaction)?;
         }
+        RuntimeBackfill::CanonicalWorkOwnership => {
+            migrations::backfill_wait_condition_payload_columns(transaction)?;
+            migrations::backfill_work_item_recheck_columns(transaction)?;
+            super::work_snapshot::backfill_canonical_work_ownership_tx(transaction)?;
+            migrations::backfill_work_item_blocker_wait_provenance_tx(transaction)?;
+            super::input_evidence_snapshot::work_execution_upgrade::normalize_tx(transaction)?;
+        }
         RuntimeBackfill::TaskDomain => {
             super::task_snapshot::capture_task_domain_upgrade_tx(transaction)?;
             super::task_snapshot::capture_status_sources_upgrade_tx(transaction)?;

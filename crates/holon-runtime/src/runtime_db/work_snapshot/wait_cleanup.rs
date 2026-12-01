@@ -194,8 +194,7 @@ fn register_wait_cleanup_ids_tx<'a>(
             "Wait cleanup changed ownership or did not cancel the original Wait"
         );
         ensure!(
-            !alias(tx, &proof.scope, key)?
-                .is_some_and(|alias| alias.availability == WorkAvailability::Pruned),
+            !is_pruned_anywhere(tx, key)?,
             "Wait cleanup resurrected a pruned record"
         );
         if before.payload == after.payload && before.fingerprint == after.fingerprint {
@@ -203,17 +202,7 @@ fn register_wait_cleanup_ids_tx<'a>(
         }
         body_bytes = body_bytes.saturating_add(after.payload.len());
 
-        upsert_alias(
-            tx,
-            &proof.scope,
-            key,
-            &Alias {
-                revision,
-                availability: WorkAvailability::Present,
-                digest: Some(after.digest()),
-                fingerprint: Some(after.fingerprint.clone()),
-            },
-        )?;
+        publish_owned(tx, &proof.scope, key, revision)?;
         relations::register_wait_edges_tx(tx, &proof.scope, wait, revision, false)?;
         update_wait_membership(&mut coverage, wait);
         coverage
@@ -242,26 +231,9 @@ fn register_wait_cleanup_ids_tx<'a>(
                 current.payload == stored.payload && current.fingerprint == stored.fingerprint,
                 "Wait cleanup owner changed in the original transaction"
             );
-            let version = qualification::validate_member(
-                tx,
-                &proof.scope,
-                binding(tx, &proof.scope)?.as_deref(),
-                &child,
-                &current,
-            )?;
+            let version = qualification::validate_member(tx, &proof.scope, &child)?;
             body_bytes = body_bytes.saturating_add(current.payload.len());
 
-            upsert_alias(
-                tx,
-                &proof.scope,
-                &child,
-                &Alias {
-                    revision: version,
-                    availability: WorkAvailability::Present,
-                    digest: Some(current.digest()),
-                    fingerprint: Some(current.fingerprint.clone()),
-                },
-            )?;
             match &current.record {
                 CanonicalWorkRecord::Work(work) => {
                     ensure!(
@@ -380,7 +352,7 @@ fn register_state_less_waits(
             .context("State-less startup Wait has no original qualification")?;
         let after = stored_on(tx, &proof.scope.agent_id, key)?
             .context("State-less startup Wait disappeared")?;
-        let prior = alias(tx, &proof.scope, key)?;
+        let prior = publication(tx, &proof.scope, key)?;
         ensure!(
             !prior
                 .as_ref()
@@ -396,17 +368,7 @@ fn register_state_less_waits(
         bytes = bytes.saturating_add(after.payload.len());
 
         if before.payload != after.payload || before.fingerprint != after.fingerprint {
-            upsert_alias(
-                tx,
-                &proof.scope,
-                key,
-                &Alias {
-                    revision: 1,
-                    availability: WorkAvailability::Present,
-                    digest: Some(after.digest()),
-                    fingerprint: Some(after.fingerprint.clone()),
-                },
-            )?;
+            publish_owned(tx, &proof.scope, key, 1)?;
         }
         let CanonicalWorkRecord::Wait(wait) = &after.record else {
             unreachable!()
@@ -475,16 +437,12 @@ fn prepare_existing(
     let mut qualified_waits = BTreeSet::new();
     for id in wait_ids {
         let key = WorkKey::new(WorkFamily::Wait, id);
-        let prior = alias(tx, scope, &key)?;
+        let prior = publication(tx, scope, &key)?;
         ensure!(
-            !prior
-                .as_ref()
-                .is_some_and(|a| a.availability == WorkAvailability::Pruned),
+            !is_pruned_anywhere(tx, &key)?,
             "startup Wait cannot reuse a pruned ID"
         );
-        if prior.is_some_and(|a| a.availability == WorkAvailability::Present)
-            || qualification::eligible_digest(tx, seed.as_deref(), &key)?.is_some()
-        {
+        if prior.is_some_and(|a| a.availability == WorkAvailability::Present) {
             qualified_waits.insert(id.clone());
         }
     }

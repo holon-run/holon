@@ -408,7 +408,12 @@ fn cold_writer_rejects_raw_late_rows_foreign_live_and_retired_scopes() -> Result
     let raw_work = WorkItemRecord::new("cold-fixture", "raw late", WorkItemState::Open);
     db.work_items().insert_new(&raw_work)?;
     assert!(writer.insert_work(&raw_work).is_err());
-    assert_eq!(count(&db, "work_domain_records")?, 0);
+    assert!(!db.connection()?.query_row(
+        "SELECT identity_incarnation IS NOT NULL OR work_pending_seed_id IS NOT NULL
+         FROM work_items WHERE work_item_id=?1",
+        [&raw_work.id],
+        |r| r.get::<_, bool>(0),
+    )?);
     let mut state = db.agent_states().latest("cold-fixture")?.unwrap();
     state.status = AgentStatus::AwakeIdle;
     db.agent_states().upsert_for_fixture(&state)?;

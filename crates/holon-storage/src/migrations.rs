@@ -4713,6 +4713,11 @@ CREATE INDEX IF NOT EXISTS idx_usage_attempts_model_day ON usage_attempts(model_
         // is unchanged.
         sql: "",
     },
+    Migration {
+        version: 125,
+        name: "canonical_work_ownership",
+        sql: schema::CANONICAL_WORK_OWNERSHIP_SCHEMA,
+    },
 ];
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {
@@ -4997,6 +5002,7 @@ pub enum RuntimeBackfill {
     EpisodeContinuity,
     InputEvidence,
     WorkDomain,
+    CanonicalWorkOwnership,
     TaskDomain,
     Scheduling,
     CurrentRead,
@@ -5170,6 +5176,7 @@ fn apply_migration_transaction(
         "explicit_episode_continuity" => Some(RuntimeBackfill::EpisodeContinuity),
         "qualified_input_evidence" => Some(RuntimeBackfill::InputEvidence),
         "qualified_work_wait_continuation" => Some(RuntimeBackfill::WorkDomain),
+        "canonical_work_ownership" => Some(RuntimeBackfill::CanonicalWorkOwnership),
         "qualified_task_result_domain" => {
             transaction.execute_batch(schema::TASK_STOP_SCHEMA)?;
             Some(RuntimeBackfill::TaskDomain)
@@ -9409,55 +9416,30 @@ pub fn backfill_wait_condition_payload_columns(connection: &Connection) -> Resul
     Ok(())
 }
 
-/// Backfills `blocked_by_wait_id` for work items whose blocker predates
-/// blocker provenance. The blocker is attributed to the most recent wait on
-/// the same work item whose `waiting_for` equals the blocker text; blockers
-/// without a matching wait keep `None` (independent). Idempotent: payloads
-/// that already carry provenance are left untouched.
-///
-/// The payload rewrite and the matching Work eligibility digest move in one
-/// `IMMEDIATE` transaction: v94 captured the payload digest before this
-/// backfill, so a rewritten payload without the refreshed digest would fail
-/// the startup qualification check.
-pub fn backfill_work_item_blocker_wait_provenance(connection: &mut Connection) -> Result<()> {
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let updates = backfill_work_item_blocker_wait_provenance_tx(&transaction)?;
-    let reconciled = reconcile_work_domain_eligibility_tx(&transaction)?;
-    transaction.commit()?;
-    if updates > 0 {
-        tracing::info!(updates, "backfilled work item blocker wait provenance");
-    }
-    if reconciled > 0 {
-        tracing::info!(
-            reconciled,
-            "refreshed work domain eligibility for backfilled blockers"
-        );
-    }
-    Ok(())
-}
-
-fn backfill_work_item_blocker_wait_provenance_tx(transaction: &Transaction<'_>) -> Result<usize> {
-    if !table_exists_tx(transaction, "work_items")?
-        || !table_exists_tx(transaction, "wait_conditions")?
-    {
-        return Ok(0);
-    }
-    let rows: Vec<(String, String)> = transaction
-        .prepare("SELECT work_item_id, payload_json FROM work_items WHERE blocked_by IS NOT NULL")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+/// v125-only normalization for historical Work whose ownership or pending
+/// seed is proven. Fixed checkpoints and the retired shadow rows stay frozen.
+pub fn backfill_work_item_blocker_wait_provenance_tx(transaction: &Transaction<'_>) -> Result<()> {
+    let rows: Vec<(String, String, String, Option<String>)> = transaction
+        .prepare(
+            "SELECT work_item_id, agent_id, payload_json, work_pending_seed_id FROM work_items
+             WHERE blocked_by IS NOT NULL
+               AND (identity_incarnation IS NOT NULL OR work_pending_seed_id IS NOT NULL)",
+        )?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut updates = 0usize;
-    for (work_item_id, payload) in rows {
+    for (work_item_id, agent_id, payload, pending_seed) in rows {
         let mut record: WorkItemRecord = serde_json::from_str(&payload)
             .context("decoding work item payload for blocker provenance backfill")?;
+        let Some(blocked_by) = record.blocked_by.as_deref() else {
+            continue;
+        };
         if record.blocked_by_wait_id.is_some() {
             continue;
         }
-        let Some(blocked_by) = record.blocked_by.clone() else {
-            continue;
-        };
-        let Some(owner_wait_id) = blocker_wait_id_tx(transaction, &work_item_id, &blocked_by)?
+        let Some(owner_wait_id) =
+            historical_blocker_wait_id_tx(transaction, &agent_id, &work_item_id, blocked_by)?
         else {
             continue;
         };
@@ -9466,123 +9448,43 @@ fn backfill_work_item_blocker_wait_provenance_tx(transaction: &Transaction<'_>) 
             "UPDATE work_items SET payload_json = ?1 WHERE work_item_id = ?2",
             params![serde_json::to_string(&record)?, work_item_id],
         )?;
-        updates += 1;
+        if let Some(seed) = pending_seed {
+            // The general mutation trigger invalidates the grant. This finite
+            // rewrite in the migration preserves the already-proven row.
+            transaction.execute(
+                "UPDATE work_items SET work_pending_seed_id=?1
+                 WHERE work_item_id=?2 AND agent_id=?3",
+                params![seed, work_item_id, agent_id],
+            )?;
+        }
     }
-    Ok(updates)
+    Ok(())
 }
 
-/// Blocker-to-wait attribution shared by the backfill and its eligibility
-/// reconciliation so both agree on which wait owns a `blocked_by` value.
-fn blocker_wait_id_tx(
+/// Returns the unambiguous most recently updated Wait for this legacy blocker.
+pub fn historical_blocker_wait_id_tx(
     transaction: &Transaction<'_>,
+    agent_id: &str,
     work_item_id: &str,
     blocked_by: &str,
 ) -> Result<Option<String>> {
-    transaction
-        .query_row(
-            "SELECT wait_condition_id FROM wait_conditions
-             WHERE work_item_id = ?1 AND waiting_for = ?2
-             ORDER BY updated_at DESC
-             LIMIT 1",
-            params![work_item_id, blocked_by],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
-}
-
-/// Moves `work_domain_eligibility.content_digest` to the rewritten payload for
-/// records whose captured bytes differ from the current payload only by the
-/// backfilled `blocked_by_wait_id`. Idempotent and fail-closed: a digest that
-/// cannot be attributed to this exact rewrite is left for the startup
-/// qualification check to reject instead of being rewritten.
-fn reconcile_work_domain_eligibility_tx(transaction: &Transaction<'_>) -> Result<usize> {
-    if !table_exists_tx(transaction, "work_items")?
-        || !table_exists_tx(transaction, "wait_conditions")?
-        || !table_exists_tx(transaction, "work_domain_eligibility")?
-    {
-        return Ok(0);
+    let mut statement = transaction.prepare(
+        "SELECT wait_condition_id, updated_at FROM wait_conditions
+         WHERE agent_id=?1 AND work_item_id=?2 AND waiting_for=?3
+         ORDER BY updated_at DESC, wait_condition_id LIMIT 2",
+    )?;
+    let mut rows = statement.query(params![agent_id, work_item_id, blocked_by])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let id: String = row.get(0)?;
+    let updated_at: String = row.get(1)?;
+    if let Some(other) = rows.next()? {
+        if other.get::<_, String>(1)? == updated_at {
+            return Ok(None);
+        }
     }
-    let aliases_available = table_exists_tx(transaction, "work_domain_records")?;
-    let rows: Vec<(String, String, String)> = transaction
-        .prepare(
-            "SELECT work_item_id, payload_json, blocked_by FROM work_items
-             WHERE blocked_by IS NOT NULL",
-        )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut updated = 0usize;
-    for (work_item_id, payload, blocked_by) in rows {
-        let record: WorkItemRecord = serde_json::from_str(&payload)
-            .context("decoding work item payload for eligibility reconciliation")?;
-        let (Some(wait_id), Some(record_blocked_by)) =
-            (record.blocked_by_wait_id.clone(), record.blocked_by.clone())
-        else {
-            continue;
-        };
-        // The wait is attributed to the stored blocker, not to a payload that
-        // disagrees with the stored blocker.
-        if record_blocked_by != blocked_by {
-            continue;
-        }
-        let current_digest = bytes_sha256_hex(payload.as_bytes());
-        let mut captured = record;
-        captured.blocked_by_wait_id = None;
-        let captured_digest = bytes_sha256_hex(serde_json::to_vec(&captured)?.as_slice());
-        if captured_digest == current_digest {
-            continue;
-        }
-        if blocker_wait_id_tx(transaction, &work_item_id, &blocked_by)?.as_deref()
-            != Some(wait_id.as_str())
-        {
-            continue;
-        }
-        if aliases_available
-            && transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM work_domain_records
-                 WHERE family = 'work' AND record_id = ?1 AND availability = 'present')",
-                [&work_item_id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            continue;
-        }
-        let targets: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM work_domain_eligibility
-             WHERE family = 'work' AND record_id = ?1 AND content_digest = ?2",
-            params![work_item_id, captured_digest],
-            |row| row.get(0),
-        )?;
-        if targets == 0 {
-            let already_current: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM work_domain_eligibility
-                 WHERE family = 'work' AND record_id = ?1 AND content_digest = ?2)",
-                params![work_item_id, current_digest],
-                |row| row.get(0),
-            )?;
-            if !already_current {
-                tracing::warn!(
-                    work_item_id,
-                    captured_digest,
-                    current_digest,
-                    "work domain eligibility diverges beyond blocker provenance; leaving it to startup qualification"
-                );
-            }
-            continue;
-        }
-        let moved = transaction.execute(
-            "UPDATE work_domain_eligibility SET content_digest = ?1
-             WHERE family = 'work' AND record_id = ?2 AND content_digest = ?3",
-            params![current_digest, work_item_id, captured_digest],
-        )?;
-        if moved == 0 {
-            bail!(
-                "blocker provenance eligibility update matched 0 rows for {work_item_id}; refusing to report success"
-            );
-        }
-        updated += usize::try_from(moved)?;
-    }
-    Ok(updated)
+    Ok(Some(id))
 }
 
 pub fn backfill_work_item_recheck_columns(connection: &Connection) -> Result<()> {

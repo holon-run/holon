@@ -17,18 +17,11 @@ use crate::{
     types::{QueueEntryRecord, WaitConditionRecord, WaitConditionStatus},
 };
 
-// The same current/seed membership as the Work loader, without historical bodies.
+// The same canonical qualification as the Work loader, without historical bodies.
 const QUALIFIED_WAIT: &str = "
-    (EXISTS(SELECT 1 FROM work_domain_records a
-       WHERE a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family='wait'
-         AND a.record_id=c.wait_condition_id AND a.availability='present')
-     OR (NOT EXISTS(SELECT 1 FROM work_domain_records a
-       WHERE a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family='wait'
-         AND a.record_id=c.wait_condition_id)
-       AND EXISTS(SELECT 1 FROM work_domain_eligibility e
-         JOIN agent_episode_continuity b ON b.seed_id=e.seed_id
-         WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.policy_version=1
-           AND e.family='wait' AND e.record_id=c.wait_condition_id)))";
+    (c.identity_incarnation=?2
+     AND NOT EXISTS(SELECT 1 FROM work_prune_tombstones p
+       WHERE p.family='wait' AND p.record_id=c.wait_condition_id))";
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct WaitTaskResultWitness {

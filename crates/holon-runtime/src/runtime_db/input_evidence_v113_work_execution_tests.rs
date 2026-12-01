@@ -37,7 +37,13 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
         1
     );
     let digest = bytes_digest(LEGACY.as_bytes());
-    for id in ["alias", "fixed", "overlay"] {
+    for id in [
+        "alias",
+        "fixed",
+        "overlay",
+        "wrong-bytes",
+        "wrong-incarnation",
+    ] {
         let key = Key::new(Family::WorkExecution, id);
         tx.execute(
             "INSERT INTO execution_protocol_work_items VALUES('agent-a',?1,7,3,'needs_repair',?2)",
@@ -45,13 +51,22 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
         )?;
         let mut before = fingerprint_on(&tx, "agent-a", &key)?.unwrap();
         assert_eq!(before.revision_marker, "7:3:needs_repair");
-        if id == "alias" {
+        if matches!(id, "alias" | "wrong-bytes" | "wrong-incarnation") {
+            let writer = InputEvidenceScope {
+                identity_incarnation: if id == "wrong-incarnation" { 2 } else { 1 },
+                ..scope.clone()
+            };
+            let proof_digest = if id == "wrong-bytes" {
+                "wrong digest"
+            } else {
+                &digest
+            };
             upsert_alias_tx(
                 &tx,
-                &scope,
+                &writer,
                 &key,
                 &before,
-                Some(&digest),
+                Some(proof_digest),
                 true,
                 None,
                 "committed_writer",
@@ -61,7 +76,7 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
             before.frozen_payload_digest = Some(digest.clone());
             let proof = serde_json::to_string(&before)?;
             tx.execute(
-                "INSERT INTO input_evidence_eligibility VALUES('seed-a','upgrade','work_execution',?1,?2,1)",
+                "INSERT INTO input_evidence_eligibility(seed_id,capture_phase,family,record_id,fingerprint_json,mandatory) VALUES('seed-a','upgrade','work_execution',?1,?2,1)",
                 params![id, proof],
             )?;
             if id == "overlay" {
@@ -89,7 +104,7 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
             reason: "repair".into(),
         },
     };
-    // First open actually runs v113; second opens the already-migrated DB.
+    // First open runs both v113 and v125; second opens the already-migrated DB.
     for reopened in [false, true] {
         let db = RuntimeDb::open_and_migrate(&path, &lock)?;
         let records = db.transitions().observer_live_work_execution("agent-a")?;
@@ -100,6 +115,7 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                 let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
                 assert_eq!(fingerprint.revision_marker, "7:3:paused");
                 assert_eq!(records[id], expected);
+                validate_existing_input_evidence_inner_tx(tx, &scope, &key)?;
                 let observed =
                     observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
                 match observed.canonical.unwrap() {
@@ -117,7 +133,7 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                 if id == "alias" {
                     assert!(!observed.needs_qualification);
                     let alias = alias_on(tx, &scope, &key)?.unwrap();
-                    assert_eq!(alias.fingerprint.revision_marker, "7:3:needs_repair");
+                    assert_eq!(alias.fingerprint.revision_marker, "7:3:paused");
                     assert_eq!(alias.revision, 1);
                     let other = InputEvidenceScope {
                         identity_incarnation: 2,
@@ -125,6 +141,24 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                     };
                     assert!(alias_on(tx, &other, &key)?.is_none());
                 }
+            }
+            let fixed_marker: (String, String) = tx.query_row(
+                "SELECT json_extract(fingerprint_json,'$.revision_marker'),normalized_revision_marker
+                 FROM input_evidence_eligibility WHERE record_id='fixed'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(fixed_marker, ("7:3:needs_repair".into(), "7:3:paused".into()));
+            for (id, incarnation) in [("wrong-bytes", 1), ("wrong-incarnation", 2)] {
+                let writer = InputEvidenceScope {
+                    identity_incarnation: incarnation,
+                    ..scope.clone()
+                };
+                let key = Key::new(Family::WorkExecution, id);
+                let alias = alias_on(tx, &writer, &key)?.unwrap();
+                let actual = fingerprint_on(tx, "agent-a", &key)?.unwrap();
+                assert_eq!(alias.fingerprint.revision_marker, "7:3:needs_repair");
+                assert!(validate_alias_body(tx, "agent-a", &key, &actual, &alias).is_err());
             }
             if reopened {
                 let mut request = request(InputWindowSelector::RecentBriefs, 0);
@@ -142,6 +176,29 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
             Ok(())
         })?;
     }
+    let backups = std::fs::read_dir(directory.path())?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "bak"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        backups.len(),
+        1,
+        "same-version reopen must not create another backup"
+    );
+    let backup =
+        Connection::open_with_flags(&backups[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let integrity: String = backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    assert_eq!(integrity, "ok");
+    let lifecycle: String = backup.query_row(
+        "SELECT lifecycle_state FROM execution_protocol_work_items WHERE work_item_id='alias'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        lifecycle, "needs_repair",
+        "backup must predate both upgrades"
+    );
     Ok(())
 }
 
@@ -174,8 +231,15 @@ fn v113_work_execution_trusts_canonical_over_stale_proofs_and_rejects_bad_payloa
                 tx, &scope, &key, &frozen, Some(&digest), true, None, "committed_writer", None,
             )?;
             let observed =
-                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false)?;
+                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint.clone(), false)?;
             assert_eq!(observed.digest, bytes_digest(body.as_bytes()));
+            assert!(validate_alias_body(
+                tx,
+                &scope.agent_id,
+                &key,
+                &fingerprint,
+                &alias_on(tx, &scope, &key)?.unwrap()
+            ).is_err());
         }
         tx.execute(
             "UPDATE execution_protocol_work_items SET payload_json=?1 WHERE work_item_id='work'",

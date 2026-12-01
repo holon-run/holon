@@ -26,6 +26,20 @@ Holon should not model this as a strong interactive plan mode. In daemon mode,
 the runtime should instead provide tools that let the agent create, refine, and
 confirm the same planning artifact asynchronously before implementation.
 
+## Durable ownership
+
+The canonical WorkItem, WaitCondition and continuation rows carry their owning
+Agent incarnation. A legacy row without unambiguous ownership remains stored
+but is not eligible for managed reads or writes. A fixed historical seed or
+import carries only a finite set of typed Work IDs for qualification; cold
+reads cannot extend it or attach rows to the current incarnation.
+
+Work publication revisions are separate from the WorkItem business revision.
+Pruning atomically deletes the canonical row and records a tombstone at its
+typed address. A tombstone is not an absence observation or an age-based
+cache entry: it survives restart and unload, and is cleared only by explicit
+Agent data deletion.
+
 ## Problem
 
 Holon's runtime semantics are anchored at lower layers:

@@ -116,7 +116,6 @@ fn prepare(
         scope_is_current(tx, scope, scope_read.facts(), original_recovery)?,
         "Work write scope retired"
     );
-    let seed = binding(tx, scope)?;
     observe_metadata(
         keys.len(),
         keys.iter()
@@ -126,11 +125,8 @@ fn prepare(
     let mut before = BTreeMap::new();
     let mut bytes = 0usize;
     for key in keys {
-        let prior = alias(tx, scope, key)?;
         ensure!(
-            !prior
-                .as_ref()
-                .is_some_and(|alias| alias.availability == WorkAvailability::Pruned),
+            !is_pruned_anywhere(tx, key)?,
             "scoped Work writer cannot reuse a pruned ID"
         );
         let (table, id) = family_table(key.family);
@@ -144,8 +140,8 @@ fn prepare(
         bytes = bytes.saturating_add(length.unwrap_or_default());
         observe_metadata(keys.len(), bytes)?;
         let stored = stored_on(tx, &scope.agent_id, key)?;
-        if let Some(stored) = &stored {
-            qualification::validate_member(tx, scope, seed.as_deref(), key, stored)?;
+        if stored.is_some() {
+            qualification::validate_member(tx, scope, key)?;
         } else {
             ensure!(
                 !qualification::known_anywhere(tx, key)?,
@@ -337,18 +333,20 @@ fn register_work_writes_inner_tx(
         match stored_on(tx, &proof.scope.agent_id, key)? {
             Some(stored) => {
                 ensure!(
-                    !alias(tx, &proof.scope, key)?
-                        .is_some_and(|alias| alias.availability == WorkAvailability::Pruned),
+                    !is_pruned_anywhere(tx, key)?,
                     "Work write resurrected a pruned ID"
                 );
                 let unchanged = before.as_ref().is_some_and(|prior| {
                     prior.payload == stored.payload && prior.fingerprint == stored.fingerprint
                 });
                 if let CanonicalWorkRecord::Wait(wait) = &stored.record {
-                    let prior_alias = alias(tx, &proof.scope, key)?;
-                    if !unchanged || prior_alias.is_some() {
+                    let prior_publication = publication(tx, &proof.scope, key)?;
+                    if !unchanged || prior_publication.is_some() {
                         let edge_revision = if unchanged {
-                            prior_alias.as_ref().expect("checked alias").revision
+                            prior_publication
+                                .as_ref()
+                                .expect("checked publication")
+                                .revision
                         } else {
                             revision
                         };
@@ -366,17 +364,7 @@ fn register_work_writes_inner_tx(
                 }) {
                     continue;
                 }
-                upsert_alias(
-                    tx,
-                    &proof.scope,
-                    key,
-                    &Alias {
-                        revision,
-                        availability: WorkAvailability::Present,
-                        digest: Some(stored.digest()),
-                        fingerprint: Some(stored.fingerprint.clone()),
-                    },
-                )?;
+                publish_owned(tx, &proof.scope, key, revision)?;
                 if key.family == WorkFamily::Work && before.is_none() {
                     let coverage =
                         coverage.get_or_insert_with(|| empty_coverage(proof.base_revision));
@@ -390,17 +378,7 @@ fn register_work_writes_inner_tx(
             }
             None => {
                 ensure!(before.is_some(), "missing-to-missing Work is not a prune");
-                upsert_alias(
-                    tx,
-                    &proof.scope,
-                    key,
-                    &Alias {
-                        revision,
-                        availability: WorkAvailability::Pruned,
-                        digest: None,
-                        fingerprint: None,
-                    },
-                )?;
+                publish_pruned(tx, &proof.scope, key, revision)?;
                 if let Some(StoredRecord {
                     record: CanonicalWorkRecord::Wait(wait),
                     ..
@@ -662,9 +640,8 @@ pub(super) fn update_result_heads(
             |row| row.get(0),
         )?;
         observe_metadata(1, bytes)?;
-        let stored =
-            stored_on(tx, &scope.agent_id, &key)?.context("actual Result has no original Work")?;
-        qualification::validate_member(tx, scope, binding(tx, scope)?.as_deref(), &key, &stored)?;
+        stored_on(tx, &scope.agent_id, &key)?.context("actual Result has no original Work")?;
+        qualification::validate_member(tx, scope, &key)?;
         touched.insert(work);
     }
     for work in touched {

@@ -99,7 +99,7 @@ pub(super) fn load_wait_relations_tx(
                 };
                 for id in source.get(key).into_iter().flatten() {
                     let wait = WorkKey::new(WorkFamily::Wait, id);
-                    if alias(tx, scope, &wait)?.is_none() {
+                    if publication(tx, scope, &wait)?.is_none() {
                         let present:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wait_conditions WHERE wait_condition_id=?1)",[id],|row|row.get(0))?;
                         if !present {
                             return Err(WorkSnapshotError::NeedsPreparation(wait).into());
@@ -136,7 +136,7 @@ pub(super) fn load_wait_relations_tx(
                 relation_bytes = relation_bytes.saturating_add(id.len());
                 observe_metadata(relation_count, relation_bytes)?;
                 let wait = WorkKey::new(WorkFamily::Wait, &id);
-                let current = alias(tx, scope, &wait)?
+                let current = publication(tx, scope, &wait)?
                     .context("qualified Wait relation has no original alias")?;
                 if availability == "pruned" || current.availability == WorkAvailability::Pruned {
                     return Err(WorkSnapshotError::NeedsPreparation(wait).into());

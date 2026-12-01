@@ -133,7 +133,7 @@ INSERT INTO input_evidence_current(
   ('agent-a',2,'transcript','other-incarnation',1,'{"related_turn_id":"target"}','present','committed_writer'),
   ('agent-b',1,'transcript','other-agent',1,'{"related_turn_id":"target"}','present','committed_writer'),
   ('agent-a',1,'message','not-transcript',1,'not-json','present','committed_writer');
-INSERT INTO input_evidence_eligibility VALUES
+INSERT INTO input_evidence_eligibility(seed_id,capture_phase,family,record_id,fingerprint_json,mandatory) VALUES
   ('seed-a','upgrade','transcript','seed', '{"related_turn_id":"target"}',0),
   ('seed-a','upgrade','transcript','current-overrides-seed','{"related_turn_id":"target"}',0),
   ('seed-a','upgrade','transcript','pruned-overrides-seed','{"related_turn_id":"target"}',0),
