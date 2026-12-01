@@ -22538,12 +22538,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -22565,14 +22563,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -22629,12 +22627,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -22656,14 +22652,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "opencode-go@messages/claude-haiku-5-5: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
         "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
@@ -22720,12 +22716,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -22747,14 +22741,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -22811,12 +22805,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -22838,14 +22830,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -22902,12 +22894,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -22929,14 +22919,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools.",
         "recheck": "Recheck exact Go endpoint limits and translated capabilities.",
@@ -22992,12 +22982,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23019,14 +23007,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -23083,12 +23071,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23110,14 +23096,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -23174,12 +23160,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23201,14 +23185,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -23265,12 +23249,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23292,14 +23274,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -23356,12 +23338,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23383,14 +23363,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -23447,12 +23427,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23474,14 +23452,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -23539,12 +23517,10 @@
           "capabilities": {
             "agent_turn": false,
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23566,7 +23542,7 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           },
           "constraints": [
             {
@@ -23582,7 +23558,7 @@
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Only native Go Chat Hy4 context/output ceiling, vision and none/high effort are independently evidenced. Translated Messages/Responses keep unknown capacity, disabled vision/reasoning and agent_turn=false until their protocol-specific tool semantics are reviewed; native limits are not inherited.",
         "recheck": "Recheck each missing field independently at the next exact endpoint/model documentation change or before increasing a local execution budget.",
@@ -23639,12 +23615,10 @@
           "capabilities": {
             "agent_turn": false,
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23666,7 +23640,7 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           },
           "constraints": [
             {
@@ -23682,7 +23656,7 @@
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "opencode-go@messages/hy4-flash-free: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check.",
         "recheck": "At the next exact endpoint contract/model change or before increasing local budgets; verify each unknown field and current account eligibility independently.",
@@ -23740,12 +23714,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23767,14 +23739,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -23831,12 +23803,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23858,14 +23828,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -23922,12 +23892,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -23949,14 +23917,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "opencode-go@messages/kimi-k3: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check.",
         "recheck": "At the next exact endpoint contract/model change or before increasing local budgets; verify each unknown field and current account eligibility independently.",
@@ -24014,12 +23982,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24041,14 +24007,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "opencode-go@messages/kimi-k3.1-pro: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check.",
         "recheck": "At the next exact endpoint contract/model change or before increasing local budgets; verify each unknown field and current account eligibility independently.",
@@ -24106,12 +24072,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24133,14 +24097,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools.",
         "recheck": "Recheck exact Go endpoint limits and translated capabilities.",
@@ -24196,12 +24160,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24223,14 +24185,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools.",
         "recheck": "Recheck exact Go endpoint limits and translated capabilities.",
@@ -24286,12 +24248,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24313,14 +24273,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -24378,12 +24338,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24405,14 +24363,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -24469,12 +24427,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24496,14 +24452,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -24560,12 +24516,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24587,14 +24541,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",
@@ -24651,12 +24605,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24678,14 +24630,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "opencode-go@messages/qwen3.7-plus: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
         "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
@@ -24742,12 +24694,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24769,14 +24719,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "opencode-go@messages/qwen3.8-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
         "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
@@ -24833,12 +24783,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24860,14 +24808,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "opencode-go@messages/qwen3.8-max: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified.",
         "recheck": "At the next exact endpoint model/catalog/documentation change or before increasing its local execution budget; verify support and each missing capacity independently.",
@@ -24924,12 +24872,10 @@
           "default_verbosity": null,
           "capabilities": {
             "image_generation": false,
-            "image_input": false,
             "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": false
+            "parallel_tool_calls": false
           },
-          "reasoning_effort_options": []
+          "reasoning_effort_options": null
         },
         "evidence": {
           "fields": {
@@ -24951,14 +24897,14 @@
             "image_generation": "model_builtin",
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "route_builtin"
+            "reasoning_effort_options": "derived"
           }
         }
       },
       "context_status": "unknown",
       "output_status": "unknown",
       "review": {
-        "owner": "holon-model-provider",
+        "owner": "holon-tester",
         "reviewed_at": "2026-12-01",
         "reason": "Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved.",
         "recheck": "Recheck exact native API key, registered base URL, capacities, modalities and effort options when the Go listing changes.",

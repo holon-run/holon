@@ -10360,7 +10360,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10368,12 +10368,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10383,7 +10381,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10391,12 +10389,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10406,7 +10402,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10414,12 +10410,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10429,7 +10423,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10437,12 +10431,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10452,7 +10444,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10460,12 +10452,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10475,7 +10465,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10483,12 +10473,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10498,7 +10486,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10506,12 +10494,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10521,7 +10507,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10529,12 +10515,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10544,7 +10528,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10552,12 +10536,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10567,7 +10549,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10575,12 +10557,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10590,7 +10570,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10598,12 +10578,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10613,7 +10591,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10622,12 +10600,10 @@
         "capabilities": {
           "agent_turn": false,
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10637,7 +10613,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10646,12 +10622,10 @@
         "capabilities": {
           "agent_turn": false,
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10661,7 +10635,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10669,12 +10643,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10684,7 +10656,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10692,12 +10664,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10707,7 +10677,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10715,12 +10685,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10730,7 +10698,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10738,12 +10706,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10753,7 +10719,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10761,12 +10727,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10776,7 +10740,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10784,12 +10748,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10799,7 +10761,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10807,12 +10769,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10822,7 +10782,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10830,12 +10790,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10845,7 +10803,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10853,12 +10811,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10868,7 +10824,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10876,12 +10832,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10891,7 +10845,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10899,12 +10853,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10914,7 +10866,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10922,12 +10874,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10937,7 +10887,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10945,12 +10895,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
@@ -10960,7 +10908,7 @@
           "cache_control": false
         },
         "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
+        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
         "context_window_tokens": null,
         "effective_context_window_percent": null,
         "auto_compact_token_limit": null,
@@ -10968,12 +10916,10 @@
         "default_verbosity": null,
         "capabilities": {
           "parallel_tool_calls": false,
-          "image_input": false,
           "image_generation": false,
-          "supports_reasoning": false,
           "interactive_exec": false
         },
-        "reasoning_effort_options": []
+        "reasoning_effort_options": null
       }
     },
     {
