@@ -1475,6 +1475,12 @@ fn is_runtime_mutable_config_key(key: &str) -> bool {
             | "runtime.disable_provider_fallback"
             | "runtime.db_readers.ordinary_max_connections"
             | "runtime.db_readers.preparation_max_connections"
+            | "runtime.daemon_disk_monitor_enabled"
+            | "runtime.daemon_disk_monitor_interval_secs"
+            | "runtime.daemon_disk_warn_free_bytes"
+            | "runtime.daemon_disk_warn_free_percent"
+            | "runtime.command_task_min_free_disk_bytes"
+            | "runtime.command_task_min_free_disk_percent"
             | "decision.enabled"
             | "decision.model"
             | "decision.local_onnx.enabled"
@@ -3337,7 +3343,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_mutable_config_keys_include_visual_model_defaults() {
+    fn runtime_mutable_config_keys_include_reloadable_settings() {
         assert!(is_runtime_mutable_config_key("vision.default"));
         assert!(is_runtime_mutable_config_key("image_generation.default"));
         assert!(is_runtime_mutable_config_key("decision.enabled"));
@@ -3349,6 +3355,16 @@ mod tests {
         assert!(is_runtime_mutable_config_key(
             "api.prompt.attachment_max_bytes"
         ));
+        for key in [
+            "runtime.daemon_disk_monitor_enabled",
+            "runtime.daemon_disk_monitor_interval_secs",
+            "runtime.daemon_disk_warn_free_bytes",
+            "runtime.daemon_disk_warn_free_percent",
+            "runtime.command_task_min_free_disk_bytes",
+            "runtime.command_task_min_free_disk_percent",
+        ] {
+            assert!(is_runtime_mutable_config_key(key), "{key}");
+        }
         assert!(!is_runtime_mutable_config_key("runtime.scheduler"));
     }
 

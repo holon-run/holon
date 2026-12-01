@@ -74,6 +74,7 @@ http_async_tests!(
     runtime_status_route_reports_runtime_metadata,
     runtime_readiness_route_omits_activity_summary,
     runtime_config_route_reads_and_updates_persisted_runtime_config,
+    runtime_config_disk_monitor_keys_reload_without_restart,
     cors_preflight_allows_default_localhost_origins,
     cors_preflight_allows_default_put_credentials_route,
     cors_preflight_respects_configured_origin,
