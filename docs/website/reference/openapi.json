@@ -9422,6 +9422,34 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "system_notices": {
+                "description": "Up to eight of the newest display-only system notices, newest first.\n Independent of the turn window and not delivered by the change stream.",
+                "items": {
+                  "description": "Display-only evidence from a system subsystem, not an input or a turn.",
+                  "properties": {
+                    "created_at": {
+                      "type": "string"
+                    },
+                    "message_id": {
+                      "type": "string"
+                    },
+                    "subsystem": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message_id",
+                    "created_at",
+                    "subsystem",
+                    "text"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
               "turns": {
                 "items": {
                   "properties": {
@@ -12256,6 +12284,34 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "system_notices": {
+            "description": "Up to eight of the newest display-only system notices, newest first.\n Independent of the turn window and not delivered by the change stream.",
+            "items": {
+              "description": "Display-only evidence from a system subsystem, not an input or a turn.",
+              "properties": {
+                "created_at": {
+                  "type": "string"
+                },
+                "message_id": {
+                  "type": "string"
+                },
+                "subsystem": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "message_id",
+                "created_at",
+                "subsystem",
+                "text"
+              ],
+              "type": "object"
+            },
+            "type": "array"
           },
           "turns": {
             "items": {

@@ -89,6 +89,7 @@ export const ConversationTimeline = memo(function ConversationTimeline({
   const status = model.status;
   const operatorInputs = model.pendingInputs.filter((input) => input.presentation_class === "operator");
   const backgroundInputs = model.pendingInputs.filter((input) => input.presentation_class !== "operator");
+  const systemNotices = model.view?.system_notices ?? [];
   return (
     <div className="conversation-timeline" aria-label={t("agent.conversationAria")}>
       {model.turns.map((turn, index) => (
@@ -98,6 +99,18 @@ export const ConversationTimeline = memo(function ConversationTimeline({
         </Fragment>
       ))}
       {model.turns.length === 0 ? <PendingEvents inputs={backgroundInputs} onInspectActivity={actions.onInspectActivity} /> : null}
+      {systemNotices.length > 0 ? (
+        <section className="conversation-system-notices" aria-label={t("agentPage.systemNotices")}>
+          <h3>{t("agentPage.systemNotices")}</h3>
+          <ul>
+            {systemNotices.map((notice) => (
+              <li key={notice.message_id}>
+                {notice.text} <InputTimestamp timestamp={notice.created_at} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
       {/* Server-queued operator inputs come first; local echoes stay below them so
           the newest submission never reorders above older queued prompts. */}
       {operatorInputs.length > 0 ? (
@@ -118,6 +131,7 @@ export const ConversationTimeline = memo(function ConversationTimeline({
       model.turns.length === 0 &&
       model.localPendingPrompts.length === 0 &&
       model.pendingInputs.length === 0 &&
+      systemNotices.length === 0 &&
       (status.kind === "ready" || status.kind === "reconnecting") ? (
         <EmptyState
           className="conversation-empty"

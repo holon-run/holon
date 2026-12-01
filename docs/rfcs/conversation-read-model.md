@@ -165,6 +165,14 @@ reads remain older-only and reject `after`; their identities and cursors must
 not be substituted for history cursors. Neither navigation API writes Brief
 read markers or changes unread authority.
 
+Summary snapshots (including locate windows) can include `system_notices`:
+at most eight unassigned disk-monitor messages for the target agent, newest
+first. These notices carry a message ID, creation time, subsystem, and display
+text (at most 1,024 characters); the original structured metadata remains in
+message evidence. The list is independent of the turn window and is omitted
+when empty. Notices create no turns, pending inputs, or stream batches. A new
+summary snapshot is required to see newly written notices.
+
 As of 2026-10-14, conversation summary, activities, locate, shadow and stream
 reads are not restricted to public agents. Like brief and status reads, they
 accept explicitly targeted active private agents under the existing route

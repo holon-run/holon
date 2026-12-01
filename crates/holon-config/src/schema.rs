@@ -575,20 +575,44 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
         },
         ConfigSchemaEntry {
             key: "runtime.command_task_min_free_disk_bytes",
-            kind: "positive_integer",
-            description: "Minimum free bytes required while persisting command task output.",
-            default: json!(
-                CommandTaskOutputPolicy::default().min_free_disk_bytes
-            ),
+            kind: "nonnegative_integer",
+            description: "Legacy free-space waterline. Accepted only as a compatibility input for runtime.daemon_disk_warn_free_bytes; it no longer limits command output.",
+            default: Value::Null,
             allowed_values: vec![],
         },
         ConfigSchemaEntry {
             key: "runtime.command_task_min_free_disk_percent",
+            kind: "nonnegative_integer",
+            description: "Legacy free-space percentage waterline. Accepted only as a compatibility input for runtime.daemon_disk_warn_free_percent; it no longer limits command output.",
+            default: Value::Null,
+            allowed_values: vec![],
+        },
+        ConfigSchemaEntry {
+            key: "runtime.daemon_disk_monitor_enabled",
+            kind: "boolean",
+            description: "Sample free space for the runtime state and command output filesystems in the daemon health loop.",
+            default: json!(DEFAULT_DAEMON_DISK_MONITOR_ENABLED),
+            allowed_values: vec![],
+        },
+        ConfigSchemaEntry {
+            key: "runtime.daemon_disk_monitor_interval_secs",
             kind: "positive_integer",
-            description: "Minimum free filesystem percentage required while persisting command task output.",
-            default: json!(
-                CommandTaskOutputPolicy::default().min_free_disk_percent
-            ),
+            description: "Seconds between daemon disk monitor sampling cycles.",
+            default: json!(DEFAULT_DAEMON_DISK_MONITOR_INTERVAL_SECS),
+            allowed_values: vec![],
+        },
+        ConfigSchemaEntry {
+            key: "runtime.daemon_disk_warn_free_bytes",
+            kind: "nonnegative_integer",
+            description: "Low-space warning threshold in free bytes. Zero disables this component. An explicit value wins over the legacy runtime.command_task_min_free_disk_bytes key.",
+            default: json!(DEFAULT_DAEMON_DISK_WARN_FREE_BYTES),
+            allowed_values: vec![],
+        },
+        ConfigSchemaEntry {
+            key: "runtime.daemon_disk_warn_free_percent",
+            kind: "percentage_integer",
+            description: "Low-space warning threshold as a percentage of filesystem size (0-100). Zero disables this component and wins over the legacy runtime.command_task_min_free_disk_percent key.",
+            default: json!(DEFAULT_DAEMON_DISK_WARN_FREE_PERCENT),
             allowed_values: vec![],
         },
         ConfigSchemaEntry {
@@ -1330,6 +1354,26 @@ pub fn get_config_key(config: &HolonConfigFile, key: &str) -> Result<Value> {
             .command_task_min_free_disk_percent
             .map(|value| json!(value))
             .unwrap_or(Value::Null)),
+        "runtime.daemon_disk_monitor_enabled" => Ok(config
+            .runtime
+            .daemon_disk_monitor_enabled
+            .map(Value::Bool)
+            .unwrap_or(Value::Null)),
+        "runtime.daemon_disk_monitor_interval_secs" => Ok(config
+            .runtime
+            .daemon_disk_monitor_interval_secs
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null)),
+        "runtime.daemon_disk_warn_free_bytes" => Ok(config
+            .runtime
+            .daemon_disk_warn_free_bytes
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null)),
+        "runtime.daemon_disk_warn_free_percent" => Ok(config
+            .runtime
+            .daemon_disk_warn_free_percent
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null)),
         "runtime.disable_provider_fallback" => Ok(config
             .runtime
             .disable_provider_fallback
@@ -1983,6 +2027,23 @@ pub fn set_config_key(config: &mut HolonConfigFile, key: &str, raw_value: &str) 
             config.runtime.command_task_min_free_disk_percent =
                 Some(parse_positive_u32_key(key, raw_value)?.min(100) as u8);
         }
+        "runtime.daemon_disk_monitor_enabled" => {
+            config.runtime.daemon_disk_monitor_enabled = Some(
+                parse_bool_value(raw_value)?.ok_or_else(|| anyhow!("{key} expects a boolean"))?,
+            );
+        }
+        "runtime.daemon_disk_monitor_interval_secs" => {
+            config.runtime.daemon_disk_monitor_interval_secs =
+                Some(parse_positive_u64_key(key, raw_value)?);
+        }
+        "runtime.daemon_disk_warn_free_bytes" => {
+            config.runtime.daemon_disk_warn_free_bytes =
+                Some(parse_nonnegative_u64_key(key, raw_value)?);
+        }
+        "runtime.daemon_disk_warn_free_percent" => {
+            config.runtime.daemon_disk_warn_free_percent =
+                Some(parse_nonnegative_u32_key(key, raw_value)?.min(100) as u8);
+        }
         "runtime.disable_provider_fallback" => {
             config.runtime.disable_provider_fallback = Some(
                 parse_bool_value(raw_value)?.ok_or_else(|| anyhow!("{key} expects a boolean"))?,
@@ -2504,6 +2565,18 @@ pub fn unset_config_key(config: &mut HolonConfigFile, key: &str) -> Result<()> {
         "runtime.command_task_min_free_disk_percent" => {
             config.runtime.command_task_min_free_disk_percent = None;
         }
+        "runtime.daemon_disk_monitor_enabled" => {
+            config.runtime.daemon_disk_monitor_enabled = None;
+        }
+        "runtime.daemon_disk_monitor_interval_secs" => {
+            config.runtime.daemon_disk_monitor_interval_secs = None;
+        }
+        "runtime.daemon_disk_warn_free_bytes" => {
+            config.runtime.daemon_disk_warn_free_bytes = None;
+        }
+        "runtime.daemon_disk_warn_free_percent" => {
+            config.runtime.daemon_disk_warn_free_percent = None;
+        }
         "runtime.disable_provider_fallback" => config.runtime.disable_provider_fallback = None,
         "runtime.state_memory.history_per_agent_bytes" => {
             config.runtime.state_memory.history_per_agent_bytes = None
@@ -2878,6 +2951,22 @@ pub(crate) fn parse_positive_u32_key(key: &str, raw_value: &str) -> Result<u32> 
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| anyhow!("{key} expects a positive integer"))
+}
+
+pub(crate) fn parse_nonnegative_u32_key(key: &str, raw_value: &str) -> Result<u32> {
+    raw_value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .ok_or_else(|| anyhow!("{key} expects a nonnegative integer"))
+}
+
+pub(crate) fn parse_nonnegative_u64_key(key: &str, raw_value: &str) -> Result<u64> {
+    raw_value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .ok_or_else(|| anyhow!("{key} expects a nonnegative integer"))
 }
 
 pub(crate) fn parse_positive_u64_key(key: &str, raw_value: &str) -> Result<u64> {

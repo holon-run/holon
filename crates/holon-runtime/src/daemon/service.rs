@@ -161,8 +161,8 @@ impl holon_client::wire::RuntimeConfigSource for AppConfig {
             max_tool_output_tokens: config.max_tool_output_tokens,
             command_task_output_retention_bytes: config.command_task_output_retention_bytes,
             command_task_output_quota_bytes: config.command_task_output_quota_bytes,
-            command_task_min_free_disk_bytes: config.command_task_min_free_disk_bytes,
-            command_task_min_free_disk_percent: config.command_task_min_free_disk_percent,
+            command_task_min_free_disk_bytes: config.daemon_disk_monitor.warn_free_bytes,
+            command_task_min_free_disk_percent: config.daemon_disk_monitor.warn_free_percent,
             disable_provider_fallback: config.disable_provider_fallback,
             runtime_db_retention: config
                 .runtime_db_retention_policy()

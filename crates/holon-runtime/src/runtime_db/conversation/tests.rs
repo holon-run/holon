@@ -227,6 +227,87 @@ fn activity_item(activity: &ConversationActivity) -> &ActivityItem {
 }
 
 #[test]
+fn summary_snapshot_projects_only_scoped_disk_notice_evidence_without_a_turn() -> Result<()> {
+    let (_temp, _, _, db) = runtime_db()?;
+    register_public_agent(&db)?;
+    let baseline = db
+        .conversation()
+        .summary_snapshot(AGENT_ID, 1, None, "principal", "public")?
+        .expect("baseline snapshot");
+    assert!(baseline.value.system_notices.is_empty());
+
+    db.transaction_once(|tx| {
+        let append = |agent: &str, subsystem: &str, id: &str, offset: i64, text: String| {
+            let mut message = MessageEnvelope::new(
+                agent,
+                MessageKind::SystemTick,
+                MessageOrigin::System {
+                    subsystem: subsystem.into(),
+                },
+                AuthorityClass::RuntimeInstruction,
+                Priority::Background,
+                MessageBody::Text { text },
+            );
+            message.id = id.into();
+            message.created_at = timestamp(offset);
+            crate::runtime_db::evidence::append_message_tx(tx, &message).map(|_| ())
+        };
+        for offset in 0..10 {
+            append(
+                AGENT_ID,
+                "daemon_disk_monitor",
+                &format!("disk-notice-{offset}"),
+                offset,
+                "é".repeat(1025),
+            )?;
+        }
+        append(
+            AGENT_ID,
+            "other_subsystem",
+            "other-system-tick",
+            20,
+            "not a disk notice".into(),
+        )?;
+        append(
+            "other-agent",
+            "daemon_disk_monitor",
+            "other-agent-notice",
+            20,
+            "private to other-agent".into(),
+        )
+    })?;
+
+    let snapshot = db
+        .conversation()
+        .summary_snapshot(AGENT_ID, 1, None, "principal", "public")?
+        .expect("summary with notices");
+    assert_eq!(snapshot.event_head_seq, baseline.event_head_seq);
+    assert!(snapshot.value.turns.is_empty());
+    assert!(snapshot.value.active_turns.is_empty());
+    assert!(snapshot.value.pending_inputs.is_empty());
+    let notices = snapshot.value.system_notices;
+    assert_eq!(
+        notices
+            .iter()
+            .map(|n| n.message_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "disk-notice-9",
+            "disk-notice-8",
+            "disk-notice-7",
+            "disk-notice-6",
+            "disk-notice-5",
+            "disk-notice-4",
+            "disk-notice-3",
+            "disk-notice-2",
+        ]
+    );
+    assert_eq!(notices[0].subsystem, "daemon_disk_monitor");
+    assert_eq!(notices[0].text, "é".repeat(1024));
+    Ok(())
+}
+
+#[test]
 fn summary_snapshot_keeps_records_and_event_head_on_one_concurrent_read_view() -> Result<()> {
     let (_temp_dir, db_path, lock_path, db) = runtime_db()?;
     let mut identity = AgentIdentityRecord::new(

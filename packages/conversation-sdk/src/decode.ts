@@ -658,6 +658,18 @@ export function decodeConversationSummaryResponse(
     ).map((input, index) =>
       decodePendingInput(input, `${path}.pending_inputs[${index}]`),
     ),
+    ...(source.system_notices === undefined ? {} : {
+      system_notices: arrayValue(source.system_notices, `${path}.system_notices`).map((value, index) => {
+        const noticePath = `${path}.system_notices[${index}]`;
+        const notice = record(value, noticePath);
+        return {
+          message_id: nonEmptyString(notice.message_id, `${noticePath}.message_id`),
+          created_at: nonEmptyString(notice.created_at, `${noticePath}.created_at`),
+          subsystem: nonEmptyString(notice.subsystem, `${noticePath}.subsystem`),
+          text: stringValue(notice.text, `${noticePath}.text`),
+        };
+      }),
+    }),
     next_before_cursor:
       source.next_before_cursor === null
         ? null

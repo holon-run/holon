@@ -19,6 +19,7 @@ use std::{
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
+use holon_client::wire::DaemonDiskMonitorStatus;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -177,6 +178,7 @@ struct RuntimeServiceInner {
     healthy: AtomicBool,
     startup: RuntimeStartupProgressTracker,
     tunnel: RwLock<Option<crate::cloudflare_tunnel::TunnelStatusHandle>>,
+    disk_monitor: RwLock<Option<DaemonDiskMonitorStatus>>,
 }
 
 impl RuntimeServiceHandle {
@@ -218,6 +220,7 @@ impl RuntimeServiceHandle {
                     RuntimeStartupPhase::Starting
                 }),
                 tunnel: RwLock::new(None),
+                disk_monitor: RwLock::new(None),
             }),
         })
     }
@@ -271,6 +274,14 @@ impl RuntimeServiceHandle {
             .map(|status| status.snapshot())
     }
 
+    pub fn disk_monitor_status(&self) -> Option<DaemonDiskMonitorStatus> {
+        self.inner.disk_monitor.read().unwrap().clone()
+    }
+
+    pub fn set_disk_monitor_status(&self, status: DaemonDiskMonitorStatus) {
+        *self.inner.disk_monitor.write().unwrap() = Some(status);
+    }
+
     pub fn status_response(
         &self,
         activity: RuntimeActivitySummary,
@@ -301,6 +312,7 @@ impl RuntimeServiceHandle {
             last_failure,
             runtime_db_protection: None,
             startup: Some(self.inner.startup.snapshot()),
+            disk_monitor: self.disk_monitor_status(),
         }
     }
 
@@ -345,6 +357,7 @@ impl RuntimeServiceHandle {
             last_failure: None,
             runtime_db_protection: None,
             startup: Some(self.inner.startup.snapshot()),
+            disk_monitor: self.disk_monitor_status(),
         }
     }
 

@@ -1699,6 +1699,7 @@ dependencies = [
  "decision-openai",
  "decision-openai-decisions",
  "flate2",
+ "fs2",
  "futures-util",
  "holon-acp",
  "holon-agent-templates",
@@ -1737,6 +1738,7 @@ dependencies = [
  "unicode-casefold",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

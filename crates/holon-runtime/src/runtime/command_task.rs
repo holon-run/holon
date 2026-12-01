@@ -52,7 +52,6 @@ const STREAM_TAIL_CHAR_LIMIT: usize = 128_000;
 const COMBINED_TAIL_CHAR_LIMIT: usize = 256_000;
 const PERSISTED_TAIL_BYTE_LIMIT: usize = 256 * 1024;
 const PERSISTED_TRUNCATION_MARKER_RESERVE: u64 = 256;
-const DISK_SPACE_CHECK_INTERVAL_BYTES: u64 = 256 * 1024;
 const PROCESS_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 // After the main process exits, only give readers a short grace period to
 // deliver already-buffered output. Background children may inherit stdout/stderr
@@ -96,6 +95,22 @@ pub(super) struct ResolvedCommandTask {
     env: Vec<(String, String)>,
     output_policy: CommandTaskOutputPolicy,
     _trigger_material: Option<std::sync::Arc<super::input_evidence_budget::BudgetViewGuard>>,
+    #[cfg(test)]
+    output_open_errno: Option<i32>,
+}
+
+impl ResolvedCommandTask {
+    async fn open_output_file(
+        &self,
+        system: &crate::system::LocalSystem,
+    ) -> Result<tokio::fs::File> {
+        #[cfg(test)]
+        if let Some(errno) = self.output_open_errno {
+            return Err(std::io::Error::from_raw_os_error(errno))
+                .context("failed to open command output");
+        }
+        system.open_output_file(&self.output_path).await
+    }
 }
 
 pub(super) struct RunningCommand {
@@ -167,20 +182,16 @@ struct CapturedOutput {
 struct CommandTaskOutputFailure {
     code: CommandTaskOutputFailureCode,
     message: String,
-    available_disk_bytes: Option<u64>,
-    required_free_disk_bytes: Option<u64>,
 }
 
 struct BoundedOutputFile {
     file: tokio::fs::File,
-    path: PathBuf,
-    policy: CommandTaskOutputPolicy,
+    retention_bytes: u64,
     tail_limit: usize,
     head_limit: u64,
     retained_bytes: u64,
     rolling_tail: Vec<u8>,
     truncated: bool,
-    next_disk_check_at: u64,
 }
 
 struct CommandTaskMatch {
@@ -249,14 +260,9 @@ impl CapturedOutput {
             execution_quota_bytes: self.execution_quota_bytes,
             truncated: self.truncated,
             failure_code: self.output_failure.as_ref().map(|failure| failure.code),
-            available_disk_bytes: self
-                .output_failure
-                .as_ref()
-                .and_then(|failure| failure.available_disk_bytes),
-            required_free_disk_bytes: self
-                .output_failure
-                .as_ref()
-                .and_then(|failure| failure.required_free_disk_bytes),
+            // Legacy evidence is still readable, but new capture does not sample the filesystem.
+            available_disk_bytes: None,
+            required_free_disk_bytes: None,
         }
     }
 
@@ -299,107 +305,48 @@ impl CapturedOutput {
 }
 
 impl BoundedOutputFile {
-    async fn open(
-        system: &crate::system::LocalSystem,
-        path: PathBuf,
-        policy: CommandTaskOutputPolicy,
-    ) -> Result<Self> {
-        let file = system.open_output_file(&path).await?;
-        let tail_limit = persisted_tail_limit(policy.retention_bytes);
-        let head_limit = persisted_head_limit(policy.retention_bytes) as u64;
-        Ok(Self {
+    fn new(file: tokio::fs::File, retention_bytes: u64) -> Self {
+        let tail_limit = persisted_tail_limit(retention_bytes);
+        let head_limit = persisted_head_limit(retention_bytes) as u64;
+        Self {
             file,
-            path,
-            policy,
+            retention_bytes,
             tail_limit,
             head_limit,
             retained_bytes: 0,
             rolling_tail: Vec::with_capacity(tail_limit),
             truncated: false,
-            next_disk_check_at: 0,
-        })
+        }
     }
 
-    async fn write_chunk(
-        &mut self,
-        system: &crate::system::LocalSystem,
-        bytes: &[u8],
-        emitted_bytes: u64,
-    ) -> std::result::Result<Option<CommandTaskOutputFailure>, std::io::Error> {
-        let remaining = self
-            .policy
-            .retention_bytes
-            .saturating_sub(self.retained_bytes);
-        let write_len = if self.truncated {
-            0
-        } else {
-            remaining.min(bytes.len() as u64)
-        };
-        if emitted_bytes >= self.next_disk_check_at {
-            self.next_disk_check_at = emitted_bytes.saturating_add(DISK_SPACE_CHECK_INTERVAL_BYTES);
-            let probe_path = self.path.parent().unwrap_or(self.path.as_path());
-            match system.filesystem_space(probe_path) {
-                Ok((available, total)) => {
-                    let required = required_free_disk_bytes(self.policy, total);
-                    if would_cross_disk_waterline(available, required, write_len) {
-                        return Ok(Some(CommandTaskOutputFailure {
-                            code: CommandTaskOutputFailureCode::LowDiskSpace,
-                            message: format!(
-                                "command output stopped because writing {write_len} bytes would cross the configured filesystem safety waterline ({available} available, {required} required after the write)"
-                            ),
-                            available_disk_bytes: Some(available),
-                            required_free_disk_bytes: Some(required),
-                        }));
-                    }
-                }
-                Err(err) => {
-                    return Ok(Some(CommandTaskOutputFailure {
-                        code: CommandTaskOutputFailureCode::OutputPersistenceFailed,
-                        message: format!("failed to inspect command output filesystem: {err:#}"),
-                        available_disk_bytes: None,
-                        required_free_disk_bytes: None,
-                    }));
-                }
-            }
-        }
-
+    async fn write_chunk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         push_rolling_bytes(&mut self.rolling_tail, bytes, self.tail_limit);
         if self.truncated {
-            return Ok(None);
+            return Ok(());
         }
 
-        let write_len = write_len as usize;
+        let remaining = self.retention_bytes.saturating_sub(self.retained_bytes);
+        let write_len = remaining.min(bytes.len() as u64) as usize;
         if write_len > 0 {
-            if let Err(err) = self.file.write_all(&bytes[..write_len]).await {
-                return Err(err);
-            }
+            self.file.write_all(&bytes[..write_len]).await?;
             self.retained_bytes = self.retained_bytes.saturating_add(write_len as u64);
         }
         if write_len < bytes.len() {
             self.activate_truncation().await?;
         }
-        Ok(None)
+        Ok(())
     }
 
-    async fn seed_capture(
-        &mut self,
-        system: &crate::system::LocalSystem,
-        captured: &CapturedOutput,
-    ) -> std::result::Result<Option<CommandTaskOutputFailure>, std::io::Error> {
+    async fn seed_capture(&mut self, captured: &CapturedOutput) -> std::io::Result<()> {
         if captured.raw_retained.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
-        if let Some(failure) = self
-            .write_chunk(system, &captured.raw_retained, captured.emitted_bytes)
-            .await?
-        {
-            return Ok(Some(failure));
-        }
+        self.write_chunk(&captured.raw_retained).await?;
         if captured.raw_truncated {
             self.rolling_tail.clone_from(&captured.raw_tail);
             self.activate_truncation().await?;
         }
-        Ok(None)
+        Ok(())
     }
 
     async fn activate_truncation(&mut self) -> std::io::Result<()> {
@@ -413,12 +360,8 @@ impl BoundedOutputFile {
         Ok(())
     }
 
-    async fn finalize(
-        &mut self,
-        emitted_bytes: u64,
-        allow_tail_rewrite: bool,
-    ) -> std::io::Result<(u64, bool)> {
-        if self.truncated && allow_tail_rewrite {
+    async fn finalize(&mut self, emitted_bytes: u64) -> std::io::Result<(u64, bool)> {
+        if self.truncated {
             let retained_bytes = self
                 .head_limit
                 .saturating_add(self.rolling_tail.len() as u64);
@@ -460,22 +403,6 @@ fn persisted_head_limit(retention_bytes: u64) -> usize {
     .unwrap_or(usize::MAX)
 }
 
-fn required_free_disk_bytes(policy: CommandTaskOutputPolicy, total_bytes: u64) -> u64 {
-    let percent_bytes = total_bytes
-        .saturating_mul(policy.min_free_disk_percent as u64)
-        .saturating_add(99)
-        / 100;
-    policy.min_free_disk_bytes.max(percent_bytes)
-}
-
-fn would_cross_disk_waterline(
-    available_bytes: u64,
-    required_free_bytes: u64,
-    planned_write_bytes: u64,
-) -> bool {
-    available_bytes.saturating_sub(planned_write_bytes) < required_free_bytes
-}
-
 fn push_rolling_bytes(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) {
     if bytes.len() >= limit {
         buffer.clear();
@@ -505,8 +432,6 @@ fn classify_output_write_error(error: &std::io::Error) -> CommandTaskOutputFailu
         } else {
             format!("command output persistence failed: {error}")
         },
-        available_disk_bytes: None,
-        required_free_disk_bytes: None,
     }
 }
 
@@ -520,8 +445,6 @@ fn classify_output_open_error(error: &anyhow::Error) -> CommandTaskOutputFailure
     CommandTaskOutputFailure {
         code: CommandTaskOutputFailureCode::OutputPersistenceFailed,
         message: format!("command output persistence failed: {error:#}"),
-        available_disk_bytes: None,
-        required_free_disk_bytes: None,
     }
 }
 
@@ -535,8 +458,6 @@ fn output_quota_failure(
             "command emitted {emitted_bytes} bytes, exceeding the configured execution output quota of {} bytes",
             policy.execution_quota_bytes
         ),
-        available_disk_bytes: None,
-        required_free_disk_bytes: None,
     })
 }
 
@@ -1110,6 +1031,8 @@ impl RuntimeHandle {
             env,
             output_policy: self.inner.config_snapshot.load().command_task_output_policy,
             _trigger_material: trigger.material,
+            #[cfg(test)]
+            output_open_errno: None,
         })
     }
 
@@ -1583,31 +1506,26 @@ impl RuntimeHandle {
         control_lease: &std::sync::Arc<super::control_cancellation::ControlJoinLease>,
         producer: &std::sync::Arc<OriginalCommandTaskProducer>,
     ) -> Result<CommandTaskRunOutcome> {
-        let system = self.system();
         let mut output_failure = None;
-        let mut output = match BoundedOutputFile::open(
-            system.as_ref(),
-            resolved.output_path.clone(),
-            resolved.output_policy,
-        )
-        .await
-        {
-            Ok(output) => {
+        let mut output = match resolved.open_output_file(self.system().as_ref()).await {
+            Ok(file) => {
                 captured.output_file_opened = true;
-                Some(output)
+                Some(BoundedOutputFile::new(
+                    file,
+                    resolved.output_policy.retention_bytes,
+                ))
             }
             Err(err) => {
                 output_failure = Some(classify_output_open_error(&err));
                 None
             }
         };
-        if output_failure.is_none() {
-            if let Some(output) = output.as_mut() {
-                output_failure = match output.seed_capture(system.as_ref(), captured).await {
-                    Ok(failure) => failure,
-                    Err(err) => Some(classify_output_write_error(&err)),
-                };
-            }
+        if let Some(output) = output.as_mut() {
+            output_failure = output
+                .seed_capture(captured)
+                .await
+                .err()
+                .map(|err| classify_output_write_error(&err));
         }
         if output_failure.is_none() {
             output_failure = output_quota_failure(resolved.output_policy, captured.emitted_bytes);
@@ -1659,17 +1577,11 @@ impl RuntimeHandle {
                             captured.push(&chunk);
                             if output_failure.is_none() {
                                 if let Some(output) = output.as_mut() {
-                                    output_failure = match output
-                                        .write_chunk(
-                                            system.as_ref(),
-                                            &chunk.bytes,
-                                            captured.emitted_bytes,
-                                        )
+                                    output_failure = output
+                                        .write_chunk(&chunk.bytes)
                                         .await
-                                    {
-                                        Ok(failure) => failure,
-                                        Err(err) => Some(classify_output_write_error(&err)),
-                                    };
+                                        .err()
+                                        .map(|err| classify_output_write_error(&err));
                                 }
                             }
                             if output_failure.is_none() {
@@ -1727,7 +1639,6 @@ impl RuntimeHandle {
         }
 
         collect_remaining_output_into_file(
-            system.as_ref(),
             resolved.output_policy,
             running,
             captured,
@@ -1736,14 +1647,11 @@ impl RuntimeHandle {
         )
         .await;
         let output_completed_at = chrono::Utc::now();
-        let allow_tail_rewrite = output_failure.as_ref().is_none_or(|failure| {
+        let can_finalize = output_failure.as_ref().is_none_or(|failure| {
             failure.code == CommandTaskOutputFailureCode::OutputLimitExceeded
         });
-        let (retained_bytes, truncated) = if let Some(output) = output.as_mut() {
-            match output
-                .finalize(captured.emitted_bytes, allow_tail_rewrite)
-                .await
-            {
+        let (retained_bytes, truncated) = match output.as_mut() {
+            Some(output) if can_finalize => match output.finalize(captured.emitted_bytes).await {
                 Ok(result) => result,
                 Err(err) => {
                     if output_failure.is_none() {
@@ -1751,9 +1659,9 @@ impl RuntimeHandle {
                     }
                     (output.retained_bytes, output.truncated)
                 }
-            }
-        } else {
-            (0, captured.emitted_bytes > 0)
+            },
+            Some(output) => (output.retained_bytes, output.truncated),
+            None => (0, captured.emitted_bytes > 0),
         };
         captured.apply_persistence(retained_bytes, truncated);
         if let Some(failure) = output_failure.clone() {
@@ -2135,7 +2043,6 @@ fn record_command_trace(
 }
 
 async fn collect_remaining_output_into_file(
-    system: &crate::system::LocalSystem,
     policy: CommandTaskOutputPolicy,
     running: &mut RunningCommand,
     captured: &mut CapturedOutput,
@@ -2147,13 +2054,11 @@ async fn collect_remaining_output_into_file(
             captured.push(&chunk);
             if output_failure.is_none() {
                 if let Some(output) = output.as_mut() {
-                    *output_failure = match output
-                        .write_chunk(system, &chunk.bytes, captured.emitted_bytes)
+                    *output_failure = output
+                        .write_chunk(&chunk.bytes)
                         .await
-                    {
-                        Ok(failure) => failure,
-                        Err(err) => Some(classify_output_write_error(&err)),
-                    };
+                        .err()
+                        .map(|err| classify_output_write_error(&err));
                 }
             }
             if output_failure.is_none() {
@@ -2735,32 +2640,17 @@ mod tests {
         let policy = CommandTaskOutputPolicy {
             retention_bytes: 4 * 1024,
             execution_quota_bytes: 64 * 1024,
-            min_free_disk_bytes: 0,
-            min_free_disk_percent: 0,
         };
         let system = crate::system::LocalSystem::new();
         let stdout = "A".repeat(3_000);
         let stderr = "Z".repeat(3_000);
-        let mut output = BoundedOutputFile::open(&system, path.clone(), policy)
-            .await
-            .unwrap();
+        let file = system.open_output_file(&path).await.unwrap();
+        let mut output = BoundedOutputFile::new(file, policy.retention_bytes);
 
-        assert!(output
-            .write_chunk(&system, stdout.as_bytes(), stdout.len() as u64)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(output
-            .write_chunk(
-                &system,
-                stderr.as_bytes(),
-                (stdout.len() + stderr.len()) as u64,
-            )
-            .await
-            .unwrap()
-            .is_none());
+        output.write_chunk(stdout.as_bytes()).await.unwrap();
+        output.write_chunk(stderr.as_bytes()).await.unwrap();
         let decoded_bytes = (stdout.len() + stderr.len()) as u64;
-        let (retained_bytes, truncated) = output.finalize(decoded_bytes, true).await.unwrap();
+        let (retained_bytes, truncated) = output.finalize(decoded_bytes).await.unwrap();
         let artifact = tokio::fs::read(&path).await.unwrap();
         let artifact_text = String::from_utf8(artifact.clone()).unwrap();
 
@@ -3603,14 +3493,14 @@ mod tests {
 
     #[tokio::test]
     async fn command_task_retention_truncation_does_not_fail_execution() {
-        let (_home, _workspace, runtime) = test_runtime();
+        let (_home, host) = crate::runtime::http_test_support::test_host();
+        let runtime = host.default_runtime().await.unwrap();
+        let (service, monitor, samples) = host.start_low_disk_monitor_fixture().await;
         let spec = command_spec(false, false);
         let mut resolved = resolved_command(&runtime, &spec).await;
         let policy = CommandTaskOutputPolicy {
             retention_bytes: 4 * 1024,
             execution_quota_bytes: 64 * 1024,
-            min_free_disk_bytes: 0,
-            min_free_disk_percent: 0,
         };
         resolved.output_policy = policy;
         let stdout = "A".repeat(3_000);
@@ -3638,6 +3528,9 @@ mod tests {
         assert_eq!(capture["dropped_bytes"].as_u64(), Some(2_160));
         assert_eq!(capture["truncated"].as_bool(), Some(true));
         assert!(capture.get("failure_code").is_none());
+        service.request_shutdown().unwrap();
+        monitor.await.unwrap();
+        assert_eq!(samples.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let output_path = detail["output_path"].as_str().expect("output path");
         assert!(Path::new(output_path).is_absolute());
@@ -3670,8 +3563,6 @@ mod tests {
         let policy = CommandTaskOutputPolicy {
             retention_bytes: 4 * 1024,
             execution_quota_bytes: 64 * 1024,
-            min_free_disk_bytes: 0,
-            min_free_disk_percent: 0,
         };
         resolved.output_policy = policy;
         let mut captured = CapturedOutput::new(policy);
@@ -3719,8 +3610,6 @@ mod tests {
         let policy = CommandTaskOutputPolicy {
             retention_bytes: 4 * 1024,
             execution_quota_bytes: 64 * 1024,
-            min_free_disk_bytes: 0,
-            min_free_disk_percent: 0,
         };
         let bytes = vec![0xff; 3];
         let mut captured = CapturedOutput::new(policy);
@@ -3737,38 +3626,63 @@ mod tests {
     }
 
     #[test]
-    fn enospc_is_classified_as_low_disk_space() {
-        let failure = classify_output_write_error(&std::io::Error::from_raw_os_error(libc::ENOSPC));
+    fn output_write_error_classification_uses_the_os_error() {
+        let full = classify_output_write_error(&std::io::Error::from_raw_os_error(libc::ENOSPC));
+        let io = classify_output_write_error(&std::io::Error::from_raw_os_error(libc::EIO));
 
-        assert_eq!(failure.code, CommandTaskOutputFailureCode::LowDiskSpace);
-        assert!(failure.message.contains("filesystem is full"));
+        assert_eq!(full.code, CommandTaskOutputFailureCode::LowDiskSpace);
+        assert!(full.message.contains("filesystem is full"));
+        assert_eq!(
+            io.code,
+            CommandTaskOutputFailureCode::OutputPersistenceFailed
+        );
     }
 
     #[test]
-    fn disk_waterline_accounts_for_the_current_write() {
-        assert!(!would_cross_disk_waterline(1_100, 1_000, 100));
-        assert!(would_cross_disk_waterline(1_100, 1_000, 101));
-        assert!(would_cross_disk_waterline(500, 1_000, 0));
+    fn legacy_output_capture_disk_waterline_evidence_remains_readable() {
+        let historical = json!({
+            "emitted_bytes": 100,
+            "decoded_bytes": 100,
+            "retained_bytes": 0,
+            "dropped_bytes": 100,
+            "retention_limit_bytes": 4096,
+            "execution_quota_bytes": 65536,
+            "truncated": true,
+            "failure_code": "low_disk_space",
+            "available_disk_bytes": 500,
+            "required_free_disk_bytes": 1000,
+        });
+        let snapshot: CommandTaskOutputCaptureSnapshot =
+            serde_json::from_value(historical.clone()).unwrap();
+
+        assert_eq!(
+            snapshot.failure_code,
+            Some(CommandTaskOutputFailureCode::LowDiskSpace)
+        );
+        assert_eq!(snapshot.available_disk_bytes, Some(500));
+        assert_eq!(snapshot.required_free_disk_bytes, Some(1000));
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), historical);
     }
 
     #[tokio::test]
     async fn command_task_execution_output_quota_is_a_typed_failure() {
-        let (_home, _workspace, runtime) = test_runtime();
+        let (_home, host) = crate::runtime::http_test_support::test_host();
+        let runtime = host.default_runtime().await.unwrap();
+        let (service, monitor, samples) = host.start_low_disk_monitor_fixture().await;
         let spec = command_spec(false, false);
         let mut resolved = resolved_command(&runtime, &spec).await;
         let policy = CommandTaskOutputPolicy {
             retention_bytes: 4 * 1024,
             execution_quota_bytes: 4 * 1024,
-            min_free_disk_bytes: 0,
-            min_free_disk_percent: 0,
         };
         resolved.output_policy = policy;
         let stdout = "Q".repeat(8 * 1024);
+        let process = FakeRunningProcess::pending();
         let task = runtime
             .register_command_task(
                 "quota output".into(),
                 resolved,
-                running_command(FakeRunningProcess::completed(0), &stdout, ""),
+                running_command(process.clone(), &stdout, ""),
                 AuthorityClass::OperatorInstruction,
                 false,
                 CapturedOutput::new(policy),
@@ -3790,45 +3704,61 @@ mod tests {
             .as_str()
             .expect("typed output failure")
             .contains("execution output quota"));
+        assert_eq!(
+            process.stop_signals.lock().await.as_slice(),
+            [StopSignal::Graceful]
+        );
+        service.request_shutdown().unwrap();
+        monitor.await.unwrap();
+        assert_eq!(samples.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn command_task_low_disk_waterline_is_a_typed_failure() {
+    async fn command_task_output_open_errno_is_typed_and_serves_bounded_fallback() {
         let (_home, _workspace, runtime) = test_runtime();
-        let spec = command_spec(false, false);
-        let mut resolved = resolved_command(&runtime, &spec).await;
-        let policy = CommandTaskOutputPolicy {
-            retention_bytes: 4 * 1024,
-            execution_quota_bytes: 64 * 1024,
-            min_free_disk_bytes: u64::MAX,
-            min_free_disk_percent: 100,
-        };
-        resolved.output_policy = policy;
-        let task = runtime
-            .register_command_task(
-                "low disk output".into(),
-                resolved,
-                running_command(FakeRunningProcess::pending(), "disk guarded output", ""),
-                AuthorityClass::OperatorInstruction,
-                false,
-                CapturedOutput::new(policy),
-            )
-            .await
-            .unwrap();
+        let mut spec = command_spec(false, false);
+        spec.max_output_tokens = Some(256);
+        let stdout = format!("drained output: {}", "x".repeat(32 * 1024));
+        for (errno, code) in [
+            (libc::ENOSPC, CommandTaskOutputFailureCode::LowDiskSpace),
+            (
+                libc::EIO,
+                CommandTaskOutputFailureCode::OutputPersistenceFailed,
+            ),
+        ] {
+            let mut resolved = resolved_command(&runtime, &spec).await;
+            resolved.output_open_errno = Some(errno);
+            let policy = resolved.output_policy;
+            let process = FakeRunningProcess::pending();
+            let task = runtime
+                .register_command_task(
+                    format!("failed output open ({errno})"),
+                    resolved,
+                    running_command(process.clone(), &stdout, ""),
+                    AuthorityClass::OperatorInstruction,
+                    false,
+                    CapturedOutput::new(policy),
+                )
+                .await
+                .unwrap();
 
-        let latest = wait_for_latest_task(&runtime, &task.id, TaskStatus::Failed).await;
-        let detail = latest.detail.as_ref().expect("terminal detail");
-        assert_eq!(
-            detail["output_capture"]["failure_code"].as_str(),
-            Some("low_disk_space")
-        );
-        assert_eq!(
-            detail["output_capture"]["required_free_disk_bytes"].as_u64(),
-            Some(u64::MAX)
-        );
-        assert!(detail["output_capture"]["available_disk_bytes"]
-            .as_u64()
-            .is_some());
+            wait_for_latest_task(&runtime, &task.id, TaskStatus::Failed).await;
+            assert_eq!(
+                process.stop_signals.lock().await.as_slice(),
+                [StopSignal::Graceful]
+            );
+            let output = runtime.task_output(&task.id, false, 0).await.unwrap().task;
+            let capture = output.output_capture.unwrap();
+            assert_eq!(capture.failure_code, Some(code));
+            assert_eq!(capture.emitted_bytes, stdout.len() as u64);
+            assert_eq!(capture.retained_bytes, 0);
+            assert!(capture.truncated);
+            assert_eq!(capture.available_disk_bytes, None);
+            assert_eq!(capture.required_free_disk_bytes, None);
+            assert!(output.output_artifact.is_none());
+            assert!(output.output_preview.starts_with("drained output: "));
+            assert!(output.output_preview.len() < stdout.len());
+        }
     }
 
     #[tokio::test]

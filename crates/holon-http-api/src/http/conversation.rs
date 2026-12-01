@@ -3,8 +3,8 @@
 use super::*;
 use crate::domain::conversation::{
     ConversationActivity, ConversationChange, ConversationShadowDiagnostics,
-    ConversationTurnSummary, DetailCoverage, PendingInput, CONVERSATION_QUERY_VERSION,
-    CONVERSATION_SCHEMA_VERSION,
+    ConversationSystemNotice, ConversationTurnSummary, DetailCoverage, PendingInput,
+    CONVERSATION_QUERY_VERSION, CONVERSATION_SCHEMA_VERSION,
 };
 use crate::runtime_db::conversation::{
     ConversationChangeBatch, ConversationIdentity, ConversationReadError, ConversationResetReason,
@@ -166,6 +166,10 @@ pub struct ConversationSummaryResponse {
     pub turns: Vec<ConversationTurnSummary>,
     pub active_turns: Vec<ConversationTurnSummary>,
     pub pending_inputs: Vec<PendingInput>,
+    /// Up to eight of the newest display-only system notices, newest first.
+    /// Independent of the turn window and not delivered by the change stream.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_notices: Vec<ConversationSystemNotice>,
     pub next_before_cursor: Option<String>,
     pub next_after_cursor: Option<String>,
     pub(crate) coverage: ConversationHistoryCoverage,
@@ -1267,6 +1271,7 @@ fn summary_response(
         turns: page.turns,
         active_turns: page.active_turns,
         pending_inputs: page.pending_inputs,
+        system_notices: page.system_notices,
         next_before_cursor: snapshot.next_before_cursor,
         next_after_cursor: snapshot.next_after_cursor,
         coverage: ConversationHistoryCoverage {

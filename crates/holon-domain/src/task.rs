@@ -350,8 +350,6 @@ pub struct TaskListEntry {
 pub struct CommandTaskOutputPolicy {
     pub retention_bytes: u64,
     pub execution_quota_bytes: u64,
-    pub min_free_disk_bytes: u64,
-    pub min_free_disk_percent: u8,
 }
 
 impl Default for CommandTaskOutputPolicy {
@@ -359,8 +357,6 @@ impl Default for CommandTaskOutputPolicy {
         Self {
             retention_bytes: 8 * 1024 * 1024,
             execution_quota_bytes: 64 * 1024 * 1024,
-            min_free_disk_bytes: 512 * 1024 * 1024,
-            min_free_disk_percent: 5,
         }
     }
 }

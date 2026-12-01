@@ -1,3 +1,4 @@
+mod disk_monitor;
 mod runtime_loop_exit;
 mod session_activity;
 pub(crate) use runtime_loop_exit::JoinedRuntimeLoopExit;
@@ -15482,8 +15483,7 @@ mod tests {
             max_tool_output_tokens: crate::tool::helpers::MAX_TOOL_OUTPUT_TOKENS as u32,
             command_task_output_retention_bytes: 8 * 1024 * 1024,
             command_task_output_quota_bytes: 64 * 1024 * 1024,
-            command_task_min_free_disk_bytes: 512 * 1024 * 1024,
-            command_task_min_free_disk_percent: 5,
+            daemon_disk_monitor: Default::default(),
             disable_provider_fallback: false,
             tui_alternate_screen: crate::config::AltScreenMode::Auto,
             validated_model_overrides: std::collections::HashMap::new(),

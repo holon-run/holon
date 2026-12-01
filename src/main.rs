@@ -1786,6 +1786,12 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
         })
         .await?;
     startup_dispatch.release();
+    let disk_monitor = tokio::spawn({
+        let host = host.clone();
+        let service = runtime_service.clone();
+        let shutdown = service.shutdown_signal();
+        async move { host.run_daemon_disk_monitor(service, shutdown).await }
+    });
     host.spawn_daemon_memory_indexer();
     host.spawn_daemon_runtime_db_retention();
     host.spawn_daemon_session_activity();
@@ -1838,6 +1844,8 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
                 .map(|_| ())
                 .context("runtime servers failed")
         };
+        let _ = runtime_service.request_shutdown();
+        let _ = disk_monitor.await;
         projection_owner.close_projection_reads().await;
         let tunnel_result = if let Some(tunnel) = cloudflare_tunnel {
             tunnel.shutdown().await
@@ -1870,6 +1878,8 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             Ok::<(), anyhow::Error>(())
         }
         .await;
+        let _ = runtime_service.request_shutdown();
+        let _ = disk_monitor.await;
         projection_owner.close_projection_reads().await;
         let tunnel_result = if let Some(tunnel) = cloudflare_tunnel {
             tunnel.shutdown().await
@@ -2664,8 +2674,7 @@ mod tests {
             max_tool_output_tokens: 64_000,
             command_task_output_retention_bytes: 8 * 1024 * 1024,
             command_task_output_quota_bytes: 64 * 1024 * 1024,
-            command_task_min_free_disk_bytes: 512 * 1024 * 1024,
-            command_task_min_free_disk_percent: 5,
+            daemon_disk_monitor: Default::default(),
             disable_provider_fallback: false,
             tui_alternate_screen: AltScreenMode::Auto,
             validated_model_overrides: Default::default(),

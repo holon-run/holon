@@ -486,10 +486,22 @@ pub struct RuntimeConfigFile {
     pub command_task_output_retention_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_task_output_quota_bytes: Option<u64>,
+    /// Legacy pre-monitor free-space waterline. Accepted only as a
+    /// compatibility input for `runtime.daemon_disk_warn_free_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_task_min_free_disk_bytes: Option<u64>,
+    /// Legacy pre-monitor free-space percentage. Accepted only as a
+    /// compatibility input for `runtime.daemon_disk_warn_free_percent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_task_min_free_disk_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_disk_monitor_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_disk_monitor_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_disk_warn_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_disk_warn_free_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_provider_fallback: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1059,6 +1071,10 @@ impl RuntimeConfigFile {
             && self.command_task_output_quota_bytes.is_none()
             && self.command_task_min_free_disk_bytes.is_none()
             && self.command_task_min_free_disk_percent.is_none()
+            && self.daemon_disk_monitor_enabled.is_none()
+            && self.daemon_disk_monitor_interval_secs.is_none()
+            && self.daemon_disk_warn_free_bytes.is_none()
+            && self.daemon_disk_warn_free_percent.is_none()
             && self.disable_provider_fallback.is_none()
             && self.scheduler.is_none()
             && self.db_readers.is_empty()

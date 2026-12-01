@@ -8212,6 +8212,27 @@ code {
   gap: 12px;
 }
 
+.conversation-system-notices {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+
+.conversation-system-notices h3 {
+  margin: 0 0 6px;
+  font-size: 0.9rem;
+}
+
+.conversation-system-notices ul {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+}
+
+.conversation-system-notices time {
+  color: var(--muted);
+}
+
 .conversation-pending-chip {
   margin-bottom: 0;
 }

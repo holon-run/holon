@@ -4,8 +4,8 @@ use super::*;
 use crate::domain::conversation::{HistoryAfterCursor, HistoryCursor};
 use crate::memory::refs::RuntimeRef;
 use holon_storage::conversation::{
-    active_turn_rows, forward_rows, locate_source_in, pending_input_rows, window_snapshot,
-    ConversationSource,
+    active_turn_rows, forward_rows, locate_source_in, pending_input_rows, system_notice_rows,
+    window_snapshot, ConversationSource,
 };
 pub use holon_storage::conversation::{ConversationLocateResult, ConversationLocateTarget};
 
@@ -57,6 +57,7 @@ impl ConversationRepository<'_> {
                     turns,
                     active_turns: active_turn_rows(&tx, agent_id)?,
                     pending_inputs: pending_input_rows(&tx, agent_id)?,
+                    system_notices: system_notice_rows(&tx, agent_id)?,
                     membership_upper_bound: Some(cursor.membership_upper_bound),
                     next_before: None,
                     has_more: false,

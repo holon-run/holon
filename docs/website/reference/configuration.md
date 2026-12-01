@@ -755,15 +755,17 @@ Configure automatic retention cleanup for SQLite runtime events, transcripts, an
 
 ## Command Task Output Safety
 
-Configure on-disk output limits, execution quotas, and filesystem free-space
-waterlines for background command tasks:
+Configure on-disk output limits and execution quotas for background command
+tasks. Filesystem free-space monitoring moved to the daemon disk monitor
+(see below); the legacy waterline keys remain accepted as compatibility
+inputs for that monitor only:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `runtime.command_task_output_retention_bytes` | integer bytes | `8388608` (8 MiB) | Maximum combined stdout/stderr bytes retained on disk per command task. Overflow preserves a bounded head and tail with an explicit truncation marker. Minimum 4096 bytes. |
 | `runtime.command_task_output_quota_bytes` | integer bytes | `67108864` (64 MiB) | Hard execution quota for total emitted bytes across stdout and stderr. Exceeding this quota terminates the command task with an execution failure. Must be $\ge$ retention limit. |
-| `runtime.command_task_min_free_disk_bytes` | integer bytes | `536870912` (512 MiB) | Minimum required free disk space on the task artifact filesystem. If free space drops below this limit, the task terminates to protect the host. |
-| `runtime.command_task_min_free_disk_percent` | integer (0-100) | `5` | Minimum free disk space percentage (0–100) on the task artifact filesystem. |
+| `runtime.command_task_min_free_disk_bytes` | integer bytes | unset | Legacy free-space waterline. Accepted only as a compatibility input for `runtime.daemon_disk_warn_free_bytes`; it no longer limits command output. |
+| `runtime.command_task_min_free_disk_percent` | integer (0-100) | unset | Legacy free-space percentage waterline. Accepted only as a compatibility input for `runtime.daemon_disk_warn_free_percent`; it no longer limits command output. |
 
 ### Environment Variables
 
@@ -773,8 +775,32 @@ Each command task setting can also be overridden via environment variables:
 |----------|-------------|
 | `HOLON_COMMAND_TASK_OUTPUT_RETENTION_BYTES` | Override `runtime.command_task_output_retention_bytes` |
 | `HOLON_COMMAND_TASK_OUTPUT_QUOTA_BYTES` | Override `runtime.command_task_output_quota_bytes` |
-| `HOLON_COMMAND_TASK_MIN_FREE_DISK_BYTES` | Override `runtime.command_task_min_free_disk_bytes` |
-| `HOLON_COMMAND_TASK_MIN_FREE_DISK_PERCENT` | Override `runtime.command_task_min_free_disk_percent` |
+| `HOLON_COMMAND_TASK_MIN_FREE_DISK_BYTES` | Override the legacy `runtime.command_task_min_free_disk_bytes` compatibility input for the daemon disk monitor |
+| `HOLON_COMMAND_TASK_MIN_FREE_DISK_PERCENT` | Override the legacy `runtime.command_task_min_free_disk_percent` compatibility input for the daemon disk monitor |
+
+## Daemon Disk Monitor
+
+The daemon samples free space on the filesystems backing the runtime state
+store and the command output artifact root, independently of command activity,
+and reports low-space and recovery transitions through daemon health/status
+and a best-effort notification to the default agent. These settings are
+runtime-mutable: configuration reloads apply to the monitor without a daemon
+restart.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `runtime.daemon_disk_monitor_enabled` | boolean | `true` | Sample free space for the runtime state and command output filesystems in the daemon health loop. Disabling stops sampling; it does not imply recovery. |
+| `runtime.daemon_disk_monitor_interval_secs` | positive integer | `60` | Seconds between daemon disk monitor sampling cycles. |
+| `runtime.daemon_disk_warn_free_bytes` | nonnegative integer | `5368709120` (5 GiB) | Low-space warning threshold in free bytes. Zero disables this component. An explicit value wins over the legacy `runtime.command_task_min_free_disk_bytes` key. |
+| `runtime.daemon_disk_warn_free_percent` | integer (0-100) | `0` | Low-space warning threshold as a percentage of filesystem size. Zero disables this component and wins over the legacy `runtime.command_task_min_free_disk_percent` key. |
+
+Each threshold component resolves independently: an explicit new key wins,
+otherwise the corresponding explicitly configured legacy key (config file or
+`HOLON_COMMAND_TASK_MIN_FREE_DISK_*` environment variable), otherwise the
+default above. An explicit zero overrides a legacy value and disables that
+component. The per-filesystem warning threshold is the greater of the byte
+threshold and the percentage of total bytes; setting both components to zero
+keeps sampling on but disables low-space warnings.
 
 ## Agent Template Remote Sources
 

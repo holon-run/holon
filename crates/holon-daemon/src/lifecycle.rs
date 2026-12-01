@@ -1642,6 +1642,7 @@ fn status_from_metadata(metadata: RuntimeServiceMetadata) -> RuntimeStatusRespon
         last_failure: None,
         runtime_db_protection: None,
         startup: None,
+        disk_monitor: None,
     }
 }
 
