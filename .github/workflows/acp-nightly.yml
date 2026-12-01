@@ -1,0 +1,67 @@
+name: agy ACP nightly
+
+on:
+  schedule:
+    - cron: '37 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agy-acp-nightly
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.repository == 'holon-run/holon' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scheduled: ${{ steps.gate.outputs.scheduled }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Admit first scheduled attempt without a broader-scope credential
+        id: gate
+        # No Environment here: this checks only repo/org scope, never exports the value.
+        env:
+          ACP_NIGHTLY_HAS_BROAD_CREDENTIAL: ${{ github.event_name == 'schedule' && github.run_attempt == '1' && secrets.ACP_NIGHTLY_GEMINI_API_KEY != '' }}
+        run: python3 scripts/acp_nightly.py gate
+      - name: Exercise checksum rejection without credentials
+        if: failure() && github.event_name == 'workflow_dispatch'
+        run: python3 -B tests/acp_nightly_offline.py --tamper-only
+
+  probe:
+    needs: gate
+    # A partial rerun can inherit gate outputs from the original attempt.
+    if: github.event_name == 'schedule' && github.run_attempt == '1' && needs.gate.outputs.scheduled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    environment: acp-nightly
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check credential presence
+        id: credential
+        env:
+          ACP_NIGHTLY_HAS_CREDENTIAL: ${{ secrets.ACP_NIGHTLY_GEMINI_API_KEY != '' }}
+        run: python3 scripts/acp_nightly.py credential
+      - name: Check locked agy and build the exact probe
+        if: steps.credential.outputs.present == 'true'
+        id: preflight
+        timeout-minutes: 45
+        run: python3 scripts/acp_nightly.py prepare
+      - name: Run existing ACP smoke test once
+        if: steps.preflight.outputs.ready == 'true'
+        timeout-minutes: 7
+        env:
+          GEMINI_API_KEY: ${{ secrets.ACP_NIGHTLY_GEMINI_API_KEY }}
+        run: python3 scripts/acp_nightly.py probe
