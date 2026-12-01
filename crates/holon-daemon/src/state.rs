@@ -141,6 +141,10 @@ pub struct DaemonStatusView {
     pub activity: Option<RuntimeActivitySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<RuntimeFailureSummary>,
+    /// Whether `last_failure` belongs to an earlier daemon generation than the
+    /// one answering this status query. Absent when no failure is reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_from_previous_run: Option<bool>,
     /// Coverage of `last_failure` on the default status path: persisted
     /// daemon-side summaries only. Absent on lifecycle views that do not read
     /// the persisted diagnostics source.

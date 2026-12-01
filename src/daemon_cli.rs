@@ -812,6 +812,24 @@ fn human_detail_lines(command: &str, data: &Value) -> Vec<String> {
             for key in ["state", "healthy", "pid", "http_addr", "web_url", "message"] {
                 push_scalar(&mut lines, data, key);
             }
+            if let Some(failure) = data.get("last_failure") {
+                let summary = failure
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("reported failure");
+                let mut line = format!("last_failure: {summary}");
+                if let Some(occurred_at) = failure.get("occurred_at").and_then(Value::as_str) {
+                    line.push_str(&format!(" (at {occurred_at})"));
+                }
+                if data
+                    .get("last_failure_from_previous_run")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    line.push_str(" (previous run)");
+                }
+                lines.push(line);
+            }
             if let Some(activity) = data.get("activity") {
                 for (label, key) in [
                     ("quarantined agents", "quarantined_agent_count"),
@@ -1283,5 +1301,52 @@ mod tests {
         assert_eq!(text.lines().next().unwrap(), "status: blocked");
         assert!(text.contains("code: daemon_not_running"), "{text}");
         assert!(text.contains("next: "), "{text}");
+    }
+
+    #[test]
+    fn human_renderer_marks_a_previous_run_failure() {
+        let failure = serde_json::json!({
+            "occurred_at": "2026-11-30T09:00:00Z",
+            "summary": "daemon failed to start",
+            "phase": "startup"
+        });
+        let envelope = DaemonEnvelope::ok(
+            "daemon.status",
+            serde_json::json!({
+                "state": "running",
+                "healthy": true,
+                "pid": 42,
+                "last_failure": failure,
+                "last_failure_from_previous_run": true
+            }),
+        );
+        let mut rendered = Vec::new();
+        write_human(&envelope, &mut rendered).unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(
+            text.contains("last_failure: daemon failed to start"),
+            "{text}"
+        );
+        assert!(text.contains("(previous run)"), "{text}");
+
+        // A failure produced by this daemon generation carries no marker.
+        let envelope = DaemonEnvelope::ok(
+            "daemon.status",
+            serde_json::json!({
+                "state": "running",
+                "healthy": true,
+                "pid": 42,
+                "last_failure": failure,
+                "last_failure_from_previous_run": false
+            }),
+        );
+        let mut rendered = Vec::new();
+        write_human(&envelope, &mut rendered).unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(
+            text.contains("last_failure: daemon failed to start"),
+            "{text}"
+        );
+        assert!(!text.contains("(previous run)"), "{text}");
     }
 }

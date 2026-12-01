@@ -137,6 +137,19 @@ with an explicit `failure_diagnostics` scope (`persisted_daemon_only`) and
 availability reason; full failure diagnostics stay on `daemon logs` and agent
 status surfaces.
 
+`run_dir/last_failure.json` is deliberately retained across daemon
+generations so an external supervisor (systemd, launchd, or a menu-app restart
+handler) still surfaces the crash that caused the restart. Explicit CLI
+lifecycle mutations clear it instead: `daemon start` drops a retained summary
+once the new runtime is up, and `daemon stop`, `restart`, and update
+preparation remove it together with the other run-dir state. Because the file
+can outlive the daemon that wrote it, status also classifies the summary as
+`last_failure_from_previous_run`: `false` when the summary carries the pid of
+the daemon answering the query, and `true` when that pid differs, when a
+legacy summary without `daemon_pid` predates the current `started_at`, or when
+no daemon is running. `holon daemon status` marks such a line with
+`(previous run)`.
+
 The public state model is:
 
 - `starting`

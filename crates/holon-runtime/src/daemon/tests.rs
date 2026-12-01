@@ -145,6 +145,7 @@ async fn daemon_status_reports_persisted_daemon_scope_without_db_agent_aggregati
         phase: RuntimeFailurePhase::RuntimeTurn,
         detail_hint: Some("runtime artifact".into()),
         failure_artifact: None,
+        daemon_pid: None,
     };
     let mut agent = AgentState::new("public-agent");
     agent.last_runtime_failure = Some(failure.clone());

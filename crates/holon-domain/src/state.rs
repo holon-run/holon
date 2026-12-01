@@ -159,6 +159,34 @@ pub struct RuntimeFailureSummary {
     pub detail_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_artifact: Option<FailureArtifact>,
+    /// OS process id that produced this summary.
+    ///
+    /// Older persisted summaries predate this field and deserialize as
+    /// `None`; status surfaces then fall back to comparing `occurred_at`
+    /// with the current daemon generation's start time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
+}
+
+impl RuntimeFailureSummary {
+    /// Whether this summary belongs to an earlier daemon generation than the
+    /// one answering a status query.
+    ///
+    /// `current_pid` is `None` when no daemon is running, which always makes a
+    /// retained summary a previous-run diagnostic.
+    pub fn is_from_previous_daemon_run(
+        &self,
+        current_pid: Option<u32>,
+        current_started_at: Option<DateTime<Utc>>,
+    ) -> bool {
+        let Some(current_pid) = current_pid else {
+            return true;
+        };
+        match self.daemon_pid {
+            Some(pid) => pid != current_pid,
+            None => current_started_at.is_some_and(|started_at| self.occurred_at < started_at),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -640,4 +668,59 @@ pub struct PendingWakeHint {
     pub correlation_id: Option<String>,
     pub causation_id: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    fn failure(daemon_pid: Option<u32>, occurred_at: DateTime<Utc>) -> RuntimeFailureSummary {
+        RuntimeFailureSummary {
+            occurred_at,
+            summary: "provider dispatch failed".into(),
+            phase: RuntimeFailurePhase::RuntimeTurn,
+            detail_hint: None,
+            failure_artifact: None,
+            daemon_pid,
+        }
+    }
+
+    fn started_at() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn failure_from_the_current_generation_is_not_a_previous_run() {
+        let summary = failure(Some(4242), started_at() + Duration::seconds(30));
+        assert!(!summary.is_from_previous_daemon_run(Some(4242), Some(started_at())));
+    }
+
+    #[test]
+    fn failure_from_another_pid_is_a_previous_run() {
+        let summary = failure(Some(1111), started_at() - Duration::seconds(30));
+        assert!(summary.is_from_previous_daemon_run(Some(4242), Some(started_at())));
+    }
+
+    #[test]
+    fn legacy_failure_without_pid_falls_back_to_the_start_time() {
+        let before = failure(None, started_at() - Duration::seconds(1));
+        assert!(before.is_from_previous_daemon_run(Some(4242), Some(started_at())));
+        let after = failure(None, started_at() + Duration::seconds(1));
+        assert!(!after.is_from_previous_daemon_run(Some(4242), Some(started_at())));
+    }
+
+    #[test]
+    fn any_retained_failure_is_a_previous_run_when_no_daemon_runs() {
+        let summary = failure(Some(4242), Utc::now());
+        assert!(summary.is_from_previous_daemon_run(None, None));
+    }
+
+    #[test]
+    fn legacy_failure_json_without_daemon_pid_still_deserializes() {
+        let raw = r#"{"occurred_at":"2026-11-30T09:00:00Z","summary":"daemon failed to start","phase":"startup"}"#;
+        let summary: RuntimeFailureSummary = serde_json::from_str(raw).unwrap();
+        assert_eq!(summary.daemon_pid, None);
+        assert_eq!(summary.phase, RuntimeFailurePhase::Startup);
+    }
 }

@@ -247,6 +247,7 @@ mod tests {
             phase: RuntimeFailurePhase::RuntimeTurn,
             detail_hint: Some("historical diagnostic".into()),
             failure_artifact: None,
+            daemon_pid: None,
         }
     }
 

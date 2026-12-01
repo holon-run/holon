@@ -247,6 +247,7 @@ fn state_dto_terminal_agent() -> crate::types::AgentState {
         summary: "failure".repeat(STATE_BOOTSTRAP_TEXT_PREVIEW_LIMIT),
         detail_hint: Some("hint".repeat(STATE_BOOTSTRAP_TEXT_PREVIEW_LIMIT)),
         failure_artifact: None,
+        daemon_pid: None,
     });
     agent
 }

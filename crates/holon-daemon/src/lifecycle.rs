@@ -103,51 +103,58 @@ fn daemon_status_from_probe(
     // daemon-persisted failure summary with bounded diagnostics.
     let persisted = read_persisted_daemon_failure(config);
     match probe {
-        ProbeRuntime::Running(status) => Ok(DaemonStatusView {
-            ok: true,
-            state: if status.healthy {
-                DaemonLifecycleState::Running
-            } else {
-                DaemonLifecycleState::Degraded
-            },
-            healthy: status.healthy,
-            home_dir: status.home_dir.clone(),
-            socket_path: status.socket_path.clone(),
-            http_addr: status.http_addr.clone(),
-            web_url: web_url(&status.http_addr),
-            product_version: optional_nonempty(status.product_version.clone()),
-            control_protocol_version: optional_nonzero(status.control_protocol_version),
-            lifecycle_owner: Some(status.lifecycle_owner),
-            executable_path: optional_path(status.executable_path.clone()),
-            desired_running: load_daemon_desired_running(config)?.unwrap_or(true),
-            desired_serve: desired_serve.clone(),
-            pid: Some(status.pid),
-            control_connectivity: true,
-            runtime_config_fingerprint: Some(status.config_fingerprint.clone()),
-            config_fingerprint_match: Some(status.config_fingerprint == fingerprint),
-            activity: status.activity.clone(),
-            tunnel: status.tunnel.clone(),
-            last_failure: merge_latest_failure(status.last_failure.clone(), persisted.failure),
-            failure_diagnostics: Some(persisted.diagnostics),
-            stale_files: Vec::new(),
-            message: if status.healthy {
-                status
-                    .activity
+        ProbeRuntime::Running(status) => {
+            let last_failure = merge_latest_failure(status.last_failure.clone(), persisted.failure);
+            let last_failure_from_previous_run = last_failure.as_ref().map(|failure| {
+                failure.is_from_previous_daemon_run(Some(status.pid), Some(status.started_at))
+            });
+            Ok(DaemonStatusView {
+                ok: true,
+                state: if status.healthy {
+                    DaemonLifecycleState::Running
+                } else {
+                    DaemonLifecycleState::Degraded
+                },
+                healthy: status.healthy,
+                home_dir: status.home_dir.clone(),
+                socket_path: status.socket_path.clone(),
+                http_addr: status.http_addr.clone(),
+                web_url: web_url(&status.http_addr),
+                product_version: optional_nonempty(status.product_version.clone()),
+                control_protocol_version: optional_nonzero(status.control_protocol_version),
+                lifecycle_owner: Some(status.lifecycle_owner),
+                executable_path: optional_path(status.executable_path.clone()),
+                desired_running: load_daemon_desired_running(config)?.unwrap_or(true),
+                desired_serve: desired_serve.clone(),
+                pid: Some(status.pid),
+                control_connectivity: true,
+                runtime_config_fingerprint: Some(status.config_fingerprint.clone()),
+                config_fingerprint_match: Some(status.config_fingerprint == fingerprint),
+                activity: status.activity.clone(),
+                tunnel: status.tunnel.clone(),
+                last_failure,
+                last_failure_from_previous_run,
+                failure_diagnostics: Some(persisted.diagnostics),
+                stale_files: Vec::new(),
+                message: if status.healthy {
+                    status
+                        .activity
+                        .as_ref()
+                        .map(runtime_activity_message)
+                        .unwrap_or("runtime is healthy")
+                        .into()
+                } else if status
+                    .startup
                     .as_ref()
-                    .map(runtime_activity_message)
-                    .unwrap_or("runtime is healthy")
-                    .into()
-            } else if status
-                .startup
-                .as_ref()
-                .is_some_and(|startup| startup.phase != RuntimeStartupPhase::Ready)
-            {
-                "runtime is starting; startup recovery is still in progress".into()
-            } else {
-                "runtime process is alive, but the control surface is unavailable".into()
-            },
-            startup: status.startup.clone(),
-        }),
+                    .is_some_and(|startup| startup.phase != RuntimeStartupPhase::Ready)
+                {
+                    "runtime is starting; startup recovery is still in progress".into()
+                } else {
+                    "runtime process is alive, but the control surface is unavailable".into()
+                },
+                startup: status.startup.clone(),
+            })
+        }
         ProbeRuntime::Stopped { occupied_socket } => {
             let stale_files = stale_files(config);
             let pid = metadata.as_ref().map(|record| record.pid);
@@ -163,6 +170,9 @@ fn daemon_status_from_probe(
             } else {
                 "stale daemon state detected".into()
             };
+            // A retained failure while no daemon is running always belongs to
+            // an earlier generation.
+            let last_failure_from_previous_run = persisted.failure.as_ref().map(|_| true);
             Ok(DaemonStatusView {
                 ok: true,
                 state,
@@ -190,78 +200,97 @@ fn daemon_status_from_probe(
                 activity: None,
                 tunnel: None,
                 last_failure: persisted.failure,
+                last_failure_from_previous_run,
                 failure_diagnostics: Some(persisted.diagnostics),
                 stale_files,
                 message,
                 startup: None,
             })
         }
-        ProbeRuntime::Unresponsive { details } => Ok(DaemonStatusView {
-            ok: true,
-            state: DaemonLifecycleState::Unresponsive,
-            healthy: false,
-            home_dir: config.home_dir().to_owned(),
-            socket_path: config.socket_path().to_owned(),
-            http_addr: config.http_addr().to_owned(),
-            web_url: web_url(config.http_addr()),
-            product_version: metadata
-                .as_ref()
-                .and_then(|record| optional_nonempty(record.product_version.clone())),
-            control_protocol_version: metadata
-                .as_ref()
-                .and_then(|record| optional_nonzero(record.control_protocol_version)),
-            lifecycle_owner: metadata.as_ref().map(|record| record.lifecycle_owner),
-            executable_path: metadata
-                .as_ref()
-                .and_then(|record| optional_path(record.executable_path.clone())),
-            desired_running: load_daemon_desired_running(config)?.unwrap_or(false),
-            desired_serve: desired_serve.clone(),
-            pid: metadata.as_ref().map(|record| record.pid),
-            control_connectivity: false,
-            runtime_config_fingerprint: metadata.map(|record| record.config_fingerprint),
-            config_fingerprint_match: None,
-            activity: None,
-            tunnel: None,
-            last_failure: persisted.failure,
-            failure_diagnostics: Some(persisted.diagnostics),
-            stale_files: stale_files(config),
-            message: details.clone(),
-            startup: None,
-        }),
-        ProbeRuntime::Incompatible { details } => Ok(DaemonStatusView {
-            ok: true,
-            state: DaemonLifecycleState::VersionMismatch,
-            healthy: false,
-            home_dir: config.home_dir().to_owned(),
-            socket_path: config.socket_path().to_owned(),
-            http_addr: config.http_addr().to_owned(),
-            web_url: web_url(config.http_addr()),
-            product_version: metadata
-                .as_ref()
-                .and_then(|record| optional_nonempty(record.product_version.clone())),
-            control_protocol_version: metadata
-                .as_ref()
-                .and_then(|record| optional_nonzero(record.control_protocol_version)),
-            lifecycle_owner: metadata.as_ref().map(|record| record.lifecycle_owner),
-            executable_path: metadata
-                .as_ref()
-                .and_then(|record| optional_path(record.executable_path.clone())),
-            desired_running: load_daemon_desired_running(config)?.unwrap_or(false),
-            desired_serve: desired_serve.clone(),
-            pid: metadata.as_ref().map(|record| record.pid),
-            control_connectivity: false,
-            runtime_config_fingerprint: metadata.map(|record| record.config_fingerprint),
-            config_fingerprint_match: None,
-            activity: None,
-            tunnel: None,
-            last_failure: persisted.failure,
-            failure_diagnostics: Some(persisted.diagnostics),
-            stale_files: stale_files(config),
-            message: format!(
+        ProbeRuntime::Unresponsive { details } => {
+            let last_failure_from_previous_run = persisted.failure.as_ref().map(|failure| {
+                failure.is_from_previous_daemon_run(
+                    metadata.as_ref().map(|record| record.pid),
+                    metadata.as_ref().map(|record| record.started_at),
+                )
+            });
+            Ok(DaemonStatusView {
+                ok: true,
+                state: DaemonLifecycleState::Unresponsive,
+                healthy: false,
+                home_dir: config.home_dir().to_owned(),
+                socket_path: config.socket_path().to_owned(),
+                http_addr: config.http_addr().to_owned(),
+                web_url: web_url(config.http_addr()),
+                product_version: metadata
+                    .as_ref()
+                    .and_then(|record| optional_nonempty(record.product_version.clone())),
+                control_protocol_version: metadata
+                    .as_ref()
+                    .and_then(|record| optional_nonzero(record.control_protocol_version)),
+                lifecycle_owner: metadata.as_ref().map(|record| record.lifecycle_owner),
+                executable_path: metadata
+                    .as_ref()
+                    .and_then(|record| optional_path(record.executable_path.clone())),
+                desired_running: load_daemon_desired_running(config)?.unwrap_or(false),
+                desired_serve: desired_serve.clone(),
+                pid: metadata.as_ref().map(|record| record.pid),
+                control_connectivity: false,
+                runtime_config_fingerprint: metadata.map(|record| record.config_fingerprint),
+                config_fingerprint_match: None,
+                activity: None,
+                tunnel: None,
+                last_failure: persisted.failure,
+                last_failure_from_previous_run,
+                failure_diagnostics: Some(persisted.diagnostics),
+                stale_files: stale_files(config),
+                message: details.clone(),
+                startup: None,
+            })
+        }
+        ProbeRuntime::Incompatible { details } => {
+            let last_failure_from_previous_run = persisted.failure.as_ref().map(|failure| {
+                failure.is_from_previous_daemon_run(
+                    metadata.as_ref().map(|record| record.pid),
+                    metadata.as_ref().map(|record| record.started_at),
+                )
+            });
+            Ok(DaemonStatusView {
+                ok: true,
+                state: DaemonLifecycleState::VersionMismatch,
+                healthy: false,
+                home_dir: config.home_dir().to_owned(),
+                socket_path: config.socket_path().to_owned(),
+                http_addr: config.http_addr().to_owned(),
+                web_url: web_url(config.http_addr()),
+                product_version: metadata
+                    .as_ref()
+                    .and_then(|record| optional_nonempty(record.product_version.clone())),
+                control_protocol_version: metadata
+                    .as_ref()
+                    .and_then(|record| optional_nonzero(record.control_protocol_version)),
+                lifecycle_owner: metadata.as_ref().map(|record| record.lifecycle_owner),
+                executable_path: metadata
+                    .as_ref()
+                    .and_then(|record| optional_path(record.executable_path.clone())),
+                desired_running: load_daemon_desired_running(config)?.unwrap_or(false),
+                desired_serve: desired_serve.clone(),
+                pid: metadata.as_ref().map(|record| record.pid),
+                control_connectivity: false,
+                runtime_config_fingerprint: metadata.map(|record| record.config_fingerprint),
+                config_fingerprint_match: None,
+                activity: None,
+                tunnel: None,
+                last_failure: persisted.failure,
+                last_failure_from_previous_run,
+                failure_diagnostics: Some(persisted.diagnostics),
+                stale_files: stale_files(config),
+                message: format!(
                 "runtime is running but incompatible with the daemon lifecycle contract: {details}"
             ),
-            startup: None,
-        }),
+                startup: None,
+            })
+        }
     }
 }
 
@@ -591,6 +620,7 @@ async fn daemon_start_unlocked(
                             phase: RuntimeFailurePhase::Startup,
                             detail_hint: Some(daemon_log_hint()),
                             failure_artifact: None,
+                            daemon_pid: None,
                         },
                     );
                     return Err(anyhow!(
@@ -613,6 +643,7 @@ async fn daemon_start_unlocked(
                             phase: RuntimeFailurePhase::Startup,
                             detail_hint: Some(daemon_log_hint()),
                             failure_artifact: None,
+                            daemon_pid: None,
                         },
                     );
                     return Err(anyhow!(
@@ -642,6 +673,7 @@ async fn daemon_start_unlocked(
                         phase: RuntimeFailurePhase::Startup,
                         detail_hint: Some(daemon_log_hint()),
                         failure_artifact: None,
+                        daemon_pid: None,
                     },
                 );
                 return Err(anyhow!(
@@ -660,6 +692,7 @@ async fn daemon_start_unlocked(
                         phase: RuntimeFailurePhase::Startup,
                         detail_hint: Some(daemon_log_hint()),
                         failure_artifact: None,
+                        daemon_pid: None,
                     },
                 );
                 return Err(anyhow!(
@@ -679,6 +712,7 @@ async fn daemon_start_unlocked(
                     phase: RuntimeFailurePhase::Startup,
                     detail_hint: Some(daemon_log_hint()),
                     failure_artifact: None,
+                    daemon_pid: None,
                 },
             );
             let _ = cleanup_daemon_state(config);
@@ -701,6 +735,7 @@ async fn daemon_start_unlocked(
                     phase: RuntimeFailurePhase::Startup,
                     detail_hint: Some(daemon_log_hint()),
                     failure_artifact: None,
+                    daemon_pid: None,
                 },
             );
             return Err(anyhow!(
@@ -782,6 +817,7 @@ async fn daemon_stop_unlocked(config: &dyn DaemonConfig) -> Result<DaemonLifecyc
                     phase: RuntimeFailurePhase::Shutdown,
                     detail_hint: Some(daemon_log_hint()),
                     failure_artifact: None,
+                    daemon_pid: None,
                 },
             );
             return Err(anyhow!(
@@ -799,6 +835,7 @@ async fn daemon_stop_unlocked(config: &dyn DaemonConfig) -> Result<DaemonLifecyc
                     phase: RuntimeFailurePhase::Shutdown,
                     detail_hint: Some(daemon_log_hint()),
                     failure_artifact: None,
+                    daemon_pid: None,
                 },
             );
             return Err(anyhow!(
@@ -948,6 +985,7 @@ fn stopped_status(config: &dyn DaemonConfig) -> Result<DaemonStatusView> {
         config_fingerprint_match: None,
         activity: None,
         tunnel: None,
+        last_failure_from_previous_run: persisted.failure.as_ref().map(|_| true),
         last_failure: persisted.failure,
         failure_diagnostics: Some(persisted.diagnostics),
         stale_files: stale_files(config),
@@ -1600,6 +1638,7 @@ fn status_from_metadata(metadata: RuntimeServiceMetadata) -> RuntimeStatusRespon
         tunnel: None,
         startup_surface: None,
         runtime_surface: None,
+        last_failure_from_previous_run: None,
         last_failure: None,
         runtime_db_protection: None,
         startup: None,

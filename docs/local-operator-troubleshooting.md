@@ -164,6 +164,12 @@ reports `persisted_daemon_only` scope and availability); it is not a guarantee
 that no public agent failed. Use `daemon logs` or `agent status` for full
 failure diagnostics.
 
+A retained summary can predate the running daemon: an external supervisor
+restart keeps `last_failure.json`, while an explicit `daemon start` or
+`daemon stop` clears it. Check `last_failure_from_previous_run` (the human
+output appends `(previous run)`) before treating the failure as the current
+daemon's state; only a `false` value describes the process answering now.
+
 Interpretation:
 
 - `idle`: the runtime is healthy and has no visible active or waiting work

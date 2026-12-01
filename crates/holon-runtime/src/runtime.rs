@@ -6950,6 +6950,7 @@ impl RuntimeHandle {
                     "the intended terminal settlement was replaced by a fenced abort".into(),
                 ),
                 failure_artifact: None,
+                daemon_pid: Some(std::process::id()),
             }),
         };
         self.commit_queue_terminal_settlement_with_evidence(
@@ -7889,6 +7890,7 @@ impl RuntimeHandle {
             phase: RuntimeFailurePhase::RuntimeTurn,
             detail_hint: Some("the next host access will rebuild the runtime loop".into()),
             failure_artifact: None,
+            daemon_pid: Some(std::process::id()),
         });
         if let Err(persist_error) = guard.persist_state(&self.inner.storage).await {
             tracing::error!(

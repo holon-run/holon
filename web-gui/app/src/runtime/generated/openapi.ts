@@ -4048,6 +4048,15 @@ export interface components {
                     /** Format: date-time */
                     last_brief_at?: string | null;
                     last_runtime_failure?: {
+                        /**
+                         * Format: uint32
+                         * @description OS process id that produced this summary.
+                         *
+                         *      Older persisted summaries predate this field and deserialize as
+                         *      `None`; status surfaces then fall back to comparing `occurred_at`
+                         *      with the current daemon generation's start time.
+                         */
+                        daemon_pid?: number | null;
                         detail_hint?: string | null;
                         failure_artifact?: {
                             /** @enum {string} */

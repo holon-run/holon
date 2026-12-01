@@ -117,6 +117,8 @@ pub struct RuntimeStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_surface: Option<RuntimeConfigSurface>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_from_previous_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<RuntimeFailureSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_db_protection: Option<RuntimeDbProtectionStatus>,

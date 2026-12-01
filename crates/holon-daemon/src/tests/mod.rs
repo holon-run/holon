@@ -842,6 +842,7 @@ fn persisted_last_runtime_failure_round_trips() {
         phase: RuntimeFailurePhase::Startup,
         detail_hint: Some(daemon_log_hint()),
         failure_artifact: None,
+        daemon_pid: None,
     };
     persist_last_runtime_failure(&config, &failure).unwrap();
     let loaded = load_last_runtime_failure(&config).unwrap();
@@ -857,6 +858,7 @@ fn persisted_daemon_lifecycle_failures_clear_after_success() {
         phase: RuntimeFailurePhase::Shutdown,
         detail_hint: Some(daemon_log_hint()),
         failure_artifact: None,
+        daemon_pid: None,
     };
     persist_daemon_lifecycle_failure(&config, &failure).unwrap();
     clear_persisted_daemon_lifecycle_failures(&config).unwrap();
@@ -873,6 +875,7 @@ fn daemon_logs_surface_paths_failures_and_tail() {
         phase: RuntimeFailurePhase::Startup,
         detail_hint: Some(daemon_log_hint()),
         failure_artifact: None,
+        daemon_pid: None,
     };
     persist_daemon_lifecycle_failure(&config, &failure).unwrap();
     let paths = daemon_paths(&config);
@@ -1220,15 +1223,90 @@ async fn daemon_status_surfaces_persisted_last_failure_when_runtime_stopped() {
         phase: RuntimeFailurePhase::Startup,
         detail_hint: Some(daemon_log_hint()),
         failure_artifact: None,
+        daemon_pid: None,
     };
     persist_last_runtime_failure(&config, &failure).unwrap();
     let status = daemon_status(&config).await.unwrap();
     assert_eq!(status.state, DaemonLifecycleState::Stopped);
     assert_eq!(status.last_failure, Some(failure));
+    // No daemon is serving this home, so the retained summary is history.
+    assert_eq!(status.last_failure_from_previous_run, Some(true));
     assert_eq!(
         status.failure_diagnostics,
         Some(available_persisted_daemon_diagnostics())
     );
+}
+
+#[tokio::test]
+async fn daemon_status_marks_retained_failure_from_a_previous_daemon_run() {
+    let config = test_config();
+    // Written by daemon pid 4242, which the status probe cannot find.
+    let failure = RuntimeFailureSummary {
+        occurred_at: Utc::now(),
+        summary: "runtime turn failed".into(),
+        phase: RuntimeFailurePhase::RuntimeTurn,
+        detail_hint: None,
+        failure_artifact: None,
+        daemon_pid: Some(4242),
+    };
+    persist_last_runtime_failure(&config, &failure).unwrap();
+
+    let status = daemon_status(&config).await.unwrap();
+    assert_eq!(
+        status.last_failure.as_ref().map(|f| f.daemon_pid),
+        Some(Some(4242))
+    );
+    assert_eq!(status.last_failure_from_previous_run, Some(true));
+}
+
+#[tokio::test]
+async fn daemon_status_reads_legacy_failure_without_daemon_pid() {
+    let config = test_config();
+    let paths = daemon_paths(&config);
+    fs::create_dir_all(config.run_dir()).unwrap();
+    // Pre-#3026 file shape: no `daemon_pid`, so generation falls back to
+    // comparing `occurred_at` with the current daemon `started_at`.
+    fs::write(
+        &paths.last_failure_path,
+        br#"{"occurred_at":"2026-11-30T09:00:00Z","summary":"daemon failed to start","phase":"startup"}"#,
+    )
+    .unwrap();
+
+    let status = daemon_status(&config).await.unwrap();
+    let failure = status.last_failure.expect("legacy summary is retained");
+    assert_eq!(failure.daemon_pid, None);
+    assert_eq!(status.last_failure_from_previous_run, Some(true));
+    assert_eq!(
+        status.failure_diagnostics,
+        Some(available_persisted_daemon_diagnostics())
+    );
+}
+
+#[test]
+fn service_status_response_classifies_failure_generation() {
+    let config = test_config();
+    let service = RuntimeServiceHandle::new(&config).unwrap();
+    let failure = |daemon_pid| RuntimeFailureSummary {
+        occurred_at: Utc::now(),
+        summary: "runtime turn failed".into(),
+        phase: RuntimeFailurePhase::RuntimeTurn,
+        detail_hint: None,
+        failure_artifact: None,
+        daemon_pid,
+    };
+    // The handle records this test process as the serving daemon.
+    let pid = std::process::id();
+    assert_eq!(
+        service.last_failure_from_previous_run(Some(&failure(Some(pid)))),
+        Some(false)
+    );
+    // Agent state persists across restarts, so a reloaded summary written by
+    // an earlier generation must not be reported as the current run's state.
+    assert_eq!(
+        service.last_failure_from_previous_run(Some(&failure(Some(pid + 1)))),
+        Some(true)
+    );
+    assert_eq!(service.last_failure_from_previous_run(None), None);
 }
 
 #[tokio::test]
@@ -1583,6 +1661,7 @@ fn runtime_status_metadata_match_rejects_foreign_runtime() {
         startup_surface: None,
         runtime_surface: None,
         last_failure: None,
+        last_failure_from_previous_run: None,
         runtime_db_protection: None,
         startup: None,
     };
@@ -1805,6 +1884,7 @@ async fn daemon_stop_success_path_does_not_read_runtime_db() {
             phase: RuntimeFailurePhase::Shutdown,
             detail_hint: Some(daemon_log_hint()),
             failure_artifact: None,
+            daemon_pid: None,
         },
     )
     .unwrap();
