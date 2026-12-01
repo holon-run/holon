@@ -76,6 +76,164 @@ impl Fixture {
         )?)
     }
 }
+
+#[cfg(holon_lib_test_shard = "b")]
+#[test]
+fn repository_writes_submit_explicit_queue_context() -> Result<()> {
+    use crate::{
+        runtime_db::{RuntimeIndexChange, RuntimeIndexOperation},
+        types::{
+            TaskKind, TaskRecord, TaskStatus, ToolExecutionRecord, ToolExecutionStatus,
+            WorkItemRecord, WorkItemState,
+        },
+    };
+
+    fn assert_context(
+        operation: &str,
+        table: &str,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(log.reopen()?)
+            .finish();
+        tracing::subscriber::with_default(subscriber, write)?;
+        let logs = std::fs::read_to_string(log.path())?;
+        // Emitted by the storage writer after queue admission and a successful commit.
+        let commits: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("runtime db write committed"))
+            .collect();
+        assert_eq!(commits.len(), 1, "{operation}: {logs}");
+        assert!(
+            commits[0].contains(&format!("operation=\"{operation}\""))
+                && commits[0].contains(&format!("table=\"{table}\"")),
+            "expected {operation} on {table}: {}",
+            commits[0]
+        );
+        Ok(())
+    }
+
+    let f = Fixture::new()?;
+    let db = &f.db;
+    let agent_id = &f.scope.agent_id;
+    let now = Utc::now();
+    let change = |kind: &str, id: &str| RuntimeIndexChange {
+        agent_id: agent_id.clone(),
+        source_kind: kind.into(),
+        source_id: id.into(),
+        source_ref: format!("{kind}:{id}"),
+        operation: RuntimeIndexOperation::Upsert,
+        source_updated_at: Some(now),
+        reason: "fixture".into(),
+    };
+
+    let mut work = WorkItemRecord::new(agent_id, "ordinary", WorkItemState::Open);
+    let mut indexed_work = WorkItemRecord::new(agent_id, "indexed", WorkItemState::Open);
+    let work_change = change("work_item", &indexed_work.id);
+    assert_context("work_items.insert_new", "work_items", || {
+        assert!(db.work_items().insert_new(&work)?);
+        Ok(())
+    })?;
+    assert_context("work_items.insert_new", "work_items", || {
+        assert!(db
+            .work_items()
+            .insert_new_with_index_changes(&indexed_work, std::slice::from_ref(&work_change),)?);
+        Ok(())
+    })?;
+    for record in [&mut work, &mut indexed_work] {
+        record.revision += 1;
+        record.updated_at += Duration::seconds(1);
+    }
+    assert_context("work_items.update_expected", "work_items", || {
+        assert!(db.work_items().update_expected(&work, 1)?);
+        Ok(())
+    })?;
+    assert_context("work_items.update_expected", "work_items", || {
+        assert!(db.work_items().update_expected_with_index_changes(
+            &indexed_work,
+            1,
+            &[work_change],
+        )?);
+        Ok(())
+    })?;
+
+    let mut task = TaskRecord {
+        id: "ordinary-task".into(),
+        agent_id: agent_id.clone(),
+        kind: TaskKind::CommandTask,
+        status: TaskStatus::Running,
+        created_at: now,
+        updated_at: now,
+        parent_message_id: None,
+        work_item_id: None,
+        summary: None,
+        detail: None,
+        recovery: None,
+    };
+    assert_context("tasks.upsert", "tasks", || db.tasks().upsert(&task))?;
+    task.id = "indexed-task".into();
+    assert_context("tasks.upsert", "tasks", || {
+        db.tasks()
+            .upsert_with_index_changes(&task, &[RuntimeIndexChange::for_task(&task)])
+    })?;
+
+    let timer = timer_fire_fixture(&f, "ordinary-wake")?;
+    assert_context("timers.fire_with_wait", "timers", || {
+        let fired = db.timers().fire(&timer)?;
+        assert!(fired.advanced && fired.wake_created);
+        Ok(())
+    })?;
+    let scoped_timer = timer_fire_fixture(&f, "scoped-wake")?;
+    assert_context("timers.fire_with_wait", "timers", || {
+        let ack = db.timers().fire_with_wait_in_scope(
+            &f.scope,
+            &scoped_timer,
+            &timer_work_tests::work_request(),
+            &timer_work_tests::budget_ledger()?,
+            None,
+        )?;
+        assert!(ack.record.advanced && ack.record.wake_created);
+        Ok(())
+    })?;
+
+    let mut tool = ToolExecutionRecord {
+        id: "ordinary-tool".into(),
+        agent_id: agent_id.clone(),
+        work_item_id: None,
+        turn_index: 0,
+        turn_id: None,
+        tool_name: "fixture".into(),
+        created_at: now,
+        completed_at: Some(now),
+        duration_ms: 0,
+        authority_class: AuthorityClass::RuntimeInstruction,
+        status: ToolExecutionStatus::Success,
+        input: serde_json::json!({}),
+        output: serde_json::json!({}),
+        summary: "done".into(),
+        call_binding: None,
+        invocation_surface: None,
+    };
+    assert_context("tool_executions.append", "tool_executions", || {
+        db.evidence().append_tool_execution(&tool)
+    })?;
+    tool.id = "indexed-tool".into();
+    assert_context("tool_executions.append", "tool_executions", || {
+        db.evidence()
+            .append_tool_execution_with_index_changes(&tool, &[change("tool_execution", &tool.id)])
+    })?;
+    tool.id = "scoped-tool".into();
+    assert_context("tool_executions.append", "tool_executions", || {
+        db.evidence()
+            .append_tool_execution_in_scope(&f.scope, &tool, &[change("tool_execution", &tool.id)])
+            .map(|_| ())
+    })
+}
+
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
 fn scoped_message_ack_uses_actual_sequence_and_replay_row() -> Result<()> {
