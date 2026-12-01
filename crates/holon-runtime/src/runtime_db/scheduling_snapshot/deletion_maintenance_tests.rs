@@ -262,7 +262,13 @@ fn raw_late_deletion_timer_is_cleaned_without_new_alias_and_invalidates_old_cove
     let original = job(&db, AgentDeletionPhase::Quiesce)?;
     let (ack, _) = db.cancel_timer_for_deletion(&scope(), &original, "raw-late", &budget)?;
     assert_eq!(ack.changed, 1);
-    assert!(ack.qualified_actual_keys.is_empty());
+    // The observed canonical row alone is the qualification proof (#4708):
+    // the cleanup registers the actually cancelled target even without any
+    // prior publication, and no shadow alias row is written.
+    assert_eq!(
+        ack.qualified_actual_keys,
+        BTreeSet::from([SchedulingKey::new(SchedulingFamily::Timer, "raw-late")])
+    );
     assert!(ack.invalidation.is_some());
     drop(ack);
     assert!(!db.connection()?.query_row(

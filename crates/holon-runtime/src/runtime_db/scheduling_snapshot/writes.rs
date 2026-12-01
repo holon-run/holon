@@ -140,7 +140,6 @@ fn prepare<'tx, 'conn>(
     )?;
     let facts = loader::scope_facts(tx, scope, &mut material, original_recovery)?
         .context(SchedulingSnapshotError::RetiredScope)?;
-    let checkpoints = qualification::manifests(tx, scope, &mut material)?;
     let current = loader::current(tx, scope, &mut material)?;
     let revision = current.as_ref().map_or(1, |c| c.revision);
     let mut before = BTreeMap::new();
@@ -149,7 +148,6 @@ fn prepare<'tx, 'conn>(
         scope,
         keys,
         original_recovery,
-        &checkpoints,
         &mut material,
         &mut before,
     )?;
@@ -173,7 +171,6 @@ fn observe_keys(
     scope: &InputEvidenceScope,
     keys: &BTreeSet<SchedulingKey>,
     original_recovery: bool,
-    checkpoints: &[SchedulingContinuityCheckpoint],
     material: &mut Material<'_, '_>,
     before: &mut BTreeMap<SchedulingKey, Option<stored::StoredScheduling>>,
 ) -> Result<()> {
@@ -198,35 +195,14 @@ fn observe_keys(
                 "Scheduling Wake proof omitted its owning Timer"
             );
         }
-        let alias = read_alias(tx, scope, key, material)?;
-        ensure!(
-            alias
-                .as_ref()
-                .is_none_or(|a| a.availability != SchedulingAvailability::Pruned),
-            "Scheduling Pruned member cannot be revived"
-        );
-        let mut qualified = alias
-            .as_ref()
-            .is_some_and(|a| a.availability == SchedulingAvailability::Present);
-        if !qualified {
-            for checkpoint in checkpoints {
-                material.charge(128, 0)?;
-                if qualification::fixed_digest(tx, checkpoint, key)?.is_some() {
-                    qualified = true;
-                    break;
-                }
-            }
-        }
-        if qualified {
-            let value = stored::read_stored(tx, key, &scope.agent_id, Some(material))?
-                .ok_or_else(|| SchedulingSnapshotError::CanonicalChanged(key.clone()))?;
-            loader::member_revision(tx, scope, key, &value, &checkpoints, material)?;
+        // The canonical row alone decides the original before-state (#4708):
+        // present rows hydrate directly, absent keys must stay absent.
+        let value = stored::read_stored(tx, key, &scope.agent_id, Some(material))?;
+        if let Some(value) = value {
             before.insert(key.clone(), Some(value));
         } else {
             ensure!(
-                !original_recovery
-                    && !stored::exists_global(tx, key)?
-                    && !qualification::known_anywhere(tx, key)?,
+                !original_recovery && !stored::exists_global(tx, key)?,
                 SchedulingSnapshotError::NeedsPreparation(key.clone())
             );
             before.insert(key.clone(), None);
@@ -263,13 +239,11 @@ pub(crate) fn reserve_scheduling_write_keys_tx(
     material.bytes = proof.material_bytes;
     material.records = proof.material_records;
     material.charge(usize::try_from(serialized_bytes(keys)?)?, keys.len())?;
-    let checkpoints = qualification::manifests(tx, &proof.scope, &mut material)?;
     let observed = observe_keys(
         tx,
         &proof.scope,
         keys,
         proof.original_recovery,
-        &checkpoints,
         &mut material,
         &mut proof.before,
     );
@@ -370,35 +344,45 @@ fn register_scheduling_writes_inner(
         .base_revision
         .checked_add(u64::from(changed))
         .context("Scheduling revision overflow")?;
-    for (key, actual) in &after {
-        write_alias(
-            tx,
-            &proof.scope,
-            key,
-            revision,
-            SchedulingAvailability::Present,
-            Some(&actual.content),
-            Some(&actual.projection),
-            Some((&actual.status, &actual.sort_at, &actual.created_at)),
-        )?;
-    }
     let material_bytes = material.bytes;
     let material_records = material.records;
     let material_guards = std::mem::take(&mut material.guards);
     drop(material);
+    // The registering transaction authorizes every key its proof observed
+    // alongside its declared actual writes (the retired reserve alias wrote
+    // the same membership proof): loads refuse anything outside this set
+    // (#4708).
+    let mut authorized_keys = actual_keys.clone();
+    for key in proof.before.keys() {
+        authorized_keys.insert(key.clone());
+    }
     let snapshot = loader::load_with_revision(
         tx,
         &proof.scope,
         request,
         &proof.ledger,
-        true,
         proof.original_recovery,
+        loader::SchedulingLoadMode::Register {
+            keys: &authorized_keys,
+        },
         Some(revision),
         Some((material_bytes, material_records)),
         memory,
         Some(scope_read),
     )?
     .require_current()?;
+    // Minimal closed loop (#4708): the write transaction publishes the
+    // integer domain revision plus its rebuilt coverage snapshot; the
+    // per-record shadow ledger is no longer maintained.
+    tx.execute(
+        "INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",
+        params![
+            proof.scope.agent_id,
+            proof.scope.identity_incarnation,
+            revision,
+            serde_json::to_string(&snapshot.resident.coverage())?
+        ],
+    )?;
     selected_install(proof, snapshot, material_guards)
 }
 

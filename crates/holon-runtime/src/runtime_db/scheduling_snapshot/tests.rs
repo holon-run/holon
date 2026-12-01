@@ -336,7 +336,7 @@ fn raw_late_live_cannot_enter_complete_coverage_or_partially_mint_aliases() -> R
 }
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
-fn actual_full_normalized_timer_projection_and_pruned_alias_remain_strict() -> Result<()> {
+fn actual_full_normalized_timer_projection_trusts_canonical_after_publication() -> Result<()> {
     let (_home, db) = legacy(true, |tx| {
         repositories::upsert_timer_tx(tx, &timer("fixed", TimerStatus::Active))
     })?;
@@ -344,22 +344,37 @@ fn actual_full_normalized_timer_projection_and_pruned_alias_remain_strict() -> R
     let original = db.transaction(|tx| {
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
+    // A published member whose canonical row drifts keeps its membership:
+    // reloads trust the canonical body over any stored digest (#4708 retired
+    // the shadow alias proof entirely).
     db.transaction(|tx| {
-        tx.execute(
-            "UPDATE timers SET next_fire_at='2026-10-02T00:00:00.000Z' WHERE timer_id='fixed'",
-            [],
-        )?;
+        let mut drifted_row = timer("fixed", TimerStatus::Active);
+        drifted_row.next_fire_at =
+            Some("2026-10-02T00:00:00.000Z".parse::<chrono::DateTime<chrono::Utc>>()?);
+        repositories::upsert_timer_tx(tx, &drifted_row)?;
         Ok(())
     })?;
-    assert!(db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
-        .is_err());
-    db.transaction(|tx|{repositories::upsert_timer_tx(tx,&timer("fixed",TimerStatus::Active))?;tx.execute("UPDATE scheduling_domain_records SET availability='pruned',content_digest=NULL,projection_digest=NULL WHERE record_id='fixed'",[])?;Ok(())})?;
-    assert!(db
-        .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget))
-        .is_err());
+    let drifted = db.transaction(|tx| {
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+    })?;
+    let drifted_capture = drifted.resident.capture(&request().capture)?;
+    let drifted_timer = drifted_capture
+        .lookup(&SchedulingKey::new(SchedulingFamily::Timer, "fixed"))?
+        .unwrap();
+    assert!(
+        matches!(&drifted_timer.fact, CanonicalSchedulingFact::Timer(t)
+            if t.next_fire_at
+                == "2026-10-02T00:00:00.000Z".parse::<chrono::DateTime<chrono::Utc>>().ok())
+    );
     assert_eq!(
         original
+            .resident
+            .capture(&request().capture)?
+            .active_timer_count()?,
+        1
+    );
+    assert_eq!(
+        drifted
             .resident
             .capture(&request().capture)?
             .active_timer_count()?,
@@ -707,6 +722,9 @@ fn global_absent_and_pruned_are_distinct_and_old_selected_bytes_survive() -> Res
         .capture
         .required_keys
         .insert(SchedulingKey::new(SchedulingFamily::Timer, "old-pruned"));
+    // A published history key whose canonical row is gone observes plain
+    // absence (#4708: the retired pruned-alias distinction merged into
+    // absence); the history window itself survives unchanged.
     let error = db
         .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &pruned, &budget))
         .unwrap_err();
@@ -717,6 +735,7 @@ fn global_absent_and_pruned_are_distinct_and_old_selected_bytes_survive() -> Res
         ),
         "{error:#}"
     );
+
     assert!(original
         .resident
         .capture(&request().capture)?
@@ -754,7 +773,7 @@ fn first_original_writer_initializes_final_revision_and_noop_keeps_full_install_
         .all(|r| r.locator.revision <= facts.delta.revision));
     let held = facts.take_budget_views();
     let current = db.transaction(|tx| {
-        load_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
+        prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)?.require_current()
     })?;
     let mut noop = db.transaction(|tx| {
         let proof = prepare_scheduling_write_tx(tx, &scope(), &keys, &request(), &budget)?;

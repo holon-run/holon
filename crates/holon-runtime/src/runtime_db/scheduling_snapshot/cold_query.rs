@@ -46,13 +46,16 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
         |row| row.get(0),
     )?;
     if has_state {
+        // The prepare entry owns the first publication for scopes with State
+        // but no published coverage; Register mode leaves the scope forever
+        // unpublished and every later LoadOnly read fails the seal (#4708).
         let mut current = loader::load_with_revision(
             tx,
             scope,
             request,
             ledger,
-            true,
             false,
+            loader::SchedulingLoadMode::Publish,
             None,
             Some((material.bytes, material.records)),
             None,

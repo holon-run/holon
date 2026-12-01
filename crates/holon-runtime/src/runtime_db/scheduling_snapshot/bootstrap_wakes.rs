@@ -15,7 +15,6 @@ pub(crate) struct BootstrapWakeMaterial<'tx, 'conn> {
 pub(crate) struct BootstrapWakeCleanup<'tx, 'conn> {
     existing: ExistingSchedulingMaintenanceProof<'tx, 'conn>,
     new_wakes: BTreeMap<SchedulingKey, (SchedulingWakeFact, MessageEnvelope)>,
-    new_aliases: BTreeMap<SchedulingKey, Option<Alias>>,
     request: SchedulingDomainLoadRequest,
 }
 /// JSON maps require string keys. Count the exact borrowed entries as a
@@ -287,7 +286,7 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
         material.records = self.records;
         let mut existing_keys = BTreeSet::new();
         let mut possible_new = BTreeMap::new();
-        let mut new_aliases = BTreeMap::new();
+
         for (timer, message, _) in &input.pending_wakes {
             existing_keys.insert(SchedulingKey::new(SchedulingFamily::Timer, timer));
             existing_keys.insert(SchedulingKey::wake(timer, message));
@@ -327,15 +326,6 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
             ) {
                 continue;
             }
-            let prior_alias = read_alias(tx, &self.scope, &wake_key, &mut material)?;
-            ensure!(
-                !qualification::known_anywhere(tx, &wake_key)?
-                    && prior_alias
-                        .as_ref()
-                        .is_none_or(|alias| alias.availability == SchedulingAvailability::Absent),
-                "bootstrap Wake cannot reuse old/pruned membership"
-            );
-            new_aliases.insert(wake_key.clone(), prior_alias);
             message_material(tx, &self.scope, message, &mut material)?;
             validate_source(tx, &self.scope, message)?;
             let (owner,id,status,raw):(String,String,String,String)=tx.query_row("SELECT agent_id,message_id,status,payload_json FROM queue_entries WHERE message_id=?1",[&message.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
@@ -368,6 +358,62 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
                 cancelled_at: None,
             };
             possible_new.insert(wake_key, (expected, message.clone()));
+        }
+        // Wake adoption is not raw-canonical authority (#4708): a queued
+        // source may only gain a new Wake when its owning Timer is already an
+        // acknowledged member — a published coverage observation or a retained
+        // fixed seed member (the retired alias-present proof). A late raw
+        // Timer that no writer ever accepted fails loudly instead.
+        if !possible_new.is_empty() {
+            let seed_checkpoints = qualification::manifests(tx, &self.scope, &mut material)?;
+            let mut acknowledged: BTreeSet<SchedulingKey> = BTreeSet::new();
+            for checkpoint in &seed_checkpoints {
+                let bytes: usize = tx.query_row(
+                    "SELECT COALESCE(SUM(length(CAST(f.family AS BLOB))+length(CAST(f.record_id AS BLOB))+64),0) FROM scheduling_fixed_members f WHERE f.inventory_id=?1",
+                    [&checkpoint.inventory_id],
+                    |r| r.get(0),
+                )?;
+                material.charge(bytes, 1)?;
+                let mut statement = tx.prepare(
+                    "SELECT family,record_id FROM scheduling_fixed_members WHERE inventory_id=?1",
+                )?;
+                let members = statement
+                    .query_map([&checkpoint.inventory_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (family, id) in members {
+                    let family = match family.as_str() {
+                        "timer" => SchedulingFamily::Timer,
+                        "timer_wake" => SchedulingFamily::TimerWake,
+                        "external_trigger" => SchedulingFamily::ExternalTrigger,
+                        _ => anyhow::bail!("invalid fixed Scheduling family"),
+                    };
+                    acknowledged.insert(SchedulingKey::new(family, id));
+                }
+            }
+            if let Some(previous) = loader::current(tx, &self.scope, &mut material)? {
+                acknowledged.extend(
+                    previous
+                        .active_timers
+                        .iter()
+                        .chain(&previous.pending_wakes)
+                        .chain(&previous.active_triggers)
+                        .cloned(),
+                );
+                for history in previous.history.values() {
+                    acknowledged.extend(history.keys.iter().chain(&history.loaded_keys).cloned());
+                }
+                acknowledged.extend(previous.observations.iter().map(|o| o.key.clone()));
+            }
+            for key in possible_new.keys() {
+                let (timer, _) = key.wake_pair()?;
+                let timer_key = SchedulingKey::new(SchedulingFamily::Timer, timer);
+                ensure!(
+                    acknowledged.contains(&timer_key),
+                    SchedulingSnapshotError::NeedsPreparation(timer_key)
+                );
+            }
         }
         material.charge(
             usize::try_from(serialized_bytes(&(
@@ -418,7 +464,6 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
         Ok(BootstrapWakeCleanup {
             existing,
             new_wakes: possible_new,
-            new_aliases,
             request: self.request,
         })
     }
@@ -445,8 +490,12 @@ impl BootstrapWakeCleanup<'_, '_> {
             .filter(|key| self.existing.targets.contains_key(*key))
             .cloned()
             .collect();
-        let (mut selected, mut changed) =
-            validate_actual(tx, &mut self.existing, &existing_actual, &self.request)?;
+        let ValidatedMaintenance {
+            mut selected,
+            mut changed,
+            current,
+            reactivated,
+        } = validate_actual(tx, &mut self.existing, &existing_actual, &self.request)?;
         let mut material = Material::new(
             &self.existing.inner.scope,
             &self.request,
@@ -454,28 +503,7 @@ impl BootstrapWakeCleanup<'_, '_> {
         );
         material.bytes = self.existing.inner.material_bytes;
         material.records = self.existing.inner.material_records;
-        let mut after = BTreeMap::new();
-        for (key, before) in &self.existing.inner.before {
-            let value = stored::read_stored(
-                tx,
-                key,
-                &self.existing.inner.scope.agent_id,
-                Some(&mut material),
-            )?
-            .context("bootstrap removed an original qualified row")?;
-            let before = before
-                .as_ref()
-                .context("bootstrap original member missing")?;
-            let differs = before.content != value.content || before.projection != value.projection;
-            ensure!(
-                !differs || selected.contains(key),
-                "bootstrap changed undeclared qualified row"
-            );
-            if selected.contains(key) {
-                changed |= differs;
-                after.insert(key.clone(), value);
-            }
-        }
+        let mut first_wakes = BTreeSet::new();
         for (key, (expected, source)) in &self.new_wakes {
             let value = stored::read_stored(
                 tx,
@@ -496,16 +524,8 @@ impl BootstrapWakeCleanup<'_, '_> {
             );
             message_material(tx, &self.existing.inner.scope, source, &mut material)?;
             validate_source(tx, &self.existing.inner.scope, source)?;
-            ensure!(
-                &read_alias(tx, &self.existing.inner.scope, key, &mut material)?
-                    == self
-                        .new_aliases
-                        .get(key)
-                        .context("bootstrap new Wake original alias missing")?,
-                "bootstrap Wake membership changed before ACK"
-            );
+            first_wakes.insert(key.clone());
             selected.insert(key.clone());
-            after.insert(key.clone(), value);
             changed = true;
         }
         let revision = self
@@ -514,25 +534,15 @@ impl BootstrapWakeCleanup<'_, '_> {
             .base_revision
             .checked_add(u64::from(changed))
             .context("bootstrap Wake revision overflow")?;
-        for (key, value) in after {
-            write_alias(
-                tx,
-                &self.existing.inner.scope,
-                &key,
-                revision,
-                SchedulingAvailability::Present,
-                Some(&value.content),
-                Some(&value.projection),
-                Some((&value.status, &value.sort_at, &value.created_at)),
-            )?;
-        }
         let invalidation = if changed {
-            let mut coverage = SchedulingCoverage::empty(revision);
-            coverage.active_timers_complete = false;
-            coverage.pending_wakes_complete = false;
-            coverage.active_triggers_complete = false;
-            material.charge(usize::try_from(serialized_bytes(&coverage)?)?, 1)?;
-            tx.execute("INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,?3,?4) ON CONFLICT(agent_id,identity_incarnation) DO UPDATE SET revision=excluded.revision,coverage_json=excluded.coverage_json",params![self.existing.inner.scope.agent_id,self.existing.inner.scope.identity_incarnation,revision,serde_json::to_string(&coverage)?])?;
+            invalidate_coverage_tx(
+                tx,
+                current,
+                revision,
+                reactivated,
+                first_wakes,
+                &mut material,
+            )?;
             Some(SchedulingScopeInvalidation {
                 base_revision: self.existing.inner.base_revision,
                 revision,

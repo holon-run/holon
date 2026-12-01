@@ -1,19 +1,26 @@
 use super::*;
 use qualification::{eligible_digest, manifests, validate_member_for_load};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkLoadMode {
+    LoadOnly,
+    Preflight,
+    Publish,
+}
+
 pub(crate) fn load_work_domain_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
-    load(tx, scope, request, false, false, false)
+    load_with_scope_read(tx, scope, request, WorkLoadMode::LoadOnly, false, None)
 }
 pub(crate) fn prepare_work_domain_snapshot_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
-    load(tx, scope, request, true, false, false)
+    load_with_scope_read(tx, scope, request, WorkLoadMode::Publish, false, None)
 }
 /// The caller must hold the same original admitted-cleanup owner reservation;
 /// this entry never authorizes ordinary activation of a Deleting identity.
@@ -22,7 +29,7 @@ pub(crate) fn prepare_original_work_recovery_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
-    load(tx, scope, request, true, true, false)
+    load_with_scope_read(tx, scope, request, WorkLoadMode::Publish, true, None)
 }
 
 /// Same finite qualification and body budget checks, without sidecar mutation.
@@ -32,7 +39,7 @@ pub(crate) fn preflight_work_domain_snapshot_tx(
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
-    load(tx, scope, request, false, false, true)
+    load_with_scope_read(tx, scope, request, WorkLoadMode::Preflight, false, None)
 }
 pub(super) fn preflight_original_work_snapshot_tx(
     tx: &Transaction<'_>,
@@ -47,9 +54,8 @@ pub(super) fn preflight_original_work_snapshot_tx(
         tx,
         scope,
         request,
-        false,
+        WorkLoadMode::Preflight,
         original_recovery,
-        true,
         Some(read),
     )
 }
@@ -69,35 +75,32 @@ pub(crate) fn preflight_named_work_snapshot_tx(
     ))?;
     let facts = facts.clone();
     let facts = scope_is_current(tx, scope, &facts, false)?.then_some(facts);
-    load_with_scope_facts(tx, scope, request, false, true, facts)
+    load_with_scope_facts(tx, scope, request, WorkLoadMode::Preflight, facts)
 }
 
-fn load(
+pub(super) fn publish_with_scope_read(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
-    prepare: bool,
     original_recovery: bool,
-    preflight: bool,
+    read: super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<WorkBootstrapSnapshot> {
     load_with_scope_read(
         tx,
         scope,
         request,
-        prepare,
+        WorkLoadMode::Publish,
         original_recovery,
-        preflight,
-        None,
+        Some(read),
     )
 }
 
-pub(super) fn load_with_scope_read(
+fn load_with_scope_read(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
-    prepare: bool,
+    mode: WorkLoadMode,
     original_recovery: bool,
-    preflight: bool,
     read: Option<super::super::context_inputs::ContextScopeRead<'_>>,
 ) -> Result<WorkBootstrapSnapshot> {
     let facts = match read {
@@ -107,15 +110,14 @@ pub(super) fn load_with_scope_read(
         }
         None => scope_facts(tx, scope, original_recovery)?,
     };
-    load_with_scope_facts(tx, scope, request, prepare, preflight, facts)
+    load_with_scope_facts(tx, scope, request, mode, facts)
 }
 
 fn load_with_scope_facts(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     request: &WorkDomainLoadRequest,
-    prepare: bool,
-    preflight: bool,
+    mode: WorkLoadMode,
     facts: Option<ContextScopeFacts>,
 ) -> Result<WorkBootstrapSnapshot> {
     let Some(facts) = facts else {
@@ -275,7 +277,7 @@ fn load_with_scope_facts(
                 "known Work body is unavailable, not absent"
             );
             observations.insert(key.clone(), WorkAvailability::Absent);
-            if prepare {
+            if mode == WorkLoadMode::Publish {
                 upsert_alias(
                     tx,
                     scope,
@@ -295,10 +297,10 @@ fn load_with_scope_facts(
         let stored = stored_on(tx, &scope.agent_id, &key)?
             .context("Work body disappeared in read transaction")?;
         let record_revision = validate_member_for_load(tx, scope, seed.as_deref(), &key, &stored)?;
-        if !prepare && !preflight && alias.is_none() {
+        if mode == WorkLoadMode::LoadOnly && alias.is_none() {
             return Err(WorkSnapshotError::NeedsPreparation(key).into());
         }
-        if prepare {
+        if mode == WorkLoadMode::Publish {
             upsert_alias(
                 tx,
                 scope,
@@ -310,8 +312,6 @@ fn load_with_scope_facts(
                     fingerprint: Some(stored.fingerprint.clone()),
                 },
             )?;
-        }
-        if prepare {
             if let CanonicalWorkRecord::Wait(wait) = &stored.record {
                 super::relations::register_wait_edges_tx(tx, scope, wait, record_revision, false)?;
             }
@@ -341,7 +341,7 @@ fn load_with_scope_facts(
             heads.insert(work.clone(), head);
         }
     }
-    if prepare || preflight {
+    if mode != WorkLoadMode::LoadOnly {
         for work in &request.capture.latest_result_work_ids {
             if let Some(Some(head)) = heads.get(work) {
                 let refreshed =
@@ -366,7 +366,7 @@ fn load_with_scope_facts(
             },
         )
         .collect::<Result<BTreeMap<_, _>>>()?;
-    if prepare {
+    if mode == WorkLoadMode::Publish {
         for (work, head) in &latest_results {
             persist_result_head(tx, scope, work, revision, head)?;
         }
@@ -406,13 +406,13 @@ fn load_with_scope_facts(
         request.record_limit,
         request.byte_limit,
     )?;
-    if prepare {
-        persist_coverage(tx, scope, &coverage)?;
-    } else if !preflight {
-        ensure!(
+    match mode {
+        WorkLoadMode::Publish => persist_coverage(tx, scope, &coverage)?,
+        WorkLoadMode::LoadOnly => ensure!(
             previous.as_ref() == Some(&coverage),
             WorkSnapshotError::CoverageNeedsPreparation
-        );
+        ),
+        WorkLoadMode::Preflight => {}
     }
     let owning_input_roots = owning_input_roots(&resident)?;
     Ok(WorkBootstrapSnapshot::Current(Box::new(

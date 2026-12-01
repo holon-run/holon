@@ -35,7 +35,6 @@ pub(crate) use token_discovery::{
     discover_external_trigger_token_tx, read_external_trigger_token_compatibility_tx,
     ExternalTriggerTokenLocator, ExternalTriggerTokenRecordRead,
 };
-mod history_selection;
 mod loader;
 #[cfg(test)]
 pub(in crate::runtime_db) mod material_cost_fixture;
@@ -52,10 +51,10 @@ mod tests;
 #[cfg(test)]
 mod trigger_writer_tests;
 mod writes;
-pub(crate) use loader::load_scheduling_domain_snapshot_tx;
 pub(crate) use loader::{
-    load_scheduling_with_context_scope_tx, prepare_original_scheduling_recovery_snapshot_tx,
-    prepare_scheduling_domain_snapshot_tx, prepare_scheduling_with_context_scope_tx,
+    load_scheduling_domain_snapshot_tx, load_scheduling_with_context_scope_tx,
+    prepare_original_scheduling_recovery_snapshot_tx, prepare_scheduling_domain_snapshot_tx,
+    prepare_scheduling_with_context_scope_tx,
 };
 pub(in crate::runtime_db) use qualification::{
     capture_fixed_checkpoint_on, capture_scheduling_seed_if_ready_tx, consume_scheduling_upgrade_tx,
@@ -227,73 +226,8 @@ impl<'a, 'memory> Material<'a, 'memory> {
         Ok(())
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Alias {
-    revision: u64,
-    availability: SchedulingAvailability,
-    content: Option<String>,
-    projection: Option<String>,
-    status: Option<String>,
-    sort_at: Option<String>,
-    created_at: Option<String>,
-}
-fn read_alias(
-    tx: &Connection,
-    scope: &InputEvidenceScope,
-    key: &SchedulingKey,
-    material: &mut Material<'_, '_>,
-) -> Result<Option<Alias>> {
-    let size:Option<usize>=tx.query_row("SELECT length(CAST(record_id AS BLOB))+COALESCE(length(CAST(content_digest AS BLOB)),0)+COALESCE(length(CAST(projection_digest AS BLOB)),0)+length(CAST(availability AS BLOB))+COALESCE(length(CAST(status AS BLOB)),0)+COALESCE(length(CAST(sort_at AS BLOB)),0)+COALESCE(length(CAST(created_at AS BLOB)),0)+64 FROM scheduling_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",params![scope.agent_id,scope.identity_incarnation,family_name(key.family),key.id],|r|r.get(0)).optional()?;
-    let Some(size) = size else { return Ok(None) };
-    material.charge(size, 1)?;
-    let (revision,availability,content,projection,status,sort_at,created_at):(u64,String,Option<String>,Option<String>,Option<String>,Option<String>,Option<String>)=tx.query_row("SELECT revision,availability,content_digest,projection_digest,status,sort_at,created_at FROM scheduling_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",params![scope.agent_id,scope.identity_incarnation,family_name(key.family),key.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
-    let availability = match availability.as_str() {
-        "present" => SchedulingAvailability::Present,
-        "absent" => SchedulingAvailability::Absent,
-        "pruned" => SchedulingAvailability::Pruned,
-        _ => anyhow::bail!("invalid Scheduling alias"),
-    };
-    ensure!(
-        revision > 0
-            && if availability == SchedulingAvailability::Present {
-                content.as_ref().is_some_and(|s| s.len() == 64)
-                    && projection.as_ref().is_some_and(|s| s.len() == 64)
-                    && status.is_some()
-                    && sort_at.is_some()
-                    && created_at.is_some()
-            } else {
-                content.is_none() && projection.is_none()
-            },
-        "invalid Scheduling alias digest"
-    );
-    Ok(Some(Alias {
-        revision,
-        availability,
-        content,
-        projection,
-        status,
-        sort_at,
-        created_at,
-    }))
-}
-fn write_alias(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    key: &SchedulingKey,
-    revision: u64,
-    availability: SchedulingAvailability,
-    content: Option<&str>,
-    projection: Option<&str>,
-    header: Option<(&str, &str, &str)>,
-) -> Result<()> {
-    let status = match availability {
-        SchedulingAvailability::Present => "present",
-        SchedulingAvailability::Absent => "absent",
-        SchedulingAvailability::Pruned => "pruned",
-        SchedulingAvailability::HistoricalUnavailable => {
-            anyhow::bail!("historical table observation is not an alias")
-        }
-    };
-    tx.execute("INSERT INTO scheduling_domain_records(agent_id,identity_incarnation,family,record_id,revision,availability,content_digest,projection_digest,status,sort_at,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO UPDATE SET revision=excluded.revision,availability=excluded.availability,content_digest=excluded.content_digest,projection_digest=excluded.projection_digest,status=excluded.status,sort_at=excluded.sort_at,created_at=excluded.created_at",params![scope.agent_id,scope.identity_incarnation,family_name(key.family),key.id,revision,status,content,projection,header.map(|h|h.0),header.map(|h|h.1),header.map(|h|h.2)])?;
-    Ok(())
-}
+// The #3793 shadow alias rows (`scheduling_domain_records`) are frozen (#4708):
+// writers no longer maintain them and readers no longer gate on their
+// existence. Membership follows the canonical row plus
+// `agent_id`/`identity_incarnation`; the integer domain revision stays in
+// `scheduling_domain_current`.

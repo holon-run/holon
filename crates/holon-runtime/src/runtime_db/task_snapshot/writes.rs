@@ -1,5 +1,7 @@
 use super::*;
-use loader::{current_coverage, current_revision, load_original, persist_coverage};
+use loader::{
+    current_coverage, current_revision, persist_coverage, preflight_original, publish_original,
+};
 #[path = "write_delta.rs"]
 mod write_delta;
 
@@ -363,7 +365,7 @@ pub(crate) fn preflight_task_write_snapshot_tx(
         current_revision(tx, &proof.scope)?.unwrap_or(1) == proof.base_revision,
         "Task proof base changed"
     );
-    load_original(tx, &proof.scope, request, false, proof.original_recovery)
+    preflight_original(tx, &proof.scope, request, proof.original_recovery)
 }
 /// Budget rejection in the original read-only preflight precedes business SQL.
 pub(crate) fn preflight_task_write_snapshot_with_budget_tx(
@@ -376,13 +378,13 @@ pub(crate) fn preflight_task_write_snapshot_with_budget_tx(
         current_revision(tx, &proof.scope)?.unwrap_or(1) == proof.base_revision,
         "Task proof base changed"
     );
-    loader::load_original_with_budget(
+    loader::preflight_original_with_budget(
         tx,
         &proof.scope,
         request,
-        false,
         proof.original_recovery,
         budget,
+        None,
     )
 }
 /// Every selected metadata/body allowance is checked before the loader decodes it.
@@ -399,14 +401,12 @@ pub(crate) fn preflight_task_write_snapshot_with_memory_budget_tx(
                 current_revision(tx, &proof.scope)?.unwrap_or(1) == proof.base_revision,
                 "Task proof base changed"
             );
-            loader::load_with_memory_budget(
+            loader::preflight_original_with_budget(
                 tx,
                 &proof.scope,
                 request,
-                false,
                 proof.original_recovery,
-                true,
-                Some(budget),
+                budget,
                 Some(memory),
             )
         }
@@ -793,13 +793,11 @@ fn register_task_writes_inner(
             result,
         )?
     } else if let Some(material) = material {
-        loader::load_selected_using_material(
+        loader::publish_using_material(
             tx,
             &proof.scope,
             request,
-            true,
             proof.original_recovery,
-            false,
             budget,
             inserted,
             result,
@@ -807,19 +805,17 @@ fn register_task_writes_inner(
         )?
     } else {
         match budget {
-            Some(budget) => loader::load_with_stop_result_observation(
+            Some(budget) => loader::publish_with_stop_result_observation(
                 tx,
                 &proof.scope,
                 request,
-                true,
                 proof.original_recovery,
-                false,
                 Some(budget),
                 memory_budget,
                 inserted,
                 result,
             )?,
-            None => load_original(tx, &proof.scope, request, true, proof.original_recovery)?,
+            None => publish_original(tx, &proof.scope, request, proof.original_recovery)?,
         }
     }
     .require_current()?;

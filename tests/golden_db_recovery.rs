@@ -131,6 +131,25 @@ fn runtime_error_events(connection: &Connection) -> Result<i64> {
     )
 }
 
+/// Verified pre-upgrade backups (#4708) that the cross-version migration
+/// must leave beside the migrated database, in deterministic order.
+fn upgrade_backup_files(state_dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(state_dir)
+        .expect("golden-db state dir readable")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("runtime.sqlite.schema-upgrade.") && name.ends_with(".bak")
+                })
+        })
+        .collect();
+    files.sort();
+    files
+}
+
 /// Failure diagnostics: dump the durable state a timed-out dispatch round
 /// leaves behind, so a CI gate failure is observable without a local rerun.
 fn dump_replay_diagnostics(connection: &Connection, agent_id: &str, message_id: &str) {
@@ -275,6 +294,24 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 runtime_error_events(&connection)?,
                 0,
                 "{}: snapshot must not carry runtime_error audit events",
+                case.file
+            );
+            // #4708: upgrading a historical schema cross-section must
+            // first leave exactly one verified backup; re-checking its
+            // integrity proves the file is a complete rollback snapshot.
+            let backups = upgrade_backup_files(&state_dir);
+            assert_eq!(
+                backups.len(),
+                1,
+                "{}: verified pre-upgrade backup",
+                case.file
+            );
+            let backup_integrity: String =
+                open_readonly(&backups[0])?
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            assert_eq!(
+                backup_integrity, "ok",
+                "{}: pre-upgrade backup integrity",
                 case.file
             );
         }

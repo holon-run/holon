@@ -1,22 +1,10 @@
 use super::super::{
-    selector_sql::{borrowed_fragment, format_selector, Inventories, Ranks},
+    selector_sql::{borrowed_fragment, format_selector},
     tests::{ledger, request, scope},
 };
 use super::*;
 use crate::diagnostics::resource_io::ResourceReadMaterial;
 use std::{cell::Cell, fmt};
-
-fn manifest(id: &str) -> SchedulingContinuityCheckpoint {
-    SchedulingContinuityCheckpoint {
-        policy_version: 1,
-        inventory_id: id.into(),
-        agent_id: scope().agent_id,
-        observed_tables: BTreeSet::new(),
-        member_count: 0,
-        metadata_bytes: 0,
-        content_digest: "0".repeat(64),
-    }
-}
 
 #[test]
 fn empty_accepted_history_keeps_complete_coverage_and_last_material_holder() -> Result<()> {
@@ -42,128 +30,6 @@ fn empty_accepted_history_keeps_complete_coverage_and_last_material_holder() -> 
     assert!(ledger.report()?.observed_bytes > 0);
     drop(held);
     assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn borrowed_selectors_preserve_escaped_sql_and_manifest_precedence() -> Result<()> {
-    let scope = scope();
-    let request = request();
-    let ledger = ledger()?;
-    let mut material = Material::new(&scope, &request, &ledger);
-    for manifests in [
-        Vec::new(),
-        vec![manifest("é'x"), manifest("'two''")],
-        (0..12).map(|n| manifest(&format!("m'{n}"))).collect(),
-    ] {
-        // Independent original replace/join SQL is a compatibility oracle,
-        // not a loader run used to discover sufficient budget.
-        let inventory = manifests
-            .iter()
-            .map(|m| format!("'{}'", m.inventory_id.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(",");
-        let inventory = if inventory.is_empty() {
-            "NULL"
-        } else {
-            &inventory
-        };
-        let ranks = manifests
-            .iter()
-            .enumerate()
-            .map(|(i, m)| format!("WHEN '{}' THEN {i}", m.inventory_id.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let ranks = if ranks.is_empty() {
-            "WHEN '' THEN -1"
-        } else {
-            &ranks
-        };
-        assert_eq!(Inventories(&manifests).to_string(), inventory);
-        assert_eq!(Ranks(&manifests).to_string(), ranks);
-        for family in [
-            SchedulingFamily::Timer,
-            SchedulingFamily::TimerWake,
-            SchedulingFamily::ExternalTrigger,
-        ] {
-            let (from, id, owner, predicate, sort) = stored::source(family);
-            let family_name = family_name(family);
-            let current_known = format!("({id} IN (SELECT record_id FROM scheduling_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='{family_name}' AND availability!='absent') OR {id} IN (SELECT record_id FROM scheduling_fixed_members WHERE family='{family_name}' AND inventory_id IN ({inventory})))");
-            let known_anywhere = format!("({id} IN (SELECT record_id FROM scheduling_domain_records WHERE family='{family_name}' AND availability!='absent') OR {id} IN (SELECT record_id FROM scheduling_fixed_members WHERE family='{family_name}'))");
-            for live in [false, true] {
-                let expected = if live {
-                    format!("({predicate}) AND ({current_known} OR NOT {known_anywhere})")
-                } else {
-                    format!("NOT ({predicate}) AND {current_known}")
-                };
-                let before = (material.bytes, material.records);
-                let actual = format_selector(
-                    &mut material,
-                    format_args!("{}", selection_filter(family, live, &manifests)),
-                )?;
-                assert_eq!(actual, expected);
-                assert_eq!(
-                    material.bytes - before.0,
-                    (expected.len() + std::mem::size_of::<String>() + scope.agent_id.len() + 128)
-                        * 8
-                );
-                assert_eq!(material.records - before.1, 8);
-            }
-            let current = format!("r.agent_id=?1 AND r.identity_incarnation=?2 AND r.family='{family_name}' AND r.availability!='absent'");
-            let rank = |alias: &str| format!("CASE {alias}.inventory_id {ranks} ELSE -1 END");
-            let expected = format!("SELECT r.record_id,r.status,r.sort_at,r.created_at,r.availability
-        FROM scheduling_domain_records r WHERE {current}
-        UNION ALL SELECT f.record_id,f.status,f.sort_at,f.created_at,'present'
-        FROM scheduling_fixed_members f WHERE f.family='{family_name}' AND f.inventory_id IN({inventory})
-        AND NOT EXISTS(SELECT 1 FROM scheduling_domain_records r WHERE {current} AND r.record_id=f.record_id)
-        AND NOT EXISTS(SELECT 1 FROM scheduling_fixed_members newer WHERE newer.family=f.family
-         AND newer.record_id=f.record_id AND newer.inventory_id IN({inventory}) AND {}>{})", rank("newer"), rank("f"));
-            assert_eq!(
-                format_selector(
-                    &mut material,
-                    format_args!(
-                        "{}",
-                        super::super::history_selection::accepted_heads(family, &manifests)
-                    )
-                )?,
-                expected
-            );
-            let live_header = match family {
-                SchedulingFamily::Timer => "h.status IN ('active','scheduled','paused')",
-                SchedulingFamily::TimerWake => "h.status='pending'",
-                SchedulingFamily::ExternalTrigger => "h.status='active'",
-            };
-            for live in [false, true] {
-                for limit in [None, Some(0usize), Some(12)] {
-                    let suffix = limit.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
-                    let selected = if live {
-                        format!("SELECT {id} AS selected_id FROM {from} WHERE {owner}=?1 AND ({predicate}) AND ({current_known} OR NOT {known_anywhere}) ORDER BY {sort} DESC,c.created_at DESC,{id} ASC{suffix}")
-                    } else {
-                        format!("SELECT record_id AS selected_id FROM ({expected}) h WHERE NOT ({live_header}) ORDER BY sort_at DESC,created_at DESC,record_id ASC{suffix}")
-                    };
-                    let aggregate = format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(selected_id AS BLOB))+64),0) FROM ({selected})");
-                    let before = (material.bytes, material.records);
-                    let actual = id_selector(family, live, limit, &manifests, &mut material)?;
-                    assert_eq!(actual, aggregate);
-                    let borrowed = &actual[IDS_AGGREGATE_PREFIX.len()..actual.len() - 1];
-                    assert_eq!(borrowed, selected);
-                    assert_eq!(
-                        borrowed.as_ptr(),
-                        actual.as_bytes()[IDS_AGGREGATE_PREFIX.len()..].as_ptr()
-                    );
-                    assert_eq!(
-                        material.bytes - before.0,
-                        (aggregate.len()
-                            + std::mem::size_of::<String>()
-                            + scope.agent_id.len()
-                            + 128)
-                            * 8
-                    );
-                    assert_eq!(material.records - before.1, 8);
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -265,10 +131,9 @@ fn loader_live_and_history_selectors_reject_before_sql_prepare() -> Result<()> {
     let scope = scope();
     let request = request();
     let ledger = ledger()?;
-    let manifests = [manifest(&"é'".repeat(1024))];
     let mut connection = Connection::open_in_memory()?;
     let tx = connection.transaction()?;
-    for loaded_history in [false, true] {
+    {
         for bytes_bound in [false, true] {
             let header = ResourceReadMaterial::new(&ledger, &scope)?.finish()?;
             let phase = ResourceReadMaterial::with_test_limits(
@@ -284,28 +149,15 @@ fn loader_live_and_history_selectors_reject_before_sql_prepare() -> Result<()> {
             let mut material = Material::new(&scope, &request, &ledger);
             let error = {
                 let _entry = phase.enter();
-                if loaded_history {
-                    super::super::history_selection::loaded_history_ids(
-                        &tx,
-                        &scope,
-                        SchedulingFamily::Timer,
-                        1,
-                        &manifests,
-                        &mut material,
-                    )
-                    .unwrap_err()
-                } else {
-                    ids(
-                        &tx,
-                        &scope,
-                        SchedulingFamily::Timer,
-                        true,
-                        None,
-                        &manifests,
-                        &mut material,
-                    )
-                    .unwrap_err()
-                }
+                ids(
+                    &tx,
+                    &scope,
+                    SchedulingFamily::Timer,
+                    true,
+                    None,
+                    &mut material,
+                )
+                .unwrap_err()
             };
             assert!(
                 error
@@ -325,28 +177,15 @@ fn loader_live_and_history_selectors_reject_before_sql_prepare() -> Result<()> {
         let mut material = Material::new(&scope, &request, &ledger);
         let error = {
             let _entry = phase.enter();
-            if loaded_history {
-                super::super::history_selection::loaded_history_ids(
-                    &tx,
-                    &scope,
-                    SchedulingFamily::Timer,
-                    1,
-                    &manifests,
-                    &mut material,
-                )
-                .unwrap_err()
-            } else {
-                ids(
-                    &tx,
-                    &scope,
-                    SchedulingFamily::Timer,
-                    true,
-                    None,
-                    &manifests,
-                    &mut material,
-                )
-                .unwrap_err()
-            }
+            ids(
+                &tx,
+                &scope,
+                SchedulingFamily::Timer,
+                true,
+                None,
+                &mut material,
+            )
+            .unwrap_err()
         };
         assert!(error.to_string().contains("no such table"), "{error:#}");
         phase.finish()?;

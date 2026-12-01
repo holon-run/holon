@@ -8,7 +8,7 @@
 //! this run must be removed instead of left behind.
 
 use std::path::{Path, PathBuf};
-use std::{fs::File, io};
+use std::{fs, io};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -57,6 +57,53 @@ pub fn create_verified_backup(
     Ok(backup_path)
 }
 
+/// Retain only the newest `keep` backups of `db_path` carrying `label`,
+/// deleting older ones in filename (timestamp) order. Pruning is
+/// best-effort: a deletion failure is reported and skipped, never fatal,
+/// and files created by other labels are untouched.
+///
+/// Backup filenames embed a nanosecond UTC timestamp, so lexical filename
+/// order is chronological order and stays deterministic under test.
+pub fn prune_verified_backups(db_path: &Path, label: &str, keep: usize) -> Vec<PathBuf> {
+    let Some(directory) = db_path.parent() else {
+        return Vec::new();
+    };
+    let Some(file_name) = db_path.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{file_name}.{label}.");
+    let mut matches: Vec<PathBuf> = match fs::read_dir(directory) {
+        Ok(entries) => entries
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                let name = path.file_name()?.to_str()?;
+                (name.starts_with(&prefix) && name.ends_with(".bak")).then_some(path)
+            })
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    // Newest timestamps sort last; only those beyond the retention window
+    // are candidates for deletion.
+    matches.sort();
+    if matches.len() <= keep {
+        return Vec::new();
+    }
+    let surplus = matches.len() - keep;
+    let mut deleted = Vec::with_capacity(surplus);
+    for path in matches.into_iter().take(surplus) {
+        match fs::remove_file(&path) {
+            Ok(()) => deleted.push(path),
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to prune old runtime database backup"
+            ),
+        }
+    }
+    deleted
+}
+
 fn write_verified_backup(
     backup_path: &Path,
     open_source: impl FnOnce() -> Result<Connection>,
@@ -74,7 +121,7 @@ fn write_verified_backup(
     open_source()?
         .execute("VACUUM INTO ?1", [&backup_path_text])
         .with_context(|| format!("creating runtime database backup {}", backup_path.display()))?;
-    File::open(backup_path)?.sync_all()?;
+    fs::File::open(backup_path)?.sync_all()?;
     let integrity: String = verified_backup_integrity(backup_path, diagnostics)?;
     if integrity != "ok" {
         bail!(

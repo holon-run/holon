@@ -136,3 +136,67 @@ fn create_verified_backup_succeeds_when_space_sufficient() -> anyhow::Result<()>
     assert_eq!(backup_artifacts(&dir), 1);
     Ok(())
 }
+
+#[test]
+fn prune_verified_backups_keeps_newest_and_ignores_other_labels() -> anyhow::Result<()> {
+    let (dir, path) = backup_fixture()?;
+    let state = dir.path().join("state");
+    let stamps = [
+        "20260101T000000.000000001Z",
+        "20260102T000000.000000001Z",
+        "20260103T000000.000000001Z",
+        "20260104T000000.000000001Z",
+        "20260105T000000.000000001Z",
+    ];
+    for stamp in stamps {
+        std::fs::write(
+            state.join(format!("runtime.sqlite.schema-upgrade.{stamp}.bak")),
+            b"stub",
+        )?;
+    }
+    // A foreign-label backup must never be considered for pruning.
+    std::fs::write(
+        state.join("runtime.sqlite.scheduler-recovery.20260101T000000.000000001Z.bak"),
+        b"stub",
+    )?;
+
+    let deleted = prune_verified_backups(&path, "schema-upgrade", 3);
+    let deleted_names: Vec<String> = deleted
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+        .collect();
+    // The two oldest schema-upgrade snapshots are pruned; lexical filename
+    // order equals timestamp order.
+    assert_eq!(deleted_names.len(), 2);
+    assert!(deleted_names[0].contains("20260101T000000.000000001Z"));
+    assert!(deleted_names[1].contains("20260102T000000.000000001Z"));
+
+    let remaining: Vec<String> = std::fs::read_dir(&state)?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".bak"))
+        .collect();
+    assert_eq!(remaining.len(), 4, "three retained plus the foreign label");
+    assert!(remaining
+        .iter()
+        .any(|name| name.starts_with("runtime.sqlite.scheduler-recovery.")));
+    assert!(remaining
+        .iter()
+        .any(|name| name.starts_with("runtime.sqlite.schema-upgrade.20260105T000000.000000001Z")));
+    Ok(())
+}
+
+#[test]
+fn prune_verified_backups_keeps_everything_when_within_retention() -> anyhow::Result<()> {
+    let (dir, path) = backup_fixture()?;
+    let state = dir.path().join("state");
+    for stamp in ["20260101T000000.000000001Z", "20260102T000000.000000001Z"] {
+        std::fs::write(
+            state.join(format!("runtime.sqlite.schema-upgrade.{stamp}.bak")),
+            b"stub",
+        )?;
+    }
+    assert!(prune_verified_backups(&path, "schema-upgrade", 3).is_empty());
+    assert_eq!(backup_artifacts(&dir), 2);
+    Ok(())
+}

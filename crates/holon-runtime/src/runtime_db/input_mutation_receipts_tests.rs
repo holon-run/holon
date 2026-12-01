@@ -422,10 +422,13 @@ fn lost_ack_proves_original_outcome_and_reads_later_state_without_rewinding() ->
     let f = Fixture::new()?;
     let prepared = f.prepared()?;
     let attempt = OriginalInputMutationAttempt::new(prepared.clone());
-    // The SQL really commits; its return value is deliberately discarded.
-    f.db.transaction(|tx| {
+    // Keep the original result only to compare with the independently
+    // recovered receipt, not to resolve the attempt.
+    let original = f.db.transaction(|tx| {
         let outcome = f.apply_original_tx(tx, &prepared)?;
-        insert_input_mutation_receipt_tx(tx, &prepared, &outcome, f.time)
+        let receipt = insert_input_mutation_receipt_tx(tx, &prepared, &outcome, f.time)?;
+        assert_eq!(receipt.outcome, outcome);
+        Ok(receipt)
     })?;
     attempt.finish_original_attempt();
     let mut later = f.db.agent_states().latest("agent-a")?.unwrap();
@@ -444,6 +447,7 @@ fn lost_ack_proves_original_outcome_and_reads_later_state_without_rewinding() ->
         let InputMutationResolution::Present(receipt) = resolution else {
             panic!("committed original receipt")
         };
+        assert_eq!(receipt, original);
         assert!(receipt.outcome.applied);
         let event = &receipt.outcome.scopes[0].audit_events[0];
         assert_eq!(event.id, "audit-original");
@@ -549,14 +553,23 @@ fn normalized_projection_corruption_and_non_actual_audit_are_rejected() -> Resul
 fn ignored_receipt_insert_rolls_back_its_original_compound_writes() -> Result<()> {
     let f = Fixture::new()?;
     let prepared = f.prepared()?;
-    f.db.connection()?.execute_batch("CREATE TRIGGER ignore_original_receipt BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(IGNORE); END;")?;
-    assert!(f
-        .db
-        .transaction(|tx| {
+    f.db.connection()?.execute_batch(
+        "CREATE TRIGGER ignore_original_receipt
+         BEFORE INSERT ON input_mutation_receipts
+         BEGIN SELECT RAISE(IGNORE); END;",
+    )?;
+    let err =
+        f.db.transaction(|tx| {
             let outcome = f.apply_original_tx(tx, &prepared)?;
             insert_input_mutation_receipt_tx(tx, &prepared, &outcome, f.time)
         })
-        .is_err());
+        .expect_err("a successful SQL statement without a receipt must roll back");
+    assert!(matches!(
+        err.downcast_ref::<ReceiptError>(),
+        Some(ReceiptError::CorruptReceipt(
+            "input mutation receipt missing after write"
+        ))
+    ));
     assert_eq!(
         f.db.agent_states().latest("agent-a")?,
         Some(f.state.clone())

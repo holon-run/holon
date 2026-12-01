@@ -106,7 +106,7 @@ pub fn insert_receipt_tx(
     committed_at: DateTime<Utc>,
     result_digest: &str,
 ) -> Result<()> {
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT INTO input_mutation_receipts (
             command_nonce, family, phase_version, command_digest, scope_digest,
             scopes_json, prepared_at, prepared_json, outcome_json, committed_at, result_digest
@@ -125,6 +125,11 @@ pub fn insert_receipt_tx(
             result_digest,
         ],
     )?;
+    // A BEFORE INSERT trigger using RAISE(IGNORE) can succeed without a row.
+    ensure!(
+        inserted == 1,
+        ReceiptError::CorruptReceipt("input mutation receipt missing after write")
+    );
     Ok(())
 }
 

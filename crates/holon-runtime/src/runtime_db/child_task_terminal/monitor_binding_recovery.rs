@@ -101,15 +101,13 @@ impl OriginalChildMonitorBindingReadView<'_, '_, '_> {
                 && self.mode == owner::CommandTaskTerminalInstallMode::Current,
             "binding Task read has no actual Current owner view"
         );
-        let current = tasks::load_selected_using_material(
+        let current = tasks::publish_using_material(
             tx,
             self.scope,
             self.request,
             // A positive original receipt permits named preparation for the
             // current live selector view. It does not revive old query roles.
             true,
-            true,
-            false,
             Some(self.ledger),
             None,
             None,

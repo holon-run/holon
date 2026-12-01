@@ -585,6 +585,24 @@ mod mutation_tests {
             .ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
             .await?;
         let db = runtime.runtime_db();
+        // #4708: trigger producers ack scheduling membership in the published
+        // coverage; the retired alias face no longer records it.
+        let active_triggers = || -> Result<Vec<String>> {
+            let raw: String = db.transaction(|tx| {
+                Ok(tx.query_row(
+                    "SELECT coverage_json FROM scheduling_domain_current WHERE agent_id=?1",
+                    ["default"],
+                    |row| row.get(0),
+                )?)
+            })?;
+            let coverage: crate::runtime::resident_scheduling::SchedulingCoverage =
+                serde_json::from_str(&raw)?;
+            Ok(coverage
+                .active_triggers
+                .into_iter()
+                .map(|key| key.id)
+                .collect())
+        };
         let writer_state = db.reader_pool_writer_weak_for_tests().upgrade().unwrap();
         let root = runtime.inner.mutation_owner.capture()?.unwrap();
         let tickets = writer_state.write_channel_admissions_for_tests()?;
@@ -606,6 +624,9 @@ mod mutation_tests {
                 .await?,
             reset
         );
+        // The revoked predecessor loses its published membership at once;
+        // only the reset trigger stays an active scheduling member.
+        assert_eq!(active_triggers()?, vec![reset.external_trigger_id.clone()]);
         assert_eq!(
             runtime
                 .inner
@@ -630,17 +651,20 @@ mod mutation_tests {
         assert_eq!(before.turn_index, after.turn_index);
         assert!(runtime.inner.agent.lock().await.queue.is_empty());
         assert!(runtime.storage().read_recent_messages(10)?.is_empty());
-        let (receipts, starts, aliases): (usize, usize, usize) =
+        let (receipts, starts, triggers): (usize, usize, usize) =
             runtime.inner.runtime_db.transaction(|tx| {
                 Ok(tx.query_row(
             "SELECT (SELECT COUNT(*) FROM input_mutation_receipts WHERE family='external_trigger'),
                 (SELECT COUNT(*) FROM dispatch_memory_checkpoints),
-                (SELECT COUNT(*) FROM scheduling_domain_records WHERE family='external_trigger')",
+                (SELECT COUNT(*) FROM external_triggers)",
             [],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?)
             })?;
         assert_eq!(receipts, 3);
         assert_eq!(starts, 0);
-        assert_eq!(aliases, 2);
+        assert_eq!(triggers, 2);
+        // Both triggers end revoked, so the published coverage keeps no
+        // active scheduling member (#4708 replaced the alias ledger).
+        assert_eq!(active_triggers()?, Vec::<String>::new());
         Ok(())
     }
 

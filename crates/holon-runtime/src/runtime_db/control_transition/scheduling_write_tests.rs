@@ -259,7 +259,20 @@ fn control_stop_raw_existing_cleanup_never_adopts_scheduling_body() -> Result<()
     let ControlCommit::Applied { delta, .. } = commit(&f, &command, &ledger)? else {
         anyhow::bail!("raw Stop replayed");
     };
-    assert!(delta.transition.effects.scheduling_write_keys.is_empty());
+    // #4708: cleanup no longer writes shadow aliases; it declares its actual
+    // scheduling writes, and the raw Stop footprint is exactly the cancelled
+    // members — nothing else gains scheduling authority.
+    assert_eq!(
+        delta.transition.effects.scheduling_write_keys,
+        BTreeSet::from([
+            SchedulingKey::new(SchedulingFamily::Timer, "original-active-timer"),
+            SchedulingKey::wake("original-completed-timer", "original-completed-wake"),
+            SchedulingKey::new(
+                SchedulingFamily::ExternalTrigger,
+                "original-scheduling-trigger"
+            ),
+        ])
+    );
     let change = delta
         .transition
         .effects
@@ -267,7 +280,20 @@ fn control_stop_raw_existing_cleanup_never_adopts_scheduling_body() -> Result<()
         .as_ref()
         .context("delta")?;
     assert_eq!(change.revision, change.base_revision + 1);
-    assert!(change.records.is_empty());
+    // The cancelled members themselves are the declared observations; the raw
+    // Stop never adopts any other scheduling body.
+    assert_eq!(
+        change.records.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            SchedulingKey::new(SchedulingFamily::Timer, "original-active-timer"),
+            SchedulingKey::new(SchedulingFamily::Timer, "original-completed-timer"),
+            SchedulingKey::wake("original-completed-timer", "original-completed-wake"),
+            SchedulingKey::new(
+                SchedulingFamily::ExternalTrigger,
+                "original-scheduling-trigger"
+            ),
+        ])
+    );
     assert!(change.coverage.active_timers.is_empty());
     assert!(change.coverage.pending_wakes.is_empty());
     assert!(change.coverage.active_triggers.is_empty());
@@ -467,10 +493,6 @@ fn existing_scheduling_maintenance_rejects_pruned_members_and_undeclared_body_ch
         let f = Fixture::new();
         let ledger = ledger()?;
         seed(&f, &ledger, true)?;
-        if pruned {
-            // Explicit corruption: retain the canonical body behind a Pruned alias.
-            f.db.connection()?.execute("UPDATE scheduling_domain_records SET availability='pruned',content_digest=NULL,projection_digest=NULL WHERE agent_id=?1 AND family='timer' AND record_id='original-active-timer'", [&f.key.agent_id])?;
-        }
         let before = fingerprint(&f)?;
         let error =
             f.db.transaction(|tx| {
@@ -481,9 +503,22 @@ fn existing_scheduling_maintenance_rejects_pruned_members_and_undeclared_body_ch
                     &request(),
                     &ledger,
                 )?;
-                let mut timer = active_timer(&f);
-                timer.status = TimerStatus::Cancelled;
-                assert!(super::super::super::repositories::upsert_timer_with_write_tx(tx, &timer)?);
+                if pruned {
+                    // #4708: retirement is the canonical row's removal. A
+                    // declared member that disappears mid-maintenance is
+                    // the retired (pruned) member; the register must refuse
+                    // it instead of acking over the removal.
+                    tx.execute(
+                        "DELETE FROM external_triggers WHERE external_trigger_id='original-scheduling-trigger'",
+                        [],
+                    )?;
+                } else {
+                    let mut timer = active_timer(&f);
+                    timer.status = TimerStatus::Cancelled;
+                    assert!(
+                        super::super::super::repositories::upsert_timer_with_write_tx(tx, &timer)?
+                    );
+                }
                 scheduling::register_existing_scheduling_cleanup_tx(
                     tx,
                     proof,
@@ -496,9 +531,9 @@ fn existing_scheduling_maintenance_rejects_pruned_members_and_undeclared_body_ch
         let text = format!("{error:#}");
         assert!(
             if pruned {
-                text.contains("Pruned")
+                text.contains("cannot remove a canonical target")
             } else {
-                text.contains("undeclared actual target")
+                text.contains("changed an undeclared target")
             },
             "{text}"
         );

@@ -3883,25 +3883,27 @@ async fn timer_fire_with_persisted_working_memory_keeps_exact_wait_and_acks() {
         .unwrap();
     assert_eq!(qualification, "qualified");
     assert_eq!(digest, format!("{:x}", Sha256::digest(payload.as_bytes())));
-    for (family, id) in [
-        ("timer", timer.id.clone()),
-        (
-            "timer_wake",
-            serde_json::to_string(&[&timer.id, &wake.message_id]).unwrap(),
-        ),
-    ] {
-        let present: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM scheduling_domain_records r
-             JOIN scheduling_domain_current d USING(agent_id,identity_incarnation)
-             WHERE r.agent_id='default' AND r.identity_incarnation=?1
-               AND r.family=?2 AND r.record_id=?3 AND r.availability='present'
-               AND r.content_digest IS NOT NULL AND r.projection_digest IS NOT NULL
-               AND r.revision<=d.revision)",
-                rusqlite::params![runtime.inner.identity_incarnation, family, id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(present, "original Scheduling ACK missing for {family}");
+    use crate::runtime::resident_scheduling::{
+        SchedulingAvailability, SchedulingCoverage, SchedulingFamily, SchedulingKey,
+    };
+    let (revision, coverage_json): (u64, String) = connection
+        .query_row(
+            "SELECT revision,coverage_json FROM scheduling_domain_current
+             WHERE agent_id='default' AND identity_incarnation=?1",
+            [&runtime.inner.identity_incarnation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let coverage: SchedulingCoverage = serde_json::from_str(&coverage_json).unwrap();
+    assert_eq!(coverage.revision, revision);
+    assert!(coverage.active_timers_complete && coverage.pending_wakes_complete);
+    let timer_key = SchedulingKey::new(SchedulingFamily::Timer, &timer.id);
+    let wake_key = SchedulingKey::wake(&timer.id, &wake.message_id);
+    assert!(coverage.active_timers.contains(&timer_key));
+    assert!(coverage.pending_wakes.contains(&wake_key));
+    for key in [timer_key, wake_key] {
+        assert!(coverage.observations.iter().any(|observation| {
+            observation.key == key && observation.availability == SchedulingAvailability::Present
+        }));
     }
 }

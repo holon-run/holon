@@ -42,6 +42,19 @@ fn read_orders(
     let current = db.transaction(|tx| {
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, ledger)?.require_current()
     })?;
+    {
+        let conn = db.connection()?;
+        let mut stmt =
+            conn.prepare("SELECT timer_id,created_at FROM timers ORDER BY timer_id LIMIT 3")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            eprintln!(
+                "CANON {:?} {:?}",
+                r.get::<_, String>(0),
+                r.get::<_, String>(1)
+            );
+        }
+    }
     let timer_history = &current.resident.coverage().history[&SchedulingFamily::Timer];
     let cold_keys = timer_history
         .keys
@@ -284,8 +297,14 @@ fn history_keeps_late_raw_tail_unqualified_and_rejects_foreign_missing_or_pruned
                 "foreign"=>{tx.execute("UPDATE timers SET agent_id='foreign',payload_json='bad-foreign-body' WHERE timer_id='timer-z-newest'",[])?;}
                 "missing"=>{tx.execute("DELETE FROM timers WHERE timer_id='timer-z-newest'",[])?;}
                 "pruned"=>{
-                    tx.execute("UPDATE scheduling_domain_records SET availability='pruned',content_digest=NULL,projection_digest=NULL WHERE family='timer' AND record_id='timer-z-newest'",[])?;
-                    tx.execute("UPDATE timers SET payload_json='bad-pruned-body' WHERE timer_id='timer-z-newest'",[])?;
+                    // #4708: retirement is the canonical row's removal plus a
+                    // same-ID foreign successor that must never be read or
+                    // adopted; the published observation alone marks Pruned.
+                    tx.execute("DELETE FROM timers WHERE timer_id='timer-z-newest'",[])?;
+                    let mut successor=timer("timer-z-newest",TimerStatus::Cancelled);
+                    successor.agent_id="foreign-successor".into();
+                    repositories::upsert_timer_tx(tx,&successor)?;
+                    tx.execute("UPDATE timers SET payload_json='must-not-read-successor-body' WHERE timer_id='timer-z-newest'",[])?;
                 }
                 _=>unreachable!(),
             }
@@ -296,9 +315,12 @@ fn history_keeps_late_raw_tail_unqualified_and_rejects_foreign_missing_or_pruned
             assert_eq!(read?.0, vec!["timer-z-newest"]);
             let adopted:bool=db.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE record_id='late-tail')",[],|r|r.get(0))?;
             assert!(!adopted);
-        } else if corruption == "pruned" {
+        } else {
+            // Foreign, missing, and retired members all keep their declared
+            // keys and inherited loaded order while losing the retired body:
+            // the loader refuses adoption instead of erroring (#4708).
             let read = read?;
-            // Original accepted metadata/order survives without the bad body.
+            // Original accepted metadata/order survives the retirement.
             assert_eq!(read.0, vec!["timer-a-000"]);
             assert_eq!(read.2, vec!["timer-a-000", "timer-z-newest"]);
             assert_eq!(read.3, vec!["timer-z-newest", "timer-a-000"]);
@@ -318,24 +340,35 @@ fn history_keeps_late_raw_tail_unqualified_and_rejects_foreign_missing_or_pruned
                 Some(SchedulingReadError::Pruned(key)) if key.id == "timer-z-newest"),
                 "{error:#}"
             );
-            let unchanged: (String, String) = db.connection()?.query_row(
-                "SELECT r.availability,c.payload_json FROM scheduling_domain_records r JOIN timers c ON c.timer_id=r.record_id WHERE r.family='timer' AND r.record_id='timer-z-newest'",
-                [], |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            assert_eq!(unchanged, ("pruned".into(), "bad-pruned-body".into()));
-        } else {
-            let error = read.unwrap_err();
-            assert!(
-                matches!(
-                    (corruption, error.downcast_ref::<SchedulingSnapshotError>()),
-                    ("foreign", Some(SchedulingSnapshotError::ForeignRecord(_)))
-                        | (
-                            "missing",
-                            Some(SchedulingSnapshotError::CanonicalChanged(_))
-                        )
+            match corruption {
+                "foreign" => assert_eq!(
+                    db.connection()?.query_row(
+                        "SELECT agent_id,payload_json FROM timers WHERE timer_id='timer-z-newest'",
+                        [],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )?,
+                    ("foreign".into(), "bad-foreign-body".into())
                 ),
-                "{error:#}"
-            );
+                "missing" => assert_eq!(
+                    db.connection()?.query_row(
+                        "SELECT COUNT(*) FROM timers WHERE timer_id='timer-z-newest'",
+                        [],
+                        |r| r.get::<_, u64>(0)
+                    )?,
+                    0
+                ),
+                "pruned" => {
+                    assert_eq!(
+                    db.connection()?.query_row(
+                        "SELECT agent_id,payload_json FROM timers WHERE timer_id='timer-z-newest'",
+                        [],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )?,
+                    ("foreign-successor".into(), "must-not-read-successor-body".into())
+                )
+                }
+                _ => unreachable!(),
+            }
         }
         assert_eq!(ledger.report()?.observed_bytes, 0);
     }

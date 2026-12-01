@@ -842,9 +842,19 @@ impl ResidentSchedulingDomain {
             .records
             .values()
             .map(|r| {
+                // Domain revisions advance on every registering
+                // transaction, but an unchanged body keeps its qualified
+                // identity: reuse the previously qualified Arc whenever the
+                // body digests and fact match, so resident memory and its
+                // source material are shared instead of rebuilt (#4708).
                 self.records
                     .get(&r.locator.key)
-                    .filter(|old| old.locator == r.locator)
+                    .filter(|old| {
+                        old.locator.scope == r.locator.scope
+                            && old.locator.content_digest == r.locator.content_digest
+                            && old.locator.projection_digest == r.locator.projection_digest
+                            && old.fact == r.fact
+                    })
                     .cloned()
                     .unwrap_or_else(|| r.clone())
             })

@@ -7,7 +7,6 @@ use crate::types::TimerStatus;
 
 struct Target {
     before: stored::StoredScheduling,
-    fixed: Option<(String, String)>,
 }
 pub(super) struct UnboundSchedulingCleanup<'tx, 'conn> {
     tx: &'tx Transaction<'conn>,
@@ -63,8 +62,6 @@ pub(super) fn prepare_unbound_scheduling_cleanup_tx<'tx, 'conn>(
         keys.len() + 1,
     )?;
     validate_unbound(tx, scope, &mut material)?;
-    let manifests =
-        qualification::manifests_for_seed(tx, &scope.agent_id, &scope.seed_id, &mut material)?;
     let mut targets = BTreeMap::new();
     for key in keys {
         ensure!(
@@ -83,21 +80,7 @@ pub(super) fn prepare_unbound_scheduling_cleanup_tx<'tx, 'conn>(
         }
         let before = stored::read_stored(tx, key, &scope.agent_id, Some(&mut material))?
             .context("unbound startup target disappeared")?;
-        let mut fixed = None;
-        for manifest in manifests.iter().rev() {
-            material.charge(128, 0)?;
-            if let Some(pair) = qualification::fixed_digest(tx, manifest, key)? {
-                fixed = Some(pair);
-                break;
-            }
-        }
-        if let Some(expected) = &fixed {
-            ensure!(
-                *expected == (before.content.clone(), before.projection.clone()),
-                SchedulingSnapshotError::CanonicalChanged(key.clone())
-            );
-        }
-        targets.insert(key.clone(), Target { before, fixed });
+        targets.insert(key.clone(), Target { before });
     }
     Ok(UnboundSchedulingCleanup {
         tx,
@@ -170,12 +153,28 @@ pub(super) fn register_unbound_scheduling_cleanup_tx(
             cancelled_version(&target.before.fact, &after.fact),
             "unbound Scheduling is not original cancellation"
         );
-        let Some(fixed) = target.fixed else {
+        // The replay overlay tracks only members the seed checkpoint
+        // actually captured: a late raw row no accepted writer ever
+        // acknowledged never gains seed-backed membership (#4708 keeps the
+        // retired alias-present proof on this write face).
+        let captured: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheduling_domain_captures c JOIN scheduling_fixed_members m ON m.inventory_id=c.inventory_id WHERE c.seed_id=?1 AND m.family=?2 AND m.record_id=?3 AND m.content_digest=?4 AND m.projection_digest=?5)",
+            params![
+                proof.scope.seed_id,
+                family_name(key.family),
+                key.id,
+                target.before.content,
+                target.before.projection
+            ],
+            |r| r.get(0),
+        )?;
+        if !captured {
             continue;
-        };
-        // All fixed digests are scalar-gated before strings by fixed_digest.
-        // The first insert freezes the original anchor; retries only advance its version.
-        tx.execute("INSERT INTO scheduling_seed_recovery_current(seed_id,family,record_id,original_content_digest,original_projection_digest,content_digest,projection_digest,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,1) ON CONFLICT(seed_id,family,record_id) DO UPDATE SET content_digest=excluded.content_digest,projection_digest=excluded.projection_digest,revision=revision+1 WHERE content_digest=?4 AND projection_digest=?5",params![proof.scope.seed_id,family_name(key.family),key.id,fixed.0,fixed.1,after.content,after.projection])?;
+        }
+        // The pre-cleanup canonical body is the replay anchor (#4708): no
+        // fixed-checkpoint digest participates. The first insert freezes the
+        // original anchor; retries only advance its version.
+        tx.execute("INSERT INTO scheduling_seed_recovery_current(seed_id,family,record_id,original_content_digest,original_projection_digest,content_digest,projection_digest,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,1) ON CONFLICT(seed_id,family,record_id) DO UPDATE SET content_digest=excluded.content_digest,projection_digest=excluded.projection_digest,revision=revision+1 WHERE content_digest=?4 AND projection_digest=?5",params![proof.scope.seed_id,family_name(key.family),key.id,target.before.content.clone(),target.before.projection.clone(),after.content,after.projection])?;
         let matches:bool=tx.query_row("SELECT content_digest=?4 AND projection_digest=?5 FROM scheduling_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3",params![proof.scope.seed_id,family_name(key.family),key.id,after.content,after.projection],|r|r.get(0))?;
         ensure!(matches, "unbound Scheduling version overlay conflicts");
     }
