@@ -3391,7 +3391,7 @@ fn opencode_iceman_preserves_training_warning_with_native_metadata() {
                 .as_str(),
             "messages"
         );
-        for endpoint in ["messages", "responses"] {
+        for endpoint in ["default", "messages"] {
             assert!(catalog
                 .get_route(
                     &ModelRouteRef::parse(&format!(
@@ -3455,7 +3455,10 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
             "{model} is retired and must not stay in the static catalog"
         );
     }
-    for endpoint in ["messages", "responses"] {
+    // The responses endpoint is not registered, so no @responses routes exist
+    // (#4789): static Go shells only cover the default and messages
+    // transports.
+    for endpoint in ["default", "messages"] {
         assert!(catalog
             .get_route(
                 &ModelRouteRef::parse(&format!("opencode-go@{endpoint}/minimax-m3")).unwrap()
@@ -3499,7 +3502,7 @@ fn opencode_go_retired_glm_52_routes_stay_absent_without_touching_other_glm_endp
             );
         }
         // Current OpenCode Go GLM service ids remain routed.
-        for endpoint in ["default", "messages", "responses"] {
+        for endpoint in ["default", "messages"] {
             let route = ModelRouteRef::parse(&format!("opencode-go@{endpoint}/glm-5.3")).unwrap();
             assert!(catalog.get_route(&route).is_some(), "{endpoint}");
         }
@@ -3538,7 +3541,7 @@ fn opencode_go_k31_supports_translation_without_inheriting_native_specs() {
         assert_eq!(metadata.auto_compact_token_limit, None);
         assert_eq!(metadata.capabilities, ModelCapabilityFlags::default());
         assert!(metadata.reasoning_effort_options.is_empty());
-        for endpoint in ["messages", "responses"] {
+        for endpoint in ["default", "messages"] {
             assert!(catalog
                 .get_route(
                     &ModelRouteRef::parse(&format!("opencode-go@{endpoint}/kimi-k3.1-pro"))
@@ -3570,7 +3573,7 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
                 preferred,
                 "{id}"
             );
-            for endpoint in ["default", "messages", "responses"] {
+            for endpoint in ["default", "messages"] {
                 let route = ModelRouteRef::parse(&format!("opencode-go@{endpoint}/{id}")).unwrap();
                 let route_entry = catalog.get_route(&route).expect("reviewed Go text route");
                 assert_eq!(route_entry.context_window_tokens, Some(None));
@@ -3605,6 +3608,12 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
                 assert!(!policy.capabilities.parallel_tool_calls);
                 assert!(policy.reasoning_effort_options.is_empty());
             }
+            assert!(
+                catalog
+                    .get_route(&ModelRouteRef::parse(&format!("opencode-go@responses/{id}")).unwrap())
+                    .is_none(),
+                "{id} has no responses route"
+            );
         }
         // Translation permission is not a membership table: IDs without a
         // reviewed pair keep no translated routes.
@@ -3839,7 +3848,6 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
         "tencent-tokenhub@responses/hy3",
         "opencode-go@default/minimax-m3",
         "opencode-go@messages/minimax-m3",
-        "opencode-go@responses/minimax-m3",
     ] {
         assert!(
             catalog
@@ -3848,6 +3856,14 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
             "{route}"
         );
     }
+
+    // OpenCode Go has no registered responses endpoint, so its responses
+    // route must stay absent (#4789).
+    assert!(
+        catalog
+            .get_route(&ModelRouteRef::parse("opencode-go@responses/minimax-m3").unwrap())
+            .is_none()
+    );
 
     // The promoted TokenHub route keeps the reviewed per-model facts; Go
     // translated routes stay conservative placeholders.
