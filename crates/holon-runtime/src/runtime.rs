@@ -4142,6 +4142,16 @@ impl RuntimeHandle {
             .and_then(|relations| relations.capability_policy))
     }
 
+    /// Control-plane gate for agent-caller external trigger management: the
+    /// agent's capability policy must admit the `ExternalTrigger` family.
+    /// Agents without a stored policy stay unrestricted, matching tool
+    /// gating semantics.
+    pub async fn allows_external_trigger_capability(&self) -> Result<bool> {
+        Ok(self.agent_capability_policy().await?.is_none_or(|policy| {
+            policy.allows(crate::types::AgentCapabilityFamily::ExternalTrigger)
+        }))
+    }
+
     fn skill_visibility(&self, identity: &AgentIdentityView) -> SkillVisibility {
         if identity.kind == AgentKind::Default {
             SkillVisibility::DefaultAgent

@@ -13,6 +13,11 @@ use crate::{
     runtime_db::RuntimeDbProtectionStatus,
 };
 use anyhow::Context as _;
+use holon_domain::{
+    CallbackDeliveryMode, ExternalTriggerRecord, ExternalTriggerStatus,
+    HOLON_CALLER_AGENT_ID_HEADER,
+};
+use schemars::JsonSchema;
 
 pub(crate) async fn prompt_body_limit(
     State(state): State<Arc<AppState>>,
@@ -2369,6 +2374,7 @@ pub async fn reset_callback(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
     let runtime = state
         .host
         .get_operator_agent(&agent_id)
@@ -2388,9 +2394,201 @@ pub async fn reset_callback(
     })))
 }
 
+/// Agent-subprocess callers declare their ambient caller agent through
+/// `x-holon-caller-agent-id`. The declaration narrows control scope: the
+/// caller may only manage its own agent and its capability policy must admit
+/// the `ExternalTrigger` family. This is not a credential and never grants
+/// control access. Requests with no declaration retain ordinary control
+/// semantics; malformed declarations fail closed.
+async fn authorize_external_trigger_caller(
+    headers: &HeaderMap,
+    state: &AppState,
+    target_agent_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let values = headers.get_all(HOLON_CALLER_AGENT_ID_HEADER);
+    let mut values = values.iter();
+    let Some(header) = values.next() else {
+        return Ok(());
+    };
+    if values.next().is_some() {
+        return Err(bad_request(format!(
+            "{HOLON_CALLER_AGENT_ID_HEADER} header must not be repeated"
+        )));
+    }
+    let caller = header
+        .to_str()
+        .map_err(|_| {
+            bad_request(format!(
+                "{HOLON_CALLER_AGENT_ID_HEADER} header is not valid UTF-8"
+            ))
+        })?
+        .trim();
+    if caller.is_empty() {
+        return Err(bad_request(format!(
+            "{HOLON_CALLER_AGENT_ID_HEADER} header must not be empty"
+        )));
+    }
+    if caller != target_agent_id {
+        return Err(http_error(
+            StatusCode::FORBIDDEN,
+            HttpErrorEnvelope::new(
+                "agent_scope_denied",
+                format!("agent caller {caller} may only manage its own external trigger"),
+            )
+            .extension("caller_agent_id", caller),
+        ));
+    }
+    let caller_runtime = state
+        .host
+        .get_operator_agent(caller)
+        .await
+        .map_err(agent_access_error)?;
+    let allowed = caller_runtime
+        .allows_external_trigger_capability()
+        .await
+        .map_err(error_response)?;
+    if !allowed {
+        return Err(http_error(
+            StatusCode::FORBIDDEN,
+            HttpErrorEnvelope::new(
+                "capability_denied",
+                format!(
+                    "agent {caller} capability policy does not allow the ExternalTrigger family"
+                ),
+            )
+            .extension("caller_agent_id", caller),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn ensure_external_trigger(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
+    let runtime = state
+        .host
+        .get_operator_agent(&agent_id)
+        .await
+        .map_err(agent_access_error)?;
+    let (capability, created) = runtime
+        .ensure_control_external_trigger()
+        .await
+        .map_err(error_response)?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(ExternalTriggerEnsureResponse {
+            ok: true,
+            agent_id,
+            external_trigger_id: capability.external_trigger_id,
+            trigger_url: capability.trigger_url,
+            delivery_mode: capability.delivery_mode,
+            status: capability.status,
+            created,
+        }),
+    ))
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ExternalTriggerEnsureResponse {
+    ok: bool,
+    agent_id: String,
+    external_trigger_id: String,
+    trigger_url: String,
+    delivery_mode: CallbackDeliveryMode,
+    status: ExternalTriggerStatus,
+    created: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTriggerRevokeRequest {
+    pub external_trigger_id: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ExternalTriggerRevokeResponse {
+    ok: bool,
+    agent_id: String,
+    revoked: Option<ExternalTriggerMetadata>,
+}
+
+pub async fn revoke_external_trigger(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    request: AxumRequest<Body>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(request.headers(), &state).map_err(authentication_error_response)?;
+    authorize_external_trigger_caller(request.headers(), &state, &agent_id).await?;
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .map_err(|_| bad_request("external trigger revoke request body could not be read"))?;
+    let request = if body.is_empty() {
+        ExternalTriggerRevokeRequest::default()
+    } else {
+        let ApiJson(request) =
+            ApiJson::from_request(AxumRequest::from_parts(parts, Body::from(body)), &state).await?;
+        request
+    };
+    let runtime = state
+        .host
+        .get_operator_agent(&agent_id)
+        .await
+        .map_err(agent_access_error)?;
+    let revoked = runtime
+        .revoke_control_external_trigger(request.external_trigger_id.as_deref())
+        .await
+        .map_err(error_response)?;
+    if let (None, Some(external_trigger_id)) = (&revoked, request.external_trigger_id) {
+        return Err(not_found(format!(
+            "external trigger {external_trigger_id} not found"
+        )));
+    }
+    Ok(Json(ExternalTriggerRevokeResponse {
+        ok: true,
+        agent_id,
+        revoked: revoked.as_ref().map(ExternalTriggerMetadata::from),
+    }))
+}
+
 const EXTERNAL_TRIGGER_FINGERPRINT_LEN: usize = 16;
 const EXTERNAL_TRIGGER_DEFAULT_PAGE: usize = 20;
 const EXTERNAL_TRIGGER_MAX_PAGE: usize = 100;
+
+#[derive(Serialize, JsonSchema)]
+struct ExternalTriggerMetadata {
+    external_trigger_id: String,
+    delivery_mode: CallbackDeliveryMode,
+    status: ExternalTriggerStatus,
+    created_at: chrono::DateTime<chrono::Utc>,
+    revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    token_fingerprint: String,
+}
+
+impl From<&ExternalTriggerRecord> for ExternalTriggerMetadata {
+    fn from(record: &ExternalTriggerRecord) -> Self {
+        Self {
+            external_trigger_id: record.external_trigger_id.clone(),
+            delivery_mode: record.delivery_mode.clone(),
+            status: record.status.clone(),
+            created_at: record.created_at,
+            revoked_at: record.revoked_at,
+            token_fingerprint: external_trigger_fingerprint(&record.token_hash),
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ExternalTriggerListResponse {
+    items: Vec<ExternalTriggerMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+    callback_base_url_is_loopback: bool,
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ExternalTriggerListQuery {
@@ -2458,6 +2656,7 @@ pub async fn list_external_triggers(
     Query(query): Query<ExternalTriggerListQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    authorize_external_trigger_caller(&headers, &state, &agent_id).await?;
     state
         .host
         .get_operator_agent(&agent_id)
@@ -2511,29 +2710,19 @@ pub async fn list_external_triggers(
         .map_err(error_response)?;
     let has_more = page.len() > limit;
     page.truncate(limit);
-    let items: Vec<Value> = page
-        .iter()
-        .map(|(record, _)| {
-            json!({
-                "external_trigger_id": record.external_trigger_id,
-                "delivery_mode": record.delivery_mode,
-                "status": record.status,
-                "created_at": record.created_at,
-                "revoked_at": record.revoked_at,
-                "token_fingerprint": external_trigger_fingerprint(&record.token_hash),
-            })
-        })
-        .collect();
-    let mut body = json!({ "items": items });
-    if has_more {
-        if let Some((record, created_at)) = page.last() {
-            body["next_cursor"] = json!(encode_external_trigger_cursor(
-                created_at,
-                &record.external_trigger_id
-            ));
-        }
-    }
-    Ok(Json(body))
+    let next_cursor = page
+        .last()
+        .filter(|_| has_more)
+        .map(|(record, created_at)| {
+            encode_external_trigger_cursor(created_at, &record.external_trigger_id)
+        });
+    Ok(Json(ExternalTriggerListResponse {
+        items: page.iter().map(|(record, _)| record.into()).collect(),
+        next_cursor,
+        callback_base_url_is_loopback: crate::callbacks::callback_base_url_is_loopback(
+            &state.host.config().callback_base_url,
+        ),
+    }))
 }
 
 pub async fn reveal_external_trigger(

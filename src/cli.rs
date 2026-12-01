@@ -1329,6 +1329,47 @@ pub enum AgentCommands {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// Manage an agent's external trigger ingress (url/status/rotate/revoke)
+    Trigger {
+        #[command(subcommand)]
+        command: AgentTriggerCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentTriggerCommands {
+    /// Ensure the default external trigger exists and print its wake URL
+    #[command(name = "url")]
+    Url {
+        /// Target agent; defaults to the ambient caller agent or the
+        /// configured default agent
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Print the sanitized external trigger status (never the token or URL)
+    Status {
+        /// Target agent; defaults to the ambient caller agent or the
+        /// configured default agent
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Rotate the default external trigger (revoke old token + generate new)
+    Rotate {
+        /// Target agent; defaults to the ambient caller agent or the
+        /// configured default agent
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Revoke the default or one explicit external trigger
+    Revoke {
+        /// Target agent; defaults to the ambient caller agent or the
+        /// configured default agent
+        #[arg(long)]
+        agent: Option<String>,
+        /// External trigger id; omit to revoke the current default trigger
+        #[arg(long)]
+        id: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

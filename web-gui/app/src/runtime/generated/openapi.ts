@@ -1370,11 +1370,51 @@ export interface paths {
         };
         /**
          * List external triggers
-         * @description Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included.
+         * @description Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included. The top-level callback_base_url_is_loopback flag reports whether the configured callback host is localhost, 127.0.0.1, or ::1; it does not establish that any other host is publicly reachable.
          */
         get: operations["listExternalTriggers"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/external-triggers/ensure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ensure external trigger
+         * @description Idempotently return the target agent's single active default wake_hint external trigger, provisioning a new one when no active default remains. The response contains the sensitive trigger_url and uses Cache-Control: no-store. Reusing an existing verified capability records a sanitized audit event without the URL or token; concurrent requests never provision a second active default.
+         */
+        post: operations["ensureExternalTrigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/external-triggers/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke external trigger
+         * @description Revoke the target agent's current active default external trigger, or one explicit external trigger owned by the agent. An omitted body or empty JSON object revokes the current default and returns revoked: null when no active default remains. An explicit unknown or foreign external_trigger_id returns 404. A later ensure provisions a fresh token.
+         */
+        post: operations["revokeExternalTrigger"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6697,6 +6737,56 @@ export interface components {
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         ExitWorkspaceRequest: {
             [key: string]: unknown;
+        };
+        /** ExternalTriggerEnsureResponse */
+        ExternalTriggerEnsureResponse: {
+            agent_id: string;
+            created: boolean;
+            /** @enum {string} */
+            delivery_mode: "enqueue_message" | "wake_hint";
+            external_trigger_id: string;
+            ok: boolean;
+            /** @enum {string} */
+            status: "active" | "revoked";
+            trigger_url: string;
+        };
+        /** ExternalTriggerListResponse */
+        ExternalTriggerListResponse: {
+            callback_base_url_is_loopback: boolean;
+            items: {
+                /** Format: date-time */
+                created_at: string;
+                /** @enum {string} */
+                delivery_mode: "enqueue_message" | "wake_hint";
+                external_trigger_id: string;
+                /** Format: date-time */
+                revoked_at?: string | null;
+                /** @enum {string} */
+                status: "active" | "revoked";
+                token_fingerprint: string;
+            }[];
+            next_cursor?: string | null;
+        };
+        /** ExternalTriggerRevokeRequest */
+        ExternalTriggerRevokeRequest: {
+            external_trigger_id?: string | null;
+        };
+        /** ExternalTriggerRevokeResponse */
+        ExternalTriggerRevokeResponse: {
+            agent_id: string;
+            ok: boolean;
+            revoked?: {
+                /** Format: date-time */
+                created_at: string;
+                /** @enum {string} */
+                delivery_mode: "enqueue_message" | "wake_hint";
+                external_trigger_id: string;
+                /** Format: date-time */
+                revoked_at?: string | null;
+                /** @enum {string} */
+                status: "active" | "revoked";
+                token_fingerprint: string;
+            } | null;
         };
         GenericJsonPayload: components["schemas"]["JsonValue"];
         HandshakeAuth: {
@@ -12804,6 +12894,51 @@ export interface operations {
     };
     listExternalTriggers: {
         parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                fingerprint?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalTriggerListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ensureExternalTrigger: {
+        parameters: {
             query?: never;
             header?: never;
             path: {
@@ -12814,13 +12949,59 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalTriggerEnsureResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    revokeExternalTrigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ExternalTriggerRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["JsonValue"];
+                    "application/json": components["schemas"]["ExternalTriggerRevokeResponse"];
                 };
             };
             /** @description Client error JSON response. */

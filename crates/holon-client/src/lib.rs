@@ -34,6 +34,7 @@ use holon_domain::{
     ResolvedModelAvailability, RuntimeErrorContext, RuntimeErrorDomain, TaskInputResult,
     TaskOutputResult, TaskRecord, TaskStatusSnapshot, TaskStopResult, TimerContentPatch,
     TimerRecord, ToolExecutionRecord, TranscriptEntry, TurnTerminalRecord, WorkItemRecord,
+    HOLON_CALLER_AGENT_ID_HEADER,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,10 @@ pub struct LocalClient {
     http: reqwest::Client,
     remote: Option<RemoteConnection>,
     network: TuiNetworkPolicy,
+    /// Declared ambient caller agent for control requests. The declaration
+    /// narrows server-side scope to the declared agent; it is not
+    /// authentication material.
+    caller_agent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,7 +395,20 @@ impl LocalClient {
             http,
             remote: None,
             network: TUI_LOCAL_NETWORK_POLICY,
+            caller_agent_id: None,
         })
+    }
+
+    /// Declare the ambient agent caller for subsequent control requests.
+    /// The server narrows the request scope to the declared agent and
+    /// validates that agent's ExternalTrigger capability; the declaration
+    /// itself is not authentication material.
+    pub fn with_caller_agent_id(mut self, caller_agent_id: Option<String>) -> Result<Self> {
+        if let Some(caller) = caller_agent_id.as_deref() {
+            validate_header_value(HOLON_CALLER_AGENT_ID_HEADER, caller)?;
+        }
+        self.caller_agent_id = caller_agent_id;
+        Ok(self)
     }
 
     pub fn remote(
@@ -412,6 +430,7 @@ impl LocalClient {
             http,
             remote: Some(RemoteConnection { base_url, token }),
             network: TUI_REMOTE_NETWORK_POLICY,
+            caller_agent_id: None,
         })
     }
 
@@ -1428,6 +1447,9 @@ impl LocalClient {
                 builder = builder.bearer_auth(token);
             }
         }
+        if let Some(caller) = &self.caller_agent_id {
+            builder = builder.header(HOLON_CALLER_AGENT_ID_HEADER, caller);
+        }
         if let Some(body) = request.body.clone() {
             builder = builder
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1484,6 +1506,9 @@ impl LocalClient {
                     authorization_header_value(token)?
                 ));
             }
+        }
+        if let Some(caller) = &self.caller_agent_id {
+            raw.push_str(&format!("{HOLON_CALLER_AGENT_ID_HEADER}: {caller}\r\n"));
         }
         let body_len = request.body.as_ref().map(|body| body.len()).unwrap_or(0);
         raw.push_str(&format!("Content-Length: {body_len}\r\n"));

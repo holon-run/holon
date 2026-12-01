@@ -152,7 +152,9 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("get", "/control/agents/{agent_id}/delete-status", "agentDeleteStatus", "control", "Agent deletion status", "Return the identity tombstone and current or completed deletion job.", None, "AgentDeletionStatusResponse", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/deletion/resolve", "resolveAgentDeletion", "control", "Resolve stopped agent deletion", "Explicit operator resolution for a stopped deletion job. Currently supports abandoning the deletion, which returns the identity to active and reports the cleanup scope that remains. Agents have no self-service path.", Some("ResolveAgentDeletionRequest"), "AgentDeletionResolveResponse", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/reset-callback", "resetCallback", "control", "Reset external trigger callback", "Revoke the current external trigger and provision a fresh one with a new token.", None, AuthKind::Control),
-    route("get", "/control/agents/{agent_id}/external-triggers", "listExternalTriggers", "control", "List external triggers", "Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included.", None, AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/external-triggers", "listExternalTriggers", "control", "List external triggers", "Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included. The top-level callback_base_url_is_loopback flag reports whether the configured callback host is localhost, 127.0.0.1, or ::1; it does not establish that any other host is publicly reachable.", None, "ExternalTriggerListResponse", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/external-triggers/ensure", "ensureExternalTrigger", "control", "Ensure external trigger", "Idempotently return the target agent's single active default wake_hint external trigger, provisioning a new one when no active default remains. The response contains the sensitive trigger_url and uses Cache-Control: no-store. Reusing an existing verified capability records a sanitized audit event without the URL or token; concurrent requests never provision a second active default.", None, "ExternalTriggerEnsureResponse", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/external-triggers/revoke", "revokeExternalTrigger", "control", "Revoke external trigger", "Revoke the target agent's current active default external trigger, or one explicit external trigger owned by the agent. An omitted body or empty JSON object revokes the current default and returns revoked: null when no active default remains. An explicit unknown or foreign external_trigger_id returns 404. A later ensure provisions a fresh token.", Some("ExternalTriggerRevokeRequest"), "ExternalTriggerRevokeResponse", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal", "revealExternalTrigger", "control", "Reveal external trigger token", "Read the stored plain-text callback token for one active external trigger. Requires the independent static control token credential; trusted-local admission, browser sessions, and bearer session credentials are rejected. Responses use Cache-Control: no-store. Answers 404 when the target or trigger is absent, 409 trigger_not_active when revoked, and 409 token_unavailable when no stored token can be safely verified against its hash.", None, AuthKind::Control),
     route("post", "/control/agents/{agent_id}/workspace/attach", "attachWorkspace", "control", "Attach workspace", "Attach a workspace path to an agent.", Some("AttachWorkspaceRequest"), AuthKind::Control),
     route("post", "/control/agents/{agent_id}/workspace/exit", "exitWorkspace", "control", "Exit workspace", "Return an agent to its default AgentHome workspace.", Some("ExitWorkspaceRequest"), AuthKind::Control),
@@ -696,6 +698,13 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             }),
         ]);
     }
+    if spec.operation_id == "listExternalTriggers" {
+        parameters.extend([
+            json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}),
+            json!({"name": "cursor", "in": "query", "schema": {"type": "string"}}),
+            json!({"name": "fingerprint", "in": "query", "schema": {"type": "string", "pattern": "^[0-9a-f]{16}$"}}),
+        ]);
+    }
     let mut op = json!({
         "operationId": spec.operation_id,
         "tags": [spec.tag],
@@ -706,13 +715,17 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
     });
     if let Some(schema) = spec.request_schema {
         op["requestBody"] = json!({
-            "required": true,
+            "required": spec.operation_id != "revokeExternalTrigger",
             "content": {
                 "application/json": {
                     "schema": { "$ref": format!("#/components/schemas/{schema}") }
                 }
             }
         });
+    }
+    if spec.operation_id == "ensureExternalTrigger" {
+        op["responses"]["200"]["headers"]["Cache-Control"] =
+            json!({"required": true, "schema": {"type": "string", "const": "no-store"}});
     }
     match spec.auth {
         AuthKind::RemoteAccess | AuthKind::Control => {

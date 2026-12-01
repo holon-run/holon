@@ -74,8 +74,8 @@ use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 use holon::cli::{
-    AgentCommands, AgentDetailArg, AgentModelCommands, Cli, Commands, ConfigCommands,
-    ConfigCredentialCommands, ConfigModelCommands, ConfigModelProviderCommands,
+    AgentCommands, AgentDetailArg, AgentModelCommands, AgentTriggerCommands, Cli, Commands,
+    ConfigCommands, ConfigCredentialCommands, ConfigModelCommands, ConfigModelProviderCommands,
     ConfigProviderCommands, ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands,
     DebugCommands, DeletionResolveDecision, DeletionStatusFilter, EventsCommands,
     MemoryIndexCommands, ModelOperationArg, ModelsDevCommands, ServeAccess, ServeOptions,
@@ -544,6 +544,116 @@ async fn resolve_agent_id(client: &LocalClient, agent: Option<String>) -> Result
         None => Err(anyhow!(
             "no default agent configured; create an agent first"
         )),
+    }
+}
+
+/// Resolve the target agent for `agent trigger` commands. Agent caller mode
+/// fails closed: malformed ambient context errors before any request, and an
+/// explicit `--agent` other than the caller agent is rejected.
+async fn resolve_trigger_agent(
+    client: &LocalClient,
+    context: Option<AgentInvocationContext>,
+    agent: Option<String>,
+) -> Result<String> {
+    match (context, agent) {
+        (Some(context), Some(agent)) => {
+            if agent != context.caller_agent_id {
+                return Err(anyhow!(
+                    "agent_scope_denied: agent mode may only manage its own external trigger; \
+                     omit --agent to target the caller agent"
+                ));
+            }
+            Ok(agent)
+        }
+        (Some(context), None) => Ok(context.caller_agent_id),
+        (None, agent) => resolve_agent_id(client, agent).await,
+    }
+}
+
+/// Project the sanitized external trigger list response (limit=1) into a
+/// single-resource status object. Never carries token or URL material.
+fn trigger_status_json(response: &serde_json::Value) -> serde_json::Value {
+    let item = response
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| items.first());
+    let field = |name: &str| {
+        item.and_then(|item| item.get(name))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let enabled = item
+        .and_then(|item| item.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|status| status == "active");
+    serde_json::json!({
+        "enabled": enabled,
+        "status": field("status"),
+        "external_trigger_id": field("external_trigger_id"),
+        "delivery_mode": field("delivery_mode"),
+        "token_fingerprint": field("token_fingerprint"),
+        "created_at": field("created_at"),
+        "callback_base_url_is_loopback": response
+            .get("callback_base_url_is_loopback")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    })
+}
+
+async fn handle_agent_trigger(config: &AppConfig, command: AgentTriggerCommands) -> Result<()> {
+    // Fail closed on malformed or incomplete ambient caller context before
+    // any control request leaves this process.
+    let context = cli_invocation_context()?;
+    let _authority = authority_class_for_cli_context(context.clone())?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(
+        context
+            .as_ref()
+            .map(|context| context.caller_agent_id.clone()),
+    )?;
+    match command {
+        AgentTriggerCommands::Url { agent } => {
+            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let value: serde_json::Value = client
+                .post_control_json(
+                    &format!("/control/agents/{agent_id}/external-triggers/ensure"),
+                    &serde_json::json!({}),
+                )
+                .await?;
+            print_json(&value)
+        }
+        AgentTriggerCommands::Status { agent } => {
+            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let response: serde_json::Value = client
+                .get_control_json(&format!(
+                    "/control/agents/{agent_id}/external-triggers?limit=1"
+                ))
+                .await?;
+            print_json(&trigger_status_json(&response))
+        }
+        AgentTriggerCommands::Rotate { agent } => {
+            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let value: serde_json::Value = client
+                .post_control_json(
+                    &format!("/control/agents/{agent_id}/reset-callback"),
+                    &serde_json::json!({}),
+                )
+                .await?;
+            print_json(&value)
+        }
+        AgentTriggerCommands::Revoke { agent, id } => {
+            let agent_id = resolve_trigger_agent(&client, context, agent).await?;
+            let mut payload = serde_json::json!({});
+            if let Some(external_trigger_id) = id {
+                payload["external_trigger_id"] = serde_json::json!(external_trigger_id);
+            }
+            let value: serde_json::Value = client
+                .post_control_json(
+                    &format!("/control/agents/{agent_id}/external-triggers/revoke"),
+                    &payload,
+                )
+                .await?;
+            print_json(&value)
+        }
     }
 }
 
@@ -2588,6 +2698,87 @@ mod tests {
             authority_class_for_cli_context(None).unwrap(),
             AuthorityClass::OperatorInstruction
         );
+    }
+
+    #[test]
+    fn trigger_status_json_projects_sanitized_single_resource() {
+        let response = serde_json::json!({
+            "items": [
+                {
+                    "external_trigger_id": "trigger-1",
+                    "delivery_mode": "wake_hint",
+                    "status": "active",
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "revoked_at": serde_json::Value::Null,
+                    "token_fingerprint": "0123456789abcdef",
+                }
+            ],
+            "callback_base_url_is_loopback": true,
+        });
+        let status = trigger_status_json(&response);
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["status"], "active");
+        assert_eq!(status["external_trigger_id"], "trigger-1");
+        assert_eq!(status["delivery_mode"], "wake_hint");
+        assert_eq!(status["token_fingerprint"], "0123456789abcdef");
+        assert_eq!(status["callback_base_url_is_loopback"], true);
+        assert!(status.get("trigger_url").is_none());
+
+        let empty = trigger_status_json(&serde_json::json!({
+            "items": [],
+            "callback_base_url_is_loopback": false,
+        }));
+        assert_eq!(empty["enabled"], false);
+        assert!(empty["status"].is_null());
+        assert!(empty["external_trigger_id"].is_null());
+        assert!(empty["delivery_mode"].is_null());
+        assert!(empty["token_fingerprint"].is_null());
+        assert!(empty["created_at"].is_null());
+        assert_eq!(empty["callback_base_url_is_loopback"], false);
+    }
+
+    fn trigger_caller_context() -> AgentInvocationContext {
+        AgentInvocationContext {
+            caller_agent_id: "agent-a".into(),
+            source_task_id: None,
+            source_turn_id: None,
+            source_work_item_id: None,
+            source_activation_id: None,
+            inherited_authority_class: Some(AuthorityClass::RuntimeInstruction),
+        }
+    }
+
+    #[tokio::test]
+    async fn trigger_agent_scope_rejects_cross_agent_targets() -> anyhow::Result<()> {
+        let client = LocalClient::new(test_config())?;
+        let context = Some(trigger_caller_context());
+        let denied = resolve_trigger_agent(&client, context.clone(), Some("agent-b".into())).await;
+        let error = denied.unwrap_err().to_string();
+        assert!(error.contains("agent_scope_denied"), "{error}");
+        let self_default = resolve_trigger_agent(&client, context.clone(), None).await?;
+        assert_eq!(self_default, "agent-a");
+        let explicit_self = resolve_trigger_agent(&client, context, Some("agent-a".into())).await?;
+        assert_eq!(explicit_self, "agent-a");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trigger_agent_scope_requires_complete_caller_context() -> anyhow::Result<()> {
+        // A malformed ambient context (missing authority class) must fail
+        // closed before any control request leaves the process.
+        let incomplete = Some(AgentInvocationContext {
+            inherited_authority_class: None,
+            ..trigger_caller_context()
+        });
+        let error = authority_class_for_cli_context(incomplete)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(HOLON_CALLER_AUTHORITY_CLASS_ENV), "{error}");
+        assert_eq!(
+            authority_class_for_cli_context(Some(trigger_caller_context())).unwrap(),
+            AuthorityClass::RuntimeInstruction
+        );
+        Ok(())
     }
 
     #[test]
@@ -7766,14 +7957,14 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 }
             }
         }
+        Some(AgentCommands::Trigger { command }) => handle_agent_trigger(config, command).await,
         Some(AgentCommands::ResetCallback { agent }) => {
-            let agent_id = agent.unwrap_or_else(|| config.default_agent_id.clone());
-            post_control_json(
-                config,
-                &format!("/control/agents/{agent_id}/reset-callback"),
-                &serde_json::json!({}),
-            )
-            .await
+            // Keep the legacy configured target for context-free invocations.
+            let agent = match cli_invocation_context()? {
+                None => Some(agent.unwrap_or_else(|| config.default_agent_id.clone())),
+                Some(_) => agent,
+            };
+            handle_agent_trigger(config, AgentTriggerCommands::Rotate { agent }).await
         }
     }
 }

@@ -182,6 +182,30 @@ WorkItem `blocked_by`. A future `RecordExternalWait` tool may record
 `external_trigger_id`. A corresponding wait-cancellation tool would cancel the
 waiting state only; it would not revoke the ingress capability.
 
+### Default Trigger Controls
+
+`POST /api/control/agents/{agent_id}/external-triggers/ensure` returns the
+agent's single active default `wake_hint` capability. It returns an existing
+verified URL with `created: false`, or provisions a new URL with
+`created: true` when there is no active default. Concurrent requests do not
+provision multiple active defaults. The response carries
+`Cache-Control: no-store`; reuse is audited without recording the URL or token.
+
+`POST /api/control/agents/{agent_id}/external-triggers/revoke` with no body or
+an empty object revokes the current default, if any. An explicit
+`external_trigger_id` selects a record owned by the target agent; an unknown
+or foreign identifier returns `404`. Revocation does not provision a
+replacement. A subsequent ensure can provision a new capability, while
+`POST /api/control/agents/{agent_id}/reset-callback` continues to rotate it
+in one operation.
+
+`holon agent trigger url|status|rotate|revoke` exposes these controls. In
+agent caller mode, the target must be self and the runtime must allow the
+`ExternalTrigger` capability family. Invalid caller context does not fall
+back to operator mode. The caller declaration narrows a request admitted by
+standard control authentication; it is not an authentication credential or
+an isolation boundary for a process that already has operator control access.
+
 ### Read-Only Diagnostic Surfaces
 
 The control API exposes two read-only surfaces for diagnosing retained
@@ -199,6 +223,9 @@ authorization:
   match and stay pageable
 - each item carries `external_trigger_id`, `delivery_mode`, `status`,
   `created_at`, `revoked_at`, and `token_fingerprint` only
+- the top-level `callback_base_url_is_loopback` flag reports whether the
+  configured callback host is `localhost`, `127.0.0.1`, or `::1`; it does not
+  establish that any other host is publicly reachable
 
 The list never returns tokens, full token hashes, or callback URLs, and it
 never feeds `AgentSummary`.
