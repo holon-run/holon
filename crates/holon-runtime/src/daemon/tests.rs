@@ -237,6 +237,7 @@ fn effective_config_mismatch_summary_lists_actionable_differences() {
         }),
         runtime_surface: Some(actual_surface),
         last_failure: None,
+        last_failure_from_previous_run: None,
         runtime_db_protection: None,
         startup: None,
     };
