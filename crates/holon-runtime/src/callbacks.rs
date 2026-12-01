@@ -44,3 +44,62 @@ pub fn build_callback_url(
         token
     )
 }
+
+/// Whether the configured callback base URL host is loopback-only
+/// (`localhost`, `127.0.0.1`, or `::1`). The flag reports local-only
+/// configuration only; it does not establish that any other host is publicly
+/// reachable.
+pub fn callback_base_url_is_loopback(base_url: &str) -> bool {
+    let authority = base_url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base_url.trim())
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority == "::1" {
+        return true;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed
+            .split_once(']')
+            .map(|(host, _)| host)
+            .unwrap_or_default()
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                host
+            }
+            _ => authority,
+        }
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    #[test]
+    fn detects_loopback_callback_hosts_only() {
+        for base in [
+            "http://127.0.0.1:8787",
+            "http://localhost",
+            "https://localhost:443",
+            "http://[::1]:9000",
+            "http://::1",
+        ] {
+            assert!(super::callback_base_url_is_loopback(base), "{base}");
+        }
+        for base in [
+            "https://example.com",
+            "http://127.0.0.2:8787",
+            "http://localhost.example.com",
+            "http://[2001:db8::1]:8787",
+            "http://user@127.0.0.1",
+            "",
+            "not a url",
+        ] {
+            assert!(!super::callback_base_url_is_loopback(base), "{base}");
+        }
+    }
+}

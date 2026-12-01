@@ -80,6 +80,105 @@ async fn independent_audit_writer_callback_full_chain_publishes_qualified_origin
     Ok(())
 }
 
+#[tokio::test]
+async fn ensure_control_external_trigger_is_idempotent_and_audits_sanitized_reuse() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let mut rx = subscribe(runtime)?;
+    let (first, _) = runtime.ensure_control_external_trigger().await?;
+    assert_eq!(first.status, ExternalTriggerStatus::Active);
+    assert!(first.trigger_url.contains("/callbacks/wake/"));
+
+    // A second control-plane ensure reuses the same capability idempotently.
+    let (second, created_second) = runtime.ensure_control_external_trigger().await?;
+    assert!(!created_second);
+    assert_eq!(second.external_trigger_id, first.external_trigger_id);
+    assert_eq!(second.trigger_url, first.trigger_url);
+    let token = first
+        .trigger_url
+        .rsplit('/')
+        .next()
+        .context("trigger url carries a token")?
+        .to_string();
+
+    // Revoking the default and ensuring again provisions a fresh token.
+    let revoked = runtime.revoke_control_external_trigger(None).await?;
+    assert_eq!(
+        revoked.map(|record| record.status),
+        Some(ExternalTriggerStatus::Revoked)
+    );
+    let (third, created_third) = runtime.ensure_control_external_trigger().await?;
+    assert!(created_third);
+    assert_ne!(third.trigger_url, first.trigger_url);
+
+    let mut events = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(published) => events.push(published.event),
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let kinds = events
+        .iter()
+        .map(|event| event.kind.as_str())
+        .collect::<Vec<_>>();
+    assert!(kinds.iter().any(|kind| *kind == "external_trigger_created"));
+    assert!(kinds
+        .iter()
+        .any(|kind| *kind == "external_trigger_revealed"));
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| **kind == "external_trigger_revoked")
+            .count(),
+        1
+    );
+    for event in &events {
+        let serialized = event.data.to_string();
+        assert!(
+            !serialized.contains(&token),
+            "audit event {} must not carry the plain-text token: {serialized}",
+            event.kind
+        );
+        assert!(
+            !serialized.contains("trigger_url"),
+            "audit event {} must stay sanitized: {serialized}",
+            event.kind
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoke_control_external_trigger_handles_empty_and_explicit_ids() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+
+    // Explicit unknown ids surface as absent records so HTTP maps them to 404.
+    let missing = runtime
+        .revoke_control_external_trigger(Some("trigger-missing"))
+        .await?;
+    assert!(missing.is_none());
+
+    let (capability, _) = runtime.ensure_control_external_trigger().await?;
+    let by_id = runtime
+        .revoke_control_external_trigger(Some(&capability.external_trigger_id))
+        .await?;
+    assert_eq!(
+        by_id.map(|record| record.status),
+        Some(ExternalTriggerStatus::Revoked)
+    );
+
+    // After the owned revocation the default is gone; empty revoke stays null.
+    let empty = runtime.revoke_control_external_trigger(None).await?;
+    assert!(empty.is_none());
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn independent_audit_writer_timer_keeps_original_ack_and_notification_order() -> Result<()> {
     let harness = LifecycleHarness::new();

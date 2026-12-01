@@ -43,6 +43,34 @@ impl RuntimeHandle {
         &self,
         _delivery_mode: CallbackDeliveryMode,
     ) -> Result<ExternalTriggerCapability> {
+        let (capability, _) = self.ensure_default_external_ingress_with_outcome().await?;
+        Ok(capability)
+    }
+
+    /// Issue the default capability through the control plane. Unlike internal
+    /// context materialization, returning an existing URL here is audited.
+    pub async fn ensure_control_external_trigger(
+        &self,
+    ) -> Result<(ExternalTriggerCapability, bool)> {
+        let (capability, created) = self.ensure_default_external_ingress_with_outcome().await?;
+        if !created {
+            self.append_original_audit_event(AuditEvent::legacy(
+                "external_trigger_revealed",
+                serde_json::json!({
+                    "external_trigger_id": &capability.external_trigger_id,
+                    "agent_id": &capability.target_agent_id,
+                    "delivery_mode": &capability.delivery_mode,
+                    "reason": "ensure_external_trigger",
+                }),
+            ))
+            .await?;
+        }
+        Ok((capability, created))
+    }
+
+    async fn ensure_default_external_ingress_with_outcome(
+        &self,
+    ) -> Result<(ExternalTriggerCapability, bool)> {
         let _admission = self.execution_admission_lease()?;
         // Serialize capability creation and cache publication with Stop.
         let mut mutation = self.begin_mutation().await?;
@@ -83,6 +111,7 @@ impl RuntimeHandle {
                 {
                     return observed.with_command_phase(|| {
                         capability_from_record(&self.inner.callback_base_url, descriptor)
+                            .map(|capability| (capability, false))
                     });
                 }
             }
@@ -115,21 +144,22 @@ impl RuntimeHandle {
         else {
             anyhow::bail!("ensure ingress returned another original outcome");
         };
-        if !created {
-            return capability_from_record(&self.inner.callback_base_url, &descriptor);
+        if created {
+            self.append_original_audit_event(AuditEvent::legacy(
+                "external_trigger_created",
+                serde_json::json!({
+                    "external_trigger_id": &descriptor.external_trigger_id,
+                    "agent_id": &agent_id,
+                    "scope": &descriptor.scope,
+                    "delivery_mode": &descriptor.delivery_mode,
+                }),
+            ))
+            .await?;
         }
-        self.append_original_audit_event(AuditEvent::legacy(
-            "external_trigger_created",
-            serde_json::json!({
-                "external_trigger_id": &descriptor.external_trigger_id,
-                "agent_id": &agent_id,
-                "scope": &descriptor.scope,
-                "delivery_mode": &descriptor.delivery_mode,
-            }),
+        Ok((
+            capability_from_record(&self.inner.callback_base_url, &descriptor)?,
+            created,
         ))
-        .await?;
-
-        capability_from_record(&self.inner.callback_base_url, &descriptor)
     }
 
     pub async fn deliver_callback(
@@ -269,22 +299,49 @@ impl RuntimeHandle {
         &self,
         external_trigger_id: &str,
     ) -> Result<ExternalTriggerRecord> {
+        self.revoke_control_external_trigger(Some(external_trigger_id))
+            .await?
+            .context("external trigger not found")
+    }
+
+    pub async fn revoke_control_external_trigger(
+        &self,
+        external_trigger_id: Option<&str>,
+    ) -> Result<Option<ExternalTriggerRecord>> {
         let mut mutation = self.begin_mutation().await?;
         let request = mutation.scheduling_writer_request()?;
-        let observed = self
-            .inner
-            .runtime_db
-            .external_triggers()
-            .observe_existing_for_cleanup(
-                &mutation.input_evidence_scope(),
-                external_trigger_id,
+        let scope = mutation.input_evidence_scope();
+        let triggers = self.inner.runtime_db.external_triggers();
+        let observed = match external_trigger_id {
+            Some(id) => {
+                // Missing or foreign ids resolve to absent records (the HTTP
+                // control plane maps them to 404): the cleanup preparation
+                // below errors on unknown scheduling keys instead of
+                // reporting an empty observation.
+                if triggers.for_agent_and_id(&scope.agent_id, id)?.is_none() {
+                    return Ok(None);
+                }
+                triggers.observe_existing_for_cleanup(
+                    &scope,
+                    id,
+                    &request,
+                    &self.inner.input_evidence_budget,
+                )?
+            }
+            None => triggers.observe_default_for_writer(
+                &scope,
                 &request,
                 &self.inner.input_evidence_budget,
-            )?;
+                Some(mutation.committed_state()),
+            )?,
+        };
+        if observed.record().is_none() {
+            return Ok(None);
+        }
         let now = Utc::now();
         let command = PreparedExternalTriggerTransition::revoke(observed, now, None)?;
         let prepared = PreparedInputTransition::external_trigger(
-            mutation.input_evidence_scope(),
+            scope,
             crate::ids::audit_event_id(),
             now,
             command,
@@ -303,7 +360,7 @@ impl RuntimeHandle {
             anyhow::bail!("revoke ingress returned another original outcome");
         };
         if !changed {
-            return Ok(revoked);
+            return Ok(Some(revoked));
         }
         self.append_original_audit_event(AuditEvent::legacy(
             "external_trigger_revoked",
@@ -314,7 +371,7 @@ impl RuntimeHandle {
             }),
         ))
         .await?;
-        Ok(revoked)
+        Ok(Some(revoked))
     }
 
     /// Atomically revoke the current default external trigger for the agent and
@@ -398,12 +455,19 @@ fn capability_from_record(
     callback_base_url: &str,
     descriptor: &ExternalTriggerRecord,
 ) -> Result<ExternalTriggerCapability> {
-    let token = descriptor.token.as_deref().ok_or_else(|| {
-        anyhow!(
-            "external trigger {} has no token",
-            descriptor.external_trigger_id
-        )
-    })?;
+    let token = descriptor
+        .token
+        .as_deref()
+        .filter(|token| {
+            !token.is_empty()
+                && crate::callbacks::callback_token_hash_matches(token, &descriptor.token_hash)
+        })
+        .with_context(|| {
+            format!(
+                "external trigger {} has no safely readable token",
+                descriptor.external_trigger_id
+            )
+        })?;
     let trigger_url = build_callback_url(callback_base_url, &descriptor.delivery_mode, token);
     Ok(ExternalTriggerCapability {
         external_trigger_id: descriptor.external_trigger_id.clone(),

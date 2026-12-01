@@ -5952,3 +5952,242 @@ pub async fn external_trigger_reveal_rejects_revoked_unknown_and_cross_agent_tar
     server.abort();
     Ok(())
 }
+
+pub async fn external_trigger_ensure_revoke_and_loopback_flag_cover_idempotency() -> Result<()> {
+    let config = TestConfigBuilder::new()
+        .with_control_token("secret")
+        .build_retained();
+    let (_host, base, server) = spawn_server_with_config(config).await?;
+    let client = reqwest::Client::new();
+    let ensure_path = format!("{base}/api/control/agents/default/external-triggers/ensure");
+    let list_path = format!("{base}/api/control/agents/default/external-triggers");
+    let revoke_path = format!("{base}/api/control/agents/default/external-triggers/revoke");
+
+    // The plain-text URL is returned exactly once and never cached.
+    let first = client
+        .post(&ensure_path)
+        .bearer_auth("secret")
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        first
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let first_body: serde_json::Value = first.json().await?;
+    assert_eq!(first_body["ok"], true);
+    assert_eq!(first_body["agent_id"], "default");
+    assert_eq!(first_body["status"], "active");
+    assert_eq!(first_body["delivery_mode"], "wake_hint");
+    assert!(first_body["created"].is_boolean());
+    let trigger_url = first_body["trigger_url"].as_str().unwrap().to_string();
+    assert!(trigger_url.contains("/api/callbacks/wake/"));
+
+    // A repeated ensure reuses the same capability idempotently.
+    let second = client
+        .post(&ensure_path)
+        .bearer_auth("secret")
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(second.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        second
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let second_body: serde_json::Value = second.json().await?;
+    assert_eq!(second_body["created"], false);
+    assert_eq!(second_body["trigger_url"], trigger_url.as_str());
+    assert_eq!(
+        second_body["external_trigger_id"],
+        first_body["external_trigger_id"]
+    );
+
+    // The sanitized read surface never carries the URL, token, or full hash.
+    let list = client.get(&list_path).bearer_auth("secret").send().await?;
+    assert_eq!(list.status(), reqwest::StatusCode::OK);
+    let list_body: serde_json::Value = list.json().await?;
+    assert_eq!(list_body["callback_base_url_is_loopback"], true);
+    let items = list_body["items"].as_array().unwrap().clone();
+    assert!(!items.is_empty());
+    let serialized = list_body.to_string();
+    assert!(!serialized.contains("trigger_url"), "{serialized}");
+    assert!(!serialized.contains(&trigger_url), "{serialized}");
+    assert!(!serialized.contains("token_hash"), "{serialized}");
+
+    // Empty-body revoke deactivates the current default and stays idempotent.
+    let revoked = client
+        .post(&revoke_path)
+        .bearer_auth("secret")
+        .send()
+        .await?;
+    assert_eq!(revoked.status(), reqwest::StatusCode::OK);
+    let revoked_body: serde_json::Value = revoked.json().await?;
+    assert_eq!(
+        revoked_body["revoked"]["external_trigger_id"],
+        first_body["external_trigger_id"]
+    );
+    assert_eq!(revoked_body["revoked"]["status"], "revoked");
+
+    let revoked_again = client
+        .post(&revoke_path)
+        .bearer_auth("secret")
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(revoked_again.status(), reqwest::StatusCode::OK);
+    let revoked_again_body: serde_json::Value = revoked_again.json().await?;
+    assert!(revoked_again_body["revoked"].is_null());
+
+    // An explicit unknown or foreign id answers 404, not a silent null.
+    let missing = client
+        .post(&revoke_path)
+        .bearer_auth("secret")
+        .json(&serde_json::json!({"external_trigger_id": "trigger-does-not-exist"}))
+        .send()
+        .await?;
+    let missing_status = missing.status();
+    let missing_body: serde_json::Value = missing.json().await?;
+    assert_eq!(
+        missing_status,
+        reqwest::StatusCode::NOT_FOUND,
+        "explicit unknown id must 404, body: {missing_body}"
+    );
+
+    // A later ensure provisions a fresh capability with a new token.
+    let third = client
+        .post(&ensure_path)
+        .bearer_auth("secret")
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(third.status(), reqwest::StatusCode::OK);
+    let third_body: serde_json::Value = third.json().await?;
+    assert_eq!(third_body["created"], true);
+    assert_ne!(
+        third_body["trigger_url"].as_str(),
+        Some(trigger_url.as_str())
+    );
+
+    server.abort();
+    Ok(())
+}
+
+pub async fn external_trigger_agent_caller_scope_and_capability_fail_closed() -> Result<()> {
+    use holon::types::{
+        AgentCapabilityFamily, AgentCapabilityPolicyRecord, AgentCapabilityPolicyRule,
+        AgentPolicyEffect,
+    };
+
+    let config = TestConfigBuilder::new()
+        .with_control_token("secret")
+        .build_retained();
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    let client = reqwest::Client::new();
+    let ensure_path = format!("{base}/api/control/agents/default/external-triggers/ensure");
+    let list_path = format!("{base}/api/control/agents/default/external-triggers");
+
+    let unauthenticated = client
+        .post(&ensure_path)
+        .header("x-holon-caller-agent-id", "default")
+        .send()
+        .await?;
+    assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // A declared caller may manage only its own agent.
+    let foreign = client
+        .post(&ensure_path)
+        .bearer_auth("secret")
+        .header("x-holon-caller-agent-id", "other-agent")
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(foreign.status(), reqwest::StatusCode::FORBIDDEN);
+    let foreign_body: serde_json::Value = foreign.json().await?;
+    assert_eq!(foreign_body["code"], "agent_scope_denied");
+
+    let foreign_list = client
+        .get(&list_path)
+        .bearer_auth("secret")
+        .header("x-holon-caller-agent-id", "other-agent")
+        .send()
+        .await?;
+    assert_eq!(foreign_list.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // An empty declaration fails closed instead of falling back to operator.
+    let empty = client
+        .post(&ensure_path)
+        .bearer_auth("secret")
+        .header("x-holon-caller-agent-id", "")
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(empty.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let repeated = client
+        .post(&ensure_path)
+        .bearer_auth("secret")
+        .header("x-holon-caller-agent-id", "default")
+        .header("x-holon-caller-agent-id", "other-agent")
+        .send()
+        .await?;
+    assert_eq!(repeated.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // A caller whose policy denies the ExternalTrigger family is rejected.
+    let policy = |revision: u64, effect: AgentPolicyEffect| AgentCapabilityPolicyRecord {
+        agent_id: "default".into(),
+        revision,
+        rules: vec![AgentCapabilityPolicyRule {
+            family: AgentCapabilityFamily::ExternalTrigger,
+            effect,
+        }],
+        created_at: "2026-12-01T00:00:00Z".parse().unwrap(),
+    };
+    host.runtime_db()
+        .agent_canonical_relations()
+        .upsert_capability_policy(&policy(1, AgentPolicyEffect::Deny))?;
+    let denied = client
+        .post(&ensure_path)
+        .bearer_auth("secret")
+        .header("x-holon-caller-agent-id", "default")
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied_body: serde_json::Value = denied.json().await?;
+    assert_eq!(denied_body["code"], "capability_denied");
+    assert_eq!(denied_body["caller_agent_id"], "default");
+
+    // A policy-permitted agent caller manages its own trigger end to end.
+    host.runtime_db()
+        .agent_canonical_relations()
+        .upsert_capability_policy(&policy(2, AgentPolicyEffect::Allow))?;
+    let allowed = client
+        .post(&ensure_path)
+        .bearer_auth("secret")
+        .header("x-holon-caller-agent-id", "default")
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        allowed
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let allowed_body: serde_json::Value = allowed.json().await?;
+    assert_eq!(allowed_body["ok"], true);
+    assert!(allowed_body["trigger_url"].is_string());
+
+    server.abort();
+    Ok(())
+}

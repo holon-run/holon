@@ -690,6 +690,14 @@ pub fn router(state: AppState) -> Router {
             get(control::list_external_triggers),
         )
         .route(
+            "/control/agents/{agent_id}/external-triggers/ensure",
+            post(control::ensure_external_trigger),
+        )
+        .route(
+            "/control/agents/{agent_id}/external-triggers/revoke",
+            post(control::revoke_external_trigger),
+        )
+        .route(
             "/control/agents/{agent_id}/external-triggers/{external_trigger_id}/reveal",
             post(control::reveal_external_trigger),
         )

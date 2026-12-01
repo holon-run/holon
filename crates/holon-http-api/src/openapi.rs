@@ -6,13 +6,15 @@ use crate::http::{
     ConversationLocateResponse, ConversationReadQuery, ConversationShadowQuery,
     ConversationStreamMessage, ConversationSummaryResponse, CreateContentReportRequest,
     CreateContentReportResponse, CreateTimerRequest, CurrentUserResponse, DeleteAgentRequest,
-    DesktopCapabilities, EnqueueResponse, HandshakeResponse, MarkBriefReadRequest,
-    MemoryGetRequest, ModelConfigMigrationRequest, NativeSessionResponse, PairingIssueResponse,
-    PairingRedeemRequest, PickWorkItemRequest, PickWorkItemResponse, ResolveAgentDeletionRequest,
-    ResolveFileReferencesRequest, ResolveFileReferencesResponse, RevealFileRequest,
-    RuntimeConfigReadResponse, RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse,
-    RuntimeDecisionTestRequest, RuntimeDecisionTestResponse, SearchRequest, SearchResponse,
-    SessionExchangeRequest, SessionResponse, TailscaleServeStatus, UpdateWorkItemRequest,
+    DesktopCapabilities, EnqueueResponse, ExternalTriggerEnsureResponse,
+    ExternalTriggerListResponse, ExternalTriggerRevokeRequest, ExternalTriggerRevokeResponse,
+    HandshakeResponse, MarkBriefReadRequest, MemoryGetRequest, ModelConfigMigrationRequest,
+    NativeSessionResponse, PairingIssueResponse, PairingRedeemRequest, PickWorkItemRequest,
+    PickWorkItemResponse, ResolveAgentDeletionRequest, ResolveFileReferencesRequest,
+    ResolveFileReferencesResponse, RevealFileRequest, RuntimeConfigReadResponse,
+    RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse, RuntimeDecisionTestRequest,
+    RuntimeDecisionTestResponse, SearchRequest, SearchResponse, SessionExchangeRequest,
+    SessionResponse, TailscaleServeStatus, UpdateWorkItemRequest,
     CONVERSATION_SHADOW_DEFAULT_LIMIT,
 };
 use holon_server::openapi::{
@@ -381,6 +383,22 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "ResolveAgentDeletionRequest".into(),
         component_schema::<ResolveAgentDeletionRequest>(),
+    );
+    schemas.insert(
+        "ExternalTriggerListResponse".into(),
+        component_schema::<ExternalTriggerListResponse>(),
+    );
+    schemas.insert(
+        "ExternalTriggerEnsureResponse".into(),
+        component_schema::<ExternalTriggerEnsureResponse>(),
+    );
+    schemas.insert(
+        "ExternalTriggerRevokeRequest".into(),
+        component_schema::<ExternalTriggerRevokeRequest>(),
+    );
+    schemas.insert(
+        "ExternalTriggerRevokeResponse".into(),
+        component_schema::<ExternalTriggerRevokeResponse>(),
     );
     schemas.insert(
         "AgentDeletionResolveResponse".into(),

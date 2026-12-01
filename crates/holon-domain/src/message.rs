@@ -125,6 +125,12 @@ pub const HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV: &str = "HOLON_CALLER_SOURCE_WORK
 pub const HOLON_CALLER_SOURCE_ACTIVATION_ID_ENV: &str = "HOLON_CALLER_SOURCE_ACTIVATION_ID";
 pub const HOLON_CALLER_AUTHORITY_CLASS_ENV: &str = "HOLON_CALLER_AUTHORITY_CLASS";
 
+/// HTTP header an agent-subprocess CLI uses to declare its ambient caller
+/// agent on control requests. The declaration narrows server-side scope to
+/// the declared agent and is validated against that agent's capability
+/// policy; it is not authentication material.
+pub const HOLON_CALLER_AGENT_ID_HEADER: &str = "x-holon-caller-agent-id";
+
 /// Declaration-based provenance supplied to a CLI launched by an agent.
 ///
 /// These values describe the caller and its source activation, but are not

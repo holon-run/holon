@@ -13329,6 +13329,190 @@
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
         "type": "object"
       },
+      "ExternalTriggerEnsureResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "delivery_mode": {
+            "enum": [
+              "enqueue_message",
+              "wake_hint"
+            ],
+            "type": "string"
+          },
+          "external_trigger_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "revoked"
+            ],
+            "type": "string"
+          },
+          "trigger_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "external_trigger_id",
+          "trigger_url",
+          "delivery_mode",
+          "status",
+          "created"
+        ],
+        "title": "ExternalTriggerEnsureResponse",
+        "type": "object"
+      },
+      "ExternalTriggerListResponse": {
+        "properties": {
+          "callback_base_url_is_loopback": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "created_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "delivery_mode": {
+                  "enum": [
+                    "enqueue_message",
+                    "wake_hint"
+                  ],
+                  "type": "string"
+                },
+                "external_trigger_id": {
+                  "type": "string"
+                },
+                "revoked_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "enum": [
+                    "active",
+                    "revoked"
+                  ],
+                  "type": "string"
+                },
+                "token_fingerprint": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "external_trigger_id",
+                "delivery_mode",
+                "status",
+                "created_at",
+                "token_fingerprint"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "callback_base_url_is_loopback"
+        ],
+        "title": "ExternalTriggerListResponse",
+        "type": "object"
+      },
+      "ExternalTriggerRevokeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "external_trigger_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ExternalTriggerRevokeRequest",
+        "type": "object"
+      },
+      "ExternalTriggerRevokeResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "revoked": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "delivery_mode": {
+                "enum": [
+                  "enqueue_message",
+                  "wake_hint"
+                ],
+                "type": "string"
+              },
+              "external_trigger_id": {
+                "type": "string"
+              },
+              "revoked_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "enum": [
+                  "active",
+                  "revoked"
+                ],
+                "type": "string"
+              },
+              "token_fingerprint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "external_trigger_id",
+              "delivery_mode",
+              "status",
+              "created_at",
+              "token_fingerprint"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id"
+        ],
+        "title": "ExternalTriggerRevokeResponse",
+        "type": "object"
+      },
       "GenericJsonPayload": {
         "$ref": "#/components/schemas/JsonValue"
       },
@@ -28227,7 +28411,7 @@
     },
     "/api/control/agents/{agent_id}/external-triggers": {
       "get": {
-        "description": "Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included.",
+        "description": "Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included. The top-level callback_base_url_is_loopback flag reports whether the configured callback host is localhost, 127.0.0.1, or ::1; it does not establish that any other host is publicly reachable.",
         "operationId": "listExternalTriggers",
         "parameters": [
           {
@@ -28238,6 +28422,31 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "fingerprint",
+            "schema": {
+              "pattern": "^[0-9a-f]{16}$",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -28245,11 +28454,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/JsonValue"
+                  "$ref": "#/components/schemas/ExternalTriggerListResponse"
                 }
               }
             },
-            "description": "Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized."
+            "description": "Successful JSON response using a stable DTO schema."
           },
           "4XX": {
             "content": {
@@ -28278,6 +28487,141 @@
           }
         ],
         "summary": "List external triggers",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/external-triggers/ensure": {
+      "post": {
+        "description": "Idempotently return the target agent's single active default wake_hint external trigger, provisioning a new one when no active default remains. The response contains the sensitive trigger_url and uses Cache-Control: no-store. Reusing an existing verified capability records a sanitized audit event without the URL or token; concurrent requests never provision a second active default.",
+        "operationId": "ensureExternalTrigger",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalTriggerEnsureResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Ensure external trigger",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/external-triggers/revoke": {
+      "post": {
+        "description": "Revoke the target agent's current active default external trigger, or one explicit external trigger owned by the agent. An omitted body or empty JSON object revokes the current default and returns revoked: null when no active default remains. An explicit unknown or foreign external_trigger_id returns 404. A later ensure provisions a fresh token.",
+        "operationId": "revokeExternalTrigger",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalTriggerRevokeRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalTriggerRevokeResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Revoke external trigger",
         "tags": [
           "control"
         ]

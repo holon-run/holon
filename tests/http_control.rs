@@ -83,6 +83,8 @@ http_async_tests!(
     external_trigger_list_returns_retained_records_fingerprints_and_pagination,
     external_trigger_reveal_requires_independent_control_token,
     external_trigger_reveal_rejects_revoked_unknown_and_cross_agent_targets,
+    external_trigger_ensure_revoke_and_loopback_flag_cover_idempotency,
+    external_trigger_agent_caller_scope_and_capability_fail_closed,
 );
 
 #[cfg(unix)]
