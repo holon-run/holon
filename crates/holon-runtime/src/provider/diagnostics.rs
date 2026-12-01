@@ -1408,4 +1408,103 @@ mod tests {
             .expect("security warning");
         assert!(warning.contains("remote, cleartext HTTP, and unauthenticated"));
     }
+
+    /// Regression for #4788: the `opencode-go:messages` view lost its
+    /// discovered models because the catalog treated the `StaticOnly`
+    /// sub-endpoint as a discovery blocker. Discovery is a route-provider
+    /// level property, so the messages view keeps the listing entries the
+    /// main `opencode-go` entry discovered.
+    #[test]
+    fn opencode_go_messages_view_serves_route_provider_discovered_models() {
+        let mut fixture = test_config(Some("openai-key"));
+        let opencode = ProviderId::parse("opencode-go").unwrap();
+        let sub_endpoint = ProviderId::parse("opencode-go-messages").unwrap();
+        let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
+        for provider in [&opencode, &sub_endpoint] {
+            fixture
+                .config
+                .providers
+                .insert(provider.clone(), built_ins.get(provider).unwrap().clone());
+        }
+        // A route reference to the main entry opts the route provider into
+        // automatic discovery.
+        fixture.config.default_model =
+            ModelRouteRef::parse_compatible("opencode-go@default/qwen4-max").unwrap();
+
+        let messages_endpoint =
+            holon_provider::config::ProviderEndpointId::parse("messages").unwrap();
+        let models = [
+            ("qwen4-max", 1_000_000usize, 262_144u32),
+            ("claude-haiku-5-5", 1_000_000, 128_000),
+            ("kimi-k3.1-pro", 262_144, 65_536),
+            ("gpt-6.2-sol", 400_000, 128_000),
+            ("glm-5.3", 200_000, 65_536),
+            ("glm-5.3-air", 128_000, 32_768),
+        ]
+        .into_iter()
+        .map(|(id, context, output)| BuiltInModelMetadata {
+            model_ref: ModelRef::new(opencode.clone(), id.to_string()),
+            display_name: id.to_string(),
+            description: "Remote discovered OpenCode Go model.".into(),
+            context_window_tokens: Some(context),
+            effective_context_window_percent: 95,
+            auto_compact_token_limit: None,
+            default_max_output_tokens: None,
+            max_output_tokens_upper_limit: Some(output),
+            default_verbosity: None,
+            tool_output_truncation_estimated_tokens: None,
+            capabilities: Default::default(),
+            reasoning_effort_options: Vec::new(),
+            source: ModelMetadataSource::RemoteDiscovered,
+            endpoint: Some(messages_endpoint.clone()),
+        })
+        .collect();
+        fixture.config.model_discovery_cache.providers.insert(
+            holon_provider::model_discovery::ModelDiscoveryCacheKey::new(
+                opencode.clone(),
+                holon_provider::config::ProviderEndpointId::default_endpoint(),
+            ),
+            ProviderModelDiscoveryCache {
+                provider: opencode.clone(),
+                fetched_at: chrono::Utc::now(),
+                source_url: Some("https://opencode.ai/inference/go/v1/models".into()),
+                response_hash: Some("sha256:test".into()),
+                models,
+            },
+        );
+
+        let messages = resolved_provider_models(&fixture.config, "opencode-go:messages");
+        let remote = messages
+            .iter()
+            .filter(|entry| entry.metadata_source == "remote_discovered")
+            .count();
+        assert!(
+            remote >= 6,
+            "the messages view keeps its route-provider discovered models, found {remote}"
+        );
+        let qwen = messages
+            .iter()
+            .find(|entry| entry.id == "qwen4-max")
+            .expect("qwen4-max visible on the messages view");
+        assert_eq!(qwen.endpoint, "messages");
+        assert_eq!(qwen.metadata_source, "remote_discovered");
+        assert_eq!(qwen.policy.context_window_tokens, Some(1_000_000));
+        assert_eq!(qwen.policy.max_output_tokens_upper_limit, Some(262_144));
+        let haiku = messages
+            .iter()
+            .find(|entry| entry.id == "claude-haiku-5-5")
+            .expect("claude-haiku-5-5 visible on the messages view");
+        assert_eq!(haiku.policy.context_window_tokens, Some(1_000_000));
+        assert_eq!(haiku.policy.max_output_tokens_upper_limit, Some(128_000));
+
+        let providers = resolved_model_providers(&fixture.config);
+        let messages_provider = providers
+            .iter()
+            .find(|entry| entry.id == "opencode-go:messages")
+            .expect("opencode-go:messages provider group");
+        assert!(
+            messages_provider.discovered_model_count > 0,
+            "the messages provider group reports discovered models"
+        );
+    }
 }
