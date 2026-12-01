@@ -55,10 +55,17 @@ pub(super) enum SessionPath {
     LoadFailed,
 }
 
-#[derive(Default)]
-pub(in crate::runtime) struct Observation {
+pub(crate) struct Observation {
     peers: Vec<ObservedPeer>,
     second_turn_session_paths: Option<Vec<SessionPath>>,
+    marker: String,
+    second_prompt_excludes_marker: Option<bool>,
+}
+
+fn observe(runtime: &RuntimeHandle, f: impl FnOnce(&mut Observation)) {
+    if let Some(bridge) = &runtime.inner.host_bridge {
+        bridge.observe_acp(f);
+    }
 }
 
 pub(super) fn observe_spawn(
@@ -66,35 +73,30 @@ pub(super) fn observe_spawn(
     process: &Arc<tokio::sync::Mutex<Box<dyn RunningProcess>>>,
     group: Option<&Arc<dyn RegisteredProcessGroupProbe>>,
 ) {
-    if let Some(observation) = runtime.inner.acp_smoke.lock().unwrap().as_mut() {
+    observe(runtime, |observation| {
         observation.peers.push(ObservedPeer {
             process: Arc::clone(process),
             group: group.cloned(),
             handshake: None,
             resumed: false,
         });
-    }
+    });
 }
 
 pub(super) fn observe_initialize(runtime: &RuntimeHandle, handshake: &holon_acp::Handshake) {
-    if let Some(peer) = runtime
-        .inner
-        .acp_smoke
-        .lock()
-        .unwrap()
-        .as_mut()
-        .and_then(|observation| observation.peers.last_mut())
-    {
-        peer.handshake = Some(ObservedHandshake {
-            protocol: handshake.protocol_version,
-            session_resume: handshake.supports_resume(),
-            load_session: handshake.supports_load(),
-        });
-    }
+    observe(runtime, |observation| {
+        if let Some(peer) = observation.peers.last_mut() {
+            peer.handshake = Some(ObservedHandshake {
+                protocol: handshake.protocol_version,
+                session_resume: handshake.supports_resume(),
+                load_session: handshake.supports_load(),
+            });
+        }
+    });
 }
 
 pub(super) fn observe_session_path(runtime: &RuntimeHandle, path: SessionPath) {
-    if let Some(observation) = runtime.inner.acp_smoke.lock().unwrap().as_mut() {
+    observe(runtime, |observation| {
         if matches!(path, SessionPath::ResumeSucceeded) {
             if let Some(peer) = observation.peers.last_mut() {
                 peer.resumed = true;
@@ -103,12 +105,21 @@ pub(super) fn observe_session_path(runtime: &RuntimeHandle, path: SessionPath) {
         if let Some(paths) = observation.second_turn_session_paths.as_mut() {
             paths.push(path);
         }
-    }
+    });
 }
 
-fn peers(runtime: &RuntimeHandle) -> Vec<ObservedPeer> {
-    runtime
-        .inner
+pub(super) fn observe_prompt(runtime: &RuntimeHandle, prompt: &str) {
+    observe(runtime, |observation| {
+        if observation.second_turn_session_paths.is_some() {
+            let excludes_marker = !prompt.contains(&observation.marker);
+            observation.second_prompt_excludes_marker =
+                Some(observation.second_prompt_excludes_marker.unwrap_or(true) && excludes_marker);
+        }
+    });
+}
+
+fn peers(host: &RuntimeHost) -> Vec<ObservedPeer> {
+    host.inner
         .acp_smoke
         .lock()
         .unwrap()
@@ -145,6 +156,7 @@ struct Evidence {
     changed_files: Option<Vec<String>>,
     old_peer_exited: Option<bool>,
     resume_ok: Option<bool>,
+    second_prompt_excludes_marker: Option<bool>,
     context_match: Option<bool>,
     cleanup_ok: Option<bool>,
 }
@@ -193,9 +205,9 @@ async fn two_turns(
     host: &RuntimeHost,
     runtime: &RuntimeHandle,
     workspace: &Path,
+    marker: &str,
     evidence: &mut Evidence,
 ) -> Check {
-    let marker = format!("ACPSMOKE-{}", uuid::Uuid::new_v4().simple());
     let request = |text| RunOnceRequest {
         text,
         authority_class: AuthorityClass::OperatorInstruction,
@@ -228,7 +240,7 @@ async fn two_turns(
     let disk_match =
         std::fs::read(workspace.join(FILE)).is_ok_and(|bytes| bytes == CONTENT.as_bytes());
     evidence.disk_match = Some(disk_match);
-    let first_peers = peers(runtime);
+    let first_peers = peers(host);
     let [old] = first_peers.as_slice() else {
         return Err(("FAIL", "first turn did not spawn exactly one peer"));
     };
@@ -245,8 +257,7 @@ async fn two_turns(
     }
 
     evidence.stage = "second_turn";
-    runtime
-        .inner
+    host.inner
         .acp_smoke
         .lock()
         .unwrap()
@@ -259,14 +270,22 @@ async fn two_turns(
     )
     .await
     .map_err(|_| ("FAIL", "run_once failed"))?;
-    let observed = peers(runtime);
+    let observed = peers(host);
     let resumed = matches!(observed.as_slice(), [_, new] if initialized(new) && new.resumed);
     evidence.resume_ok = Some(resumed);
     check_turn(&second)?;
     evidence.stage = "resume_assertions";
     let context_matches = second.final_text.trim() == marker;
     evidence.context_match = Some(context_matches);
-    if !resumed || !context_matches {
+    let prompt_excludes_marker = host
+        .inner
+        .acp_smoke
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .second_prompt_excludes_marker;
+    if !resumed || !context_matches || prompt_excludes_marker != Some(true) {
         return Err((
             "FAIL",
             "new peer did not prove both session/resume and context continuity",
@@ -372,8 +391,14 @@ async fn real_agy_acp_smoke() {
             })
             .await
             .map_err(|_| setup_error)?;
-        *runtime.inner.acp_smoke.lock().unwrap() = Some(Observation::default());
-        two_turns(host, runtime, workspace_path, &mut evidence).await
+        let marker = format!("ACPSMOKE-{}", uuid::Uuid::new_v4().simple());
+        *host.inner.acp_smoke.lock().unwrap() = Some(Observation {
+            marker: marker.clone(),
+            peers: Vec::new(),
+            second_turn_session_paths: None,
+            second_prompt_excludes_marker: None,
+        });
+        two_turns(host, runtime, workspace_path, &marker, &mut evidence).await
     })
     .await
     .unwrap_or(Err((
@@ -383,7 +408,7 @@ async fn real_agy_acp_smoke() {
 
     // Shutdown first to stop turn execution. Still attempt to reap every observed
     // process if shutdown fails or times out.
-    let host_stopped = if let Some(host) = host {
+    let host_stopped = if let Some(host) = &host {
         matches!(
             timeout_at(deadline - Duration::from_secs(12), host.shutdown()).await,
             Ok(Ok(()))
@@ -391,16 +416,21 @@ async fn real_agy_acp_smoke() {
     } else {
         true
     };
-    let observed = runtime
+    let observed = host
         .as_ref()
-        .and_then(|runtime| runtime.inner.acp_smoke.lock().unwrap().take())
-        .unwrap_or_default();
-    evidence.handshakes = observed.peers.iter().map(|peer| peer.handshake).collect();
-    evidence.second_turn_session_paths = observed.second_turn_session_paths;
+        .and_then(|host| host.inner.acp_smoke.lock().unwrap().take());
+    let observed_peers = if let Some(observed) = observed {
+        evidence.handshakes = observed.peers.iter().map(|peer| peer.handshake).collect();
+        evidence.second_turn_session_paths = observed.second_turn_session_paths;
+        evidence.second_prompt_excludes_marker = observed.second_prompt_excludes_marker;
+        observed.peers
+    } else {
+        Vec::new()
+    };
     let processes_stopped = matches!(
         timeout_at(deadline, async {
             let mut stopped = true;
-            for peer in &observed.peers {
+            for peer in &observed_peers {
                 if !exited(peer).await {
                     reap_process(&peer.process, peer.group.as_ref()).await;
                 }
@@ -412,6 +442,7 @@ async fn real_agy_acp_smoke() {
         Ok(true)
     );
     drop(runtime);
+    drop(host);
     let workspace_removed = workspace.is_none_or(|directory| directory.close().is_ok());
     let home_removed = home.is_none_or(|directory| directory.close().is_ok());
     let cleanup_ok = host_stopped && processes_stopped && workspace_removed && home_removed;

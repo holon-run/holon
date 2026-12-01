@@ -498,6 +498,10 @@ pub(crate) struct HostInner {
     skills_registry: Arc<RwLock<SkillsRegistry>>,
     context_resources: Arc<context_resources::ContextResources>,
     static_provider: Mutex<Option<Arc<dyn AgentProvider>>>,
+    // The smoke probe spans multiple turns even when the host reclaims and
+    // replaces the agent's runtime between them.
+    #[cfg(all(test, holon_lib_test_shard = "a"))]
+    pub(crate) acp_smoke: Mutex<Option<crate::runtime::AcpSmokeObservation>>,
     #[cfg(test)]
     spawn_child_error: Mutex<Option<anyhow::Error>>,
     #[cfg(test)]
@@ -1464,6 +1468,8 @@ impl RuntimeHost {
                 skills_registry: Arc::new(RwLock::new(SkillsRegistry::new())),
                 context_resources: Arc::new(context_resources::ContextResources::new()?),
                 static_provider: Mutex::new(static_provider),
+                #[cfg(all(test, holon_lib_test_shard = "a"))]
+                acp_smoke: Mutex::new(None),
                 #[cfg(test)]
                 spawn_child_error: Mutex::new(None),
                 #[cfg(test)]
@@ -12620,6 +12626,18 @@ fn build_agent_tree_node(
 }
 
 impl RuntimeHostBridge {
+    #[cfg(all(test, holon_lib_test_shard = "a"))]
+    pub(crate) fn observe_acp(
+        &self,
+        observe: impl FnOnce(&mut crate::runtime::AcpSmokeObservation),
+    ) {
+        if let Some(host) = self.inner.upgrade() {
+            if let Some(probe) = host.acp_smoke.lock().unwrap().as_mut() {
+                observe(probe);
+            }
+        }
+    }
+
     pub(crate) fn input_evidence_budget(
         &self,
     ) -> Result<crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger> {
