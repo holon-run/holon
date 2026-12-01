@@ -20,9 +20,10 @@ mod tests {
         let catalog = BuiltInModelCatalog::new();
         let provider = ProviderId::parse("opencode-go").unwrap();
         for (id, native_endpoint, api, base_url, context, output, efforts) in [
+            // Native members: the listing confirms exactly one chat protocol.
             (
                 "kimi-k3.1-pro",
-                "default",
+                Some("default"),
                 "chat-completions",
                 "https://opencode.ai/inference/go/openai/v1",
                 1_048_576,
@@ -31,7 +32,7 @@ mod tests {
             ),
             (
                 "minimax-m3",
-                "messages",
+                Some("messages"),
                 "messages",
                 "https://opencode.ai/inference/go/anthropic/v1",
                 1_000_000,
@@ -40,7 +41,9 @@ mod tests {
             ),
             (
                 "grok-4.7",
-                "responses",
+                // No `opencode-go@responses` endpoint is registered, so the
+                // Responses protocol is never confirmed native (#4789).
+                None,
                 "responses",
                 "https://opencode.ai/inference/go/openai/v1",
                 500_000,
@@ -49,7 +52,10 @@ mod tests {
             ),
             (
                 "muse-spark-1.2-contributor",
-                "responses",
+                // Same as grok-4.7: a responses-only member stays in the
+                // listing without native limits until a responses endpoint
+                // is registered.
+                None,
                 "responses",
                 "https://opencode.ai/inference/go/openai/v1",
                 1_048_576,
@@ -70,6 +76,9 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
+            let decoded_endpoint = decoded.endpoint.clone();
+            let decoded_context = decoded.context_window_tokens;
+            let decoded_output = decoded.max_output_tokens_upper_limit;
             let model_ref = decoded.model_ref.clone();
             let discovered =
                 holon_model_catalog::discovered_by_route([(model_ref.clone(), decoded)]);
@@ -82,7 +91,15 @@ mod tests {
                 &ContextConfig::default(),
                 8192,
             );
-            assert_eq!(preferred.context_window_tokens, Some(context), "{id}");
+            if native_endpoint.is_some() {
+                assert_eq!(preferred.context_window_tokens, Some(context), "{id}");
+            } else {
+                // Membership persists, but native limits stay withheld.
+                assert_eq!(decoded_endpoint, None, "{id}");
+                assert_eq!(decoded_context, None, "{id}");
+                assert_eq!(decoded_output, None, "{id}");
+                assert_eq!(preferred.context_window_tokens, None, "{id}");
+            }
             assert_eq!(
                 preferred.source,
                 ModelMetadataSource::RemoteDiscovered,
@@ -104,7 +121,7 @@ mod tests {
                         )
                     };
                 let policy = resolve(&HashMap::new(), &discovered);
-                if endpoint == native_endpoint {
+                if Some(endpoint) == native_endpoint {
                     assert_eq!(policy.context_window_tokens, Some(context), "{route:?}");
                     assert_eq!(
                         policy.max_output_tokens_upper_limit,
@@ -117,11 +134,20 @@ mod tests {
                         "{route:?}"
                     );
                 } else {
+                    // No endpoint resolves native limits for a
+                    // responses-only member: translated shell policies govern
+                    // with or without discovery.
+                    assert_eq!(policy.context_window_tokens, None, "{route:?}");
+                    assert_eq!(policy.max_output_tokens_upper_limit, None, "{route:?}");
                     let without_discovery = resolve(&HashMap::new(), &empty_discovered);
                     assert_eq!(without_discovery.context_window_tokens, None, "{route:?}");
-                    assert_eq!(policy, without_discovery, "{route:?}");
+                    // Discovery only contributes the membership record on the
+                    // default key, so policies stay identical off it.
+                    if endpoint != "default" {
+                        assert_eq!(policy, without_discovery, "{route:?}");
+                    }
                 }
-                if native_endpoint == "default" {
+                if native_endpoint == Some("default") {
                     let mut explicit_default = discovered.clone();
                     if let Some(entry) = explicit_default.get_mut(&ModelRouteRef::new(
                         model_ref.provider.clone(),
