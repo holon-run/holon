@@ -9,7 +9,8 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use holon_domain::{
-    AgentIdentityRecord, AgentRegistryStatus, ContextEpisodeRecord, ObservationMaterial,
+    episode_memory::EpisodeMemoryReceipt, AgentIdentityRecord, AgentRegistryStatus,
+    ContextEpisodeRecord, EpisodeMemoryKey, ObservationMaterial,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -179,6 +180,113 @@ pub fn load_identity(
             Ok(identity)
         })
         .transpose()
+}
+
+pub fn load_episode_on(
+    connection: &Connection,
+    episode_id: &str,
+) -> Result<Option<ContextEpisodeRecord>> {
+    connection
+        .query_row(
+            "SELECT payload_json FROM context_episode_anchors WHERE episode_id = ?1",
+            [episode_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
+        .transpose()
+}
+
+/// Insert an immutable Episode after the caller validates the command and its binding.
+pub fn insert_finalized_episode_tx(
+    tx: &Transaction<'_>,
+    episode: &ContextEpisodeRecord,
+) -> Result<()> {
+    let boundary = serde_json::to_value(episode.boundary_reason)?;
+    let boundary_reason = boundary
+        .as_str()
+        .context("invalid episode boundary reason")?;
+    tx.execute(
+        "INSERT INTO context_episode_anchors
+         (episode_id, agent_id, workspace_id, work_item_id, boundary_reason,
+          start_turn_index, end_turn_index, started_at, ended_at, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            episode.id,
+            episode.agent_id,
+            episode.workspace_id,
+            episode.current_work_item_id,
+            boundary_reason,
+            i64::try_from(episode.start_turn_index)?,
+            i64::try_from(episode.end_turn_index)?,
+            episode.created_at.to_rfc3339(),
+            episode.finalized_at.to_rfc3339(),
+            serde_json::to_string(episode)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Raw receipt columns for the original command's replay checks.
+pub struct EpisodeMemoryResultRow {
+    pub command_digest: String,
+    pub invocation_json: String,
+    pub finalized_episode_id: Option<String>,
+    pub result_json: String,
+    pub committed_at: String,
+}
+
+pub fn load_episode_memory_result_on(
+    connection: &Connection,
+    key: &EpisodeMemoryKey,
+) -> Result<Option<EpisodeMemoryResultRow>> {
+    connection
+        .query_row(
+            "SELECT command_digest, invocation_json, finalized_episode_id, result_json, committed_at
+         FROM episode_memory_results
+         WHERE agent_id = ?1 AND identity_incarnation = ?2 AND turn_id = ?3 AND phase_version = ?4",
+            params![
+                key.agent_id,
+                i64::try_from(key.identity_incarnation)?,
+                key.actual_dispatch_turn_id,
+                EPISODE_MEMORY_PHASE
+            ],
+            |row| {
+                Ok(EpisodeMemoryResultRow {
+                    command_digest: row.get(0)?,
+                    invocation_json: row.get(1)?,
+                    finalized_episode_id: row.get(2)?,
+                    result_json: row.get(3)?,
+                    committed_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+pub fn insert_episode_memory_result_tx(
+    tx: &Transaction<'_>,
+    receipt: &EpisodeMemoryReceipt,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO episode_memory_results
+         (agent_id, identity_incarnation, turn_id, phase_version, command_digest,
+          invocation_json, finalized_episode_id, result_json, committed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            receipt.key.agent_id,
+            i64::try_from(receipt.key.identity_incarnation)?,
+            receipt.key.actual_dispatch_turn_id,
+            EPISODE_MEMORY_PHASE,
+            receipt.command_digest,
+            serde_json::to_string(&receipt.invocation)?,
+            receipt.outcome.finalized_episode_id,
+            serde_json::to_string(receipt)?,
+            receipt.committed_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn episode_is_archived(connection: &Connection, episode_id: &str) -> Result<bool> {

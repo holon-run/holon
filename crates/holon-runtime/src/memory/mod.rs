@@ -1,5 +1,5 @@
 pub mod episode;
-pub(crate) mod episode_transition;
+pub(crate) use holon_domain::episode_memory as episode_transition;
 pub mod index;
 pub(crate) mod refs;
 pub mod working;
