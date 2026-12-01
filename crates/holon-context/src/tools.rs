@@ -143,14 +143,6 @@ pub fn tool_sections_with_context(
             guidance(include_str!("tool_guidance/tool_enqueue.md")),
         ));
     }
-    if names.contains(&tn::CREATE_EXTERNAL_TRIGGER) || names.contains(&tn::CANCEL_EXTERNAL_TRIGGER)
-    {
-        sections.push(section(
-            "tool_external_trigger",
-            PromptStability::Stable,
-            guidance(include_str!("tool_guidance/tool_external_trigger.md")),
-        ));
-    }
     if names.contains(&tn::CREATE_WORK_ITEM)
         || names.contains(&tn::PICK_WORK_ITEM)
         || names.contains(&tn::UPDATE_WORK_ITEM)

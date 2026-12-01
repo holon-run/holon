@@ -20,9 +20,15 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - Control-plane inspection commands emit JSON on stdout by default (or pass `--json` / `--output json` on dual-mode commands). Keep stdout for structured results and stderr for diagnostics.
 - Exit codes: `0` for success, `1` for an operational or control failure, and `2` for CLI usage failure.
 - Use `holon task list`, `holon task status <task_id>`, `holon work-item` subcommands, `holon config web-providers`, and `holon agent trigger` only for inspection or bounded control-plane mutations when native tools do not apply.
-- Use `holon agent trigger status` for redacted metadata, including whether the callback base URL is loopback-only. Use `url` to retrieve or create the default trigger without rotating it, `rotate` to replace it, and `revoke` to disable it. `holon agent reset-callback` remains available for compatibility.
-- `url` and `rotate` return a capability URL. Only use it to configure the intended external sender; do not copy it into chat, logs, or shared records. In agent mode these commands are self-only and require the `external_trigger` capability.
 - Never invoke recursive `holon run` or `holon prompt` from inside an agent turn as a substitute for `Enqueue`, `CreateAgent`, `InvokeAgent`, or the current WorkItem lifecycle.
+
+## External Triggers and WaitFor
+
+- `holon agent trigger status` reads redacted metadata, including whether the callback base URL is loopback-only. It does not create a trigger.
+- `holon agent trigger url` retrieves the current default wake trigger or creates it on demand, without rotating it. Ordinary turns and prompt previews neither provision a default trigger nor inject its URL into the prompt.
+- `holon agent trigger rotate` replaces the default capability; `holon agent trigger revoke` disables it without creating a replacement. `holon agent reset-callback` remains available for compatibility.
+- In agent mode, the trigger commands are self-only and require the `external_trigger` capability. `url` and `rotate` return a capability secret. Use it only to configure the intended external sender; never copy it into chat, logs, or shared records.
+- `WaitFor(wake="external")` registers a wait (optionally with a resource locator), even without a default trigger. It does not provision a trigger, configure a sender, or subscribe to events. If a webhook will supply the wake, explicitly provision the capability and configure the intended sender separately.
 
 ## Official Documentation Search Fallback
 

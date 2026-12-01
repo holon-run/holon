@@ -184,6 +184,12 @@ waiting state only; it would not revoke the ingress capability.
 
 ### Default Trigger Controls
 
+Default wake capabilities are provisioned on demand. Turn dispatch and prompt
+preview do not create them, and model context does not include their URLs.
+`WaitFor(wake="external")` can register without a default capability; in that
+case the wait has no default trigger ID. Registering a wait does not provision
+a callback or subscribe an external sender.
+
 `POST /api/control/agents/{agent_id}/external-triggers/ensure` returns the
 agent's single active default `wake_hint` capability. It returns an existing
 verified URL with `created: false`, or provisions a new URL with

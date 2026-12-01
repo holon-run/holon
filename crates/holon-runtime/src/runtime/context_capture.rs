@@ -821,7 +821,6 @@ impl RuntimeHandle {
                 message,
                 continuation,
                 &config,
-                None,
                 history_policy,
                 &captured,
                 Some(projection),
@@ -2519,8 +2518,7 @@ mod resource_read_tests {
     }
 
     #[tokio::test]
-    async fn ready_preview_bypasses_owner_and_storage_with_an_active_default_ingress() -> Result<()>
-    {
+    async fn ready_preview_bypasses_owner_and_storage_without_a_default_trigger() -> Result<()> {
         let (_home, host, runtime) = resource_host().await?;
         runtime.wait_for_bootstrap().await?;
         let run_loop = runtime.pause_run_loop_for_monitor_test().await;
@@ -2542,7 +2540,7 @@ mod resource_read_tests {
             .as_ref()
             .unwrap()
             .active_default_trigger()?
-            .is_some());
+            .is_none());
 
         let db = runtime.runtime_db();
         let writer = db.reader_pool_writer_weak_for_tests().upgrade().unwrap();

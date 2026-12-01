@@ -57,9 +57,8 @@ use crate::{
     system::ExecutionSnapshot,
     tool::helpers::truncate_text,
     types::{
-        AgentState, AuthorityClass, BriefRecord, CallbackDeliveryMode, ContextEpisodeRecord,
-        ContinuationClass, ContinuationResolution, ExternalTriggerRecord, ExternalTriggerScope,
-        ExternalTriggerStatus, LiveInputBatchRecord, MessageBody, MessageEnvelope, MessageKind,
+        AgentState, AuthorityClass, BriefRecord, ContextEpisodeRecord, ContinuationClass,
+        ContinuationResolution, LiveInputBatchRecord, MessageBody, MessageEnvelope, MessageKind,
         MessageOrigin, SkillsRuntimeView, TaskRecord, TranscriptEntry, TranscriptEntryKind,
         TurnRecord, WaitConditionRecord, WorkItemRecord, WorkItemRefStatus,
     },
@@ -204,30 +203,6 @@ pub fn build_context(
     config: &ContextConfig,
     agent_home: &Path,
 ) -> Result<BuiltContext> {
-    build_context_with_default_external_ingress(
-        storage,
-        agent,
-        execution,
-        skills,
-        current_message,
-        continuation,
-        config,
-        agent_home,
-        None,
-    )
-}
-
-pub fn build_context_with_default_external_ingress(
-    storage: &AppStorage,
-    agent: &AgentState,
-    execution: &ExecutionSnapshot,
-    skills: &SkillsRuntimeView,
-    current_message: &MessageEnvelope,
-    continuation: Option<&ContinuationResolution>,
-    config: &ContextConfig,
-    agent_home: &Path,
-    default_external_ingress_override: Option<&ExternalTriggerRecord>,
-) -> Result<BuiltContext> {
     let snapshot = capture_context_from_storage(
         storage,
         agent,
@@ -237,7 +212,6 @@ pub fn build_context_with_default_external_ingress(
         continuation,
         config,
         agent_home,
-        default_external_ingress_override,
     )?;
     build_context_from_snapshot(&snapshot, config.prompt_budget_estimated_tokens)
 }
@@ -260,7 +234,6 @@ pub(crate) fn input_admission_tokens(
     continuation: Option<&ContinuationResolution>,
     config: &ContextConfig,
     agent_home: &Path,
-    default_external_ingress_override: Option<&ExternalTriggerRecord>,
 ) -> Result<usize> {
     let snapshot = capture_context_from_storage(
         storage,
@@ -271,7 +244,6 @@ pub(crate) fn input_admission_tokens(
         continuation,
         config,
         agent_home,
-        default_external_ingress_override,
     )?;
     input_admission_tokens_from_snapshot(&snapshot, config.prompt_budget_estimated_tokens)
 }
@@ -328,7 +300,6 @@ fn build_context_inner(
         episodes: &data.episodes,
         work_queue: &data.work_queue_projection,
         current_work_item: data.current_work_item.as_ref(),
-        default_ingress: data.default_ingress.as_ref(),
         active_task_count: data.active_task_count,
         active_tasks: &data.active_tasks,
         plan_observations: &data.resource_views,
@@ -339,7 +310,6 @@ fn build_context_inner(
         render_pending_task_results: &render_pending_task_results,
         operator_inputs: &operator_inputs,
         command_preview: crate::tool::helpers::command_preview,
-        callback_url: crate::callbacks::build_callback_url,
         current_work_scheduling,
         max_active_work_refs: crate::work_item_refs::MAX_ACTIVE_WORK_REFS,
     };
@@ -538,26 +508,6 @@ fn hydrate_recent_turn_references(
     });
 
     Ok(())
-}
-
-fn default_external_ingress(
-    storage: &impl ContextInputs,
-    agent_id: &str,
-) -> Result<Option<ExternalTriggerRecord>> {
-    Ok(storage
-        .external_triggers()?
-        .into_iter()
-        .filter(|record| {
-            record.target_agent_id == agent_id
-                && record.scope == ExternalTriggerScope::Agent
-                && record.delivery_mode == CallbackDeliveryMode::WakeHint
-                && record.status == ExternalTriggerStatus::Active
-        })
-        .max_by(|left, right| {
-            left.created_at
-                .cmp(&right.created_at)
-                .then_with(|| left.external_trigger_id.cmp(&right.external_trigger_id))
-        }))
 }
 
 #[cfg(test)]
@@ -1161,11 +1111,11 @@ mod tests {
             AgentRegistryStatus, AgentVisibility, AuthorityClass, BriefContentSource,
             BriefContentSourceRelation, BriefKind, BriefRecord, CallbackDeliveryMode,
             ContextEpisodeRecord, ContinuationTriggerKind, EpisodeBoundaryReason,
-            ExternalTriggerScope, LoadedAgentsMd, MessageDeliverySurface, MessageKind,
-            MessageOrigin, Priority, TaskKind, TaskStatus, TodoItem, TodoItemState,
-            ToolExecutionRecord, ToolExecutionStatus, TranscriptEntry, TranscriptEntryKind,
-            WaitConditionKind, WaitConditionStatus, WakeSource, WorkItemRef, WorkItemRefKind,
-            WorkItemRefStatus, WorkItemState, WorkingMemorySnapshot,
+            ExternalTriggerRecord, ExternalTriggerScope, ExternalTriggerStatus, LoadedAgentsMd,
+            MessageDeliverySurface, MessageKind, MessageOrigin, Priority, TaskKind, TaskStatus,
+            TodoItem, TodoItemState, ToolExecutionRecord, ToolExecutionStatus, TranscriptEntry,
+            TranscriptEntryKind, WaitConditionKind, WaitConditionStatus, WakeSource, WorkItemRef,
+            WorkItemRefKind, WorkItemRefStatus, WorkItemState, WorkingMemorySnapshot,
         },
     };
     use holon_context::history::render_recent_tool_execution_rollup;
@@ -1323,7 +1273,6 @@ mod tests {
                 None,
                 &config,
                 dir.path(),
-                None,
             )
             .unwrap()
         };
@@ -5652,7 +5601,7 @@ mod tests {
 
     #[cfg(holon_lib_test_shard = "d")]
     #[test]
-    fn build_context_includes_default_external_wake_ingress() {
+    fn build_context_omits_an_existing_default_external_trigger() {
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_test(dir.path()).unwrap();
         storage
@@ -5661,7 +5610,7 @@ mod tests {
                 target_agent_id: "default".into(),
                 scope: ExternalTriggerScope::Agent,
                 delivery_mode: CallbackDeliveryMode::WakeHint,
-                token: Some("http://127.0.0.1:7878/callbacks/wake/token".into()),
+                token: Some("fixture-trigger-token".into()),
                 token_hash: "redacted-token-hash".into(),
                 status: ExternalTriggerStatus::Active,
                 created_at: chrono::Utc::now(),
@@ -5704,100 +5653,11 @@ mod tests {
         )
         .unwrap();
 
-        let ingress = built
-            .sections
-            .iter()
-            .find(|section| section.name == "default_external_ingress")
-            .expect("default external ingress section should be present");
-        assert!(ingress
-            .content
-            .contains("http://127.0.0.1:7878/callbacks/wake/token"));
-        assert!(ingress.content.contains("- mode: wake_hint"));
-        assert!(ingress.content.contains("- status: active"));
-        assert!(ingress.content.contains("capability_secret: true"));
-    }
-
-    #[cfg(holon_lib_test_shard = "d")]
-    #[test]
-    fn build_context_uses_latest_default_external_wake_ingress() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let now = chrono::Utc::now();
-        storage
-            .append_external_trigger(&ExternalTriggerRecord {
-                external_trigger_id: "aaa-old-wake".into(),
-                target_agent_id: "default".into(),
-                scope: ExternalTriggerScope::Agent,
-                delivery_mode: CallbackDeliveryMode::WakeHint,
-                token: Some("http://127.0.0.1:7878/callbacks/wake/old".into()),
-                token_hash: "redacted-old-token-hash".into(),
-                status: ExternalTriggerStatus::Revoked,
-                created_at: now - chrono::Duration::seconds(60),
-                revoked_at: Some(now - chrono::Duration::seconds(30)),
-                last_delivered_at: None,
-                delivery_count: 0,
-            })
-            .unwrap();
-        storage
-            .append_external_trigger(&ExternalTriggerRecord {
-                external_trigger_id: "zzz-new-wake".into(),
-                target_agent_id: "default".into(),
-                scope: ExternalTriggerScope::Agent,
-                delivery_mode: CallbackDeliveryMode::WakeHint,
-                token: Some("http://127.0.0.1:7878/callbacks/wake/new".into()),
-                token_hash: "redacted-new-token-hash".into(),
-                status: ExternalTriggerStatus::Active,
-                created_at: now,
-                revoked_at: None,
-                last_delivered_at: None,
-                delivery_count: 0,
-            })
-            .unwrap();
-
-        let current_message = MessageEnvelope::new(
-            "default",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "Inspect ingress".to_string(),
-            },
-        );
-        let session = AgentState::new("default");
-
-        let built = build_context(
-            &storage,
-            &session,
-            &execution_snapshot_for(&session),
-            &crate::types::SkillsRuntimeView::default(),
-            &current_message,
-            None,
-            &ContextConfig {
-                recent_messages: 4,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
-            dir.path(),
-        )
-        .unwrap();
-
-        let ingress = built
-            .sections
-            .iter()
-            .find(|section| section.name == "default_external_ingress")
-            .expect("default external ingress section should be present");
-        assert!(ingress
-            .content
-            .contains("http://127.0.0.1:7878/callbacks/wake/new"));
-        assert!(!ingress
-            .content
-            .contains("http://127.0.0.1:7878/callbacks/wake/old"));
+        assert!(built.sections.iter().all(|section| {
+            section.name != "default_external_ingress"
+                && !section.content.contains("Default external ingress:")
+                && !section.content.contains("fixture-trigger-token")
+        }));
     }
 
     #[cfg(holon_lib_test_shard = "d")]

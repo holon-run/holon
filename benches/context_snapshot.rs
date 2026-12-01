@@ -208,7 +208,6 @@ impl Fixture {
             None,
             &self.config,
             &self.agent_home,
-            None,
         )
     }
 

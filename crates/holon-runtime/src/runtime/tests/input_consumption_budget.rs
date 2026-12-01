@@ -330,7 +330,6 @@ async fn context_admission_uses_claim_owner_minimum_instead_of_current_focus() {
             None,
             &config,
             runtime.agent_home().as_path(),
-            None,
         )
         .unwrap()
     };

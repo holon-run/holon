@@ -55,9 +55,9 @@ This returns a `sourceId` like `src_github_REAL`.
 
 ### 2. Get the Agent Wake-Hint External Ingress
 
-Use the Holon agent context's `default_external_ingress` URL. This is a
-long-lived, agent-scoped wake-hint capability; do not create a separate trigger
-for a specific PR, issue, WorkItem, or wait cycle.
+Run `holon agent trigger url --agent <agent_id>` to retrieve the agent's
+wake-hint URL or create it on demand. Reuse this long-lived, agent-scoped
+capability across PRs, issues, WorkItems, and wait cycles.
 
 The URL looks like `http://127.0.0.1:7878/callbacks/wake/TOKEN` and is a
 capability secret.

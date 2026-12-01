@@ -213,7 +213,6 @@ pub(super) struct ContextSnapshotData {
     pub episodes: Vec<Arc<ContextEpisodeRecord>>,
     pub work_queue_projection: crate::work_item_scheduling::ContextWorkQueue,
     pub current_work_item: Option<WorkItemRecord>,
-    pub default_ingress: Option<ExternalTriggerRecord>,
     pub active_task_count: usize,
     pub active_tasks: Vec<TaskRecord>,
     pub completion_reports: BTreeMap<String, CompletionReportProjection>,
@@ -509,7 +508,6 @@ pub fn capture_context_from_storage(
     continuation: Option<&ContinuationResolution>,
     config: &ContextConfig,
     agent_home: &Path,
-    default_external_ingress_override: Option<&ExternalTriggerRecord>,
 ) -> Result<ContextSnapshot> {
     // Preserve the legacy full acquisition span: Episode reads through resources.
     let _timer = crate::diagnostics::attribution::CONTEXT_ACQUIRE.start();
@@ -532,7 +530,6 @@ pub fn capture_context_from_storage(
         current_message,
         continuation,
         config,
-        default_external_ingress_override,
         ContextHistoryPreparation::default(),
         episodes,
         report,
@@ -561,7 +558,6 @@ pub(crate) fn acquire_durable_context(
     current_message: &MessageEnvelope,
     continuation: Option<&ContinuationResolution>,
     config: &ContextConfig,
-    default_external_ingress_override: Option<&ExternalTriggerRecord>,
     history_policy: ContextHistoryPreparation,
     resident: &CapturedAgentContext,
 ) -> Result<DurableContextInputs> {
@@ -573,7 +569,6 @@ pub(crate) fn acquire_durable_context(
         current_message,
         continuation,
         config,
-        default_external_ingress_override,
         history_policy,
         resident,
         None,
@@ -590,7 +585,6 @@ pub(crate) fn acquire_durable_context_with_work_queue(
     current_message: &MessageEnvelope,
     continuation: Option<&ContinuationResolution>,
     config: &ContextConfig,
-    default_external_ingress_override: Option<&ExternalTriggerRecord>,
     history_policy: ContextHistoryPreparation,
     resident: &CapturedAgentContext,
     prepared_work_queue: Option<crate::work_item_scheduling::ContextWorkQueue>,
@@ -621,7 +615,6 @@ pub(crate) fn acquire_durable_context_with_work_queue(
         current_message,
         continuation,
         config,
-        default_external_ingress_override,
         history_policy,
         episodes,
         ContextAcquisitionReport::default(),
@@ -639,7 +632,6 @@ fn acquire_durable_context_inputs(
     current_message: &MessageEnvelope,
     continuation: Option<&ContinuationResolution>,
     config: &ContextConfig,
-    default_external_ingress_override: Option<&ExternalTriggerRecord>,
     history_policy: ContextHistoryPreparation,
     episodes: Vec<Arc<ContextEpisodeRecord>>,
     mut report: ContextAcquisitionReport,
@@ -660,7 +652,6 @@ fn acquire_durable_context_inputs(
                 current_message,
                 continuation,
                 &config.callback_base_url,
-                default_external_ingress_override,
             ))?;
         }
         Cow::Owned(_) => {
@@ -668,7 +659,6 @@ fn acquire_durable_context_inputs(
                 current_message,
                 continuation,
                 &config.callback_base_url,
-                default_external_ingress_override,
             ))?;
         }
     }
@@ -781,14 +771,6 @@ fn acquire_durable_context_inputs(
         execution_work_item
     } else {
         work_queue_projection.current.clone()
-    };
-    let default_ingress = match default_external_ingress_override {
-        Some(record) => Some(record.clone()),
-        None => read!(
-            "default_ingress",
-            default_external_ingress(inputs, &agent.id),
-            |v| usize::from(v.is_some())
-        ),
     };
     let all_active_tasks = read!("active_tasks", inputs.active_tasks(&agent.id), Vec::len);
     let active_task_count = all_active_tasks.len();
@@ -909,7 +891,6 @@ fn acquire_durable_context_inputs(
         episodes,
         work_queue_projection,
         current_work_item,
-        default_ingress,
         active_task_count,
         active_tasks,
         completion_reports,
@@ -1528,7 +1509,6 @@ mod tests {
             None,
             &config,
             dir.path(),
-            None,
         )
         .unwrap();
         let data = Arc::get_mut(&mut snapshot.data).unwrap();
@@ -1582,7 +1562,6 @@ mod tests {
             None,
             &config,
             dir.path(),
-            None,
         )
         .unwrap();
         drop(storage);
@@ -1644,7 +1623,6 @@ mod tests {
             None,
             &config,
             dir.path(),
-            None,
         )
         .unwrap();
         assert!(snapshot.data.history.briefs.is_empty());
@@ -1888,7 +1866,6 @@ mod coherent_acquisition_tests {
                 &message,
                 None,
                 &config,
-                None,
                 ContextHistoryPreparation::default(),
                 &captured,
                 None,
@@ -2027,7 +2004,6 @@ mod coherent_acquisition_tests {
             &current_message,
             None,
             &config,
-            None,
             history_policy,
             &resident,
         )
@@ -2173,7 +2149,6 @@ mod coherent_acquisition_tests {
             &current_message,
             None,
             &config,
-            None,
             history_policy,
             &resident,
         )
@@ -2264,9 +2239,6 @@ mod coherent_acquisition_tests {
         fn work_item(&self, id: &str) -> Result<Option<WorkItemRecord>> {
             panic!("durable reads must not precede resident scope validation")
         }
-        fn external_triggers(&self) -> Result<Vec<ExternalTriggerRecord>> {
-            panic!("durable reads must not precede resident scope validation")
-        }
         /// Existing active_for_agent ordering, unbounded so count and display share a view.
         fn active_tasks(&self, agent_id: &str) -> Result<Vec<TaskRecord>> {
             panic!("durable reads must not precede resident scope validation")
@@ -2324,7 +2296,6 @@ mod coherent_acquisition_tests {
                     &current,
                     None,
                     &config,
-                    None,
                     ContextHistoryPreparation::default(),
                     &captured(&agent, config.recent_episode_candidates),
                 );
@@ -2354,7 +2325,6 @@ mod coherent_acquisition_tests {
             &message("root"),
             None,
             &config,
-            None,
             ContextHistoryPreparation {
                 selector: HistorySelector::WorkItemScoped,
                 work_item_scoped_window: None,
@@ -2384,7 +2354,6 @@ mod coherent_acquisition_tests {
                 &current_message,
                 None,
                 &config,
-                None,
                 ContextHistoryPreparation::default(),
                 &resident,
             );

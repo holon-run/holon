@@ -327,8 +327,6 @@ impl RuntimeHandle {
         let _context_preparation =
             crate::diagnostics::io_probe::context_preparation(&message.agent_id);
         let context_build_started_at = chrono::Utc::now();
-        self.ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
-            .await?;
         let live_recovered = provider_inputs_recovered
             || Box::pin(self.recover_interrupted_live_inputs(message)).await?;
         let mut idle_results_checked = live_recovered;

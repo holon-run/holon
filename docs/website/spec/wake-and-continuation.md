@@ -71,10 +71,11 @@ preserved.
 
 ## External trigger capabilities
 
-Holon provisions a **default external ingress capability** for each agent at
-initialization. This is a capability URL with a secret token:
+Holon provisions the agent's **default external ingress capability** on
+demand. `holon agent trigger url` retrieves or creates it and prints the URL,
+which contains a secret token.
 
-- The URL is exposed in the agent's context as `default_external_ingress`.
+- The URL is not included in the agent's context.
 - External systems POST to this URL to deliver wake hints or events.
 - The capability is agent-scoped; it can be reused across WorkItems.
 - Capability revocation is an administrative action, not a per-cycle model
@@ -91,8 +92,9 @@ initialization. This is a capability URL with a secret token:
 | `scope` | `Agent` |
 | `status` | `Active` or `Revoked` |
 
-External triggers are provisioned at agent initialization. Agents do not create
-or cancel triggers at runtime.
+Use `holon agent trigger status` to inspect redacted status, `holon agent
+trigger rotate` to replace the default capability, or `holon agent trigger
+revoke` to disable it.
 
 ## Continuation resolution
 

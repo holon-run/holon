@@ -80,10 +80,6 @@ impl RuntimeHandle {
             .await?;
         let continuation = ContinuationTrigger::from_message(message, None)
             .map(|trigger| resolve_continuation(&prior, &trigger));
-        if self.agent_state().await?.status != AgentStatus::Stopped {
-            self.ensure_default_external_ingress(CallbackDeliveryMode::WakeHint)
-                .await?;
-        }
         let prepared = self
             .prepare_loaded_context_snapshot(
                 message,
@@ -195,20 +191,6 @@ impl RuntimeHandle {
             return Err(ContextNeedsPreparation::Resources.into());
         }
         let _admission = if root.state.status != AgentStatus::Stopped {
-            let scheduling = root
-                .scheduling
-                .as_ref()
-                .ok_or(ContextNeedsPreparation::SchedulerCoverage)?;
-            anyhow::ensure!(
-                scheduling.scope() == &self.inner.resources.scope,
-                "preview Trigger scope differs"
-            );
-            if !scheduling
-                .active_default_trigger()?
-                .is_some_and(|trigger| trigger.token.is_some())
-            {
-                return Err(ContextNeedsPreparation::SchedulerCoverage.into());
-            }
             Some(self.execution_admission_lease()?)
         } else {
             None

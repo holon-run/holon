@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use holon_domain::{
     execution_protocol::ExecutionAttempt, execution_types::ExecutionSnapshot,
-    work_item_scheduling::WorkItemSchedulingProjection, AgentState, CallbackDeliveryMode,
-    ContextConfig, ContextEpisodeRecord, ContinuationResolution, ExternalTriggerRecord,
-    IdleInputBatchItem, LiveInputBatchRecord, MessageEnvelope, SkillsRuntimeView, TaskRecord,
-    TurnRecord, WaitConditionRecord, WorkItemRecord, WorkItemRefStatus,
+    work_item_scheduling::WorkItemSchedulingProjection, AgentState, ContextConfig,
+    ContextEpisodeRecord, ContinuationResolution, IdleInputBatchItem, LiveInputBatchRecord,
+    MessageEnvelope, SkillsRuntimeView, TaskRecord, TurnRecord, WaitConditionRecord,
+    WorkItemRecord, WorkItemRefStatus,
 };
 use holon_system::execution_policy_summary_lines;
 
@@ -65,7 +65,6 @@ pub struct ContextAssemblyInput<'a> {
     pub episodes: &'a [std::sync::Arc<ContextEpisodeRecord>],
     pub work_queue: &'a ContextWorkQueue,
     pub current_work_item: Option<&'a WorkItemRecord>,
-    pub default_ingress: Option<&'a ExternalTriggerRecord>,
     pub active_task_count: usize,
     pub active_tasks: &'a [TaskRecord],
     pub plan_observations: &'a dyn PlanArtifactLookup,
@@ -76,7 +75,6 @@ pub struct ContextAssemblyInput<'a> {
     pub render_pending_task_results: &'a dyn Fn() -> Option<String>,
     pub operator_inputs: &'a OperatorInputLookup<'a>,
     pub command_preview: fn(&str) -> String,
-    pub callback_url: fn(&str, &CallbackDeliveryMode, &str) -> String,
     pub current_work_scheduling:
         fn(&WorkItemRecord, &[WaitConditionRecord]) -> WorkItemSchedulingProjection,
     pub max_active_work_refs: usize,
@@ -144,7 +142,6 @@ pub fn assemble_context(
     let episodes = data.episodes;
     let work_queue_projection = data.work_queue;
     let current_work_item = data.current_work_item;
-    let default_ingress = data.default_ingress;
     let active_task_count = data.active_task_count;
     let active_tasks = data.active_tasks;
     let plan_observations = data.plan_observations;
@@ -160,20 +157,6 @@ pub fn assemble_context(
         None,
         false,
     ));
-    if let Some(default_ingress) = default_ingress {
-        candidates.push(context_candidate(
-            section(
-                "default_external_ingress",
-                render_default_external_ingress(
-                    &config.callback_base_url,
-                    default_ingress,
-                    data.callback_url,
-                ),
-            ),
-            None,
-            false,
-        ));
-    }
     let execution_summary = execution_policy_summary_lines(execution).join("\n");
     candidates.push(context_candidate(
         section(
@@ -637,7 +620,6 @@ fn context_candidate(
 fn context_candidate_policy(id: &str, pinned: bool) -> ContextCandidatePolicy {
     let (priority, drop_tier, render_order) = match id {
         "agent" => (RetentionPriority::High, DropTier::Last, 10),
-        "default_external_ingress" => (RetentionPriority::Normal, DropTier::Normal, 20),
         "execution_environment" => (RetentionPriority::High, DropTier::Last, 30),
         "active_tasks" => (RetentionPriority::High, DropTier::Late, 40),
         "current_work_item" => (RetentionPriority::Critical, DropTier::Last, 50),
@@ -864,29 +846,6 @@ fn projection_owner(work_item_id: Option<&str>, agent_id: &str) -> ProjectionOwn
         .unwrap_or_else(|| ProjectionOwner::LegacyUnbound {
             agent_id: agent_id.to_string(),
         })
-}
-
-fn render_default_external_ingress(
-    callback_base_url: &str,
-    record: &ExternalTriggerRecord,
-    callback_url: fn(&str, &CallbackDeliveryMode, &str) -> String,
-) -> String {
-    let url = record
-        .token
-        .as_ref()
-        .map_or("<unavailable>".to_string(), |token| {
-            callback_url(callback_base_url, &record.delivery_mode, token)
-        });
-    format!(
-        "Default external ingress:\n\
-         - url: {url}\n\
-         - mode: wake_hint\n\
-         - status: active\n\
-         - external_trigger_id: {}\n\
-         - capability_secret: true\n\
-         - handling: Treat this URL as a capability secret. Do not repeat, store, or forward it unless the current task is explicitly configuring an external system to wake this agent.",
-        record.external_trigger_id
-    )
 }
 
 fn render_recovery_input_batches(
