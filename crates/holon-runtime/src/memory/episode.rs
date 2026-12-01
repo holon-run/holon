@@ -1,21 +1,19 @@
 use anyhow::Result;
 use chrono::Utc;
+use holon_domain::episode_memory::{
+    derive_boundary_reason, episode_phase_snapshot, finalize_episode_at,
+    merge_into_active_episode_with_turn, should_start_next_episode, working_snapshot_is_empty,
+};
 
 use crate::{
     storage::AppStorage,
     types::{
-        ActiveEpisodeBuilder, AgentState, ClosureDecision, ClosureOutcome,
-        ContextEpisodeGeneratedBy, ContextEpisodeRecord, EpisodeBoundaryReason, MessageEnvelope,
-        MessageKind, RuntimePosture, WorkingMemorySnapshot,
+        ActiveEpisodeBuilder, AgentState, ClosureDecision, ContextEpisodeRecord,
+        EpisodeBoundaryReason, MessageEnvelope, WorkingMemorySnapshot,
     },
 };
 
-const EPISODE_FILE_LIMIT: usize = 10;
-const EPISODE_CARRY_FORWARD_LIMIT: usize = 8;
-const EPISODE_SCOPE_HINT_LIMIT: usize = 8;
-pub(super) const EPISODE_TURN_HARD_CAP: u64 = 12;
-
-/// Legacy storage-only adapter. Runtime dispatch uses `episode_transition`;
+/// Legacy storage-only adapter. Runtime dispatch uses `plan_episode_memory`;
 /// observations from this API are raw, not resident body qualification.
 pub fn refresh_episode_memory(
     storage: &AppStorage,
@@ -110,17 +108,6 @@ pub fn refresh_episode_memory(
     Ok(changed)
 }
 
-pub(super) fn episode_phase_snapshot<'a>(
-    previous_snapshot: &'a WorkingMemorySnapshot,
-    current_snapshot: &'a WorkingMemorySnapshot,
-) -> &'a WorkingMemorySnapshot {
-    if working_snapshot_is_empty(previous_snapshot) {
-        current_snapshot
-    } else {
-        previous_snapshot
-    }
-}
-
 fn merge_into_active_episode(
     builder: &mut ActiveEpisodeBuilder,
     agent: &AgentState,
@@ -132,52 +119,6 @@ fn merge_into_active_episode(
         agent.current_turn_id.as_deref(),
         current_snapshot,
     );
-}
-
-pub(super) fn merge_into_active_episode_with_turn(
-    builder: &mut ActiveEpisodeBuilder,
-    turn_index: u64,
-    turn_id: Option<&str>,
-    current_snapshot: &WorkingMemorySnapshot,
-) {
-    builder.latest_turn_index = turn_index.max(1).max(builder.latest_turn_index);
-
-    merge_unique(
-        &mut builder.working_set_files,
-        &current_snapshot.working_set_files,
-        EPISODE_FILE_LIMIT,
-    );
-    merge_unique(
-        &mut builder.carry_forward,
-        &current_snapshot.pending_followups,
-        EPISODE_CARRY_FORWARD_LIMIT,
-    );
-    merge_unique(
-        &mut builder.waiting_on,
-        &current_snapshot.waiting_on,
-        EPISODE_CARRY_FORWARD_LIMIT,
-    );
-    merge_unique(
-        &mut builder.scope_hints,
-        &current_snapshot.scope_hints,
-        EPISODE_SCOPE_HINT_LIMIT,
-    );
-    if let Some(turn_id) = turn_id {
-        merge_unique(
-            &mut builder.source_turn_ids,
-            &[turn_id.to_string()],
-            EPISODE_TURN_HARD_CAP as usize,
-        );
-    }
-    if builder.current_work_item_id.is_none() {
-        builder.current_work_item_id = current_snapshot.current_work_item_id.clone();
-    }
-    if builder.objective.is_none() {
-        builder.objective = current_snapshot.objective.clone();
-    }
-    if builder.work_summary.is_none() {
-        builder.work_summary = current_snapshot.work_summary.clone();
-    }
 }
 
 fn finalize_active_episode_before_merge(
@@ -218,151 +159,12 @@ fn finalize_active_episode_before_merge(
     Ok(())
 }
 
-pub(super) fn derive_boundary_reason(
-    trigger: &MessageEnvelope,
-    prior_closure: &ClosureDecision,
-    current_closure: &ClosureDecision,
-    previous_snapshot: &WorkingMemorySnapshot,
-    current_snapshot: &WorkingMemorySnapshot,
-    builder_start_turn: u64,
-    current_turn_index: u64,
-) -> Option<EpisodeBoundaryReason> {
-    if matches!(
-        trigger.kind,
-        MessageKind::TaskResult | MessageKind::TaskStatus
-    ) && (snapshot_active_work_changed(previous_snapshot, current_snapshot)
-        || prior_closure.waiting_reason.is_some()
-        || !current_snapshot.pending_followups.is_empty()
-        || !current_snapshot.waiting_on.is_empty())
-    {
-        return Some(EpisodeBoundaryReason::TaskRejoined);
-    }
-
-    if !working_snapshot_is_empty(previous_snapshot)
-        && (previous_snapshot.current_work_item_id != current_snapshot.current_work_item_id
-            || previous_snapshot.objective != current_snapshot.objective
-            || previous_snapshot.work_summary != current_snapshot.work_summary)
-    {
-        return Some(EpisodeBoundaryReason::ActiveWorkSwitched);
-    }
-
-    if current_closure.outcome == ClosureOutcome::Waiting
-        && (prior_closure.outcome != ClosureOutcome::Waiting
-            || prior_closure.waiting_reason != current_closure.waiting_reason
-            || current_closure.runtime_posture == RuntimePosture::Sleeping)
-    {
-        return Some(EpisodeBoundaryReason::WaitBoundary);
-    }
-
-    if current_turn_index.saturating_sub(builder_start_turn) >= EPISODE_TURN_HARD_CAP {
-        return Some(EpisodeBoundaryReason::HardTurnCap);
-    }
-
-    None
-}
-
-pub(super) fn should_start_next_episode(
-    snapshot: &WorkingMemorySnapshot,
-    current_closure: &ClosureDecision,
-) -> bool {
-    has_structured_episode_anchor(snapshot)
-        || current_closure.outcome == ClosureOutcome::Waiting
-        || !snapshot.working_set_files.is_empty()
-        || !snapshot.pending_followups.is_empty()
-        || !snapshot.waiting_on.is_empty()
-}
-
-fn snapshot_active_work_changed(
-    previous_snapshot: &WorkingMemorySnapshot,
-    current_snapshot: &WorkingMemorySnapshot,
-) -> bool {
-    previous_snapshot.current_work_item_id != current_snapshot.current_work_item_id
-        || previous_snapshot.objective != current_snapshot.objective
-        || previous_snapshot.work_summary != current_snapshot.work_summary
-}
-
-fn has_structured_episode_anchor(snapshot: &WorkingMemorySnapshot) -> bool {
-    snapshot.current_work_item_id.is_some()
-        || non_empty_text(snapshot.objective.as_deref())
-        || non_empty_text(snapshot.work_summary.as_deref())
-        || snapshot
-            .scope_hints
-            .iter()
-            .any(|hint| non_empty_text(Some(hint)))
-}
-
-fn non_empty_text(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !value.trim().is_empty())
-}
-
 fn finalize_episode(
     agent: &AgentState,
     builder: ActiveEpisodeBuilder,
     boundary_reason: EpisodeBoundaryReason,
 ) -> ContextEpisodeRecord {
     finalize_episode_at(agent, builder, boundary_reason, Utc::now())
-}
-
-pub(super) fn finalize_episode_at(
-    agent: &AgentState,
-    builder: ActiveEpisodeBuilder,
-    boundary_reason: EpisodeBoundaryReason,
-    finalized_at: chrono::DateTime<Utc>,
-) -> ContextEpisodeRecord {
-    let source_turn_ids = builder.source_turn_ids.clone();
-    let source_refs = source_turn_ids
-        .iter()
-        .map(|turn_id| format!("turn:{turn_id}"))
-        .collect::<Vec<_>>();
-
-    ContextEpisodeRecord {
-        id: builder.id,
-        agent_id: agent.id.clone(),
-        workspace_id: agent
-            .active_workspace_entry
-            .as_ref()
-            .map(|entry| entry.workspace_id.clone())
-            .unwrap_or_else(|| crate::types::AGENT_HOME_WORKSPACE_ID.to_string()),
-        created_at: builder.started_at,
-        finalized_at,
-        start_turn_index: builder.start_turn_index,
-        end_turn_index: builder.latest_turn_index,
-        start_message_count: None,
-        end_message_count: None,
-        boundary_reason,
-        current_work_item_id: builder.current_work_item_id,
-        objective: builder.objective,
-        work_summary: builder.work_summary,
-        scope_hints: builder.scope_hints,
-        source_turn_ids,
-        source_refs,
-        generated_by: Some(ContextEpisodeGeneratedBy {
-            component: "runtime_episode_memory".into(),
-            reason: boundary_reason,
-            model: None,
-            prompt_ref: None,
-        }),
-        working_set_files: builder.working_set_files,
-        decisions: Vec::new(),
-        carry_forward: builder.carry_forward,
-        waiting_on: builder.waiting_on,
-    }
-}
-
-fn merge_unique(target: &mut Vec<String>, additions: &[String], limit: usize) {
-    for item in additions {
-        if item.is_empty() || target.iter().any(|existing| existing == item) {
-            continue;
-        }
-        if target.len() >= limit {
-            break;
-        }
-        target.push(item.clone());
-    }
-}
-
-pub(super) fn working_snapshot_is_empty(snapshot: &WorkingMemorySnapshot) -> bool {
-    snapshot == &WorkingMemorySnapshot::default()
 }
 
 #[cfg(holon_lib_test_shard = "c")]
@@ -372,8 +174,8 @@ mod tests {
 
     use super::*;
     use crate::types::{
-        AuthorityClass, ClosureOutcome, MessageBody, MessageOrigin, Priority, RuntimePosture,
-        WaitingReason,
+        AuthorityClass, ClosureOutcome, MessageBody, MessageKind, MessageOrigin, Priority,
+        RuntimePosture, WaitingReason,
     };
 
     fn message(kind: MessageKind) -> MessageEnvelope {

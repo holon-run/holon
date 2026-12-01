@@ -226,6 +226,12 @@ view, including the metadata used before decoding. Runtime owns the budget
 guards and validates the original Turn, Work writes, and Episode Memory
 receipt before committing the checkpoint with its business effects.
 
+Domain computes the post-dispatch Episode Memory plan from supplied State, Turn
+binding, snapshots, timestamp, and IDs. Storage reads and inserts immutable
+Episode anchors and result rows on the caller's SQLite view. Runtime validates
+the command, original Turn and receipt, then coordinates the State, Audit,
+index and checkpoint changes in the original transaction.
+
 ## Retired Over-Defense Mechanisms
 
 To keep upgrades, offline repairs, and steady-state writes simple and resilient,

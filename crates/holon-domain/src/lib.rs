@@ -12,6 +12,7 @@ pub mod conversation;
 pub mod decision_telemetry;
 pub mod deletion_failure;
 pub mod diagnostics;
+pub mod episode_memory;
 pub mod execution_protocol;
 pub mod execution_types;
 pub mod ids;

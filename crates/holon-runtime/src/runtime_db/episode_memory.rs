@@ -5,14 +5,10 @@ use std::{collections::BTreeSet, fmt};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    memory::{
-        episode_transition::{EpisodeMemoryOutcome, EpisodeMemoryPlan},
-        refs::RuntimeRef,
-    },
+    memory::refs::RuntimeRef,
     runtime_db::{
         evidence::{
             append_audit_event_tx, insert_runtime_index_changes_at_tx, upsert_agent_state_at_tx,
@@ -25,6 +21,12 @@ use crate::{
     },
 };
 
+use holon_domain::episode_memory::{
+    EpisodeMemoryAuditBinding, EpisodeMemoryIndexBinding, EpisodeMemoryPlan,
+};
+use holon_storage::episode_continuity as episode_storage;
+
+pub(crate) use holon_domain::episode_memory::EpisodeMemoryReceipt;
 pub(crate) use holon_storage::episode_continuity::EPISODE_MEMORY_PHASE;
 
 pub(crate) use holon_domain::{EpisodeMemoryInvocation, EpisodeMemoryKey};
@@ -97,32 +99,6 @@ impl EpisodeMemoryTransitionCommand {
         self.fault = Some(fault);
         self
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct EpisodeMemoryAuditBinding {
-    pub audit_event_id: String,
-    pub event_seq: u64,
-    pub event_log_epoch: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct EpisodeMemoryIndexBinding {
-    pub change_seq: i64,
-    pub source_ref: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct EpisodeMemoryReceipt {
-    pub phase: String,
-    pub key: EpisodeMemoryKey,
-    pub invocation: EpisodeMemoryInvocation,
-    pub command_digest: String,
-    pub outcome: EpisodeMemoryOutcome,
-    pub agent_control_revision: u64,
-    pub audit_bindings: Vec<EpisodeMemoryAuditBinding>,
-    pub index_bindings: Vec<EpisodeMemoryIndexBinding>,
-    pub committed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -472,23 +448,7 @@ fn write_validated_episode_memory_tx(
         index_bindings,
         committed_at: command.committed_at,
     };
-    tx.execute(
-        "INSERT INTO episode_memory_results
-         (agent_id, identity_incarnation, turn_id, phase_version, command_digest,
-          invocation_json, finalized_episode_id, result_json, committed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            receipt.key.agent_id,
-            i64::try_from(receipt.key.identity_incarnation)?,
-            receipt.key.actual_dispatch_turn_id,
-            EPISODE_MEMORY_PHASE,
-            receipt.command_digest,
-            serde_json::to_string(&receipt.invocation)?,
-            receipt.outcome.finalized_episode_id,
-            serde_json::to_string(&receipt)?,
-            receipt.committed_at.to_rfc3339(),
-        ],
-    )?;
+    episode_storage::insert_episode_memory_result_tx(tx, &receipt)?;
     #[cfg(test)]
     inject_fault(command, EpisodeMemoryFaultPoint::AfterReceiptWrite)?;
 
@@ -541,46 +501,23 @@ pub(super) fn load_receipt(
     command_digest: Option<&str>,
     invocation: &EpisodeMemoryInvocation,
 ) -> Result<Option<EpisodeMemoryReceipt>> {
-    let row = connection
-        .query_row(
-            "SELECT command_digest, invocation_json, finalized_episode_id, result_json, committed_at
-         FROM episode_memory_results
-         WHERE agent_id = ?1 AND identity_incarnation = ?2 AND turn_id = ?3 AND phase_version = ?4",
-            params![
-                key.agent_id,
-                i64::try_from(key.identity_incarnation)?,
-                key.actual_dispatch_turn_id,
-                EPISODE_MEMORY_PHASE
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((stored_digest, stored_invocation, finalized_episode_id, payload, committed_at)) = row
-    else {
+    let Some(row) = episode_storage::load_episode_memory_result_on(connection, key)? else {
         return Ok(None);
     };
-    if command_digest.is_some_and(|digest| digest != stored_digest) {
+    if command_digest.is_some_and(|digest| digest != row.command_digest) {
         return Err(EpisodeMemoryError::CommandConflict.into());
     }
-    if serde_json::from_str::<EpisodeMemoryInvocation>(&stored_invocation)? != *invocation {
+    if serde_json::from_str::<EpisodeMemoryInvocation>(&row.invocation_json)? != *invocation {
         return Err(EpisodeMemoryError::InvocationConflict.into());
     }
-    let receipt: EpisodeMemoryReceipt = serde_json::from_str(&payload)?;
+    let receipt: EpisodeMemoryReceipt = serde_json::from_str(&row.result_json)?;
     ensure!(
         receipt.key == *key
             && receipt.phase == EPISODE_MEMORY_PHASE
-            && receipt.command_digest == stored_digest
+            && receipt.command_digest == row.command_digest
             && receipt.invocation == *invocation
-            && receipt.outcome.finalized_episode_id == finalized_episode_id
-            && receipt.committed_at.to_rfc3339() == committed_at,
+            && receipt.outcome.finalized_episode_id == row.finalized_episode_id
+            && receipt.committed_at.to_rfc3339() == row.committed_at,
         "episode memory receipt columns and payload disagree"
     );
     Ok(Some(receipt))
@@ -680,7 +617,7 @@ fn validate_unfinalized_builder_tx(
         .active_episode_builder
         .as_ref()
     {
-        if episode_tx(tx, &builder.id)?.is_some() {
+        if episode_storage::load_episode_on(tx, &builder.id)?.is_some() {
             return Err(EpisodeMemoryError::LegacyEpisodeCollision {
                 episode_id: builder.id.clone(),
             }
@@ -795,19 +732,8 @@ fn turn_tx(tx: &Transaction<'_>, turn_id: &str) -> Result<Option<TurnRecord>> {
     .transpose()
 }
 
-fn episode_tx(tx: &Transaction<'_>, episode_id: &str) -> Result<Option<ContextEpisodeRecord>> {
-    tx.query_row(
-        "SELECT payload_json FROM context_episode_anchors WHERE episode_id = ?1",
-        [episode_id],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()?
-    .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
-    .transpose()
-}
-
 fn insert_immutable_episode(tx: &Transaction<'_>, episode: &ContextEpisodeRecord) -> Result<()> {
-    if let Some(existing) = episode_tx(tx, &episode.id)? {
+    if let Some(existing) = episode_storage::load_episode_on(tx, &episode.id)? {
         return Err(if existing == *episode {
             EpisodeMemoryError::LegacyEpisodeCollision {
                 episode_id: episode.id.clone(),
@@ -819,29 +745,7 @@ fn insert_immutable_episode(tx: &Transaction<'_>, episode: &ContextEpisodeRecord
         }
         .into());
     }
-    let boundary = serde_json::to_value(episode.boundary_reason)?;
-    let boundary_reason = boundary
-        .as_str()
-        .context("invalid episode boundary reason")?;
-    tx.execute(
-        "INSERT INTO context_episode_anchors
-         (episode_id, agent_id, workspace_id, work_item_id, boundary_reason,
-          start_turn_index, end_turn_index, started_at, ended_at, payload_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            episode.id,
-            episode.agent_id,
-            episode.workspace_id,
-            episode.current_work_item_id,
-            boundary_reason,
-            i64::try_from(episode.start_turn_index)?,
-            i64::try_from(episode.end_turn_index)?,
-            episode.created_at.to_rfc3339(),
-            episode.finalized_at.to_rfc3339(),
-            serde_json::to_string(episode)?
-        ],
-    )?;
-    Ok(())
+    episode_storage::insert_finalized_episode_tx(tx, episode)
 }
 
 fn canonical_json(value: serde_json::Value) -> serde_json::Value {
