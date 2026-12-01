@@ -1,0 +1,323 @@
+use crate::{
+    date, opt_date, parse_column, stamp, AgentStatus, BindingHealth, BindingKind, BindingStatus,
+    EntryDetail, EntryRef, EntrySummary, InboxEntry, InboxError, InboxPayload, InboxStore,
+    ReadPage, ReadQuery, Result, WakeClass,
+};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::HashMap;
+
+const ENTRY_COLUMNS: &str = "e.owner_agent_id, e.position, e.entry_id, e.binding_id, \
+    e.binding_generation, e.external_event_id, e.source, e.event_name, e.subject, e.group_key, \
+    e.wake_class, e.summary, e.payload_size, e.provenance_json, e.occurred_at, e.received_at, \
+    e.acked_at";
+
+impl InboxStore {
+    /// Fetch one bounded metadata page. A requested ACK affects the owner's
+    /// unfiltered prefix, regardless of the filters applied to the page.
+    pub fn read_entries(
+        &mut self,
+        owner: &str,
+        query: ReadQuery<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<ReadPage> {
+        let limit = query.limit.unwrap_or(self.config.default_page_limit);
+        if limit == 0 || limit > self.config.max_page_limit {
+            return Err(InboxError::Invalid("inbox page limit out of range"));
+        }
+
+        let tx = if query.ack_through.is_some() {
+            self.write()?
+        } else {
+            self.conn.transaction()?
+        };
+        let (head, floor) = positions(&tx, owner)?;
+        validate_floor(query.after_position, floor)?;
+        if let Some(position) = query.ack_through {
+            ack_prefix(&tx, owner, position, head, &stamp(now))?;
+        }
+
+        let mut page = ReadPage {
+            entries: Vec::new(),
+            last_position: None,
+            next_after_position: query.after_position,
+            has_more: false,
+        };
+        if query.after_position < head {
+            let mut sql = format!(
+                "SELECT {ENTRY_COLUMNS} FROM inbox_entries e
+                 WHERE e.owner_agent_id = ?1 AND e.position > ?2
+                   AND (?3 IS NULL OR e.binding_id = ?3)
+                   AND (?4 IS NULL OR e.group_key = ?4)"
+            );
+            if !query.include_acked {
+                sql.push_str(" AND e.acked_at IS NULL");
+            }
+            sql.push_str(" ORDER BY e.position LIMIT ?5");
+
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query(params![
+                owner,
+                query.after_position,
+                query.binding_id,
+                query.group_key,
+                limit + 1,
+            ])?;
+            let mut groups = HashMap::new();
+            for _ in 0..limit {
+                let Some(row) = rows.next()? else {
+                    break;
+                };
+                let entry = entry_metadata(row)?;
+                let position = entry.entry.position;
+                page.last_position = Some(position);
+                page.next_after_position = position;
+                add_summary(&mut page.entries, &mut groups, entry, query.group_by_key);
+            }
+            // The lookahead is not part of this page, even if it shares a
+            // group key with a returned entry.
+            page.has_more = rows.next()?.is_some();
+            if query.group_by_key {
+                page.entries.sort_unstable_by_key(|item| item.last_position);
+            }
+        }
+        tx.commit()?;
+        Ok(page)
+    }
+
+    /// Load one owner-scoped entry and its optional payload in one snapshot.
+    pub fn read_entry_detail(&self, owner: &str, entry_id: &str) -> Result<EntryDetail> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS}, p.content_type, p.payload_sha256, p.payload_blob
+                     FROM inbox_entries e LEFT JOIN inbox_payloads p ON p.entry_id = e.entry_id
+                     WHERE e.owner_agent_id = ?1 AND e.entry_id = ?2"
+                ),
+                params![owner, entry_id],
+                |row| {
+                    let metadata = entry_metadata(row)?;
+                    let payload = if let Some(content_type) = row.get(17)? {
+                        Some(InboxPayload {
+                            content_type,
+                            payload_sha256: row.get(18)?,
+                            bytes: row.get(19)?,
+                        })
+                    } else {
+                        None
+                    };
+                    Ok(EntryDetail { metadata, payload })
+                },
+            )
+            .optional()?
+            .ok_or(InboxError::EntryNotFound)
+    }
+
+    /// ACK existing unacknowledged IDs in this owner only, returning the number changed.
+    pub fn ack_ids(
+        &mut self,
+        owner: &str,
+        entry_ids: &[&str],
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let now = stamp(now);
+        let tx = self.write()?;
+        let mut count = 0;
+        let mut bytes = 0u64;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE inbox_entries SET acked_at = ?1
+                 WHERE owner_agent_id = ?2 AND entry_id = ?3 AND acked_at IS NULL
+                 RETURNING payload_size",
+            )?;
+            for entry_id in entry_ids {
+                if let Some(size) = stmt
+                    .query_row(params![now, owner, entry_id], |row| row.get::<_, u64>(0))
+                    .optional()?
+                {
+                    count += 1;
+                    bytes += size;
+                }
+            }
+        }
+        debit_unread(&tx, owner, count, bytes, &now)?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// ACK the unfiltered prefix through `position` without changing wake state.
+    pub fn ack_through(&mut self, owner: &str, position: u64, now: DateTime<Utc>) -> Result<usize> {
+        let tx = self.write()?;
+        let (head, _) = positions(&tx, owner)?;
+        let count = ack_prefix(&tx, owner, position, head, &stamp(now))?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn agent_status(&mut self, owner: &str) -> Result<AgentStatus> {
+        let tx = self.conn.transaction()?;
+        let mut status = tx
+            .query_row(
+                "SELECT head_position, retained_floor_position, eligible_wake_position,
+                        discharged_position, wake_window_started_at, wake_hold_until,
+                        wake_attempts, next_wake_retry_at, last_wake_error, unread_count,
+                        unread_bytes,
+                        (SELECT MIN(received_at) FROM inbox_entries
+                         WHERE owner_agent_id = ?1 AND acked_at IS NULL)
+                 FROM inbox_agent_state WHERE owner_agent_id = ?1",
+                [owner],
+                |row| {
+                    Ok(AgentStatus {
+                        head_position: row.get(0)?,
+                        retained_floor_position: row.get(1)?,
+                        eligible_wake_position: row.get(2)?,
+                        discharged_position: row.get(3)?,
+                        wake_window_started_at: opt_date(row, 4)?,
+                        wake_hold_until: opt_date(row, 5)?,
+                        wake_attempts: row.get(6)?,
+                        next_wake_retry_at: opt_date(row, 7)?,
+                        last_wake_error: row.get(8)?,
+                        unread_count: row.get(9)?,
+                        unread_bytes: row.get(10)?,
+                        oldest_unread_at: opt_date(row, 11)?,
+                        bindings: Vec::new(),
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT binding_id, kind, generation, status, gap_detected, last_error
+                 FROM inbox_bindings WHERE owner_agent_id = ?1 ORDER BY binding_id",
+            )?;
+            status.bindings = stmt
+                .query_map([owner], |row| {
+                    Ok(BindingHealth {
+                        binding_id: row.get(0)?,
+                        kind: BindingKind::read(row, 1)?,
+                        generation: row.get(2)?,
+                        status: BindingStatus::read(row, 3)?,
+                        gap_detected: row.get(4)?,
+                        last_error: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        tx.commit()?;
+        Ok(status)
+    }
+}
+
+pub(crate) fn positions(conn: &Connection, owner: &str) -> Result<(u64, u64)> {
+    Ok(conn
+        .query_row(
+            "SELECT head_position, retained_floor_position FROM inbox_agent_state
+             WHERE owner_agent_id = ?1",
+            [owner],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+pub(crate) fn validate_floor(after: u64, floor: u64) -> Result<()> {
+    if after < floor {
+        return Err(InboxError::GapDetected {
+            retained_floor_position: floor,
+        });
+    }
+    Ok(())
+}
+
+fn entry_metadata(row: &Row<'_>) -> rusqlite::Result<InboxEntry> {
+    Ok(InboxEntry {
+        owner_agent_id: row.get(0)?,
+        entry: EntryRef {
+            position: row.get(1)?,
+            entry_id: row.get(2)?,
+        },
+        binding_id: row.get(3)?,
+        binding_generation: row.get(4)?,
+        external_event_id: row.get(5)?,
+        source: row.get(6)?,
+        event_name: row.get(7)?,
+        subject: row.get(8)?,
+        group_key: row.get(9)?,
+        wake_class: WakeClass::read(row, 10)?,
+        summary: row.get(11)?,
+        payload_size: row.get(12)?,
+        provenance: parse_column(row, 13, |s| Ok(serde_json::from_str(s)?))?,
+        occurred_at: date(row, 14)?,
+        received_at: date(row, 15)?,
+        acked_at: opt_date(row, 16)?,
+    })
+}
+
+fn add_summary(
+    summaries: &mut Vec<EntrySummary>,
+    groups: &mut HashMap<String, usize>,
+    entry: InboxEntry,
+    grouped: bool,
+) {
+    let position = entry.entry.position;
+    if let Some(key) = entry.group_key.as_ref().filter(|_| grouped) {
+        if let Some(index) = groups.get(key) {
+            let summary = &mut summaries[*index];
+            summary.last_position = position;
+            summary.count += 1;
+            summary.latest = entry;
+            return;
+        }
+        groups.insert(key.clone(), summaries.len());
+    }
+    summaries.push(EntrySummary {
+        first_position: position,
+        last_position: position,
+        count: 1,
+        latest: entry,
+    });
+}
+
+fn ack_prefix(
+    conn: &Connection,
+    owner: &str,
+    position: u64,
+    head: u64,
+    now: &str,
+) -> Result<usize> {
+    if position > head {
+        return Err(InboxError::PositionBeyondHead {
+            head_position: head,
+        });
+    }
+    let (count, bytes) = {
+        let mut stmt = conn.prepare(
+            "UPDATE inbox_entries SET acked_at = ?1
+             WHERE owner_agent_id = ?2 AND position <= ?3 AND acked_at IS NULL
+             RETURNING payload_size",
+        )?;
+        let mut rows = stmt.query(params![now, owner, position])?;
+        let mut count = 0;
+        let mut bytes = 0u64;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            bytes += row.get::<_, u64>(0)?;
+        }
+        (count, bytes)
+    };
+    debit_unread(conn, owner, count, bytes, now)?;
+    Ok(count)
+}
+
+fn debit_unread(conn: &Connection, owner: &str, count: usize, bytes: u64, now: &str) -> Result<()> {
+    if count > 0 {
+        conn.execute(
+            "UPDATE inbox_agent_state
+             SET unread_count = unread_count - ?2, unread_bytes = unread_bytes - ?3, updated_at = ?4
+             WHERE owner_agent_id = ?1",
+            params![owner, count, bytes, now],
+        )?;
+    }
+    Ok(())
+}

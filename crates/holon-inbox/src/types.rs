@@ -1,0 +1,359 @@
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::Value;
+use std::fmt;
+
+pub type Result<T> = std::result::Result<T, InboxError>;
+
+#[derive(Debug)]
+pub enum InboxError {
+    Storage(rusqlite::Error),
+    Invalid(&'static str),
+    BindingNotFound,
+    EntryNotFound,
+    WaitNotFound,
+    ScopeMismatch,
+    StaleGeneration { expected: u64, supplied: u64 },
+    BindingInactive(BindingStatus),
+    ExternalIdConflict { first: EntryRef },
+    BatchExternalIdConflict,
+    Backpressure(Backpressure),
+    GapDetected { retained_floor_position: u64 },
+    PositionBeyondHead { head_position: u64 },
+    InvalidWaitTransition(WaitStatus),
+}
+
+impl fmt::Display for InboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(e) => write!(f, "inbox storage: {e}"),
+            Self::Invalid(e) => f.write_str(e),
+            Self::BindingNotFound => f.write_str("binding not found"),
+            Self::EntryNotFound => f.write_str("entry not found in owner inbox"),
+            Self::WaitNotFound => f.write_str("wait claim not found"),
+            Self::ScopeMismatch => f.write_str("inbox scope mismatch"),
+            Self::StaleGeneration { expected, supplied } => {
+                write!(
+                    f,
+                    "stale binding generation {supplied} (current: {expected})"
+                )
+            }
+            Self::BindingInactive(status) => write!(f, "binding is not active ({status:?})"),
+            Self::ExternalIdConflict { .. } => f.write_str("external event ID payload conflict"),
+            Self::BatchExternalIdConflict => {
+                f.write_str("conflicting payloads for one external event ID in a rejected page")
+            }
+            Self::Backpressure(limit) => write!(f, "inbox backpressure: {limit:?}"),
+            Self::GapDetected {
+                retained_floor_position,
+            } => {
+                write!(
+                    f,
+                    "inbox cursor precedes retained floor {retained_floor_position}"
+                )
+            }
+            Self::PositionBeyondHead { head_position } => {
+                write!(f, "inbox position exceeds head {head_position}")
+            }
+            Self::InvalidWaitTransition(status) => {
+                write!(f, "invalid wait transition from {status:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InboxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for InboxError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backpressure {
+    PayloadBytes,
+    UnreadCount,
+    UnreadBytes,
+}
+
+#[derive(Debug, Clone)]
+pub struct InboxConfig {
+    pub max_payload_bytes: u64,
+    pub max_unread_count: u64,
+    pub max_unread_bytes: u64,
+    pub dedup_tombstone_ttl: TimeDelta,
+    pub default_page_limit: u64,
+    pub max_page_limit: u64,
+}
+
+impl Default for InboxConfig {
+    fn default() -> Self {
+        Self {
+            max_payload_bytes: 512 * 1024,
+            max_unread_count: 10_000,
+            max_unread_bytes: 64 * 1024 * 1024,
+            dedup_tombstone_ttl: TimeDelta::days(7),
+            default_page_limit: 50,
+            max_page_limit: 200,
+        }
+    }
+}
+
+macro_rules! sql_enum {
+    ($name:ident { $($variant:ident => $stored:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub(crate) fn sql(self) -> &'static str {
+                match self { $(Self::$variant => $stored),+ }
+            }
+
+            pub(crate) fn read(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Self> {
+                crate::parse_column(row, index, |s| match s {
+                    $($stored => Ok(Self::$variant)),+,
+                    _ => Err(concat!("unknown persisted ", stringify!($name)).into()),
+                })
+            }
+        }
+    };
+}
+
+sql_enum!(BindingKind {
+    ExternalTrigger => "external_trigger",
+    McpSubscription => "mcp_subscription",
+});
+sql_enum!(BindingStatus {
+    Opening => "opening",
+    Active => "active",
+    Paused => "paused",
+    Revoked => "revoked",
+    Degraded => "degraded",
+});
+sql_enum!(NotifyPolicy { Coalesced => "coalesced", Quiet => "quiet" });
+sql_enum!(WakeClass {
+    Immediate => "immediate",
+    Windowed => "windowed",
+    RecordOnly => "record_only",
+});
+sql_enum!(WaitStatus {
+    Armed => "armed",
+    MatchedPending => "matched_pending",
+    Admitted => "admitted",
+    Cancelled => "cancelled",
+});
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BindingSpec {
+    pub binding_id: String,
+    pub owner_agent_id: String,
+    pub kind: BindingKind,
+    pub notify_policy: NotifyPolicy,
+    pub quiet_window_ms: u64,
+    pub max_hold_ms: u64,
+    pub status: BindingStatus,
+    pub config: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxBinding {
+    pub spec: BindingSpec,
+    pub generation: u64,
+    pub remote_checkpoint: Option<String>,
+    pub gap_detected: bool,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Fence supplied by an authorized caller when operating on a binding.
+#[derive(Debug, Clone, Copy)]
+pub struct BindingScope<'a> {
+    pub owner_agent_id: &'a str,
+    pub binding_id: &'a str,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IncomingEvent<'a> {
+    pub external_event_id: Option<&'a str>,
+    pub source: &'a str,
+    pub event_name: &'a str,
+    pub subject: Option<&'a str>,
+    pub group_key: Option<&'a str>,
+    pub wake_class: WakeClass,
+    pub summary: &'a str,
+    pub provenance: &'a Value,
+    pub occurred_at: DateTime<Utc>,
+    pub payload: Option<IncomingPayload<'a>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IncomingPayload<'a> {
+    pub content_type: &'a str,
+    pub bytes: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchProgress<'a> {
+    /// `None` leaves the checkpoint unchanged; a generation bump clears it.
+    pub remote_checkpoint: Option<&'a str>,
+    pub gap_detected: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryRef {
+    pub entry_id: String,
+    pub position: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Receipt {
+    Inserted(EntryRef),
+    Duplicate(EntryRef),
+    CoalescedPing(EntryRef),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxEntry {
+    pub owner_agent_id: String,
+    pub entry: EntryRef,
+    pub binding_id: String,
+    pub binding_generation: u64,
+    pub external_event_id: Option<String>,
+    pub source: String,
+    pub event_name: String,
+    pub subject: Option<String>,
+    pub group_key: Option<String>,
+    pub wake_class: WakeClass,
+    pub summary: String,
+    pub payload_size: u64,
+    pub provenance: Value,
+    pub occurred_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+    pub acked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxPayload {
+    pub content_type: String,
+    pub payload_sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntryDetail {
+    pub metadata: InboxEntry,
+    pub payload: Option<InboxPayload>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadQuery<'a> {
+    pub after_position: u64,
+    pub binding_id: Option<&'a str>,
+    pub group_key: Option<&'a str>,
+    pub group_by_key: bool,
+    pub include_acked: bool,
+    pub limit: Option<u64>,
+    pub ack_through: Option<u64>,
+}
+
+/// A summary of entries in one bounded page only; the same group may recur
+/// on a later page. `latest` is the metadata for `last_position`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntrySummary {
+    pub first_position: u64,
+    pub last_position: u64,
+    pub count: u64,
+    pub latest: InboxEntry,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadPage {
+    pub entries: Vec<EntrySummary>,
+    pub last_position: Option<u64>,
+    pub next_after_position: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentStatus {
+    pub head_position: u64,
+    pub retained_floor_position: u64,
+    pub eligible_wake_position: u64,
+    pub discharged_position: u64,
+    pub wake_window_started_at: Option<DateTime<Utc>>,
+    pub wake_hold_until: Option<DateTime<Utc>>,
+    pub wake_attempts: u64,
+    pub next_wake_retry_at: Option<DateTime<Utc>>,
+    pub last_wake_error: Option<String>,
+    pub unread_count: u64,
+    pub unread_bytes: u64,
+    pub oldest_unread_at: Option<DateTime<Utc>>,
+    pub bindings: Vec<BindingHealth>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingHealth {
+    pub binding_id: String,
+    pub kind: BindingKind,
+    pub generation: u64,
+    pub status: BindingStatus,
+    pub gap_detected: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueWake {
+    pub owner_agent_id: String,
+    pub eligible_wake_position: u64,
+    pub through_position: u64,
+}
+
+/// Generation and owner fence for a runtime wait lifecycle operation.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitKey<'a> {
+    pub owner_agent_id: &'a str,
+    pub wait_id: &'a str,
+    pub wait_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ArmWait<'a> {
+    pub binding: BindingScope<'a>,
+    pub wait_id: &'a str,
+    pub wait_generation: u64,
+    pub work_item_id: Option<&'a str>,
+    pub after_position: u64,
+    pub subject: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitClaim {
+    pub wait_id: String,
+    pub wait_generation: u64,
+    pub owner_agent_id: String,
+    pub work_item_id: Option<String>,
+    pub binding_id: String,
+    pub binding_generation: u64,
+    pub after_position: u64,
+    pub subject: Option<String>,
+    pub matched: Option<EntryRef>,
+    pub admission_status: WaitStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneResult {
+    pub entries_deleted: usize,
+    pub tombstones_deleted: usize,
+    pub floors_advanced: usize,
+}

@@ -1,0 +1,276 @@
+use crate::{bindings::scoped_binding, waits::match_arrival, wake::advance_gate, *};
+use rusqlite::{params, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+impl InboxStore {
+    pub fn ingest(
+        &mut self,
+        scope: BindingScope<'_>,
+        event: IncomingEvent<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Receipt> {
+        let mut receipts = self.ingest_batch(scope, &[event], BatchProgress::default(), now)?;
+        Ok(receipts.remove(0))
+    }
+
+    /// Atomically commit a single binding's page and polling progress. A
+    /// rejected page leaves only any applicable health/quarantine evidence.
+    pub fn ingest_batch(
+        &mut self,
+        scope: BindingScope<'_>,
+        events: &[IncomingEvent<'_>],
+        progress: BatchProgress<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Receipt>> {
+        let config = self.config.clone();
+        let mut tx = self.write()?;
+        let binding = scoped_binding(&tx, scope)?;
+        if binding.spec.status != BindingStatus::Active {
+            return Err(InboxError::BindingInactive(binding.spec.status));
+        }
+        let mut conflicting_key = None;
+        let mut page = tx.savepoint()?;
+        let result = (|| {
+            let mut receipts = Vec::with_capacity(events.len());
+            for event in events {
+                match ingest_one(&page, &config, &binding, *event, now) {
+                    Ok(receipt) => receipts.push(receipt),
+                    Err(error) => {
+                        if matches!(error, InboxError::ExternalIdConflict { .. }) {
+                            conflicting_key = event.external_event_id;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if progress.remote_checkpoint.is_some() || progress.gap_detected.is_some() {
+                page.execute(
+                    "UPDATE inbox_bindings SET remote_checkpoint=COALESCE(?2,remote_checkpoint),
+                         gap_detected=COALESCE(?3,gap_detected),updated_at=?4 WHERE binding_id=?1",
+                    params![
+                        scope.binding_id,
+                        progress.remote_checkpoint,
+                        progress.gap_detected,
+                        stamp(now)
+                    ],
+                )?;
+            }
+            Ok(receipts)
+        })();
+
+        match result {
+            Ok(receipts) => {
+                page.commit()?;
+                tx.commit()?;
+                Ok(receipts)
+            }
+            Err(mut error) => {
+                page.rollback()?;
+                page.commit()?; // release the rolled-back savepoint before writing health
+                match &error {
+                    InboxError::Backpressure(limit) => {
+                        tx.execute(
+                            "UPDATE inbox_bindings SET status='degraded',last_error=?2,updated_at=?3
+                             WHERE binding_id=?1",
+                            params![scope.binding_id, backpressure_reason(*limit), stamp(now)],
+                        )?;
+                    }
+                    InboxError::ExternalIdConflict { first } => {
+                        // If the conflict was between two occurrences in this
+                        // same rejected page, there is no committed first
+                        // receipt to quarantine. Do not mark an expired row.
+                        let quarantined = tx.execute(
+                            "UPDATE inbox_dedup_tombstones SET conflict_quarantined=1
+                             WHERE binding_id=?1 AND binding_generation=?2 AND external_event_id=?3
+                               AND first_entry_id=?4 AND expires_at>?5",
+                            params![
+                                scope.binding_id,
+                                scope.generation,
+                                conflicting_key,
+                                first.entry_id,
+                                stamp(now)
+                            ],
+                        )?;
+                        tx.execute(
+                            "UPDATE inbox_bindings SET last_error='external_event_id payload conflict',
+                                  updated_at=?2 WHERE binding_id=?1",
+                            params![scope.binding_id, stamp(now)],
+                        )?;
+                        if quarantined == 0 {
+                            // Never return an EntryRef whose insertion was rolled back.
+                            error = InboxError::BatchExternalIdConflict;
+                        }
+                    }
+                    _ => return Err(error),
+                }
+                tx.commit()?;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn backpressure_reason(limit: Backpressure) -> &'static str {
+    match limit {
+        Backpressure::PayloadBytes => "max_payload_bytes exceeded",
+        Backpressure::UnreadCount => "max_unread_count exceeded",
+        Backpressure::UnreadBytes => "max_unread_bytes exceeded",
+    }
+}
+
+fn ingest_one(
+    conn: &Connection,
+    config: &InboxConfig,
+    binding: &InboxBinding,
+    event: IncomingEvent<'_>,
+    now: DateTime<Utc>,
+) -> Result<Receipt> {
+    let owner = &binding.spec.owner_agent_id;
+    let binding_id = &binding.spec.binding_id;
+    let generation = binding.generation;
+    let bytes = event.payload.map_or(&[][..], |p| p.bytes);
+    let size = bytes.len() as u64;
+    if size > config.max_payload_bytes {
+        return Err(InboxError::Backpressure(Backpressure::PayloadBytes));
+    }
+    let received_at = stamp(now);
+    let digest = if event.external_event_id.is_some() || event.payload.is_some() {
+        format!("{:x}", Sha256::digest(bytes))
+    } else {
+        String::new()
+    };
+
+    if let Some(key) = event.external_event_id {
+        if let Some((first, original_digest)) = conn
+            .query_row(
+                "SELECT first_entry_id,first_position,payload_sha256 FROM inbox_dedup_tombstones
+                 WHERE binding_id=?1 AND binding_generation=?2 AND external_event_id=?3 AND expires_at>?4",
+                params![binding_id, generation, key, received_at],
+                |row| Ok((entry_ref(row)?, row.get::<_, String>(2)?)),
+            )
+            .optional()?
+        {
+            return if original_digest == digest {
+                Ok(Receipt::Duplicate(first))
+            } else {
+                Err(InboxError::ExternalIdConflict { first })
+            };
+        }
+    } else if size == 0 {
+        let existing = conn
+            .query_row(
+                "SELECT entry_id,position FROM inbox_entries
+                 WHERE owner_agent_id=?1 AND acked_at IS NULL AND binding_id=?2
+                   AND binding_generation=?3 AND external_event_id IS NULL AND payload_size=0
+                 ORDER BY position DESC LIMIT 1",
+                params![owner, binding_id, generation],
+                entry_ref,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            // Same occurrence: neither the wake gate nor an exact wait is
+            // touched, even after the existing position was discharged.
+            conn.execute(
+                "UPDATE inbox_entries SET received_at=MAX(received_at,?3)
+                 WHERE owner_agent_id=?1 AND position=?2",
+                params![owner, existing.position, received_at],
+            )?;
+            return Ok(Receipt::CoalescedPing(existing));
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO inbox_agent_state (owner_agent_id,updated_at) VALUES (?1,?2)
+         ON CONFLICT(owner_agent_id) DO NOTHING",
+        params![owner, received_at],
+    )?;
+    let (head, count, unread_bytes): (u64, u64, u64) = conn.query_row(
+        "SELECT head_position,unread_count,unread_bytes FROM inbox_agent_state WHERE owner_agent_id=?1",
+        [owner],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if count >= config.max_unread_count {
+        return Err(InboxError::Backpressure(Backpressure::UnreadCount));
+    }
+    if unread_bytes + size > config.max_unread_bytes {
+        return Err(InboxError::Backpressure(Backpressure::UnreadBytes));
+    }
+    if head == i64::MAX as u64 {
+        return Err(InboxError::Invalid("inbox position exhausted"));
+    }
+
+    let position = head + 1;
+    let entry_id: String = conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    conn.execute(
+        "INSERT INTO inbox_entries (owner_agent_id,position,entry_id,binding_id,binding_generation,
+            external_event_id,source,event_name,subject,group_key,wake_class,summary,payload_size,
+            provenance_json,occurred_at,received_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            owner,
+            position,
+            entry_id,
+            binding_id,
+            generation,
+            event.external_event_id,
+            event.source,
+            event.event_name,
+            event.subject,
+            event.group_key,
+            event.wake_class.sql(),
+            event.summary,
+            size,
+            event.provenance.to_string(),
+            stamp(event.occurred_at),
+            received_at,
+        ],
+    )?;
+    if let Some(payload) = event.payload {
+        conn.execute(
+            "INSERT INTO inbox_payloads (entry_id,content_type,payload_sha256,payload_blob)
+             VALUES (?1,?2,?3,?4)",
+            params![entry_id, payload.content_type, digest, bytes],
+        )?;
+    }
+    if let Some(key) = event.external_event_id {
+        let expires_at = stamp(advance_time(now, config.dedup_tombstone_ttl)?);
+        // An existing expired row is no longer an idempotency receipt even
+        // when the periodic pruning job hasn't physically removed it yet.
+        conn.execute(
+            "INSERT INTO inbox_dedup_tombstones (binding_id,binding_generation,external_event_id,
+                owner_agent_id,payload_sha256,first_entry_id,first_position,received_at,expires_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(binding_id,binding_generation,external_event_id) DO UPDATE SET
+                payload_sha256=excluded.payload_sha256,first_entry_id=excluded.first_entry_id,
+                first_position=excluded.first_position,received_at=excluded.received_at,
+                expires_at=excluded.expires_at,conflict_quarantined=0",
+            params![
+                binding_id,
+                generation,
+                key,
+                owner,
+                digest,
+                entry_id,
+                position,
+                received_at,
+                expires_at
+            ],
+        )?;
+    }
+    conn.execute(
+        "UPDATE inbox_agent_state SET head_position=?2,unread_count=unread_count+1,
+             unread_bytes=unread_bytes+?3,updated_at=?4 WHERE owner_agent_id=?1",
+        params![owner, position, size, received_at],
+    )?;
+    let entry = EntryRef { entry_id, position };
+    advance_gate(conn, binding, event.wake_class, position, now)?;
+    match_arrival(conn, binding, event.subject, &entry, &received_at)?;
+    Ok(Receipt::Inserted(entry))
+}
+
+fn entry_ref(row: &Row<'_>) -> rusqlite::Result<EntryRef> {
+    Ok(EntryRef {
+        entry_id: row.get(0)?,
+        position: row.get(1)?,
+    })
+}

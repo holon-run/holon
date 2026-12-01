@@ -1,0 +1,17 @@
+[package]
+name = "holon-inbox"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone SQLite event inbox ledger for Holon"
+license = "Apache-2.0"
+repository = "https://github.com/holon-run/holon"
+publish = false
+
+[dependencies]
+chrono = "0.4"
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3.14"
