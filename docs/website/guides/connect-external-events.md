@@ -8,14 +8,14 @@ order: 100
 
 In continuous integration (CI), code reviews, production alerts, and incident responses, keeping an agent continuously polling an external API burns tokens and wastes host system resources.
 
-In Holon, you can instruct your agent in natural dialogue to provision and manage external Webhook callbacks. The agent issues a secure wake callback URL, parks long-running tasks in a **zero-token suspended state**, and wakes up instantly when GitHub Actions finishes, GitLab pipelines change, or incident bots (Slack, Teams, PagerDuty, Alertmanager) trigger an HTTP notification. When resumed, the agent enforces strict trust boundaries by actively verifying ground-truth state before completing work.
+In Holon, you can connect external Webhook callbacks to an agent so it parks long-running work in a **zero-token suspended state** and wakes up when GitHub Actions finishes, GitLab pipelines change, or incident bots (Slack, Teams, PagerDuty, Alertmanager) send an HTTP notification. When resumed, the agent checks authoritative external state before continuing.
 
 ## Prerequisites
 
 - A running Holon runtime and [Web GUI](./use-web-gui.md) (default at `http://localhost:8080`) or CLI session.
 - An active long-lived agent (such as `builder` or `main`).
 - Network reachability from the external sender (GitHub, CI server, or monitoring service) to the Holon HTTP port (use Cloudflare Tunnel or Tailscale for local development).
-- No raw CLI script assembling or manual JSON payload construction required: everything is driven via natural dialogue with the agent.
+- No manual JSON payload construction required: obtain the callback URL via `holon agent trigger url` (or an authorized agent with the `ExternalTrigger` capability), then drive waits and verification in conversation.
 
 ---
 
@@ -30,26 +30,30 @@ Holon's event-driven architecture is built on two core security principles:
 
 ---
 
-### 2. Request a Webhook callback URL in conversation
+### 2. Provision a Webhook callback URL
 
-In your Web GUI or conversational session, simply ask the agent for its integration callback endpoint:
+Holon provisions each agent's default `wake_hint` callback URL on demand rather than injecting it into model context. Run `holon agent trigger url --agent <agent_id>` in an authorized terminal—or ask an agent that holds the `ExternalTrigger` capability to obtain it—and inspect the returned `trigger_url`:
 
-**Example operator prompt**:
-> "I want to notify you when our GitHub Actions CI build finishes. Please provide an external Webhook callback URL for this agent and explain how to configure it in the GitHub repository."
+```bash
+holon agent trigger url --agent <agent_id>
+```
 
-**Agent response & instructions**:
-The agent inspects its runtime ingress capability context and outputs:
+To check whether a trigger is already active or whether `callback_base_url` is loopback-only without exposing any secret, run:
 
-> "I have prepared a dedicated external wake Webhook endpoint for you:  
-> - **Webhook URL**: `https://your-holon-host.example.com/api/callbacks/wake/cb_xxxxxx...`  
-> - **HTTP Method**: `POST`  
-> - **Content-Type**: `application/json` (or empty body)  
-> 
-> **GitHub Configuration Steps**:  
-> 1. Go to your GitHub repository -> **Settings** -> **Webhooks** -> **Add webhook**;  
-> 2. Paste the URL above into **Payload URL**;  
-> 3. Select `application/json` as the Content type;  
-> 4. Under 'Which events would you like to trigger this webhook?', check **Workflow runs**."
+```bash
+holon agent trigger status --agent <agent_id>
+```
+
+Configure your GitHub repository webhook with the returned `trigger_url`:
+
+- **Webhook URL**: `https://your-holon-host.example.com/api/callbacks/wake/cb_xxxxxx...`
+- **HTTP Method**: `POST`
+- **Content-Type**: `application/json` (or empty body)
+- **GitHub Configuration Steps**:
+  1. Open your GitHub repository -> **Settings** -> **Webhooks** -> **Add webhook**.
+  2. Paste `trigger_url` into **Payload URL**.
+  3. Select `application/json` as the Content type.
+  4. Under **Which events would you like to trigger this webhook?**, check **Workflow runs**.
 
 > **Security Note**: This URL contains a capability secret. Anyone with access to the URL can wake the agent. Never commit it to public repositories or paste it into shared chat rooms.
 
@@ -102,12 +106,19 @@ curl -X POST "https://your-holon-host.example.com/api/callbacks/wake/cb_xxxxxx..
 ## Production Security and Capability Lifecycle
 
 ### 1. Capability Rotation
-If a Webhook URL is accidentally committed to a repository or exposed in application logs, rotate it immediately in conversation:
+If a Webhook URL is accidentally committed to a repository or exposed in application logs, rotate it immediately from the CLI (or ask an authorized agent with the `ExternalTrigger` capability):
 
-**Example operator prompt**:
-> "Rotate our external Webhook callback credentials immediately and give me the new URL."
+```bash
+holon agent trigger rotate --agent <agent_id>
+```
 
-The agent triggers the runtime reset endpoint, revoking the compromised URL. The old endpoint instantly returns 404/401, neutralizing any unauthorized wake attempts.
+Rotating revokes the compromised URL and issues a replacement; requests to the old URL return `404`/`401`. To disable callbacks without creating a replacement, run:
+
+```bash
+holon agent trigger revoke --agent <agent_id>
+```
+
+Keep returned URLs out of shared chat logs, issue comments, and version control.
 
 ### 2. Automatic Cleanup on Agent Deletion
 When an ephemeral subagent completes its project and is cleaned up, Holon automatically deletes all registered external triggers and revokes associated callback capabilities, preventing dangling endpoints.

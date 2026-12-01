@@ -118,7 +118,12 @@ holon (v0.61.0)
 │   ├── stop     停止 Agent
 │   ├── delete   永久删除 Agent 及其数据
 │   ├── abort    中止当前运行
-│   ├── reset-callback 重置 Agent 的外部触发器回调
+│   ├── reset-callback [兼容] 轮换 Agent 的外部触发器回调
+│   ├── trigger  管理 Agent 的外部触发器入口（url/status/rotate/revoke）
+│   │   ├── url     获取或按需创建默认外部触发器的唤醒 URL
+│   │   ├── status  输出脱敏后的外部触发器状态
+│   │   ├── rotate  轮换默认外部触发器
+│   │   └── revoke  吊销默认或指定的外部触发器
 │   └── model    按 Agent 的模型配置
 │       ├── get  获取 Agent 模型覆盖
 │       ├── set  设置 Agent 模型覆盖
@@ -230,6 +235,19 @@ holon agent delete reviewer --yes
 `holon agent rename <AGENT_ID> --name <NAME>` 会更新公开自属 Agent 的显示名，
 并回显更新后的 Agent 详情。Agent id 是永久的；已配置的默认 Agent 不能重命名，
 重名会以可读的冲突错误拒绝。
+
+```bash
+holon agent trigger status --agent reviewer
+holon agent trigger url --agent reviewer
+holon agent trigger rotate --agent reviewer
+holon agent trigger revoke --agent reviewer
+```
+
+`holon agent trigger status` 会输出脱敏后的元数据（含
+`callback_base_url_is_loopback`），不会触发创建；`url` 获取或按需创建默认
+`wake_hint` URL 且不轮换密钥；`rotate` 替换现有默认凭据；`revoke` 禁用该触发器
+（传入 `--id <TRIGGER_ID>` 可吊销指定触发器；在 Agent 模式下省略 `--agent` 即操作自身）。`holon agent reset-callback`
+仍作为兼容命令保留。
 
 ### 模型选择
 

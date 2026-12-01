@@ -13,7 +13,7 @@ changedetection.io 是开源（Apache-2.0）的网页变更监控工具：你告
 ## 前置条件
 
 - 一台能跑 Docker 的机器。
-- Holon 0.59.0 或更高（需支持外部回调入口 `POST /api/callbacks/wake/:token` 与 `holon agent reset-callback`）。
+- Holon 0.59.0 或更高（支持外部回调入口 `POST /api/callbacks/wake/:token`；v0.64.0 起提供 `holon agent trigger`，更早版本可用兼容命令 `holon agent reset-callback`）。
 - changedetection.io 0.70.3（2026-11-10 实测版本）。
 
 ## 第 1 步：部署 changedetection.io
@@ -47,10 +47,10 @@ python3 -m http.server 8088 --directory /srv/watch-target --bind 127.0.0.1 &
 
 ## 第 3 步：获取 Holon 回调能力
 
-每个 Holon agent 都有一个默认外部回调入口；为隔离实验建议给一次性测试 agent 单独签发（`reset` 会吊销旧 URL 并生成新的）：
+Holon 按需创建每个 agent 的默认外部回调 URL。执行 `holon agent trigger url` 获取或按需创建（如要为隔离实验替换已有 token，可用 `holon agent trigger rotate`，或兼容命令 `holon agent reset-callback`）：
 
 ```bash
-holon agent reset-callback --agent <agent-id> > callback.json
+holon agent trigger url --agent <agent-id> > callback.json
 chmod 600 callback.json
 jq -r '.delivery_mode' callback.json   # 期望 wake_hint
 jq -r '.trigger_url' callback.json     # 即回调 URL，按机密处理，不要写进任何文档/日志
@@ -139,4 +139,4 @@ agent 侧在等待期间注册外部等待（这是 agent 工具调用，不是 
 
 ## 清理
 
-验证结束后：删除 watch 与容器（`docker rm -f changedetection` 及数据卷），删除测试页进程与文件；`reset-callback` 签发的 trigger 会随 agent 停止自动吊销，签发时保存的 `callback.json`（含明文 URL）应删除。
+验证结束后：删除 watch 与容器（`docker rm -f changedetection` 及数据卷），删除测试页进程与文件；用 `holon agent trigger revoke --agent <agent-id>` 显式吊销测试回调（或停止 agent 以吊销其 trigger），并删除包含明文 URL 的 `callback.json`。

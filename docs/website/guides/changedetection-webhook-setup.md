@@ -13,7 +13,7 @@ This scenario implements Holon's [Connect external events](./connect-external-ev
 ## Prerequisites
 
 - A host capable of running Docker.
-- Holon 0.59.0 or higher (with support for external callback ingress `POST /api/callbacks/wake/:token` and `holon agent reset-callback`).
+- Holon 0.59.0 or higher (with external callback ingress `POST /api/callbacks/wake/:token`; `holon agent trigger` is available from v0.64.0, while `holon agent reset-callback` remains available for compatibility).
 - changedetection.io 0.70.3 (verified in November 2026).
 
 ## Step 1: Deploy changedetection.io
@@ -47,10 +47,10 @@ In the changedetection.io web UI, click **Add a watch**, enter `http://127.0.0.1
 
 ## Step 3: Obtain the Holon callback capability
 
-Every Holon agent has a default external callback ingress. For isolated experiments, issue a dedicated callback for a disposable test agent (`reset-callback` revokes any prior URL and returns a new token):
+Holon provisions each agent's default external callback URL on demand. Fetch or create it with `holon agent trigger url` (or use `holon agent trigger rotate`—or the compatibility command `holon agent reset-callback`—when replacing an existing token for an isolated test):
 
 ```bash
-holon agent reset-callback --agent <agent-id> > callback.json
+holon agent trigger url --agent <agent-id> > callback.json
 chmod 600 callback.json
 jq -r '.delivery_mode' callback.json   # Expected: wake_hint
 jq -r '.trigger_url' callback.json     # The secret callback URL; treat as confidential
@@ -139,4 +139,4 @@ During retesting on the same Holon 0.59.0 build (2026-11-18), Holon admission ac
 
 ## Cleanup
 
-After verification: remove the watch and container (`docker rm -f changedetection` and volume directories), and terminate test server processes. Resetting callbacks revokes capabilities on stopped agents; ensure temporary files such as `callback.json` containing unmasked URLs are securely deleted.
+After verification: remove the watch and container (`docker rm -f changedetection` and volume directories), and terminate test server processes. Revoke the test callback explicitly with `holon agent trigger revoke --agent <agent-id>` (or stop the agent, which revokes its triggers), and delete temporary files such as `callback.json` that contain unmasked URLs.

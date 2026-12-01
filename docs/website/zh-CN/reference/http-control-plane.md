@@ -702,11 +702,32 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 { "authority_class": "operator_instruction" }
 ```
 
+**`POST /api/control/agents/:id/external-triggers/ensure`** — 获取或按需创建默认外部触发器
+
+返回该 Agent 当前活跃的默认 `wake_hint` 能力凭据；若尚无有效默认凭据，则按需创建
+（返回 `ok`、`agent_id`、`external_trigger_id`、`trigger_url`、`delivery_mode`、
+`status` 与 `created`），并带 `Cache-Control: no-store`。从 Agent 子进程调用
+（携带 `x-holon-caller-agent-id`）时，仅允许操作自身 Agent 且要求具备 `ExternalTrigger` 能力。
+
+**`POST /api/control/agents/:id/external-triggers/revoke`** — 吊销外部触发器
+
+吊销当前活跃的默认外部触发器；若传入请求体 `{"external_trigger_id": "..."}`，则吊销指定触发器。
+返回 `ok`、`agent_id` 与 `revoked` 元数据（显式指定的 `external_trigger_id` 不存在时返回 `404`）。
+Agent 子进程调用仅限操作自身 Agent 且要求具备 `ExternalTrigger` 能力。
+
+**`POST /api/control/agents/:id/reset-callback`** — 轮换默认外部触发器
+
+吊销当前默认凭据并颁发新凭据（返回 `ok`、`agent_id`、`external_trigger_id`、
+`trigger_url`、`delivery_mode` 与 `status`）。
+Agent 子进程调用仅限操作自身 Agent 且要求具备 `ExternalTrigger` 能力。
+
 **`GET /api/control/agents/:id/external-triggers`** — 列出外部触发器
 
 只读诊断接口，列出目标 Agent 保留的活跃及已吊销外部触发器元数据。支持游标分页
 （`limit` 1–100，默认 20；`cursor`）以及可选的 16 位小写十六进制 `fingerprint`
-精确筛选。响应仅包含元数据与 `token_fingerprint`，不返回明文 token、完整哈希或回调 URL。
+精确筛选。响应仅包含元数据、`token_fingerprint` 与 `callback_base_url_is_loopback`，
+不返回明文 token、完整哈希或回调 URL。从 Agent 子进程调用（携带
+`x-holon-caller-agent-id`）时，仅允许查询自身 Agent 且要求具备 `ExternalTrigger` 能力。
 
 **`POST /api/control/agents/:id/external-triggers/:external_trigger_id/reveal`** — 查看活跃外部触发器的 Token
 
