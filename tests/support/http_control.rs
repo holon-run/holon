@@ -4441,6 +4441,13 @@ pub async fn runtime_config_disk_monitor_keys_reload_without_restart() -> Result
     let config = fixture.config();
     std::fs::create_dir_all(&config.workspace_dir)?;
     init_git_repo(&config.workspace_dir)?;
+    // Reload resolves the model from disk even when the test host uses a stub.
+    std::fs::write(
+        &config.config_file_path,
+        serde_json::to_vec(&json!({
+            "model": { "default": "ollama/qwen3:latest" }
+        }))?,
+    )?;
     let host = RuntimeHost::new_with_provider(config.clone(), Arc::new(StubProvider::new("ok")))?;
     attach_default_workspace(&host).await?;
     let service = RuntimeServiceHandle::new(config)?;
