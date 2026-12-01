@@ -952,6 +952,8 @@ impl RuntimeHandle {
                 #[cfg(test)]
                 acp_test_harness: Mutex::new(None),
                 #[cfg(test)]
+                acp_smoke_peers: std::sync::Mutex::new(None),
+                #[cfg(test)]
                 installation_barrier: Mutex::new(()),
                 #[cfg(any(test, feature = "http-test-support"))]
                 run_loop_test_gate: RwLock::new(()),

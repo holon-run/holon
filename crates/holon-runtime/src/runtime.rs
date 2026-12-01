@@ -869,6 +869,8 @@ struct RuntimeInner {
     acp_settled_interactions: Mutex<std::collections::BTreeMap<String, acp::AcpSettledInteraction>>,
     #[cfg(test)]
     acp_test_harness: Mutex<Option<acp::AcpTestHarnessFactory>>,
+    #[cfg(test)]
+    acp_smoke_peers: std::sync::Mutex<Option<Vec<acp::real_agy_smoke::ObservedPeer>>>,
     // Fault/cancellation fixtures block the original post-SQL install seam.
     #[cfg(test)]
     installation_barrier: Mutex<()>,

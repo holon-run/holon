@@ -2274,6 +2274,8 @@ impl super::RuntimeHandle {
             process,
             group,
         } = spawned;
+        #[cfg(test)]
+        real_agy_smoke::observe_spawn(self, &process, group.as_ref());
         // Plan and subagents are read-only observation. Elicitation is only
         // advertised when this turn can actually wait for an operator answer.
         let mut capabilities = ClientCapabilities::trimmed()
@@ -2294,6 +2296,9 @@ impl super::RuntimeHandle {
             }
         };
 
+        #[cfg(test)]
+        real_agy_smoke::observe_initialize(self, handshake.protocol_version);
+
         let mut new_session = !persisted_matches;
         let mut rebuilt_session = had_persisted_session && !persisted_matches;
         let session = if let Some(persisted) = persisted.filter(|_| persisted_matches) {
@@ -2306,7 +2311,11 @@ impl super::RuntimeHandle {
                     ))
                     .await
                 {
-                    Ok(session) => session,
+                    Ok(session) => {
+                        #[cfg(test)]
+                        real_agy_smoke::observe_resume(self);
+                        session
+                    }
                     Err(AcpError::SessionNotFound { .. }) => {
                         rebuilt_session = true;
                         new_session = true;
@@ -2826,6 +2835,10 @@ pub(crate) struct AcpTurnResult {
     pub(crate) text: String,
     pub(crate) transcript_entry_id: String,
 }
+
+#[cfg(test)]
+#[path = "acp_real_agy_smoke.rs"]
+pub(super) mod real_agy_smoke;
 
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
