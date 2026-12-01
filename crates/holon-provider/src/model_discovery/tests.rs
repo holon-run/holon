@@ -784,8 +784,10 @@ fn maps_opencode_go_models_to_the_published_transport_endpoints() {
         serde_json::from_value(serde_json::json!({"data": data})).unwrap();
     let models = payload.into_model_metadata(&ProviderId::parse("opencode-go").unwrap());
     let expected_total: usize = routes.iter().map(|(_, _, ids)| ids.len()).sum();
-    // gemini-4-argon is admitted with its translated default endpoint.
-    assert_eq!(models.len(), expected_total + 1);
+    // gemini-4-argon and the non-chat API families are members too;
+    // membership is separate from callability, so nothing is dropped except
+    // the blank ID.
+    assert_eq!(models.len(), expected_total + 3);
     assert!(models
         .windows(2)
         .all(|pair| pair[0].model_ref.model < pair[1].model_ref.model));
@@ -810,6 +812,16 @@ fn maps_opencode_go_models_to_the_published_transport_endpoints() {
         .unwrap();
     assert_eq!(gemini.endpoint, None);
     assert_eq!(gemini.context_window_tokens, None);
+    for (id, _) in [
+        ("text-embedding-3-small", "embeddings"),
+        ("jev-1.14", "systemone"),
+    ] {
+        let member = models
+            .iter()
+            .find(|metadata| metadata.model_ref.model == id)
+            .unwrap();
+        assert_eq!(member.endpoint, None, "{id}");
+    }
     assert!(models.iter().all(|model| {
         model.source == ModelMetadataSource::RemoteDiscovered
             && model.context_window_tokens.is_none()
@@ -882,8 +894,11 @@ fn opencode_go_native_metadata_discovery_requires_exact_protocol_and_host() {
     }
     let mut absent = native.clone();
     absent.as_object_mut().unwrap().remove("api");
-    // A listing entry without any chat API is not a text chat route.
-    assert!(decode(absent).is_none());
+    // A listing entry without any chat API stays a member but has no
+    // confirmed route; membership is separate from callability.
+    let unconfirmed = decode(absent).unwrap();
+    assert_eq!(unconfirmed.endpoint, None);
+    assert_eq!(unconfirmed.capabilities, ModelCapabilityFlags::default());
     let missing = decode(serde_json::json!({
         "id": "kimi-k3.1-pro",
         "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/go/openai/v1"}}
@@ -924,12 +939,78 @@ fn opencode_go_longcat_25_membership_follows_the_listing_not_a_reviewed_contract
     // The retired native-chat-only contract no longer drops the record when
     // the listing publishes another API; it stays translated-only metadata.
     let translated = decode(serde_json::json!({"messages": {"base_url": go_chat}})).unwrap();
-    assert_eq!(
-        translated.endpoint,
-        Some(ProviderEndpointId::parse("messages").unwrap())
-    );
+    // A declared protocol whose base_url does not match the registered
+    // endpoint is not confirmed: no default preference, no native metadata.
+    assert_eq!(translated.endpoint, None);
     assert_eq!(translated.context_window_tokens, None);
     assert_eq!(translated.max_output_tokens_upper_limit, None);
+}
+
+#[test]
+fn opencode_go_ambiguous_protocols_do_not_guess_a_default_preference() {
+    let provider = ProviderId::parse("opencode-go").unwrap();
+    let go_chat = "https://opencode.ai/inference/go/openai/v1";
+    let go_messages = "https://opencode.ai/inference/go/anthropic/v1";
+    let decode = |api| {
+        serde_json::from_value::<OpenCodeGoModel>(serde_json::json!({
+            "id": "ambiguous-model",
+            "api": api,
+            "modalities": {"input": ["text", "image"], "output": ["text"]},
+            "capabilities": {"reasoning": {"supported": true, "effort": ["low", "high"]}},
+            "limit": {"context": 1_000_000, "output": 262_144}
+        }))
+        .unwrap()
+        .into_model_metadata(&provider)
+        .unwrap()
+    };
+    // Two protocols with matching bases are both confirmed, so the listing
+    // does not determine a unique route: no default preference is guessed and
+    // native metadata stays withheld, but the model remains a member.
+    let ambiguous = decode(serde_json::json!({
+        "chat-completions": {"base_url": go_chat},
+        "responses": {"base_url": go_chat}
+    }));
+    assert_eq!(ambiguous.endpoint, None);
+    assert_eq!(ambiguous.context_window_tokens, None);
+    assert_eq!(ambiguous.max_output_tokens_upper_limit, None);
+    assert_eq!(ambiguous.capabilities, ModelCapabilityFlags::default());
+    assert!(ambiguous.reasoning_effort_options.is_empty());
+    // A unique confirmed protocol still yields its endpoint preference.
+    let unique = decode(serde_json::json!({
+        "messages": {"base_url": go_messages}
+    }));
+    assert_eq!(
+        unique.endpoint,
+        Some(ProviderEndpointId::parse("messages").unwrap())
+    );
+}
+
+#[test]
+fn opencode_go_listing_rejects_blank_or_duplicate_ids_and_accepts_empty() {
+    let provider = opencode_go_provider();
+    let decode = |payload: &[u8]| {
+        decode_discovered_models(
+            &provider,
+            ModelDiscoveryDecoder::OpenCodeGo,
+            payload,
+            Utc::now(),
+        )
+    };
+    let go_chat = "https://opencode.ai/inference/go/openai/v1";
+    let entry =
+        format!(r#"{{"id":"glm-5.3","api":{{"chat-completions":{{"base_url":"{go_chat}"}}}}}}"#);
+    // Duplicate IDs make the listing structurally invalid, so the refresh
+    // fails and the caller keeps the last valid cache result.
+    let duplicates = format!(r#"{{"data":[{entry},{entry}]}}"#);
+    let error = decode(duplicates.as_bytes()).unwrap_err();
+    assert!(error.to_string().contains("duplicate"));
+    // A blank ID is equally invalid.
+    let blank = format!(
+        r#"{{"data":[{{"id":"  ","api":{{"chat-completions":{{"base_url":"{go_chat}"}}}}}}]}}"#
+    );
+    assert!(decode(blank.as_bytes()).is_err());
+    // A legal, complete empty listing is a valid result: the empty set.
+    assert_eq!(decode(br#"{"data":[]}"#).unwrap().len(), 0);
 }
 
 #[test]

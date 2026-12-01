@@ -352,13 +352,13 @@ fn opencode_go_standard_refs_use_messages_and_preserve_explicit_routes() {
         assert_eq!(route.endpoint.as_str(), endpoint);
     }
     let catalog = BuiltInModelCatalog::default();
+    // Static Go shells are translation opt-in without native facts, so the
+    // provider has no default turn candidate offline; per-model routes stay
+    // explicitly selectable.
     assert_eq!(
         catalog
-            .preferred_route_for_provider(&ProviderId::parse("opencode-go").unwrap())
-            .unwrap()
-            .endpoint
-            .as_str(),
-        "messages"
+            .preferred_route_for_provider(&ProviderId::parse("opencode-go").unwrap()),
+        None
     );
 }
 

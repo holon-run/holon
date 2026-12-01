@@ -1,39 +1,62 @@
 use super::super::*;
 
-pub(super) fn opencode_go_model(
-    model: &str,
-    display_name: &str,
-    context_window_tokens: usize,
-    max_output_tokens: Option<u32>,
-    supports_reasoning: bool,
-    image_input: bool,
-    endpoint: Option<&str>,
-) -> BuiltInModelMetadata {
-    let model_ref = ModelRef::new(provider_id("opencode-go"), model);
+// Reviewed translation opt-in pairs for OpenCode Go. This is not a membership
+// table: membership and native metadata come from the official listing at
+// runtime. Each pair records that a reviewed (model, preferred endpoint)
+// translation permission exists; new or renamed IDs never inherit it. IDs no
+// longer present in the listing (crouton-alpha-free, longcat-2.0,
+// longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro) are dropped.
+pub(crate) const OPENCODE_GO_TRANSLATION_OPT_IN: &[(&str, &str)] = &[
+    ("grok-4.7", "responses"),
+    ("gpt-6-luna", "responses"),
+    ("gpt-5.6-luna", "responses"),
+    ("claude-haiku-5-5", "messages"),
+    ("gemini-4-argon", "default"),
+    ("glm-5.3-flash", "default"),
+    ("glm-5.3", "default"),
+    ("kimi-k3.1-pro", "default"),
+    ("kimi-k3", "default"),
+    ("deepseek-v4.1-flash", "default"),
+    ("deepseek-v4-pro", "default"),
+    ("mimo-v2.6-flash", "default"),
+    ("mimo-v2.6-pro", "default"),
+    ("minimax-m3.1-flash", "default"),
+    ("minimax-m3", "messages"),
+    ("muse-spark-1.3-contributor", "responses"),
+    ("muse-spark-1.2-contributor", "responses"),
+    ("qwen3.8-max", "messages"),
+    ("qwen3.8-flash", "messages"),
+    ("qwen3.7-plus", "messages"),
+    ("hy4", "default"),
+    ("hy4-preview", "default"),
+    ("hy3", "default"),
+    ("step-5", "default"),
+    ("beam-free", "default"),
+    ("iceman-contributor-free", "default"),
+    ("hy4-flash", "default"),
+];
+
+fn opencode_go_translation_shell(model: &str, preferred: &str) -> BuiltInModelMetadata {
     BuiltInModelMetadata {
-        default_verbosity: default_verbosity_for_model(&model_ref),
-        model_ref,
-        display_name: display_name.into(),
+        model_ref: ModelRef::new(provider_id("opencode-go"), model),
+        display_name: model.into(),
         description: format!(
-            "Holon conservative built-in metadata for the OpenCode Go {model} route."
+            "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in."
         ),
-        context_window_tokens: Some(context_window_tokens),
+        context_window_tokens: None,
         effective_context_window_percent: DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT,
         auto_compact_token_limit: None,
-        default_max_output_tokens: max_output_tokens,
-        max_output_tokens_upper_limit: max_output_tokens,
+        default_max_output_tokens: None,
+        max_output_tokens_upper_limit: None,
+        default_verbosity: None,
         tool_output_truncation_estimated_tokens: Some(
             DEFAULT_TOOL_OUTPUT_TRUNCATION_ESTIMATED_TOKENS,
         ),
-        capabilities: ModelCapabilityFlags {
-            image_input,
-            supports_reasoning,
-            ..ModelCapabilityFlags::default()
-        },
+        capabilities: ModelCapabilityFlags::default(),
         reasoning_effort_options: Vec::new(),
         source: ModelMetadataSource::ConservativeBuiltin,
-        endpoint: endpoint.map(|endpoint| {
-            ProviderEndpointId::parse(endpoint).expect("valid OpenCode Go endpoint id")
+        endpoint: (preferred != "default").then(|| {
+            ProviderEndpointId::parse(preferred).expect("valid OpenCode Go endpoint id")
         }),
     }
 }
@@ -100,72 +123,8 @@ pub(super) fn kilocode_entries() -> Vec<BuiltInModelMetadata> {
     ]
 }
 
-fn opencode_go_models_dev_entries() -> Vec<BuiltInModelMetadata> {
-    // Preferences follow the official native Go table; specifications are from
-    // models.dev's opencode-go entry only, never inherited from upstream vendors.
-    // Grok 4.6 lacks Go-specific specifications; translated routes are separate.
-    [
-        ("grok-4.7", "Grok 4.7", 500_000, 500_000, true, Some("responses")),
-        ("gpt-6-luna", "GPT-6 Luna", 1_050_000, 128_000, true, Some("responses")),
-        ("gpt-5.6-luna", "GPT-5.6 Luna", 1_050_000, 128_000, true, Some("responses")),
-        ("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000, 128_000, true, Some("messages")),
-        ("glm-5.3-flash", "GLM-5.3-Flash", 1_000_000, 131_072, true, None),
-        ("glm-5.3", "GLM-5.3", 1_000_000, 131_072, false, None),
-        ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 1_000_000, 384_000, true, None),
-        ("mimo-v2.6-flash", "MiMo-V2.6-Flash", 1_048_576, 131_072, true, None),
-        ("mimo-v2.6-pro", "MiMo-V2.6-Pro", 1_048_576, 131_072, true, None),
-        ("muse-spark-1.3-contributor", "Muse Spark 1.3 Contributor", 1_048_576, 131_072, true, Some("responses")),
-        ("muse-spark-1.2-contributor", "Muse Spark 1.2 Contributor", 1_048_576, 131_072, true, Some("responses")),
-        ("qwen3.8-max", "Qwen3.8 Max", 1_000_000, 131_072, true, Some("messages")),
-        ("qwen3.8-flash", "Qwen3.8 Flash", 1_000_000, 131_072, true, Some("messages")),
-        ("hy4-preview", "Hy4 preview", 1_024_000, 64_000, false, None),
-        ("hy3", "Hy3", 256_000, 128_000, false, None),
-        ("step-5", "Step 5", 1_000_000, 65_536, true, None),
-        ("beam-free", "Beam Free", 1_048_576, 131_072, false, None),
-        ("minimax-m3.1-flash", "MiniMax M3.1 Flash", 1_000_000, 512_000, true, None),
-    ]
-    .into_iter()
-    .map(|(id, name, context, output, image_input, endpoint)| {
-        let mut model = opencode_go_model(
-            id, name, context, Some(output), true, image_input, endpoint,
-        );
-        model.description = format!(
-            "OpenCode Go {id} route from the official endpoint table. Advisory capabilities and token limits from models.dev's opencode-go entry; not independently verified service hard limits."
-        );
-        model
-    })
-    .collect()
-}
-
 pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
     let mut entries = vec![
-        opencode_go_model(
-            "deepseek-v4-pro",
-            "DeepSeek V4 Pro",
-            1_000_000,
-            Some(384_000),
-            true,
-            false,
-            None,
-        ),
-        opencode_go_model(
-            "minimax-m3",
-            "MiniMax M3",
-            1_000_000,
-            None,
-            true,
-            true,
-            Some("messages"),
-        ),
-        opencode_go_model(
-            "qwen3.7-plus",
-            "Qwen3.7 Plus",
-            1_000_000,
-            Some(65_536),
-            true,
-            true,
-            Some("messages"),
-        ),
         BuiltInModelMetadata {
             model_ref: ModelRef::new(provider_id("openrouter"), "auto"),
             display_name: "OpenRouter Auto".into(),
@@ -189,143 +148,10 @@ pub(super) fn opencode_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: None,
         },
     ];
-    entries.push(BuiltInModelMetadata {
-        description: "OpenCode Go native Chat Hy4; context, output ceiling, vision and effort follow the official Go listing; service output default remains unconfirmed.".into(),
-        default_max_output_tokens: None,
-        ..opencode_go_model("hy4", "Hy4", 1_048_576, Some(65_536), true, true, None)
-    });
-    entries.push(BuiltInModelMetadata {
-        description: "OpenCode Go native Chat Hy4 Flash; capacity, vision and effort follow the official Go listing; output default and account eligibility remain unconfirmed.".into(),
-        default_max_output_tokens: None,
-        ..opencode_go_model("hy4-flash", "Hy4 flash", 1_048_576, Some(65_536), true, true, None)
-    });
-    entries.push(BuiltInModelMetadata {
-        description: "OpenCode Go native Chat Kimi K3; the official output ceiling does not replace the existing conservative output default.".into(),
-        max_output_tokens_upper_limit: Some(1_048_576),
-        ..opencode_go_model("kimi-k3", "Kimi K3", 1_048_576, Some(131_072), true, true, None)
-    });
-    entries.push(BuiltInModelMetadata {
-        model_ref: ModelRef::new(provider_id("opencode-go"), "kimi-k3.1-pro"),
-        display_name: "Kimi K3.1 Pro".into(),
-        description: "OpenCode Go and Go Plus native Chat route; capacity, modalities, and reasoning controls follow the official Go model listing.".into(),
-        context_window_tokens: Some(1_048_576),
-        effective_context_window_percent: DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT,
-        auto_compact_token_limit: None,
-        default_max_output_tokens: None,
-        max_output_tokens_upper_limit: Some(1_048_576),
-        default_verbosity: None,
-        tool_output_truncation_estimated_tokens: Some(
-            DEFAULT_TOOL_OUTPUT_TRUNCATION_ESTIMATED_TOKENS,
-        ),
-        capabilities: ModelCapabilityFlags {
-            image_input: true,
-            supports_reasoning: true,
-            ..ModelCapabilityFlags::default()
-        },
-        reasoning_effort_options: Vec::new(),
-        source: ModelMetadataSource::ConservativeBuiltin,
-        endpoint: None,
-    });
-    entries.push(BuiltInModelMetadata {
-        model_ref: ModelRef::new(provider_id("opencode-go"), "iceman-contributor-free"),
-        display_name: "Iceman Contributor Free".into(),
-        description: "OpenCode Go native Chat limited-time free route; prompts and completions may be used for training (not ZDR). Capacity and reasoning support follow the official Go model listing; effort controls remain unconfirmed.".into(),
-        context_window_tokens: Some(262_144),
-        effective_context_window_percent: DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT,
-        auto_compact_token_limit: None,
-        default_max_output_tokens: None,
-        max_output_tokens_upper_limit: Some(131_072),
-        default_verbosity: None,
-        tool_output_truncation_estimated_tokens: Some(
-            DEFAULT_TOOL_OUTPUT_TRUNCATION_ESTIMATED_TOKENS,
-        ),
-        capabilities: ModelCapabilityFlags {
-            supports_reasoning: true,
-            ..ModelCapabilityFlags::default()
-        },
-        reasoning_effort_options: Vec::new(),
-        source: ModelMetadataSource::ConservativeBuiltin,
-        endpoint: None,
-    });
-    entries.push(BuiltInModelMetadata {
-        model_ref: ModelRef::new(provider_id("opencode-go"), "gemini-4-argon"),
-        display_name: "Gemini 4 Argon".into(),
-        description: "OpenCode Go translated text route; the native Google API is not registered. Token limits, vision, and reasoning controls remain unconfirmed.".into(),
-        context_window_tokens: None,
-        effective_context_window_percent: DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT,
-        auto_compact_token_limit: None,
-        default_max_output_tokens: None,
-        max_output_tokens_upper_limit: None,
-        default_verbosity: None,
-        tool_output_truncation_estimated_tokens: Some(
-            DEFAULT_TOOL_OUTPUT_TRUNCATION_ESTIMATED_TOKENS,
-        ),
-        capabilities: ModelCapabilityFlags::default(),
-        reasoning_effort_options: Vec::new(),
-        source: ModelMetadataSource::ConservativeBuiltin,
-        endpoint: None,
-    });
-    entries.push(BuiltInModelMetadata {
-        description: "OpenCode Go native Chat LongCat 2.5; output ceiling, vision and reasoning follow the official Go listing. The service output default and effort controls are unconfirmed.".into(),
-        default_max_output_tokens: None,
-        ..opencode_go_model(
-            "longcat-2.5",
-            "LongCat 2.5",
-            1_000_000,
-            Some(262_144),
-            true,
-            true,
-            None,
-        )
-    });
-    entries.push(BuiltInModelMetadata {
-        description: "OpenCode Go native Messages Qwen4 Max; capacity, vision, and reasoning controls follow the official Go model listing; the service output default remains unconfirmed.".into(),
-        default_max_output_tokens: None,
-        ..opencode_go_model(
-            "qwen4-max",
-            "Qwen4 Max",
-            1_000_000,
-            Some(262_144),
-            true,
-            true,
-            Some("messages"),
-        )
-    });
-    entries.extend(opencode_go_models_dev_entries());
-    for entry in &mut entries {
-        if entry.model_ref.provider != provider_id("opencode-go") {
-            continue;
-        }
-        let id = entry.model_ref.model.as_str();
-        if id == "minimax-m3" {
-            // The official ceiling is not a service default.
-            entry.max_output_tokens_upper_limit = Some(131_072);
-        }
-        let efforts: &[&str] = match id {
-            "deepseek-v4.1-flash" | "glm-5.3" | "glm-5.3-flash" | "kimi-k3.1-pro" => {
-                &["low", "high", "max"]
-            }
-            "deepseek-v4-pro" => &["high", "max"],
-            "hy3" => &["none", "low", "high"],
-            "hy4" | "hy4-preview" | "hy4-flash" => &["none", "high"],
-            "kimi-k3" => &["max"],
-            "minimax-m3.1-flash" | "beam-free" | "claude-haiku-5-5" => {
-                &["low", "medium", "high", "xhigh", "max"]
-            }
-            "step-5" => &["low", "medium", "high"],
-            "qwen3.8-max" | "qwen3.8-flash" => &["low", "medium", "xhigh"],
-            "grok-4.7" => &["low", "medium", "high", "xhigh"],
-            "muse-spark-1.2-contributor" | "muse-spark-1.3-contributor" => {
-                &["minimal", "low", "medium", "high", "xhigh"]
-            }
-            "gpt-5.6-luna" | "gpt-6-luna" => &["none", "low", "medium", "high", "xhigh", "max"],
-            "qwen4-max" => &["low", "high", "xhigh"],
-            _ => &[],
-        };
-        entry.reasoning_effort_options = efforts.iter().map(|effort| (*effort).into()).collect();
-    }
+    entries.extend(
+        OPENCODE_GO_TRANSLATION_OPT_IN
+            .iter()
+            .map(|(model, preferred)| opencode_go_translation_shell(model, preferred)),
+    );
     entries
 }
-
-#[cfg(test)]
-mod tests;

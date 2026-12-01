@@ -407,7 +407,7 @@ fn runtime_model_catalog_derives_deepseek_responses_from_an_explicit_allowlist()
 
 #[test]
 fn runtime_model_catalog_opencode_go_standard_route_does_not_follow_discovery_protocol() {
-    let mut fixture = catalog_fixture("opencode-go/kimi-k2.7-code", &[]);
+    let mut fixture = catalog_fixture("opencode-go/kimi-k3", &[]);
     let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
     for legacy_provider in ["opencode-go", "opencode-go-messages"] {
         let provider = ProviderId::parse(legacy_provider).unwrap();
@@ -418,7 +418,7 @@ fn runtime_model_catalog_opencode_go_standard_route_does_not_follow_discovery_pr
     let mut catalog = RuntimeModelCatalog::from_config(&fixture);
     let template = catalog
         .built_in_catalog
-        .get(&ModelRef::parse("opencode-go/kimi-k2.7-code").unwrap())
+        .get(&ModelRef::parse("opencode-go/kimi-k3").unwrap())
         .unwrap()
         .clone();
     for (model, endpoint, transport) in [
@@ -503,7 +503,7 @@ fn runtime_model_catalog_opencode_go_standard_route_does_not_follow_discovery_pr
     assert_eq!(resolved.endpoint.endpoint.as_str(), "messages");
     assert!(catalog
         .available_model_routes()
-        .contains(&route_ref("opencode-go@default/kimi-k2.7-code")));
+        .contains(&route_ref("opencode-go@default/kimi-k3")));
 }
 
 #[test]

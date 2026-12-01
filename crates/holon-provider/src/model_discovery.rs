@@ -587,9 +587,19 @@ fn decode_discovered_models(
             .context("failed to parse NEAR AI model discovery response")?
             .into_model_metadata(&provider.id),
         ModelDiscoveryDecoder::OpenCodeGo => {
-            serde_json::from_slice::<OpenCodeGoModelsResponse>(raw)
-                .context("failed to parse OpenCode Go model discovery response")?
-                .into_model_metadata(&provider.id)
+            let response = serde_json::from_slice::<OpenCodeGoModelsResponse>(raw)
+                .context("failed to parse OpenCode Go model discovery response")?;
+            // A listing with blank or duplicate IDs is structurally invalid:
+            // the refresh fails and the caller keeps the last valid result.
+            // An empty `data: []` is a valid, complete (empty) listing.
+            let mut seen = std::collections::BTreeSet::new();
+            for model in &response.data {
+                let id = model.id.trim();
+                if id.is_empty() || !seen.insert(id.to_string()) {
+                    anyhow::bail!("invalid OpenCode Go model listing: blank or duplicate model id");
+                }
+            }
+            response.into_model_metadata(&provider.id)
         }
         ModelDiscoveryDecoder::OpenRouter => {
             serde_json::from_slice::<OpenRouterModelsResponse>(raw)
@@ -1537,40 +1547,44 @@ impl OpenCodeGoModel {
         if id.is_empty() {
             return None;
         }
-        // Membership and endpoint preference are fully derived from the
-        // listing's native API map; there is no reviewed per-ID whitelist.
-        // Protocol priority is Messages > Responses > Chat Completions.
-        let (api, preferred_endpoint, base_url_provider) = if self.api.contains_key("messages") {
-            ("messages", "messages", "opencode-go-messages")
-        } else if self.api.contains_key("responses") {
-            ("responses", "responses", "opencode-go")
-        } else if self.api.contains_key("chat-completions") {
-            ("chat-completions", "default", "opencode-go")
-        } else if self.api.contains_key("generate-content") {
-            // Gemini publishes its native Google API, which Holon does not
-            // register; its text routes are translated from Chat.
-            ("generate-content", "default", "opencode-go")
-        } else {
-            // Non-chat API families (systemone decisions, embeddings) are not
-            // text chat routes.
-            return None;
-        };
-        let endpoint = (preferred_endpoint != "default").then(|| {
-            ProviderEndpointId::parse(preferred_endpoint).expect("valid OpenCode Go endpoint id")
-        });
-        // Global fields describe the published native API, not translated text
-        // routes; a mismatching base_url keeps the entry translated-only.
-        let native = self.api.get(api).is_some_and(|api| {
-            provider_definition(base_url_provider).is_some_and(|definition| {
-                api.base_url.as_deref() == Some(definition.default_base_url)
+        // Membership comes from the listing alone and is separate from
+        // callability. A protocol is confirmed only when the listing declares
+        // it and its base_url matches the registered Go endpoint for that
+        // protocol; protocols are never mixed even when they share a base.
+        // Ambiguous or unconfirmed entries keep their metadata (membership)
+        // but carry no default preference; they stay usable only through
+        // explicitly reviewed translated routes.
+        let chat_protocols = [
+            ("messages", "opencode-go-messages", "messages"),
+            ("responses", "opencode-go", "responses"),
+            ("chat-completions", "opencode-go", "default"),
+        ];
+        let confirmed = chat_protocols
+            .iter()
+            .filter(|(api, definition, _)| {
+                self.api.get(*api).is_some_and(|declared| {
+                    provider_definition(definition).is_some_and(|definition| {
+                        declared.base_url.as_deref() == Some(definition.default_base_url)
+                    })
+                })
             })
-        });
+            .map(|(_, _, endpoint)| *endpoint)
+            .collect::<Vec<&str>>();
+        let native = confirmed.len() == 1;
+        let endpoint = if let [only] = confirmed.as_slice() {
+            ((*only != "default") as bool)
+                .then(|| ProviderEndpointId::parse(*only).expect("valid OpenCode Go endpoint id"))
+        } else {
+            None
+        };
+        // Global fields describe the published native API only; translated
+        // text routes use their own conservative catalog policy.
         let supports_reasoning = native && self.capabilities.reasoning.supported;
         Some(BuiltInModelMetadata {
             model_ref: ModelRef::new(provider.clone(), id.to_string()),
             display_name: id.to_string(),
             description:
-                "Remote discovered OpenCode Go text model; membership and endpoint preference are derived from its published native API."
+                "Remote discovered OpenCode Go model; membership follows the listing. A route is confirmed only for a declared protocol whose base_url matches the registered Go endpoint; otherwise the model is a member but not callable by default."
                     .to_string(),
             context_window_tokens: native.then_some(self.limit.context).flatten().filter(|v| *v > 0),
             effective_context_window_percent: 95,

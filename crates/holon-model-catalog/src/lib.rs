@@ -1717,27 +1717,19 @@ fn built_in_entries() -> Vec<BuiltInModelMetadata> {
 fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
     let mut definitions = providers::route_definitions();
     let provider = provider_id("opencode-go");
-    // Translated text routes follow catalog membership directly: every
-    // OpenCode Go model gets the two non-preferred endpoints as conservative
-    // translated routes, derived from each entry's preferred endpoint rather
-    // than a hand-maintained ID whitelist.
-    for entry in built_in_entries()
-        .into_iter()
-        .filter(|entry| entry.model_ref.provider == provider)
-    {
-        let id = entry.model_ref.model.as_str().to_string();
-        let preferred = entry
-            .endpoint
-            .as_ref()
-            .map_or("default", ProviderEndpointId::as_str)
-            .to_string();
+    // Translated text routes are reviewed opt-in pairs, not a membership
+    // table: only (model, endpoint) combinations that have passed review and
+    // remain in the official listing keep translation permission. New or
+    // renamed IDs do not inherit it. Retired IDs (crouton-alpha-free,
+    // longcat-2.0, longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro) are dropped
+    // from the legacy reviewed table because they no longer appear in the
+    // listing.
+    let reviewed_pairs = providers::OPENCODE_GO_TRANSLATION_OPT_IN;
+    for &(id, _preferred) in reviewed_pairs {
         for endpoint in ["default", "messages", "responses"] {
-            if endpoint == preferred.as_str() {
-                continue;
-            }
             definitions.push(BuiltInModelRouteDefinition {
                 legacy_provider: provider.clone(),
-                model_ref: ModelRef::new(provider.clone(), &id),
+                model_ref: ModelRef::new(provider.clone(), id),
                 endpoint: ProviderEndpointId::parse(endpoint).expect("valid Go endpoint"),
                 policy: BuiltInModelRoutePolicy {
                     description: Some(
@@ -1755,7 +1747,7 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
                         image_generation: Some(false),
                         supports_reasoning: Some(false),
                         interactive_exec: Some(false),
-                        agent_turn: matches!(id.as_str(), "hy4" | "hy4-flash" | "crouton-alpha-free" | "longcat-2.5-free")
+                        agent_turn: matches!(id, "hy4" | "hy4-flash")
                             .then_some(false),
                         ..ModelCapabilityOverride::default()
                     },
