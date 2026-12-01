@@ -16,8 +16,10 @@ contracts behind those workflows.
 |---|---|
 | `POST /api/callbacks/wake/:callback_token` | `wake_hint`: wake the agent to inspect external state |
 | `POST /api/callbacks/enqueue/:callback_token` | `enqueue_message`: enqueue external callback content |
-| `POST /api/control/agents/:agent_id/reset-callback` | Authenticated control operation: revoke the current default capability and issue a replacement |
-| `GET /api/control/agents/:agent_id/external-triggers` | Read-only diagnostic list of retained active and revoked triggers (metadata and `token_fingerprint` only; supports `limit`, `cursor`, and 16-hex `fingerprint`) |
+| `POST /api/control/agents/:agent_id/external-triggers/ensure` | Authenticated control operation: return the active default `wake_hint` capability or create one on demand (`created`, `trigger_url`; `Cache-Control: no-store`) |
+| `POST /api/control/agents/:agent_id/external-triggers/revoke` | Authenticated control operation: revoke the active default capability or a specific `external_trigger_id` |
+| `POST /api/control/agents/:agent_id/reset-callback` | Authenticated control operation: revoke the current default capability and issue a replacement (compatibility route for rotation) |
+| `GET /api/control/agents/:agent_id/external-triggers` | Read-only diagnostic list of retained active and revoked triggers plus `callback_base_url_is_loopback` (metadata and `token_fingerprint` only; supports `limit`, `cursor`, and 16-hex `fingerprint`) |
 | `POST /api/control/agents/:agent_id/external-triggers/:external_trigger_id/reveal` | Reveal stored token and `trigger_url` for one active trigger; requires the independent static control token (`Cache-Control: no-store`) |
 
 A callback has one delivery mode and one `trigger_url`. The callback token is a
@@ -36,10 +38,12 @@ Callback payloads remain external evidence. They do not become operator
 instructions because the sender holds the callback URL. The callback routes have
 a 256 KB body limit; use stable source identifiers rather than large log dumps.
 
-Reset returns `ok`, `agent_id`, `external_trigger_id`, `trigger_url`,
-`delivery_mode`, and `status`. Treat the returned URL as secret and use it
-exactly as issued. Do not print it into a transcript, paste it into an issue, or
-store it in source control.
+`ensure` and `reset-callback` return `ok`, `agent_id`, `external_trigger_id`,
+`trigger_url`, `delivery_mode`, and `status` (`ensure` also includes `created`).
+Treat the returned URL as secret and use it exactly as issued. Do not print it
+into a transcript, paste it into an issue, or store it in source control.
+`revoke` accepts an optional `{"external_trigger_id": "..."}` body and returns
+`ok`, `agent_id`, and `revoked` metadata.
 
 When diagnosing an existing integration, `GET /api/control/agents/:agent_id/external-triggers`
 exposes only trigger metadata and 16-hex token fingerprints. Reading an active
@@ -49,15 +53,24 @@ stored token return `409 token_unavailable`.
 
 ## Default ingress and revocation
 
-The agent's runtime context supplies its default ingress capability. Use that
-capability for ordinary integrations rather than creating multiple triggers.
-`CreateExternalTrigger` is for supported compatibility or alternate-mode needs,
-not a way to bypass caller authority.
+Holon provisions an agent's default `wake_hint` ingress capability on demand
+rather than at agent initialization, and never injects the callback URL into
+model context. Reuse that single agent-scoped capability across ordinary
+integrations rather than creating separate triggers per run or WorkItem.
 
-`CancelExternalTrigger` takes `external_trigger_id` and revokes the capability.
-Reset invalidates the old default URL and provisions a new one. Stopping an agent
-revokes its external triggers; do not assume a sender's old secret remains valid
-when the agent is restarted.
+Manage the default ingress with `holon agent trigger` or the control-plane HTTP
+routes above:
+
+- `holon agent trigger status [--agent ID]`: print redacted metadata (`enabled`, `status`, `external_trigger_id`, `delivery_mode`, `token_fingerprint`, `created_at`, `callback_base_url_is_loopback`) without creating a trigger.
+- `holon agent trigger url [--agent ID]`: retrieve the active default wake URL or create it on demand without rotating it.
+- `holon agent trigger rotate [--agent ID]`: revoke the active default capability and issue a replacement (`holon agent reset-callback` remains available for compatibility).
+- `holon agent trigger revoke [--agent ID] [--id TRIGGER_ID]`: revoke the active default trigger or a specific trigger without issuing a replacement.
+
+In agent subprocess mode, `holon agent trigger` and the corresponding control
+routes (`ensure`, `revoke`, `reset-callback`, and list) are restricted to the
+calling agent's own ID and require the `ExternalTrigger` capability family.
+Stopping an agent revokes its external triggers; do not assume a sender's old
+secret remains valid when the agent is restarted.
 
 ## Timer operations
 

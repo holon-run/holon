@@ -122,7 +122,12 @@ holon (v0.61.0)
 │   ├── stop     Stop an agent
 │   ├── delete   Permanently delete an agent and its data
 │   ├── abort    Abort current run
-│   ├── reset-callback Reset the external trigger callback for an agent
+│   ├── reset-callback [compatibility] Rotate the external trigger callback for an agent
+│   ├── trigger  Manage an agent's external trigger ingress (url/status/rotate/revoke)
+│   │   ├── url     Ensure the default external trigger exists and print its wake URL
+│   │   ├── status  Print sanitized external trigger status
+│   │   ├── rotate  Rotate the default external trigger
+│   │   └── revoke  Revoke the default or an explicit external trigger
 │   └── model    Per-agent model configuration
 │       ├── get  Get agent model override
 │       ├── set  Set agent model override
@@ -240,6 +245,19 @@ Agent or overwrite conflicting user-managed state.
 `holon agent rename <AGENT_ID> --name <NAME>` updates the display name of a
 public self-owned agent and echoes the updated agent detail. The agent id is
 permanent; duplicate names are rejected with a readable conflict error.
+
+```bash
+holon agent trigger status --agent reviewer
+holon agent trigger url --agent reviewer
+holon agent trigger rotate --agent reviewer
+holon agent trigger revoke --agent reviewer
+```
+
+`holon agent trigger status` prints redacted metadata (including
+`callback_base_url_is_loopback`) without creating a trigger. `url` retrieves or
+provisions the default `wake_hint` URL on demand without rotating it, `rotate`
+replaces it, and `revoke` disables it (pass `--id <TRIGGER_ID>` to revoke a
+specific trigger; omit `--agent` in agent mode to target the calling agent). `holon agent reset-callback` stays available for compatibility.
 
 ### Model selection
 

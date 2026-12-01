@@ -8,14 +8,14 @@ order: 100
 
 在持续集成（CI）、代码审查、系统报警与团队协作等长周期任务中，让 Agent 持续运行循环轮询外部状态不仅耗尽模型 Token，还会白白占用进程与系统资源。
 
-在 Holon 中，你可以直接在 Web GUI 或终端对话中，用自然语言吩咐 Agent 配置外部事件 Webhook。Agent 会生成受保护的唤醒回调地址（Wake Callback），在发起长时间任务后进入**零 Token 消耗的挂起等待状态**。当 GitHub Actions 构建完成、GitLab 合并请求更新、或即时通讯工具（Slack / 飞书 / 企业微信 / 钉钉 / Alertmanager）发送通知时，Webhook 会瞬间唤醒 Agent。Agent 会严格遵守信任边界，主动核验外部真实状态，并安全交付工作闭环。
+在 Holon 中，你可以为 Agent 接入外部事件 Webhook，让它在等待长周期任务时进入**零 Token 消耗的挂起状态**。当 GitHub Actions 构建完成、GitLab 合并请求更新、或即时通讯工具（Slack / 飞书 / 企业微信 / 钉钉 / Alertmanager）发送通知时，Webhook 会唤醒 Agent；Agent 随后主动核验外部真实状态再继续推进。
 
 ## 前置条件
 
 - 正在运行的 Holon 运行时与 [Web GUI](./use-web-gui.md)（默认地址 `http://localhost:8080`）或 CLI 环境。
 - 一个处于活跃状态的长生命周期 Agent（例如负责审查或发布的 `builder` 或 `main`）。
 - 外部发送方（如 GitHub 仓库设置、监控报警系统或自建服务）能够通过网络访问该回调 URL（本机调试可使用内网或端口映射工具如 Cloudflare Tunnel / tailscale）。
-- 无需手动在终端拼接复杂的 `curl` 或 `jq` 命令，也无需手写底层 JSON：通过与 Agent 的自然语言对话即可完成回调获取、等待挂起与结果核验。
+- 无需手写底层 JSON：通过 `holon agent trigger url`（或让具备 `ExternalTrigger` 能力的 Agent）获取回调 URL，再在对话中交待等待与核验规则。
 
 ---
 
@@ -30,26 +30,30 @@ Holon 采用**事件驱动内核**，外部事件接入遵循两项核心架构�
 
 ---
 
-### 2. 在对话中获取 Webhook 回调地址
+### 2. 获取 Webhook 回调地址
 
-在 Web GUI 或对话窗口中，直接吩咐 Agent 提供用于集成的回调端点：
+Holon 按需创建每个 Agent 的默认 `wake_hint` 回调 URL，不会将其直接注入模型上下文。在有权限的终端执行 `holon agent trigger url --agent <agent_id>`（或让具备 `ExternalTrigger` 能力的 Agent 代为获取），查看返回的 `trigger_url`：
 
-**操作者对话示范**：
-> “我想把 GitHub Actions 的 CI 构建结果通知给你。请帮我获取一个专用的外部事件 Webhook 回调 URL，并告诉我如何在 GitHub 仓库中配置它。”
+```bash
+holon agent trigger url --agent <agent_id>
+```
 
-**Agent 的内部响应与指导**：
-Agent 会从当前运行时的入站凭据上下文（Ingress Capability）中读取受保护的回调端点，并向你反馈：
+如果只想检查触发器是否已激活、或确认 `callback_base_url` 是否仅监听本机回环而不想打印密钥，可执行：
 
-> “已为你准备好专用的外部唤醒 Webhook 端点：  
-> - **Webhook URL**：`https://your-holon-host.example.com/api/callbacks/wake/cb_xxxxxx...`  
-> - **HTTP 方法**：`POST`  
-> - **内容类型**：`application/json` 或空请求体即可  
-> 
-> **GitHub 仓库配置指引**：  
-> 1. 打开你的 GitHub 仓库 -> **Settings** -> **Webhooks** -> **Add webhook**；  
-> 2. 将上述 URL 粘贴到 **Payload URL**；  
-> 3. Content type 选择 `application/json`；  
-> 4. 在事件选择中，勾选 **Workflow runs**（工作流运行）即可。”
+```bash
+holon agent trigger status --agent <agent_id>
+```
+
+拿到 `trigger_url` 后，按以下步骤配置 GitHub 仓库 Webhook：
+
+- **Webhook URL**：`https://your-holon-host.example.com/api/callbacks/wake/cb_xxxxxx...`
+- **HTTP 方法**：`POST`
+- **内容类型**：`application/json` 或空请求体
+- **GitHub 仓库配置指引**：
+  1. 打开你的 GitHub 仓库 -> **Settings** -> **Webhooks** -> **Add webhook**。
+  2. 将 `trigger_url` 粘贴到 **Payload URL**。
+  3. Content type 选择 `application/json`。
+  4. 在事件选择中勾选 **Workflow runs**（工作流运行）。
 
 > **安全提醒**：该 URL 内嵌了专属的 Capability Secret，拥有该 URL 即可向该 Agent 发送唤醒信号。切勿将该 URL 提交到公开 Git 仓库或公开聊天频道。
 
@@ -103,12 +107,19 @@ curl -X POST "https://your-holon-host.example.com/api/callbacks/wake/cb_xxxxxx..
 ## 生产安全与凭据生命周期
 
 ### 1. 凭据轮换（Rotation）
-如果回调 URL 意外泄漏到公开日志中，或者团队成员发生变更，可以直接在对话中要求 Agent 轮换凭据：
+如果回调 URL 意外泄漏到公开日志中，或者团队成员发生变更，请立即通过 CLI 轮换凭据（也可委托具备 `ExternalTrigger` 能力的 Agent 执行）：
 
-**操作者对话示范**：
-> “请重置并更换当前的外部 Webhook 回调凭据，并给我新的 URL。”
+```bash
+holon agent trigger rotate --agent <agent_id>
+```
 
-Agent 会调用运行时控制接口吊销旧的凭据，并生成全新的 URL。旧 URL 会立刻失效并返回 404/401。
+轮换会吊销旧 URL 并生成新地址，旧地址的请求会立刻返回 `404`/`401`。如需停用外部回调而不生成新 URL，可执行：
+
+```bash
+holon agent trigger revoke --agent <agent_id>
+```
+
+不要把返回的 URL 留存在共享聊天记录、Issue 评论或版本控制中。
 
 ### 2. 停止 Agent 自动安全清理
 当一个临时 Agent 完成其历史使命并被安全删除时，Holon 运行时会自动注销并吊销该 Agent 绑定的所有外部 Webhook 触发器，防止出现孤儿端点或悬挂调用。

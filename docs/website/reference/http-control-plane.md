@@ -786,13 +786,38 @@ Reverts to the default model. Accepts an optional body:
 { "authority_class": "operator_instruction" }
 ```
 
+**`POST /api/control/agents/:id/external-triggers/ensure`** — Ensure default external trigger
+
+Returns the agent's active default `wake_hint` capability or creates one on
+demand (`ok`, `agent_id`, `external_trigger_id`, `trigger_url`, `delivery_mode`,
+`status`, and `created`) with `Cache-Control: no-store`. When called from an
+agent subprocess (`x-holon-caller-agent-id`), the caller may only target its own
+agent and must hold the `ExternalTrigger` capability.
+
+**`POST /api/control/agents/:id/external-triggers/revoke`** — Revoke external trigger
+
+Revokes the active default external trigger, or a specific trigger when
+`{"external_trigger_id": "..."}` is provided. Returns `ok`, `agent_id`, and
+`revoked` metadata (or `404` when an explicit `external_trigger_id` does not
+exist). Agent subprocess callers are scoped to their own agent and require the
+`ExternalTrigger` capability.
+
+**`POST /api/control/agents/:id/reset-callback`** — Rotate default external trigger
+
+Revokes the current default capability and issues a replacement (`ok`,
+`agent_id`, `external_trigger_id`, `trigger_url`, `delivery_mode`, and `status`).
+Agent subprocess callers are scoped to their own agent and require the `ExternalTrigger` capability.
+
 **`GET /api/control/agents/:id/external-triggers`** — List external triggers
 
 Read-only diagnostic list of retained active and revoked external triggers for
 the agent. Supports cursor pagination (`limit` 1–100, default 20; `cursor`) and
 an optional exact 16-lowercase-hex `fingerprint` filter. Returns trigger
-metadata and `token_fingerprint` only; plain-text tokens, full hashes, and
-callback URLs are never returned by this route.
+metadata, `token_fingerprint`, and `callback_base_url_is_loopback` only;
+plain-text tokens, full hashes, and callback URLs are never returned by this
+route. When called from an agent subprocess (`x-holon-caller-agent-id`), the
+caller may only list its own agent and must hold the `ExternalTrigger`
+capability.
 
 **`POST /api/control/agents/:id/external-triggers/:external_trigger_id/reveal`** — Reveal active external trigger token
 
