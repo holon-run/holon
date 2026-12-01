@@ -110,7 +110,7 @@ printf '%s\n' "${HOLON_HOME:-<default home>}"
 
 ### Gemini turn 因 Google Search 与 function tools 混发被 400 拒绝
 
-v0.63.0 之前，当 agent 的 web search 使用 Gemini 原生搜索、且 turn 同时携带 function tools 时，turn 的首个请求即被 Gemini API 以 HTTP 400 拒绝（`Please enable tool_config.include_server_side_tool_invocations to use Built-in tools with Function calling.`）。运行时将该 attempt 记为 `contract_error`，turn 转由 fallback 模型完成，任务本身仍能跑完，但 Gemini 路由持续失败。v0.63.0 起，运行时会在两种工具同时出现时自动附带所需的 opt-in 字段：升级到 v0.63.0-beta.20261129 或更高版本即可，无需调整配置。
+v0.63.0 之前，当 agent 的 web search 使用 Gemini 原生搜索、且 turn 同时携带 function tools 时，turn 的首个请求即被 Gemini API 以 HTTP 400 拒绝（`Please enable tool_config.include_server_side_tool_invocations to use Built-in tools with Function calling.`）。运行时将该 attempt 记为 `contract_error`，turn 转由 fallback 模型完成，任务本身仍能跑完，但 Gemini 路由持续失败。v0.63.0 起，运行时会在两种工具同时出现时自动附带所需的 opt-in 字段：升级到 v0.63.0 或更高版本即可，无需调整配置。
 
 ### “No available model” 或凭据失效
 

@@ -26,7 +26,7 @@ order: 1
 </div>
 <div class="home-client-pills">
 <a class="home-pill" href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS · App Store ↗</a>
-<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.62.0/holon-android-v0.62.0.apk">下载 Android APK ↗</a>
+<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.63.0/holon-android-v0.63.0.apk">下载 Android APK ↗</a>
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS 菜单栏应用 (.dmg) ↗</a>
 </div>
 <p class="home-mobile__links"><a href="https://testflight.apple.com/join/XkTfN12S">iOS · TestFlight 测试版 ↗</a> · <a href="/zh-CN/concepts/architecture-comparison">运行时架构对比 →</a> · <a href="/assets/lite-paper/holon-lite-paper-zh-CN.pdf" type="application/pdf" hreflang="zh-CN" aria-label="阅读中文版 Holon Lite Paper（PDF）">产品白皮书 (PDF) ↗</a></p>
@@ -102,7 +102,7 @@ order: 1
 </ul>
 <div class="home-mobile-stage__links">
 <a href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS App Store ↗</a>
-<a href="https://github.com/holon-run/holon/releases/download/v0.62.0/holon-android-v0.62.0.apk">下载 Android APK ↗</a>
+<a href="https://github.com/holon-run/holon/releases/download/v0.63.0/holon-android-v0.63.0.apk">下载 Android APK ↗</a>
 <a href="/zh-CN/guides/connect-ios-client">iOS 配对指南 →</a>
 </div>
 </div>
@@ -127,7 +127,7 @@ order: 1
 
 打开 `http://localhost:7878`，或运行 `holon tui`，创建第一个助手并安排任务。
 
-<p class="home-start__boundary">推荐版本：<a href="https://github.com/holon-run/holon/releases/tag/v0.62.0">v0.62.0</a></p>
+<p class="home-start__boundary">推荐版本：<a href="https://github.com/holon-run/holon/releases/tag/v0.63.0">v0.63.0</a></p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="/zh-CN/getting-started/">完整安装指南 · 各平台</a>
