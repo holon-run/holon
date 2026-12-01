@@ -1,0 +1,183 @@
+use crate::*;
+use rusqlite::{params, OptionalExtension};
+
+const BINDING_COLUMNS: &str = "binding_id,owner_agent_id,kind,generation,notify_policy,\
+    quiet_window_ms,max_hold_ms,status,config_json,remote_checkpoint,gap_detected,last_error,\
+    created_at,updated_at";
+
+impl InboxStore {
+    /// Create at generation 1, or update configuration without replacing the
+    /// binding's identity, generation, checkpoint or recorded health. Use
+    /// the fenced lifecycle methods for existing bindings' status changes.
+    pub fn upsert_binding(
+        &mut self,
+        spec: &BindingSpec,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        if spec.binding_id.is_empty() || spec.owner_agent_id.is_empty() {
+            return Err(InboxError::Invalid(
+                "binding and owner IDs must be nonempty",
+            ));
+        }
+        if spec.quiet_window_ms > i64::MAX as u64 || spec.max_hold_ms > i64::MAX as u64 {
+            return Err(InboxError::Invalid("binding wake window out of range"));
+        }
+        let tx = self.write()?;
+        if let Some(old) = binding(&tx, &spec.binding_id)? {
+            if old.spec.owner_agent_id != spec.owner_agent_id || old.spec.kind != spec.kind {
+                return Err(InboxError::ScopeMismatch);
+            }
+            if old.spec.status != spec.status {
+                return Err(InboxError::Invalid(
+                    "change binding status using a generation fence",
+                ));
+            }
+        }
+        tx.execute(
+            "INSERT INTO inbox_bindings
+                (binding_id,owner_agent_id,kind,notify_policy,quiet_window_ms,max_hold_ms,
+                 status,config_json,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)
+             ON CONFLICT(binding_id) DO UPDATE SET notify_policy=excluded.notify_policy,
+                 quiet_window_ms=excluded.quiet_window_ms,max_hold_ms=excluded.max_hold_ms,
+                 config_json=excluded.config_json,updated_at=excluded.updated_at",
+            params![
+                spec.binding_id,
+                spec.owner_agent_id,
+                spec.kind.sql(),
+                spec.notify_policy.sql(),
+                spec.quiet_window_ms,
+                spec.max_hold_ms,
+                spec.status.sql(),
+                spec.config.to_string(),
+                stamp(now)
+            ],
+        )?;
+        finish_binding(tx, &spec.binding_id)
+    }
+
+    pub fn get_binding(&self, owner: &str, id: &str) -> Result<Option<InboxBinding>> {
+        let binding = binding(&self.conn, id)?;
+        match binding {
+            Some(b) if b.spec.owner_agent_id != owner => Err(InboxError::ScopeMismatch),
+            other => Ok(other),
+        }
+    }
+
+    pub fn list_bindings(&self, owner: &str) -> Result<Vec<InboxBinding>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {BINDING_COLUMNS} FROM inbox_bindings WHERE owner_agent_id=?1
+             ORDER BY binding_id"
+        ))?;
+        let rows = stmt.query_map([owner], read_binding)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_binding_status(
+        &mut self,
+        scope: BindingScope<'_>,
+        status: BindingStatus,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        let tx = self.write()?;
+        let old = scoped_binding(&tx, scope)?;
+        if old.spec.status != status
+            && (old.spec.status == BindingStatus::Revoked || status == BindingStatus::Revoked)
+        {
+            return Err(InboxError::Invalid(
+                "revocation or reuse requires a generation bump",
+            ));
+        }
+        tx.execute(
+            "UPDATE inbox_bindings SET status=?2,
+             last_error=CASE WHEN ?2='active' THEN NULL ELSE last_error END,updated_at=?3
+             WHERE binding_id=?1",
+            params![scope.binding_id, status.sql(), stamp(now)],
+        )?;
+        finish_binding(tx, scope.binding_id)
+    }
+
+    /// Fence the previous source incarnation, discard its polling progress
+    /// and cancel its active claim routes. Retain all previously received entries.
+    pub fn bump_or_revoke_binding_generation(
+        &mut self,
+        scope: BindingScope<'_>,
+        status: BindingStatus,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        let tx = self.write()?;
+        scoped_binding(&tx, scope)?;
+        if scope.generation == i64::MAX as u64 {
+            return Err(InboxError::Invalid("binding generation exhausted"));
+        }
+        let now = stamp(now);
+        tx.execute(
+            "UPDATE inbox_bindings SET generation=generation+1,status=?2,
+             remote_checkpoint=NULL,gap_detected=0,last_error=NULL,updated_at=?3 WHERE binding_id=?1",
+            params![scope.binding_id, status.sql(), now],
+        )?;
+        tx.execute(
+            "UPDATE inbox_wait_claims SET admission_status='cancelled',updated_at=?4
+             WHERE owner_agent_id=?1 AND binding_id=?2 AND binding_generation=?3
+               AND admission_status IN ('armed','matched_pending')",
+            params![
+                scope.owner_agent_id,
+                scope.binding_id,
+                scope.generation,
+                now
+            ],
+        )?;
+        finish_binding(tx, scope.binding_id)
+    }
+}
+
+fn finish_binding(tx: Transaction<'_>, id: &str) -> Result<InboxBinding> {
+    let result = binding(&tx, id)?.ok_or(InboxError::BindingNotFound)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn scoped_binding(conn: &Connection, scope: BindingScope<'_>) -> Result<InboxBinding> {
+    let b = binding(conn, scope.binding_id)?.ok_or(InboxError::BindingNotFound)?;
+    if b.spec.owner_agent_id != scope.owner_agent_id {
+        return Err(InboxError::ScopeMismatch);
+    }
+    if b.generation != scope.generation {
+        return Err(InboxError::StaleGeneration {
+            expected: b.generation,
+            supplied: scope.generation,
+        });
+    }
+    Ok(b)
+}
+
+fn binding(conn: &Connection, id: &str) -> Result<Option<InboxBinding>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {BINDING_COLUMNS} FROM inbox_bindings WHERE binding_id=?1"),
+            [id],
+            read_binding,
+        )
+        .optional()?)
+}
+
+fn read_binding(row: &Row<'_>) -> rusqlite::Result<InboxBinding> {
+    Ok(InboxBinding {
+        spec: BindingSpec {
+            binding_id: row.get(0)?,
+            owner_agent_id: row.get(1)?,
+            kind: BindingKind::read(row, 2)?,
+            notify_policy: NotifyPolicy::read(row, 4)?,
+            quiet_window_ms: row.get(5)?,
+            max_hold_ms: row.get(6)?,
+            status: BindingStatus::read(row, 7)?,
+            config: parse_column(row, 8, |s| Ok(serde_json::from_str(s)?))?,
+        },
+        generation: row.get(3)?,
+        remote_checkpoint: row.get(9)?,
+        gap_detected: row.get(10)?,
+        last_error: row.get(11)?,
+        created_at: date(row, 12)?,
+        updated_at: date(row, 13)?,
+    })
+}

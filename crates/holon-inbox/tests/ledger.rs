@@ -1,0 +1,931 @@
+use chrono::{DateTime, TimeDelta, Utc};
+use holon_inbox::{
+    AgentStatus, ArmWait, Backpressure, BatchProgress, BindingKind, BindingScope, BindingSpec,
+    BindingStatus, DueWake, EntryRef, InboxConfig, InboxError, InboxStore, IncomingEvent,
+    IncomingPayload, NotifyPolicy, ReadQuery, Receipt, WaitKey, WaitStatus, WakeClass,
+};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+fn at(ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(1_770_000_000, 0).unwrap() + TimeDelta::milliseconds(ms)
+}
+
+fn bind_with(
+    store: &mut InboxStore,
+    owner: &'static str,
+    id: &'static str,
+    kind: BindingKind,
+    policy: NotifyPolicy,
+) -> BindingScope<'static> {
+    let binding = store
+        .upsert_binding(
+            &BindingSpec {
+                binding_id: id.into(),
+                owner_agent_id: owner.into(),
+                kind,
+                notify_policy: policy,
+                quiet_window_ms: 100,
+                max_hold_ms: 230,
+                status: BindingStatus::Active,
+                config: json!({}),
+            },
+            at(0),
+        )
+        .unwrap();
+    BindingScope {
+        owner_agent_id: owner,
+        binding_id: id,
+        generation: binding.generation,
+    }
+}
+
+fn bind(store: &mut InboxStore, owner: &'static str, id: &'static str) -> BindingScope<'static> {
+    bind_with(
+        store,
+        owner,
+        id,
+        BindingKind::ExternalTrigger,
+        NotifyPolicy::Coalesced,
+    )
+}
+
+fn event<'a>(id: Option<&'a str>, bytes: Option<&'a [u8]>) -> IncomingEvent<'a> {
+    static PROVENANCE: OnceLock<Value> = OnceLock::new();
+    IncomingEvent {
+        external_event_id: id,
+        source: "fixture",
+        event_name: "delivery",
+        subject: Some("subject"),
+        group_key: None,
+        wake_class: WakeClass::Immediate,
+        summary: "test delivery",
+        provenance: PROVENANCE.get_or_init(|| json!({"test": true})),
+        // Deliberately independent of the receive timestamps used in tests.
+        occurred_at: at(0),
+        payload: bytes.map(|bytes| IncomingPayload {
+            content_type: "application/octet-stream",
+            bytes,
+        }),
+    }
+}
+
+fn inserted(receipt: Receipt) -> EntryRef {
+    match receipt {
+        Receipt::Inserted(entry) => entry,
+        other => panic!("expected an insertion, got {other:?}"),
+    }
+}
+
+fn put(store: &mut InboxStore, scope: BindingScope<'_>, id: &str, ms: i64) -> EntryRef {
+    inserted(
+        store
+            .ingest(scope, event(Some(id), Some(b"data")), at(ms))
+            .unwrap(),
+    )
+}
+
+fn wait<'a>(
+    binding: BindingScope<'a>,
+    wait_id: &'a str,
+    after_position: u64,
+    subject: Option<&'a str>,
+) -> ArmWait<'a> {
+    ArmWait {
+        binding,
+        wait_id,
+        wait_generation: 1,
+        work_item_id: Some(wait_id),
+        after_position,
+        subject,
+    }
+}
+
+fn key<'a>(scope: BindingScope<'a>, wait_id: &'a str) -> WaitKey<'a> {
+    WaitKey {
+        owner_agent_id: scope.owner_agent_id,
+        wait_id,
+        wait_generation: 1,
+    }
+}
+
+#[test]
+fn idempotency_is_scoped_by_binding_and_generation_with_per_owner_positions() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let a = bind(&mut store, "alice", "hook-a");
+    let a2 = bind(&mut store, "alice", "hook-b");
+    let b = bind(&mut store, "bob", "hook-c");
+    let incoming = event(Some("same-upstream-id"), Some(b"payload"));
+
+    let first = inserted(store.ingest(a, incoming, at(1)).unwrap());
+    assert_eq!(first.position, 1);
+    store
+        .mark_wake_discharged("alice", first.position, at(2))
+        .unwrap();
+    let before_retry = store.agent_status("alice").unwrap();
+    assert_eq!(
+        store.ingest(a, incoming, at(3)).unwrap(),
+        Receipt::Duplicate(first.clone()),
+    );
+    assert_eq!(store.agent_status("alice").unwrap(), before_retry);
+    assert!(store.list_due_agent_wakes(at(3)).unwrap().is_empty());
+
+    let other_binding = inserted(store.ingest(a2, incoming, at(4)).unwrap());
+    let other_owner = inserted(store.ingest(b, incoming, at(5)).unwrap());
+    assert_eq!(other_binding.position, 2);
+    assert_eq!(other_owner.position, 1);
+    assert_ne!(other_binding.entry_id, first.entry_id);
+    assert_ne!(other_owner.entry_id, first.entry_id);
+    store.ack_ids("alice", &[&first.entry_id], at(6)).unwrap();
+    for (owner, entry) in [("alice", &other_binding), ("bob", &other_owner)] {
+        assert!(store
+            .read_entry_detail(owner, &entry.entry_id)
+            .unwrap()
+            .metadata
+            .acked_at
+            .is_none());
+    }
+
+    let next = store
+        .bump_or_revoke_binding_generation(a, BindingStatus::Active, at(7))
+        .unwrap();
+    assert!(next.generation > a.generation);
+    assert!(matches!(
+        store.ingest(a, incoming, at(8)),
+        Err(InboxError::StaleGeneration { expected, supplied })
+            if expected == next.generation && supplied == a.generation
+    ));
+    let next_scope = BindingScope {
+        generation: next.generation,
+        ..a
+    };
+    let next_entry = inserted(store.ingest(next_scope, incoming, at(9)).unwrap());
+    assert_eq!(next_entry.position, 3);
+    assert_eq!(
+        store.ingest(next_scope, incoming, at(10)).unwrap(),
+        Receipt::Duplicate(next_entry),
+    );
+    let wrong_owner = BindingScope {
+        owner_agent_id: "bob",
+        ..a2
+    };
+    assert!(matches!(
+        store.get_binding("bob", a2.binding_id),
+        Err(InboxError::ScopeMismatch)
+    ));
+    assert!(store.ingest(wrong_owner, incoming, at(11)).is_err());
+    assert!(store.read_entry_detail("bob", &first.entry_id).is_err());
+    assert_eq!(store.agent_status("bob").unwrap().head_position, 1);
+}
+
+#[test]
+fn payload_conflict_quarantines_the_id_and_the_tombstone_survives_entry_prune() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "hook-a");
+    let original = event(Some("replay-id"), Some(b"first"));
+    let different = event(Some("replay-id"), Some(b"other"));
+    let first = inserted(store.ingest(scope, original, at(1)).unwrap());
+
+    assert!(matches!(
+        store.ingest(scope, different, at(2)),
+        Err(InboxError::ExternalIdConflict { first: existing }) if existing == first
+    ));
+    let unchanged = store.read_entry_detail("alice", &first.entry_id).unwrap();
+    assert_eq!(unchanged.payload.unwrap().bytes.as_slice(), b"first");
+    assert_eq!(store.agent_status("alice").unwrap().head_position, 1);
+    assert!(store
+        .get_binding("alice", "hook-a")
+        .unwrap()
+        .unwrap()
+        .last_error
+        .is_some());
+
+    store.ack_through("alice", first.position, at(3)).unwrap();
+    store
+        .prune_retained(at(1_000), TimeDelta::milliseconds(100))
+        .unwrap();
+    assert!(matches!(
+        store.read_entry_detail("alice", &first.entry_id),
+        Err(InboxError::EntryNotFound)
+    ));
+    assert_eq!(
+        store.ingest(scope, original, at(1_001)).unwrap(),
+        Receipt::Duplicate(first.clone()),
+    );
+    assert!(matches!(
+        store.ingest(scope, different, at(1_002)),
+        Err(InboxError::ExternalIdConflict { first: existing }) if existing == first
+    ));
+    assert_eq!(store.agent_status("alice").unwrap().head_position, 1);
+
+    let db = Connection::open(&path).unwrap();
+    let quarantined: bool = db
+        .query_row(
+            "SELECT conflict_quarantined FROM inbox_dedup_tombstones
+             WHERE binding_id = ?1 AND external_event_id = 'replay-id'",
+            [scope.binding_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(quarantined);
+}
+
+#[test]
+fn redundant_empty_ping_does_not_change_the_wake_gate_or_retry() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "hook-a");
+    let ping = event(None, None);
+    let windowed = IncomingEvent {
+        wake_class: WakeClass::Windowed,
+        ..ping
+    };
+    let first = inserted(store.ingest(scope, windowed, at(10)).unwrap());
+    let held = store.agent_status("alice").unwrap();
+    assert_eq!(held.wake_hold_until, Some(at(110)));
+    assert_eq!(
+        store.ingest(scope, ping, at(20)).unwrap(),
+        Receipt::CoalescedPing(first.clone()),
+    );
+    assert_eq!(
+        store.agent_status("alice").unwrap(),
+        AgentStatus {
+            oldest_unread_at: Some(at(20)),
+            ..held
+        },
+    );
+    assert!(store.list_due_agent_wakes(at(109)).unwrap().is_empty());
+    assert_eq!(store.list_due_agent_wakes(at(110)).unwrap().len(), 1);
+
+    store
+        .record_wake_failure("alice", "test retry", at(200), at(110))
+        .unwrap();
+    let retrying = store.agent_status("alice").unwrap();
+    assert_eq!(retrying.wake_attempts, 1);
+    assert_eq!(retrying.next_wake_retry_at, Some(at(200)));
+    assert_eq!(retrying.last_wake_error.as_deref(), Some("test retry"));
+    assert_eq!(
+        store
+            .ingest(scope, event(None, Some(b"")), at(120))
+            .unwrap(),
+        Receipt::CoalescedPing(first.clone()),
+    );
+    assert_eq!(
+        store.agent_status("alice").unwrap(),
+        AgentStatus {
+            oldest_unread_at: Some(at(120)),
+            ..retrying
+        },
+    );
+    assert!(store.list_due_agent_wakes(at(199)).unwrap().is_empty());
+    assert_eq!(store.list_due_agent_wakes(at(200)).unwrap().len(), 1);
+
+    store
+        .mark_wake_discharged("alice", first.position, at(200))
+        .unwrap();
+    assert_eq!(
+        store.ingest(scope, ping, at(210)).unwrap(),
+        Receipt::CoalescedPing(first.clone()),
+    );
+    assert!(store.list_due_agent_wakes(at(220)).unwrap().is_empty());
+    let discharged = store.agent_status("alice").unwrap();
+    assert_eq!(discharged.unread_count, 1);
+    assert_eq!(discharged.wake_attempts, 0);
+    assert_eq!(discharged.next_wake_retry_at, None);
+    assert_eq!(discharged.last_wake_error, None);
+    assert_eq!(
+        store
+            .read_entry_detail("alice", &first.entry_id)
+            .unwrap()
+            .metadata
+            .received_at,
+        at(210),
+    );
+    store.ack_through("alice", first.position, at(230)).unwrap();
+    let fresh = inserted(store.ingest(scope, ping, at(240)).unwrap());
+    assert_eq!(fresh.position, first.position + 1);
+    assert_eq!(store.list_due_agent_wakes(at(240)).unwrap().len(), 1);
+}
+
+#[test]
+fn quiet_and_record_only_do_not_wake_windowed_is_capped_and_immediate_flushes() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let quiet = bind_with(
+        &mut store,
+        "alice",
+        "quiet-hook",
+        BindingKind::ExternalTrigger,
+        NotifyPolicy::Quiet,
+    );
+    let normal = bind(&mut store, "alice", "normal-hook");
+    let fixture = event(Some("one"), Some(b"data"));
+    let record_only = IncomingEvent {
+        wake_class: WakeClass::RecordOnly,
+        ..fixture
+    };
+    let windowed = IncomingEvent {
+        wake_class: WakeClass::Windowed,
+        ..fixture
+    };
+    let emit_window = |store: &mut InboxStore, id: &str, ms| {
+        store
+            .ingest(
+                normal,
+                IncomingEvent {
+                    external_event_id: Some(id),
+                    ..windowed
+                },
+                at(ms),
+            )
+            .unwrap();
+    };
+
+    store.ingest(quiet, fixture, at(1)).unwrap();
+    store.ingest(normal, record_only, at(2)).unwrap();
+    let silent = store.agent_status("alice").unwrap();
+    assert_eq!(silent.head_position, 2);
+    assert_eq!(silent.eligible_wake_position, 0);
+    assert!(store.list_due_agent_wakes(at(2)).unwrap().is_empty());
+
+    for (id, received, deadline) in [("w1", 10, 110), ("w2", 100, 200), ("w3", 190, 240)] {
+        emit_window(&mut store, id, received);
+        let held = store.agent_status("alice").unwrap();
+        assert_eq!(held.wake_window_started_at, Some(at(10)));
+        assert_eq!(held.wake_hold_until, Some(at(deadline)));
+        assert!(store
+            .list_due_agent_wakes(at(deadline - 1))
+            .unwrap()
+            .is_empty());
+    }
+
+    let last = inserted(
+        store
+            .ingest(
+                normal,
+                IncomingEvent {
+                    external_event_id: Some("recorded-after-window"),
+                    ..record_only
+                },
+                at(200),
+            )
+            .unwrap(),
+    );
+    let eligible = last.position - 1;
+    assert_eq!(
+        store.list_due_agent_wakes(at(240)).unwrap(),
+        vec![DueWake {
+            owner_agent_id: "alice".into(),
+            eligible_wake_position: eligible,
+            through_position: last.position,
+        }],
+    );
+    store
+        .mark_wake_discharged("alice", last.position, at(240))
+        .unwrap();
+    assert!(store.list_due_agent_wakes(at(241)).unwrap().is_empty());
+
+    emit_window(&mut store, "w4", 250);
+    assert!(store.list_due_agent_wakes(at(251)).unwrap().is_empty());
+    let immediate = put(&mut store, normal, "immediate", 252);
+    let flushed = store.agent_status("alice").unwrap();
+    assert_eq!(flushed.wake_window_started_at, None);
+    assert_eq!(flushed.wake_hold_until, None);
+    assert_eq!(
+        store.list_due_agent_wakes(at(252)).unwrap(),
+        vec![DueWake {
+            owner_agent_id: "alice".into(),
+            eligible_wake_position: immediate.position,
+            through_position: immediate.position,
+        }],
+    );
+    store
+        .mark_wake_discharged("alice", immediate.position, at(253))
+        .unwrap();
+    let done = store.agent_status("alice").unwrap();
+    assert_eq!(done.discharged_position, immediate.position);
+    assert_eq!(done.unread_count, immediate.position);
+    assert!(store.list_due_agent_wakes(at(1_000)).unwrap().is_empty());
+}
+
+#[test]
+fn wait_registered_after_delivery_can_claim_an_already_acked_event() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "hook-a");
+    let other = bind(&mut store, "alice", "hook-b");
+    let anchor = put(&mut store, scope, "anchor", 1);
+    put(&mut store, other, "wrong-binding", 2);
+    store
+        .ingest(
+            scope,
+            IncomingEvent {
+                subject: Some("not-requested"),
+                ..event(Some("wrong-subject"), Some(b"data"))
+            },
+            at(3),
+        )
+        .unwrap();
+    let matching = put(&mut store, scope, "match", 4);
+    store
+        .ack_ids("alice", &[&matching.entry_id], at(5))
+        .unwrap();
+
+    let spec = wait(scope, "work-1", anchor.position, Some("subject"));
+    let claim = store.arm_wait_claim(spec, at(6)).unwrap();
+    assert_eq!(claim.admission_status, WaitStatus::MatchedPending);
+    assert_eq!(claim.matched.as_ref(), Some(&matching));
+    assert_eq!(claim.work_item_id.as_deref(), Some("work-1"));
+    assert_eq!(
+        store.take_matched_wait_claims("alice", Some(1)).unwrap(),
+        vec![claim.clone()],
+    );
+    assert!(store
+        .take_matched_wait_claims("bob", None)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .mark_wait_admitted(
+            WaitKey {
+                wait_generation: 2,
+                ..key(scope, spec.wait_id)
+            },
+            at(7),
+        )
+        .is_err());
+    let admitted = store
+        .mark_wait_admitted(key(scope, spec.wait_id), at(8))
+        .unwrap();
+    assert_eq!(admitted.admission_status, WaitStatus::Admitted);
+    assert_eq!(admitted.matched, claim.matched);
+    assert!(store
+        .take_matched_wait_claims("alice", None)
+        .unwrap()
+        .is_empty());
+    let second = store
+        .arm_wait_claim(
+            wait(scope, "work-2", anchor.position, Some("subject")),
+            at(9),
+        )
+        .unwrap();
+    assert_eq!(second.admission_status, WaitStatus::Armed);
+    assert_eq!(second.matched, None);
+}
+
+#[test]
+fn delivery_matches_earliest_armed_wait_once_without_acking() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "hook-a");
+    let earlier = wait(scope, "z-earlier", 0, Some("subject"));
+    let later = wait(scope, "a-later", 0, None);
+    assert_eq!(
+        store
+            .arm_wait_claim(earlier, at(1))
+            .unwrap()
+            .admission_status,
+        WaitStatus::Armed,
+    );
+    assert_eq!(
+        store.arm_wait_claim(later, at(2)).unwrap().admission_status,
+        WaitStatus::Armed,
+    );
+    let first = put(&mut store, scope, "first", 3);
+    let pending = store.take_matched_wait_claims("alice", None).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].wait_id, earlier.wait_id);
+    assert_eq!(pending[0].admission_status, WaitStatus::MatchedPending);
+    assert_eq!(pending[0].matched.as_ref(), Some(&first));
+    assert!(store
+        .read_entry_detail("alice", &first.entry_id)
+        .unwrap()
+        .metadata
+        .acked_at
+        .is_none());
+    assert_eq!(store.agent_status("alice").unwrap().unread_count, 1);
+
+    store.ack_ids("alice", &[&first.entry_id], at(4)).unwrap();
+    assert_eq!(
+        store
+            .ingest(scope, event(Some("first"), Some(b"data")), at(5))
+            .unwrap(),
+        Receipt::Duplicate(first),
+    );
+    assert_eq!(
+        store.take_matched_wait_claims("alice", None).unwrap(),
+        pending
+    );
+    let admitted = store
+        .mark_wait_admitted(key(scope, earlier.wait_id), at(6))
+        .unwrap();
+    assert_eq!(admitted.admission_status, WaitStatus::Admitted);
+
+    let second = put(&mut store, scope, "second", 7);
+    let pending = store.take_matched_wait_claims("alice", None).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].wait_id, later.wait_id);
+    assert_eq!(pending[0].matched.as_ref(), Some(&second));
+    assert_eq!(
+        store
+            .cancel_wait_claim(key(scope, later.wait_id), at(8))
+            .unwrap()
+            .admission_status,
+        WaitStatus::Cancelled,
+    );
+    assert!(store
+        .take_matched_wait_claims("alice", None)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn each_backpressure_limit_rejects_the_new_entry_without_evicting_unread_data() {
+    for (reason, config, existing, attempted) in [
+        (
+            Backpressure::PayloadBytes,
+            InboxConfig {
+                max_payload_bytes: 3,
+                ..InboxConfig::default()
+            },
+            None,
+            &b"four"[..],
+        ),
+        (
+            Backpressure::UnreadCount,
+            InboxConfig {
+                max_unread_count: 1,
+                ..InboxConfig::default()
+            },
+            Some(&b"ok"[..]),
+            &b"x"[..],
+        ),
+        (
+            Backpressure::UnreadBytes,
+            InboxConfig {
+                max_unread_bytes: 3,
+                ..InboxConfig::default()
+            },
+            Some(&b"ok"[..]),
+            &b"xx"[..],
+        ),
+    ] {
+        let mut store = InboxStore::open_in_memory(config).unwrap();
+        let scope = bind(&mut store, "alice", "hook-a");
+        let prior = existing.map(|bytes| {
+            inserted(
+                store
+                    .ingest(scope, event(Some("prior"), Some(bytes)), at(1))
+                    .unwrap(),
+            )
+        });
+        let before = store.agent_status("alice").unwrap();
+        let rejected = store.ingest(scope, event(Some("rejected"), Some(attempted)), at(2));
+        assert!(
+            matches!(&rejected, Err(InboxError::Backpressure(limit)) if *limit == reason),
+            "{reason:?}: got {rejected:?}",
+        );
+        let after = store.agent_status("alice").unwrap();
+        assert_eq!(after.head_position, before.head_position);
+        assert_eq!(after.eligible_wake_position, before.eligible_wake_position);
+        assert_eq!(after.unread_count, before.unread_count);
+        assert_eq!(after.unread_bytes, before.unread_bytes);
+        assert_eq!(after.oldest_unread_at, before.oldest_unread_at);
+        let health = store
+            .get_binding("alice", scope.binding_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(health.spec.status, BindingStatus::Degraded);
+        assert!(health.last_error.is_some());
+        if let (Some(prior), Some(bytes)) = (prior, existing) {
+            let detail = store.read_entry_detail("alice", &prior.entry_id).unwrap();
+            assert_eq!(detail.metadata.acked_at, None);
+            assert_eq!(detail.payload.unwrap().bytes.as_slice(), bytes);
+        }
+    }
+}
+
+#[test]
+fn retention_keeps_later_acks_until_the_unread_prefix_ages_out() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "hook-a");
+    let first = put(&mut store, scope, "first", 1);
+    let second = put(&mut store, scope, "second", 2);
+    store.ack_ids("alice", &[&second.entry_id], at(3)).unwrap();
+
+    let retention = TimeDelta::milliseconds(100);
+    let assert_blocked = |store: &mut InboxStore, now| {
+        let result = store.prune_retained(now, retention).unwrap();
+        assert_eq!((result.entries_deleted, result.floors_advanced), (0, 0));
+        assert_eq!(
+            store.agent_status("alice").unwrap().retained_floor_position,
+            0
+        );
+        assert_eq!(
+            store
+                .read_entry_detail("alice", &second.entry_id)
+                .unwrap()
+                .metadata
+                .acked_at,
+            Some(at(3)),
+        );
+    };
+    assert_blocked(&mut store, at(1_000));
+    store
+        .ack_through("alice", first.position, at(1_100))
+        .unwrap();
+    assert_blocked(&mut store, at(1_199));
+
+    let result = store.prune_retained(at(1_200), retention).unwrap();
+    assert_eq!((result.entries_deleted, result.floors_advanced), (2, 1));
+    let status = store.agent_status("alice").unwrap();
+    assert_eq!(status.retained_floor_position, second.position);
+    assert_eq!(status.retained_floor_position, status.head_position);
+}
+
+#[test]
+fn retention_stops_at_active_claim_then_prunes_the_newly_eligible_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "alice", "hook-a");
+    let blocker = put(&mut store, scope, "unread", 1);
+    let claim_wait = wait(scope, "protect", blocker.position, None);
+    store.arm_wait_claim(claim_wait, at(2)).unwrap();
+    let claimed = put(&mut store, scope, "claimed", 3);
+    let later = put(&mut store, scope, "later", 4);
+    let newest = put(&mut store, scope, "newest", 5);
+    store
+        .ack_ids("alice", &[&claimed.entry_id, &later.entry_id], at(6))
+        .unwrap();
+
+    let db = Connection::open(&path).unwrap();
+    let payload_exists = |entry: &EntryRef| -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_payloads WHERE entry_id = ?1)",
+            [&entry.entry_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let retention = TimeDelta::milliseconds(100);
+    let result = store.prune_retained(at(1_000), retention).unwrap();
+    assert_eq!((result.entries_deleted, result.floors_advanced), (0, 0));
+    let status = store.agent_status("alice").unwrap();
+    assert_eq!(status.retained_floor_position, 0);
+    assert_eq!(status.unread_count, 2);
+    assert!(payload_exists(&later));
+    assert!(payload_exists(&claimed));
+    assert!(payload_exists(&blocker));
+    assert_eq!(
+        store
+            .read_entry_detail("alice", &claimed.entry_id)
+            .unwrap()
+            .metadata
+            .acked_at,
+        Some(at(6)),
+    );
+
+    store
+        .ack_through("alice", blocker.position, at(1_001))
+        .unwrap();
+    let result = store.prune_retained(at(1_200), retention).unwrap();
+    assert_eq!((result.entries_deleted, result.floors_advanced), (1, 1));
+    assert_eq!(
+        store.agent_status("alice").unwrap().retained_floor_position,
+        blocker.position,
+    );
+    assert!(!payload_exists(&blocker));
+    assert!(payload_exists(&claimed));
+    assert!(payload_exists(&later));
+
+    store
+        .mark_wait_admitted(key(scope, claim_wait.wait_id), at(1_201))
+        .unwrap();
+    let result = store.prune_retained(at(1_202), retention).unwrap();
+    assert_eq!((result.entries_deleted, result.floors_advanced), (2, 1));
+    assert_eq!(
+        store.agent_status("alice").unwrap().retained_floor_position,
+        later.position,
+    );
+    assert!(!payload_exists(&claimed));
+    assert!(!payload_exists(&later));
+    assert!(payload_exists(&newest));
+
+    for after_position in [0, later.position - 1] {
+        let below = ReadQuery {
+            after_position,
+            ..ReadQuery::default()
+        };
+        assert!(matches!(
+            store.read_entries("alice", below, at(1_203)),
+            Err(InboxError::GapDetected { retained_floor_position })
+                if retained_floor_position == later.position
+        ));
+        assert!(matches!(
+            store.arm_wait_claim(wait(scope, "old-anchor", after_position, None), at(1_203)),
+            Err(InboxError::GapDetected { retained_floor_position })
+                if retained_floor_position == later.position
+        ));
+    }
+    let page = store
+        .read_entries(
+            "alice",
+            ReadQuery {
+                after_position: later.position,
+                ..ReadQuery::default()
+            },
+            at(1_203),
+        )
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].latest.entry, newest);
+    let floor_wait = store
+        .arm_wait_claim(wait(scope, "floor-anchor", later.position, None), at(1_203))
+        .unwrap();
+    assert_eq!(floor_wait.matched, Some(newest));
+}
+
+#[test]
+fn storage_error_mid_batch_rolls_back_entries_progress_wake_and_wait_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let mut store = InboxStore::open(&path, InboxConfig::default()).unwrap();
+    let scope = bind_with(
+        &mut store,
+        "alice",
+        "subscription",
+        BindingKind::McpSubscription,
+        NotifyPolicy::Coalesced,
+    );
+    let initial = store
+        .ingest_batch(
+            scope,
+            &[event(Some("initial"), Some(b"data"))],
+            BatchProgress {
+                remote_checkpoint: Some("initial-cursor"),
+                gap_detected: Some(false),
+            },
+            at(1),
+        )
+        .unwrap();
+    let anchor = inserted(initial.into_iter().next().unwrap());
+    store
+        .mark_wake_discharged("alice", anchor.position, at(2))
+        .unwrap();
+    store
+        .arm_wait_claim(wait(scope, "page-match", anchor.position, None), at(3))
+        .unwrap();
+    let before = store.agent_status("alice").unwrap();
+    let db = Connection::open(&path).unwrap();
+    // Fail on the second INSERT, after the first event can mutate the transaction.
+    db.execute_batch(
+        "CREATE TRIGGER reject_batch_tail BEFORE INSERT ON inbox_entries
+         WHEN NEW.external_event_id = 'abort-this-entry'
+         BEGIN SELECT RAISE(ABORT, 'test failure in second insert'); END;",
+    )
+    .unwrap();
+    let first = event(Some("first-of-page"), Some(b"data"));
+    let progress = BatchProgress {
+        remote_checkpoint: Some("next-cursor"),
+        gap_detected: Some(true),
+    };
+    assert!(matches!(
+        store.ingest_batch(
+            scope,
+            &[first, event(Some("abort-this-entry"), Some(b"data"))],
+            progress,
+            at(4),
+        ),
+        Err(InboxError::Storage(_))
+    ));
+    let binding = store
+        .get_binding("alice", scope.binding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.remote_checkpoint.as_deref(), Some("initial-cursor"));
+    assert!(!binding.gap_detected);
+    assert_eq!(store.agent_status("alice").unwrap(), before);
+    assert!(store.list_due_agent_wakes(at(4)).unwrap().is_empty());
+    assert!(store
+        .take_matched_wait_claims("alice", None)
+        .unwrap()
+        .is_empty());
+    for table in ["inbox_entries", "inbox_payloads", "inbox_dedup_tombstones"] {
+        assert_eq!(table_count(&db, table), 1, "{table}");
+    }
+
+    let page = store
+        .ingest_batch(
+            scope,
+            &[first, event(Some("valid-tail"), Some(b"data"))],
+            progress,
+            at(5),
+        )
+        .unwrap();
+    let [first_receipt, second_receipt]: [Receipt; 2] = page.try_into().unwrap();
+    let first_entry = inserted(first_receipt);
+    let second_entry = inserted(second_receipt);
+    assert_eq!(first_entry.position, anchor.position + 1);
+    assert_eq!(second_entry.position, first_entry.position + 1);
+    let binding = store
+        .get_binding("alice", scope.binding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.remote_checkpoint.as_deref(), Some("next-cursor"));
+    assert!(binding.gap_detected);
+    let pending = store.take_matched_wait_claims("alice", None).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].matched.as_ref(), Some(&first_entry));
+}
+
+fn table_count(db: &Connection, table: &str) -> u64 {
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn disk_ledger_reopens_in_wal_and_purge_removes_only_the_target_from_all_six_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inbox.db");
+    let config = InboxConfig::default();
+    let mut store = InboxStore::open(&path, config.clone()).unwrap();
+    let a = bind(&mut store, "alice", "hook-a");
+    let b = bind(&mut store, "bob", "hook-b");
+    let a_entry = put(&mut store, a, "same-id", 1);
+    let b_entry = put(&mut store, b, "same-id", 1);
+    store
+        .arm_wait_claim(wait(a, "a-wait", 0, None), at(2))
+        .unwrap();
+    store
+        .arm_wait_claim(wait(b, "b-wait", 0, None), at(2))
+        .unwrap();
+    drop(store);
+
+    let mut store = InboxStore::open(&path, config).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let journal_mode: String = db
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode, "wal");
+    assert_eq!(
+        store
+            .ingest(a, event(Some("same-id"), Some(b"data")), at(3))
+            .unwrap(),
+        Receipt::Duplicate(a_entry.clone()),
+    );
+    let pending = store.take_matched_wait_claims("alice", None).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].matched.as_ref(), Some(&a_entry));
+    let tables = [
+        "inbox_agent_state",
+        "inbox_bindings",
+        "inbox_entries",
+        "inbox_payloads",
+        "inbox_dedup_tombstones",
+        "inbox_wait_claims",
+    ];
+    for table in tables {
+        assert_eq!(table_count(&db, table), 2, "{table}");
+    }
+
+    store.purge_agent("alice").unwrap();
+    for table in tables {
+        assert_eq!(table_count(&db, table), 1, "{table}");
+    }
+    let old_payload: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_payloads WHERE entry_id = ?1)",
+            [&a_entry.entry_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!old_payload);
+    assert!(store.get_binding("alice", a.binding_id).unwrap().is_none());
+    assert!(store
+        .take_matched_wait_claims("alice", None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(store.agent_status("alice").unwrap(), AgentStatus::default());
+    assert_eq!(store.agent_status("bob").unwrap().head_position, 1);
+    assert!(store.get_binding("bob", b.binding_id).unwrap().is_some());
+    let pending = store.take_matched_wait_claims("bob", None).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].matched.as_ref(), Some(&b_entry));
+    assert_eq!(
+        store
+            .read_entry_detail("bob", &b_entry.entry_id)
+            .unwrap()
+            .payload
+            .unwrap()
+            .bytes
+            .as_slice(),
+        b"data",
+    );
+    assert_eq!(
+        store
+            .ingest(b, event(Some("same-id"), Some(b"data")), at(4))
+            .unwrap(),
+        Receipt::Duplicate(b_entry),
+    );
+}

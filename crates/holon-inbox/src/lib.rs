@@ -1,0 +1,127 @@
+//! Owner-scoped, standalone SQLite inbox ledger. Callers authorize owners and
+//! bindings before calling this store; it does not dispatch, poll, or open the
+//! runtime database. All timestamps used in state transitions are caller supplied.
+//!
+//! The retained floor is the inclusive end of the pruned prefix. List reads and
+//! new wait registrations reject cursors below it (including zero once the
+//! floor advances). A cursor at the floor is valid. Retention stops at the
+//! first ineligible entry, leaving no holes above the floor.
+
+mod bindings;
+mod intake;
+mod read;
+mod retention;
+mod types;
+mod waits;
+mod wake;
+
+pub use types::*;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
+use std::{path::Path, time::Duration};
+
+const SCHEMA_VERSION: i64 = 1;
+// SQLite application ID: ASCII "HINB". Refuse to initialize unrelated files.
+const APPLICATION_ID: i64 = 0x4849_4e42;
+
+pub struct InboxStore {
+    conn: Connection,
+    config: InboxConfig,
+}
+
+impl InboxStore {
+    /// Open or create a dedicated inbox database; never initialize a nonempty
+    /// foreign database. File-backed connections require WAL.
+    pub fn open(path: impl AsRef<Path>, config: InboxConfig) -> Result<Self> {
+        Self::initialize(Connection::open(path)?, config, true)
+    }
+
+    pub fn open_in_memory(config: InboxConfig) -> Result<Self> {
+        Self::initialize(Connection::open_in_memory()?, config, false)
+    }
+
+    fn initialize(mut conn: Connection, config: InboxConfig, file: bool) -> Result<Self> {
+        if config.default_page_limit == 0
+            || config.default_page_limit > config.max_page_limit
+            || config.max_page_limit >= i64::MAX as u64
+            || config.max_unread_count > i64::MAX as u64
+            || config.max_unread_bytes > i64::MAX as u64
+            || config.max_payload_bytes > i64::MAX as u64
+            || config.dedup_tombstone_ttl <= chrono::TimeDelta::zero()
+        {
+            return Err(InboxError::Invalid("invalid inbox limits"));
+        }
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let app_id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        match (app_id, version) {
+            (APPLICATION_ID, SCHEMA_VERSION) => {}
+            (0, 0) => {
+                let occupied: bool =
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
+                        row.get(0)
+                    })?;
+                if occupied {
+                    return Err(InboxError::Invalid("not an empty inbox database"));
+                }
+                tx.execute_batch(include_str!("schema.sql"))?;
+                tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            _ => return Err(InboxError::Invalid("not a supported inbox database")),
+        }
+        tx.commit()?;
+        if file {
+            let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err(InboxError::Invalid("file-backed inbox requires WAL"));
+            }
+        }
+        Ok(Self { conn, config })
+    }
+
+    fn write(&mut self) -> Result<Transaction<'_>> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+}
+
+// Fixed-width UTC text makes SQLite range comparisons precise and unambiguous.
+fn stamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn parse_column<T>(
+    row: &Row<'_>,
+    index: usize,
+    parse: impl FnOnce(&str) -> std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>,
+) -> rusqlite::Result<T> {
+    parse(row.get_ref(index)?.as_str()?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, error)
+    })
+}
+
+fn date(row: &Row<'_>, index: usize) -> rusqlite::Result<DateTime<Utc>> {
+    parse_column(
+        row,
+        index,
+        |s| Ok(DateTime::parse_from_rfc3339(s)?.to_utc()),
+    )
+}
+
+fn opt_date(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    if matches!(row.get_ref(index)?, rusqlite::types::ValueRef::Null) {
+        Ok(None)
+    } else {
+        date(row, index).map(Some)
+    }
+}
+
+fn advance_time(now: DateTime<Utc>, duration: chrono::TimeDelta) -> Result<DateTime<Utc>> {
+    now.checked_add_signed(duration)
+        .ok_or(InboxError::Invalid("timestamp out of range"))
+}
