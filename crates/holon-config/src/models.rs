@@ -626,15 +626,33 @@ impl RuntimeModelCatalog {
         // already-polluted cache entry (for example one recorded while another
         // service listened on the provider's default port) stays on disk but is
         // not loaded into the catalog.
+        //
+        // Discovery coverage is evaluated at the route-provider level: a
+        // protocol sub-endpoint such as `opencode-go-messages` (route identity
+        // `opencode-go@messages`) is `StaticOnly` itself, but the listing that
+        // attributes models to it is fetched by the same route provider on the
+        // same base. The main entry's runtime config is therefore the
+        // discovery authority for its sub-endpoints; a sub-endpoint's own
+        // `discovery: None` no longer drops its cache entries. Adding
+        // `discovery` config to the sub-endpoint would be a configuration
+        // illusion and stays unsupported.
+        let main_route_providers: HashMap<ProviderId, &ProviderRuntimeConfig> = provider_endpoints
+            .iter()
+            .filter(|endpoint| endpoint.runtime_config.id == endpoint.provider)
+            .map(|endpoint| (endpoint.provider.clone(), &endpoint.runtime_config))
+            .collect();
         let discovery_blocked_endpoints = provider_endpoints
             .iter()
             .filter(|endpoint| {
-                let configured =
-                    resolved_provider_discovery(config.stored_config, &endpoint.runtime_config);
+                let authority = main_route_providers
+                    .get(&endpoint.provider)
+                    .copied()
+                    .unwrap_or(&endpoint.runtime_config);
+                let configured = resolved_provider_discovery(config.stored_config, authority);
                 !holon_provider::model_discovery::provider_supports_model_discovery(
-                    &endpoint.runtime_config,
+                    authority,
                     configured.as_ref(),
-                ) || !config.provider_auto_discovery_allowed(&endpoint.runtime_config)
+                ) || !config.provider_auto_discovery_allowed(authority)
             })
             .map(|endpoint| (endpoint.provider.clone(), endpoint.endpoint.clone()))
             .collect::<HashSet<_>>();

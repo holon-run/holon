@@ -848,6 +848,122 @@ fn disabled_discovery_drops_cached_endpoint_models() {
     );
 }
 
+/// Regression for #4788: the runtime catalog dropped every discovery cache
+/// entry attributed to a `StaticOnly` protocol sub-endpoint because coverage
+/// was evaluated per endpoint. Discovery is executed by the route provider on
+/// its main entry, so coverage is a route-provider-level property: the
+/// `opencode-go@messages` cache entries survive when `opencode-go@default`
+/// supports discovery.
+#[test]
+fn route_provider_discovery_covers_protocol_sub_endpoint_cache_entries() {
+    // The real builtin registry registers both `opencode-go` (main entry,
+    // `StaticAndDiscovery`) and `opencode-go-messages` (protocol sub-endpoint,
+    // `StaticOnly`).
+    let mut fixture = catalog_fixture("opencode-go/qwen4-max", &[]);
+    let opencode = ProviderId::parse("opencode-go").unwrap();
+    let sub_endpoint = ProviderId::parse("opencode-go-messages").unwrap();
+    let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
+    for provider in [&opencode, &sub_endpoint] {
+        fixture
+            .providers
+            .insert(provider.clone(), built_ins.get(provider).unwrap().clone());
+    }
+    // A listing fetched by the main entry; the decoder attributes models to
+    // their protocol endpoints (`endpoint: Some("messages")`).
+    let messages = ProviderEndpointId::parse("messages").unwrap();
+    let models = [
+        ("qwen4-max", 1_000_000usize, 262_144u32),
+        ("claude-haiku-5-5", 1_000_000, 128_000),
+        ("kimi-k3.1-pro", 262_144, 65_536),
+        ("gpt-6.2-sol", 400_000, 128_000),
+        ("glm-5.3", 200_000, 65_536),
+        ("glm-5.3-air", 128_000, 32_768),
+    ]
+    .into_iter()
+    .map(|(id, context, output)| BuiltInModelMetadata {
+        model_ref: ModelRef::new(opencode.clone(), id.to_string()),
+        display_name: id.to_string(),
+        description: "Remote discovered OpenCode Go model.".into(),
+        context_window_tokens: Some(context),
+        effective_context_window_percent: 95,
+        auto_compact_token_limit: None,
+        default_max_output_tokens: None,
+        max_output_tokens_upper_limit: Some(output),
+        default_verbosity: None,
+        tool_output_truncation_estimated_tokens: None,
+        capabilities: Default::default(),
+        reasoning_effort_options: Vec::new(),
+        source: ModelMetadataSource::RemoteDiscovered,
+        endpoint: Some(messages.clone()),
+    })
+    .collect();
+    fixture.model_discovery_cache.providers.insert(
+        holon_provider::model_discovery::ModelDiscoveryCacheKey::new(
+            opencode.clone(),
+            ProviderEndpointId::default_endpoint(),
+        ),
+        ProviderModelDiscoveryCache {
+            provider: opencode.clone(),
+            fetched_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+            source_url: Some("https://opencode.ai/inference/go/v1/models".into()),
+            response_hash: Some("sha256:test".into()),
+            models,
+        },
+    );
+
+    let catalog = RuntimeModelCatalog::from_config(&fixture);
+    let context = test_context();
+    let messages_entries = catalog
+        .discovered_models
+        .keys()
+        .filter(|route| route.endpoint.as_str() == "messages")
+        .count();
+    assert!(
+        messages_entries >= 6,
+        "the StaticOnly `messages` sub-endpoint keeps the listing entries \
+         discovered by its route provider, found {messages_entries}"
+    );
+    let qwen = catalog
+        .resolved_model_policy_for_route(&context, &route_ref("opencode-go@messages/qwen4-max"));
+    assert_eq!(qwen.context_window_tokens, Some(1_000_000));
+    assert_eq!(qwen.max_output_tokens_upper_limit, Some(262_144));
+    assert_eq!(qwen.source, ModelMetadataSource::RemoteDiscovered);
+    let haiku = catalog.resolved_model_policy_for_route(
+        &context,
+        &route_ref("opencode-go@messages/claude-haiku-5-5"),
+    );
+    assert_eq!(haiku.context_window_tokens, Some(1_000_000));
+    assert_eq!(haiku.max_output_tokens_upper_limit, Some(128_000));
+
+    // The opt-out is route-provider level too: disabling discovery on the
+    // main entry must also drop the sub-endpoint's cache entries.
+    fixture.stored_config.providers.insert(
+        opencode.clone(),
+        ProviderConfigFile {
+            endpoints: [(
+                ProviderEndpointId::default_endpoint(),
+                ProviderEndpointConfigFile {
+                    discovery: Some(ProviderDiscoveryConfig::disabled()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        },
+    );
+    let disabled = RuntimeModelCatalog::from_config(&fixture);
+    let remaining = disabled
+        .discovered_models
+        .keys()
+        .filter(|route| route.endpoint.as_str() == "messages")
+        .count();
+    assert_eq!(
+        remaining, 0,
+        "a main-entry discovery opt-out drops the sub-endpoint entries too"
+    );
+}
+
 fn vllm_provider_id() -> ProviderId {
     ProviderId::parse("vllm").unwrap()
 }
