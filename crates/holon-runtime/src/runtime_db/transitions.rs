@@ -795,6 +795,9 @@ impl RuntimeDb {
             let mut prepared_legacy = BTreeMap::new();
             let mut current_members=BTreeMap::<String,BTreeSet<crate::runtime::resident_input_evidence::InputEvidenceKey>>::new();
             let mut deleting_proofs=BTreeMap::<String,super::input_evidence_snapshot::ExistingAdmissionInputProof>::new();
+            // Every sweep uses the validated inventory before decoding or
+            // mutating candidates. NULL is test-only; [] matches no agents.
+            let mut recovery_agent_ids_json = None;
             if let Some(scopes)=input_scopes {
                 let mut agents=BTreeSet::new();
                 for authority in scopes {
@@ -828,7 +831,9 @@ impl RuntimeDb {
                         }
                     }
                 }
+                recovery_agent_ids_json = Some(serde_json::to_string(&agents)?);
             }
+            let recovery_agent_ids_json = recovery_agent_ids_json.as_deref();
             let current_ledger = task_metadata.map(|(_, ledger, _)| ledger);
             let mut task_metadata = task_metadata.map(|(capability, ledger, accounting)|
                 super::task_snapshot::prepare_exclusive_startup_task_metadata_tx(tx, capability,
@@ -871,9 +876,10 @@ impl RuntimeDb {
             let preflight = started.elapsed();
             let mut terminal_sources = StartupTerminalLookups::default();
             let phase = std::time::Instant::now();
-            let mut queue_recovery = reconcile_orphaned_dequeued_claims_tx(tx, None, recovered_at)?;
+            let mut queue_recovery =
+                reconcile_orphaned_dequeued_claims_tx(tx, recovery_agent_ids_json, recovered_at)?;
             let aborted_recovery =
-                converge_operator_aborted_inputs_tx(tx, recovered_at)?;
+                converge_operator_aborted_inputs_tx(tx, recovery_agent_ids_json, recovered_at)?;
             queue_recovery.changed += aborted_recovery.changed;
             for agent in aborted_recovery.recovered_agents {
                 if !queue_recovery.recovered_agents.contains(&agent) {
@@ -888,10 +894,11 @@ impl RuntimeDb {
                     "SELECT payload_json
                      FROM turn_records
                      WHERE terminal_kind IS NULL
+                       AND (?1 IS NULL OR agent_id IN (SELECT value FROM json_each(?1)))
                      ORDER BY agent_id, turn_index, turn_id",
                 )?;
                 let records = statement
-                    .query_map([], |row| row.get::<_, String>(0))?
+                    .query_map([recovery_agent_ids_json], |row| row.get::<_, String>(0))?
                     .map(|row| Ok(serde_json::from_str::<TurnRecord>(&row?)?))
                     .collect::<Result<Vec<_>>>()?;
                 records
@@ -1129,16 +1136,18 @@ impl RuntimeDb {
             let active_turn_recovery = phase.elapsed().saturating_sub(terminal_sources.elapsed);
             let operator_terminal_lookup = terminal_sources.elapsed;
             let phase = std::time::Instant::now();
-            // Startup owns every open attempt, including retained dequeued claims.
+            // Startup owns open attempts within the reserved scopes, including
+            // retained dequeued claims.
             let open_attempts: Vec<(String, String)> = {
                 let mut statement = tx.prepare(
                     "SELECT a.agent_id, a.attempt_id
                      FROM execution_protocol_attempts a
                      WHERE a.lifecycle_state = 'open'
+                       AND (?1 IS NULL OR a.agent_id IN (SELECT value FROM json_each(?1)))
                      ORDER BY a.agent_id, a.attempt_id",
                 )?;
                 let rows = statement
-                    .query_map([], |row| {
+                    .query_map([recovery_agent_ids_json], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1275,7 +1284,9 @@ impl RuntimeDb {
             let phase = std::time::Instant::now();
             // Repair pairs left inconsistent by a crash between the runtime
             // abort write and its attempt settlement (#3607).
-            let finalized = finalize_interrupted_replay_sources_at_startup_tx(tx, recovered_at, &mut report, task_metadata.as_mut())?;
+            let finalized = finalize_interrupted_replay_sources_at_startup_tx(
+                tx, recovery_agent_ids_json, recovered_at, &mut report, task_metadata.as_mut(),
+            )?;
             let interrupted_finalization = phase.elapsed();
             let phase = std::time::Instant::now();
             if input_scopes.is_some() {
@@ -1297,6 +1308,7 @@ impl RuntimeDb {
             // fail-closed for the offline repair tool.
             let reconciled = reconcile_work_item_source_revisions_at_startup_tx(
                 tx,
+                recovery_agent_ids_json,
                 recovered_at,
                 &mut report,
             )?;
@@ -1418,6 +1430,7 @@ struct FinalizedInterruptedWrites {
 
 fn finalize_interrupted_replay_sources_at_startup_tx(
     tx: &Transaction<'_>,
+    recovery_agent_ids_json: Option<&str>,
     recovered_at: chrono::DateTime<Utc>,
     report: &mut StartupRuntimeRecoveryReport,
     mut task_metadata: Option<&mut super::task_snapshot::StartupTaskMetadataProof<'_, '_, '_>>,
@@ -1436,10 +1449,12 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
     let interrupted_agents: Vec<String> = {
         let mut statement = tx.prepare(
             "SELECT DISTINCT agent_id FROM execution_protocol_attempts
-             WHERE lifecycle_state = 'interrupted' ORDER BY agent_id",
+             WHERE lifecycle_state = 'interrupted'
+               AND (?1 IS NULL OR agent_id IN (SELECT value FROM json_each(?1)))
+             ORDER BY agent_id",
         )?;
         let agents = statement
-            .query_map([], |row| row.get::<_, String>(0))?
+            .query_map([recovery_agent_ids_json], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         agents
     };
@@ -1627,6 +1642,7 @@ fn finalize_interrupted_replay_sources_at_startup_tx(
 /// repair tool remains the only path for those rows.
 fn reconcile_work_item_source_revisions_at_startup_tx(
     tx: &Transaction<'_>,
+    recovery_agent_ids_json: Option<&str>,
     recovered_at: chrono::DateTime<Utc>,
     report: &mut StartupRuntimeRecoveryReport,
 ) -> Result<FinalizedInterruptedWrites> {
@@ -1635,10 +1651,11 @@ fn reconcile_work_item_source_revisions_at_startup_tx(
             "SELECT w.agent_id, w.work_item_id, w.payload_json, e.payload_json
              FROM work_items w JOIN execution_protocol_work_items e
                ON e.agent_id = w.agent_id AND e.work_item_id = w.work_item_id
+             WHERE (?1 IS NULL OR w.agent_id IN (SELECT value FROM json_each(?1)))
              ORDER BY w.agent_id, w.work_item_id",
         )?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([recovery_agent_ids_json], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -2217,12 +2234,14 @@ fn startup_triggered_wait_is_exact_tx(
 
 fn converge_operator_aborted_inputs_tx(
     tx: &Transaction<'_>,
+    recovery_agent_ids_json: Option<&str>,
     recovered_at: chrono::DateTime<Utc>,
 ) -> Result<OrphanedQueueRecovery> {
     let mut recovery = OrphanedQueueRecovery::default();
     let mut statement = tx.prepare(
         "SELECT payload_json FROM queue_entries
          WHERE status IN ('queued', 'dequeued', 'interrupted')
+           AND (?1 IS NULL OR agent_id IN (SELECT value FROM json_each(?1)))
            AND (EXISTS(
              SELECT 1 FROM turn_records t
              WHERE t.agent_id = queue_entries.agent_id
@@ -2235,7 +2254,7 @@ fn converge_operator_aborted_inputs_tx(
                AND i.source_message_id = queue_entries.message_id))",
     )?;
     let entries = statement
-        .query_map([], |row| row.get::<_, String>(0))?
+        .query_map([recovery_agent_ids_json], |row| row.get::<_, String>(0))?
         .map(|row| Ok(serde_json::from_str::<QueueEntryRecord>(&row?)?))
         .collect::<Result<Vec<_>>>()?;
     drop(statement);
@@ -2285,10 +2304,10 @@ fn converge_operator_aborted_inputs_tx(
 
 fn reconcile_orphaned_dequeued_claims_tx(
     tx: &Transaction<'_>,
-    agent_id: Option<&str>,
+    recovery_agent_ids_json: Option<&str>,
     recovered_at: chrono::DateTime<Utc>,
 ) -> Result<OrphanedQueueRecovery> {
-    let sql = if agent_id.is_some() {
+    let mut statement = tx.prepare(
         "WITH dequeued_claims AS (
              SELECT q.payload_json,
                     q.agent_id,
@@ -2310,68 +2329,25 @@ fn reconcile_orphaned_dequeued_claims_tx(
                     ) AS identity_active
              FROM queue_entries q
              WHERE q.status = 'dequeued'
-               AND q.agent_id = ?1
+               AND (?1 IS NULL OR q.agent_id IN (SELECT value FROM json_each(?1)))
            )
            SELECT payload_json, has_attempt
            FROM dequeued_claims
            WHERE NOT identity_active OR NOT has_attempt
-           ORDER BY agent_id, updated_at, message_id"
-    } else {
-        "WITH dequeued_claims AS (
-             SELECT q.payload_json,
-                    q.agent_id,
-                    q.updated_at,
-                    q.message_id,
-                    EXISTS (
-                      SELECT 1
-                      FROM execution_protocol_attempts a
-                      WHERE a.agent_id = q.agent_id
-                        AND (a.attempt_id = 'activation:message:' || q.message_id
-                             OR (a.lifecycle_state = 'open'
-                                 AND json_extract(a.payload_json, '$.source_message_id') = q.message_id))
-                    ) AS has_attempt,
-                    EXISTS (
-                      SELECT 1
-                      FROM agent_identities i
-                      WHERE i.agent_id = q.agent_id
-                        AND i.status = 'active'
-                    ) AS identity_active
-             FROM queue_entries q
-             WHERE q.status = 'dequeued'
-           )
-           SELECT payload_json, has_attempt
-           FROM dequeued_claims
-           WHERE NOT identity_active OR NOT has_attempt
-           ORDER BY agent_id, updated_at, message_id"
-    };
-    let mut statement = tx.prepare(sql)?;
-    let candidates = if let Some(agent_id) = agent_id {
-        statement
-            .query_map([agent_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-            })?
-            .map(|row| {
-                let (payload, has_attempt) = row?;
-                Ok((
-                    serde_json::from_str::<QueueEntryRecord>(&payload)?,
-                    has_attempt,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-            })?
-            .map(|row| {
-                let (payload, has_attempt) = row?;
-                Ok((
-                    serde_json::from_str::<QueueEntryRecord>(&payload)?,
-                    has_attempt,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
+           ORDER BY agent_id, updated_at, message_id",
+    )?;
+    let candidates = statement
+        .query_map([recovery_agent_ids_json], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?
+        .map(|row| {
+            let (payload, has_attempt) = row?;
+            Ok((
+                serde_json::from_str::<QueueEntryRecord>(&payload)?,
+                has_attempt,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     drop(statement);
 
     let mut recovery = OrphanedQueueRecovery::default();
