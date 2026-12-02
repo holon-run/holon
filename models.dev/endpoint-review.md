@@ -9,6 +9,54 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-03 incremental review
+
+The December 3 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `b7e55ec646b5ca6ec1672683fe4acfaa47d7d36b7115c09e0a77e12ccb2b1e27`,
+6,713,009 bytes, sampled **December 2, 2026 20:31 UTC**) against main
+`0fa3d7aed`. The pinned refresh (with `--supplement-path`) reported 12 drafted,
+56 retained, 2 removed, 139 deferred. Nine drafted entries repeat previously
+declined candidates (3 macaron international variants, 4 openai healthcare
+variants, `stepfun/step-5`, one volcengine internal id); the 2 removals are the
+same MissingUpstream pair as prior cycles (`openai/gpt-realtime-2.1`,
+`xiaomi/mimo-v2.5-pro-ultraspeed`), both still listed by their official
+vendor pages, so both remain preserved.
+
+**Adopted this cycle: GLM-5.4 on `bigmodel@default` and `zai@default`.** The
+Zhipu official model page
+([docs.bigmodel.cn/cn/guide/models/glm-5.4](https://docs.bigmodel.cn/cn/guide/models/glm-5.4),
+fetched December 2, 21:02 UTC) lists GLM-5.4 with a 1M context and 128K output,
+image/video input, and Coding Plan availability; the Volcengine Coding Plan and
+Agent Plan model tables (A-group captures V04/V05) list `glm-5.4` at
+1024K/128K alongside glm-5.3. Both new routes mirror the reviewed glm-5.3
+entries (context 1,000,000, output 131,072 per the established table-caliber
+record, reasoning + image input); preferred-model order is unchanged (glm-5.3
+stays first, so no default/fallback behavior changes). Ledger grows 582→584
+routes; snapshot 352→354 models; `docs/website/(zh-CN/)reference/models.md`
+gain one bigmodel and one zai row (429→431 header count).
+
+Declined this cycle: `mistral/zai-glm-5-4` (Mistral official models.md does not
+list it — sample-only entry, deferred); `anthropic/claude-sonnet-4-5` removal
+signal (Anthropic official docs still list it; the removal exists only in the
+models.dev sample); opencode-go sample growth to 45 members vs the live
+`/v1/models` listing at 35 (aggregation drift — catalog membership derives
+from the live listing, no action); the new venice models (nvidia-nemotron-3-5-
+lightning-30b-a3b, gemini-4-carbon, claude-fable-5-2, inkling-2-mini,
+gpt-6.2 series) fail the #092 admission policy (empty traits or beta flags),
+and venice removesAt batches do not touch reviewed routes. Special endpoints
+(coding-plan / code-plan / token-plan / openai-codex families) were rechecked
+via the A/B evidence captures: Volcengine plan tables include glm-5.4,
+kimi-k2.8-preview output stays 128K as adopted, the live Go listing is
+unchanged at 35 members with the 12-01 renames intact, and `kimi-k2.7-code`
+does not reappear.
+
+Non-blocking observation: the checked-in `docs/website/reference/models.md`
+header count (429) predates the #4760 manual removal of the static opencode-go
+rows and no longer matches what `holon-docgen models` computes post-#4760
+(the tool still emits opencode-go rows and a different model count). This
+cycle keeps the existing convention (increment the header count) and leaves
+the docgen/manual-edit divergence for a maintainer decision.
+
 ## 2026-12-02 incremental review
 
 The December 2 Beijing cycle pinned the live `models.dev` payload

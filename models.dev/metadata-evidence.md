@@ -5,6 +5,37 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-03
+
+Pinned payload: SHA-256
+`b7e55ec646b5ca6ec1672683fe4acfaa47d7d36b7115c09e0a77e12ccb2b1e27`,
+6,713,009 bytes, sampled December 2, 2026 20:31 UTC, against main
+`0fa3d7aed`. Pinned refresh (with `--supplement-path`): 12 drafted / 56
+retained / 2 removed / 139 deferred; supplement stays at HEAD.
+
+**New model metadata — GLM-5.4 (bigmodel@default, zai@default).** Mirrors the
+reviewed glm-5.3 entries: context_window_tokens 1,000,000,
+runtime_max_output_tokens field source `route_builtin` at 131,072 (table
+caliber per the glm-5.3 precedent; the Zhipu model page documents 128K output
+and 1M context, Volcengine plan tables 1024K/128K), supports_reasoning via
+the effort ladder registered in `holon-model-catalog/src/lib.rs`, and
+image_input true (Zhipu page documents image and video input).
+Preferred-model ordering is unchanged (glm-5.3 stays first on both
+providers). Ledger 582→584 routes; snapshot regenerated (354 models);
+docs tables gain the two rows.
+
+Declined / deferred metadata signals: `mistral/zai-glm-5-4` has no Mistral
+official listing (sample-only, deferred); `anthropic/claude-sonnet-4-5`
+appears removed only in the models.dev sample while Anthropic docs still list
+it (no retirement action); opencode-go sample carries 45 members vs the 35
+live `/v1/models` members — membership is runtime-derived from the live
+listing, so the sample-side growth is aggregation drift with no catalog
+impact; new venice entries fail the #092 admission policy (empty traits or
+betaModel). Mistral official models.md still lists no `-latest` alias rows
+(codestral-latest / mistral-medium-latest upstream deprecation remains
+unconfirmed by official evidence). kimi-k2.8-preview output at 128K is
+confirmed consistent with the adopted route facts.
+
 ## Incremental review: 2026-12-02
 
 The December 2 Beijing cycle pinned the live `models.dev` payload
