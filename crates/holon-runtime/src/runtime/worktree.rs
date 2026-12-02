@@ -306,20 +306,26 @@ impl RuntimeHandle {
             // it rather than inferring ownership from the path (#4770 rules 2, 5).
             return Ok(None);
         };
-        let git_common_dir_text = git_stdout(
+        let Ok(git_common_dir_text) = git_stdout(
             self,
             path,
             &["rev-parse", "--git-common-dir"],
             "failed to resolve managed worktree git common dir",
         )
-        .await?;
-        let head = git_stdout(
+        .await
+        else {
+            return Ok(None);
+        };
+        let Ok(head) = git_stdout(
             self,
             path,
             &["rev-parse", "HEAD"],
             "failed to resolve managed worktree head",
         )
-        .await?;
+        .await
+        else {
+            return Ok(None);
+        };
         let normalize = |text: String| {
             crate::system::workspace::normalize_path(&if Path::new(&text).is_absolute() {
                 PathBuf::from(text)

@@ -2330,8 +2330,8 @@ impl RuntimeHandle {
                 // Binding ACK already completed. Qualify the Running input from
                 // the current Task so staged detail cannot overwrite a newer
                 // binding or diagnostic. Birth clock stays on the message;
-                // absent rejoin/worktree facets are copied, never replaced.
-                let latest = self
+                // missing staged facets are copied, never replaced.
+                let mut latest = self
                     .task_record(&task_record.id)
                     .await
                     .context("monitor_phase=running_read")?
@@ -2342,26 +2342,32 @@ impl RuntimeHandle {
                 // Inherited operator authority cannot promote metadata binding.
                 // The qualified Task supplies typed Work ownership directly.
                 running_message.work_item_id = latest.work_item_id.clone();
-                if let Some(metadata) = running_message.metadata.as_mut() {
-                    let staged = metadata
-                        .get("task_detail")
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({}));
-                    let mut detail = self.task_detail_preserving_rejoin_contract(
-                        &latest,
-                        latest.detail.clone().unwrap_or_else(|| staged.clone()),
-                    );
-                    if let (Some(detail), Some(staged)) =
-                        (detail.as_object_mut(), staged.as_object())
-                    {
-                        for key in ["worktree", "workspace_mode", "wait_policy"] {
-                            if !detail.contains_key(key) {
-                                if let Some(value) = staged.get(key) {
-                                    detail.insert(key.to_string(), value.clone());
-                                }
-                            }
-                        }
+                let staged = running_message
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("task_detail"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let mut detail = self.task_detail_preserving_rejoin_contract(
+                    &latest,
+                    latest.detail.clone().unwrap_or_else(|| staged.clone()),
+                );
+                if let (Some(detail), Some(staged)) = (detail.as_object_mut(), staged.as_object()) {
+                    for (key, value) in staged {
+                        detail.entry(key.clone()).or_insert_with(|| value.clone());
                     }
+                }
+                if latest.detail.as_ref() != Some(&detail) {
+                    latest.detail = Some(detail.clone());
+                    latest.updated_at = latest.updated_at.max(running_message.created_at);
+                    self.apply_task_transition(task_state_reducer::TaskTransition::new(
+                        &latest,
+                        "task_agent_invocation_admitted",
+                    ))
+                    .await
+                    .context("monitor_phase=detail_admission")?;
+                }
+                if let Some(metadata) = running_message.metadata.as_mut() {
                     metadata["task_detail"] = detail;
                     if let Some(work_item_id) = latest.work_item_id.clone() {
                         metadata["work_item_id"] = serde_json::json!(work_item_id);
