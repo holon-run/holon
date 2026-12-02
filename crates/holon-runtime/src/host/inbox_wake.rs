@@ -97,7 +97,9 @@ impl RuntimeHost {
                     .with_inbox({
                         let owner = owner.clone();
                         move |store| {
-                            store.agent_status(&owner).map(|status| status.wake_attempts)
+                            store
+                                .agent_status(&owner)
+                                .map(|status| status.wake_attempts)
                         }
                     })
                     .await
