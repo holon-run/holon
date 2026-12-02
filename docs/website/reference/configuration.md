@@ -21,15 +21,25 @@ Holon stores runtime configuration in JSON files under `~/.holon/`:
 
 ## Configuration Keys
 
-Use `holon config get/set/unset/list` to read and write keys. When a local
-daemon is running, these commands prefer the daemon runtime config API; when no
-daemon is reachable, they fall back to the offline config store. `set` and
+Use `holon config get/set/unset/list` to read and write keys. These commands
+prefer the local daemon runtime config API and use the offline config store
+only when the daemon is absent. Authorization failures and timeouts do not
+trigger offline writes. `set` and
 `unset` print `applied_via=daemon_api` or `applied_via=offline_store` on
 stderr, while stdout remains the script-facing JSON value/status. Unsupported
 daemon updates fail with the daemon-provided rejection reason. Accepted daemon
 updates are persisted to `config.json`; the running daemon may continue using
 its current effective config until restart/reload support is available, and the
 CLI surfaces that daemon note on stderr.
+
+With `HOLON_HOME` explicitly set, configuration commands prefer that home's
+Unix socket (`$HOLON_HOME/run/holon.sock` unless `HOLON_SOCKET_PATH` overrides
+it). If the socket is missing or Unix sockets are unsupported, the commands
+use TCP only when `HOLON_HTTP_ADDR` is explicitly set. Set this variable if
+your daemon listens only on TCP; otherwise the commands use the selected
+home's offline store rather than the default `127.0.0.1:7878`. These settings
+select an endpoint; they do not verify which home the daemon uses.
+
 Use `holon config schema` to see every available key with its type, default,
 and description.
 

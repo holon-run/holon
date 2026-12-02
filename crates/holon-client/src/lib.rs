@@ -1,6 +1,7 @@
 //! HTTP, Unix socket, and SSE client for the Holon control plane.
 
 pub mod http_dto;
+pub mod local_config;
 pub mod wire;
 
 use std::path::{Path, PathBuf};

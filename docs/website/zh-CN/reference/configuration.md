@@ -18,12 +18,19 @@ Holon 把运行时配置保存在 `~/.holon/` 下的 JSON 文件中：
 
 ## 配置键
 
-用 `holon config get/set/unset/list` 读写配置键。本地 daemon 运行时，这些命令优先走
-daemon 的运行时配置 API；无法连接 daemon 时，回退到离线配置存储。`set` 和 `unset` 会在
+用 `holon config get/set/unset/list` 读写配置键。这些命令优先走本地 daemon 的运行时配置
+API，仅在 daemon 缺席时回退到离线配置存储。鉴权失败或超时不会触发离线写入。`set` 和 `unset` 会在
 stderr 打印 `applied_via=daemon_api` 或 `applied_via=offline_store`，stdout 仍是脚本
 使用的 JSON 值或状态。不被支持的 daemon 更新会失败，并给出 daemon 返回的拒绝原因。被
 接受的 daemon 更新会持久化到 `config.json`；在支持重启或重载之前，运行中的 daemon 可能
 继续使用当前生效的配置，CLI 会在 stderr 上提示这一点。
+
+显式设置 `HOLON_HOME` 后，配置命令优先使用该 home 的 Unix socket（默认为
+`$HOLON_HOME/run/holon.sock`，可用 `HOLON_SOCKET_PATH` 覆盖）。socket 不存在或平台不支持
+Unix socket 时，只有显式设置了 `HOLON_HTTP_ADDR` 才会尝试 TCP。如果 daemon 仅监听 TCP，
+请显式设置该变量；否则命令将使用所选 home 的离线存储，不会探测默认的 `127.0.0.1:7878`。
+这些设置只用于选择端点，不验证 daemon 使用的是哪个 home。
+
 用 `holon config schema` 查看所有可用的键及其类型、默认值和说明。
 
 ### 运行时数据库读池
