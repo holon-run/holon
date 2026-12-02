@@ -245,30 +245,104 @@ impl RuntimeHandle {
             .runtime_db
             .execution_root_entries()
             .get(&active.execution_root_id)?;
+        // The durable registration binds the execution root to the actual Git
+        // linked worktree identity so reclamation can later verify the same
+        // object before removal (#4770 rule 4). Re-entry preserves an existing
+        // registration; a missing one is captured now when the path already
+        // holds a usable Git worktree.
+        let worktree = match existing.as_ref().and_then(|entry| entry.worktree.as_ref()) {
+            Some(worktree) => Some(worktree.clone()),
+            None => {
+                self.worktree_registration_identity(&worktree_session)
+                    .await?
+            }
+        };
         let entry = crate::runtime::workspace::execution_root_entry_from_active(
             &active,
             existing
                 .as_ref()
                 .map(|entry| entry.created_at)
                 .unwrap_or_else(chrono::Utc::now),
-            existing.and_then(|entry| entry.worktree),
+            worktree,
         );
-        if let Err(error) = self
-            .inner
+        // A Git root that exists without its durable registration would leak
+        // the cleanup responsibility, so a failed registration fails the
+        // creation instead of only warning (#4770 rule 4).
+        self.inner
             .runtime_db
             .execution_root_entries()
             .upsert(&entry)
-        {
-            tracing::warn!(
-                agent_id = %agent_id,
-                execution_root_id = %entry.execution_root_id,
-                workspace_id = %entry.workspace_id,
-                error = %error,
-                "failed to register managed worktree execution root"
-            );
-        }
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to register managed worktree execution root {} for agent {}: {error:#}; \
+                     git worktree at {} retains an unregistered cleanup responsibility",
+                    entry.execution_root_id,
+                    agent_id,
+                    worktree_session.worktree_path.display()
+                )
+            })?;
 
         Ok(())
+    }
+
+    /// Capture the durable Git identity of a freshly created managed worktree
+    /// for the execution-root registration (#4770 rule 4).
+    async fn worktree_registration_identity(
+        &self,
+        session: &WorktreeSession,
+    ) -> Result<Option<crate::types::WorktreeArtifactMetadata>> {
+        let path = &session.worktree_path;
+        let Ok(git_dir_text) = git_stdout(
+            self,
+            path,
+            &["rev-parse", "--git-dir"],
+            "failed to resolve managed worktree git dir",
+        )
+        .await
+        else {
+            // A path that is not a usable Git worktree (for example a plain
+            // projection directory) carries no Git identity to register. It is
+            // not registered as owned, so reclamation still refuses to remove
+            // it rather than inferring ownership from the path (#4770 rules 2, 5).
+            return Ok(None);
+        };
+        let git_common_dir_text = git_stdout(
+            self,
+            path,
+            &["rev-parse", "--git-common-dir"],
+            "failed to resolve managed worktree git common dir",
+        )
+        .await?;
+        let head = git_stdout(
+            self,
+            path,
+            &["rev-parse", "HEAD"],
+            "failed to resolve managed worktree head",
+        )
+        .await?;
+        let normalize = |text: String| {
+            crate::system::workspace::normalize_path(&if Path::new(&text).is_absolute() {
+                PathBuf::from(text)
+            } else {
+                path.join(text)
+            })
+        };
+        let agent_id = self.agent_id().await?;
+        Ok(Some(crate::types::WorktreeArtifactMetadata {
+            provenance: crate::types::WorktreeProvenance::RuntimeCreated,
+            registered_by_agent_id: Some(agent_id.clone()),
+            registered_by_incarnation: Some(self.instance_incarnation()),
+            authorized_agent_ids: vec![agent_id],
+            branch: Some(session.worktree_branch.clone()),
+            branch_ref: Some(format!("refs/heads/{}", session.worktree_branch)),
+            head_commit: Some(head),
+            detached: false,
+            requested_base_ref: None,
+            resolved_base_commit: None,
+            git_common_dir: Some(normalize(git_common_dir_text)?),
+            git_dir: Some(normalize(git_dir_text)?),
+            last_cleanup: None,
+        }))
     }
 
     pub(crate) async fn discard_managed_worktree(&self, worktree: &WorktreeSession) -> Result<()> {

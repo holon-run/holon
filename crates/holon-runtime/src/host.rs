@@ -5582,7 +5582,8 @@ impl RuntimeHost {
         let identity_active = self
             .runtime_db()
             .agent_identities()
-            .latest(agent_id)?
+            .latest(agent_id)
+            .map_err(PublicAgentError::Runtime)?
             .is_some_and(|identity| identity.status == AgentRegistryStatus::Active);
         let policy = crate::deletion::AgentDeletionPolicy::PreserveProtectedResources;
         if identity_active {
@@ -5638,6 +5639,207 @@ impl RuntimeHost {
         drop(reservations);
         self.notify_deletion_coordinator();
         Ok(admitted.1)
+    }
+
+    /// Control-plane safe subagent cleanup admission (#4770 rule 1): the same
+    /// admission blockers, target and incarnation checks, persistent job, and
+    /// idempotency as the `DeleteAgent` tool entry, with authorization from the
+    /// existing control-plane authentication instead of a runtime-bound
+    /// caller. The declared caller context is advisory only: a mismatch with
+    /// the target's current supervision is reported as a warning and never
+    /// changes the authorization outcome.
+    pub async fn begin_control_plane_agent_cleanup(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        requested_by: &str,
+        declared_caller_agent_id: Option<&str>,
+    ) -> std::result::Result<
+        (AgentIdentityRecord, AgentDeletionJob, bool, Option<String>),
+        PublicAgentError,
+    > {
+        let host = self.clone();
+        let agent_id = agent_id.to_string();
+        let requested_by = requested_by.to_string();
+        let declared_caller = declared_caller_agent_id.map(str::to_string);
+        self.run_owned_external_mutation(async move {
+            Ok(host
+                .begin_control_plane_agent_cleanup_owned(
+                    &agent_id,
+                    expected_incarnation,
+                    &requested_by,
+                    declared_caller.as_deref(),
+                )
+                .await)
+        })
+        .await
+        .map_err(PublicAgentError::Runtime)?
+    }
+
+    async fn begin_control_plane_agent_cleanup_owned(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        requested_by: &str,
+        declared_caller_agent_id: Option<&str>,
+    ) -> std::result::Result<
+        (AgentIdentityRecord, AgentDeletionJob, bool, Option<String>),
+        PublicAgentError,
+    > {
+        let forbidden = |reason: String| PublicAgentError::DeleteForbidden {
+            agent_id: agent_id.to_string(),
+            reason,
+        };
+        self.validate_agent_id(agent_id)
+            .map_err(PublicAgentError::Runtime)?;
+        if agent_id == self.config().default_agent_id {
+            return Err(forbidden(
+                "the configured default agent cannot be deleted".into(),
+            ));
+        }
+        let identity = self
+            .agent_identity_record(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .ok_or_else(|| PublicAgentError::NotFound {
+                agent_id: agent_id.to_string(),
+            })?;
+        if !(identity.kind == AgentKind::Child
+            && identity.visibility == AgentVisibility::Private
+            && identity.ownership() == AgentOwnership::ParentSupervised)
+        {
+            return Err(forbidden(
+                "safe cleanup only applies to private parent-supervised child agents".into(),
+            ));
+        }
+        // Advisory caller-context check (#4770 rule 1): declarations never
+        // authorize or reject, so the warning is computed before admission.
+        let supervision_warning = declared_caller_agent_id
+            .map(|declared| self.control_plane_caller_supervision_warning(agent_id, declared))
+            .transpose()
+            .map_err(PublicAgentError::Runtime)?
+            .flatten();
+        let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
+        let _bootstrap_guard = bootstrap_lock.lock().await;
+        let mut reservations = self
+            .reserve_mutation_scopes(&[(agent_id.to_string(), expected_incarnation)])
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        self.runtime_db()
+            .transaction(|tx| {
+                crate::runtime_db::repositories::validate_control_plane_cleanup_tx(
+                    tx,
+                    agent_id,
+                    expected_incarnation,
+                )
+            })
+            .map_err(|error| forbidden(format!("{error:#}")))?;
+        let identity_active = self
+            .runtime_db()
+            .agent_identities()
+            .latest(agent_id)
+            .map_err(PublicAgentError::Runtime)?
+            .is_some_and(|identity| identity.status == AgentRegistryStatus::Active);
+        let policy = crate::deletion::AgentDeletionPolicy::PreserveProtectedResources;
+        if identity_active {
+            crate::deletion::ensure_agent_home_deletion_safe(
+                &self.agent_data_dir(agent_id),
+                &self.config().data_dir.join("agents"),
+                policy,
+            )
+            .map_err(|error| forbidden(format!("{error:#}")))?;
+            self.check_agent_deletion_workspaces(agent_id, false)
+                .await
+                .map_err(|error| forbidden(format!("{error:#}")))?;
+        }
+        let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
+        let mut facts = self
+            .external_identity_facts(&reservations)
+            .map_err(PublicAgentError::Runtime)?;
+        let admit = || {
+            if identity_active {
+                crate::deletion::ensure_agent_home_deletion_safe(
+                    &self.agent_data_dir(agent_id),
+                    &self.config().data_dir.join("agents"),
+                    policy,
+                )?;
+            }
+            self.acknowledge_external_metadata(&mut reservations, ids::audit_event_id(), || {
+                let admitted = self
+                    .runtime_db()
+                    .agent_deletions()
+                    .begin_control_plane_cleanup(agent_id, expected_incarnation, requested_by)?;
+                for fact in &mut facts {
+                    if fact
+                        .identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.agent_id == agent_id)
+                    {
+                        fact.identity = Some(Arc::new(admitted.0.clone()));
+                    }
+                }
+                Ok((admitted, facts))
+            })
+        };
+        let loaded = if identity_active {
+            self.try_get_loaded_runtime(agent_id).await
+        } else {
+            None
+        };
+        let admitted = if let Some(runtime) = loaded {
+            runtime
+                .admit_idle_cleanup_reserved(admit)
+                .await
+                .map_err(PublicAgentError::Runtime)?
+        } else {
+            admit().map_err(PublicAgentError::Runtime)?
+        };
+        drop(_home_guard);
+        self.reconcile_external_mutations(&mut reservations)
+            .await
+            .map_err(PublicAgentError::Runtime)?;
+        drop(reservations);
+        self.notify_deletion_coordinator();
+        let (identity, job, created) = admitted;
+        Ok((identity, job, created, supervision_warning))
+    }
+
+    /// Read-only supervision check for a declared control-plane caller
+    /// (#4770 rule 1). Returns a visible warning when the declared source
+    /// cannot be the target's current supervisor; it never changes the
+    /// authorization outcome.
+    fn control_plane_caller_supervision_warning(
+        &self,
+        agent_id: &str,
+        declared_caller_agent_id: &str,
+    ) -> Result<Option<String>> {
+        let supervisor: Option<(String, String)> = self.runtime_db().with_read(|connection| {
+            use rusqlite::OptionalExtension;
+            Ok(connection
+                .query_row(
+                    "SELECT supervisor_agent_id, state FROM agent_supervisions
+                         WHERE child_agent_id = ?1 AND state != 'closed'
+                         ORDER BY updated_at DESC LIMIT 1",
+                    [agent_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?)
+        })?;
+        let mismatch = match &supervisor {
+            None => true,
+            Some((supervisor_agent_id, _)) => supervisor_agent_id != declared_caller_agent_id,
+        };
+        if !mismatch {
+            return Ok(None);
+        }
+        let target = match &supervisor {
+            Some((supervisor_agent_id, state)) => {
+                format!("current supervisor is {supervisor_agent_id} ({state})")
+            }
+            None => "no active supervision is registered".to_string(),
+        };
+        Ok(Some(format!(
+            "declared caller agent {declared_caller_agent_id} does not match the target:              {target}; target agent is {agent_id}"
+        )))
     }
 
     pub async fn begin_public_agent_deletion(
@@ -21173,12 +21375,54 @@ mod tests {
             )
             .await
             .unwrap();
+        // The worktree projection only carries a durable cleanup
+        // registration when the path is a real Git worktree (#4770 rule 4).
         let worktree_home = tempdir().unwrap();
+        let worktree_path = worktree_home.path().join("checkout");
+        let repo_path = worktree_home.path().join("repo");
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(worktree_home.path(), &["init", "--quiet", "repo"]);
+        run_git(
+            &repo_path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "--quiet",
+                "-m",
+                "fixture",
+            ],
+        );
+        run_git(
+            &repo_path,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feature/bootstrap",
+                worktree_path.to_str().unwrap(),
+            ],
+        );
         parent
             .enter_worktree(
-                workspace_path,
+                repo_path.clone(),
                 "main".into(),
-                worktree_home.path().to_path_buf(),
+                worktree_path.clone(),
                 "feature/bootstrap".into(),
             )
             .await
@@ -28031,6 +28275,48 @@ mod tests {
         assert_eq!(completed.attempts, 2);
     }
 
+    /// Register the real Git identity of a fixture linked worktree so the
+    /// reclamation stage can verify the same object before removal (#4770
+    /// rule 4).
+    fn git_worktree_identity_json(worktree: &std::path::Path) -> serde_json::Value {
+        let git_text = |args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let worktree_text = worktree.to_str().unwrap();
+        let normalize = |text: &str| -> std::path::PathBuf {
+            let path = std::path::PathBuf::from(text);
+            crate::system::workspace::normalize_path(&if path.is_absolute() {
+                path
+            } else {
+                worktree.join(path)
+            })
+            .unwrap()
+        };
+        let git_dir = normalize(&git_text(&["-C", worktree_text, "rev-parse", "--git-dir"]));
+        let git_common_dir = normalize(&git_text(&[
+            "-C",
+            worktree_text,
+            "rev-parse",
+            "--git-common-dir",
+        ]));
+        let branch_ref = git_text(&["-C", worktree_text, "symbolic-ref", "--quiet", "HEAD"]);
+        serde_json::json!({
+            "branch_ref": branch_ref,
+            "detached": false,
+            "git_dir": git_dir,
+            "git_common_dir": git_common_dir,
+        })
+    }
+
     fn retained_cleanup_fixture(host: &RuntimeHost, child_id: &str) -> AgentIdentityRecord {
         let parent_id = host.config().default_agent_id.clone();
         let task_id = format!("task-{child_id}");
@@ -28675,22 +28961,60 @@ mod tests {
                     &format!("cleanup-worktree-{case}-{parent_cleanup}"),
                 );
                 let dir = tempdir().unwrap();
-                assert!(std::process::Command::new("git")
-                    .args(["init", "--quiet"])
-                    .current_dir(dir.path())
-                    .status()
-                    .unwrap()
-                    .success());
+                let git = |args: &[&str]| {
+                    let output = std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(dir.path())
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                };
+                git(&["init", "--quiet"]);
+                if case == "git-refusal" {
+                    // A refusal the runtime must survive: this root is the
+                    // repo's main working tree, so `git worktree remove`
+                    // refuses it even though it is clean and identity matches.
+                    git(&[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "commit",
+                        "--allow-empty",
+                        "--quiet",
+                        "-m",
+                        "fixture",
+                    ]);
+                }
                 let artifact = dir.path().join(if case == "git-refusal" {
                     ".git/valuable.txt"
                 } else {
                     "valuable.txt"
                 });
                 std::fs::write(&artifact, "keep").unwrap();
+                let worktree_json = if case == "git-refusal" {
+                    let identity = git_worktree_identity_json(dir.path());
+                    serde_json::json!({
+                        "provenance":"runtime_created","registered_by_agent_id":&child.agent_id,
+                        "authorized_agent_ids":vec![child.agent_id.clone()],
+                        "branch_ref":identity["branch_ref"],"detached":identity["detached"],
+                        "git_dir":identity["git_dir"],"git_common_dir":identity["git_common_dir"]
+                    })
+                } else {
+                    serde_json::json!({
+                        "provenance":"runtime_created",
+                        "registered_by_agent_id":if case=="foreign"{"peer"}else{&child.agent_id},
+                        "authorized_agent_ids":if case=="shared"{vec![child.agent_id.clone(),"peer".into()]}else{vec![child.agent_id.clone()]}
+                    })
+                };
                 let root: crate::types::ExecutionRootEntry=serde_json::from_value(serde_json::json!({
                 "execution_root_id":format!("root-{}",child.agent_id),"workspace_id":format!("workspace-{}",child.agent_id),
                 "filesystem_path":dir.path(),"root_kind":"git_worktree_root","created_at":Utc::now(),
-                "worktree":{"provenance":"runtime_created","registered_by_agent_id":if case=="foreign"{"peer"}else{&child.agent_id},"authorized_agent_ids":if case=="shared"{vec![child.agent_id.clone(),"peer".into()]}else{vec![child.agent_id.clone()]}}
+                "worktree":worktree_json
             })).unwrap();
                 host.runtime_db()
                     .execution_root_entries()
@@ -30049,12 +30373,15 @@ mod tests {
                 "cleanup-fixture",
                 worktree.to_str().unwrap(),
             ]);
+            let identity = git_worktree_identity_json(&worktree);
             let root: crate::types::ExecutionRootEntry = serde_json::from_value(json!({
                 "execution_root_id":format!("root-{}",child.agent_id),
                 "workspace_id":format!("workspace-{}",child.agent_id),
                 "filesystem_path":worktree, "root_kind":"git_worktree_root", "created_at":Utc::now(),
                 "worktree":{"provenance":"runtime_created","registered_by_agent_id":child.agent_id,
-                    "authorized_agent_ids":[child.agent_id]}
+                    "authorized_agent_ids":[child.agent_id],
+                    "branch_ref":identity["branch_ref"],"detached":identity["detached"],
+                    "git_dir":identity["git_dir"],"git_common_dir":identity["git_common_dir"]}
             })).unwrap();
             host.runtime_db()
                 .execution_root_entries()

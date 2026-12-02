@@ -1847,6 +1847,33 @@ pub async fn delete_agent(
     ApiJson(request): ApiJson<DeleteAgentRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    if let Some(expected_incarnation) = request.expected_incarnation {
+        // Shared safe cleanup admission (#4770 rule 1): same admission,
+        // persistent job, and idempotency as the `DeleteAgent` tool entry.
+        // Control-plane authentication authorizes the request; the declared
+        // caller context only feeds the advisory mismatch warning.
+        let declared_caller = declared_control_caller(&headers)?;
+        let (identity, job, created, caller_supervision_warning) = state
+            .host
+            .begin_control_plane_agent_cleanup(
+                &agent_id,
+                expected_incarnation,
+                "authenticated_operator_control",
+                declared_caller,
+            )
+            .await
+            .map_err(agent_access_error)?;
+        return Ok(Json(AgentDeletionResponse {
+            ok: true,
+            created,
+            identity: crate::types::AgentIdentityView::from_record(
+                &identity,
+                &state.host.config().default_agent_id,
+            ),
+            job,
+            caller_supervision_warning,
+        }));
+    }
     let (identity, job, created) = state
         .host
         .begin_public_agent_deletion_with_archive(
@@ -1865,6 +1892,7 @@ pub async fn delete_agent(
             &state.host.config().default_agent_id,
         ),
         job,
+        caller_supervision_warning: None,
     }))
 }
 

@@ -42,12 +42,12 @@ struct GitCommandOutput {
 }
 
 #[derive(Debug, Clone, Default)]
-struct GitWorktreeRecord {
-    path: PathBuf,
-    head: Option<String>,
-    branch_ref: Option<String>,
-    detached: bool,
-    locked: Option<String>,
+pub(crate) struct GitWorktreeRecord {
+    pub(crate) path: PathBuf,
+    pub(crate) head: Option<String>,
+    pub(crate) branch_ref: Option<String>,
+    pub(crate) detached: bool,
+    pub(crate) locked: Option<String>,
 }
 
 #[derive(Default)]
@@ -184,6 +184,7 @@ impl RuntimeHandle {
                     let worktree = entry.worktree.get_or_insert(WorktreeArtifactMetadata {
                         provenance: WorktreeProvenance::Discovered,
                         registered_by_agent_id: Some(state.id.clone()),
+                        registered_by_incarnation: Some(self.instance_incarnation()),
                         authorized_agent_ids: vec![state.id.clone()],
                         branch: None,
                         branch_ref: None,
@@ -221,6 +222,7 @@ impl RuntimeHandle {
                     let worktree = entry.worktree.get_or_insert(WorktreeArtifactMetadata {
                         provenance: WorktreeProvenance::Discovered,
                         registered_by_agent_id: Some(state.id.clone()),
+                        registered_by_incarnation: Some(self.instance_incarnation()),
                         authorized_agent_ids: vec![state.id.clone()],
                         branch: None,
                         branch_ref: None,
@@ -994,7 +996,9 @@ impl RuntimeHandle {
             .execution_root_entries()
             .get(&resolved_execution_root_id)?
             .ok_or_else(|| {
-                anyhow!("execution root `{resolved_execution_root_id}` was not found")
+                anyhow!(
+                    "execution root `{resolved_execution_root_id}` was not found; verify                      read-only via workspace registration and `git worktree list`; legacy roots                      without registration are not removed automatically (#4770 rule 5)"
+                )
             })?;
         if entry.root_kind != WorkspaceProjectionKind::GitWorktreeRoot {
             return Err(anyhow!("canonical workspace roots cannot be removed"));
@@ -1034,7 +1038,11 @@ impl RuntimeHandle {
         let worktree_metadata = entry
             .worktree
             .as_ref()
-            .ok_or_else(|| anyhow!("registered worktree identity metadata is unavailable"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "registered worktree identity metadata is unavailable for                      `{resolved_execution_root_id}`; verify ownership read-only via workspace                      registration and `git worktree list`; ownership is not inferred from task                      names, paths, or the git list (#4770 rule 5)"
+                )
+            })?;
         let active_target = state
             .active_workspace_entry
             .as_ref()
@@ -1486,6 +1494,9 @@ impl RuntimeHandle {
         let registered_by_agent_id = previous_worktree
             .and_then(|worktree| worktree.registered_by_agent_id.clone())
             .or_else(|| Some(agent_id.to_string()));
+        let registered_by_incarnation = previous_worktree
+            .and_then(|worktree| worktree.registered_by_incarnation)
+            .or_else(|| Some(self.instance_incarnation()));
         let mut authorized_agent_ids = previous_worktree
             .map(|worktree| worktree.authorized_agent_ids.clone())
             .unwrap_or_default();
@@ -1506,6 +1517,7 @@ impl RuntimeHandle {
                     .map(|worktree| worktree.provenance)
                     .unwrap_or(provenance),
                 registered_by_agent_id,
+                registered_by_incarnation,
                 authorized_agent_ids,
                 branch: record
                     .branch_ref
@@ -1667,7 +1679,7 @@ impl RuntimeHandle {
     }
 }
 
-fn parse_git_worktree_records(text: &str) -> Result<Vec<GitWorktreeRecord>> {
+pub(crate) fn parse_git_worktree_records(text: &str) -> Result<Vec<GitWorktreeRecord>> {
     let mut records = Vec::new();
     let mut current = GitWorktreeRecord::default();
     for line in text.lines().chain(std::iter::once("")) {

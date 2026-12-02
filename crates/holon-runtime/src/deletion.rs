@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::host::RuntimeHost;
 use crate::runtime::join_once::JoinOnce;
+use crate::system::WorkspaceProjectionKind;
 use crate::types::deletion_failure::{classify_deletion_failure, deletion_failure_message};
 use crate::types::deletion_failure::{mark_ownership_unresolved, DeletionFailureClass};
 use crate::types::*;
@@ -60,6 +61,28 @@ const DELETION_RETRY_CAP: Duration = Duration::from_secs(30);
 /// roughly half an hour of retrying before the job turns terminal, so a
 /// persistent non-transient failure cannot re-run every 30s forever.
 pub(crate) const DELETION_MAX_ATTEMPTS: u32 = 50;
+/// Cleanup evidence status persisted before the destructive `git worktree
+/// remove` so a replay can tell an attempted removal from a foreign
+/// replacement at the same path (#4770 rule 4).
+pub(crate) const WORKTREE_REMOVAL_INTENT: &str = "removing";
+
+/// Live Git state of a registered worktree needed for reclaim decisions.
+#[derive(Debug)]
+struct WorktreeReclaimState {
+    dirty: bool,
+    locked: bool,
+    git_identity: Option<RegisteredWorktreeGitIdentity>,
+}
+
+/// Git identity of the worktree currently occupying the registered path,
+/// compared against the durable registration before removal (#4770 rule 4).
+#[derive(Debug)]
+struct RegisteredWorktreeGitIdentity {
+    git_common_dir: Option<std::path::PathBuf>,
+    git_dir: Option<std::path::PathBuf>,
+    branch_ref: Option<String>,
+    detached: bool,
+}
 const DELETION_COORDINATOR_ERROR_DELAY: Duration = Duration::from_secs(1);
 pub(crate) const LEGACY_DELETION_REPAIR_BATCH_LIMIT: usize = 16;
 
@@ -1144,7 +1167,7 @@ impl RuntimeHost {
             AgentDeletionPhase::Quiesce => self.deletion_phase_quiesce(agent_id, job, policy).await,
             AgentDeletionPhase::Ingress => self.deletion_phase_ingress(agent_id, job).await,
             AgentDeletionPhase::Scheduler => self.deletion_phase_scheduler(agent_id).await,
-            AgentDeletionPhase::Workspace => self.deletion_phase_workspace(agent_id).await,
+            AgentDeletionPhase::Workspace => self.deletion_phase_workspace(agent_id, policy).await,
             AgentDeletionPhase::Archive => self.deletion_phase_archive(agent_id, job).await,
             AgentDeletionPhase::Index => self.deletion_phase_index(agent_id).await,
             AgentDeletionPhase::Home => self.deletion_phase_home(agent_id, policy).await,
@@ -1481,97 +1504,324 @@ impl RuntimeHost {
         Ok(())
     }
 
-    /// Validate or remove exclusively owned clean runtime-created worktrees.
+    /// Managed worktree roots still relatable to the agent (#4770 rule 5):
+    /// worktree metadata names the agent as registrant or authorized user, or
+    /// the agent currently holds an occupancy on the root. The relatable set
+    /// must be captured before this job releases the target's occupancies.
+    fn agent_relatable_worktree_roots(&self, agent_id: &str) -> Result<Vec<ExecutionRootEntry>> {
+        let roots = self.runtime_db().execution_root_entries().latest_all()?;
+        let occupied: std::collections::HashSet<String> = self
+            .runtime_db()
+            .workspace_occupancies()
+            .latest_all()?
+            .into_iter()
+            .filter(|occupancy| {
+                occupancy.holder_agent_id == agent_id && occupancy.released_at.is_none()
+            })
+            .map(|occupancy| occupancy.execution_root_id)
+            .collect();
+        Ok(roots
+            .into_iter()
+            .filter(|root| {
+                root.removed_at.is_none()
+                    && root.root_kind == WorkspaceProjectionKind::GitWorktreeRoot
+                    && (root.worktree.as_ref().is_some_and(|worktree| {
+                        worktree.registered_by_agent_id.as_deref() == Some(agent_id)
+                            || worktree
+                                .authorized_agent_ids
+                                .iter()
+                                .any(|id| id == agent_id)
+                    }) || occupied.contains(&root.execution_root_id))
+            })
+            .collect())
+    }
+
+    /// Validate or reclaim managed worktrees relatable to the agent (#4770
+    /// rules 2-5). No force-removal or directory fallback. The precheck never
+    /// releases occupancy and takes no cleanup lease while the target still
+    /// holds its own passive projection; the lease and the destructive removal
+    /// run only in the reclaim stage, after the target runtime exited and its
+    /// verified self occupancies were released.
     pub(crate) async fn check_agent_deletion_workspaces(
         &self,
         agent_id: &str,
         remove: bool,
     ) -> Result<()> {
-        // No force-removal or directory fallback. Lease prevents concurrent use.
-        let roots = self.runtime_db().execution_root_entries().latest_all()?;
-        for root in roots {
-            if root.removed_at.is_some() {
-                continue;
-            }
-            let Some(worktree) = &root.worktree else {
-                continue;
-            };
-            if worktree.registered_by_agent_id.as_deref() != Some(agent_id)
-                && !worktree
-                    .authorized_agent_ids
-                    .iter()
-                    .any(|id| id == agent_id)
-            {
-                continue;
-            }
-            if !(worktree.registered_by_agent_id.as_deref() == Some(agent_id)
-                && worktree.provenance == WorktreeProvenance::RuntimeCreated)
-            {
-                return Err(mark_ownership_unresolved(anyhow::anyhow!(
-                    "agent_cleanup_blocked: foreign_or_unowned_worktree"
-                )));
-            }
-            if worktree
-                .authorized_agent_ids
-                .iter()
-                .any(|id| id != agent_id)
-            {
-                return Err(mark_ownership_unresolved(anyhow::anyhow!(
-                    "agent_cleanup_blocked: shared_worktree"
-                )));
-            }
-            let _lease = self.acquire_workspace_cleanup_lease(&root.execution_root_id)?;
-            if root.filesystem_path.exists() {
-                let path = root.filesystem_path.clone();
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    let status = std::process::Command::new("git")
-                        .args(["status", "--porcelain", "--untracked-files=all"])
-                        .current_dir(&path)
-                        .output()?;
-                    if !(status.status.success() && status.stdout.is_empty()) {
-                        return Err(mark_ownership_unresolved(anyhow::anyhow!(
-                            "agent_cleanup_blocked: dirty_or_unknown_worktree"
-                        )));
-                    }
-                    if !remove {
-                        return Ok(());
-                    }
-                    let removed = std::process::Command::new("git")
-                        .args(["worktree", "remove"])
-                        .arg(&path)
-                        .current_dir(&path)
-                        .output()?;
-                    anyhow::ensure!(
-                        removed.status.success(),
-                        "git refused safe worktree removal: {}",
-                        String::from_utf8_lossy(&removed.stderr)
-                    );
-                    Ok(())
-                })
-                .await??;
-            }
-            if !remove {
-                continue;
-            }
-            self.runtime_db()
-                .execution_root_entries()
-                .mark_removed(&root.execution_root_id)?;
+        for root in self.agent_relatable_worktree_roots(agent_id)? {
+            self.process_relatable_worktree(agent_id, root, remove)
+                .await?;
         }
         Ok(())
     }
 
-    async fn deletion_phase_workspace(&self, agent_id: &str) -> Result<()> {
-        // Release all active occupancies held by this agent.
+    /// Reject a reclaim while another live holder occupies the execution root
+    /// (#4770 rule 3). The target's own occupancy is expected here: it is
+    /// released in the workspace phase before reclamation runs.
+    fn ensure_no_foreign_worktree_occupancy(
+        &self,
+        agent_id: &str,
+        execution_root_id: &str,
+    ) -> Result<()> {
+        let foreign = self
+            .runtime_db()
+            .workspace_occupancies()
+            .latest_all()?
+            .into_iter()
+            .any(|occupancy| {
+                occupancy.execution_root_id == execution_root_id
+                    && occupancy.released_at.is_none()
+                    && occupancy.holder_agent_id != agent_id
+            });
+        if foreign {
+            return Err(mark_ownership_unresolved(anyhow!(
+                "agent_cleanup_blocked: execution root {} still has active occupancy held by \
+                 another agent; the worktree is in use and cannot be reclaimed",
+                execution_root_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate or reclaim one relatable managed worktree root. Preflight
+    /// (`remove == false`) validates ownership, cleanliness, and lock state;
+    /// the reclaim stage additionally acquires the cleanup lease, verifies the
+    /// registered Git identity, persists the removal intent, and removes the
+    /// worktree without force.
+    async fn process_relatable_worktree(
+        &self,
+        agent_id: &str,
+        root: ExecutionRootEntry,
+        remove: bool,
+    ) -> Result<()> {
+        let Some(worktree) = root.worktree.clone() else {
+            // Relatable but unidentified legacy root: reject the
+            // destructive action with read-only verification guidance
+            // instead of silently skipping it (#4770 rule 5).
+            if !root.filesystem_path.exists() {
+                if remove {
+                    self.runtime_db()
+                        .execution_root_entries()
+                        .mark_removed(&root.execution_root_id)?;
+                }
+                return Ok(());
+            }
+            return Err(mark_ownership_unresolved(anyhow!(
+                "agent_cleanup_blocked: worktree_identity_missing: {} ({}) has no durable \
+                     identity registration; verify ownership read-only via workspace registration \
+                     and `git worktree list`; ownership is not inferred from task names, paths, \
+                     or the git list",
+                root.execution_root_id,
+                root.filesystem_path.display()
+            )));
+        };
+        if worktree.registered_by_agent_id.as_deref() != Some(agent_id)
+            || worktree.provenance != WorktreeProvenance::RuntimeCreated
+        {
+            return Err(mark_ownership_unresolved(anyhow!(
+                "agent_cleanup_blocked: foreign_or_unowned_worktree"
+            )));
+        }
+        if worktree
+            .authorized_agent_ids
+            .iter()
+            .any(|id| id != agent_id)
+        {
+            return Err(mark_ownership_unresolved(anyhow!(
+                "agent_cleanup_blocked: shared_worktree"
+            )));
+        }
+        if !root.filesystem_path.exists() {
+            if remove {
+                self.runtime_db()
+                    .execution_root_entries()
+                    .mark_removed(&root.execution_root_id)?;
+            }
+            return Ok(());
+        }
+        // Another live holder must block before cleanliness is judged
+        // (#4770 rule 3): an actively used worktree is not reclaimable
+        // merely because it happens to be clean.
+        self.ensure_no_foreign_worktree_occupancy(agent_id, &root.execution_root_id)?;
+        // Preflight validates ownership and cleanliness only; the
+        // registered-identity comparison guards the destructive removal
+        // so an in-progress job can still be re-requested idempotently.
+        let reclaim = self.inspect_worktree_reclaim_state(&root).await?;
+        if reclaim.dirty {
+            return Err(mark_ownership_unresolved(anyhow!(
+                "agent_cleanup_blocked: dirty_or_unknown_worktree"
+            )));
+        }
+        if reclaim.locked {
+            return Err(mark_ownership_unresolved(anyhow!(
+                "agent_cleanup_blocked: worktree_locked"
+            )));
+        }
+        if !remove {
+            return Ok(());
+        }
+        let _lease = self.acquire_workspace_cleanup_lease(&root.execution_root_id)?;
+        let identity_matches = reclaim.git_identity.is_some_and(|identity| {
+            identity.git_common_dir == worktree.git_common_dir
+                && identity.git_dir == worktree.git_dir
+                && identity.branch_ref == worktree.branch_ref
+                && identity.detached == worktree.detached
+        });
+        let removal_attempted = worktree
+            .last_cleanup
+            .as_ref()
+            .is_some_and(|evidence| evidence.status == WORKTREE_REMOVAL_INTENT);
+        if !identity_matches {
+            if removal_attempted {
+                // This job already removed the registered object; whatever
+                // occupies the path now is a replacement and must not be
+                // deleted again (#4770 rule 4).
+                self.runtime_db()
+                    .execution_root_entries()
+                    .mark_removed(&root.execution_root_id)?;
+                return Ok(());
+            }
+            return Err(mark_ownership_unresolved(anyhow!(
+                "agent_cleanup_blocked: worktree_identity_mismatch: {} ({}) is not the \
+                     registered worktree; verify read-only via workspace registration and \
+                     `git worktree list`; a durable registration without captured Git identity \
+                     cannot prove object identity",
+                root.execution_root_id,
+                root.filesystem_path.display()
+            )));
+        }
+        // Persist the removal intent before the destructive git command so
+        // a crash between removal and mark_removed cannot delete a
+        // replacement at the same path on replay (#4770 rule 4).
+        let mut intent_worktree = worktree.clone();
+        intent_worktree.last_cleanup = Some(WorktreeCleanupEvidence {
+            status: WORKTREE_REMOVAL_INTENT.to_owned(),
+            changed_files: Vec::new(),
+            error: None,
+            inspected_at: Utc::now(),
+        });
+        let mut intent_root = root.clone();
+        intent_root.worktree = Some(intent_worktree);
+        self.runtime_db()
+            .execution_root_entries()
+            .upsert_deletion_intent(&intent_root)?;
+        let path = root.filesystem_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let removed = std::process::Command::new("git")
+                .args(["worktree", "remove"])
+                .arg(&path)
+                .current_dir(&path)
+                .output()?;
+            anyhow::ensure!(
+                removed.status.success(),
+                "git refused safe worktree removal: {}",
+                String::from_utf8_lossy(&removed.stderr)
+            );
+            Ok(())
+        })
+        .await??;
+        self.runtime_db()
+            .execution_root_entries()
+            .mark_removed(&root.execution_root_id)?;
+        Ok(())
+    }
+
+    /// Live Git state of a registered worktree needed for reclaim decisions.
+    /// `git_identity` is `None` when the path is not a usable git worktree.
+    async fn inspect_worktree_reclaim_state(
+        &self,
+        root: &ExecutionRootEntry,
+    ) -> Result<WorktreeReclaimState> {
+        let path = root.filesystem_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<WorktreeReclaimState> {
+            let git = |args: &[&str]| -> std::io::Result<std::process::Output> {
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&path)
+                    .output()
+            };
+            let status = git(&["status", "--porcelain", "--untracked-files=all"])?;
+            let dirty = !(status.status.success() && status.stdout.is_empty());
+            let list = git(&["worktree", "list", "--porcelain"])?;
+            let record = if list.status.success() {
+                crate::runtime::workspace_control::parse_git_worktree_records(
+                    &String::from_utf8_lossy(&list.stdout),
+                )?
+                .into_iter()
+                .find(|record| record.path == path)
+            } else {
+                None
+            };
+            let locked = record
+                .as_ref()
+                .is_some_and(|record| record.locked.is_some());
+            let git_identity = match &record {
+                Some(record) => {
+                    let rev_parse = |args: &[&str]| -> Option<String> {
+                        git(args)
+                            .ok()
+                            .filter(|output| output.status.success())
+                            .and_then(|output| String::from_utf8(output.stdout).ok())
+                            .map(|text| text.trim().to_owned())
+                    };
+                    let normalize = |text: String| -> Option<std::path::PathBuf> {
+                        let path = if std::path::Path::new(&text).is_absolute() {
+                            text.into()
+                        } else {
+                            path.join(text)
+                        };
+                        crate::system::workspace::normalize_path(&path).ok()
+                    };
+                    let git_dir = rev_parse(&["rev-parse", "--git-dir"]).and_then(normalize);
+                    let git_common_dir =
+                        rev_parse(&["rev-parse", "--git-common-dir"]).and_then(normalize);
+                    Some(RegisteredWorktreeGitIdentity {
+                        git_common_dir,
+                        git_dir,
+                        branch_ref: record.branch_ref.clone(),
+                        detached: record.detached,
+                    })
+                }
+                None => None,
+            };
+            Ok(WorktreeReclaimState {
+                dirty,
+                locked,
+                git_identity,
+            })
+        })
+        .await?
+    }
+
+    async fn deletion_phase_workspace(
+        &self,
+        agent_id: &str,
+        policy: AgentDeletionPolicy,
+    ) -> Result<()> {
+        // Capture the relatable roots before releasing occupancies: the
+        // occupancy association disappears once this job settles it (#4770
+        // rule 5).
+        let relatable = self.agent_relatable_worktree_roots(agent_id)?;
+        let relatable_ids: std::collections::HashSet<String> = relatable
+            .iter()
+            .map(|root| root.execution_root_id.clone())
+            .collect();
+        // Release the target's verified self occupancies after the runtime
+        // exit, then reclaim (#4770 rule 3). The destructive policy keeps the
+        // historical release of every self occupancy.
         let all_occupancies = self.runtime_db().workspace_occupancies().latest_all()?;
         let now = Utc::now();
         let mut released_count = 0;
         for mut occupancy in all_occupancies {
             if occupancy.holder_agent_id == agent_id && occupancy.released_at.is_none() {
-                occupancy.released_at = Some(now);
-                self.runtime_db()
-                    .workspace_occupancies()
-                    .upsert(&occupancy)?;
-                released_count += 1;
+                if policy == AgentDeletionPolicy::DeleteAgentData
+                    || relatable_ids.contains(&occupancy.execution_root_id)
+                {
+                    occupancy.released_at = Some(now);
+                    self.runtime_db()
+                        .workspace_occupancies()
+                        .upsert(&occupancy)?;
+                    released_count += 1;
+                }
             }
         }
         if released_count > 0 {
@@ -1582,7 +1832,11 @@ impl RuntimeHost {
             );
         }
 
-        self.check_agent_deletion_workspaces(agent_id, true).await
+        for root in relatable {
+            self.process_relatable_worktree(agent_id, root, true)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn deletion_phase_archive(&self, agent_id: &str, job: &AgentDeletionJob) -> Result<()> {
