@@ -1,3 +1,5 @@
+export type { paths as InboxPaths } from "./generated/inbox.js";
+
 export type FetchLike = (
   input: RequestInfo | URL,
   init?: RequestInit,

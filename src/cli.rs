@@ -18,6 +18,59 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     }
 }
 
+#[derive(Debug, Subcommand)]
+pub enum InboxCommands {
+    /// Show inbox watermarks, unread totals, and binding health
+    Status {
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Read one inbox entry or page through entries
+    Read {
+        #[arg(conflicts_with_all = [
+            "binding_id", "group_key", "group_by_key", "after_position",
+            "ack_through", "limit", "include_acked"
+        ])]
+        entry_id: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, value_name = "POSITION")]
+        ack_through: Option<u64>,
+        #[command(flatten)]
+        query: InboxReadOptions,
+    },
+    /// Acknowledge explicit entry IDs or all entries through a position
+    #[command(group(ArgGroup::new("ack_target").required(true).args(["entry_ids", "through"])))]
+    Ack {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long = "id", value_name = "ENTRY_ID", num_args = 1..)]
+        entry_ids: Vec<String>,
+        #[arg(long, value_name = "POSITION")]
+        through: Option<u64>,
+    },
+}
+
+#[derive(Debug, Args, serde::Serialize)]
+pub struct InboxReadOptions {
+    #[arg(long = "binding", value_name = "ID")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
+    #[arg(long = "group", value_name = "KEY")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_key: Option<String>,
+    #[arg(long)]
+    pub group_by_key: bool,
+    #[arg(long = "after", value_name = "POSITION")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_position: Option<u64>,
+    #[arg(long, value_name = "N")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[arg(long)]
+    pub include_acked: bool,
+}
+
 /// Sentinel accepted by `holon agent model set` override flags to remove the
 /// existing override instead of replacing it.
 pub const MODEL_OVERRIDE_CLEAR: &str = "clear";
@@ -315,6 +368,11 @@ pub enum Commands {
     Agent {
         #[command(subcommand)]
         command: Option<AgentCommands>,
+    },
+    #[command(about = "Read and acknowledge an agent's inbox")]
+    Inbox {
+        #[command(subcommand)]
+        command: InboxCommands,
     },
     Skills {
         #[command(subcommand)]

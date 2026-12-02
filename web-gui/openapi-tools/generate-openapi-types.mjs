@@ -21,6 +21,10 @@ const typescriptOutputUrl = new URL(
   "../app/src/runtime/generated/openapi.ts",
   import.meta.url,
 );
+const inboxSdkOutputUrl = new URL(
+  "../../packages/api-sdk/src/generated/inbox.ts",
+  import.meta.url,
+);
 const kotlinOutputUrl = new URL(
   "../../packages/client-wire-kotlin/src/main/kotlin/run/holon/client/wire/generated/models/",
   import.meta.url,
@@ -45,6 +49,17 @@ const typescriptHeader = [
   "",
 ].join("\n");
 
+function collectSchemaRefs(value, refs) {
+  if (!value || typeof value !== "object") {
+    return;
+  }
+  const prefix = "#/components/schemas/";
+  if (typeof value.$ref === "string" && value.$ref.startsWith(prefix)) {
+    refs.push(value.$ref.slice(prefix.length));
+  }
+  Object.values(value).forEach((child) => collectSchemaRefs(child, refs));
+}
+
 function collectSchemaClosure(schemas, roots) {
   const selected = new Set();
   const pending = [...roots];
@@ -60,26 +75,35 @@ function collectSchemaClosure(schemas, roots) {
     }
     selected.add(name);
 
-    const visit = (value) => {
-      if (Array.isArray(value)) {
-        value.forEach(visit);
-        return;
-      }
-      if (!value || typeof value !== "object") {
-        return;
-      }
-      const reference = value.$ref;
-      const prefix = "#/components/schemas/";
-      if (typeof reference === "string" && reference.startsWith(prefix)) {
-        pending.push(reference.slice(prefix.length));
-      }
-      Object.values(value).forEach(visit);
-    };
-
-    visit(schema);
+    collectSchemaRefs(schema, pending);
   }
 
   return [...selected].sort();
+}
+
+async function generateInboxSdkTypes(openapi) {
+  const paths = Object.fromEntries(
+    ["status", "entries", "entries/{entry_id}", "ack"].map((suffix) => {
+      const path = `/api/control/agents/{agent_id}/inbox/${suffix}`;
+      if (!openapi.paths[path]) {
+        throw new Error(`Missing inbox SDK path: ${path}`);
+      }
+      return [path, openapi.paths[path]];
+    }),
+  );
+  const roots = [];
+  collectSchemaRefs(paths, roots);
+  const schemas = openapi.components.schemas;
+  const names = collectSchemaClosure(schemas, roots);
+  const ast = await openapiTS({
+    ...openapi,
+    paths,
+    components: {
+      ...openapi.components,
+      schemas: Object.fromEntries(names.map((name) => [name, schemas[name]])),
+    },
+  });
+  return `${typescriptHeader}${astToString(ast)}`;
 }
 
 function renderKotlinArrayAlias(name, schema) {
@@ -316,15 +340,23 @@ async function generateKotlinModels(openapi) {
 const ast = await openapiTS(schemaUrl);
 const generatedTypescript = `${typescriptHeader}${astToString(ast)}`;
 const openapi = JSON.parse(await readFile(schemaUrl, "utf8"));
+const generatedInboxSdk = await generateInboxSdkTypes(openapi);
 const generatedKotlin = await generateKotlinModels(openapi);
 
 if (check) {
   const currentTypescript = await readFile(typescriptOutputUrl, "utf8").catch(
     () => "",
   );
+  const currentInboxSdk = await readFile(inboxSdkOutputUrl, "utf8").catch(
+    () => "",
+  );
   const currentKotlin = await readKotlinFiles(fileURLToPath(kotlinOutputUrl));
   const staleKotlin = reportKotlinDrift(currentKotlin, generatedKotlin);
-  if (currentTypescript !== generatedTypescript || staleKotlin.length > 0) {
+  if (
+    currentTypescript !== generatedTypescript ||
+    currentInboxSdk !== generatedInboxSdk ||
+    staleKotlin.length > 0
+  ) {
     console.error(
       "Generated transport types are stale. Run `make transport-types` and commit the result.",
     );
@@ -336,6 +368,8 @@ if (check) {
 } else {
   await mkdir(dirname(fileURLToPath(typescriptOutputUrl)), { recursive: true });
   await writeFile(typescriptOutputUrl, generatedTypescript);
+  await mkdir(dirname(fileURLToPath(inboxSdkOutputUrl)), { recursive: true });
+  await writeFile(inboxSdkOutputUrl, generatedInboxSdk);
 
   const kotlinDirectory = fileURLToPath(kotlinOutputUrl);
   await rm(kotlinDirectory, { force: true, recursive: true });

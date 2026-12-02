@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+mod inbox;
+
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use clap::ValueEnum;
@@ -398,6 +400,7 @@ async fn run_runtime_command(command: Commands) -> Result<()> {
             .await
         }
         Commands::Agent { command } => handle_agent_command(&config, command).await,
+        Commands::Inbox { command } => inbox::handle(config, command).await,
         Commands::Skills { command } => handle_skills_command(&config, command).await,
         Commands::Template { command } => handle_template_command(&config, command).await,
         Commands::Workspace { command } => handle_workspace_command(&config, command).await,
@@ -1603,6 +1606,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             }
 
             let host = startup.observe_sync("host_init", || RuntimeHost::new(config.clone()))?;
+            host.mount_inbox().await?;
             host.adopt_runtime_db_maintenance_lease(maintenance_lease)
                 .await?;
             let diagnostics_writer = DiagnosticsWriter::start(

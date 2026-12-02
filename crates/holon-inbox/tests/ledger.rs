@@ -310,6 +310,50 @@ fn redundant_empty_ping_does_not_change_the_wake_gate_or_retry() {
 }
 
 #[test]
+fn windowed_zero_max_hold_extends_to_each_quiet_deadline() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let owner = "alice";
+    let binding_id = "uncapped-hook";
+    let binding = store
+        .upsert_binding(
+            &BindingSpec {
+                binding_id: binding_id.into(),
+                owner_agent_id: owner.into(),
+                kind: BindingKind::ExternalTrigger,
+                notify_policy: NotifyPolicy::Coalesced,
+                quiet_window_ms: 100,
+                max_hold_ms: 0,
+                status: BindingStatus::Active,
+                config: json!({}),
+            },
+            at(0),
+        )
+        .unwrap();
+    let scope = BindingScope {
+        owner_agent_id: owner,
+        binding_id,
+        generation: binding.generation,
+    };
+    for (id, received, deadline) in [("first", 10, 110), ("second", 100, 200)] {
+        let record = IncomingEvent {
+            wake_class: WakeClass::Windowed,
+            ..event(Some(id), Some(b"data"))
+        };
+        store.ingest(scope, record, at(received)).unwrap();
+        let status = store.agent_status(owner).unwrap();
+        assert_eq!(status.wake_window_started_at, Some(at(10)));
+        assert_eq!(status.wake_hold_until, Some(at(deadline)));
+        assert!(store
+            .list_due_agent_wakes(at(deadline - 1))
+            .unwrap()
+            .is_empty());
+    }
+    let due = store.list_due_agent_wakes(at(200)).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].eligible_wake_position, 2);
+}
+
+#[test]
 fn quiet_and_record_only_do_not_wake_windowed_is_capped_and_immediate_flushes() {
     let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
     let quiet = bind_with(

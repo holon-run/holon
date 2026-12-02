@@ -1213,6 +1213,117 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/entries",
+    "handler": "entries",
+    "operation_id": "listInboxEntries",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "after_position",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "binding_id",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "group_by_key",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "group_key",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "include_acked",
+        "location": "query",
+        "required": false
+      },
+      {
+        "name": "limit",
+        "location": "query",
+        "required": false
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/entries/{entry_id}",
+    "handler": "entry_detail",
+    "operation_id": "getInboxEntry",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/status",
+    "handler": "status",
+    "operation_id": "getInboxStatus",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/scheduler-repair",
     "handler": "scheduler_repair_inspect",
     "operation_id": "inspectSchedulerRepair",
@@ -2395,6 +2506,33 @@
       }
     ],
     "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/ack",
+    "handler": "ack",
+    "operation_id": "ackInboxEntries",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxAckRequest",
     "request_strict": null,
     "response_content_types": [
       "application/json"

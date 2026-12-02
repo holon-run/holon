@@ -44,6 +44,7 @@ base64 = "0.22"
 flate2 = "1.0"
 fs2 = "0.4"
 futures-util = "0.3"
+holon-inbox = { version = "0.1.0", path = "crates/holon-inbox" }
 holon-memory-index = { version = "0.1.0", path = "crates/holon-memory-index" }
 holon-tools = { version = "0.1.0", path = "crates/holon-tools" }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp"] }

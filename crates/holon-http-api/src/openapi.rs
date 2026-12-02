@@ -1,3 +1,6 @@
+use crate::http::inbox::{
+    InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxEntryDetail, InboxReadPage,
+};
 use crate::http::{
     AgentDeletionListResponse, AgentDeletionResolveResponse, AgentDeletionResponse,
     AgentDeletionStatusResponse, BatchGetBriefsRequest, BatchGetMessagesRequest,
@@ -388,6 +391,25 @@ fn component_schemas() -> Map<String, Value> {
         "ExternalTriggerListResponse".into(),
         component_schema::<ExternalTriggerListResponse>(),
     );
+    schemas.extend([
+        (
+            "InboxAgentStatus".into(),
+            component_schema::<InboxAgentStatus>(),
+        ),
+        ("InboxReadPage".into(), component_schema::<InboxReadPage>()),
+        (
+            "InboxEntryDetail".into(),
+            component_schema::<InboxEntryDetail>(),
+        ),
+        (
+            "InboxAckRequest".into(),
+            component_schema::<InboxAckRequest>(),
+        ),
+        (
+            "InboxAckResponse".into(),
+            component_schema::<InboxAckResponse>(),
+        ),
+    ]);
     schemas.insert(
         "ExternalTriggerEnsureResponse".into(),
         component_schema::<ExternalTriggerEnsureResponse>(),

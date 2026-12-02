@@ -104,15 +104,20 @@ pub(crate) fn advance_gate(
                     |row| opt_date(row, 0),
                 )?
                 .unwrap_or(now);
-            let cap = advance_time(
-                started,
-                TimeDelta::milliseconds(binding.spec.max_hold_ms as i64),
-            )?;
             let quiet = advance_time(now, TimeDelta::milliseconds(quiet_ms as i64))?;
+            let hold_until = if binding.spec.max_hold_ms == 0 {
+                quiet
+            } else {
+                let cap = advance_time(
+                    started,
+                    TimeDelta::milliseconds(binding.spec.max_hold_ms as i64),
+                )?;
+                cap.min(quiet)
+            };
             conn.execute(
                 "UPDATE inbox_agent_state SET eligible_wake_position=?2,wake_window_started_at=?3,
                      wake_hold_until=?4 WHERE owner_agent_id=?1",
-                params![owner, position, stamp(started), stamp(cap.min(quiet))],
+                params![owner, position, stamp(started), stamp(hold_until)],
             )?;
         }
         (WakeClass::RecordOnly, _) => unreachable!(),

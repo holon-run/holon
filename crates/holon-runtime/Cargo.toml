@@ -30,6 +30,7 @@ holon-acp = { version = "0.1.0", path = "../holon-acp" }
 holon-context = { version = "0.1.0", path = "../holon-context" }
 holon-daemon = { version = "0.1.0", path = "../holon-daemon" }
 holon-domain = { version = "0.1.0", path = "../holon-domain", features = ["error-sanitization"] }
+holon-inbox = { version = "0.1.0", path = "../holon-inbox" }
 holon-github = { version = "0.1.0", path = "../holon-github" }
 holon-memory-index = { version = "0.1.0", path = "../holon-memory-index" }
 holon-model-catalog = { version = "0.1.0", path = "../holon-model-catalog" }

@@ -13708,6 +13708,582 @@
         ],
         "type": "object"
       },
+      "InboxAckRequest": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "entry_ids": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "entry_ids"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "read_next": {
+                "additionalProperties": false,
+                "properties": {
+                  "after_position": {
+                    "default": null,
+                    "description": "Exclusive cursor. Defaults to zero on GET, or the acknowledged position with read_next.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "binding_id": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "group_by_key": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "group_key": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "include_acked": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "limit": {
+                    "default": null,
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "through_position": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "through_position"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "InboxAckRequest"
+      },
+      "InboxAckResponse": {
+        "properties": {
+          "acked_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "page": {
+            "properties": {
+              "entries": {
+                "items": {
+                  "description": "A summary of entries in one bounded page only; the same group may recur\n on a later page. `latest` is the metadata for `last_position`.",
+                  "properties": {
+                    "count": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "first_position": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "last_position": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "latest": {
+                      "properties": {
+                        "acked_at": {
+                          "format": "date-time",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "binding_generation": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "binding_id": {
+                          "type": "string"
+                        },
+                        "entry": {
+                          "properties": {
+                            "entry_id": {
+                              "type": "string"
+                            },
+                            "position": {
+                              "format": "uint64",
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "entry_id",
+                            "position"
+                          ],
+                          "type": "object"
+                        },
+                        "event_name": {
+                          "type": "string"
+                        },
+                        "external_event_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "group_key": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "occurred_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "owner_agent_id": {
+                          "type": "string"
+                        },
+                        "payload_size": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "provenance": true,
+                        "received_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "string"
+                        },
+                        "subject": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "summary": {
+                          "type": "string"
+                        },
+                        "wake_class": {
+                          "enum": [
+                            "immediate",
+                            "windowed",
+                            "record_only"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "owner_agent_id",
+                        "entry",
+                        "binding_id",
+                        "binding_generation",
+                        "source",
+                        "event_name",
+                        "wake_class",
+                        "summary",
+                        "payload_size",
+                        "provenance",
+                        "occurred_at",
+                        "received_at"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "first_position",
+                    "last_position",
+                    "count",
+                    "latest"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "has_more": {
+                "type": "boolean"
+              },
+              "last_position": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "next_after_position": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "entries",
+              "next_after_position",
+              "has_more"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "acked_count"
+        ],
+        "title": "InboxAckResponse",
+        "type": "object"
+      },
+      "InboxAgentStatus": {
+        "properties": {
+          "bindings": {
+            "items": {
+              "properties": {
+                "binding_id": {
+                  "type": "string"
+                },
+                "gap_detected": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "enum": [
+                    "external_trigger",
+                    "mcp_subscription"
+                  ],
+                  "type": "string"
+                },
+                "last_error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "enum": [
+                    "opening",
+                    "active",
+                    "paused",
+                    "revoked",
+                    "degraded"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "binding_id",
+                "kind",
+                "generation",
+                "status",
+                "gap_detected"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "discharged_position": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "eligible_wake_position": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "head_position": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_wake_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_wake_retry_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oldest_unread_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retained_floor_position": {
+            "description": "Highest position in the contiguous pruned prefix; zero if none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unread_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unread_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wake_attempts": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wake_hold_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wake_window_started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "head_position",
+          "retained_floor_position",
+          "eligible_wake_position",
+          "discharged_position",
+          "wake_attempts",
+          "unread_count",
+          "unread_bytes",
+          "bindings"
+        ],
+        "title": "AgentStatus",
+        "type": "object"
+      },
+      "InboxEntryDetail": {
+        "properties": {
+          "metadata": {
+            "properties": {
+              "acked_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "binding_generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "binding_id": {
+                "type": "string"
+              },
+              "entry": {
+                "properties": {
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "position": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "entry_id",
+                  "position"
+                ],
+                "type": "object"
+              },
+              "event_name": {
+                "type": "string"
+              },
+              "external_event_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "group_key": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "occurred_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "owner_agent_id": {
+                "type": "string"
+              },
+              "payload_size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "provenance": true,
+              "received_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "subject": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "summary": {
+                "type": "string"
+              },
+              "wake_class": {
+                "enum": [
+                  "immediate",
+                  "windowed",
+                  "record_only"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "owner_agent_id",
+              "entry",
+              "binding_id",
+              "binding_generation",
+              "source",
+              "event_name",
+              "wake_class",
+              "summary",
+              "payload_size",
+              "provenance",
+              "occurred_at",
+              "received_at"
+            ],
+            "type": "object"
+          },
+          "payload": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "properties": {
+                      "payload_json": true
+                    },
+                    "required": [
+                      "payload_json"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "payload_text": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "payload_text"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "payload_base64": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "payload_base64"
+                    ],
+                    "type": "object"
+                  }
+                ],
+                "properties": {
+                  "content_type": {
+                    "type": "string"
+                  },
+                  "payload_sha256": {
+                    "type": "string"
+                  },
+                  "payload_size": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "content_type",
+                  "payload_sha256",
+                  "payload_size"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "metadata"
+        ],
+        "title": "InboxEntryDetail",
+        "type": "object"
+      },
       "InboxNotificationList": {
         "properties": {
           "items": {
@@ -13773,6 +14349,166 @@
           "items"
         ],
         "title": "InboxNotificationList",
+        "type": "object"
+      },
+      "InboxReadPage": {
+        "properties": {
+          "entries": {
+            "items": {
+              "description": "A summary of entries in one bounded page only; the same group may recur\n on a later page. `latest` is the metadata for `last_position`.",
+              "properties": {
+                "count": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "first_position": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "last_position": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "latest": {
+                  "properties": {
+                    "acked_at": {
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "binding_generation": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "binding_id": {
+                      "type": "string"
+                    },
+                    "entry": {
+                      "properties": {
+                        "entry_id": {
+                          "type": "string"
+                        },
+                        "position": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "entry_id",
+                        "position"
+                      ],
+                      "type": "object"
+                    },
+                    "event_name": {
+                      "type": "string"
+                    },
+                    "external_event_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "group_key": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "occurred_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "owner_agent_id": {
+                      "type": "string"
+                    },
+                    "payload_size": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "provenance": true,
+                    "received_at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string"
+                    },
+                    "subject": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "summary": {
+                      "type": "string"
+                    },
+                    "wake_class": {
+                      "enum": [
+                        "immediate",
+                        "windowed",
+                        "record_only"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "owner_agent_id",
+                    "entry",
+                    "binding_id",
+                    "binding_generation",
+                    "source",
+                    "event_name",
+                    "wake_class",
+                    "summary",
+                    "payload_size",
+                    "provenance",
+                    "occurred_at",
+                    "received_at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "first_position",
+                "last_position",
+                "count",
+                "latest"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "last_position": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "next_after_position": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entries",
+          "next_after_position",
+          "has_more"
+        ],
+        "title": "ReadPage",
         "type": "object"
       },
       "IncomingOrigin": {
@@ -28745,6 +29481,362 @@
           }
         ],
         "summary": "Reveal external trigger token",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/ack": {
+      "post": {
+        "description": "Idempotently acknowledges explicit entry IDs or the unfiltered prefix through a position. In prefix mode, read_next optionally reads a page in the same transaction. The page cursor defaults to through_position; its filters never restrict the acknowledgement.",
+        "operationId": "ackInboxEntries",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxAckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxAckResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "position_beyond_head (includes head_position), or gap_detected (includes retained_floor_position) if read_next starts below the retained floor. No entries are acknowledged on conflict."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Acknowledge inbox entries",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/entries": {
+      "get": {
+        "description": "Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.",
+        "operationId": "listInboxEntries",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after_position",
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "binding_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "group_key",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "group_by_key",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_acked",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxReadPage"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "gap_detected (includes retained_floor_position): the cursor is below the retained floor."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read inbox entries",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/entries/{entry_id}": {
+      "get": {
+        "description": "Reads an entry owned by the target agent. If present, the payload has exactly one of payload_json, payload_text or payload_base64. Returns 404 for an unknown or foreign entry ID.",
+        "operationId": "getInboxEntry",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxEntryDetail"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get inbox entry",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/status": {
+      "get": {
+        "description": "Returns the watermarks, unread counters, wake hold and binding health for the target agent. Does not start the agent or modify its inbox.",
+        "operationId": "getInboxStatus",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxAgentStatus"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get inbox status",
         "tags": [
           "control"
         ]

@@ -2415,15 +2415,13 @@ pub async fn reset_callback(
 /// the `ExternalTrigger` family. This is not a credential and never grants
 /// control access. Requests with no declaration retain ordinary control
 /// semantics; malformed declarations fail closed.
-async fn authorize_external_trigger_caller(
+pub(super) fn declared_control_caller(
     headers: &HeaderMap,
-    state: &AppState,
-    target_agent_id: &str,
-) -> Result<(), (StatusCode, Json<Value>)> {
+) -> Result<Option<&str>, (StatusCode, Json<Value>)> {
     let values = headers.get_all(HOLON_CALLER_AGENT_ID_HEADER);
     let mut values = values.iter();
     let Some(header) = values.next() else {
-        return Ok(());
+        return Ok(None);
     };
     if values.next().is_some() {
         return Err(bad_request(format!(
@@ -2443,6 +2441,17 @@ async fn authorize_external_trigger_caller(
             "{HOLON_CALLER_AGENT_ID_HEADER} header must not be empty"
         )));
     }
+    Ok(Some(caller))
+}
+
+async fn authorize_external_trigger_caller(
+    headers: &HeaderMap,
+    state: &AppState,
+    target_agent_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(caller) = declared_control_caller(headers)? else {
+        return Ok(());
+    };
     if caller != target_agent_id {
         return Err(http_error(
             StatusCode::FORBIDDEN,

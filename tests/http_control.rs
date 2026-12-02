@@ -86,6 +86,8 @@ http_async_tests!(
     external_trigger_reveal_rejects_revoked_unknown_and_cross_agent_targets,
     external_trigger_ensure_revoke_and_loopback_flag_cover_idempotency,
     external_trigger_agent_caller_scope_and_capability_fail_closed,
+    inbox_reads_and_acks_owner_scoped_ledger,
+    inbox_requires_control_auth_and_valid_self_declarations,
 );
 
 #[cfg(unix)]
