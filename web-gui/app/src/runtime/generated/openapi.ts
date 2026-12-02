@@ -3478,6 +3478,11 @@ export interface components {
         };
         /** AgentDeletionResponse */
         AgentDeletionResponse: {
+            /**
+             * @description Advisory declared-caller mismatch warning from the safe cleanup
+             *      admission (#4770 rule 1). Never affects the authorization outcome.
+             */
+            caller_supervision_warning?: string | null;
             created: boolean;
             identity: {
                 agent_id: string;
@@ -6743,6 +6748,14 @@ export interface components {
             archive: boolean;
             /** @default false */
             cascade_private_children: boolean;
+            /**
+             * Format: uint64
+             * @description Present selects the shared safe cleanup admission (#4770 rule 1):
+             *      the same admission, persistent job, and idempotency as the `DeleteAgent`
+             *      tool entry, authorized by control-plane authentication. Absent keeps
+             *      the existing operator delete path.
+             */
+            expected_incarnation?: number | null;
         };
         /** DesktopCapabilities */
         DesktopCapabilities: {
