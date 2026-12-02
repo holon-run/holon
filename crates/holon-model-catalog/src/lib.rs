@@ -1724,6 +1724,9 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
     // longcat-2.0, longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro) are dropped
     // from the legacy reviewed table because they no longer appear in the
     // listing.
+    // `responses` is not among the endpoints: no `opencode-go@responses`
+    // endpoint is registered, so a responses route could never resolve and
+    // would only pollute listings (#4789).
     let reviewed_pairs = providers::OPENCODE_GO_TRANSLATION_OPT_IN;
     // The Messages endpoint is the reviewed default protocol for OpenCode Go.
     // A listing that uniquely confirms native Messages on the registered base
@@ -1735,7 +1738,7 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
     // shell's conservative false in place, so no translated route gains a
     // capability.
     for &(id, _preferred) in reviewed_pairs {
-        for endpoint in ["default", "messages", "responses"] {
+        for endpoint in ["default", "messages"] {
             let native_messages = endpoint == "messages";
             definitions.push(BuiltInModelRouteDefinition {
                 legacy_provider: provider.clone(),

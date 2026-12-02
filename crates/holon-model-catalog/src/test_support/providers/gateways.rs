@@ -6,10 +6,15 @@ use super::super::*;
 // translation permission exists; new or renamed IDs never inherit it. IDs no
 // longer present in the listing (crouton-alpha-free, longcat-2.0,
 // longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro) are dropped.
+// The responses-only models keep their reviewed translation permission but
+// record `messages` as the translated endpoint: no `opencode-go@responses`
+// endpoint is registered, so a responses route could never resolve and would
+// only pollute listings (#4789). The runtime already resolves these models
+// through the messages endpoint.
 pub(crate) const OPENCODE_GO_TRANSLATION_OPT_IN: &[(&str, &str)] = &[
-    ("grok-4.7", "responses"),
-    ("gpt-6-luna", "responses"),
-    ("gpt-5.6-luna", "responses"),
+    ("grok-4.7", "messages"),
+    ("gpt-6-luna", "messages"),
+    ("gpt-5.6-luna", "messages"),
     ("claude-haiku-5-5", "messages"),
     ("gemini-4-argon", "default"),
     ("glm-5.3-flash", "default"),
@@ -22,8 +27,8 @@ pub(crate) const OPENCODE_GO_TRANSLATION_OPT_IN: &[(&str, &str)] = &[
     ("mimo-v2.6-pro", "default"),
     ("minimax-m3.1-flash", "default"),
     ("minimax-m3", "messages"),
-    ("muse-spark-1.3-contributor", "responses"),
-    ("muse-spark-1.2-contributor", "responses"),
+    ("muse-spark-1.3-contributor", "messages"),
+    ("muse-spark-1.2-contributor", "messages"),
     ("qwen3.8-max", "messages"),
     ("qwen3.8-flash", "messages"),
     ("qwen3.7-plus", "messages"),

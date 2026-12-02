@@ -1554,9 +1554,12 @@ impl OpenCodeGoModel {
         // Ambiguous or unconfirmed entries keep their metadata (membership)
         // but carry no default preference; they stay usable only through
         // explicitly reviewed translated routes.
+        // `responses` is deliberately absent: no `opencode-go@responses`
+        // endpoint is registered, so the Chat base must not confirm the
+        // Responses protocol. Responses-only models stay members without
+        // native limits until a real responses endpoint is registered.
         let chat_protocols = [
             ("messages", "opencode-go-messages", "messages"),
-            ("responses", "opencode-go", "responses"),
             ("chat-completions", "opencode-go", "default"),
         ];
         let confirmed = chat_protocols
