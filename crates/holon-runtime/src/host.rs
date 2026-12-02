@@ -5838,7 +5838,7 @@ impl RuntimeHost {
             None => "no active supervision is registered".to_string(),
         };
         Ok(Some(format!(
-            "declared caller agent {declared_caller_agent_id} does not match the target:              {target}; target agent is {agent_id}"
+            "declared caller agent {declared_caller_agent_id} does not match the target: {target}; target agent is {agent_id}"
         )))
     }
 
