@@ -131,6 +131,7 @@ macro_rules! sql_enum {
 sql_enum!(BindingKind {
     ExternalTrigger => "external_trigger",
     McpSubscription => "mcp_subscription",
+    Webhook => "webhook",
 });
 sql_enum!(BindingStatus {
     Opening => "opening",
@@ -173,6 +174,59 @@ pub struct InboxBinding {
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Caller-supplied window policy for `ensure_webhook_binding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebhookOptions {
+    pub notify_policy: NotifyPolicy,
+    pub quiet_window_ms: u64,
+    pub max_hold_ms: u64,
+}
+
+impl Default for WebhookOptions {
+    fn default() -> Self {
+        Self {
+            notify_policy: NotifyPolicy::Coalesced,
+            quiet_window_ms: 0,
+            max_hold_ms: 0,
+        }
+    }
+}
+
+/// Result of an idempotent webhook binding ensure: the live binding and the
+/// full capability token. Only `ensure` and `rotate` ever expose the token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebhookEnsureOutcome {
+    pub binding: InboxBinding,
+    pub webhook_name: String,
+    pub token: String,
+    pub rotated: bool,
+}
+
+/// Sanitized webhook binding listing; never carries the token secret.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebhookBindingSummary {
+    pub binding_id: String,
+    pub owner_agent_id: String,
+    pub webhook_name: String,
+    pub generation: u64,
+    pub status: BindingStatus,
+    pub notify_policy: NotifyPolicy,
+    pub quiet_window_ms: u64,
+    pub max_hold_ms: u64,
+    pub token_fingerprint: String,
+    pub gap_detected: bool,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// An active webhook binding resolved from an inbound capability token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedWebhook {
+    pub binding: InboxBinding,
+    pub webhook_name: String,
 }
 
 /// Fence supplied by an authorized caller when operating on a binding.

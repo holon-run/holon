@@ -159,23 +159,36 @@ fn ingest_one(
     } else if size == 0 {
         let existing = conn
             .query_row(
-                "SELECT entry_id,position FROM inbox_entries
-                 WHERE owner_agent_id=?1 AND acked_at IS NULL AND binding_id=?2
+                "SELECT e.entry_id,e.position,COALESCE(s.discharged_position,0)
+                 FROM inbox_entries e
+                 LEFT JOIN inbox_agent_state s ON s.owner_agent_id=e.owner_agent_id
+                 WHERE e.owner_agent_id=?1 AND e.acked_at IS NULL AND e.binding_id=?2
                    AND binding_generation=?3 AND external_event_id IS NULL AND payload_size=0
-                 ORDER BY position DESC LIMIT 1",
+                 ORDER BY e.position DESC LIMIT 1",
                 params![owner, binding_id, generation],
-                entry_ref,
+                |row| {
+                    Ok((
+                        entry_ref(row)?,
+                        row.get::<_, i64>(2).map(|value| value.max(0) as u64)?,
+                    ))
+                },
             )
             .optional()?;
-        if let Some(existing) = existing {
-            // Same occurrence: neither the wake gate nor an exact wait is
-            // touched, even after the existing position was discharged.
-            conn.execute(
-                "UPDATE inbox_entries SET received_at=MAX(received_at,?3)
+        if let Some((existing, discharged_position)) = existing {
+            // Coalesce a bare Ping only while the earlier one still sits in
+            // the same pending wake batch (above the discharged watermark).
+            // Once discharged, a fresh knock must advance a new position so
+            // the external signal can wake the agent again.
+            if existing.position > discharged_position {
+                // Same occurrence: neither the wake gate nor an exact wait is
+                // touched, even after the existing position was discharged.
+                conn.execute(
+                    "UPDATE inbox_entries SET received_at=MAX(received_at,?3)
                  WHERE owner_agent_id=?1 AND position=?2",
-                params![owner, existing.position, received_at],
-            )?;
-            return Ok(Receipt::CoalescedPing(existing));
+                    params![owner, existing.position, received_at],
+                )?;
+                return Ok(Receipt::CoalescedPing(existing));
+            }
         }
     }
 
