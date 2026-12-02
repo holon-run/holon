@@ -44,8 +44,20 @@ fn pending_scope_inventory_inner_tx(
     _request: &TaskDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PendingTaskStopScopeInventory> {
+    // The Host may continue exact obligations of a known retired generation,
+    // but detached Stop rows do not supply ownership on their own.
+    let owner_filter = if accounting_scope.is_none() {
+        "AND EXISTS (
+            SELECT 1 FROM agent_identities AS identity
+            WHERE identity.agent_id = task_stop_effects.agent_id
+              AND COALESCE(json_extract(identity.payload_json, '$.incarnation'), 1)
+                  >= task_stop_effects.identity_incarnation
+        )"
+    } else {
+        ""
+    };
     let (scope_count,bytes,effects):(usize,usize,usize)=tx.query_row(&format!(
-        "SELECT COUNT(*),COALESCE(SUM(length(CAST(agent_id AS BLOB))+64),0),COALESCE(SUM(effect_count),0) FROM (SELECT agent_id,identity_incarnation,COUNT(*) AS effect_count FROM task_stop_effects WHERE {STOP_PENDING} GROUP BY agent_id,identity_incarnation)"),
+        "SELECT COUNT(*),COALESCE(SUM(length(CAST(agent_id AS BLOB))+64),0),COALESCE(SUM(effect_count),0) FROM (SELECT agent_id,identity_incarnation,COUNT(*) AS effect_count FROM task_stop_effects WHERE {STOP_PENDING} {owner_filter} GROUP BY agent_id,identity_incarnation)"),
         [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     let exhausted = || TaskSnapshotError::ResourceExhausted("Stop startup scope inventory");
     // SQL integers precede every String, scope clone and Vec allocation. Four
@@ -67,7 +79,7 @@ fn pending_scope_inventory_inner_tx(
         None => ledger.register_host_owned_bytes(InputMemoryCategory::Candidate, estimate)?,
     };
     let mut statement=tx.prepare(&format!(
-        "SELECT agent_id,identity_incarnation,COUNT(*) FROM task_stop_effects WHERE {STOP_PENDING} GROUP BY agent_id,identity_incarnation ORDER BY agent_id,identity_incarnation LIMIT ?1"))?;
+        "SELECT agent_id,identity_incarnation,COUNT(*) FROM task_stop_effects WHERE {STOP_PENDING} {owner_filter} GROUP BY agent_id,identity_incarnation ORDER BY agent_id,identity_incarnation LIMIT ?1"))?;
     let rows = statement.query_map([i64::try_from(scope_count)?], |r| {
         Ok((
             r.get::<_, String>(0)?,

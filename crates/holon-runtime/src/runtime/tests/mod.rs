@@ -48,3 +48,31 @@ mod round_admission;
 mod deletion_worktree;
 #[cfg(holon_lib_test_shard = "a")]
 mod prestart_terminal;
+
+#[cfg(holon_lib_test_shard = "a")]
+fn register_recovered_agent_fixture(storage: &crate::storage::AppStorage, agent_id: &str) {
+    use crate::types::{
+        AgentCanonicalRecordSet, AgentIdentityRecord, AgentKind, AgentOwnership,
+        AgentProfilePreset, AgentVisibility,
+    };
+
+    // These fixtures exercise recovery of a previously registered agent.
+    storage
+        .runtime_db()
+        .unwrap()
+        .unwrap()
+        .agent_identities()
+        .create_with_relations(
+            &AgentIdentityRecord::new(
+                agent_id,
+                AgentKind::Default,
+                AgentVisibility::Public,
+                AgentOwnership::SelfOwned,
+                AgentProfilePreset::PublicNamed,
+                None,
+                None,
+            ),
+            &AgentCanonicalRecordSet::default(),
+        )
+        .unwrap();
+}

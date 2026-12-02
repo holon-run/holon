@@ -9301,6 +9301,7 @@ async fn queued_needs_input_work_item_is_not_runnable() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
     let mut queued =
         WorkItemRecord::new("default", "waiting planning candidate", WorkItemState::Open);
     queued.plan_status = WorkItemPlanStatus::NeedsInput;
@@ -9334,6 +9335,7 @@ async fn queued_notification_keeps_working_memory_unfocused_before_pick() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
     let queued = WorkItemRecord::new("default", "queued runtime cleanup", WorkItemState::Open);
     storage.append_work_item(&queued).unwrap();
 

@@ -809,10 +809,31 @@ impl RuntimeHandle {
                     .unwrap_or_default(),
             )?,
         };
-        let identity_incarnation = runtime_db
-            .agent_identities()
-            .latest_for_mutation(&agent_id)?
-            .map_or(1, |identity| identity.incarnation);
+        let identities = runtime_db.agent_identities();
+        let identity_incarnation = match identities.latest_for_mutation(&agent_id)? {
+            Some(identity) => {
+                anyhow::ensure!(
+                    identity.incarnation > 0,
+                    "agent_ownership_inconsistent: agent {agent_id} has a nonpositive identity incarnation"
+                );
+                identity.incarnation
+            }
+            None => {
+                // Preserve the independent file cutover gate. Reject detached
+                // records before resolving any original mutation receipts.
+                AppStorage::validate_sqlite_layout(
+                    storage_setup.storage.data_dir(),
+                    Some(&agent_id),
+                    &runtime_db,
+                )?;
+                identities.reject_unowned_direct_access(&agent_id)?;
+                anyhow::ensure!(
+                    host_bridge.is_none(),
+                    "Host bootstrap requires a canonical identity for agent {agent_id}"
+                );
+                1 // Only a genuinely new standalone namespace may start at one.
+            }
+        };
         let (mutation_owner, mut bootstrap_reservation) = match host_bridge.as_ref() {
             Some(bridge) => {
                 bridge.claim_reserved_mutation_owner(&agent_id, identity_incarnation)?
@@ -2685,38 +2706,26 @@ fn prepare_runtime_storage_owned(
     if let Some(reservation) = reservation.as_deref_mut() {
         reservation.begin(crate::ids::audit_event_id())?;
     }
-    runtime_db.initialize_sqlite_storage_domains()?;
-    runtime_db.prepare_workspace_context()?;
-    if let Some(workspace) = initial_workspace_entry.as_ref() {
-        let exists = runtime_db.with_workspace_context(|context| {
-            Ok(context.anchor(&workspace.workspace_id)?.is_some())
-        })?;
-        if !exists {
-            runtime_db.workspace_entries().upsert(workspace)?;
-        }
-    }
-
     // Standalone construction materializes an explicit durable namespace while
     // its reservation is held; missing identity is never loader incarnation proof.
+    // Reject orphaned storage before normalization or workspace initialization.
     if runtime_db
         .agent_identities()
         .latest_for_mutation(&agent_id)?
         .is_none()
     {
-        runtime_db
-            .agent_identities()
-            .create_legacy_materialized_with_relations(
-                &crate::types::AgentIdentityRecord::new(
-                    agent_id.clone(),
-                    crate::types::AgentKind::Default,
-                    crate::types::AgentVisibility::Public,
-                    crate::types::AgentOwnership::SelfOwned,
-                    crate::types::AgentProfilePreset::PublicNamed,
-                    None,
-                    None,
-                ),
-                &crate::types::AgentCanonicalRecordSet::default(),
-            )?;
+        runtime_db.agent_identities().create_with_relations(
+            &crate::types::AgentIdentityRecord::new(
+                agent_id.clone(),
+                crate::types::AgentKind::Default,
+                crate::types::AgentVisibility::Public,
+                crate::types::AgentOwnership::SelfOwned,
+                crate::types::AgentProfilePreset::PublicNamed,
+                None,
+                None,
+            ),
+            &crate::types::AgentCanonicalRecordSet::default(),
+        )?;
     }
     let durable_identity = runtime_db
         .agent_identities()
@@ -2729,8 +2738,19 @@ fn prepare_runtime_storage_owned(
     if let Some(reservation) = reservation.as_deref() {
         anyhow::ensure!(
             durable_identity.incarnation == reservation.identity_incarnation(),
-            "bootstrap imports changed the reserved durable incarnation"
+            "bootstrap identity differs from the reserved durable incarnation"
         );
+    }
+
+    runtime_db.initialize_sqlite_storage_domains()?;
+    runtime_db.prepare_workspace_context()?;
+    if let Some(workspace) = initial_workspace_entry.as_ref() {
+        let exists = runtime_db.with_workspace_context(|context| {
+            Ok(context.anchor(&workspace.workspace_id)?.is_some())
+        })?;
+        if !exists {
+            runtime_db.workspace_entries().upsert(workspace)?;
+        }
     }
 
     let input_scope = super::resident_input_evidence::InputEvidenceScope {
@@ -4913,14 +4933,40 @@ mod mutation_bootstrap_tests {
         )
     }
 
-    fn retry_host(home: &std::path::Path) -> RuntimeHost {
+    fn register_retry_identity(host: &RuntimeHost, agent_id: &str) {
+        use crate::types::{
+            AgentCanonicalRecordSet, AgentIdentityRecord, AgentKind, AgentOwnership,
+            AgentProfilePreset, AgentVisibility,
+        };
+        // Match Host's contract: reserve bootstrap only for a registered agent.
+        host.runtime_db()
+            .agent_identities()
+            .create_with_relations(
+                &AgentIdentityRecord::new(
+                    agent_id,
+                    AgentKind::Default,
+                    AgentVisibility::Public,
+                    AgentOwnership::SelfOwned,
+                    AgentProfilePreset::PublicNamed,
+                    None,
+                    None,
+                ),
+                &AgentCanonicalRecordSet::default(),
+            )
+            .unwrap();
+    }
+
+    fn retry_host(home: &std::path::Path, agent_id: &str) -> RuntimeHost {
         std::fs::write(
             home.join("config.json"),
             r#"{"model":{"default":"openai/gpt-5.4"}}"#,
         )
         .unwrap();
         let config = AppConfig::load_with_home(Some(home.to_path_buf())).unwrap();
-        RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused"))).unwrap()
+        let host =
+            RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused"))).unwrap();
+        register_retry_identity(&host, agent_id);
+        host
     }
 
     #[tokio::test]
@@ -4964,7 +5010,7 @@ mod mutation_bootstrap_tests {
     async fn storage_setup_failure_leaves_same_host_owner_retryable() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let host = retry_host(home.path());
+        let host = retry_host(home.path(), "setup-retry");
         let data_dir = home.path().join("setup-retry");
         std::fs::write(&data_dir, "blocks the agent directory").unwrap();
         let owner = host.bridge().mutation_owner_for("setup-retry", 1).unwrap();
@@ -4999,7 +5045,7 @@ mod mutation_bootstrap_tests {
     async fn cache_decode_failure_retains_exact_posture_ack_for_same_host_retry() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let host = retry_host(home.path());
+        let host = retry_host(home.path(), "cache-retry");
         let data_dir = home.path().join("cache-retry");
         let build = || {
             build_for_retry(
@@ -5080,7 +5126,7 @@ mod mutation_bootstrap_tests {
         };
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let host = retry_host(home.path());
+        let host = retry_host(home.path(), "budget-retry");
         let data_dir = home.path().join("budget-retry");
         let runtime = build_for_retry(
             &host,
@@ -5184,8 +5230,8 @@ mod mutation_bootstrap_tests {
         };
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let host = retry_host(home.path());
         let agent_id = "stale-binding";
+        let host = retry_host(home.path(), agent_id);
         let data_dir = home.path().join(agent_id);
         let runtime = build_for_retry(
             &host,
@@ -5294,6 +5340,7 @@ mod mutation_bootstrap_tests {
         let host =
             RuntimeHost::new_with_provider(invalid.clone(), Arc::new(StubProvider::new("unused")))
                 .unwrap();
+        register_retry_identity(&host, "config-retry");
         let bridge = host.bridge();
         let owner = bridge.mutation_owner_for("config-retry", 1).unwrap();
         invalid.stored_config.decision.enabled = Some(true);

@@ -484,6 +484,7 @@ pub(super) fn prepare_imported_identity_continuity_tx(
     insert_legacy_binding_tx(tx, identity, &seed, captured_at)
 }
 
+#[cfg(test)]
 pub(super) fn bind_unbound_episode_continuity_tx(
     tx: &Transaction<'_>,
     identity: &AgentIdentityRecord,

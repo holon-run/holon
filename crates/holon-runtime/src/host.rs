@@ -4243,7 +4243,9 @@ impl RuntimeHost {
             .runtime_db()
             .agent_identities()
             .latest(agent_id)?
-            .is_none_or(|identity| identity.status != AgentRegistryStatus::Active)
+            .is_none_or(|identity| {
+                identity.incarnation == 0 || identity.status != AgentRegistryStatus::Active
+            })
         {
             return Ok(Some("identity_inactive_or_missing"));
         }
@@ -4658,19 +4660,18 @@ impl RuntimeHost {
     }
 
     fn startup_mutation_scopes(&self) -> Result<Vec<(String, u64)>> {
-        self.runtime_db()
-            .agent_states()
-            .startup_mutation_agent_ids()?
-            .into_iter()
-            .map(|agent_id| {
-                let incarnation = self
-                    .runtime_db()
-                    .agent_identities()
-                    .latest(&agent_id)?
-                    .map_or(1, |identity| identity.incarnation);
-                Ok((agent_id, incarnation))
-            })
-            .collect()
+        // The layout inventory includes unbound owners for the file cutover
+        // guard. Only canonical positive identities can authorize recovery.
+        let mut scopes = Vec::new();
+        let db = self.runtime_db();
+        for agent_id in db.agent_states().startup_mutation_agent_ids()? {
+            if let Some(identity) = db.agent_identities().latest(&agent_id)? {
+                if identity.incarnation > 0 {
+                    scopes.push((agent_id, identity.incarnation));
+                }
+            }
+        }
+        Ok(scopes)
     }
 
     #[cfg(test)]
@@ -4850,12 +4851,23 @@ impl RuntimeHost {
         &self,
         agent_id: &str,
     ) -> std::result::Result<AgentIdentityRecord, PublicAgentError> {
-        let identity = self
+        let Some(identity) = self
             .agent_identity_record(agent_id)
             .map_err(PublicAgentError::Runtime)?
-            .ok_or_else(|| PublicAgentError::NotFound {
+        else {
+            self.runtime_db()
+                .agent_identities()
+                .reject_unowned_direct_access(agent_id)
+                .map_err(PublicAgentError::Runtime)?;
+            return Err(PublicAgentError::NotFound {
                 agent_id: agent_id.to_string(),
-            })?;
+            });
+        };
+        if identity.incarnation == 0 {
+            return Err(PublicAgentError::Runtime(anyhow!(
+                "agent_ownership_inconsistent: agent {agent_id} has a nonpositive identity incarnation"
+            )));
+        }
         match identity.status {
             AgentRegistryStatus::Active => Ok(identity),
             AgentRegistryStatus::Deleting => Err(PublicAgentError::Deleting {
@@ -14292,9 +14304,13 @@ mod tests {
 
     #[cfg(holon_lib_test_shard = "d")]
     #[tokio::test]
-    async fn startup_rechecks_new_orphan_scope_without_handoff_across_owner_wait() {
+    async fn startup_rechecks_new_registered_scope_but_skips_orphan_across_owner_wait() {
+        use crate::runtime_db::input_evidence_snapshot::legacy_recovery::ExclusiveStartupInputRecovery;
+
         let (_home, host) = test_host();
         let default_id = host.config().default_agent_id.clone();
+        let registered_id = "startup-registered-scope";
+        let orphan_id = "startup-orphan-scope";
         let owner = host
             .inner
             .mutation_owners
@@ -14313,69 +14329,106 @@ mod tests {
             .bootstrap_handoff_lock
             .try_lock()
             .expect("startup must not hold handoff while waiting for an owner");
+        host.append_agent_identity(&AgentIdentityRecord::new(
+            registered_id,
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        ))
+        .unwrap();
         let now = Utc::now();
-        host.runtime_db()
-            .queue_entries()
-            .upsert(&QueueEntryRecord {
-                message_id: "startup-orphan-scope-message".into(),
-                agent_id: "startup-orphan-scope".into(),
-                priority: Priority::Normal,
-                status: QueueEntryStatus::Dequeued,
-                created_at: now,
-                updated_at: now,
-            })
-            .unwrap();
+        let entry = |agent_id: &str| QueueEntryRecord {
+            message_id: format!("{agent_id}-message"),
+            agent_id: agent_id.into(),
+            priority: Priority::Normal,
+            status: QueueEntryStatus::Dequeued,
+            created_at: now,
+            updated_at: now,
+        };
+        let registered_entry = entry(registered_id);
+        let orphan_entry = entry(orphan_id);
+        let queue = host.runtime_db().queue_entries();
+        queue.upsert(&registered_entry).unwrap();
+        queue.upsert(&orphan_entry).unwrap();
         drop(handoff);
         drop(blocker);
         let (mut reservations, handoff) = prepare.await.unwrap();
         assert!(reservations
             .iter()
-            .any(|reservation| reservation.agent_id() == "startup-orphan-scope"));
-        let orphan_owner = host
+            .any(|reservation| reservation.agent_id() == registered_id));
+        assert!(reservations
+            .iter()
+            .all(|reservation| reservation.agent_id() != orphan_id));
+        let registered_owner = host
             .inner
             .mutation_owners
-            .current_owner("startup-orphan-scope", 1)
+            .current_owner(registered_id, 1)
             .unwrap();
         let facts = host.external_identity_facts(&reservations).unwrap();
+        let db = host.runtime_db();
+        let agent_ids = reservations
+            .iter()
+            .map(|reservation| reservation.agent_id().to_owned())
+            .collect::<Vec<_>>();
+        let scopes = db.startup_input_recovery_scopes(&agent_ids).unwrap();
+        let lock_path = host.config().runtime_db_maintenance_lock_path();
         let mut handoff = Some(handoff);
         host.fail_next_external_mutation_publication();
         let error = host
             .commit_external_metadata(&mut reservations, ids::audit_event_id(), || {
-                let result = host
-                    .runtime_db()
-                    .recover_interrupted_runtime_state_at_startup();
+                let result = {
+                    let mut lease = host.inner.runtime_db_maintenance_lock.lock().unwrap();
+                    if lease.is_none() {
+                        *lease = Some(crate::runtime_db::RuntimeDbLock::try_lock(&lock_path)?);
+                    }
+                    let proof = ExclusiveStartupInputRecovery::for_pre_activation_host(
+                        db,
+                        lease.as_ref().unwrap(),
+                        &lock_path,
+                        handoff.as_ref().unwrap(),
+                    )?;
+                    db.recover_interrupted_runtime_state_at_startup_in_scopes(&scopes, &proof)
+                };
                 drop(handoff.take());
-                result.map(|report| (report, facts))
+                result.map(|commit| (commit.report, facts))
             })
             .await
             .unwrap_err();
         assert!(error.to_string().contains("committed but publication"));
         assert_eq!(
-            host.runtime_db()
-                .queue_entries()
-                .latest("startup-orphan-scope-message")
+            queue
+                .latest(&registered_entry.message_id)
                 .unwrap()
                 .unwrap()
                 .status,
             QueueEntryStatus::Interrupted
         );
+        assert_eq!(
+            queue.latest(&orphan_entry.message_id).unwrap(),
+            Some(orphan_entry)
+        );
         assert!(matches!(
-            orphan_owner.capture(),
+            registered_owner.capture(),
             Err(MutationOwnerError::NeedsReconcile(_))
         ));
         drop(reservations);
         let _reservations = host.reserve_agent_mutations(&[default_id]).await.unwrap();
         assert!(owner.capture().unwrap().is_none());
         assert!(
-            orphan_owner.capture().unwrap().is_none(),
+            registered_owner.capture().unwrap().is_none(),
             "known metadata absence must not create AgentState"
         );
-        assert!(host
-            .runtime_db()
-            .agent_states()
-            .latest("startup-orphan-scope")
-            .unwrap()
-            .is_none());
+        for agent_id in [registered_id, orphan_id] {
+            assert!(host
+                .runtime_db()
+                .agent_states()
+                .latest(agent_id)
+                .unwrap()
+                .is_none());
+        }
         assert!(host.inner.runtimes.read().await.agents.is_empty());
     }
 
@@ -21716,6 +21769,7 @@ mod tests {
     async fn recovered_runtime_reapplies_persisted_model_override_to_provider_chain() {
         let fixture = provider_test_config(Some("dummy-token"));
         let host = RuntimeHost::new(fixture.config.clone()).unwrap();
+        host.ensure_default_agent_identity().unwrap();
         let bridge = RuntimeHostBridge {
             inner: Arc::downgrade(&host.inner),
             owner_activation: None,
@@ -34244,8 +34298,8 @@ mod tests {
             migrations::{apply_migration, ensure_migration_table, MIGRATIONS},
             repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
         };
-        // Model actual pre-feature orphaned rows, before the fixed cutover.
-        // Current-schema raw inserts cannot acquire an old unbound seed.
+        // Model a registered agent's abandoned claims before the fixed cutover.
+        // Current-schema raw inserts cannot acquire the fixed historical seed.
         let home = tempdir().unwrap();
         write_test_model_config(home.path());
         let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
@@ -34260,7 +34314,27 @@ mod tests {
             apply_migration(&mut connection, migration).unwrap();
         }
         let tx = connection.transaction().unwrap();
-        let agent_id = "startup-unregistered-claims".to_string();
+        let agent_id = "startup-registered-claims".to_string();
+        let identity = AgentIdentityRecord::new(
+            &agent_id,
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        tx.execute(
+            "INSERT INTO agent_identities
+                (agent_id,kind,visibility,ownership,profile_preset,status,created_at,updated_at,payload_json)
+             VALUES (?1,'named','public','self_owned','public_named','active',?2,?2,?3)",
+            rusqlite::params![
+                agent_id,
+                identity.created_at.to_rfc3339(),
+                serde_json::to_string(&identity).unwrap()
+            ],
+        )
+        .unwrap();
 
         let make_message = |id: &str| {
             let mut msg = MessageEnvelope::new(
@@ -34456,11 +34530,13 @@ mod tests {
         )
         .unwrap();
 
-        let recovered = host
-            .recover_orphaned_queue_claims_at_startup()
+        // Check the durable startup phase twice without activating a runtime.
+        // Once activated, this host cannot re-enter pre-activation recovery.
+        let (report, _) = host
+            .durable_reconcile_for_fixture_observed()
             .await
             .expect("recovery");
-        assert_eq!(recovered, vec![agent_id.clone()]);
+        assert_eq!(report.recovered_queue_agent_ids, vec![agent_id.clone()]);
 
         let entries = storage.latest_queue_entries().unwrap();
         for entry in &entries {
@@ -34498,11 +34574,11 @@ mod tests {
             execution.attempts[&attempt_id].state,
             ExecutionAttemptState::Interrupted
         );
-        assert!(host
-            .recover_orphaned_queue_claims_at_startup()
+        let (second_report, _) = host
+            .durable_reconcile_for_fixture_observed()
             .await
-            .expect("second recovery")
-            .is_empty());
+            .expect("second recovery");
+        assert!(second_report.recovered_queue_agent_ids.is_empty());
         assert_eq!(storage.latest_queue_entries().unwrap(), entries);
         assert_eq!(
             runtime_db

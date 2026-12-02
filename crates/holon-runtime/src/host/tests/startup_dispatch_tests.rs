@@ -95,6 +95,93 @@ async fn startup_dispatch_daemon_initialization_holds_default_and_recovered_owne
 }
 
 #[tokio::test]
+async fn startup_dispatch_preserves_registered_null_seed_and_leaves_orphan_queue_cold() -> Result<()>
+{
+    let (_home, host, calls) = queued_startup_fixture().await;
+    let registered = "a-startup-dispatch";
+    let detached = "orphan-startup-queue";
+    let now = Utc::now();
+    let entries = [
+        ("queued", QueueEntryStatus::Queued),
+        ("dequeued", QueueEntryStatus::Dequeued),
+    ]
+    .map(|(status, kind)| {
+        (
+            status,
+            QueueEntryRecord {
+                message_id: format!("orphan-startup-message-{status}"),
+                agent_id: detached.into(),
+                priority: Priority::Normal,
+                status: kind,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+    });
+    host.runtime_db().transaction(|tx| {
+        let binding = tx.query_row(
+            "SELECT mode, seed_id FROM agent_episode_continuity WHERE agent_id = ?1",
+            [registered],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )?;
+        assert_eq!(binding, ("fresh_empty".to_string(), None));
+        for (status, entry) in &entries {
+            tx.execute(
+                "INSERT INTO queue_entries
+                    (message_id,agent_id,priority,status,created_at,updated_at,payload_json)
+                 VALUES (?1,?2,'normal',?3,?4,?4,?5)",
+                rusqlite::params![
+                    entry.message_id,
+                    detached,
+                    status,
+                    now.to_rfc3339(),
+                    serde_json::to_string(entry)?
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+    let (_, gate) = host
+        .recover_startup_deferred_observed(&crate::startup::StartupObservation::new())
+        .await?;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!host.has_runtime_entry_for_fixture(detached).await);
+    gate.release();
+    for agent_id in [registered, "b-startup-bootstrap"] {
+        let loaded = host
+            .try_get_loaded_runtime(agent_id)
+            .await
+            .expect("canonical owner must recover");
+        wait_for_agent_inputs_settled(&loaded).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let sql = host.runtime_db().connection()?;
+    for (status, entry) in &entries {
+        let original: String = sql.query_row(
+            "SELECT payload_json FROM queue_entries WHERE message_id = ?1 AND status = ?2",
+            rusqlite::params![entry.message_id, status],
+            |r| r.get(0),
+        )?;
+        assert_eq!(original, serde_json::to_string(entry)?);
+    }
+    let detached_writes: bool = sql.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id = ?1)
+           OR EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id = ?1)
+           OR EXISTS(SELECT 1 FROM current_read_qualification WHERE agent_id = ?1)
+           OR EXISTS(SELECT 1 FROM dispatch_memory_checkpoints WHERE agent_id = ?1)
+           OR EXISTS(SELECT 1 FROM input_mutation_receipts WHERE EXISTS (
+               SELECT 1 FROM json_each(scopes_json) WHERE json_extract(value, '$.agent_id') = ?1
+           ))",
+        [detached],
+        |r| r.get(0),
+    )?;
+    assert!(!detached_writes);
+    drop(sql);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn startup_dispatch_daemon_initialization_failure_retires_waiting_owners() {
     let (_home, host, calls) = queued_startup_fixture().await;
     let (_, dispatch) = host

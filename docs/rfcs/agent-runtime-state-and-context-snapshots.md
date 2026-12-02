@@ -46,6 +46,16 @@ unfinished-import scope explicitly from directory and cutover metadata without
 replaying legacy bodies. Completed SQLite installations ignore retained legacy
 files.
 
+An SQLite upgrade can retain rows for which no canonical Agent identity
+exists. These rows do not authorize a new identity for the same ID. The
+runtime skips them during recovery and rejects directed use and same-ID
+registration without rewriting their ownership. An unbound capture is not
+identity proof; a positive-incarnation claim without an identity is an
+ownership inconsistency, not a basis for repair. Registration checks both
+live and retained directly owned records in the identity creation
+transaction. This does not change validation for a legitimate identity with
+an empty continuity binding or the explicit recreation of a deleted Agent.
+
 Schema migrations evolve canonical tables directly. When a migration upgrades an
 existing database across schema versions, the runtime should preserve a verified
 pre-upgrade backup before mutating durable state, and steady-state readers
