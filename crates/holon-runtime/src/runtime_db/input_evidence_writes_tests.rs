@@ -78,6 +78,32 @@ impl Fixture {
 }
 
 #[cfg(holon_lib_test_shard = "b")]
+fn assert_context(operation: &str, table: &str, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(log.reopen()?)
+        .finish();
+    tracing::subscriber::with_default(subscriber, write)?;
+    let logs = std::fs::read_to_string(log.path())?;
+    // Emitted by the storage writer after queue admission and a successful commit.
+    let commits: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("runtime db write committed"))
+        .collect();
+    assert_eq!(commits.len(), 1, "{operation}: {logs}");
+    assert!(
+        commits[0].contains(&format!("operation=\"{operation}\""))
+            && commits[0].contains(&format!("table=\"{table}\"")),
+        "expected {operation} on {table}: {}",
+        commits[0]
+    );
+    Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "b")]
 #[test]
 fn repository_writes_submit_explicit_queue_context() -> Result<()> {
     use crate::{
@@ -87,35 +113,6 @@ fn repository_writes_submit_explicit_queue_context() -> Result<()> {
             WorkItemRecord, WorkItemState,
         },
     };
-
-    fn assert_context(
-        operation: &str,
-        table: &str,
-        write: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        let log = tempfile::NamedTempFile::new()?;
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(log.reopen()?)
-            .finish();
-        tracing::subscriber::with_default(subscriber, write)?;
-        let logs = std::fs::read_to_string(log.path())?;
-        // Emitted by the storage writer after queue admission and a successful commit.
-        let commits: Vec<_> = logs
-            .lines()
-            .filter(|line| line.contains("runtime db write committed"))
-            .collect();
-        assert_eq!(commits.len(), 1, "{operation}: {logs}");
-        assert!(
-            commits[0].contains(&format!("operation=\"{operation}\""))
-                && commits[0].contains(&format!("table=\"{table}\"")),
-            "expected {operation} on {table}: {}",
-            commits[0]
-        );
-        Ok(())
-    }
 
     let f = Fixture::new()?;
     let db = &f.db;
@@ -231,6 +228,98 @@ fn repository_writes_submit_explicit_queue_context() -> Result<()> {
         db.evidence()
             .append_tool_execution_in_scope(&f.scope, &tool, &[change("tool_execution", &tool.id)])
             .map(|_| ())
+    })
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+#[test]
+fn evidence_and_scheduling_repository_writes_submit_explicit_queue_context() -> Result<()> {
+    use crate::types::{
+        brief_created_event_for, BriefKind, BriefRecord, QueueEntryRecord, QueueEntryStatus,
+    };
+
+    let f = Fixture::new()?;
+    let db = &f.db;
+    let agent_id = &f.scope.agent_id;
+
+    let message = f.message("ordinary-message");
+    let scoped_message = f.message("scoped-message");
+    assert_context("messages.append", "messages", || {
+        db.messages().append_with_index_changes(&message, &[])?;
+        Ok(())
+    })?;
+    assert_context("messages.append", "messages", || {
+        db.messages()
+            .append_with_index_changes_in_scope(&f.scope, &scoped_message, &[])?;
+        Ok(())
+    })?;
+
+    let transcript = || {
+        TranscriptEntry::new(
+            agent_id,
+            TranscriptEntryKind::IncomingMessage,
+            None,
+            None,
+            serde_json::json!({}),
+        )
+    };
+    assert_context("transcripts.append", "transcript_entries", || {
+        db.transcript_entries().append(&transcript())?;
+        Ok(())
+    })?;
+    assert_context("transcripts.append", "transcript_entries", || {
+        db.transcript_entries()
+            .append_in_scope(&f.scope, &transcript())?;
+        Ok(())
+    })?;
+
+    let turn = TurnRecord::new(agent_id, "ordinary-turn", 1);
+    let scoped_turn = TurnRecord::new(agent_id, "scoped-turn", 2);
+    assert_context("turn_records.upsert", "turn_records", || {
+        db.turn_records().upsert_committed(&turn)?;
+        Ok(())
+    })?;
+    assert_context("turn_records.upsert", "turn_records", || {
+        db.turn_records().upsert_in_scope(&f.scope, &scoped_turn)?;
+        Ok(())
+    })?;
+
+    let brief = BriefRecord::new(agent_id, BriefKind::Result, "ordinary brief", None, None);
+    let scoped_brief = BriefRecord::new(agent_id, BriefKind::Result, "scoped brief", None, None);
+    let event = brief_created_event_for(&brief)?;
+    let scoped_event = brief_created_event_for(&scoped_brief)?;
+    assert_context("briefs.append", "briefs", || {
+        db.evidence()
+            .append_brief_with_created_event(Some(agent_id), &brief, &event, &[])?;
+        Ok(())
+    })?;
+    assert_context("briefs.append", "briefs", || {
+        db.evidence().append_brief_with_created_event_in_scope(
+            &f.scope,
+            Some(agent_id),
+            &scoped_brief,
+            &scoped_event,
+            &[],
+        )?;
+        Ok(())
+    })?;
+
+    let mut entry = QueueEntryRecord {
+        message_id: message.id,
+        agent_id: agent_id.clone(),
+        priority: Priority::Normal,
+        status: QueueEntryStatus::Queued,
+        created_at: message.created_at,
+        updated_at: message.created_at,
+    };
+    assert_context("queue_entries.upsert", "queue_entries", || {
+        db.queue_entries().upsert(&entry)
+    })?;
+    entry.status = QueueEntryStatus::Dequeued;
+    entry.updated_at += Duration::seconds(1);
+    assert_context("queue_entries.claim", "queue_entries", || {
+        assert!(db.queue_entries().try_claim_queued_message(&entry)?);
+        Ok(())
     })
 }
 
