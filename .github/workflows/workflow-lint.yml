@@ -5,12 +5,14 @@ on:
     paths:
       - '.github/workflows/**'
       - 'action.yml'
+      - 'scripts/beta_train_attestation_discover*.sh'
       - 'scripts/beta_train_ci_gate*.sh'
       - 'scripts/gradle_flake_retry*.sh'
   push:
     paths:
       - '.github/workflows/**'
       - 'action.yml'
+      - 'scripts/beta_train_attestation_discover*.sh'
       - 'scripts/beta_train_ci_gate*.sh'
       - 'scripts/gradle_flake_retry*.sh'
   workflow_dispatch:
@@ -40,6 +42,16 @@ jobs:
 
       - name: Run beta-train CI gate tests
         run: bash scripts/beta_train_ci_gate_test.sh
+
+  beta-train-attestation-discover:
+    name: beta-train attestation discovery
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run beta-train attestation discovery tests
+        run: bash scripts/beta_train_attestation_discover_test.sh
 
   gradle-flake-retry:
     name: Gradle flake retry tests
