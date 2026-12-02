@@ -147,21 +147,21 @@ jobs:
           # attestation artifact, whose name embeds this candidate SHA and tag,
           # before anything is tagged. head_sha alone is not an identity gate
           # because harness_ref checkouts can differ from the candidate.
-          run_id=""
-          for _ in $(seq 1 30); do
-            sleep 10
-            run_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release-e2e.yml/runs?event=workflow_dispatch&per_page=30" \
-              --jq "[.workflow_runs[] | select(.created_at >= \"${dispatch_at}\")][0].id // \"\"")"
-            # The REST workflow-runs list exposes the numeric run id as `id`;
-            # `databaseId` only exists in the `gh run list --json` wrapper.
-            [ -n "$run_id" ] && break
-          done
+          #
+          # GitHub's run-list index can lag a fresh dispatch by minutes
+          # (2026-12-02: run 46949197146 was in_progress but stayed invisible
+          # to the REST list for >5 minutes). Discover through the REST list
+          # and `gh run list` with a ~16 minute budget; every candidate still
+          # has to satisfy created_at >= dispatch_at.
+          discover="$(DISPATCH_AT="$dispatch_at" bash scripts/beta_train_attestation_discover.sh)" || exit 1
+          run_id="$(printf '%s\n' "$discover" | sed -n 's/^run_id=//p')"
+          discover_source="$(printf '%s\n' "$discover" | sed -n 's/^source=//p')"
           if [ -z "$run_id" ]; then
-            echo "::error::no Release E2E run created at or after ${dispatch_at}; refusing to tag an unverified candidate" >&2
+            echo "::error::attestation discovery returned no run id; refusing to tag an unverified candidate" >&2
             exit 1
           fi
           echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
-          echo "Attestation run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+          echo "Attestation run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id} (discovered via ${discover_source}, dispatch_at=${dispatch_at})"
           gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 60
           attestation="release-e2e-attestation-${GITHUB_SHA}-${beta_tag}"
           found="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts" \
