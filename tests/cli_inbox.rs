@@ -1,0 +1,482 @@
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    process::Output,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    body::to_bytes,
+    extract::{Request, State},
+    http::{header, Method, StatusCode},
+    Json, Router,
+};
+use clap::{error::ErrorKind, Parser};
+use holon::{
+    cli::Cli,
+    types::{
+        HOLON_CALLER_AGENT_ID_ENV, HOLON_CALLER_AGENT_ID_HEADER, HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        HOLON_CALLER_SOURCE_TURN_ID_ENV,
+    },
+};
+use serde_json::{json, Value};
+use tokio::{net::TcpListener, process::Command, task::JoinHandle};
+
+const CALLER: &str = "fixture-agent";
+const BASE: &str = "/api/control/agents/fixture-agent/inbox";
+
+#[derive(Debug)]
+struct RecordedRequest {
+    method: Method,
+    path: String,
+    caller_headers: Vec<String>,
+    authorization: Option<String>,
+    body: Option<Value>,
+}
+
+#[derive(Default)]
+struct MockState {
+    requests: Vec<RecordedRequest>,
+    responses: VecDeque<(StatusCode, Value)>,
+}
+
+async fn mock_control(
+    State(state): State<Arc<Mutex<MockState>>>,
+    request: Request,
+) -> (StatusCode, Json<Value>) {
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, 16_384).await.unwrap();
+    let path = parts.uri.path_and_query().unwrap().to_string();
+    let caller_headers = parts
+        .headers
+        .get_all(HOLON_CALLER_AGENT_ID_HEADER)
+        .iter()
+        .map(|value| value.to_str().unwrap().to_owned())
+        .collect();
+    let authorization = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .map(|value| value.to_str().unwrap().to_owned());
+    let body = (!bytes.is_empty()).then(|| serde_json::from_slice(&bytes).unwrap());
+    let mut state = state.lock().unwrap();
+    state.requests.push(RecordedRequest {
+        method: parts.method,
+        path,
+        caller_headers,
+        authorization,
+        body,
+    });
+    let (status, response) = state.responses.pop_front().unwrap_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": "unexpected mock control request"}),
+        )
+    });
+    (status, Json(response))
+}
+
+struct Fixture {
+    addr: SocketAddr,
+    home: tempfile::TempDir,
+    state: Arc<Mutex<MockState>>,
+    server: JoinHandle<()>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let app = Router::new()
+            .fallback(mock_control)
+            .with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            addr,
+            home: tempfile::tempdir().unwrap(),
+            state,
+            server,
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_holon"));
+        // Never inherit ambient caller declarations, auth or config.
+        command
+            .env_clear()
+            .env("HOME", self.home.path())
+            .env("HOLON_HOME", self.home.path())
+            .env("HOLON_HTTP_ADDR", self.addr.to_string())
+            .env("HOLON_CONTROL_TOKEN", "fixture-token")
+            .env("HOLON_AGENT_ID", "fixture-cli-config")
+            .env("HOLON_MODEL", "openai/gpt-5.4")
+            .current_dir(self.home.path())
+            .kill_on_drop(true)
+            .arg("inbox")
+            .args(args);
+        command
+    }
+
+    fn caller_command(&self, args: &[&str]) -> Command {
+        let mut command = self.command(args);
+        command
+            .env(HOLON_CALLER_AGENT_ID_ENV, CALLER)
+            .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction");
+        command
+    }
+
+    fn respond(&self, status: StatusCode, body: Value) {
+        self.state
+            .lock()
+            .unwrap()
+            .responses
+            .push_back((status, body));
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        std::mem::take(&mut self.state.lock().unwrap().requests)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn run(mut command: Command) -> Output {
+    tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .expect("fixture CLI command timed out")
+        .expect("run fixture CLI")
+}
+
+fn assert_json_output(output: Output, expected: &Value) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}\n", serde_json::to_string_pretty(expected).unwrap())
+    );
+}
+
+fn assert_request(
+    request: &RecordedRequest,
+    method: Method,
+    path: &str,
+    caller: Option<&str>,
+    body: Option<Value>,
+) {
+    assert_eq!(request.method, method);
+    assert_eq!(request.path, path);
+    assert_eq!(
+        request
+            .caller_headers
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        caller.into_iter().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        request.authorization.as_deref(),
+        Some("Bearer fixture-token")
+    );
+    assert_eq!(request.body, body);
+}
+
+#[test]
+fn inbox_clap_rejects_conflicting_or_missing_modes() {
+    for flags in [
+        &["--binding", "b"][..],
+        &["--group", "g"],
+        &["--group-by-key"],
+        &["--after", "0"],
+        &["--ack-through", "0"],
+        &["--limit", "1"],
+        &["--include-acked"],
+    ] {
+        let mut args = vec!["holon", "inbox", "read", "entry"];
+        args.extend_from_slice(flags);
+        assert_eq!(
+            Cli::try_parse_from(args.iter().copied())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ArgumentConflict,
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        Cli::try_parse_from(["holon", "inbox", "ack", "--id", "entry", "--through", "1"])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ArgumentConflict
+    );
+    assert_eq!(
+        Cli::try_parse_from(["holon", "inbox", "ack"])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[tokio::test]
+async fn operator_status_uses_daemon_default_and_prints_status_json() {
+    let fixture = Fixture::new().await;
+    let status = json!({
+        "head_position": 8, "retained_floor_position": 2, "unread_count": 1,
+        "unread_bytes": 4, "wake_hold_until": null, "bindings": []
+    });
+    fixture.respond(StatusCode::OK, json!({"default_agent": "fixture-default"}));
+    fixture.respond(StatusCode::OK, status.clone());
+    assert_json_output(run(fixture.command(&["status"])).await, &status);
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, Method::GET);
+    assert_eq!(requests[0].path, "/api");
+    assert!(requests[0].caller_headers.is_empty());
+    assert_request(
+        &requests[1],
+        Method::GET,
+        "/api/control/agents/fixture-default/inbox/status",
+        None,
+        None,
+    );
+}
+
+#[tokio::test]
+async fn caller_read_get_encodes_query_and_detail_without_acknowledging() {
+    let fixture = Fixture::new().await;
+    let first_page = json!({
+        "entries": [], "last_position": null, "next_after_position": 0, "has_more": false
+    });
+    fixture.respond(StatusCode::OK, first_page.clone());
+    assert_json_output(run(fixture.caller_command(&["read"])).await, &first_page);
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        Method::GET,
+        &format!("{BASE}/entries"),
+        Some(CALLER),
+        None,
+    );
+
+    let page = json!({
+        "entries": [], "last_position": null, "next_after_position": 6, "has_more": false
+    });
+    fixture.respond(StatusCode::OK, page.clone());
+    let read = fixture.caller_command(&[
+        "read",
+        "--after",
+        "6",
+        "--binding",
+        "b/+",
+        "--group",
+        "a & b",
+        "--group-by-key",
+        "--include-acked",
+        "--limit",
+        "2",
+    ]);
+    assert_json_output(run(read).await, &page);
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0], Method::GET,
+        &format!("{BASE}/entries?after_position=6&binding_id=b%2F%2B&group_key=a+%26+b&group_by_key=true&include_acked=true&limit=2"),
+        Some(CALLER), None,
+    );
+
+    let detail = json!({
+        "metadata": {"entry": {"entry_id": "entry/a?", "position": 6}},
+        "payload": {
+            "content_type": "application/json", "payload_size": 10,
+            "payload_sha256": "fixture-digest", "payload_json": {"key": 42}
+        }
+    });
+    fixture.respond(StatusCode::OK, detail.clone());
+    let show = fixture.caller_command(&["read", "entry/a?", "--agent", CALLER]);
+    assert_json_output(run(show).await, &detail);
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        Method::GET,
+        &format!("{BASE}/entries/entry%2Fa%3F"),
+        Some(CALLER),
+        None,
+    );
+}
+
+#[tokio::test]
+async fn caller_ack_and_atomic_read_use_one_post_and_print_the_envelope() {
+    let fixture = Fixture::new().await;
+    let page = json!({
+        "entries": [], "last_position": null, "next_after_position": 7, "has_more": false
+    });
+    for (args, body, envelope_page) in [
+        (
+            &["ack", "--id", "a", "b", "--id", "c"][..],
+            json!({"entry_ids": ["a", "b", "c"]}),
+            Value::Null,
+        ),
+        (
+            &["ack", "--through", "7"],
+            json!({"through_position": 7}),
+            Value::Null,
+        ),
+        (
+            &["read", "--ack-through", "7", "--limit", "4"],
+            json!({
+                "through_position": 7,
+                "read_next": {"limit": 4, "group_by_key": false, "include_acked": false}
+            }),
+            page.clone(),
+        ),
+        (
+            &[
+                "read",
+                "--ack-through",
+                "5",
+                "--after",
+                "7",
+                "--binding",
+                "bind",
+                "--group",
+                "group",
+                "--group-by-key",
+                "--include-acked",
+            ],
+            json!({
+                "through_position": 5,
+                "read_next": {
+                    "after_position": 7, "binding_id": "bind", "group_key": "group",
+                    "group_by_key": true, "include_acked": true
+                }
+            }),
+            page,
+        ),
+    ] {
+        let response = json!({
+            "ok": true, "agent_id": CALLER, "acked_count": 3, "page": envelope_page
+        });
+        fixture.respond(StatusCode::OK, response.clone());
+        assert_json_output(run(fixture.caller_command(args)).await, &response);
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 1);
+        assert_request(
+            &requests[0],
+            Method::POST,
+            &format!("{BASE}/ack"),
+            Some(CALLER),
+            Some(body),
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_other_agent_keeps_caller_scope_and_surfaces_http_403() {
+    let fixture = Fixture::new().await;
+    fixture.respond(
+        StatusCode::FORBIDDEN,
+        json!({"code": "agent_scope_denied", "error": "agent may only access its own inbox"}),
+    );
+    let output = run(fixture.caller_command(&["status", "--agent", "fixture-other"])).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("HTTP 403") && error.contains("agent_scope_denied"),
+        "{error}"
+    );
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        Method::GET,
+        "/api/control/agents/fixture-other/inbox/status",
+        Some(CALLER),
+        None,
+    );
+}
+
+#[tokio::test]
+async fn malformed_caller_context_fails_before_any_http_request() {
+    let fixture = Fixture::new().await;
+    for (env, expected_variable) in [
+        (
+            &[(HOLON_CALLER_AGENT_ID_ENV, "")][..],
+            HOLON_CALLER_AGENT_ID_ENV,
+        ),
+        (
+            &[(HOLON_CALLER_AGENT_ID_ENV, " \t")],
+            HOLON_CALLER_AGENT_ID_ENV,
+        ),
+        (
+            &[(HOLON_CALLER_AGENT_ID_ENV, "fixture/bad")],
+            HOLON_CALLER_AGENT_ID_ENV,
+        ),
+        (
+            &[(HOLON_CALLER_AGENT_ID_ENV, CALLER)],
+            HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        ),
+        (
+            &[(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction")],
+            HOLON_CALLER_AGENT_ID_ENV,
+        ),
+        (
+            &[
+                (HOLON_CALLER_AGENT_ID_ENV, CALLER),
+                (
+                    HOLON_CALLER_AUTHORITY_CLASS_ENV,
+                    "fixture-invalid-authority",
+                ),
+            ],
+            HOLON_CALLER_AUTHORITY_CLASS_ENV,
+        ),
+        (
+            &[
+                (HOLON_CALLER_AGENT_ID_ENV, CALLER),
+                (HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction"),
+                (HOLON_CALLER_SOURCE_TURN_ID_ENV, ""),
+            ],
+            HOLON_CALLER_SOURCE_TURN_ID_ENV,
+        ),
+    ] {
+        let mut command = fixture.command(&["status"]);
+        command.envs(env.iter().copied());
+        let output = run(command).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected_variable), "{error}");
+        assert!(!error.contains("fixture-invalid-authority"), "{error}");
+        assert!(
+            fixture.requests().is_empty(),
+            "malformed caller reached HTTP"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let mut command = fixture.command(&["ack", "--through", "1"]);
+        command.env(HOLON_CALLER_AGENT_ID_ENV, OsString::from_vec(vec![0xff]));
+        let output = run(command).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains(HOLON_CALLER_AGENT_ID_ENV));
+        assert!(
+            fixture.requests().is_empty(),
+            "non-UTF-8 caller reached HTTP"
+        );
+    }
+}

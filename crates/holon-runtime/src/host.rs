@@ -476,6 +476,7 @@ impl std::error::Error for PublicAgentError {}
 pub(crate) struct HostInner {
     registry: RuntimeRegistry,
     runtime_db: RuntimeDb,
+    inbox: Arc<AsyncMutex<Option<holon_inbox::InboxStore>>>,
     session_activity: Arc<crate::authentication::activity::SessionActivity>,
     session_activity_token: CancellationToken,
     session_activity_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1448,6 +1449,7 @@ impl RuntimeHost {
             inner: Arc::new(HostInner {
                 registry,
                 runtime_db,
+                inbox: Arc::default(),
                 session_activity: Arc::new(Default::default()),
                 session_activity_token: CancellationToken::new(),
                 session_activity_handle: Mutex::new(None),
@@ -1525,6 +1527,39 @@ impl RuntimeHost {
         host.ensure_legacy_public_agent_bootstraps()?;
         host.refresh_agent_list()?;
         Ok(host)
+    }
+
+    /// Open the independent inbox ledger during daemon startup.
+    pub async fn mount_inbox(&self) -> Result<()> {
+        let mut inbox = Arc::clone(&self.inner.inbox).lock_owned().await;
+        if inbox.is_some() {
+            return Ok(());
+        }
+        let path = self.config().runtime_db_path().with_file_name("inbox.db");
+        spawn_blocking(move || {
+            *inbox = Some(
+                holon_inbox::InboxStore::open(path, Default::default())
+                    .context("failed to open the inbox ledger")?,
+            );
+            Ok(())
+        })
+        .await
+        .context("inbox ledger worker failed")?
+    }
+
+    /// Run one ledger operation off the async executor. The async guard also
+    /// bounds the number of blocking jobs queued for this connection.
+    pub async fn with_inbox<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut holon_inbox::InboxStore) -> holon_inbox::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let mut inbox = Arc::clone(&self.inner.inbox).lock_owned().await;
+        spawn_blocking(move || {
+            let store = inbox.as_mut().context("inbox ledger is not mounted")?;
+            Ok(operation(store)?)
+        })
+        .await
+        .context("inbox ledger worker failed")?
     }
 
     pub fn config(&self) -> Arc<AppConfig> {

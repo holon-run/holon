@@ -7,4 +7,7 @@ authentication, custom headers, cancellation, and structured HTTP errors.
 headers (including content type and ETag), and status without text decoding.
 Cookie behavior remains controlled by the supplied fetch implementation.
 
+`InboxPaths` provides generated request and response types for the four inbox
+control endpoints. The SDK's `ApiClient` handles their HTTP transport.
+
 It intentionally does not define conversation or hosted-App semantics.

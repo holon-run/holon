@@ -443,11 +443,11 @@ Registration and intake matching serialize against `inbox.db`:
 
 ### 1. `holon inbox` CLI Surface
 
-All commands support `--json` (default machine-readable JSON when piped) and
-enforce fail-closed `HOLON_CALLER_*` validation: an agent subprocess may access
-**only** `self` (`owner_agent_id == caller_agent_id`) and must satisfy its
-`AgentCapabilityPolicy`; operators may pass `--agent <id>` (defaulting to
-`default_agent_id`).
+These commands return machine-readable JSON and enforce fail-closed
+`HOLON_CALLER_*` validation: an agent subprocess may access
+**only** its own inbox (`owner_agent_id == caller_agent_id`). Reading and
+acknowledging one's own inbox does not require the `ExternalTrigger`
+capability. Operators may pass `--agent <id>` (defaulting to `default_agent_id`).
 
 - `holon inbox status [--agent <id>]`
   Returns `head_position`, `retained_floor_position`, `unread_count`,
@@ -460,6 +460,7 @@ enforce fail-closed `HOLON_CALLER_*` validation: an agent subprocess may access
     including `last_position` and `next_after_position`. Passing
     `--ack-through <prev_pos>` atomically acknowledges the contiguous unfiltered
     prefix through `prev_pos` while fetching the next page in one CLI call.
+    Unless `--after` is explicit, that page starts after `prev_pos`.
   - Detail mode (`<entry_id>`): loads `inbox_payloads` by primary key and
     returns the full bounded payload and provenance for one owner-scoped entry.
 - `holon inbox ack (--id <entry_id>... | --through <pos>) [--agent <id>]`
@@ -473,6 +474,15 @@ enforce fail-closed `HOLON_CALLER_*` validation: an agent subprocess may access
   `holon inbox sub <add|list|status|remove>` managing `InboxBinding::McpSubscription`
   records (`opening` vs. `active` readiness, initial `start_position`, grant
   status, and fenced removal before remote unsubscribe).
+
+B2 serves `GET inbox/status`, `GET inbox/entries`, `GET inbox/entries/{entry_id}`
+and `POST inbox/ack` under `/api/control/agents/{agent_id}/`. A declared
+`x-holon-caller-agent-id` narrows standard control authentication to that
+agent's inbox. GET does not acknowledge entries. The detail payload exposes
+one of `payload_json`, `payload_text`, or `payload_base64`; the ACK endpoint
+can return a page from the same transaction. The ledger lives in the runtime
+state directory as `inbox.db`, independently of the runtime database. Live
+callback intake, wake dispatch, and deletion cleanup remain B3 work.
 
 ### 2. Unified Agent Webhook Coordination (`#4774` / `#4772`)
 

@@ -1,4 +1,6 @@
 use chrono::{DateTime, TimeDelta, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
@@ -108,8 +110,8 @@ impl Default for InboxConfig {
 
 macro_rules! sql_enum {
     ($name:ident { $($variant:ident => $stored:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum $name { $($variant),+ }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub enum $name { $(#[serde(rename = $stored)] $variant),+ }
 
         impl $name {
             pub(crate) fn sql(self) -> &'static str {
@@ -208,7 +210,7 @@ pub struct BatchProgress<'a> {
     pub gap_detected: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EntryRef {
     pub entry_id: String,
     pub position: u64,
@@ -221,7 +223,7 @@ pub enum Receipt {
     CoalescedPing(EntryRef),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxEntry {
     pub owner_agent_id: String,
     pub entry: EntryRef,
@@ -241,14 +243,14 @@ pub struct InboxEntry {
     pub acked_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxPayload {
     pub content_type: String,
     pub payload_sha256: String,
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryDetail {
     pub metadata: InboxEntry,
     pub payload: Option<InboxPayload>,
@@ -267,7 +269,7 @@ pub struct ReadQuery<'a> {
 
 /// A summary of entries in one bounded page only; the same group may recur
 /// on a later page. `latest` is the metadata for `last_position`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EntrySummary {
     pub first_position: u64,
     pub last_position: u64,
@@ -275,7 +277,7 @@ pub struct EntrySummary {
     pub latest: InboxEntry,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadPage {
     pub entries: Vec<EntrySummary>,
     pub last_position: Option<u64>,
@@ -283,7 +285,7 @@ pub struct ReadPage {
     pub has_more: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentStatus {
     pub head_position: u64,
     /// Highest position in the contiguous pruned prefix; zero if none.
@@ -301,7 +303,7 @@ pub struct AgentStatus {
     pub bindings: Vec<BindingHealth>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BindingHealth {
     pub binding_id: String,
     pub kind: BindingKind,

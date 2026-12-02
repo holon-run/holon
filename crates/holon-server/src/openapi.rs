@@ -152,6 +152,10 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("get", "/control/agents/{agent_id}/delete-status", "agentDeleteStatus", "control", "Agent deletion status", "Return the identity tombstone and current or completed deletion job.", None, "AgentDeletionStatusResponse", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/deletion/resolve", "resolveAgentDeletion", "control", "Resolve stopped agent deletion", "Explicit operator resolution for a stopped deletion job. Currently supports abandoning the deletion, which returns the identity to active and reports the cleanup scope that remains. Agents have no self-service path.", Some("ResolveAgentDeletionRequest"), "AgentDeletionResolveResponse", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/reset-callback", "resetCallback", "control", "Reset external trigger callback", "Revoke the current external trigger and provision a fresh one with a new token.", None, AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/inbox/status", "getInboxStatus", "control", "Get inbox status", "Returns the watermarks, unread counters, wake hold and binding health for the target agent. Does not start the agent or modify its inbox.", None, "InboxAgentStatus", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/inbox/entries", "listInboxEntries", "control", "Read inbox entries", "Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.", None, "InboxReadPage", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/inbox/entries/{entry_id}", "getInboxEntry", "control", "Get inbox entry", "Reads an entry owned by the target agent. If present, the payload has exactly one of payload_json, payload_text or payload_base64. Returns 404 for an unknown or foreign entry ID.", None, "InboxEntryDetail", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/inbox/ack", "ackInboxEntries", "control", "Acknowledge inbox entries", "Idempotently acknowledges explicit entry IDs or the unfiltered prefix through a position. In prefix mode, read_next optionally reads a page in the same transaction. The page cursor defaults to through_position; its filters never restrict the acknowledgement.", Some("InboxAckRequest"), "InboxAckResponse", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/external-triggers", "listExternalTriggers", "control", "List external triggers", "Read-only diagnostic list of retained active and revoked external triggers for the target agent. Cursor pagination over (created_at desc, external_trigger_id desc) with an optional exact 16-hex token fingerprint filter. Returns metadata and fingerprints only; tokens, full hashes, and callback URLs are never included. The top-level callback_base_url_is_loopback flag reports whether the configured callback host is localhost, 127.0.0.1, or ::1; it does not establish that any other host is publicly reachable.", None, "ExternalTriggerListResponse", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/external-triggers/ensure", "ensureExternalTrigger", "control", "Ensure external trigger", "Idempotently return the target agent's single active default wake_hint external trigger, provisioning a new one when no active default remains. The response contains the sensitive trigger_url and uses Cache-Control: no-store. Reusing an existing verified capability records a sanitized audit event without the URL or token; concurrent requests never provision a second active default.", None, "ExternalTriggerEnsureResponse", AuthKind::Control),
     route_with_response("post", "/control/agents/{agent_id}/external-triggers/revoke", "revokeExternalTrigger", "control", "Revoke external trigger", "Revoke the target agent's current active default external trigger, or one explicit external trigger owned by the agent. An omitted body or empty JSON object revokes the current default and returns revoked: null when no active default remains. An explicit unknown or foreign external_trigger_id returns 404. A later ensure provisions a fresh token.", Some("ExternalTriggerRevokeRequest"), "ExternalTriggerRevokeResponse", AuthKind::Control),
@@ -698,6 +702,27 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             }),
         ]);
     }
+    if spec.operation_id == "listInboxEntries" {
+        parameters.extend([
+            json!({"name": "after_position", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 0}}),
+            json!({"name": "binding_id", "in": "query", "schema": {"type": "string"}}),
+            json!({"name": "group_key", "in": "query", "schema": {"type": "string"}}),
+            json!({"name": "group_by_key", "in": "query", "schema": {"type": "boolean", "default": false}}),
+            json!({"name": "include_acked", "in": "query", "schema": {"type": "boolean", "default": false}}),
+            json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}),
+        ]);
+    }
+    if matches!(
+        spec.operation_id,
+        "getInboxStatus" | "listInboxEntries" | "getInboxEntry" | "ackInboxEntries"
+    ) {
+        parameters.push(json!({
+            "name": "x-holon-caller-agent-id",
+            "in": "header",
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "schema": {"type": "string", "minLength": 1}
+        }));
+    }
     if spec.operation_id == "listExternalTriggers" {
         parameters.extend([
             json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}}),
@@ -723,9 +748,20 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             }
         });
     }
-    if spec.operation_id == "ensureExternalTrigger" {
+    if matches!(spec.operation_id, "ensureExternalTrigger" | "getInboxEntry") {
         op["responses"]["200"]["headers"]["Cache-Control"] =
             json!({"required": true, "schema": {"type": "string", "const": "no-store"}});
+    }
+    let inbox_conflict = match spec.operation_id {
+        "listInboxEntries" => Some("gap_detected (includes retained_floor_position): the cursor is below the retained floor."),
+        "ackInboxEntries" => Some("position_beyond_head (includes head_position), or gap_detected (includes retained_floor_position) if read_next starts below the retained floor. No entries are acknowledged on conflict."),
+        _ => None,
+    };
+    if let Some(description) = inbox_conflict {
+        op["responses"]["409"] = json!({
+            "description": description,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}
+        });
     }
     match spec.auth {
         AuthKind::RemoteAccess | AuthKind::Control => {

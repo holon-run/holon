@@ -78,6 +78,7 @@ mod content_reports;
 mod control;
 mod conversation;
 mod events;
+pub(crate) mod inbox;
 mod ingress;
 mod jobs;
 #[cfg(test)]
@@ -685,6 +686,19 @@ pub fn router(state: AppState) -> Router {
             "/control/agents/{agent_id}/reset-callback",
             post(control::reset_callback),
         )
+        .route(
+            "/control/agents/{agent_id}/inbox/status",
+            get(inbox::status),
+        )
+        .route(
+            "/control/agents/{agent_id}/inbox/entries",
+            get(inbox::entries),
+        )
+        .route(
+            "/control/agents/{agent_id}/inbox/entries/{entry_id}",
+            get(inbox::entry_detail),
+        )
+        .route("/control/agents/{agent_id}/inbox/ack", post(inbox::ack))
         .route(
             "/control/agents/{agent_id}/external-triggers",
             get(control::list_external_triggers),

@@ -1646,6 +1646,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "holon-inbox"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "holon-memory-index"
 version = "0.1.0"
 dependencies = [
@@ -1755,6 +1767,7 @@ dependencies = [
  "holon-daemon",
  "holon-domain",
  "holon-github",
+ "holon-inbox",
  "holon-memory-index",
  "holon-model-catalog",
  "holon-observability",

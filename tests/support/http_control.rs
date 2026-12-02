@@ -43,6 +43,12 @@ use super::{
     TestConfigBuilder, TestServerHandle,
 };
 
+mod inbox;
+pub use inbox::{
+    inbox_reads_and_acks_owner_scoped_ledger,
+    inbox_requires_control_auth_and_valid_self_declarations,
+};
+
 pub async fn control_prompt_is_open_on_loopback_auto_without_token() -> Result<()> {
     let (_host, base, server) = spawn_server().await?;
     let client = reqwest::Client::new();

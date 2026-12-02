@@ -1579,6 +1579,7 @@ dependencies = [
  "holon-client",
  "holon-domain",
  "holon-github",
+ "holon-inbox",
  "holon-provider",
  "holon-runtime",
  "holon-server",
@@ -1600,6 +1601,18 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "holon-inbox"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1710,6 +1723,7 @@ dependencies = [
  "holon-daemon",
  "holon-domain",
  "holon-github",
+ "holon-inbox",
  "holon-memory-index",
  "holon-model-catalog",
  "holon-observability",

@@ -21,6 +21,18 @@ impl InboxStore {
         query: ReadQuery<'_>,
         now: DateTime<Utc>,
     ) -> Result<ReadPage> {
+        self.read_entries_with_ack_count(owner, query, now)
+            .map(|(_, page)| page)
+    }
+
+    /// Fetch one page and return the number of newly acknowledged entries
+    /// committed in the same transaction (zero for a read-only query).
+    pub fn read_entries_with_ack_count(
+        &mut self,
+        owner: &str,
+        query: ReadQuery<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(usize, ReadPage)> {
         let limit = query.limit.unwrap_or(self.config.default_page_limit);
         if limit == 0 || limit > self.config.max_page_limit {
             return Err(InboxError::Invalid("inbox page limit out of range"));
@@ -32,10 +44,16 @@ impl InboxStore {
             self.conn.transaction()?
         };
         let (head, floor) = positions(&tx, owner)?;
-        validate_floor(query.after_position, floor)?;
-        if let Some(position) = query.ack_through {
-            ack_prefix(&tx, owner, position, head, &stamp(now))?;
+        if query.ack_through.is_some_and(|position| position > head) {
+            return Err(InboxError::PositionBeyondHead {
+                head_position: head,
+            });
         }
+        validate_floor(query.after_position, floor)?;
+        let acked_count = match query.ack_through {
+            Some(position) => ack_prefix(&tx, owner, position, head, &stamp(now))?,
+            None => 0,
+        };
 
         let mut page = ReadPage {
             entries: Vec::new(),
@@ -82,7 +100,7 @@ impl InboxStore {
             }
         }
         tx.commit()?;
-        Ok(page)
+        Ok((acked_count, page))
     }
 
     /// Load one owner-scoped entry and its optional payload in one snapshot.
