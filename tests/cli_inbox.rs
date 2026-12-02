@@ -480,3 +480,120 @@ async fn malformed_caller_context_fails_before_any_http_request() {
         );
     }
 }
+
+#[tokio::test]
+async fn webhook_url_ensures_default_and_prints_response() {
+    let fixture = Fixture::new().await;
+    let ensured = json!({
+        "ok": true, "agent_id": CALLER, "binding_id": "webhook:fixture-agent:default",
+        "webhook_name": "default",
+        "webhook_url": "http://127.0.0.1:7878/api/inbox/webhooks/iwh-token",
+        "status": "active", "generation": 1, "token_fingerprint": "iwh-token12345",
+        "rotated": true
+    });
+    fixture.respond(StatusCode::OK, ensured.clone());
+    assert_json_output(
+        run(fixture.caller_command(&["webhook", "url"])).await,
+        &ensured,
+    );
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 1);
+    assert_request(
+        &requests[0],
+        Method::POST,
+        "/api/control/agents/fixture-agent/inbox/webhooks/ensure",
+        Some(CALLER),
+        Some(json!({"name": "default"})),
+    );
+}
+
+#[tokio::test]
+async fn webhook_url_passes_name_policy_and_window_options() {
+    let fixture = Fixture::new().await;
+    fixture.respond(StatusCode::OK, json!({"ok": true}));
+    assert_json_output(
+        run(fixture.caller_command(&[
+            "webhook",
+            "url",
+            "--name",
+            "ci",
+            "--policy",
+            "quiet",
+            "--quiet-window-ms",
+            "250",
+            "--max-hold-ms",
+            "500",
+        ]))
+        .await,
+        &json!({"ok": true}),
+    );
+    let requests = fixture.requests();
+    assert_request(
+        &requests[0],
+        Method::POST,
+        "/api/control/agents/fixture-agent/inbox/webhooks/ensure",
+        Some(CALLER),
+        Some(json!({
+            "name": "ci", "policy": "quiet", "quiet_window_ms": 250, "max_hold_ms": 500
+        })),
+    );
+}
+
+#[tokio::test]
+async fn webhook_list_rotate_and_revoke_hit_expected_routes() {
+    let fixture = Fixture::new().await;
+    for expected in [
+        (
+            Method::GET,
+            None,
+            json!({"items": [], "callback_base_url_is_loopback": true}),
+        ),
+        (
+            Method::POST,
+            Some(json!({"name": "alerts"})),
+            json!({"ok": true, "webhook_url": "http://127.0.0.1:7878/api/inbox/webhooks/t"}),
+        ),
+        (
+            Method::POST,
+            Some(json!({"name": "default"})),
+            json!({"ok": true}),
+        ),
+    ] {
+        fixture.respond(StatusCode::OK, expected.2.clone());
+    }
+    assert_json_output(
+        run(fixture.caller_command(&["webhook", "list"])).await,
+        &json!({"items": [], "callback_base_url_is_loopback": true}),
+    );
+    assert_json_output(
+        run(fixture.caller_command(&["webhook", "rotate", "--name", "alerts"])).await,
+        &json!({"ok": true, "webhook_url": "http://127.0.0.1:7878/api/inbox/webhooks/t"}),
+    );
+    assert_json_output(
+        run(fixture.caller_command(&["webhook", "revoke"])).await,
+        &json!({"ok": true}),
+    );
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 3);
+    assert_request(
+        &requests[0],
+        Method::GET,
+        "/api/control/agents/fixture-agent/inbox/webhooks",
+        Some(CALLER),
+        None,
+    );
+    assert_request(
+        &requests[1],
+        Method::POST,
+        "/api/control/agents/fixture-agent/inbox/webhooks/rotate",
+        Some(CALLER),
+        Some(json!({"name": "alerts"})),
+    );
+    assert_request(
+        &requests[2],
+        Method::POST,
+        "/api/control/agents/fixture-agent/inbox/webhooks/revoke",
+        Some(CALLER),
+        Some(json!({"name": "default"})),
+    );
+}
