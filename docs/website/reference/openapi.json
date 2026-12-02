@@ -13995,7 +13995,8 @@
                 "kind": {
                   "enum": [
                     "external_trigger",
-                    "mcp_subscription"
+                    "mcp_subscription",
+                    "webhook"
                   ],
                   "type": "string"
                 },
@@ -14509,6 +14510,266 @@
           "has_more"
         ],
         "title": "ReadPage",
+        "type": "object"
+      },
+      "InboxWebhookEnsureRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "max_hold_ms": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy": {
+            "default": null,
+            "enum": [
+              "coalesced",
+              "quiet",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quiet_window_ms": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "InboxWebhookEnsureRequest",
+        "type": "object"
+      },
+      "InboxWebhookEnsureResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "binding_id": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "rotated": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "opening",
+              "active",
+              "paused",
+              "revoked",
+              "degraded"
+            ],
+            "type": "string"
+          },
+          "token_fingerprint": {
+            "type": "string"
+          },
+          "webhook_name": {
+            "type": "string"
+          },
+          "webhook_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "binding_id",
+          "webhook_name",
+          "webhook_url",
+          "status",
+          "generation",
+          "token_fingerprint",
+          "rotated"
+        ],
+        "title": "InboxWebhookEnsureResponse",
+        "type": "object"
+      },
+      "InboxWebhookListResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "callback_base_url_is_loopback": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "binding_id": {
+                  "type": "string"
+                },
+                "callback_base_url_is_loopback": {
+                  "type": "boolean"
+                },
+                "gap_detected": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "last_error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "max_hold_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "notify_policy": {
+                  "enum": [
+                    "coalesced",
+                    "quiet"
+                  ],
+                  "type": "string"
+                },
+                "quiet_window_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "status": {
+                  "enum": [
+                    "opening",
+                    "active",
+                    "paused",
+                    "revoked",
+                    "degraded"
+                  ],
+                  "type": "string"
+                },
+                "token_fingerprint": {
+                  "type": "string"
+                },
+                "webhook_name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "binding_id",
+                "webhook_name",
+                "status",
+                "generation",
+                "notify_policy",
+                "quiet_window_ms",
+                "max_hold_ms",
+                "token_fingerprint",
+                "gap_detected",
+                "callback_base_url_is_loopback"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "items",
+          "callback_base_url_is_loopback"
+        ],
+        "title": "InboxWebhookListResponse",
+        "type": "object"
+      },
+      "InboxWebhookRevokeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "InboxWebhookRevokeRequest",
+        "type": "object"
+      },
+      "InboxWebhookRevokeResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "binding_id": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "opening",
+              "active",
+              "paused",
+              "revoked",
+              "degraded"
+            ],
+            "type": "string"
+          },
+          "webhook_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "binding_id",
+          "webhook_name",
+          "status",
+          "generation"
+        ],
+        "title": "InboxWebhookRevokeResponse",
+        "type": "object"
+      },
+      "InboxWebhookRotateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "InboxWebhookRotateRequest",
         "type": "object"
       },
       "IncomingOrigin": {
@@ -29842,6 +30103,268 @@
         ]
       }
     },
+    "/api/control/agents/{agent_id}/inbox/webhooks": {
+      "get": {
+        "description": "Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, and health. Never returns tokens or webhook URLs.",
+        "operationId": "listInboxWebhooks",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxWebhookListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List inbox webhooks",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/webhooks/ensure": {
+      "post": {
+        "description": "Idempotently create or update a named inbox webhook binding and return its capability webhook_url. A previously revoked binding is reactivated with a generation bump and a fresh token. The response contains the sensitive webhook_url and uses Cache-Control: no-store.",
+        "operationId": "ensureInboxWebhook",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxWebhookEnsureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxWebhookEnsureResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Ensure inbox webhook",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/webhooks/revoke": {
+      "post": {
+        "description": "Revoke a named inbox webhook binding. The generation bump fences the token and inbound tokens stop resolving. A later ensure reactivates the binding with a fresh token.",
+        "operationId": "revokeInboxWebhook",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxWebhookRevokeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxWebhookRevokeResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Revoke inbox webhook",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/webhooks/rotate": {
+      "post": {
+        "description": "Rotate the token of a named inbox webhook binding, bumping its generation so the previous token stops resolving immediately. The response contains the new sensitive webhook_url and uses Cache-Control: no-store.",
+        "operationId": "rotateInboxWebhook",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxWebhookRotateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxWebhookEnsureResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Rotate inbox webhook token",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/agents/{agent_id}/model": {
       "post": {
         "description": "Set an agent model override and optional reasoning effort.",
@@ -33605,6 +34128,64 @@
         "summary": "Protocol handshake",
         "tags": [
           "discovery"
+        ]
+      }
+    },
+    "/api/inbox/webhooks/{webhook_token}": {
+      "post": {
+        "description": "Dedicated capability-token ingress for the event inbox ledger. Standard headers select idempotency key, event name, group key, subject, and wake class. Commits the entry to the inbox database without taking the runtime write lock and returns 202 with the disposition; an asynchronous bridge delivers one merged wake.",
+        "operationId": "inboxWebhookIngress",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallbackBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonValue"
+                }
+              }
+            },
+            "description": "Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "CallbackToken": []
+          }
+        ],
+        "summary": "Inbox webhook ingress",
+        "tags": [
+          "ingress"
         ]
       }
     },

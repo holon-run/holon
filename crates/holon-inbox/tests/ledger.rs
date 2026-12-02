@@ -285,27 +285,34 @@ fn redundant_empty_ping_does_not_change_the_wake_gate_or_retry() {
     store
         .mark_wake_discharged("alice", first.position, at(200))
         .unwrap();
+    // A discharged bare Ping no longer coalesces: a fresh knock must advance
+    // a new position so the external signal can wake the agent again.
+    let second = inserted(store.ingest(scope, ping, at(210)).unwrap());
+    assert_eq!(second.position, first.position + 1);
     assert_eq!(
-        store.ingest(scope, ping, at(210)).unwrap(),
-        Receipt::CoalescedPing(first.clone()),
+        store.ingest(scope, ping, at(212)).unwrap(),
+        Receipt::CoalescedPing(second.clone()),
     );
-    assert!(store.list_due_agent_wakes(at(220)).unwrap().is_empty());
+    assert_eq!(store.list_due_agent_wakes(at(220)).unwrap().len(), 1);
     let discharged = store.agent_status("alice").unwrap();
-    assert_eq!(discharged.unread_count, 1);
+    assert_eq!(discharged.unread_count, 2);
     assert_eq!(discharged.wake_attempts, 0);
     assert_eq!(discharged.next_wake_retry_at, None);
     assert_eq!(discharged.last_wake_error, None);
     assert_eq!(
         store
-            .read_entry_detail("alice", &first.entry_id)
+            .read_entry_detail("alice", &second.entry_id)
             .unwrap()
             .metadata
             .received_at,
-        at(210),
+        at(212),
     );
+    store
+        .mark_wake_discharged("alice", second.position, at(225))
+        .unwrap();
     store.ack_through("alice", first.position, at(230)).unwrap();
     let fresh = inserted(store.ingest(scope, ping, at(240)).unwrap());
-    assert_eq!(fresh.position, first.position + 1);
+    assert_eq!(fresh.position, second.position + 1);
     assert_eq!(store.list_due_agent_wakes(at(240)).unwrap().len(), 1);
 }
 

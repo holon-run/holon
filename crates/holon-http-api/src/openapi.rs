@@ -409,6 +409,30 @@ fn component_schemas() -> Map<String, Value> {
             "InboxAckResponse".into(),
             component_schema::<InboxAckResponse>(),
         ),
+        (
+            "InboxWebhookListResponse".into(),
+            component_schema::<crate::http::inbox::InboxWebhookListResponse>(),
+        ),
+        (
+            "InboxWebhookEnsureRequest".into(),
+            component_schema::<crate::http::inbox::InboxWebhookEnsureRequest>(),
+        ),
+        (
+            "InboxWebhookEnsureResponse".into(),
+            component_schema::<crate::http::inbox::InboxWebhookEnsureResponse>(),
+        ),
+        (
+            "InboxWebhookRotateRequest".into(),
+            component_schema::<crate::http::inbox::InboxWebhookRotateRequest>(),
+        ),
+        (
+            "InboxWebhookRevokeRequest".into(),
+            component_schema::<crate::http::inbox::InboxWebhookRevokeRequest>(),
+        ),
+        (
+            "InboxWebhookRevokeResponse".into(),
+            component_schema::<crate::http::inbox::InboxWebhookRevokeResponse>(),
+        ),
     ]);
     schemas.insert(
         "ExternalTriggerEnsureResponse".into(),

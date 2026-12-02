@@ -87,6 +87,10 @@ http_async_tests!(
     external_trigger_ensure_revoke_and_loopback_flag_cover_idempotency,
     external_trigger_agent_caller_scope_and_capability_fail_closed,
     inbox_reads_and_acks_owner_scoped_ledger,
+    inbox_webhook_contract_roundtrip,
+    inbox_webhook_control_caller_authorization_is_fail_closed,
+    inbox_webhook_burst_and_bridge_merge_e2e,
+    inbox_webhook_agent_deletion_purges_ledger,
     inbox_requires_control_auth_and_valid_self_declarations,
 );
 

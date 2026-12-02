@@ -43,6 +43,22 @@ CREATE TABLE inbox_bindings (
 CREATE INDEX idx_inbox_bindings_owner_status
     ON inbox_bindings (owner_agent_id, kind, status);
 
+-- 2b. Capability tokens for dedicated webhook ingress (v2).
+CREATE TABLE inbox_webhook_tokens (
+    binding_id       TEXT PRIMARY KEY REFERENCES inbox_bindings(binding_id) ON DELETE CASCADE,
+    owner_agent_id   TEXT NOT NULL,
+    webhook_name     TEXT NOT NULL,
+    token_sha256     TEXT NOT NULL UNIQUE,
+    token_fingerprint TEXT NOT NULL,
+    token_secret     TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE (owner_agent_id, webhook_name)
+);
+
+CREATE INDEX idx_inbox_webhook_tokens_owner
+    ON inbox_webhook_tokens (owner_agent_id, webhook_name);
+
 -- 3. Narrow, immutable per-occurrence metadata rows ordered by per-agent position.
 CREATE TABLE inbox_entries (
     owner_agent_id      TEXT NOT NULL,

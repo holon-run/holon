@@ -1324,6 +1324,28 @@
   },
   {
     "method": "get",
+    "path": "/api/control/agents/{agent_id}/inbox/webhooks",
+    "handler": "webhooks_list",
+    "operation_id": "listInboxWebhooks",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/agents/{agent_id}/scheduler-repair",
     "handler": "scheduler_repair_inspect",
     "operation_id": "inspectSchedulerRepair",
@@ -2543,6 +2565,72 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/webhooks/ensure",
+    "handler": "webhooks_ensure",
+    "operation_id": "ensureInboxWebhook",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxWebhookEnsureRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/webhooks/revoke",
+    "handler": "webhooks_revoke",
+    "operation_id": "revokeInboxWebhook",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxWebhookRevokeRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/webhooks/rotate",
+    "handler": "webhooks_rotate",
+    "operation_id": "rotateInboxWebhook",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxWebhookRotateRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/model",
     "handler": "set_agent_model",
     "operation_id": "setAgentModel",
@@ -3306,6 +3394,22 @@
     ],
     "security": [
       "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/inbox/webhooks/{webhook_token}",
+    "handler": "webhook_ingress",
+    "operation_id": "inboxWebhookIngress",
+    "tag": "ingress",
+    "parameters": [],
+    "request_schema": "CallbackBody",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "CallbackToken"
     ]
   },
   {

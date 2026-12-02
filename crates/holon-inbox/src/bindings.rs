@@ -161,6 +161,11 @@ fn binding(conn: &Connection, id: &str) -> Result<Option<InboxBinding>> {
         .optional()?)
 }
 
+/// Read a binding by ID for sibling modules that hold a transaction.
+pub(crate) fn binding_by_id(conn: &Connection, id: &str) -> Result<Option<InboxBinding>> {
+    binding(conn, id)
+}
+
 fn read_binding(row: &Row<'_>) -> rusqlite::Result<InboxBinding> {
     Ok(InboxBinding {
         spec: BindingSpec {

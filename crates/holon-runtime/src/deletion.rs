@@ -1647,6 +1647,11 @@ impl RuntimeHost {
             identity.incarnation,
             Utc::now(),
         )?;
+        // The inbox ledger is a separate database; clear this agent's rows so
+        // webhook tokens and queued entries cannot outlive the identity.
+        let purge_agent = agent_id.to_string();
+        self.with_inbox(move |store| store.purge_agent(&purge_agent))
+            .await?;
         debug!(agent_id, "removed agent from memory index");
         Ok(())
     }

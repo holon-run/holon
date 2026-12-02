@@ -14,6 +14,7 @@ mod retention;
 mod types;
 mod waits;
 mod wake;
+mod webhooks;
 
 pub use types::*;
 
@@ -21,9 +22,26 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 // SQLite application ID: ASCII "HINB". Refuse to initialize unrelated files.
 const APPLICATION_ID: i64 = 0x4849_4e42;
+
+/// In-place v1 -> v2 upgrade: only the webhook token table is added, so the
+/// migration is a single idempotent batch inside the opening transaction.
+const V2_MIGRATION: &str = "CREATE TABLE IF NOT EXISTS inbox_webhook_tokens (
+    binding_id       TEXT PRIMARY KEY REFERENCES inbox_bindings(binding_id) ON DELETE CASCADE,
+    owner_agent_id   TEXT NOT NULL,
+    webhook_name     TEXT NOT NULL,
+    token_sha256     TEXT NOT NULL UNIQUE,
+    token_fingerprint TEXT NOT NULL,
+    token_secret     TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE (owner_agent_id, webhook_name)
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_webhook_tokens_owner
+    ON inbox_webhook_tokens (owner_agent_id, webhook_name);
+";
 
 pub struct InboxStore {
     conn: Connection,
@@ -59,6 +77,10 @@ impl InboxStore {
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         match (app_id, version) {
             (APPLICATION_ID, SCHEMA_VERSION) => {}
+            (APPLICATION_ID, 1) => {
+                tx.execute_batch(V2_MIGRATION)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
             (0, 0) => {
                 let occupied: bool =
                     tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {

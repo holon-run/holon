@@ -49,6 +49,46 @@ pub enum InboxCommands {
         #[arg(long, value_name = "POSITION")]
         through: Option<u64>,
     },
+    /// Manage dedicated inbox webhook capability bindings
+    Webhook {
+        #[arg(long)]
+        agent: Option<String>,
+        #[command(subcommand)]
+        command: InboxWebhookCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InboxWebhookCommands {
+    /// Print the capability webhook URL (idempotent ensure)
+    Url {
+        #[arg(long, default_value = "default")]
+        name: String,
+        #[arg(long = "policy")]
+        policy: Option<InboxWebhookPolicy>,
+        #[arg(long, value_name = "MS")]
+        quiet_window_ms: Option<u64>,
+        #[arg(long, value_name = "MS")]
+        max_hold_ms: Option<u64>,
+    },
+    /// List webhook bindings (sanitized; no tokens)
+    List,
+    /// Rotate a webhook token and print the new URL
+    Rotate {
+        #[arg(long, default_value = "default")]
+        name: String,
+    },
+    /// Revoke a webhook binding
+    Revoke {
+        #[arg(long, default_value = "default")]
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize)]
+pub enum InboxWebhookPolicy {
+    Coalesced,
+    Quiet,
 }
 
 #[derive(Debug, Args, serde::Serialize)]

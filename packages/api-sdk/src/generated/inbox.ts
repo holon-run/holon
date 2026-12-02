@@ -184,7 +184,7 @@ export interface components {
                 /** Format: uint64 */
                 generation: number;
                 /** @enum {string} */
-                kind: "external_trigger" | "mcp_subscription";
+                kind: "external_trigger" | "mcp_subscription" | "webhook";
                 last_error?: string | null;
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";

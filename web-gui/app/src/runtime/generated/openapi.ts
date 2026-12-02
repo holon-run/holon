@@ -1521,6 +1521,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/inbox/webhooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List inbox webhooks
+         * @description Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, and health. Never returns tokens or webhook URLs.
+         */
+        get: operations["listInboxWebhooks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/webhooks/ensure": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ensure inbox webhook
+         * @description Idempotently create or update a named inbox webhook binding and return its capability webhook_url. A previously revoked binding is reactivated with a generation bump and a fresh token. The response contains the sensitive webhook_url and uses Cache-Control: no-store.
+         */
+        post: operations["ensureInboxWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/webhooks/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke inbox webhook
+         * @description Revoke a named inbox webhook binding. The generation bump fences the token and inbound tokens stop resolving. A later ensure reactivates the binding with a fresh token.
+         */
+        post: operations["revokeInboxWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/webhooks/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate inbox webhook token
+         * @description Rotate the token of a named inbox webhook binding, bumping its generation so the previous token stops resolving immediately. The response contains the new sensitive webhook_url and uses Cache-Control: no-store.
+         */
+        post: operations["rotateInboxWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/model": {
         parameters: {
             query?: never;
@@ -2659,6 +2739,26 @@ export interface paths {
         get: operations["handshake"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/inbox/webhooks/{webhook_token}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inbox webhook ingress
+         * @description Dedicated capability-token ingress for the event inbox ledger. Standard headers select idempotency key, event name, group key, subject, and wake class. Commits the entry to the inbox database without taking the runtime write lock and returns 202 with the disposition; an asynchronous bridge delivers one merged wake.
+         */
+        post: operations["inboxWebhookIngress"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7017,7 +7117,7 @@ export interface components {
                 /** Format: uint64 */
                 generation: number;
                 /** @enum {string} */
-                kind: "external_trigger" | "mcp_subscription";
+                kind: "external_trigger" | "mcp_subscription" | "webhook";
                 last_error?: string | null;
                 /** @enum {string} */
                 status: "opening" | "active" | "paused" | "revoked" | "degraded";
@@ -7151,6 +7251,85 @@ export interface components {
             last_position?: number | null;
             /** Format: uint64 */
             next_after_position: number;
+        };
+        /** InboxWebhookEnsureRequest */
+        InboxWebhookEnsureRequest: {
+            /**
+             * Format: uint64
+             * @default null
+             */
+            max_hold_ms: number | null;
+            /** @default null */
+            name: string | null;
+            /**
+             * @default null
+             * @enum {string|null}
+             */
+            policy: "coalesced" | "quiet" | null;
+            /**
+             * Format: uint64
+             * @default null
+             */
+            quiet_window_ms: number | null;
+        };
+        /** InboxWebhookEnsureResponse */
+        InboxWebhookEnsureResponse: {
+            agent_id: string;
+            binding_id: string;
+            /** Format: uint64 */
+            generation: number;
+            ok: boolean;
+            rotated: boolean;
+            /** @enum {string} */
+            status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            token_fingerprint: string;
+            webhook_name: string;
+            webhook_url: string;
+        };
+        /** InboxWebhookListResponse */
+        InboxWebhookListResponse: {
+            agent_id: string;
+            callback_base_url_is_loopback: boolean;
+            items: {
+                binding_id: string;
+                callback_base_url_is_loopback: boolean;
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                last_error?: string | null;
+                /** Format: uint64 */
+                max_hold_ms: number;
+                /** @enum {string} */
+                notify_policy: "coalesced" | "quiet";
+                /** Format: uint64 */
+                quiet_window_ms: number;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                token_fingerprint: string;
+                webhook_name: string;
+            }[];
+            ok: boolean;
+        };
+        /** InboxWebhookRevokeRequest */
+        InboxWebhookRevokeRequest: {
+            /** @default null */
+            name: string | null;
+        };
+        /** InboxWebhookRevokeResponse */
+        InboxWebhookRevokeResponse: {
+            agent_id: string;
+            binding_id: string;
+            /** Format: uint64 */
+            generation: number;
+            ok: boolean;
+            /** @enum {string} */
+            status: "opening" | "active" | "paused" | "revoked" | "degraded";
+            webhook_name: string;
+        };
+        /** InboxWebhookRotateRequest */
+        InboxWebhookRotateRequest: {
+            /** @default null */
+            name: string | null;
         };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         IncomingOrigin: {
@@ -13585,6 +13764,182 @@ export interface operations {
             };
         };
     };
+    listInboxWebhooks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxWebhookListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ensureInboxWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxWebhookEnsureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxWebhookEnsureResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    revokeInboxWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxWebhookRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxWebhookRevokeResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rotateInboxWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxWebhookRotateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxWebhookEnsureResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     setAgentModel: {
         parameters: {
             query?: never;
@@ -16185,6 +16540,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HandshakeResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    inboxWebhookIngress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CallbackBody"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
                 };
             };
             /** @description Client error JSON response. */
