@@ -2577,7 +2577,7 @@
       }
     ],
     "request_schema": "InboxWebhookEnsureRequest",
-    "request_strict": null,
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -2599,7 +2599,7 @@
       }
     ],
     "request_schema": "InboxWebhookRevokeRequest",
-    "request_strict": null,
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
@@ -2621,7 +2621,7 @@
       }
     ],
     "request_schema": "InboxWebhookRotateRequest",
-    "request_strict": null,
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],
