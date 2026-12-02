@@ -1696,6 +1696,12 @@ impl PreparedInputTransition {
                             *revision == child.expected_identity.revision,
                             "child deletion expected revision differs from original identity"
                         ),
+                        AgentDeletionAdmission::ControlPlaneCleanup {
+                            expected_incarnation,
+                        } => anyhow::ensure!(
+                            *expected_incarnation == child.scope.identity_incarnation,
+                            "child deletion admission incarnation differs from original group"
+                        ),
                     }
                 }
                 indexes(&command.index_changes)?;

@@ -808,6 +808,13 @@
       },
       "AgentDeletionResponse": {
         "properties": {
+          "caller_supervision_warning": {
+            "description": "Advisory declared-caller mismatch warning from the safe cleanup\n admission (#4770 rule 1). Never affects the authorization outcome.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "created": {
             "type": "boolean"
           },
@@ -13102,6 +13109,15 @@
           "cascade_private_children": {
             "default": false,
             "type": "boolean"
+          },
+          "expected_incarnation": {
+            "description": "Present selects the shared safe cleanup admission (#4770 rule 1):\n the same admission, persistent job, and idempotency as the `DeleteAgent`\n tool entry, authorized by control-plane authentication. Absent keeps\n the existing operator delete path.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "title": "DeleteAgentRequest",

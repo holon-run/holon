@@ -20,6 +20,12 @@ pub struct DeleteAgentRequest {
     pub cascade_private_children: bool,
     #[serde(default)]
     pub archive: bool,
+    /// Present selects the shared safe cleanup admission (#4770 rule 1):
+    /// the same admission, persistent job, and idempotency as the `DeleteAgent`
+    /// tool entry, authorized by control-plane authentication. Absent keeps
+    /// the existing operator delete path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_incarnation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -28,6 +34,10 @@ pub struct AgentDeletionResponse {
     pub created: bool,
     pub identity: holon_domain::AgentIdentityView,
     pub job: holon_domain::AgentDeletionJob,
+    /// Advisory declared-caller mismatch warning from the safe cleanup
+    /// admission (#4770 rule 1). Never affects the authorization outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_supervision_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

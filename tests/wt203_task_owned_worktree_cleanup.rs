@@ -332,6 +332,15 @@ async fn assert_task_stop_child_worktree_cleanup(deleted_before_stop: bool) -> R
         .await?;
     let expected_worktree = wait_for_worktree(&runtime, &workspace, &task.id).await?;
     wait_for_task_status(&runtime, &task.id, TaskStatus::Running).await?;
+    wait_until_async(|| async {
+        Ok(runtime
+            .storage()
+            .latest_task_record(&task.id)?
+            .and_then(|record| record.target())
+            .is_some())
+    })
+    .await
+    .context("child target was not persisted with Running Task")?;
     let running = runtime
         .storage()
         .latest_task_records()?

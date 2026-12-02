@@ -38,8 +38,54 @@ const EXECUTION_BLOCKER_CHECKS: &[(&str, &str)] = &[
     ("wait", "SELECT EXISTS(SELECT 1 FROM wait_conditions WHERE agent_id = ?1 AND status IN ('active','triggered'))"),
     ("pending_result_settlement", "SELECT EXISTS(SELECT 1 FROM task_result_settlements WHERE agent_id = ?1 AND state != 'settled')"),
     ("open_execution", "SELECT EXISTS(SELECT 1 FROM execution_protocol_attempts WHERE agent_id = ?1 AND lifecycle_state = 'open')"),
-    ("workspace_occupancy", "SELECT EXISTS(SELECT 1 FROM workspace_occupancies WHERE holder_agent_id = ?1 AND released_at IS NULL)"),
 ];
+
+/// Strict occupancy rule: any active occupancy held by the agent blocks. Idle
+/// retirement and reminder delivery keep this rule; #4770 changes only parent
+/// cleanup admission.
+const STRICT_WORKSPACE_OCCUPANCY_CHECK: &str =
+    "SELECT EXISTS(SELECT 1 FROM workspace_occupancies WHERE holder_agent_id = ?1 AND released_at IS NULL)";
+
+/// Parent cleanup admission treats the target's own passive projection
+/// occupancy on a plausibly exclusively owned managed worktree root as a
+/// resource to reclaim instead of a blocker (#4770 rule 2). Roots without
+/// registration are admitted tentatively and their identity is verified at
+/// reclamation; third-party occupancy, shared or foreign registration, removed
+/// or non-worktree roots still block admission.
+const PARENT_CLEANUP_OCCUPANCY_CHECK: &str = "SELECT EXISTS(
+    SELECT 1 FROM workspace_occupancies own
+    WHERE own.holder_agent_id = ?1
+      AND own.released_at IS NULL
+      AND NOT EXISTS(
+        SELECT 1 FROM execution_root_entries root
+        WHERE root.execution_root_id = own.execution_root_id
+          AND root.removed_at IS NULL
+          AND root.root_kind = 'git_worktree_root'
+          AND (
+            json_extract(root.payload_json, '$.worktree') IS NULL
+            OR (
+              json_extract(root.payload_json, '$.worktree.provenance') = 'runtime_created'
+              AND json_extract(root.payload_json, '$.worktree.registered_by_agent_id') = ?1
+              AND NOT EXISTS(
+                SELECT 1 FROM json_each(
+                  CASE
+                    WHEN json_type(json_extract(root.payload_json, '$.worktree.authorized_agent_ids')) = 'array'
+                    THEN json_extract(root.payload_json, '$.worktree.authorized_agent_ids')
+                    ELSE json('[]')
+                  END
+                ) authorized
+                WHERE authorized.value != ?1
+              )
+            )
+          )
+          AND NOT EXISTS(
+            SELECT 1 FROM workspace_occupancies other
+            WHERE other.execution_root_id = own.execution_root_id
+              AND other.released_at IS NULL
+              AND other.holder_agent_id != ?1
+          )
+      )
+  )";
 
 /// Durable retention state that outlives the current turn. The parent owns the
 /// decision to keep or release it, so it is a diagnostic hint rather than a
@@ -119,10 +165,22 @@ fn execution_cleanup_blocker_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<Option<CleanupBlocker>> {
+    execution_cleanup_blocker_with_occupancy_tx(tx, agent_id, STRICT_WORKSPACE_OCCUPANCY_CHECK)
+}
+
+fn execution_cleanup_blocker_with_occupancy_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    occupancy_check: &str,
+) -> Result<Option<CleanupBlocker>> {
     if let Some(blocker) = runtime_state_blocker_tx(tx, agent_id)? {
         return Ok(Some(blocker));
     }
-    first_blocker_tx(tx, agent_id, EXECUTION_BLOCKER_CHECKS)
+    if let Some(blocker) = first_blocker_tx(tx, agent_id, EXECUTION_BLOCKER_CHECKS)? {
+        return Ok(Some(blocker));
+    }
+    let blocked: bool = tx.query_row(occupancy_check, [agent_id], |row| row.get(0))?;
+    Ok(blocked.then(|| CleanupBlocker::Other("workspace_occupancy")))
 }
 
 /// Deletion admission for a supervised child. Execution blockers, descendant
@@ -141,7 +199,9 @@ pub(crate) fn parent_cleanup_admission_blocker_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<Option<CleanupBlocker>> {
-    if let Some(blocker) = execution_cleanup_blocker_tx(tx, agent_id)? {
+    if let Some(blocker) =
+        execution_cleanup_blocker_with_occupancy_tx(tx, agent_id, PARENT_CLEANUP_OCCUPANCY_CHECK)?
+    {
         return Ok(Some(blocker));
     }
     first_blocker_tx(tx, agent_id, &[

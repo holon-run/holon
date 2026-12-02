@@ -938,6 +938,26 @@ impl LocalClient {
             &DeleteAgentRequest {
                 cascade_private_children,
                 archive,
+                expected_incarnation: None,
+            },
+        )
+        .await
+    }
+
+    /// Shared safe cleanup admission (#4770 rule 1): the same admission,
+    /// persistent job, and idempotency as the `DeleteAgent` tool entry,
+    /// authorized by control-plane authentication.
+    pub async fn delete_agent_supervised(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+    ) -> Result<AgentDeletionResponse> {
+        self.delete_control_json(
+            &format!("/control/agents/{agent_id}"),
+            &DeleteAgentRequest {
+                cascade_private_children: false,
+                archive: false,
+                expected_incarnation: Some(expected_incarnation),
             },
         )
         .await

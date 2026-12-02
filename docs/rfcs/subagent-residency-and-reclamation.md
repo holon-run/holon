@@ -67,6 +67,26 @@ action, structured review response, or monitoring agent.
   confirmed resource exit, identity deletion, and evidence retention are distinct
   facts; identity deletion does not imply history purge.
 
+### Explicit deletion and managed worktrees
+
+The CLI and `DeleteAgent` use the same parent deletion operation. The runtime
+checks the authenticated caller's current direct supervision and the target
+incarnation. CLI confirmation is not authorization; operator deletion is a
+separate path.
+
+An idle child's passive projection on its own verified exclusive worktree is a
+resource to reclaim, not a reason to block deletion. Preflight does not release
+it. Final admission serializes the deletion fence with new work and workspace
+use; only after the runtime exits does cleanup release the verified projection.
+Other holders and shared roots still block safe deletion.
+
+Task worktrees must be registered with their workspace, creating incarnation,
+and Git identity. Cleanup removes only the same registered, clean, unlocked
+linked worktree, without force or branch deletion. A failed or uncertain removal
+leaves the deletion job and its cleanup responsibility intact. A legacy root
+with missing identity needs read-only operator inspection; its name, path, or
+presence in `git worktree list` is not proof of ownership.
+
 ## Forgotten And Orphaned Children
 
 Supervision persists the cleanup responsibility independently of parent model

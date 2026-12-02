@@ -9499,6 +9499,7 @@ CREATE TABLE working_memory_deltas (
             worktree: Some(crate::types::WorktreeArtifactMetadata {
                 provenance: crate::types::WorktreeProvenance::Discovered,
                 registered_by_agent_id: Some("agent-backfill".into()),
+                registered_by_incarnation: None,
                 authorized_agent_ids: vec!["agent-backfill".into()],
                 branch: Some("legacy-branch".into()),
                 branch_ref: None,

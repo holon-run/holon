@@ -372,6 +372,17 @@ pub fn upsert_execution_root_entry_tx(
             }
         }
     }
+    upsert_execution_root_entry_unchecked_tx(tx, record)
+}
+
+/// Deletion-job authoritative write (#4770 rule 4): records the removal
+/// intent before the destructive git command. Admission fences guard new
+/// users and ownership changes; the running deletion job writing its own
+/// removal intent must not be fenced by itself.
+pub fn upsert_execution_root_entry_unchecked_tx(
+    tx: &Transaction<'_>,
+    record: &ExecutionRootEntry,
+) -> Result<Option<String>> {
     let existing: Option<(String, Option<String>)> = tx
         .query_row(
             "SELECT workspace_id, removed_at FROM execution_root_entries

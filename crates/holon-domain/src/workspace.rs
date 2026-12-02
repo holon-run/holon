@@ -174,6 +174,11 @@ pub struct WorktreeArtifactMetadata {
     pub provenance: WorktreeProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_by_agent_id: Option<String>,
+    /// Creating agent's identity generation captured at registration. Reclaim
+    /// retains it with the registration provenance while validating the current
+    /// Git identity and authorized owner before removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_by_incarnation: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorized_agent_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

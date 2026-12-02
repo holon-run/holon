@@ -64,6 +64,7 @@ use crate::runtime_db::RuntimeStateTransitionConflict;
 use crate::runtime_event::RuntimeEventKind;
 use crate::types::*;
 pub(crate) use holon_storage::evidence::context_evidence_by_id_on;
+pub(crate) use holon_storage::evidence::upsert_execution_root_entry_unchecked_tx;
 
 mod active_wait_material;
 use active_wait_material::active_wait_records;
@@ -168,6 +169,13 @@ pub(crate) enum AgentDeletionAdmission {
     TerminalEphemeralChild {
         parent_agent_id: String,
         task_id: String,
+    },
+    /// Control-plane-authorized safe cleanup (#4770 rule 1): the same
+    /// admission blockers, target shape, incarnation check, persistent job,
+    /// and idempotency as a supervising parent, but authorization comes from
+    /// control-plane authentication instead of a runtime-bound caller.
+    ControlPlaneCleanup {
+        expected_incarnation: u64,
     },
 }
 
@@ -895,6 +903,20 @@ impl ExecutionRootEntryRepository<'_> {
     pub fn upsert(&self, record: &ExecutionRootEntry) -> Result<()> {
         self.db.write_workspace_context(|tx, ready| {
             let previous = upsert_execution_root_entry_tx(tx, record)?;
+            let change = ready
+                .then(|| {
+                    WorkspaceContextChange::roots(tx, &record.workspace_id, previous.as_deref())
+                })
+                .transpose()?;
+            Ok(((), change))
+        })
+    }
+
+    /// Deletion-job authoritative removal-intent write (#4770 rule 4).
+    /// Skips admission fences because the running deletion job is the writer.
+    pub fn upsert_deletion_intent(&self, record: &ExecutionRootEntry) -> Result<()> {
+        self.db.write_workspace_context(|tx, ready| {
+            let previous = upsert_execution_root_entry_unchecked_tx(tx, record)?;
             let change = ready
                 .then(|| {
                     WorkspaceContextChange::roots(tx, &record.workspace_id, previous.as_deref())
@@ -1702,6 +1724,57 @@ pub(crate) fn validate_parent_cleanup_tx(
     Ok(())
 }
 
+/// Control-plane safe cleanup admission (#4770 rule 1): shared target shape
+/// and idle-safety blockers with the supervising-parent path, without a
+/// runtime-bound caller. Authorization is control-plane authentication.
+pub(crate) fn validate_control_plane_cleanup_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    expected_incarnation: u64,
+) -> Result<()> {
+    let payload: String = tx.query_row(
+        "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
+        [agent_id],
+        |r| r.get(0),
+    )?;
+    let identity = decode_agent_identity_payload(&payload)?;
+    anyhow::ensure!(
+        identity.incarnation == expected_incarnation,
+        "agent_cleanup_stale_incarnation"
+    );
+    anyhow::ensure!(
+        identity.kind == AgentKind::Child
+            && identity.visibility == AgentVisibility::Private
+            && identity.ownership() == AgentOwnership::ParentSupervised,
+        "agent_cleanup_not_supervised_child"
+    );
+    let relations = canonical_relations_from_connection(tx, agent_id)?
+        .ok_or_else(|| anyhow!("agent_cleanup_missing_relations"))?;
+    anyhow::ensure!(
+        relations.resolution == AgentCanonicalResolution::Resolved
+            && relations
+                .durability
+                .as_ref()
+                .is_some_and(|d| d.durability == AgentCanonicalDurability::Ephemeral)
+            && relations
+                .lifecycle_attachment
+                .as_ref()
+                .is_some_and(|a| a.attachment == AgentLifecycleAttachment::SupervisionAttached),
+        "agent_cleanup_not_supervised_child"
+    );
+    anyhow::ensure!(
+        relations.supervision.as_ref().is_some_and(|s| matches!(
+            s.state,
+            AgentSupervisionState::Active | AgentSupervisionState::CleanupRequired
+        )),
+        "agent_cleanup_supervision_closed"
+    );
+    if let Some(blocker) = super::reclamation::parent_cleanup_admission_blocker_tx(tx, agent_id)? {
+        return Err(blocker.into_admission_error());
+    }
+    Ok(())
+}
+
 /// Count lineage children still attached to a parent identity at abandonment
 /// time, covering both canonical lineage rows and legacy identity payloads.
 fn count_retained_lineage_children_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<u64> {
@@ -1803,6 +1876,12 @@ fn ensure_agent_deletion_inner_tx(
             *parent_incarnation,
         )?;
     }
+    if let AgentDeletionAdmission::ControlPlaneCleanup {
+        expected_incarnation,
+    } = &request.admission
+    {
+        validate_control_plane_cleanup_tx(tx, agent_id, *expected_incarnation)?;
+    }
 
     if identity.status != AgentRegistryStatus::Active {
         transition_supervision_state_tx(
@@ -1821,6 +1900,7 @@ fn ensure_agent_deletion_inner_tx(
                 request.admission,
                 AgentDeletionAdmission::TerminalEphemeralChild { .. }
                     | AgentDeletionAdmission::SupervisingParent { .. }
+                    | AgentDeletionAdmission::ControlPlaneCleanup { .. }
             ) {
                 return Ok((identity, job.clone(), false));
             }
@@ -1836,6 +1916,7 @@ fn ensure_agent_deletion_inner_tx(
     let expected_identity_revision = match &request.admission {
         AgentDeletionAdmission::ExpectedRevision(revision) => *revision,
         AgentDeletionAdmission::SupervisingParent { .. } => identity.revision,
+        AgentDeletionAdmission::ControlPlaneCleanup { .. } => identity.revision,
         AgentDeletionAdmission::TerminalEphemeralChild {
             parent_agent_id,
             task_id,
@@ -1974,6 +2055,7 @@ fn ensure_agent_deletion_inner_tx(
         } else if matches!(
             request.admission,
             AgentDeletionAdmission::SupervisingParent { .. }
+                | AgentDeletionAdmission::ControlPlaneCleanup { .. }
         ) {
             AgentDeletionMode::ParentCleanup
         } else {
@@ -2149,6 +2231,28 @@ impl AgentDeletionRepository<'_> {
                         parent_incarnation,
                     },
                     requested_by: format!("agent:{parent_agent_id}"),
+                    cascade_private_children: false,
+                },
+            )
+        })
+    }
+
+    /// Control-plane safe cleanup admission entry (#4770 rule 1).
+    pub(crate) fn begin_control_plane_cleanup(
+        &self,
+        agent_id: &str,
+        expected_incarnation: u64,
+        requested_by: &str,
+    ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
+        self.db.transaction(|tx| {
+            ensure_agent_deletion_tx(
+                tx,
+                &AgentDeletionRequest {
+                    agent_id: agent_id.into(),
+                    admission: AgentDeletionAdmission::ControlPlaneCleanup {
+                        expected_incarnation,
+                    },
+                    requested_by: requested_by.to_string(),
                     cascade_private_children: false,
                 },
             )
