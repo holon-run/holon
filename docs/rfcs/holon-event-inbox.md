@@ -399,6 +399,7 @@ unsolicited wake turns). Under `notify_policy = 'coalesced'` (default):
 - **`wake_class = 'windowed'`**: Sets `eligible_wake_position = head_position`.
   If `quiet_window_ms > 0`, initializes `wake_window_started_at` (if `NULL`)
   and sets `wake_hold_until = min(wake_window_started_at + max_hold_ms, now + quiet_window_ms)`.
+  If `max_hold_ms = 0`, there is no cap: `wake_hold_until = now + quiet_window_ms`.
 - **`wake_class = 'immediate'` (default)**: Sets `eligible_wake_position = head_position`
   and clears `wake_hold_until = NULL`, `wake_window_started_at = NULL` so any
   held batch flushes immediately.
