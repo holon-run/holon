@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Release Docker E2E against a real LLM and the public Holon HTTP API."""
+"""Release Docker E2E against a real LLM and the public Holon HTTP API.
+
+Host-ownership contract (issue #4832): the image's default user is uid 10001,
+but every container that writes into a host bind mount (the acceptance
+workspace, the evidence tree) must run as the invoking host uid/gid so the
+written files belong to the runner user and the host daemon can delete them
+later. Named volumes seeded from the image are chowned to the host user by a
+one-shot root container before any non-root container uses them. Container
+evidence only lives in run-scoped directories under the per-case evidence
+tree; new container entry points must keep both rules.
+"""
 
 from __future__ import annotations
 
@@ -45,6 +55,23 @@ TERMINAL_STATUSES = {"awake_idle", "asleep", "awaiting_task"}
 RUNTIME_DB_COPY_TIMEOUT_SECONDS = 120
 DOCKER_CONTROL_TIMEOUT_SECONDS = 30
 DOCKER_CIRCUIT_BREAKER_THRESHOLD = 2
+
+
+def host_uid_gid() -> tuple[int, int]:
+    """Return the invoking user's uid/gid for container user pinning."""
+    return os.getuid(), os.getgid()
+
+
+def host_user_args() -> list[str]:
+    """``docker run`` args pinning the container to the host uid/gid (L1)."""
+    uid, gid = host_uid_gid()
+    return ["--user", f"{uid}:{gid}"]
+
+
+def host_user_spec() -> str:
+    uid, gid = host_uid_gid()
+    return f"{uid}:{gid}"
+
 CONTEXT_EVENT_LIMIT = 300
 CONTEXT_BRIEF_LIMIT = 10
 CONTEXT_TRANSCRIPT_LIMIT = 20
@@ -793,13 +820,54 @@ class CaseHarness:
         write_json(self.evidence / f"{label}-telemetry.json", telemetry)
         return telemetry
 
+    def chown_volume_to_host(self, volume: str | None = None) -> None:
+        """Re-own a fresh named volume (seeded uid 10001) to the host user.
+
+        L1: daemon and debug containers run as the host uid, so the volume
+        root must belong to that uid before any non-root container writes.
+        A one-shot root container performs the chown, mirroring the root
+        repair precedent in ``remove_evidence_tree()``.
+        """
+        self.docker(
+            "run",
+            "--rm",
+            "--user",
+            "0:0",
+            "--volume",
+            f"{volume or self.volume}:/var/lib/holon",
+            "--entrypoint",
+            "sh",
+            self.image,
+            "-c",
+            f"chown -R {host_user_spec()} /var/lib/holon",
+            timeout=DOCKER_CONTROL_TIMEOUT_SECONDS,
+        )
+
+    def audit_bind_mount_ownership(self) -> list[str]:
+        """L2: bind-mount trees must hold only host-uid entries after a case."""
+        uid, _ = host_uid_gid()
+        offenders: list[str] = []
+        for tree in (self.evidence, self.workspace_parent):
+            if not tree.exists():
+                continue
+            result = run(
+                ["find", str(tree), "!", "-uid", str(uid)],
+                check=False,
+                timeout=DOCKER_CONTROL_TIMEOUT_SECONDS,
+            )
+            if result.stdout.strip():
+                offenders.extend(result.stdout.strip().splitlines())
+        return offenders
+
     def offline_debug(
         self, label: str, *args: str, expect_success: bool = True
     ) -> dict[str, Any]:
         self.docker("volume", "create", self.volume)
+        self.chown_volume_to_host()
         command = [
             "run",
             "--rm",
+            *host_user_args(),
             "--volume",
             f"{self.volume}:/var/lib/holon",
             "--volume",
@@ -872,6 +940,9 @@ class CaseHarness:
         self.docker(
             "run",
             "--rm",
+            # L1: the git-init fixture writes the host bind mount, so it runs
+            # as the host uid/gid instead of the image's uid 10001.
+            *host_user_args(),
             "--volume",
             f"{self.workspace_parent}:/acceptance",
             "--entrypoint",
@@ -911,6 +982,9 @@ class CaseHarness:
                 "--detach",
                 "--name",
                 self.stub_container,
+                # L1: the stub writes transcript files into the host-mounted
+                # evidence tree, so it runs as the host uid/gid.
+                *host_user_args(),
                 "--network",
                 self.network,
                 "--network-alias",
@@ -950,6 +1024,7 @@ class CaseHarness:
 
     def start(self, *, wait_idle: bool = True) -> None:
         self.docker("volume", "create", self.volume)
+        self.chown_volume_to_host()
         if self.docker("network", "inspect", self.network, check=False).returncode != 0:
             self.docker("network", "create", self.network)
         if self.provider_mode == "stub":
@@ -965,6 +1040,9 @@ class CaseHarness:
             self.docker(
                 "run",
                 "--rm",
+                # L1: writes config.json into the (chowned) volume as the
+                # host user so the daemon can rewrite it later.
+                *host_user_args(),
                 "--volume",
                 f"{self.volume}:/var/lib/holon",
                 "--entrypoint",
@@ -980,6 +1058,10 @@ class CaseHarness:
         args = [
             "run",
             "--detach",
+            # L1: the daemon writes the host bind mount at /acceptance and
+            # the named volume; run it as the host uid/gid so the host daemon
+            # can later delete agents created by e2e without sudo.
+            *host_user_args(),
             "--name",
             self.container,
             "--network",
@@ -1161,6 +1243,10 @@ class CaseHarness:
         self.docker(
             "run",
             "--rm",
+            # Root one-shot maintenance container: the volume is host-owned
+            # after the L1 chown, so removing stale daemon state needs root.
+            "--user",
+            "0:0",
             "--volume",
             f"{self.volume}:/var/lib/holon",
             "--entrypoint",
@@ -1245,6 +1331,18 @@ class CaseHarness:
         for kind, name, result in residuals:
             if result.returncode == 0:
                 errors.append(f"{kind} still exists after cleanup: {name}")
+        # L2: ownership audit runs on both normal and interrupted endings
+        # because ``cleanup()`` is invoked from a ``finally`` block; any
+        # non-host-uid entry in a bind-mount tree fails the case so the run
+        # cannot silently leave files the host daemon cannot delete.
+        ownership_offenders = self.audit_bind_mount_ownership()
+        if ownership_offenders:
+            shown = "; ".join(ownership_offenders[:20])
+            if len(ownership_offenders) > 20:
+                shown += f"; (+{len(ownership_offenders) - 20} more)"
+            errors.append(
+                "bind mount ownership audit found non-host-uid entries: " + shown
+            )
         return {"status": "fail" if errors else "completed", "errors": errors}
 
     def assert_stub_complete(self) -> None:
@@ -2239,11 +2337,12 @@ class CaseHarness:
         if snapshot_dir.exists():
             shutil.rmtree(snapshot_dir)
         snapshot_dir.mkdir(parents=True)
+        # Host-uid snapshot copy: the volume is host-owned after the L1
+        # chown, so the copies land host-owned in the evidence bind mount.
         self.docker(
             "run",
             "--rm",
-            "--user",
-            "0:0",
+            *host_user_args(),
             "--volume",
             f"{self.volume}:/var/lib/holon:ro",
             "--volume",
@@ -2423,10 +2522,12 @@ class CaseHarness:
         snapshot_dir.mkdir(parents=True)
         self.docker("volume", "rm", volume, check=False)
         self.docker("volume", "create", volume)
+        self.chown_volume_to_host(volume)
         try:
             self.docker(
                 "run",
                 "--rm",
+                *host_user_args(),
                 "--env",
                 f"HOLON_MODEL={self.model}",
                 "--volume",
@@ -2441,8 +2542,7 @@ class CaseHarness:
             self.docker(
                 "run",
                 "--rm",
-                "--user",
-                "0:0",
+                *host_user_args(),
                 "--volume",
                 f"{volume}:/var/lib/holon:ro",
                 "--volume",
@@ -8051,7 +8151,10 @@ def main(argv: list[str] | None = None) -> int:
             bootstrap_agent_id=case.get("bootstrap_agent_id", "main"),
         )
         control_tokens.append(harness.token)
-        error_text = ""
+        # Pre-initialised so an interrupted case (SIGINT) still reaches the
+        # ``finally`` cleanup and ownership audit with a defined status.
+        status = "fail"
+        error_text = "case did not complete"
         failure_kind: str | None = None
         evidence_collection_error = ""
         try:
@@ -8091,6 +8194,17 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
             print(f"FAIL {case_id}: {error_text}", file=sys.stderr)
+        except BaseException as error:
+            # SIGINT (and other BaseException) paths still run the ``finally``
+            # cleanup and ownership audit, then re-raise so the runner exits
+            # non-zero without starting further cases.
+            status = "fail"
+            error_text = redact_evidence(
+                f"{type(error).__name__}: {error}", secret_values + control_tokens
+            )
+            failure_kind = "case_interrupted"
+            (harness.evidence / "failure.txt").write_text(error_text + "\n")
+            raise
         finally:
             harness.keep = keep_on_failure and status == "fail"
             cleanup_result = redact_evidence(
