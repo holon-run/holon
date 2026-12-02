@@ -3766,8 +3766,8 @@ fn fixed_brief_linkage_backfill_uses_exact_prelink_hash_without_repairing_histor
 }
 
 #[test]
-fn fixed_brief_linkage_writer_guard_rejects_changes_while_dispatch_reads_canonical() -> Result<()> {
-    for change in ["body", "linkage", "event"] {
+fn fixed_brief_guard_rejects_only_linkage_drift_while_dispatch_reads_canonical() -> Result<()> {
+    for (change, guard_rejects) in [("body", false), ("linkage", true), ("event", false)] {
         let mut fixed = None;
         let (_directory, db) = legacy(|tx| {
             fixed = Some(legacy_linked_brief(tx, "fixed-linked")?);
@@ -3781,11 +3781,51 @@ fn fixed_brief_linkage_writer_guard_rejects_changes_while_dispatch_reads_canonic
                 _ => { tx.execute("DELETE FROM audit_events WHERE agent_id='agent-a' AND event_seq=?1", [i64::try_from(fixed.created_event_seq.unwrap())?])?; }
             }
             let key = Key::new(Family::Brief,&fixed.id);
-            assert!(validate_existing_input_evidence_tx(tx,&scope(),&key).is_err());
+            // Retired re-proof: body edits and creation-event aging (retention)
+            // are persisted-row state; only the linkage revision marker still
+            // drifts against the frozen membership fingerprint.
+            let guarded = validate_existing_input_evidence_tx(tx,&scope(),&key);
+            assert_eq!(guarded.is_err(), guard_rejects, "change={change}");
             assert_eq!(qualified_dispatch_briefs_tx(tx,&scope(),64,1024*1024)?, vec![fixed.clone()]);
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+#[test]
+fn aged_event_brief_dispatch_stays_deterministic_across_restart() -> Result<()> {
+    let mut fixed = None;
+    let (directory, db) = legacy(|tx| {
+        fixed = Some(legacy_linked_brief(tx, "aged-linked")?);
+        Ok(())
+    })?;
+    let fixed = fixed.unwrap();
+    db.transaction(|tx| {
+        // Retention-style aging removed the creating event; the persisted row
+        // alone decides dispatch.
+        tx.execute(
+            "DELETE FROM audit_events WHERE agent_id='agent-a' AND event_seq=?1",
+            [i64::try_from(fixed.created_event_seq.unwrap())?],
+        )?;
+        assert_eq!(
+            qualified_dispatch_briefs_tx(tx, &scope(), 64, 1024 * 1024)?,
+            vec![fixed.clone()]
+        );
+        Ok(())
+    })?;
+    drop(db);
+    let db = RuntimeDb::open_and_migrate(
+        directory.path().join("runtime.sqlite"),
+        directory.path().join("runtime.lock"),
+    )?;
+    db.transaction(|tx| {
+        assert_eq!(
+            qualified_dispatch_briefs_tx(tx, &scope(), 64, 1024 * 1024)?,
+            vec![fixed.clone()]
+        );
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -3795,18 +3835,6 @@ fn fresh_or_late_brief_cannot_borrow_legacy_linkage_proof() -> Result<()> {
         let (_directory, db) = if old { legacy(|_| Ok(()))? } else { fresh()? };
         db.transaction(|tx| {
             let brief = legacy_linked_brief(tx, "late-linked")?;
-            let key = Key::new(Family::Brief, &brief.id);
-            let fp = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-            let payload = payload_on(tx, "agent-a", &key)?.unwrap();
-            assert!(legacy_brief::validate_payload_digest(
-                tx,
-                "agent-a",
-                &key,
-                &fp,
-                &payload,
-                &bytes_digest(payload.as_bytes())
-            )
-            .is_err());
             assert!(register_committed_input_evidence_tx(
                 tx,
                 &scope(),

@@ -237,8 +237,6 @@ fn qualified_payload(
         );
     }
     if super::super::input_evidence_snapshot::validate_completion_payload_hash_tx(
-        tx,
-        scope,
         key,
         &payload,
         hash.as_deref(),

@@ -40,18 +40,8 @@ pub(crate) fn qualified_dispatch_briefs_tx(
         let payload = payload_on(tx, &scope.agent_id, &key)?
             .context("qualified dispatch Brief payload disappeared")?;
         let actual_digest = bytes_digest(payload.as_bytes());
-        if legacy_brief::validate_payload_digest(
-            tx,
-            &scope.agent_id,
-            &key,
-            &fingerprint,
-            &payload,
-            &actual_digest,
-        )
-        .is_err()
-        {
-            observed_projection_drift(&key.id);
-        }
+        // Dispatched Briefs are trusted as persisted rows; read-time digest
+        // re-proof no longer records drift.
         if let Some(alias) = alias {
             if alias.digest.as_deref() != Some(actual_digest.as_str()) {
                 observed_projection_drift(&key.id);

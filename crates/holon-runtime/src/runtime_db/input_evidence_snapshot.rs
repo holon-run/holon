@@ -52,9 +52,6 @@ use attempt_turn::AttemptTurnProof;
 #[path = "input_evidence_provider_replay.rs"]
 mod provider_replay;
 
-#[path = "input_evidence_legacy_brief.rs"]
-mod legacy_brief;
-
 #[path = "input_evidence_work_execution_upgrade.rs"]
 pub(super) mod work_execution_upgrade;
 
@@ -1728,19 +1725,10 @@ fn observe_input_qualification_tx(
                 .context("Tool projection needs canonical normalized content hash")?,
         )?,
     };
-    if key.family != Family::ToolExecution {
-        if legacy_brief::validate_payload_digest(
-            tx,
-            &scope.agent_id,
-            key,
-            &fingerprint,
-            payload.as_deref().context("selected input body missing")?,
-            &actual_digest,
-        )
-        .is_err()
-        {
-            observed_projection_drift(&key.id);
-        }
+    if key.family != Family::ToolExecution
+        && validate_canonical_payload_digest(key, &fingerprint, &actual_digest).is_err()
+    {
+        observed_projection_drift(&key.id);
     }
     let canonical = payload
         .as_ref()
@@ -2848,7 +2836,9 @@ fn require_eligible(
         )?;
         let payload = bounded_body_payload(tx, &agent, key, current)?;
         let digest = prepare_attribution::hash(payload.as_bytes());
-        legacy_brief::validate_payload_digest(tx, &agent, key, current, &payload, &digest)?;
+        // Brief rows are trusted as persisted; the shared validator
+        // short-circuits that family instead of per-entry branching.
+        validate_canonical_payload_digest(key, current, &digest)?;
         if requires_frozen_body_digest(key, current) && !digests.contains(&digest) {
             return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
         }
@@ -2890,7 +2880,9 @@ fn validate_alias_body(
     alias_metadata_match(key, alias, fingerprint)?;
     let payload = bounded_body_payload(tx, agent, key, fingerprint)?;
     let actual = prepare_attribution::hash(payload.as_bytes());
-    legacy_brief::validate_payload_digest(tx, agent, key, fingerprint, &payload, &actual)?;
+    // Brief rows are trusted as persisted; the shared validator
+    // short-circuits that family instead of per-entry branching.
+    validate_canonical_payload_digest(key, fingerprint, &actual)?;
     if alias.digest.as_deref() != Some(actual.as_str()) {
         return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
@@ -2899,43 +2891,33 @@ fn validate_alias_body(
 fn requires_frozen_body_digest(key: &Key, fingerprint: &Fingerprint) -> bool {
     key.family != Family::ToolExecution && fingerprint.content_hash.is_none()
 }
-/// Completion edges have already qualified the exact raw digest. Preserve the
-/// fixed linkage proof used by Input instead of requiring a history rewrite.
+/// Completion edges have already qualified the exact raw digest. Brief bodies
+/// are trusted as persisted rows; non-Brief sources keep the mismatch error.
 pub(super) fn validate_completion_payload_hash_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
     key: &Key,
     payload: &str,
     hash: Option<&str>,
 ) -> Result<()> {
+    if key.family == Family::Brief {
+        // Brief rows are trusted as persisted; completion sources do not
+        // re-prove their content_hash on read.
+        return Ok(());
+    }
     if hash.is_none() || hash == Some(super::evidence::content_hash(payload).as_str()) {
         return Ok(());
     }
-    ensure!(
-        key.family == Family::Brief,
-        "completion source canonical hash differs from its body"
-    );
-    let fingerprint =
-        fingerprint_on(tx, &scope.agent_id, key)?.context("completion Brief metadata absent")?;
-    ensure!(
-        fingerprint.content_hash.as_deref() == hash,
-        "completion Brief hash changed"
-    );
-    legacy_brief::validate_payload_digest(
-        tx,
-        &scope.agent_id,
-        key,
-        &fingerprint,
-        payload,
-        &prepare_attribution::hash(payload.as_bytes()),
-    )
-    .context("completion source canonical hash differs from its body")
+    anyhow::bail!("completion source canonical hash differs from its body");
 }
 fn validate_canonical_payload_digest(
     key: &Key,
     fingerprint: &Fingerprint,
     actual: &str,
 ) -> Result<()> {
+    if key.family == Family::Brief {
+        // Brief rows are trusted as persisted; read paths do not re-prove
+        // their content_hash.
+        return Ok(());
+    }
     if let Some(hash) = fingerprint.content_hash.as_deref() {
         if normalized_payload_digest(hash)? != actual {
             return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
