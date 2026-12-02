@@ -3,6 +3,140 @@
 
 use super::*;
 
+#[derive(Clone, Default)]
+struct DiagnosticEvents(Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DiagnosticEvents {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() != "holon::mutation_owner" {
+            return;
+        }
+        #[derive(Default)]
+        struct Fields(BTreeMap<String, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+}
+
+#[tokio::test]
+async fn owner_epoch_diagnostics_distinguish_phases_and_slots() {
+    use crate::host::RuntimeActivationReason;
+    use tracing_subscriber::prelude::*;
+
+    let events = DiagnosticEvents::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+    let registry = MutationOwnerRegistry::default();
+    let old = registry.claim("default", 7).unwrap();
+    let mut private = AgentState::new("default");
+    private.last_wake_reason = Some("private payload that must not enter diagnostics".into());
+    install_test_observation(&old, "/private/operation", Arc::new(private)).await;
+    let different_incarnation = registry.claim("default", 8).unwrap();
+    assert!(
+        events.0.lock().unwrap().is_empty(),
+        "first claims and successes are silent"
+    );
+
+    let (successor, reservation) = registry
+        .claim_reserved("default", 7, Some((RuntimeActivationReason::Wake, 19)))
+        .unwrap();
+    assert!(matches!(
+        OwnerDiagnosticPhase::PostCommitMonitorRegistration
+            .scope(async { reservation.validate_owner(&old) })
+            .await,
+        Err(MutationOwnerError::Replaced)
+    ));
+    assert!(matches!(
+        reservation.validate_owner(&different_incarnation),
+        Err(MutationOwnerError::Replaced)
+    ));
+    drop(reservation);
+    assert!(matches!(
+        OwnerDiagnosticPhase::BeforeTaskCreated
+            .scope(old.reserve())
+            .await,
+        Err(MutationOwnerError::Replaced)
+    ));
+    assert!(matches!(
+        OwnerDiagnosticPhase::TaskRead
+            .scope(async { old.capture() })
+            .await,
+        Err(MutationOwnerError::Replaced)
+    ));
+    assert!(successor.capture().is_ok());
+    registry.claim("default", 7).unwrap();
+
+    // Compare the entire field sets (not just wanted fields) so an accidental
+    // prompt, path, result, credential or error/body field is also a failure.
+    let fields = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect::<BTreeMap<String, String>>()
+    };
+    let rejected = |operation, phase, checkpoint, incarnation, same_slot| {
+        fields(&[
+            ("event", "owner_rejected"),
+            ("operation", operation),
+            ("phase", phase),
+            ("checkpoint", checkpoint),
+            ("agent_id", "default"),
+            ("incarnation", incarnation),
+            ("expected_epoch", "1"),
+            ("actual_epoch", "2"),
+            ("same_slot", same_slot),
+        ])
+    };
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        [
+            fields(&[
+                ("event", "owner_replaced"),
+                ("agent_id", "default"),
+                ("incarnation", "7"),
+                ("old_epoch", "1"),
+                ("new_epoch", "2"),
+                ("host_generation", "19"),
+                ("reason", "wake"),
+            ]),
+            rejected(
+                "worktree_schedule",
+                "post_commit_monitor_registration",
+                "validate_owner",
+                "7",
+                "true"
+            ),
+            rejected("unknown", "unknown", "validate_owner", "8", "false"),
+            rejected(
+                "worktree_schedule",
+                "before_task_created",
+                "reserve",
+                "7",
+                "true"
+            ),
+            rejected("task_read", "task_read", "capture", "7", "true"),
+            fields(&[
+                ("event", "owner_replaced"),
+                ("agent_id", "default"),
+                ("incarnation", "7"),
+                ("old_epoch", "2"),
+                ("new_epoch", "3"),
+                ("reason", "unknown"),
+            ]),
+        ]
+    );
+}
+
 fn state(version: usize) -> Arc<AgentState> {
     let mut state = AgentState::new("default");
     state.pending = version;
@@ -512,7 +646,7 @@ async fn current_owner_reuses_live_lease_without_replacing_epoch() {
 #[tokio::test]
 async fn claim_reserved_keeps_handoff_exclusive_through_private_bootstrap() {
     let registry = MutationOwnerRegistry::default();
-    let (owner, reservation) = registry.claim_reserved("default", 7).unwrap();
+    let (owner, reservation) = registry.claim_reserved("default", 7, None).unwrap();
     assert!(registry
         .claim("default", 7)
         .unwrap_err()

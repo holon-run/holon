@@ -16,6 +16,9 @@ use holon::{
 use tempfile::tempdir;
 use tokio::time::{sleep, Duration};
 
+#[path = "support/worktree_owner_diagnostics.rs"]
+mod owner_diagnostics;
+
 fn test_config() -> AppConfig {
     let home_dir = tempdir().unwrap().keep();
     AppConfig {
@@ -176,16 +179,20 @@ async fn attach_default_workspace(host: &RuntimeHost) -> Result<()> {
 
 #[tokio::test]
 async fn wt201_one_session_can_coordinate_multiple_worktree_tasks() -> Result<()> {
+    let mut trace = owner_diagnostics::FailureTrace::install("wt201");
     let config = test_config();
     let workspace = config.workspace_dir.clone();
     std::fs::create_dir_all(&workspace)?;
     init_git_repo(&workspace)?;
 
     let host = RuntimeHost::new_with_provider(config, Arc::new(ParallelWorktreeProvider::new()))?;
+    trace.stage("setup_attach_workspace");
     attach_default_workspace(&host).await?;
+    trace.stage("setup_open_runtime");
     let runtime = host.default_runtime().await?;
 
     // Create multiple worktree tasks concurrently
+    trace.stage("schedule_1");
     let task1 = runtime
         .schedule_child_agent_task(
             "Implement approach A in worktree".into(),
@@ -194,7 +201,9 @@ async fn wt201_one_session_can_coordinate_multiple_worktree_tasks() -> Result<()
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(1, &task1.id);
 
+    trace.stage("schedule_2");
     let task2 = runtime
         .schedule_child_agent_task(
             "Implement approach B in worktree".into(),
@@ -203,7 +212,9 @@ async fn wt201_one_session_can_coordinate_multiple_worktree_tasks() -> Result<()
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(2, &task2.id);
 
+    trace.stage("schedule_3");
     let task3 = runtime
         .schedule_child_agent_task(
             "Implement approach C in worktree".into(),
@@ -212,8 +223,10 @@ async fn wt201_one_session_can_coordinate_multiple_worktree_tasks() -> Result<()
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(3, &task3.id);
 
     // Verify all tasks were created and are tracked
+    trace.stage("initial_active_read");
     let active_tasks = runtime.active_tasks(10).await?;
     assert_eq!(active_tasks.len(), 3);
     assert!(active_tasks.iter().any(|task| task.id == task1.id));
@@ -221,12 +234,14 @@ async fn wt201_one_session_can_coordinate_multiple_worktree_tasks() -> Result<()
     assert!(active_tasks.iter().any(|task| task.id == task3.id));
 
     // Wait for all tasks to complete
+    trace.stage("active_poll");
     wait_until_async(|| async { Ok(runtime.active_tasks(10).await?.is_empty()) }).await?;
 
     // A task's terminal record can land after the active list drains (#4077),
     // so poll the records until every scheduled task reached a terminal state.
     // A timeout falls through to the per-task diagnostic assert below instead
     // of failing with a generic condition error.
+    trace.stage("terminal_poll");
     let scheduled_ids = [&task1.id, &task2.id, &task3.id];
     let _ = wait_until_async(|| async {
         let tasks = runtime.latest_task_records().await?;
@@ -239,6 +254,7 @@ async fn wt201_one_session_can_coordinate_multiple_worktree_tasks() -> Result<()
     .await;
 
     // Verify all tasks completed successfully
+    trace.stage("terminal_records_and_assertions");
     let tasks = runtime.latest_task_records().await?;
     let completed_tasks: Vec<_> = tasks
         .iter()
@@ -337,5 +353,6 @@ async fn wt201_one_session_can_coordinate_multiple_worktree_tasks() -> Result<()
     // Verify the parent session workspace is unchanged
     assert_eq!(runtime.workspace_root(), workspace);
 
+    trace.pass();
     Ok(())
 }

@@ -716,7 +716,7 @@ pub(crate) enum RuntimeActivationReason {
 }
 
 impl RuntimeActivationReason {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::SchedulerDispatch => "scheduler_dispatch",
             Self::OperatorControl => "operator_control",
@@ -772,6 +772,8 @@ fn skill_visibility(identity: &AgentIdentityView) -> SkillVisibility {
 #[derive(Clone)]
 pub(crate) struct RuntimeHostBridge {
     inner: Weak<HostInner>,
+    // Only the Host constructor supplies authoritative claim attribution.
+    owner_activation: Option<(RuntimeActivationReason, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -2836,6 +2838,7 @@ impl RuntimeHost {
     pub(crate) fn bridge(&self) -> RuntimeHostBridge {
         RuntimeHostBridge {
             inner: Arc::downgrade(&self.inner),
+            owner_activation: None,
         }
     }
 
@@ -7918,7 +7921,7 @@ impl RuntimeHost {
             registry.ever_activated = true;
             let generation = registry.next_generation;
             let (runtime, runtime_task, phase) = match self
-                .spawn_runtime(agent_id, Some(generation), observation.clone())
+                .spawn_runtime(agent_id, Some((reason, generation)), observation.clone())
                 .await
             {
                 Ok(spawned) => spawned,
@@ -12418,6 +12421,7 @@ impl RuntimeHost {
         &self,
         agent_id: &str,
         observation: Option<&crate::startup::StartupObservation>,
+        owner_activation: Option<(RuntimeActivationReason, u64)>,
     ) -> Result<RuntimeHandle> {
         #[cfg(test)]
         {
@@ -12437,6 +12441,10 @@ impl RuntimeHost {
             .expect("static provider lock poisoned")
             .clone();
         let constructor = observation.map(|observation| observation.phase("storage_constructor"));
+        let bridge = RuntimeHostBridge {
+            owner_activation,
+            ..self.bridge()
+        };
         let runtime_result = if let Some(provider) = static_provider {
             RuntimeHandle::new_static_with_host_bridge(
                 agent_id.to_string(),
@@ -12448,7 +12456,7 @@ impl RuntimeHost {
                 self.runtime_context_config(),
                 config.user_home_dir.clone(),
                 self.inner.runtime_db.clone(),
-                self.bridge(),
+                bridge,
                 RuntimeModelCatalog::from_config(&config),
                 self.inner.event_bus.clone(),
                 config.stored_config.runtime.timezone.clone(),
@@ -12463,7 +12471,7 @@ impl RuntimeHost {
                 config.default_agent_id.clone(),
                 self.runtime_context_config(),
                 self.inner.runtime_db.clone(),
-                self.bridge(),
+                bridge,
                 self.inner.event_bus.clone(),
             )
         };
@@ -12476,13 +12484,14 @@ impl RuntimeHost {
     async fn spawn_runtime(
         &self,
         agent_id: &str,
-        recovery_generation: Option<u64>,
+        owner_activation: Option<(RuntimeActivationReason, u64)>,
         observation: Option<crate::startup::StartupObservation>,
     ) -> Result<(
         RuntimeHandle,
         JoinHandle<()>,
         watch::Receiver<AgentRuntimePhase>,
     )> {
+        let recovery_generation = owner_activation.map(|(_, generation)| generation);
         let observation =
             observation.map(|observation| observation.for_agent(agent_id, recovery_generation));
         let host = self.clone();
@@ -12499,7 +12508,11 @@ impl RuntimeHost {
             {
                 return Err(error);
             }
-            host.construct_runtime(&runtime_agent_id, constructor_observation.as_ref())
+            host.construct_runtime(
+                &runtime_agent_id,
+                constructor_observation.as_ref(),
+                owner_activation,
+            )
         })
         .await??;
         // The owning host task keeps the activation guards through registration
@@ -12657,10 +12670,11 @@ impl RuntimeHostBridge {
         agent_id: &str,
         identity_incarnation: u64,
     ) -> Result<(MutationOwner, MutationReservation)> {
-        self.host()?
-            .inner
-            .mutation_owners
-            .claim_reserved(agent_id, identity_incarnation)
+        self.host()?.inner.mutation_owners.claim_reserved(
+            agent_id,
+            identity_incarnation,
+            self.owner_activation,
+        )
     }
 
     pub(crate) fn mutation_owner_for(
@@ -21669,6 +21683,7 @@ mod tests {
         let host = RuntimeHost::new(fixture.config.clone()).unwrap();
         let bridge = RuntimeHostBridge {
             inner: Arc::downgrade(&host.inner),
+            owner_activation: None,
         };
         let storage = AppStorage::new_for_agent(
             fixture.config.data_dir.clone(),
@@ -32895,7 +32910,7 @@ mod tests {
 
         // Persist real admissions without starting a runtime loop, as if the
         // process exited between enqueue commit and the first queue claim.
-        let runtime = host.construct_runtime(agent_id, None).unwrap();
+        let runtime = host.construct_runtime(agent_id, None, None).unwrap();
         let mut message_ids = Vec::new();
         for text in ["first durable input", "second durable input"] {
             let message = MessageEnvelope::new(
@@ -33012,7 +33027,7 @@ mod tests {
                 wait_for_agent_inputs_settled(&runtime).await;
             }
             host.unload_runtime(&agent_id).await;
-            let runtime = host.construct_runtime(&agent_id, None).unwrap();
+            let runtime = host.construct_runtime(&agent_id, None, None).unwrap();
             let storage = host.agent_storage(&agent_id).unwrap();
             let message = MessageEnvelope::new(
                 &agent_id,

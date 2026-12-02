@@ -239,6 +239,72 @@ impl MutationOwnerError {
     }
 }
 
+/// Attribution only. Scope follows the future across polls and does not
+/// propagate to unrelated Tokio tasks.
+#[derive(Clone, Copy)]
+pub(super) enum OwnerDiagnosticPhase {
+    BeforeTaskCreated,
+    PostCommitMonitorRegistration,
+    TaskRead,
+}
+
+tokio::task_local! {
+    static OWNER_DIAGNOSTIC_PHASE: OwnerDiagnosticPhase;
+}
+
+impl OwnerDiagnosticPhase {
+    pub(super) fn scope<F: std::future::Future>(
+        self,
+        future: F,
+    ) -> tokio::task::futures::TaskLocalFuture<Self, F> {
+        OWNER_DIAGNOSTIC_PHASE.scope(self, future)
+    }
+
+    pub(super) fn scope_if_unset<F: std::future::Future>(
+        self,
+        future: F,
+    ) -> tokio::task::futures::TaskLocalFuture<Self, F> {
+        self.current_or().scope(future)
+    }
+
+    pub(super) fn sync_scope_if_unset<T>(self, f: impl FnOnce() -> T) -> T {
+        OWNER_DIAGNOSTIC_PHASE.sync_scope(self.current_or(), f)
+    }
+
+    fn current_or(self) -> Self {
+        OWNER_DIAGNOSTIC_PHASE
+            .try_with(|phase| *phase)
+            .unwrap_or(self)
+    }
+
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::BeforeTaskCreated => ("worktree_schedule", "before_task_created"),
+            Self::PostCommitMonitorRegistration => {
+                ("worktree_schedule", "post_commit_monitor_registration")
+            }
+            Self::TaskRead => ("task_read", "task_read"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OwnerCheckpoint {
+    Reserve,
+    Capture,
+    ValidateOwner,
+}
+
+impl OwnerCheckpoint {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Reserve => "reserve",
+            Self::Capture => "capture",
+            Self::ValidateOwner => "validate_owner",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 enum PreparedAgentList {
     #[default]
@@ -512,7 +578,7 @@ impl MutationOwnerRegistry {
     }
 
     pub(crate) fn claim(&self, agent_id: &str, incarnation: u64) -> anyhow::Result<MutationOwner> {
-        self.claim_reserved(agent_id, incarnation)
+        self.claim_reserved(agent_id, incarnation, None)
             .map(|(owner, _reservation)| owner)
     }
 
@@ -520,6 +586,7 @@ impl MutationOwnerRegistry {
         &self,
         agent_id: &str,
         incarnation: u64,
+        activation: Option<(crate::host::RuntimeActivationReason, u64)>,
     ) -> anyhow::Result<(MutationOwner, MutationReservation)> {
         let slot = self.slot(agent_id, incarnation);
         // Runtime construction currently happens under the host registry lock.
@@ -529,12 +596,10 @@ impl MutationOwnerRegistry {
             .clone()
             .try_lock_owned()
             .map_err(|_| MutationOwnerError::Busy)?;
-        let (epoch, lifetime, old_root) = {
+        let (epoch, lifetime, old_root, old_epoch) = {
             let mut publication = slot.publication.lock().expect("publication poisoned");
-            publication.epoch = publication
-                .epoch
-                .checked_add(1)
-                .expect("owner epoch exhausted");
+            let old_epoch = publication.epoch;
+            publication.epoch = old_epoch.checked_add(1).expect("owner epoch exhausted");
             publication.generation = 0;
             let old_root = slot.root.swap(None);
             if let Some(recovery) = publication.recovery.as_mut() {
@@ -547,9 +612,21 @@ impl MutationOwnerRegistry {
                 slot: Arc::downgrade(&slot),
             });
             publication.lifetime = Arc::downgrade(&lifetime);
-            (publication.epoch, lifetime, old_root)
+            (publication.epoch, lifetime, old_root, old_epoch)
         };
         drop(old_root);
+        if old_epoch != 0 {
+            tracing::info!(
+                target: "holon::mutation_owner",
+                event = "owner_replaced",
+                agent_id,
+                incarnation,
+                old_epoch,
+                new_epoch = epoch,
+                host_generation = activation.map(|(_, generation)| generation),
+                reason = activation.map_or("unknown", |(reason, _)| reason.as_str()),
+            );
+        }
         let owner = MutationOwner {
             agent_id: agent_id.to_owned(),
             incarnation,
@@ -643,7 +720,7 @@ impl MutationOwner {
             .clone()
             .try_lock_owned()
             .map_err(|_| MutationOwnerError::Busy)?;
-        self.validate_epoch()?;
+        self.validate_epoch(OwnerCheckpoint::Reserve)?;
         Ok(MutationReservation {
             owner: self.clone(),
             _guard: guard,
@@ -744,7 +821,7 @@ impl MutationOwner {
             .await
         };
         let guard = acquire.await;
-        self.validate_epoch()?;
+        self.validate_epoch(OwnerCheckpoint::Reserve)?;
         Ok(MutationReservation {
             owner: self.clone(),
             _guard: guard,
@@ -757,18 +834,41 @@ impl MutationOwner {
         self.slot.reservation_waiting.notified().await;
     }
 
-    fn validate_epoch(&self) -> Result<(), MutationOwnerError> {
-        if self
+    fn validate_epoch(&self, checkpoint: OwnerCheckpoint) -> Result<(), MutationOwnerError> {
+        let actual_epoch = self
             .slot
             .publication
             .lock()
             .expect("publication poisoned")
-            .epoch
-            != self.epoch
-        {
-            return Err(MutationOwnerError::Replaced);
+            .epoch;
+        if actual_epoch != self.epoch {
+            return Err(self.replaced(checkpoint, actual_epoch, true));
         }
         Ok(())
+    }
+
+    fn replaced(
+        &self,
+        checkpoint: OwnerCheckpoint,
+        actual_epoch: u64,
+        same_slot: bool,
+    ) -> MutationOwnerError {
+        let (operation, phase) = OWNER_DIAGNOSTIC_PHASE
+            .try_with(|phase| phase.labels())
+            .unwrap_or(("unknown", "unknown"));
+        tracing::warn!(
+            target: "holon::mutation_owner",
+            event = "owner_rejected",
+            operation,
+            phase,
+            checkpoint = checkpoint.as_str(),
+            agent_id = self.agent_id.as_str(),
+            incarnation = self.incarnation,
+            expected_epoch = self.epoch,
+            actual_epoch,
+            same_slot,
+        );
+        MutationOwnerError::Replaced
     }
 
     pub fn capture(&self) -> Result<Option<Arc<PostureObservation>>, MutationOwnerError> {
@@ -781,7 +881,7 @@ impl MutationOwner {
         &self,
     ) -> Result<Option<(Arc<PostureObservation>, AgentListObservation)>, MutationOwnerError> {
         let publication = self.slot.publication.lock().expect("publication poisoned");
-        self.validate_publication(&publication)?;
+        self.validate_publication_at(&publication, OwnerCheckpoint::Capture)?;
         let status = if let Some(recovery) = &publication.recovery {
             tracing::debug!(
                 agent_id = %self.agent_id,
@@ -887,7 +987,7 @@ impl MutationOwner {
         &self,
     ) -> Result<(PublicationToken, Option<Arc<PostureObservation>>), MutationOwnerError> {
         let publication = self.slot.publication.lock().expect("publication poisoned");
-        self.validate_publication(&publication)?;
+        self.validate_publication_at(&publication, OwnerCheckpoint::Capture)?;
         if let Some(recovery) = &publication.recovery {
             return Err(MutationOwnerError::NeedsReconcile(recovery.key.clone()));
         }
@@ -902,8 +1002,16 @@ impl MutationOwner {
     }
 
     fn validate_publication(&self, publication: &Publication) -> Result<(), MutationOwnerError> {
+        self.validate_publication_at(publication, OwnerCheckpoint::ValidateOwner)
+    }
+
+    fn validate_publication_at(
+        &self,
+        publication: &Publication,
+        checkpoint: OwnerCheckpoint,
+    ) -> Result<(), MutationOwnerError> {
         if publication.epoch != self.epoch {
-            return Err(MutationOwnerError::Replaced);
+            return Err(self.replaced(checkpoint, publication.epoch, true));
         }
         Ok(())
     }
@@ -974,10 +1082,17 @@ impl MutationReservation {
     }
 
     pub(crate) fn validate_owner(&self, owner: &MutationOwner) -> Result<(), MutationOwnerError> {
-        if self.owner.epoch != owner.epoch || !Arc::ptr_eq(&self.owner.slot, &owner.slot) {
-            return Err(MutationOwnerError::Replaced);
+        let same_slot = Arc::ptr_eq(&self.owner.slot, &owner.slot);
+        if self.owner.epoch != owner.epoch || !same_slot {
+            // The reservation is authoritative here. Its epoch is comparable
+            // to the requested owner's epoch only when the slots match.
+            return Err(owner.replaced(
+                OwnerCheckpoint::ValidateOwner,
+                self.owner.epoch,
+                same_slot,
+            ));
         }
-        self.owner.validate_epoch()
+        self.owner.validate_epoch(OwnerCheckpoint::ValidateOwner)
     }
 
     fn validate_order(reservations: &[Self]) -> Result<(), MutationOwnerError> {
