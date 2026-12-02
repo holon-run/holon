@@ -1,5 +1,6 @@
 //! Selected Task facts from one owner publication; acquisition is explicit.
 
+use super::mutation_owner::OwnerDiagnosticPhase;
 use super::state_mutation::RuntimeMutation;
 use super::*;
 use crate::types::TaskListEntry;
@@ -497,7 +498,9 @@ impl RuntimeHandle {
         &self,
         read: impl FnOnce() -> Result<T> + Send,
     ) -> Result<T> {
-        let reservation = self.inner.mutation_owner.reserve().await?;
+        let reservation = OwnerDiagnosticPhase::TaskRead
+            .scope_if_unset(self.inner.mutation_owner.reserve())
+            .await?;
         let result = read();
         drop(reservation);
         result
@@ -507,11 +510,11 @@ impl RuntimeHandle {
         &self,
         request: &TaskCaptureRequest,
     ) -> Result<TaskReadSnapshot> {
-        let _reservation = self.inner.mutation_owner.reserve().await?;
-        let root = self
-            .inner
-            .mutation_owner
-            .capture()?
+        let _reservation = OwnerDiagnosticPhase::TaskRead
+            .scope_if_unset(self.inner.mutation_owner.reserve())
+            .await?;
+        let root = OwnerDiagnosticPhase::TaskRead
+            .sync_scope_if_unset(|| self.inner.mutation_owner.capture())?
             .context("Task root is unpublished")?;
         let tasks = root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
         anyhow::ensure!(

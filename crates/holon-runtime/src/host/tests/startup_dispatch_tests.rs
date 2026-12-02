@@ -9,7 +9,7 @@ async fn queued_startup_fixture() -> (
     for agent in ["a-startup-dispatch", "b-startup-bootstrap"] {
         host.create_named_agent(agent, None).await.unwrap();
         host.unload_runtime(agent).await;
-        let runtime = host.construct_runtime(agent, None).unwrap();
+        let runtime = host.construct_runtime(agent, None, None).unwrap();
         runtime
             .enqueue(MessageEnvelope::new(
                 agent,

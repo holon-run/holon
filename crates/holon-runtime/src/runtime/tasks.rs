@@ -8,6 +8,7 @@ use work_planning::{WorkCommandRead, WorkCommandReadMode};
 mod live_work_record_tests;
 
 use super::message_dispatch::message_text;
+use super::mutation_owner::OwnerDiagnosticPhase;
 use super::waiting::WorkItemBlockerClearance;
 use super::{task_state_reducer, *};
 use crate::config::{ModelRef, ProviderId};
@@ -1227,7 +1228,20 @@ impl RuntimeHandle {
         })
     }
 
-    async fn schedule_worktree_child_agent_task(
+    fn schedule_worktree_child_agent_task(
+        &self,
+        summary: String,
+        prompt: String,
+        authority_class: AuthorityClass,
+    ) -> impl std::future::Future<Output = Result<TaskRecord>> + Send + '_ {
+        // Keep the large scheduling future out of its callers' inline state
+        // when adding the diagnostic scope.
+        OwnerDiagnosticPhase::BeforeTaskCreated.scope(Box::pin(
+            self.schedule_worktree_child_agent_task_inner(summary, prompt, authority_class),
+        ))
+    }
+
+    async fn schedule_worktree_child_agent_task_inner(
         &self,
         summary: String,
         prompt: String,
@@ -1288,14 +1302,25 @@ impl RuntimeHandle {
         ))
         .await?;
 
+        // The task_created transition has returned successfully. In particular,
+        // this error path must not be interpreted as permission to reschedule.
         if self.inner.host_bridge.is_some() {
-            self.spawn_child_agent_task(task.clone(), prompt, authority_class, true, false)
+            OwnerDiagnosticPhase::PostCommitMonitorRegistration
+                .scope(self.spawn_child_agent_task(
+                    task.clone(),
+                    prompt,
+                    authority_class,
+                    true,
+                    false,
+                ))
                 .await?;
             return Ok(task);
         }
 
         let (_registration, control_lease, producer) =
-            self.admit_original_child_monitor(&task).await?;
+            OwnerDiagnosticPhase::PostCommitMonitorRegistration
+                .scope(self.admit_original_child_monitor(&task))
+                .await?;
         let runtime = self.clone();
         let task_record = task.clone();
         let task_id = task.id.clone();

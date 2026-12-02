@@ -758,10 +758,11 @@ async fn fleet_list_retains_same_identity_observation_during_repair_and_owner_ha
     })
     .await??;
 
-    let (owner, reservation) = host
-        .inner
-        .mutation_owners
-        .claim_reserved(&identity.agent_id, identity.incarnation)?;
+    let (owner, reservation) = host.inner.mutation_owners.claim_reserved(
+        &identity.agent_id,
+        identity.incarnation,
+        None,
+    )?;
     assert!(owner.capture()?.is_none());
     let during = host
         .list_agent_entries_for_parent(Some("retained-parent"))

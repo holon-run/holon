@@ -15,6 +15,9 @@ use holon::{
 use tempfile::tempdir;
 use tokio::time::{sleep, Duration};
 
+#[path = "support/worktree_owner_diagnostics.rs"]
+mod owner_diagnostics;
+
 fn test_config() -> AppConfig {
     let home_dir = tempdir().unwrap().keep();
     AppConfig {
@@ -165,17 +168,21 @@ async fn attach_default_workspace(host: &RuntimeHost) -> Result<()> {
 
 #[tokio::test]
 async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
+    let mut trace = owner_diagnostics::FailureTrace::install("wt202");
     let config = test_config();
     let workspace = config.workspace_dir.clone();
     std::fs::create_dir_all(&workspace)?;
     init_git_repo(&workspace)?;
 
     let host = RuntimeHost::new_with_provider(config, Arc::new(ParallelWorktreeProvider::new()))?;
+    trace.stage("setup_attach_workspace");
     attach_default_workspace(&host).await?;
+    trace.stage("setup_open_runtime");
     let runtime = host.default_runtime().await?;
 
     // Create multiple worktree tasks concurrently
-    let _task1 = runtime
+    trace.stage("schedule_1");
+    let task1 = runtime
         .schedule_child_agent_task(
             "Implement approach A in worktree".into(),
             "Implement the first approach".into(),
@@ -183,8 +190,10 @@ async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(1, &task1.id);
 
-    let _task2 = runtime
+    trace.stage("schedule_2");
+    let task2 = runtime
         .schedule_child_agent_task(
             "Implement approach B in worktree".into(),
             "Implement the second approach".into(),
@@ -192,8 +201,10 @@ async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(2, &task2.id);
 
-    let _task3 = runtime
+    trace.stage("schedule_3");
+    let task3 = runtime
         .schedule_child_agent_task(
             "Implement approach C in worktree".into(),
             "Implement the third approach".into(),
@@ -201,11 +212,14 @@ async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
             holon::types::ChildAgentWorkspaceMode::Worktree,
         )
         .await?;
+    trace.task(3, &task3.id);
 
     // Wait for all tasks to complete
+    trace.stage("active_poll");
     wait_until_async(|| async { Ok(runtime.active_tasks(10).await?.is_empty()) }).await?;
 
     // Generate summary of candidate worktree results
+    trace.stage("summary");
     let summary = runtime.summarize_worktree_tasks().await?;
 
     // Verify summary contains all expected sections
@@ -247,6 +261,7 @@ async fn wt202_summarize_candidate_worktree_results_for_review() -> Result<()> {
     // It should help the operator quickly decide which worktree attempt to inspect
     println!("\n=== Generated Worktree Task Summary ===\n");
     println!("{}", summary);
+    trace.pass();
     println!("\n=== End Summary ===\n");
 
     Ok(())
