@@ -490,17 +490,7 @@ pub(super) fn bind_unbound_episode_continuity_tx(
     identity: &AgentIdentityRecord,
     bound_at: DateTime<Utc>,
 ) -> Result<bool> {
-    let did_bind = EPISODE_STORAGE.bind_unbound_episode_continuity_tx(tx, identity, bound_at)?;
-    if did_bind {
-        super::work_snapshot::bind_fixed_work_seed_tx(
-            tx,
-            &crate::runtime::resident_input_evidence::InputEvidenceScope {
-                agent_id: identity.agent_id.clone(),
-                identity_incarnation: identity.incarnation,
-            },
-        )?;
-    }
-    Ok(did_bind)
+    EPISODE_STORAGE.bind_unbound_episode_continuity_tx(tx, identity, bound_at)
 }
 
 #[cfg(test)]
@@ -562,7 +552,6 @@ fn insert_seed_with_candidates_tx(
             "legacy_import",
             true,
         )?;
-        super::work_snapshot::capture_work_domain_seed_if_ready_tx(tx, seed_id, "legacy_import")?;
         super::task_snapshot::capture_task_domain_seed_if_ready_tx(tx, seed_id, "legacy_import")?;
         super::scheduling_snapshot::capture_scheduling_seed_if_ready_tx(
             tx,

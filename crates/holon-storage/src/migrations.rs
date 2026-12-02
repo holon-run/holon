@@ -9421,20 +9421,18 @@ pub fn backfill_wait_condition_payload_columns(connection: &Connection) -> Resul
     Ok(())
 }
 
-/// v125-only normalization for historical Work whose ownership or pending
-/// seed is proven. Fixed checkpoints and the retired shadow rows stay frozen.
+/// v125-only normalization for historical Work whose canonical ownership is
+/// proven. Fixed checkpoints and the retired shadow rows stay frozen.
 pub fn backfill_work_item_blocker_wait_provenance_tx(transaction: &Transaction<'_>) -> Result<()> {
-    let rows: Vec<(String, String, String, Option<String>)> = transaction
+    let rows: Vec<(String, String, String)> = transaction
         .prepare(
-            "SELECT work_item_id, agent_id, payload_json, work_pending_seed_id FROM work_items
+            "SELECT work_item_id, agent_id, payload_json FROM work_items
              WHERE blocked_by IS NOT NULL
-               AND (identity_incarnation IS NOT NULL OR work_pending_seed_id IS NOT NULL)",
+               AND identity_incarnation IS NOT NULL",
         )?
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    for (work_item_id, agent_id, payload, pending_seed) in rows {
+    for (work_item_id, agent_id, payload) in rows {
         let mut record: WorkItemRecord = serde_json::from_str(&payload)
             .context("decoding work item payload for blocker provenance backfill")?;
         let Some(blocked_by) = record.blocked_by.as_deref() else {
@@ -9453,15 +9451,6 @@ pub fn backfill_work_item_blocker_wait_provenance_tx(transaction: &Transaction<'
             "UPDATE work_items SET payload_json = ?1 WHERE work_item_id = ?2",
             params![serde_json::to_string(&record)?, work_item_id],
         )?;
-        if let Some(seed) = pending_seed {
-            // The general mutation trigger invalidates the grant. This finite
-            // rewrite in the migration preserves the already-proven row.
-            transaction.execute(
-                "UPDATE work_items SET work_pending_seed_id=?1
-                 WHERE work_item_id=?2 AND agent_id=?3",
-                params![seed, work_item_id, agent_id],
-            )?;
-        }
     }
     Ok(())
 }

@@ -412,7 +412,7 @@ fn control_stop_cleans_unqualified_historical_wait_without_adopting_it() -> Resu
     assert!(delta.transition.effects.work_delta.is_none());
     fixture.db.transaction(|tx| {
         let qualified: bool = tx.query_row(
-            "SELECT identity_incarnation IS NOT NULL OR work_pending_seed_id IS NOT NULL
+            "SELECT identity_incarnation IS NOT NULL
              FROM wait_conditions WHERE wait_condition_id=?1",
             [&wait.id],
             |r| r.get(0),

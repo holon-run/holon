@@ -36,7 +36,6 @@ mod loader;
 mod ownership_upgrade;
 mod qualification;
 mod relations;
-mod seed_wait_cleanup;
 #[cfg(test)]
 pub(super) mod tests;
 #[cfg(test)]
@@ -60,12 +59,7 @@ pub(crate) use loader::{
     validate_work_domain_observation_with_scope_tx,
 };
 pub(super) use ownership_upgrade::backfill_canonical_work_ownership_tx;
-pub(super) use qualification::{
-    bind_fixed_work_seed_tx, capture_work_domain_seed_if_ready_tx, capture_work_domain_upgrade_tx,
-};
-pub(crate) use seed_wait_cleanup::{
-    prepare_unbound_work_wait_cleanup_tx, register_unbound_work_wait_cleanup_tx,
-};
+pub(super) use qualification::capture_work_domain_upgrade_tx;
 pub(crate) use writes::{
     preflight_work_write_snapshot_tx, prepare_existing_work_wait_cleanup_tx,
     prepare_original_work_write_tx, prepare_work_write_tx, register_existing_work_wait_cleanup_tx,
@@ -330,7 +324,7 @@ fn publish_owned(
     );
     let (table, id) = family_table(key.family);
     let affected = tx.execute(
-        &format!("UPDATE {table} SET identity_incarnation=?3, work_publication_revision=?4, work_pending_seed_id=NULL
+        &format!("UPDATE {table} SET identity_incarnation=?3, work_publication_revision=?4
                   WHERE {id}=?1 AND agent_id=?2 AND (identity_incarnation IS NULL OR identity_incarnation=?3)"),
         params![key.id, scope.agent_id, i64::try_from(scope.identity_incarnation)?, i64::try_from(revision)?],
     )?;

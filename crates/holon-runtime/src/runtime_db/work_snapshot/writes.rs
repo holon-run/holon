@@ -124,6 +124,7 @@ fn prepare(
     )?;
     let mut before = BTreeMap::new();
     let mut bytes = 0usize;
+    let mut fixed_manifests = None;
     for key in keys {
         ensure!(
             !is_pruned_anywhere(tx, key)?,
@@ -143,8 +144,16 @@ fn prepare(
         if stored.is_some() {
             qualification::validate_member(tx, scope, key)?;
         } else {
+            if fixed_manifests.is_none() {
+                let seed = binding(tx, scope)?;
+                fixed_manifests = Some(qualification::manifests(tx, seed.as_deref())?);
+            }
             ensure!(
-                !qualification::known_anywhere(tx, key)?,
+                !qualification::known_anywhere(tx, key)?
+                    && !qualification::manifests_contain(
+                        fixed_manifests.as_deref().unwrap_or(&[]),
+                        key
+                    ),
                 "known Work ID has no canonical body"
             );
         }

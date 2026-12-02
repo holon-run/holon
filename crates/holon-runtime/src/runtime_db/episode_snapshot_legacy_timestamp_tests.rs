@@ -265,11 +265,6 @@ fn legacy_timestamp_real_import_and_materialization_roll_back_sql_failure_and_ke
                     (!unbound).then_some(identity.incarnation),
                     false,
                 )?;
-                work_checkpoint::set_empty_upgrade_capture_for_test(
-                    tx,
-                    &identity.agent_id,
-                    "legacy-timestamp-seed",
-                )?;
                 if unbound {
                     assert!(bind_unbound_episode_continuity_tx(
                         tx,

@@ -7,7 +7,7 @@ const FAMILIES: [WorkFamily; 3] = [WorkFamily::Work, WorkFamily::Wait, WorkFamil
 #[derive(Default)]
 struct Evidence {
     present: BTreeMap<(String, i64), i64>,
-    pending: Option<String>,
+    pending_binding_or_seal: bool,
     unverified_member: bool,
     wrong_owner: bool,
     pruned: bool,
@@ -71,7 +71,7 @@ fn backfill(tx: &Transaction<'_>) -> Result<Audit> {
         let mut read = tx.prepare(&format!("SELECT {id},agent_id FROM {table} ORDER BY {id}"))?;
         let mut update = tx.prepare(&format!(
             "UPDATE {table}
-             SET identity_incarnation=?3,work_publication_revision=?4,work_pending_seed_id=?5
+             SET identity_incarnation=?3,work_publication_revision=?4
              WHERE {id}=?1 AND agent_id=?2 AND identity_incarnation IS NULL"
         ))?;
         let mut rows = read.query([])?;
@@ -95,21 +95,11 @@ fn backfill(tx: &Transaction<'_>) -> Result<Audit> {
                     "invalid historical Work address"
                 );
                 ensure!(
-                    update.execute(params![
-                        record_id,
-                        agent,
-                        incarnation,
-                        revision,
-                        None::<String>
-                    ])? == 1,
+                    update.execute(params![record_id, agent, incarnation, revision])? == 1,
                     "canonical Work ownership changed during upgrade"
                 );
                 Reason::Backfilled
-            } else if let Some(seed) = evidence.pending {
-                ensure!(
-                    update.execute(params![record_id, agent, None::<i64>, None::<i64>, seed])? == 1,
-                    "pending Work owner changed during upgrade"
-                );
+            } else if evidence.pending_binding_or_seal {
                 Reason::PendingBindingOrSeal
             } else if evidence.unverified_member {
                 Reason::UnverifiedMember
@@ -134,6 +124,33 @@ fn parse_family(family: &str) -> Result<WorkFamily> {
         "frame" => WorkFamily::Frame,
         _ => anyhow::bail!("invalid old Work family"),
     })
+}
+
+fn is_sqlite_fatal(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .is_some_and(|err| !matches!(err, rusqlite::Error::FromSqlConversionFailure(..)))
+}
+
+fn mark_seed_eligibility_unverified(
+    tx: &Transaction<'_>,
+    seed: &str,
+    keys: &mut BTreeMap<WorkKey, Evidence>,
+) -> Result<()> {
+    let mut query = tx.prepare(
+        "SELECT DISTINCT family, record_id FROM work_domain_eligibility WHERE seed_id=?1",
+    )?;
+    let mut rows = query.query([seed])?;
+    while let Some(row) = rows.next()? {
+        let family: String = row.get(0)?;
+        let record_id: String = row.get(1)?;
+        if let Ok(family) = parse_family(&family) {
+            keys.entry(WorkKey::new(family, record_id))
+                .or_default()
+                .unverified_member = true;
+        }
+    }
+    Ok(())
 }
 
 fn backfill_fixed_seeds(
@@ -162,7 +179,9 @@ fn backfill_fixed_seeds(
             && binding_agent.as_ref().is_none_or(|bound| bound == &agent)
             && binding_incarnation
                 .is_none_or(|bound| bound > 0 && seed_incarnation.is_none_or(|seed| seed == bound));
-        let (effective, original) = copy_capture_members(tx, &seed)?;
+        let Some((effective, original)) = load_capture_members(tx, &seed, keys)? else {
+            continue;
+        };
         for (key, expected) in effective {
             let evidence = keys.entry(key.clone()).or_default();
             evidence.unverified_member = true;
@@ -187,13 +206,7 @@ fn backfill_fixed_seeds(
                 Ok(None) => continue,
                 // Non-root body damage is not a reason to block every Agent
                 // from upgrading. Required roots fail through their loader.
-                Err(error)
-                    if error.downcast_ref::<rusqlite::Error>().is_none_or(|err| {
-                        matches!(err, rusqlite::Error::FromSqlConversionFailure(..))
-                    }) =>
-                {
-                    continue
-                }
+                Err(error) if !is_sqlite_fatal(&error) => continue,
                 Err(error) => return Err(error),
             };
             if !matches_fixed_body(tx, &seed, &key, &stored, &expected, original.get(&key))? {
@@ -205,19 +218,26 @@ fn backfill_fixed_seeds(
                     .entry((agent.clone(), incarnation))
                     .or_insert(1);
             } else {
-                evidence.pending = Some(seed.clone());
+                // Unbound or unsealed seeds are never dynamically claimed at
+                // runtime (#4819); leave canonical identity_incarnation NULL.
+                evidence.pending_binding_or_seal = true;
             }
         }
     }
     Ok(())
 }
 
+type VerifiedCaptureMembers = (BTreeMap<WorkKey, String>, BTreeMap<WorkKey, String>);
+
 // Keep first_import precedence, but retain the original anchor to validate a
 // cancellation already committed by the old exclusive startup writer.
-fn copy_capture_members(
+// Per-seed historical metadata drift degrades to skipping that seed rather than
+// aborting the whole database upgrade; canonical rows stay unowned (NULL).
+fn load_capture_members(
     tx: &Transaction<'_>,
     seed: &str,
-) -> Result<(BTreeMap<WorkKey, String>, BTreeMap<WorkKey, String>)> {
+    keys: &mut BTreeMap<WorkKey, Evidence>,
+) -> Result<Option<VerifiedCaptureMembers>> {
     let mut effective = BTreeMap::new();
     let mut original = BTreeMap::new();
     let mut captures = tx.prepare(
@@ -228,28 +248,66 @@ fn copy_capture_members(
     while let Some(row) = rows.next()? {
         let phase: String = row.get(0)?;
         let expected: String = row.get(1)?;
-        let checkpoint = work_checkpoint::load(tx, seed, &phase)?;
+        let checkpoint = match work_checkpoint::load(tx, seed, &phase) {
+            Ok(checkpoint) => checkpoint,
+            Err(error) if !is_sqlite_fatal(&error) => {
+                tracing::warn!(
+                    schema_version = 125,
+                    seed_id = %seed,
+                    capture_phase = %phase,
+                    error = %format!("{error:#}"),
+                    "skipping unverified historical Work seed capture: checkpoint load failed"
+                );
+                mark_seed_eligibility_unverified(tx, seed, keys)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let bytes = serde_json::to_vec(&checkpoint)?;
         observe_metadata(checkpoint.record_digests.len(), bytes.len())?;
-        ensure!(
-            digest(&bytes) == expected,
-            "fixed Work capture differs from its checkpoint"
-        );
+        if digest(&bytes) != expected {
+            tracing::warn!(
+                schema_version = 125,
+                seed_id = %seed,
+                capture_phase = %phase,
+                "skipping unverified historical Work seed capture: checkpoint metadata digest mismatch"
+            );
+            mark_seed_eligibility_unverified(tx, seed, keys)?;
+            return Ok(None);
+        }
         let count: usize = tx.query_row(
             "SELECT count(*) FROM work_domain_eligibility WHERE seed_id=?1 AND capture_phase=?2",
             params![seed, phase],
             |row| row.get(0),
         )?;
-        ensure!(
-            count == checkpoint.record_digests.len(),
-            "fixed Work capture member count differs"
-        );
-        tx.execute(
-            "INSERT INTO work_seed_captures(seed_id,capture_phase) VALUES(?1,?2)",
-            params![seed, phase],
-        )?;
+        if count != checkpoint.record_digests.len() {
+            tracing::warn!(
+                schema_version = 125,
+                seed_id = %seed,
+                capture_phase = %phase,
+                eligibility_count = count,
+                checkpoint_count = checkpoint.record_digests.len(),
+                "skipping unverified historical Work seed capture: member count mismatch"
+            );
+            mark_seed_eligibility_unverified(tx, seed, keys)?;
+            return Ok(None);
+        }
         for (typed, expected) in checkpoint.record_digests {
-            let key = checkpoint_key(&typed)?;
+            let key = match checkpoint_key(&typed) {
+                Ok(key) => key,
+                Err(error) => {
+                    tracing::warn!(
+                        schema_version = 125,
+                        seed_id = %seed,
+                        capture_phase = %phase,
+                        typed_key = %typed,
+                        error = %format!("{error:#}"),
+                        "skipping unverified historical Work seed capture: invalid member key"
+                    );
+                    mark_seed_eligibility_unverified(tx, seed, keys)?;
+                    return Ok(None);
+                }
+            };
             // The old blocker backfill could update the index digest without
             // changing the immutable checkpoint. Use the index for membership,
             // and prove the body against the checkpoint below.
@@ -259,18 +317,25 @@ fn copy_capture_members(
                 params![seed, phase, family_name(key.family), key.id],
                 |r| r.get(0),
             )?;
-            ensure!(indexed, "fixed Work capture member differs");
-            tx.execute(
-                "INSERT INTO work_seed_members(seed_id,capture_phase,family,record_id) VALUES(?1,?2,?3,?4)",
-                params![seed,phase,family_name(key.family),key.id],
-            )?;
+            if !indexed {
+                tracing::warn!(
+                    schema_version = 125,
+                    seed_id = %seed,
+                    capture_phase = %phase,
+                    family = family_name(key.family),
+                    record_id = %key.id,
+                    "skipping unverified historical Work seed capture: missing eligibility member"
+                );
+                mark_seed_eligibility_unverified(tx, seed, keys)?;
+                return Ok(None);
+            }
             if phase != "first_import" {
                 original.insert(key.clone(), expected.clone());
             }
             effective.insert(key, expected);
         }
     }
-    Ok((effective, original))
+    Ok(Some((effective, original)))
 }
 
 fn matches_fixed_body(
@@ -382,18 +447,163 @@ mod tests {
                     "SELECT {id},identity_incarnation,work_publication_revision
                      FROM {table} WHERE identity_incarnation IS NOT NULL OR work_publication_revision IS NOT NULL"
                 ))?
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(rows, vec![("positive".to_owned(), 3, 19)]);
             assert_eq!(
                 tx.query_row(
                     "SELECT prune_revision FROM work_prune_tombstones WHERE family=?1 AND record_id='prune_wins'",
-                    [family_name(family)], |r| r.get::<_, i64>(0),
+                    [family_name(family)],
+                    |r| r.get::<_, i64>(0),
                 )?,
                 24,
             );
         }
         assert_eq!(audit.len(), 18);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_historical_seed_capture_skips_backfill_without_blocking_upgrade() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.execute_batch(holon_storage::schema::EPISODE_CONTINUITY_SCHEMA)?;
+        connection.execute_batch(holon_storage::schema::WORK_DOMAIN_SCHEMA)?;
+        connection.execute_batch(
+            "CREATE TABLE work_items(
+                work_item_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, state TEXT NOT NULL,
+                objective TEXT NOT NULL, revision INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL
+             );
+             CREATE TABLE wait_conditions(wait_condition_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, payload_json TEXT NOT NULL);
+             CREATE TABLE work_item_continuations(continuation_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, payload_json TEXT NOT NULL);",
+        )?;
+        let tx = connection.transaction()?;
+        for (agent, work_id) in [
+            ("healthy", "w-healthy"),
+            ("bad-digest", "w-bad-digest"),
+            ("missing-ckpt", "w-missing-ckpt"),
+            ("bad-count", "w-bad-count"),
+        ] {
+            let mut item = crate::types::WorkItemRecord::new(
+                agent,
+                format!("work for {agent}"),
+                crate::types::WorkItemState::Open,
+            );
+            item.id = work_id.to_owned();
+            let payload = serde_json::to_string(&item)?;
+            tx.execute(
+                "INSERT INTO work_items
+                   (work_item_id,agent_id,state,objective,revision,created_at,updated_at,payload_json)
+                 VALUES (?1,?2,'open',?3,?4,?5,?6,?7)",
+                params![
+                    item.id,
+                    item.agent_id,
+                    item.objective,
+                    item.revision,
+                    item.created_at.to_rfc3339(),
+                    item.updated_at.to_rfc3339(),
+                    payload,
+                ],
+            )?;
+            let body_digest = digest(payload.as_bytes());
+            let mut checkpoint =
+                crate::runtime_db::episode_snapshot::work_checkpoint::WorkContinuityCheckpoint {
+                    policy_version: 1,
+                    result_table_observed: false,
+                    nonopen: Some(
+                        crate::runtime_db::episode_snapshot::work_checkpoint::WorkLegacyWindow {
+                            work_item_ids: Vec::new(),
+                            is_exhaustive: true,
+                        },
+                    ),
+                    record_digests: BTreeMap::from([(
+                        format!("work_item:{work_id}"),
+                        body_digest.clone(),
+                    )]),
+                    unavailable_refs: BTreeSet::new(),
+                    latest_results: BTreeMap::new(),
+                    completion_sources: BTreeMap::new(),
+                    turn_wait_keys: BTreeMap::new(),
+                    task_wait_keys: BTreeMap::new(),
+                    trigger_wait_keys: BTreeMap::new(),
+                };
+            let ckpt_digest = digest(&serde_json::to_vec(&checkpoint)?);
+            let roots_json = if agent == "missing-ckpt" {
+                serde_json::to_string(&serde_json::json!({
+                    "work_item_ids": [],
+                    "source_refs": [],
+                    "record_digests": {},
+                    "unavailable_refs": [],
+                }))?
+            } else {
+                if agent == "bad-count" {
+                    checkpoint
+                        .record_digests
+                        .insert("work_item:phantom".into(), "deadbeef".into());
+                }
+                serde_json::to_string(&serde_json::json!({
+                    "work_item_ids": [],
+                    "source_refs": [],
+                    "record_digests": {},
+                    "unavailable_refs": [],
+                    "work_domain_checkpoint": checkpoint,
+                }))?
+            };
+            let capture_digest = match agent {
+                "bad-digest" => "tampered-digest".to_owned(),
+                "bad-count" => digest(&serde_json::to_vec(&checkpoint)?),
+                _ => ckpt_digest,
+            };
+            let seed_id = format!("seed-{agent}");
+            tx.execute(
+                "INSERT INTO episode_continuity_seeds
+                   (seed_id,agent_id,policy_version,boundary_id,identity_incarnation,source_kind,
+                    roots_json,candidate_payloads_json,import_required,captured_at)
+                 VALUES (?1,?2,1,'boundary',1,'upgrade_identity',?3,'[]',0,'2026-01-01T00:00:00Z')",
+                params![seed_id, agent, roots_json],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_episode_continuity
+                   (agent_id,identity_incarnation,policy_version,mode,seed_id,bound_at)
+                 VALUES (?1,1,1,'legacy_adopted',?2,'2026-01-01T00:00:00Z')",
+                params![agent, seed_id],
+            )?;
+            tx.execute(
+                "INSERT INTO work_domain_captures(seed_id,capture_phase,metadata_digest)
+                 VALUES (?1,'upgrade',?2)",
+                params![seed_id, capture_digest],
+            )?;
+            tx.execute(
+                "INSERT INTO work_domain_eligibility(seed_id,capture_phase,family,record_id,content_digest)
+                 VALUES (?1,'upgrade','work',?2,?3)",
+                params![seed_id, work_id, body_digest],
+            )?;
+        }
+        tx.execute_batch(holon_storage::schema::CANONICAL_WORK_OWNERSHIP_SCHEMA)?;
+        let audit = backfill(&tx)?;
+        assert_eq!(audit.get(&(WorkFamily::Work, Reason::Backfilled)), Some(&1));
+        assert_eq!(
+            audit.get(&(WorkFamily::Work, Reason::UnverifiedMember)),
+            Some(&3)
+        );
+        let backfilled: Vec<(String, Option<i64>, Option<i64>)> = tx
+            .prepare(
+                "SELECT work_item_id, identity_incarnation, work_publication_revision
+                 FROM work_items ORDER BY work_item_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            backfilled,
+            vec![
+                ("w-bad-count".into(), None, None),
+                ("w-bad-digest".into(), None, None),
+                ("w-healthy".into(), Some(1), Some(1)),
+                ("w-missing-ckpt".into(), None, None),
+            ]
+        );
         Ok(())
     }
 }

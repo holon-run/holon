@@ -161,13 +161,7 @@ async fn startup_qualified_wait_cleanup_preserves_pending_input_for_live_agent()
     Ok(())
 }
 
-fn unbound() -> Result<(tempfile::TempDir, RuntimeDb, String)> {
-    let dir = unbound_at_v89(true)?;
-    let db = open_unbound(&dir)?;
-    let seed = unbound_seed(&db.connection()?)?;
-    Ok((dir, db, seed))
-}
-fn unbound_at_v89(imported: bool) -> Result<tempfile::TempDir> {
+fn unbound_at_v89(with_identity: bool) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("runtime.sqlite");
     let mut connection = Connection::open(&path)?;
@@ -175,203 +169,75 @@ fn unbound_at_v89(imported: bool) -> Result<tempfile::TempDir> {
     for migration in MIGRATIONS.iter().filter(|m| m.version <= 89) {
         apply_migration(&mut connection, migration)?;
     }
-    let mut wait = active_wait("fixed-unbound-wait")?;
-    if !imported {
-        wait.work_item_id = Some("unbound-fixed-work".into());
-    }
+    let wait = active_wait("fixed-legacy-wait")?;
     {
         let tx = connection.transaction()?;
+        if with_identity {
+            upsert_agent_identity_tx(&tx, &identity())?;
+        }
         let mut state = AgentState::new("agent-a");
         state.status = crate::types::AgentStatus::Stopped;
         upsert_agent_state_tx(&tx, &state)?;
-        if !imported {
-            let mut work = work("unbound-fixed-work", WorkItemState::Open);
-            work.blocked_by_wait_id = Some(wait.id.clone());
-            raw_legacy_work(&tx, &work)?;
-        }
         raw_legacy_wait(&tx, &wait)?;
-        if imported {
-            tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
-        }
+        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
         tx.commit()?;
     }
     Ok(dir)
 }
-fn open_unbound(dir: &tempfile::TempDir) -> Result<RuntimeDb> {
+
+fn open_legacy_dir(dir: &tempfile::TempDir) -> Result<RuntimeDb> {
     RuntimeDb::open_and_migrate(
         dir.path().join("runtime.sqlite"),
         dir.path().join("runtime.lock"),
     )
 }
-fn unbound_seed(connection: &Connection) -> Result<String> {
+
+fn legacy_seed(connection: &Connection) -> Result<String> {
     Ok(connection.query_row(
         "SELECT seed_id FROM episode_continuity_seeds WHERE agent_id='agent-a'",
         [],
         |r| r.get(0),
     )?)
 }
-fn fixed_wait_members(db: &RuntimeDb, seed: &str) -> Result<Vec<(String, String)>> {
-    let connection = db.connection()?;
-    let mut statement = connection.prepare(
-        "SELECT capture_phase,record_id FROM work_seed_members
-         WHERE seed_id=?1 AND family='wait' ORDER BY capture_phase,record_id",
-    )?;
-    let rows = statement.query_map([seed], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-fn pending_wait_grants(db: &RuntimeDb, seed: &str) -> Result<Vec<String>> {
-    let connection = db.connection()?;
-    let mut statement = connection.prepare(
-        "SELECT wait_condition_id FROM wait_conditions
-         WHERE work_pending_seed_id=?1 AND identity_incarnation IS NULL ORDER BY wait_condition_id",
-    )?;
-    let rows = statement.query_map([seed], |row| row.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-#[tokio::test]
-async fn startup_unbound_wait_cleanup_preserves_fixed_members_and_binds_actual_cancelled_version(
-) -> Result<()> {
-    let (dir, db, seed) = unbound()?;
-    strip_retired_work_tables(&db)?;
-    let before = fixed_wait_members(&db, &seed)?;
-    assert!(!before.is_empty());
-    assert_eq!(pending_wait_grants(&db, &seed)?, ["fixed-unbound-wait"]);
-    let scopes = db.startup_input_recovery_scopes(&["agent-a".into()])?;
-    assert!(matches!(
-        scopes.as_slice(),
-        [StartupInputRecoveryScope::Unbound(_)]
-    ));
-    assert_eq!(cleanup(&db, dir.path(), &scopes, None).await?.0, 1);
-    assert_eq!(fixed_wait_members(&db, &seed)?, before);
-    assert_eq!(pending_wait_grants(&db, &seed)?, ["fixed-unbound-wait"]);
-    // A later raw row may retain the original cleanup behavior, but cannot
-    // acquire membership through that maintenance operation.
-    let late = active_wait("late-unreceived-wait")?;
-    db.transaction(|tx| repositories::upsert_wait_condition_with_writes_tx(tx, &late).map(|_| ()))?;
-    assert_eq!(cleanup(&db, dir.path(), &scopes, None).await?.0, 1);
-    assert_eq!(pending_wait_grants(&db, &seed)?, ["fixed-unbound-wait"]);
-    db.transaction(|tx| {
-        assert!(crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(tx,&identity(),time())?);
-        upsert_agent_identity_tx(tx,&identity())?;
-        let mut selected=request();
-        selected.capture.mandatory_roots.insert(WorkKey::new(WorkFamily::Wait,"fixed-unbound-wait"));
-        let current=prepare_work_domain_snapshot_tx(tx,&scope(),&selected)?.require_current()?;
-        let captured=current.resident.capture(&selected.capture)?;
-        assert!(captured.records.iter().any(|row|matches!(&row.record,CanonicalWorkRecord::Wait(wait) if wait.id=="fixed-unbound-wait" && wait.status==WaitConditionStatus::Cancelled)));
-        let mut invalid=selected;
-        invalid.capture.mandatory_roots.insert(WorkKey::new(WorkFamily::Wait,&late.id));
-        let error=prepare_work_domain_snapshot_tx(tx,&scope(),&invalid).unwrap_err();
-        assert!(matches!(error.downcast_ref::<WorkSnapshotError>(),Some(WorkSnapshotError::NeedsPreparation(_))));
-        Ok(())
-    })?;
-    assert!(pending_wait_grants(&db, &seed)?.is_empty());
-    Ok(())
-}
 
 #[test]
-fn import_required_work_seed_binds_only_after_a_seal_and_records_empty_capture() -> Result<()> {
-    let dir = unbound_at_v89(true)?;
-    let mut connection = Connection::open(dir.path().join("runtime.sqlite"))?;
+fn v125_leaves_unbound_and_unsealed_seed_rows_unowned() -> Result<()> {
+    // 1. Unbound legacy rows (no agent_identities) remain unowned (NULL) after v125.
+    let unbound_dir = unbound_at_v89(false)?;
+    let unbound_db = open_legacy_dir(&unbound_dir)?;
+    strip_retired_work_tables(&unbound_db)?;
+    let unbound_owner: (Option<i64>, Option<i64>) = unbound_db.connection()?.query_row(
+        "SELECT identity_incarnation, work_publication_revision FROM wait_conditions WHERE wait_condition_id='fixed-legacy-wait'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(unbound_owner, (None, None));
+
+    // 2. Bound identity with unsealed import_required=1 seed also stays unowned (NULL).
+    let unsealed_dir = unbound_at_v89(true)?;
+    let mut connection = Connection::open(unsealed_dir.path().join("runtime.sqlite"))?;
     for migration in MIGRATIONS.iter().filter(|m| (90..125).contains(&m.version)) {
         apply_migration(&mut connection, migration)?;
     }
-    let seed = unbound_seed(&connection)?;
-    // Reproduce a pending historical import. The live JSON importer is retired.
+    let seed = legacy_seed(&connection)?;
     connection.execute(
         "UPDATE episode_continuity_seeds SET import_required=1 WHERE seed_id=?1",
         [&seed],
     )?;
-    let roots: String = connection.query_row(
-        "SELECT roots_json FROM episode_continuity_seeds WHERE seed_id=?1",
-        [&seed],
-        |r| r.get(0),
-    )?;
-    let mut imported: serde_json::Value = serde_json::from_str(&roots)?;
-    let policy = imported["work_domain_checkpoint"]["policy_version"].clone();
-    imported["work_domain_checkpoint"] = serde_json::json!({
-        "policy_version": policy,
-        "result_table_observed": false,
-        "nonopen": null,
-        "record_digests": {},
-        "unavailable_refs": [],
-        "latest_results": {},
-        "completion_sources": {},
-        "turn_wait_keys": {},
-        "task_wait_keys": {},
-        "trigger_wait_keys": {},
-    });
-    let payload = serde_json::to_string(&imported)?;
-    let digest = holon_storage::episode_continuity::bytes_digest(payload.as_bytes());
     drop(connection);
-    let db = open_unbound(&dir)?;
-    strip_retired_work_tables(&db)?;
-    assert_eq!(pending_wait_grants(&db, &seed)?, ["fixed-unbound-wait"]);
-    assert!(db
-        .transaction(
-            |tx| crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(
-                tx,
-                &identity(),
-                time()
-            )
-        )
-        .is_err());
-    let key = WorkKey::new(WorkFamily::Wait, "fixed-unbound-wait");
-    let mut late = active_wait("late-unsealed-import-wait")?;
-    // A replacement for the same owner cancels the fixed Wait and invalidates
-    // its grant. Exercise an unrelated late registration instead.
-    late.work_item_id = Some("late-unsealed-import-work".into());
-    let late_key = WorkKey::new(WorkFamily::Wait, &late.id);
-    db.transaction(|tx| {
-        repositories::upsert_wait_condition_with_writes_tx(tx, &late)?;
-        assert!(publication(tx, &scope(), &key)?.is_none());
-        Ok(())
-    })?;
-    assert_eq!(pending_wait_grants(&db, &seed)?, ["fixed-unbound-wait"]);
-    for rollback in [true, false] {
-        let result = db.transaction(|tx| {
-            tx.execute(
-                "INSERT INTO episode_continuity_imports(seed_id,checkpoint_digest,roots_json,captured_at)
-                 VALUES(?1,?2,?3,?4)",
-                params![seed, digest, payload, time().to_rfc3339()],
-            )?;
-            assert!(crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(
-                tx, &identity(), time()
-            )?);
-            upsert_agent_identity_tx(tx, &identity())?;
-            let qualification = tx.query_row(
-                "SELECT w.identity_incarnation,w.work_pending_seed_id,b.identity_incarnation
-                 FROM wait_conditions w JOIN agent_episode_continuity b ON b.agent_id=w.agent_id
-                 WHERE w.wait_condition_id=?1",
-                [&key.id],
-                |r| Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,u64>(2)?)),
-            )?;
-            assert!(publication(tx, &scope(), &key)?.is_some(), "{qualification:?}");
-            assert!(publication(tx, &scope(), &late_key)?.is_none());
-            assert_eq!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM work_seed_captures WHERE seed_id=?1 AND capture_phase='first_import'),
-                        EXISTS(SELECT 1 FROM work_seed_members WHERE seed_id=?1 AND capture_phase='first_import')",
-                [&seed], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
-            )?, (true, false));
-            anyhow::ensure!(!rollback, "intentional binding rollback");
-            Ok(())
-        });
-        if rollback {
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "intentional binding rollback"
-            );
-            assert_eq!(pending_wait_grants(&db, &seed)?, ["fixed-unbound-wait"]);
-        } else {
-            result?;
-            assert!(pending_wait_grants(&db, &seed)?.is_empty());
-        }
-    }
+    let unsealed_db = open_legacy_dir(&unsealed_dir)?;
+    strip_retired_work_tables(&unsealed_db)?;
+    let unsealed_owner: (Option<i64>, Option<i64>) = unsealed_db.connection()?.query_row(
+        "SELECT identity_incarnation, work_publication_revision FROM wait_conditions WHERE wait_condition_id='fixed-legacy-wait'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(unsealed_owner, (None, None));
     Ok(())
 }
 
 #[test]
-fn v125_only_carries_forward_a_proven_v124_startup_cancellation() -> Result<()> {
+fn v125_only_carries_forward_a_proven_v124_startup_cancellation_for_bound_identity() -> Result<()> {
     for valid_anchor in [true, false] {
         let dir = unbound_at_v89(true)?;
         let mut connection = Connection::open(dir.path().join("runtime.sqlite"))?;
@@ -379,8 +245,8 @@ fn v125_only_carries_forward_a_proven_v124_startup_cancellation() -> Result<()> 
             apply_migration(&mut connection, migration)?;
         }
         holon_storage::migrations::backfill_wait_condition_payload_columns(&connection)?;
-        let seed = unbound_seed(&connection)?;
-        let key = WorkKey::new(WorkFamily::Wait, "fixed-unbound-wait");
+        let seed = legacy_seed(&connection)?;
+        let key = WorkKey::new(WorkFamily::Wait, "fixed-legacy-wait");
         let tx = connection.transaction()?;
         let before = stored_on(&tx, "agent-a", &key)?.context("missing v124 Wait")?;
         let captured_digest: String = tx.query_row(
@@ -415,25 +281,22 @@ fn v125_only_carries_forward_a_proven_v124_startup_cancellation() -> Result<()> 
         tx.commit()?;
         drop(connection);
 
-        let db = open_unbound(&dir)?;
-        let members = fixed_wait_members(&db, &seed)?;
-        assert!(members.iter().any(|(_, id)| id == &key.id));
-        let grants = pending_wait_grants(&db, &seed)?;
-        assert_eq!(grants.contains(&key.id), valid_anchor);
+        let db = open_legacy_dir(&dir)?;
         strip_retired_work_tables(&db)?;
         db.transaction(|tx| {
-            assert!(crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(
-                tx, &identity(), time()
-            )?);
-            upsert_agent_identity_tx(tx, &identity())?;
             assert_eq!(publication(tx, &scope(), &key)?.is_some(), valid_anchor);
             let mut selected = request();
             selected.capture.mandatory_roots.insert(key.clone());
             let loaded = prepare_work_domain_snapshot_tx(tx, &scope(), &selected);
             if valid_anchor {
-                let captured = loaded?.require_current()?.resident.capture(&selected.capture)?;
-                assert!(captured.records.iter().any(|row| matches!(&row.record,
-                    CanonicalWorkRecord::Wait(w) if w.id == key.id && w.status == WaitConditionStatus::Cancelled
+                let captured = loaded?
+                    .require_current()?
+                    .resident
+                    .capture(&selected.capture)?;
+                assert!(captured.records.iter().any(|row| matches!(
+                    &row.record,
+                    CanonicalWorkRecord::Wait(w)
+                        if w.id == key.id && w.status == WaitConditionStatus::Cancelled
                 )));
             } else {
                 assert!(matches!(
@@ -443,44 +306,7 @@ fn v125_only_carries_forward_a_proven_v124_startup_cancellation() -> Result<()> 
             }
             Ok(())
         })?;
-        assert_eq!(fixed_wait_members(&db, &seed)?, members);
     }
-    Ok(())
-}
-#[tokio::test]
-async fn startup_unbound_wait_fault_and_changed_seed_roll_back_canonical_and_grants() -> Result<()>
-{
-    let (dir, db, seed) = unbound()?;
-    let before = fixed_wait_members(&db, &seed)?;
-    let grants = pending_wait_grants(&db, &seed)?;
-    let scopes = db.startup_input_recovery_scopes(&["agent-a".into()])?;
-    for fault in [
-        TransitionFaultPoint::AfterCanonicalWrites,
-        TransitionFaultPoint::BeforeCommit,
-    ] {
-        assert!(cleanup(&db, dir.path(), &scopes, Some(fault))
-            .await
-            .is_err());
-        let wait = db
-            .wait_conditions()
-            .latest_for_agent("agent-a")?
-            .into_iter()
-            .find(|w| w.id == "fixed-unbound-wait")
-            .unwrap();
-        assert_eq!(wait.status, WaitConditionStatus::Active);
-        assert_eq!(fixed_wait_members(&db, &seed)?, before);
-        assert_eq!(pending_wait_grants(&db, &seed)?, grants);
-    }
-    let mut invalid = scopes.clone();
-    let StartupInputRecoveryScope::Unbound(seed) = &mut invalid[0] else {
-        unreachable!()
-    };
-    seed.boundary_id.push_str("-wrong");
-    assert!(cleanup(&db, dir.path(), &invalid, None).await.is_err());
-    assert_eq!(
-        db.wait_conditions().latest_for_agent("agent-a")?[0].status,
-        WaitConditionStatus::Active
-    );
     Ok(())
 }
 #[tokio::test]

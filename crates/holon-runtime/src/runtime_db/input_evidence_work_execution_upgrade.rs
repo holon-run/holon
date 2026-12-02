@@ -39,7 +39,7 @@ pub(in crate::runtime_db) fn normalize_tx(tx: &Transaction<'_>) -> Result<()> {
         ),
         (
             "input_evidence_eligibility",
-            "normalized_revision_marker=?2",
+            "fingerprint_json=json_set(fingerprint_json,'$.revision_marker',?2)",
             true,
         ),
         (

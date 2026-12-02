@@ -134,14 +134,14 @@ fn load_with_scope_facts(
     let revision = previous.as_ref().map_or(1, |coverage| coverage.revision);
     let fixed = manifests(tx, seed.as_deref())?;
     let mut heads = BTreeMap::new();
-    for manifest in fixed {
-        heads.extend(manifest.latest_results.into_iter().map(|(work, head)| {
+    for manifest in &fixed {
+        heads.extend(manifest.latest_results.iter().map(|(work, head)| {
             (
-                work,
-                head.map(|head| WorkCompletionRef {
-                    brief_id: head.brief_id,
-                    transcript_entry_id: head.transcript_entry_id,
-                    source_message_id: head.source_message_id,
+                work.clone(),
+                head.as_ref().map(|head| WorkCompletionRef {
+                    brief_id: head.brief_id.clone(),
+                    transcript_entry_id: head.transcript_entry_id.clone(),
+                    source_message_id: head.source_message_id.clone(),
                 }),
             )
         }));
@@ -260,7 +260,8 @@ fn load_with_scope_facts(
             .optional()?;
         let Some(length) = length else {
             ensure!(
-                !qualification::known_anywhere(tx, &key)?,
+                !qualification::known_anywhere(tx, &key)?
+                    && !qualification::manifests_contain(&fixed, &key),
                 "known Work body is unavailable, not absent"
             );
             observations.insert(key, WorkAvailability::Absent);

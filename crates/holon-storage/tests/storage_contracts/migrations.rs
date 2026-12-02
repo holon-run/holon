@@ -63,31 +63,33 @@ fn canonical_work_ownership_copies_bodyless_prunes_and_keeps_old_rows() -> Resul
     assert!(conn
         .execute("UPDATE work_items SET identity_incarnation=3", [])
         .is_err());
-    conn.execute(
-        "UPDATE work_items SET work_pending_seed_id='seed' WHERE work_item_id='existing'",
-        [],
-    )?;
-    conn.execute(
-        "UPDATE work_items SET payload_json=json_set(payload_json, '$.revision', 2)
-         WHERE work_item_id='existing'",
-        [],
-    )?;
-    assert!(conn.query_row(
-        "SELECT work_pending_seed_id IS NULL FROM work_items WHERE work_item_id='existing'",
-        [],
-        |r| r.get::<_, bool>(0),
-    )?);
     assert_eq!(
         conn.query_row(
-            "SELECT identity_incarnation FROM work_items WHERE work_item_id='existing'",
+            "SELECT identity_incarnation, work_publication_revision FROM work_items WHERE work_item_id='existing'",
             [],
-            |row| row.get::<_, Option<i64>>(0)
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
         )?,
-        None
+        (None, None)
     );
     assert!(conn
-        .execute("UPDATE work_items SET identity_incarnation=0", [])
+        .execute(
+            "UPDATE work_items SET identity_incarnation=0, work_publication_revision=1",
+            []
+        )
         .is_err());
+    assert!(conn
+        .execute(
+            "UPDATE work_items SET identity_incarnation=1, work_publication_revision=0",
+            []
+        )
+        .is_err());
+    assert_eq!(
+        conn.execute(
+            "UPDATE work_items SET identity_incarnation=1, work_publication_revision=1 WHERE work_item_id='existing'",
+            []
+        )?,
+        1
+    );
     Ok(())
 }
 

@@ -261,11 +261,14 @@ fn prove_empty_summary_domains(tx: &Transaction<'_>, scope: &InputEvidenceScope)
          (c.mode='legacy_adopted'
           AND EXISTS(SELECT 1 FROM episode_continuity_seeds s WHERE s.seed_id=c.seed_id
               AND s.agent_id=c.agent_id AND s.identity_incarnation=c.identity_incarnation
-              AND s.import_required=0)
-          AND EXISTS(SELECT 1 FROM work_seed_captures w WHERE w.seed_id=c.seed_id)
+              AND s.import_required=0
+              AND json_type(s.roots_json,'$.work_domain_checkpoint.record_digests')='object'
+              AND NOT EXISTS(SELECT 1 FROM json_each(s.roots_json,'$.work_domain_checkpoint.record_digests')))
+          AND NOT EXISTS(SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id=c.seed_id
+              AND (json_type(i.roots_json,'$.work_domain_checkpoint.record_digests') IS NOT 'object'
+                   OR EXISTS(SELECT 1 FROM json_each(i.roots_json,'$.work_domain_checkpoint.record_digests'))))
           AND EXISTS(SELECT 1 FROM task_domain_captures t WHERE t.seed_id=c.seed_id)
           AND EXISTS(SELECT 1 FROM input_evidence_captures i WHERE i.seed_id=c.seed_id)
-          AND NOT EXISTS(SELECT 1 FROM work_seed_members w WHERE w.seed_id=c.seed_id)
           AND NOT EXISTS(SELECT 1 FROM task_domain_eligibility t WHERE t.seed_id=c.seed_id)
           AND NOT EXISTS(SELECT 1 FROM input_evidence_eligibility i WHERE i.seed_id=c.seed_id)
           AND NOT EXISTS(SELECT 1 FROM episode_continuity_members e WHERE e.seed_id=c.seed_id))))",

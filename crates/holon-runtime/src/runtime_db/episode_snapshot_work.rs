@@ -411,30 +411,6 @@ pub(in crate::runtime_db) enum WorkCheckpointReadError {
     Missing { seed_id: String, phase: String },
 }
 
-#[cfg(all(test, holon_lib_test_shard = "b"))]
-pub(super) fn set_empty_upgrade_capture_for_test(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-    seed_id: &str,
-) -> Result<()> {
-    let mut roots = EpisodeContinuityRoots::default();
-    let (checkpoint, _) = capture(tx, agent_id, None, &roots, 0, true)?;
-    assert!(checkpoint.record_digests.is_empty());
-    roots.work_domain_checkpoint = Some(checkpoint);
-    assert_eq!(
-        tx.execute(
-            "UPDATE episode_continuity_seeds SET roots_json=?2 WHERE seed_id=?1 AND agent_id=?3",
-            params![seed_id, serde_json::to_string(&roots)?, agent_id],
-        )?,
-        1
-    );
-    tx.execute(
-        "INSERT INTO work_seed_captures(seed_id,capture_phase) VALUES (?1,'upgrade')",
-        [seed_id],
-    )?;
-    Ok(())
-}
-
 /// The caller already proved the exact immutable seed/binding. This helper
 /// reads only that original phase and never discovers a newer canonical head.
 pub(in crate::runtime_db) fn load(

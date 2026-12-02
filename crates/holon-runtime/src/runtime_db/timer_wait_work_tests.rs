@@ -251,7 +251,7 @@ fn scoped_timer_fire_refuses_unqualified_wait_instead_of_adopting_it() -> Result
     )?;
     assert_eq!(status, "active");
     let qualified: bool = f.db.connection()?.query_row(
-        "SELECT identity_incarnation IS NOT NULL OR work_pending_seed_id IS NOT NULL
+        "SELECT identity_incarnation IS NOT NULL
          FROM wait_conditions WHERE agent_id=?1 AND wait_condition_id=?2",
         rusqlite::params![f.scope.agent_id, wait.id],
         |row| row.get(0),

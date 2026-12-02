@@ -142,13 +142,13 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                     assert!(alias_on(tx, &other, &key)?.is_none());
                 }
             }
-            let fixed_marker: (String, String) = tx.query_row(
-                "SELECT json_extract(fingerprint_json,'$.revision_marker'),normalized_revision_marker
+            let fixed_marker: String = tx.query_row(
+                "SELECT json_extract(fingerprint_json,'$.revision_marker')
                  FROM input_evidence_eligibility WHERE record_id='fixed'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )?;
-            assert_eq!(fixed_marker, ("7:3:needs_repair".into(), "7:3:paused".into()));
+            assert_eq!(fixed_marker, "7:3:paused");
             for (id, incarnation) in [("wrong-bytes", 1), ("wrong-incarnation", 2)] {
                 let writer = InputEvidenceScope {
                     identity_incarnation: incarnation,
