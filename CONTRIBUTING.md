@@ -25,8 +25,15 @@ Web GUI development and validation require Node.js 24 LTS. The root `.nvmrc`
 selects the supported version.
 
 ```bash
-# Run the full local CI suite, including Web GUI tests and build
+# Run local CI, including Web GUI checks and all independent Rust crate tests
 make ci
+
+# Run just the independent Rust crate tests (all by default)
+make test-crates
+make test-crates CRATES='holon-inbox holon-http-api'
+
+# Filter only the independent crate step; all other local CI gates still run
+make ci CRATES=holon-inbox
 
 # Build main CLI
 make build
@@ -66,6 +73,17 @@ make fmt
 # Type-check without producing binaries
 make check
 ```
+
+`make test-crates` discovers independent crates from `crates/*/Cargo.toml` and
+runs their regular locked tests, including integration and doc tests where
+available. It runs `holon-runtime` through the two memory-bounded runtime-only
+shards and `decision-local-onnx` with default features. It does not enable
+ignored, live, or optional model-evaluation tests.
+
+`CRATES` takes exact, space-separated crate names. Repeated names run once;
+an empty value or unknown name fails before any independent crate test starts.
+Omit `CRATES` for the full crate list. GitHub CI's change-based selection is
+unchanged and does not limit the local crate list.
 
 ## Crate publishing
 

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Select CI's Rust packages from changed paths and Cargo's local dependencies."""
+"""Plan CI's Rust targets and run independent crate checks and tests."""
 
 import argparse
 import json
 import os
 import re
 import subprocess
+import sys
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 if __package__:
-    from .ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS
+    from .ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS, LIB_SHARDS
 else:
-    from ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS
+    from ci_test_shards import LIB_COMPILE_GROUPS, LIB_GROUPS, LIB_SHARDS
 
 ROOT = Path(__file__).resolve().parent.parent
 # Root Rust jobs check local-onnx through its feature and run the runtime
@@ -212,15 +213,65 @@ def plan(base):
             file.writelines(lines)
 
 
+def crate_command(mode, name, manifest):
+    args = ["cargo", mode, "--manifest-path", str(manifest.relative_to(ROOT)), "--locked"]
+    if name == "holon-domain":
+        args.extend(["--features", "error-sanitization"])
+    return args
+
+
 def run_crates(command):
     manifests = crate_manifests()
     selected = json.loads(os.environ.get("RUST_CRATE_SELECTION") or "null")
     names = sorted(set(manifests) - SKIP_STANDALONE) if selected is None else selected
     for name in names:
-        args = ["cargo", command, "--manifest-path", str(manifests[name].relative_to(ROOT)), "--locked"]
-        if name == "holon-domain":
-            args.extend(["--features", "error-sanitization"])
-        subprocess.run(args, check=True, cwd=ROOT)
+        subprocess.run(crate_command(command, name, manifests[name]), check=True, cwd=ROOT)
+
+
+def local_crate_names(manifests, crate_filter):
+    if crate_filter is None:
+        return sorted(manifests)
+    names = list(dict.fromkeys(crate_filter.split()))
+    if not names:
+        raise ValueError("CRATES is empty; omit it to test all independent crates")
+    unknown = [name for name in names if name not in manifests]
+    if unknown:
+        raise ValueError(f"unknown crate(s) in CRATES: {', '.join(unknown)}")
+    return names
+
+
+def run_local_crates(crate_filter):
+    manifests = crate_manifests()
+    try:
+        names = local_crate_names(manifests, crate_filter)
+    except ValueError as error:
+        sys.exit(f"error: {error}")
+    print(f"Independent Rust crates ({len(names)}): {' '.join(names)}", flush=True)
+    for name in names:
+        if name == "holon-runtime":
+            route = "runtime-only lib-a and lib-b"
+        elif name == "decision-local-onnx":
+            route = "cargo test, default features"
+        else:
+            route = "cargo test"
+        print(f"==> {name} ({route})", flush=True)
+        try:
+            if name == "holon-runtime":
+                env = {**os.environ, "CI_RUNTIME_TESTS_ONLY": "true", "CARGO_BUILD_JOBS": "2"}
+                env.pop("CI_RUNTIME_TEST_GROUPS", None)
+                for shard in LIB_SHARDS:
+                    print(f"    {shard}: compile groups {', '.join(LIB_COMPILE_GROUPS[shard])}", flush=True)
+                    subprocess.run(
+                        [sys.executable, "scripts/ci_test_shards.py", "run", shard],
+                        check=True, cwd=ROOT, env=env,
+                    )
+            else:
+                subprocess.run(crate_command("test", name, manifests[name]), check=True, cwd=ROOT)
+        except subprocess.CalledProcessError as error:
+            print(f"error: {name} ({route}): {error}", file=sys.stderr)
+            sys.exit(error.returncode if error.returncode > 0 else 128 - error.returncode)
+        except OSError as error:
+            sys.exit(f"error: {name} ({route}): {error}")
 
 
 def main():
@@ -230,11 +281,14 @@ def main():
     plan_parser.add_argument("base")
     run_parser = subcommands.add_parser("run")
     run_parser.add_argument("mode", choices=["check", "test"])
+    subcommands.add_parser("run-local", help="test all independent crates or filter with CRATES")
     args = parser.parse_args()
     if args.action == "plan":
         plan(args.base)
-    else:
+    elif args.action == "run":
         run_crates(args.mode)
+    else:
+        run_local_crates(os.environ.get("CRATES"))
 
 
 if __name__ == "__main__":

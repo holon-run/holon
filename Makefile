@@ -1,5 +1,5 @@
 
-.PHONY: help web web-ci api-sdk app-sdk app-sdk-test android-sdk-test android-sdk-integration-test conversation-sdk-ci macos-menu-test macos-menu-package transport-types transport-types-check transport-types-kotlin-check snapshots-check snapshots-refresh build all test test-shard test-resource-lint test-concurrent test-concurrent-repeat test-live test-live-openai test-live-anthropic test-live-codex test-live-xai test-live-images test-live-runtime validate-agent-templates docker-build docker-smoke docker-e2e docker-e2e-bootstrap docker-e2e-scheduler-required docker-e2e-scheduler-live-canary docker-e2e-validate docker-live-acceptance fmt fmt-check lint check ci run clean
+.PHONY: help web web-ci api-sdk app-sdk app-sdk-test android-sdk-test android-sdk-integration-test conversation-sdk-ci macos-menu-test macos-menu-package transport-types transport-types-check transport-types-kotlin-check snapshots-check snapshots-refresh build all test test-crates test-shard test-resource-lint test-concurrent test-concurrent-repeat test-live test-live-openai test-live-anthropic test-live-codex test-live-xai test-live-images test-live-runtime validate-agent-templates docker-build docker-smoke docker-e2e docker-e2e-bootstrap docker-e2e-scheduler-required docker-e2e-scheduler-live-canary docker-e2e-validate docker-live-acceptance fmt fmt-check lint check ci run clean
 
 PYTHON ?= python3
 
@@ -169,6 +169,9 @@ all: web app-sdk build ## Build everything: web GUI, App SDK, then Rust
 test: ## Run serial integration-test targets (concurrent-proven binaries excluded; see test-concurrent)
 	python3 scripts/ci_test_shards.py run serial
 
+test-crates: ## Run independent Rust crate tests (optional CRATES='crate-a crate-b')
+	$(PYTHON) scripts/ci_rust_selection.py run-local
+
 test-shard: ## Run one CI test shard (SHARD=lib-a|lib-b|control|cli|misc); lib shards use 2 test threads
 	python3 scripts/ci_test_shards.py run $(SHARD)
 
@@ -326,7 +329,7 @@ check: ## Quick local check (formatting + clippy + compile check)
 	RUSTFLAGS="-D warnings" cargo check --all-targets
 	RUSTFLAGS="-D warnings" CARGO_TARGET_DIR="$(abspath $(or $(CARGO_TARGET_DIR),target))" cargo check --locked --manifest-path crates/holon-runtime/Cargo.toml --all-targets
 
-ci: web-ci conversation-sdk-ci fmt-check lint build snapshots-check test-resource-lint test ## Run the local deterministic CI subset (platform, Docker, coverage, and live gates are separate)
+ci: web-ci conversation-sdk-ci fmt-check lint build snapshots-check test-resource-lint test-crates test ## Run local deterministic CI, including independent Rust crates (CRATES filters only test-crates)
 
 run:
 	cargo run -- serve

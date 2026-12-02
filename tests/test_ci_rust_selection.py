@@ -2,6 +2,8 @@
 
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -239,6 +241,100 @@ class RustSelectionTests(unittest.TestCase):
                 self.assertTrue(plan["root"])
                 self.assertIsNone(plan["crates"])
                 self.assertEqual(plan["runtime_test_groups"], list("abcde"))
+
+
+class CrateRunnerTests(unittest.TestCase):
+    def test_local_default_covers_all_manifests_and_ignores_ci_selection(self):
+        names = sorted(path.parent.name for path in selection.ROOT.glob("crates/*/Cargo.toml"))
+        with patch.dict(
+            os.environ, RUST_CRATE_SELECTION='["holon-inbox"]',
+            CI_RUNTIME_TEST_GROUPS='["a"]', CI_RUNTIME_TESTS_ONLY="false",
+        ), patch.object(selection.subprocess, "run") as cargo, redirect_stdout(io.StringIO()):
+            selection.run_local_crates(None)
+
+        calls = iter(cargo.call_args_list)
+        for name in names:
+            if name == "holon-runtime":
+                for shard in ("lib-a", "lib-b"):
+                    call = next(calls)
+                    self.assertEqual(call.args[0], [sys.executable, "scripts/ci_test_shards.py", "run", shard])
+                    self.assertEqual(call.kwargs["env"]["CI_RUNTIME_TESTS_ONLY"], "true")
+                    self.assertNotIn("CI_RUNTIME_TEST_GROUPS", call.kwargs["env"])
+                    self.assertEqual(call.kwargs["env"]["CARGO_BUILD_JOBS"], "2")
+                    self.assertTrue(call.kwargs["check"])
+                continue
+            expected = ["cargo", "test", "--manifest-path", f"crates/{name}/Cargo.toml", "--locked"]
+            if name == "holon-domain":
+                expected += ["--features", "error-sanitization"]
+            call = next(calls)
+            self.assertEqual(call.args[0], expected)
+            self.assertTrue(call.kwargs["check"])
+        self.assertIn("holon-runtime", names)
+        self.assertIn("decision-local-onnx", names)
+        self.assertIsNone(next(calls, None))
+
+    def test_new_manifest_is_picked_up_without_registration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "crates/new-crate/Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.touch()
+            with patch.object(selection, "ROOT", root), patch.object(
+                selection.subprocess, "run"
+            ) as cargo, redirect_stdout(io.StringIO()):
+                selection.run_local_crates(None)
+            cargo.assert_called_once_with(
+                ["cargo", "test", "--manifest-path", "crates/new-crate/Cargo.toml", "--locked"],
+                check=True, cwd=root,
+            )
+
+    def test_github_runner_retains_modes_selection_and_default_exceptions(self):
+        for mode, value, names in (
+            ("check", "", sorted(set(selection.crate_manifests()) - {"holon-runtime", "decision-local-onnx"})),
+            ("test", '["holon-inbox", "holon-domain"]', ["holon-inbox", "holon-domain"]),
+            ("test", "[]", []),
+        ):
+            with self.subTest(mode=mode, selection=value), patch.dict(
+                os.environ, RUST_CRATE_SELECTION=value
+            ), patch.object(selection.subprocess, "run") as cargo:
+                selection.run_crates(mode)
+                self.assertEqual(cargo.call_count, len(names))
+                for call, name in zip(cargo.call_args_list, names):
+                    expected = ["cargo", mode, "--manifest-path", f"crates/{name}/Cargo.toml", "--locked"]
+                    if name == "holon-domain":
+                        expected += ["--features", "error-sanitization"]
+                    self.assertEqual(call.args[0], expected)
+
+    def test_make_filter_and_failure_propagation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cargo = Path(directory, "cargo")
+            cargo.write_text('#!/bin/sh\nprintf "stub cargo: %s\\n" "$3"\nexit "${STUB_CARGO_STATUS:-0}"\n')
+            cargo.chmod(0o755)
+            cases = (
+                ("holon-inbox", ["holon-inbox"], 0, None),
+                ("holon-http-api holon-inbox holon-http-api", ["holon-http-api", "holon-inbox"], 0, None),
+                ("", [], 0, "CRATES is empty"),
+                ("   ", [], 0, "CRATES is empty"),
+                ("holon-inbox holon-http", [], 0, "unknown crate(s) in CRATES: holon-http"),
+                ("holon-inbox", ["holon-inbox"], 7, "holon-inbox (cargo test):"),
+            )
+            for value, names, status, error in cases:
+                with self.subTest(crates=value, status=status):
+                    result = run(
+                        ["make", "test-crates", f"CRATES={value}"], cwd=selection.ROOT,
+                        env={**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
+                             "STUB_CARGO_STATUS": str(status)},
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(
+                        [line for line in result.stdout.splitlines() if line.startswith("stub cargo:")],
+                        [f"stub cargo: crates/{name}/Cargo.toml" for name in names],
+                    )
+                    if error:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(error, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
