@@ -1725,17 +1725,30 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
     // from the legacy reviewed table because they no longer appear in the
     // listing.
     let reviewed_pairs = providers::OPENCODE_GO_TRANSLATION_OPT_IN;
+    // The Messages endpoint is the reviewed default protocol for OpenCode Go.
+    // A listing that uniquely confirms native Messages on the registered base
+    // is exact-endpoint evidence, so the shell there must not pin
+    // `supports_reasoning` / `image_input` to false nor pin an empty effort
+    // list: those fields stay unset and follow the trusted listing through
+    // discovery. Default and Responses keep the fully conservative translated
+    // shell; a listing that does not confirm native Messages leaves the model
+    // shell's conservative false in place, so no translated route gains a
+    // capability.
     for &(id, _preferred) in reviewed_pairs {
         for endpoint in ["default", "messages", "responses"] {
+            let native_messages = endpoint == "messages";
             definitions.push(BuiltInModelRouteDefinition {
                 legacy_provider: provider.clone(),
                 model_ref: ModelRef::new(provider.clone(), id),
                 endpoint: ProviderEndpointId::parse(endpoint).expect("valid Go endpoint"),
                 policy: BuiltInModelRoutePolicy {
-                    description: Some(
+                    description: Some(if native_messages {
+                        "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed."
+                            .into()
+                    } else {
                         "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed."
-                            .into(),
-                    ),
+                            .into()
+                    }),
                     context_window_tokens: Some(None),
                     auto_compact_token_limit: Some(None),
                     default_max_output_tokens: Some(None),
@@ -1747,15 +1760,15 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
                     default_verbosity: Some(None),
                     capabilities: ModelCapabilityOverride {
                         parallel_tool_calls: Some(false),
-                        image_input: Some(false),
+                        image_input: (!native_messages).then_some(false),
                         image_generation: Some(false),
-                        supports_reasoning: Some(false),
+                        supports_reasoning: (!native_messages).then_some(false),
                         interactive_exec: Some(false),
                         agent_turn: matches!(id, "hy4" | "hy4-flash")
                             .then_some(false),
                         ..ModelCapabilityOverride::default()
                     },
-                    reasoning_effort_options: Some(Vec::new()),
+                    reasoning_effort_options: (!native_messages).then(Vec::new),
                     cache_capabilities: Some(ModelRouteCacheCapabilities {
                         cache_control: Some(false),
                     }),

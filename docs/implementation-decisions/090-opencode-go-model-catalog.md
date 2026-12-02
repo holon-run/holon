@@ -17,6 +17,10 @@ keep membership without default callability. Translated text routes are
 reviewed `(model, endpoint)` opt-in pairs — not a membership table — with
 their own conservative limits, capability, and cache policy; new or renamed
 IDs do not inherit translation permission.
+On the `messages` endpoint the shell leaves `supports_reasoning`,
+`image_input`, and `reasoning_effort_options` unset so confirmed native
+listing facts state them (see the follow-up note in
+`opencode-go-full-discovery-membership.md`, #4794).
 
 Retired or renamed IDs are net-deleted from the built-in catalog and routes
 with no automatic aliasing or silent redirection. The legacy

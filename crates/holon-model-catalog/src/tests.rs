@@ -3857,11 +3857,15 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
             .expect("promoted route");
         assert_ne!(policy.capabilities.supports_reasoning, Some(false));
         assert_ne!(policy.capabilities.image_input, Some(false));
+        // The Go Messages route is the reviewed default protocol: its vision
+        // and reasoning bits stay unset so a listing that uniquely confirms
+        // native Messages on the registered base can state them.
         let go_policy = catalog
             .get_route(&ModelRouteRef::parse("opencode-go@messages/minimax-m3").unwrap())
-            .expect("promoted Go translated route");
-        assert_eq!(go_policy.capabilities.supports_reasoning, Some(false));
-        assert_eq!(go_policy.capabilities.image_input, Some(false));
+            .expect("promoted Go Messages route");
+        assert_eq!(go_policy.capabilities.supports_reasoning, None);
+        assert_eq!(go_policy.capabilities.image_input, None);
+        assert_eq!(go_policy.reasoning_effort_options, None);
     }
 
     // The compatibility endpoints keep their explicit limitations: TokenHub's

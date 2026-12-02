@@ -35,3 +35,14 @@ unset instead of writing an explicit null. An explicit null is a reviewed
 `context_window_tokens`, where discovery wins), which silently capped the
 listing-derived output limit on a model's native endpoint. Translated
 endpoints still resolve to no limit without discovery. #4754
+
+Follow-up: the `messages` translation shell no longer pins
+`supports_reasoning` / `image_input` to false or pins an empty
+`reasoning_effort_options` list; those route fields stay unset so a listing
+that uniquely confirms native Messages on the registered base states them
+through discovery. This is exact-endpoint evidence, not a capability grant:
+`default`/`responses` shells stay fully conservative, and a listing that does
+not confirm native Messages leaves the model shell's false in place, so no
+translated route gains a capability. Values still come from the valid listing
+alone — nothing is statically written true and no ID whitelist exists.
+#4794
