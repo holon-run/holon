@@ -16,6 +16,9 @@ use std::{
 
 use serde_json::{json, Value};
 
+#[path = "support/cli_config_home_isolation.rs"]
+mod config_home_isolation;
+
 fn holon_bin() -> PathBuf {
     std::env::var_os("CARGO_BIN_EXE_holon")
         .map(PathBuf::from)

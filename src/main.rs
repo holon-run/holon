@@ -14,7 +14,9 @@ use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use clap::ValueEnum;
 use holon::{
-    client::{normalize_control_base_url, LocalClient, LocalHttpError},
+    client::{
+        local_config::LocalConfigClient, normalize_control_base_url, LocalClient, LocalHttpError,
+    },
     config::{
         built_in_provider_default_config, config_schema, credential_store_path, default_holon_home,
         get_config_key, list_credential_profiles_at, load_credential_store_at,
@@ -8650,27 +8652,21 @@ fn print_config_applied_via(applied_via: ConfigAppliedVia) {
     eprintln!("applied_via={}", applied_via.as_str());
 }
 
-async fn local_runtime_config() -> Result<Option<(LocalClient, http::RuntimeConfigReadResponse)>> {
-    let config = AppConfig::load_for_config_inspection()?;
-    let client = LocalClient::new(config)?;
-    match client.runtime_config().await {
-        Ok(response) => Ok(Some((client, response))),
-        Err(error) if is_local_runtime_absent(&error) => Ok(None),
-        Err(error) => Err(error).context("local daemon runtime config API is unavailable"),
-    }
-}
-
-fn is_local_runtime_absent(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        if let Some(http_error) = cause.downcast_ref::<LocalHttpError>() {
-            return http_error.status_code == 404;
+async fn local_runtime_config(
+) -> Result<Option<(LocalConfigClient, http::RuntimeConfigReadResponse)>> {
+    let explicit_home = match std::env::var("HOLON_HOME") {
+        Ok(_) => true,
+        Err(std::env::VarError::NotPresent) => false,
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("HOLON_HOME is not UTF-8"),
+    };
+    let mut config = AppConfig::load_for_config_inspection()?;
+    if explicit_home {
+        if let Some(socket) = std::env::var_os("HOLON_SOCKET_PATH") {
+            config.socket_path = socket.into();
         }
-        let message = cause.to_string();
-        message.contains("Connection refused")
-            || message.contains("connection refused")
-            || message.contains("No such file or directory")
-            || message.contains("os error 2")
-    })
+    }
+    let explicit_http = std::env::var_os("HOLON_HTTP_ADDR");
+    LocalConfigClient::probe(config.into(), explicit_home, explicit_http.as_deref()).await
 }
 
 async fn config_get_command(key: String) -> Result<()> {
@@ -8796,7 +8792,7 @@ async fn config_schema_command() -> Result<()> {
 }
 
 async fn apply_runtime_config_update(
-    client: &LocalClient,
+    client: &LocalConfigClient,
     update: http::RuntimeConfigUpdateEntry,
 ) -> Result<http::RuntimeConfigUpdateResponse> {
     let key = update.key.clone();
@@ -8905,7 +8901,7 @@ async fn apply_onboarding_submission(
 }
 
 async fn apply_runtime_config_updates(
-    client: &LocalClient,
+    client: &LocalConfigClient,
     updates: Vec<http::RuntimeConfigUpdateEntry>,
 ) -> Result<http::RuntimeConfigUpdateResponse> {
     let response = client
