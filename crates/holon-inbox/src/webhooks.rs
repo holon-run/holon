@@ -192,8 +192,9 @@ impl InboxStore {
         Ok(binding)
     }
 
-    /// Resolve an inbound capability token to its active webhook binding.
-    /// Revoked or rotated tokens do not resolve.
+    /// Resolve an inbound capability token to its live webhook binding.
+    /// Degraded bindings remain retryable; revoked or rotated tokens do not
+    /// resolve.
     pub fn resolve_active_webhook_by_token(&self, token: &str) -> Result<Option<ResolvedWebhook>> {
         if token.is_empty() {
             return Ok(None);
@@ -214,7 +215,10 @@ impl InboxStore {
         match resolved {
             None => Ok(None),
             Some((binding, webhook_name)) => {
-                if binding.spec.status != BindingStatus::Active {
+                if !matches!(
+                    binding.spec.status,
+                    BindingStatus::Active | BindingStatus::Degraded
+                ) {
                     return Ok(None);
                 }
                 Ok(Some(ResolvedWebhook {

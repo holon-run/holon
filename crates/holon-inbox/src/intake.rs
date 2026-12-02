@@ -25,7 +25,10 @@ impl InboxStore {
         let config = self.config.clone();
         let mut tx = self.write()?;
         let binding = scoped_binding(&tx, scope)?;
-        if binding.spec.status != BindingStatus::Active {
+        if !matches!(
+            binding.spec.status,
+            BindingStatus::Active | BindingStatus::Degraded
+        ) {
             return Err(InboxError::BindingInactive(binding.spec.status));
         }
         let mut conflicting_key = None;
@@ -60,6 +63,13 @@ impl InboxStore {
 
         match result {
             Ok(receipts) => {
+                if binding.spec.status == BindingStatus::Degraded && !receipts.is_empty() {
+                    page.execute(
+                        "UPDATE inbox_bindings SET status='active',updated_at=?2
+                         WHERE binding_id=?1",
+                        params![scope.binding_id, stamp(now)],
+                    )?;
+                }
                 page.commit()?;
                 tx.commit()?;
                 Ok(receipts)

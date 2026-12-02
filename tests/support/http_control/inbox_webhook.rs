@@ -5,6 +5,7 @@ use holon::types::{
     AgentCapabilityFamily, AgentCapabilityPolicyRecord, AgentCapabilityPolicyRule,
     AgentPolicyEffect,
 };
+use holon_inbox::InboxConfig;
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -269,6 +270,113 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
 
     server.abort();
     Ok(())
+}
+
+async fn assert_unread_backpressure(
+    inbox_config: InboxConfig,
+    expected_error: &str,
+    payload: &'static [u8],
+) -> Result<()> {
+    let test_config = TestConfigBuilder::new()
+        .with_control_token(TOKEN)
+        .build_retained();
+    let (host, base, server) = spawn_server_with_config(test_config).await?;
+    host.mount_inbox_with_config(inbox_config).await?;
+    let client = Client::new();
+    let root = format!("{base}/api/control/agents/default/inbox/webhooks");
+    let ensured = expect_json(
+        client
+            .post(format!("{root}/ensure"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let token = ensured["webhook_url"]
+        .as_str()
+        .expect("webhook_url")
+        .rsplit('/')
+        .next()
+        .expect("webhook token")
+        .to_string();
+    let ingress = format!("{base}/api/inbox/webhooks/{token}");
+
+    let first = expect_json(
+        client.post(&ingress).body(payload).send().await?,
+        StatusCode::ACCEPTED,
+    )
+    .await?;
+    let entry_id = first["entry_id"].as_str().expect("entry_id").to_string();
+
+    for _ in 0..2 {
+        let body = expect_json(
+            client.post(&ingress).body(payload).send().await?,
+            StatusCode::TOO_MANY_REQUESTS,
+        )
+        .await?;
+        assert_eq!(body["code"], "inbox_backpressure");
+    }
+
+    let degraded = expect_json(
+        client.get(&root).bearer_auth(TOKEN).send().await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(degraded["items"][0]["status"], "degraded");
+    assert_eq!(degraded["items"][0]["last_error"], expected_error);
+
+    let ack = expect_json(
+        client
+            .post(format!("{base}/api/control/agents/default/inbox/ack"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"entry_ids": [entry_id]}))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(ack["acked_count"], 1);
+
+    expect_json(
+        client.post(&ingress).body(payload).send().await?,
+        StatusCode::ACCEPTED,
+    )
+    .await?;
+    let active = expect_json(
+        client.get(&root).bearer_auth(TOKEN).send().await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(active["items"][0]["status"], "active");
+
+    server.abort();
+    Ok(())
+}
+
+/// Unread-count and unread-byte limits both remain retryable after 429, and
+/// the first successful intake after acknowledgement restores `active`.
+pub async fn inbox_webhook_unread_backpressure_contract() -> Result<()> {
+    assert_unread_backpressure(
+        InboxConfig {
+            max_unread_count: 1,
+            max_unread_bytes: 64 * 1024,
+            ..InboxConfig::default()
+        },
+        "max_unread_count exceeded",
+        b"count",
+    )
+    .await?;
+    assert_unread_backpressure(
+        InboxConfig {
+            max_unread_count: 10,
+            max_unread_bytes: 1,
+            ..InboxConfig::default()
+        },
+        "max_unread_bytes exceeded",
+        b"x",
+    )
+    .await
 }
 
 /// Declared agent callers are narrowed to self and must hold the
