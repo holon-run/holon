@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
-    cli::{InboxCommands, InboxReadOptions},
+    cli::{InboxCommands, InboxReadOptions, InboxWebhookCommands, InboxWebhookPolicy},
     client::LocalClient,
     config::AppConfig,
     types::{
@@ -18,7 +18,8 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
     let explicit_agent = match &command {
         InboxCommands::Status { agent }
         | InboxCommands::Read { agent, .. }
-        | InboxCommands::Ack { agent, .. } => agent.as_deref(),
+        | InboxCommands::Ack { agent, .. }
+        | InboxCommands::Webhook { agent, .. } => agent.as_deref(),
     };
     let agent_id = match explicit_agent.or(caller.as_deref()) {
         Some(agent) => agent.to_owned(),
@@ -82,8 +83,70 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                 .post_control_json(&format!("{}/ack", url.path()), &body)
                 .await?
         }
+        InboxCommands::Webhook { command, .. } => match command {
+            InboxWebhookCommands::Url {
+                name,
+                policy,
+                quiet_window_ms,
+                max_hold_ms,
+            } => {
+                validate_webhook_name(name.as_str())?;
+                let mut body = json!({ "name": name });
+                if let Some(policy) = policy {
+                    body["policy"] = match policy {
+                        InboxWebhookPolicy::Coalesced => json!("coalesced"),
+                        InboxWebhookPolicy::Quiet => json!("quiet"),
+                    };
+                }
+                if let Some(quiet_window_ms) = quiet_window_ms {
+                    body["quiet_window_ms"] = json!(quiet_window_ms);
+                }
+                if let Some(max_hold_ms) = max_hold_ms {
+                    body["max_hold_ms"] = json!(max_hold_ms);
+                }
+                client
+                    .post_control_json(&format!("{}/webhooks/ensure", url.path()), &body)
+                    .await?
+            }
+            InboxWebhookCommands::List => {
+                client
+                    .get_control_json(&format!("{}/webhooks", url.path()))
+                    .await?
+            }
+            InboxWebhookCommands::Rotate { name } => {
+                validate_webhook_name(name.as_str())?;
+                client
+                    .post_control_json(
+                        &format!("{}/webhooks/rotate", url.path()),
+                        &json!({ "name": name }),
+                    )
+                    .await?
+            }
+            InboxWebhookCommands::Revoke { name } => {
+                validate_webhook_name(name.as_str())?;
+                client
+                    .post_control_json(
+                        &format!("{}/webhooks/revoke", url.path()),
+                        &json!({ "name": name }),
+                    )
+                    .await?
+            }
+        },
     };
     super::print_json(&response)
+}
+
+fn validate_webhook_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 128 {
+        bail!("webhook name must be 1-128 characters");
+    }
+    if name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("webhook name must not contain whitespace or control characters");
+    }
+    if matches!(name, "." | "..") {
+        bail!("invalid webhook name");
+    }
+    Ok(())
 }
 
 fn caller_agent_id() -> Result<Option<String>> {
