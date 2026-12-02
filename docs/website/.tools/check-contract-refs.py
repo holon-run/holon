@@ -119,7 +119,7 @@ def heading_slug(text: str) -> str:
     text = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", text)
     text = text.strip().lower()
     text = re.sub(r"[^\w\s-]", "", text, flags=re.UNICODE)
-    return re.sub(r"\s+", "-", text)
+    return re.sub(r"\s", "-", text)
 
 
 def anchors_for(path: Path) -> set[str]:
