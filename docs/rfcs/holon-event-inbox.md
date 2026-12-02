@@ -37,10 +37,12 @@ The Event Inbox core is intentionally **source-agnostic**:
    untouched so live external `AgentInbox` deployments coexist with zero
    compatibility risk during rollout and eventual cutover.
 2. **Tier 2 — Structured Standing Subscriptions (MCP Events `SEP-3415`)**:
-   External MCP Event servers (`io.modelcontextprotocol/events`) supply typed
-   `poll`, `stream`, or signed `webhook` occurrences into the same host-owned
-   receipt, checkpoint, wake-gate, `WaitFor` claim, and local ACK machinery—
-   without embedding vendor schemas or a separate Node daemon into Holon core.
+   External MCP Event servers (`io.modelcontextprotocol/events`, specified in
+   [MCP Event Plugin Contract and UXC Embedded Host](./mcp-event-plugin-contract.md))
+   supply typed `poll`, `stream`, or signed `webhook` occurrences via embedded
+   `uxc::mcp` into the same host-owned receipt, checkpoint, wake-gate, `WaitFor`
+   claim, and local ACK machinery—without embedding vendor schemas or a separate
+   Node daemon into Holon core.
 
 The Event Inbox is neither a second turn scheduler nor an operator instruction
 channel, and it is distinct from [Operator Inbox Notifications](./operator-inbox-notifications.md)
