@@ -2133,6 +2133,92 @@
     "aliases": []
   },
   {
+    "path": "inbox.webhook",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook.revoke",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "name",
+        "short": null,
+        "default_value": "default",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook.rotate",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "name",
+        "short": null,
+        "default_value": "default",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.webhook.url",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "max-hold-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "name",
+        "short": null,
+        "default_value": "default",
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "policy",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "coalesced",
+          "quiet"
+        ],
+        "required": false
+      },
+      {
+        "long": "quiet-window-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "memory-index",
     "positionals": [],
     "flags": [],
