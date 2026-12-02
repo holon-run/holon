@@ -85,6 +85,21 @@ class ContractReferenceCheckerTests(unittest.TestCase):
         )
         self.assertEqual(self.diagnostics(), [])
 
+    def test_heading_slug_preserves_each_space_around_removed_punctuation(self):
+        self.assertEqual(
+            CHECKER.heading_slug("Aggregation & Wake-Gating Responsibility Split"),
+            "aggregation--wake-gating-responsibility-split",
+        )
+        self.write(
+            "docs/rfcs/target.md",
+            "## Aggregation & Wake-Gating Responsibility Split\n",
+        )
+        self.write(
+            "docs/rfcs/source.md",
+            "[split](./target.md#aggregation--wake-gating-responsibility-split)\n",
+        )
+        self.assertEqual(self.diagnostics(), [])
+
     def test_missing_path_and_anchor_report_exact_lines(self):
         source = self.write(
             "docs/website/spec/source.md",
