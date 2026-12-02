@@ -20,6 +20,7 @@ mod child_task_producer;
 mod child_task_summaries_read_tests;
 mod cold_scheduling;
 mod event_read;
+mod inbox_wake;
 pub use agent_list_read::{OwnedAgentListEntry, OwnedAgentListRead, OwnedAgentTreeRead};
 pub use event_read::OwnedEventPageRead;
 mod command_task_producer;
@@ -477,6 +478,9 @@ pub(crate) struct HostInner {
     registry: RuntimeRegistry,
     runtime_db: RuntimeDb,
     inbox: Arc<AsyncMutex<Option<holon_inbox::InboxStore>>>,
+    pub(crate) inbox_wake_notify: Arc<Notify>,
+    pub(crate) inbox_wake_token: CancellationToken,
+    pub(crate) inbox_wake_handle: Mutex<Option<JoinHandle<()>>>,
     session_activity: Arc<crate::authentication::activity::SessionActivity>,
     session_activity_token: CancellationToken,
     session_activity_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1452,6 +1456,9 @@ impl RuntimeHost {
                 registry,
                 runtime_db,
                 inbox: Arc::default(),
+                inbox_wake_notify: Arc::new(Notify::new()),
+                inbox_wake_token: CancellationToken::new(),
+                inbox_wake_handle: Mutex::new(None),
                 session_activity: Arc::new(Default::default()),
                 session_activity_token: CancellationToken::new(),
                 session_activity_handle: Mutex::new(None),
@@ -1551,11 +1558,23 @@ impl RuntimeHost {
 
     /// Run one ledger operation off the async executor. The async guard also
     /// bounds the number of blocking jobs queued for this connection.
+    /// Mounts the ledger lazily so runtimes built without an explicit
+    /// `mount_inbox` still serve inbox operations from the default path.
     pub async fn with_inbox<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut holon_inbox::InboxStore) -> holon_inbox::Result<T> + Send + 'static,
     ) -> Result<T> {
         let mut inbox = Arc::clone(&self.inner.inbox).lock_owned().await;
+        if inbox.is_none() {
+            let path = self.config().runtime_db_path().with_file_name("inbox.db");
+            let store = spawn_blocking(move || {
+                holon_inbox::InboxStore::open(path, Default::default())
+                    .context("failed to open the inbox ledger")
+            })
+            .await
+            .context("inbox ledger worker failed")??;
+            *inbox = Some(store);
+        }
         spawn_blocking(move || {
             let store = inbox.as_mut().context("inbox ledger is not mounted")?;
             Ok(operation(store)?)
@@ -3541,6 +3560,7 @@ impl RuntimeHost {
         }
         self.shutdown_daemon_memory_indexer().await;
         self.shutdown_daemon_deletion_coordinator().await;
+        self.shutdown_inbox_wake_bridge().await;
         let mut external_error = None;
         let mut retired_temporary = Vec::new();
         for (agent_id, runtime, abort, phase) in &temporary {

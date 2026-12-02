@@ -1803,6 +1803,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
     host.spawn_daemon_runtime_db_retention();
     host.spawn_daemon_session_activity();
     host.spawn_daemon_deletion_coordinator();
+    host.spawn_inbox_wake_bridge();
     spawn_stale_agent_template_remote_source_sync(&config, &host);
     #[cfg(not(unix))]
     let _ = unix_server;

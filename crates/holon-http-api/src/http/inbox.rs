@@ -1,22 +1,29 @@
 use super::{
     agent_access_error, authentication_error_response, authorize_control, bad_request,
-    control::declared_control_caller, error_response, http_error, not_found, ApiJson, AppState,
-    HttpErrorEnvelope, PublicAgentError,
+    control::{authorize_external_trigger_caller, declared_control_caller},
+    error_response, forbidden, http_error, not_found, ApiJson, AppState, HttpErrorEnvelope,
+    PublicAgentError,
 };
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{rejection::QueryRejection, FromRequest, Path, Query, State},
     http::{header, HeaderMap, Request, StatusCode},
     Json,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
-use holon_domain::{ids::validate_agent_id_format, AgentRegistryStatus};
+use holon_domain::{
+    ids::{capability_id, validate_agent_id_format},
+    AgentRegistryStatus,
+};
 pub use holon_inbox::{AgentStatus as InboxAgentStatus, ReadPage as InboxReadPage};
-use holon_inbox::{EntryDetail, InboxEntry, InboxError, ReadQuery};
+use holon_inbox::{
+    BindingScope, EntryDetail, InboxEntry, InboxError, IncomingEvent, IncomingPayload, ReadQuery,
+    Receipt, WakeClass,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 type HttpResult<T> = Result<T, (StatusCode, Json<Value>)>;
@@ -287,4 +294,487 @@ pub(super) async fn ack(
         .await
         .map(Json)
         .map_err(ledger_error)
+}
+
+// ── Dedicated inbox webhook ingress (B3) ───────────────────────────────────
+
+const WEBHOOK_DEFAULT_NAME: &str = "default";
+
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// First nonempty value in priority order.
+fn first_header<'a>(headers: &'a HeaderMap, names: &[&'a str]) -> Option<&'a str> {
+    names.iter().find_map(|name| header_value(headers, name))
+}
+
+fn webhook_ingress_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
+    match error.downcast_ref::<InboxError>() {
+        Some(InboxError::Backpressure(backpressure)) => match backpressure {
+            holon_inbox::Backpressure::PayloadBytes => http_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                HttpErrorEnvelope::new("payload_too_large", "inbox payload limit exceeded"),
+            ),
+            holon_inbox::Backpressure::UnreadCount | holon_inbox::Backpressure::UnreadBytes => {
+                http_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    HttpErrorEnvelope::new("inbox_backpressure", "inbox unread limits exceeded"),
+                )
+            }
+        },
+        Some(InboxError::Invalid(reason)) => bad_request(*reason),
+        _ => error_response(error),
+    }
+}
+
+/// Public capability-token webhook ingress. Resolves the token in the inbox
+/// ledger, validates the target agent with read-only registry state (the
+/// inbound thread never cold-activates a runtime nor takes the runtime DB
+/// write lock), then commits the event and pokes the wake bridge.
+pub(super) async fn webhook_ingress(
+    Path(token): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let resolved = state
+        .host
+        .with_inbox(move |store| store.resolve_active_webhook_by_token(&token))
+        .await
+        .map_err(error_response)?
+        .ok_or_else(|| forbidden("invalid webhook token"))?;
+    let webhook_name = resolved.webhook_name.clone();
+    let binding = resolved.binding.spec.clone();
+    let owner = binding.owner_agent_id.clone();
+    // Read-only identity check: no runtime activation, no write lock.
+    let status = state
+        .host
+        .agent_identity_record(&owner)
+        .map_err(error_response)?
+        .map(|record| record.status);
+    match status {
+        Some(AgentRegistryStatus::Active) => {}
+        Some(AgentRegistryStatus::Deleting) => {
+            return Err(agent_access_error(PublicAgentError::Deleting {
+                agent_id: owner,
+            }))
+        }
+        Some(AgentRegistryStatus::Deleted) => {
+            return Err(agent_access_error(PublicAgentError::Deleted {
+                agent_id: owner,
+            }))
+        }
+        None => return Err(forbidden("invalid webhook token")),
+    }
+
+    let external_event_id = first_header(
+        &headers,
+        &[
+            "idempotency-key",
+            "webhook-id",
+            "x-github-delivery",
+            "x-request-id",
+        ],
+    )
+    .map(str::to_string);
+    let event_name = first_header(&headers, &["x-holon-event", "x-github-event"])
+        .unwrap_or("webhook")
+        .to_string();
+    let group_key = header_value(&headers, "x-holon-group-key").map(str::to_string);
+    let subject = header_value(&headers, "x-holon-subject").map(str::to_string);
+    let wake_class = match header_value(&headers, "x-holon-wake-class") {
+        None => {
+            if binding.quiet_window_ms > 0 {
+                WakeClass::Windowed
+            } else {
+                WakeClass::Immediate
+            }
+        }
+        Some("immediate") => WakeClass::Immediate,
+        Some("windowed") => WakeClass::Windowed,
+        Some("record_only") => WakeClass::RecordOnly,
+        Some(_) => {
+            return Err(bad_request(
+                "x-holon-wake-class must be immediate, windowed, or record_only",
+            ))
+        }
+    };
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string);
+    let payload = if body.is_empty() {
+        None
+    } else {
+        Some((
+            content_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            body,
+        ))
+    };
+    let summary = format!(
+        "webhook {webhook_name} event {}",
+        external_event_id.as_deref().unwrap_or("(no id)")
+    );
+    let provenance = json!({
+        "source": "webhook",
+        "webhook_name": webhook_name,
+        "binding_generation": resolved.binding.generation,
+    });
+    let scope_owner = owner;
+    let scope_binding_id = binding.binding_id.clone();
+    let scope_generation = resolved.binding.generation;
+    let receipt = state
+        .host
+        .with_inbox(move |store| {
+            let event = IncomingEvent {
+                external_event_id: external_event_id.as_deref(),
+                source: "webhook",
+                event_name: event_name.as_str(),
+                subject: subject.as_deref(),
+                group_key: group_key.as_deref(),
+                wake_class,
+                summary: summary.as_str(),
+                provenance: &provenance,
+                occurred_at: Utc::now(),
+                payload: payload.as_ref().map(|payload| IncomingPayload {
+                    content_type: payload.0.as_str(),
+                    bytes: payload.1.as_ref(),
+                }),
+            };
+            store.ingest(
+                BindingScope {
+                    owner_agent_id: scope_owner.as_str(),
+                    binding_id: scope_binding_id.as_str(),
+                    generation: scope_generation,
+                },
+                event,
+                Utc::now(),
+            )
+        })
+        .await
+        .map_err(webhook_ingress_error)?;
+    // One merged bridge wake follows; the response itself stays commit-only.
+    state.host.notify_inbox_wake();
+    let (disposition, entry_id, position) = match &receipt {
+        Receipt::Inserted(entry) => ("inserted", entry.entry_id.clone(), entry.position),
+        Receipt::Duplicate(entry) => ("duplicate", entry.entry_id.clone(), entry.position),
+        Receipt::CoalescedPing(entry) => ("coalesced_ping", entry.entry_id.clone(), entry.position),
+    };
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "binding_id": binding.binding_id,
+            "disposition": disposition,
+            "entry_id": entry_id,
+            "position": position,
+        })),
+    ))
+}
+
+// ── Inbox webhook control-plane endpoints (B3) ─────────────────────────────
+
+async fn authorize_webhook_control(
+    headers: &HeaderMap,
+    state: &AppState,
+    target: &str,
+) -> HttpResult<()> {
+    authorize(headers, state, target)?;
+    authorize_external_trigger_caller(headers, state, target).await
+}
+
+fn webhook_url(callback_base_url: &str, token: &str) -> String {
+    format!("{callback_base_url}/api/inbox/webhooks/{token}")
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InboxWebhookListResponse {
+    ok: bool,
+    agent_id: String,
+    items: Vec<InboxWebhookMetadata>,
+    callback_base_url_is_loopback: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InboxWebhookMetadata {
+    binding_id: String,
+    webhook_name: String,
+    status: holon_inbox::BindingStatus,
+    generation: u64,
+    notify_policy: holon_inbox::NotifyPolicy,
+    quiet_window_ms: u64,
+    max_hold_ms: u64,
+    token_fingerprint: String,
+    gap_detected: bool,
+    last_error: Option<String>,
+    callback_base_url_is_loopback: bool,
+}
+
+pub(super) async fn webhooks_list(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+) -> HttpResult<Json<InboxWebhookListResponse>> {
+    authorize_webhook_control(&headers, &state, &agent_id).await?;
+    let items = state
+        .host
+        .with_inbox({
+            let agent_id = agent_id.clone();
+            move |store| store.list_webhook_bindings(&agent_id)
+        })
+        .await
+        .map_err(ledger_error)?;
+    let callback_base_url_is_loopback =
+        crate::callbacks::callback_base_url_is_loopback(&state.host.config().callback_base_url);
+    Ok(Json(InboxWebhookListResponse {
+        ok: true,
+        agent_id,
+        items: items
+            .into_iter()
+            .map(|summary| InboxWebhookMetadata {
+                binding_id: summary.binding_id,
+                webhook_name: summary.webhook_name,
+                status: summary.status,
+                generation: summary.generation,
+                notify_policy: summary.notify_policy,
+                quiet_window_ms: summary.quiet_window_ms,
+                max_hold_ms: summary.max_hold_ms,
+                token_fingerprint: summary.token_fingerprint,
+                gap_detected: summary.gap_detected,
+                last_error: summary.last_error,
+                callback_base_url_is_loopback,
+            })
+            .collect(),
+        callback_base_url_is_loopback,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct InboxWebhookEnsureRequest {
+    name: Option<String>,
+    policy: Option<holon_inbox::NotifyPolicy>,
+    quiet_window_ms: Option<u64>,
+    max_hold_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InboxWebhookEnsureResponse {
+    ok: bool,
+    agent_id: String,
+    binding_id: String,
+    webhook_name: String,
+    webhook_url: String,
+    status: holon_inbox::BindingStatus,
+    generation: u64,
+    token_fingerprint: String,
+    rotated: bool,
+}
+
+fn fingerprint(token: &str) -> String {
+    token
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+pub(super) async fn webhooks_ensure(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    request: Request<Body>,
+) -> HttpResult<(
+    [(header::HeaderName, &'static str); 1],
+    Json<InboxWebhookEnsureResponse>,
+)> {
+    authorize_webhook_control(request.headers(), &state, &agent_id).await?;
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .map_err(|_| bad_request("inbox webhook request body could not be read"))?;
+    let request = if body.is_empty() {
+        InboxWebhookEnsureRequest::default()
+    } else {
+        let ApiJson(request) = ApiJson::<InboxWebhookEnsureRequest>::from_request(
+            Request::from_parts(parts, Body::from(body)),
+            &state,
+        )
+        .await?;
+        request
+    };
+    let name = request.name.unwrap_or_else(|| WEBHOOK_DEFAULT_NAME.into());
+    let options = holon_inbox::WebhookOptions {
+        notify_policy: request
+            .policy
+            .unwrap_or(holon_inbox::NotifyPolicy::Coalesced),
+        quiet_window_ms: request.quiet_window_ms.unwrap_or(0),
+        max_hold_ms: request.max_hold_ms.unwrap_or(0),
+    };
+    let ensure_agent_id = agent_id.clone();
+    let outcome = state
+        .host
+        .with_inbox(move |store| {
+            store.ensure_webhook_binding(
+                &ensure_agent_id,
+                &name,
+                options,
+                || capability_id("iwh"),
+                Utc::now(),
+            )
+        })
+        .await
+        .map_err(ledger_error)?;
+    let callback_base_url = state.host.config().callback_base_url.clone();
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(InboxWebhookEnsureResponse {
+            ok: true,
+            agent_id,
+            binding_id: outcome.binding.spec.binding_id,
+            webhook_name: outcome.webhook_name,
+            webhook_url: webhook_url(&callback_base_url, &outcome.token),
+            status: outcome.binding.spec.status,
+            generation: outcome.binding.generation,
+            token_fingerprint: fingerprint(&outcome.token),
+            rotated: outcome.rotated,
+        }),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct InboxWebhookRotateRequest {
+    name: Option<String>,
+}
+
+pub(super) async fn webhooks_rotate(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    request: Request<Body>,
+) -> HttpResult<(
+    [(header::HeaderName, &'static str); 1],
+    Json<InboxWebhookEnsureResponse>,
+)> {
+    authorize_webhook_control(request.headers(), &state, &agent_id).await?;
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .map_err(|_| bad_request("inbox webhook request body could not be read"))?;
+    let request = if body.is_empty() {
+        InboxWebhookRotateRequest::default()
+    } else {
+        let ApiJson(request) = ApiJson::<InboxWebhookRotateRequest>::from_request(
+            Request::from_parts(parts, Body::from(body)),
+            &state,
+        )
+        .await?;
+        request
+    };
+    let name = request.name.unwrap_or_else(|| WEBHOOK_DEFAULT_NAME.into());
+    let new_token = capability_id("iwh");
+    let rotate_agent_id = agent_id.clone();
+    let not_found_name = name.clone();
+    let outcome = state
+        .host
+        .with_inbox(move |store| {
+            store.rotate_webhook_binding(&rotate_agent_id, &name, &new_token, Utc::now())
+        })
+        .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return match error.downcast_ref::<InboxError>() {
+                Some(InboxError::BindingNotFound) => Err(not_found(format!(
+                    "inbox webhook {not_found_name} not found"
+                ))),
+                _ => Err(ledger_error(error)),
+            }
+        }
+    };
+    let callback_base_url = state.host.config().callback_base_url.clone();
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(InboxWebhookEnsureResponse {
+            ok: true,
+            agent_id,
+            binding_id: outcome.binding.spec.binding_id,
+            webhook_name: outcome.webhook_name,
+            webhook_url: webhook_url(&callback_base_url, &outcome.token),
+            status: outcome.binding.spec.status,
+            generation: outcome.binding.generation,
+            token_fingerprint: fingerprint(&outcome.token),
+            rotated: true,
+        }),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct InboxWebhookRevokeRequest {
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InboxWebhookRevokeResponse {
+    ok: bool,
+    agent_id: String,
+    binding_id: String,
+    webhook_name: String,
+    status: holon_inbox::BindingStatus,
+    generation: u64,
+}
+
+pub(super) async fn webhooks_revoke(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    request: Request<Body>,
+) -> HttpResult<Json<InboxWebhookRevokeResponse>> {
+    authorize_webhook_control(request.headers(), &state, &agent_id).await?;
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .map_err(|_| bad_request("inbox webhook request body could not be read"))?;
+    let request = if body.is_empty() {
+        InboxWebhookRevokeRequest::default()
+    } else {
+        let ApiJson(request) = ApiJson::<InboxWebhookRevokeRequest>::from_request(
+            Request::from_parts(parts, Body::from(body)),
+            &state,
+        )
+        .await?;
+        request
+    };
+    let name = request.name.unwrap_or_else(|| WEBHOOK_DEFAULT_NAME.into());
+    let revoke_agent_id = agent_id.clone();
+    let not_found_name = name.clone();
+    let revoked = state
+        .host
+        .with_inbox(move |store| store.revoke_webhook_binding(&revoke_agent_id, &name, Utc::now()))
+        .await;
+    let binding = match revoked {
+        Ok(binding) => binding,
+        Err(error) => {
+            return match error.downcast_ref::<InboxError>() {
+                Some(InboxError::BindingNotFound) => Err(not_found(format!(
+                    "inbox webhook {not_found_name} not found"
+                ))),
+                _ => Err(ledger_error(error)),
+            }
+        }
+    };
+    Ok(Json(InboxWebhookRevokeResponse {
+        ok: true,
+        agent_id,
+        binding_id: binding.spec.binding_id,
+        webhook_name: not_found_name.clone(),
+        status: binding.spec.status,
+        generation: binding.generation,
+    }))
 }

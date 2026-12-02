@@ -700,6 +700,22 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/control/agents/{agent_id}/inbox/ack", post(inbox::ack))
         .route(
+            "/control/agents/{agent_id}/inbox/webhooks",
+            get(inbox::webhooks_list),
+        )
+        .route(
+            "/control/agents/{agent_id}/inbox/webhooks/ensure",
+            post(inbox::webhooks_ensure),
+        )
+        .route(
+            "/control/agents/{agent_id}/inbox/webhooks/rotate",
+            post(inbox::webhooks_rotate),
+        )
+        .route(
+            "/control/agents/{agent_id}/inbox/webhooks/revoke",
+            post(inbox::webhooks_revoke),
+        )
+        .route(
             "/control/agents/{agent_id}/external-triggers",
             get(control::list_external_triggers),
         )
@@ -886,6 +902,10 @@ pub fn router(state: AppState) -> Router {
             "/callbacks/wake/{callback_token}",
             post(ingress::callback_ingress_wake)
                 .layer(DefaultBodyLimit::max(CALLBACK_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/inbox/webhooks/{webhook_token}",
+            post(inbox::webhook_ingress).layer(DefaultBodyLimit::max(CALLBACK_BODY_LIMIT_BYTES)),
         )
         .route(
             "/webhooks/generic/{agent_id}",
@@ -1546,7 +1566,8 @@ async fn session_auth_middleware(
             | "/auth/pairing/redeem/native"
             | "/login"
     ) || api_path.starts_with("/callbacks/")
-        || api_path.starts_with("/webhooks/");
+        || api_path.starts_with("/webhooks/")
+        || api_path.starts_with("/inbox/webhooks/");
 
     if !state.uses_trusted_local_admission()
         && state.host.config().auth.mode == crate::authentication::AuthenticationMode::Oidc

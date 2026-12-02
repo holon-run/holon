@@ -2444,7 +2444,7 @@ pub(super) fn declared_control_caller(
     Ok(Some(caller))
 }
 
-async fn authorize_external_trigger_caller(
+pub(super) async fn authorize_external_trigger_caller(
     headers: &HeaderMap,
     state: &AppState,
     target_agent_id: &str,
