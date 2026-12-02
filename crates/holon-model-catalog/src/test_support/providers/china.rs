@@ -831,6 +831,10 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
             endpoint: Some(ProviderEndpointId::default_endpoint()),
         },
         catalog_model("zai", "glm-5.3", "GLM-5.3", 1_000_000, 131_072, true, false),
+        // GLM-5.4 (Z.ai + Zhipu official pages, 2026-11-23 release):
+        // 1M context / 128K output, multimodal (image/video) input, effort low/high/max.
+        // Inserted after GLM-5.3 to preserve the existing provider preferred route.
+        catalog_model("zai", "glm-5.4", "GLM-5.4", 1_000_000, 131_072, true, true),
         catalog_model(
             "zai",
             "glm-5.3-flash",
@@ -951,6 +955,11 @@ pub(super) fn late_entries() -> Vec<BuiltInModelMetadata> {
     entries.extend([
         catalog_model(
             "bigmodel", "glm-5.3", "GLM-5.3", 1_000_000, 131_072, true, false,
+        ),
+        // Same GLM-5.4 official contract as the Z.ai entry above; the
+        // domestic BigModel page certifies the identical limits and vision input.
+        catalog_model(
+            "bigmodel", "glm-5.4", "GLM-5.4", 1_000_000, 131_072, true, true,
         ),
         catalog_model(
             "bigmodel",

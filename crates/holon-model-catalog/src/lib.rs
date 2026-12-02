@@ -1659,7 +1659,9 @@ fn borrowed_reasoning_effort_options(
         }
         ("zai" | "bigmodel", "glm-5.2") => &["high", "max"][..],
         ("dashscope", "qwen3.8-flash") => &["low", "medium", "xhigh"][..],
-        ("zai" | "bigmodel", "glm-5.3" | "glm-5.3-flash") => &["low", "high", "max"][..],
+        ("zai" | "bigmodel", "glm-5.4" | "glm-5.3" | "glm-5.3-flash") => {
+            &["low", "high", "max"][..]
+        }
         ("moonshot", "kimi-k3") => &["low", "high", "max"][..],
         ("xiaomi", "mimo-v2.6-pro" | "mimo-v2.6-flash")
             if endpoint
