@@ -388,6 +388,8 @@ impl LocalDispatchDenial {
 struct RequestState {
     lease: Option<ProviderAdmissionLease>,
     dispatch: Option<ProviderRecoveryDispatch>,
+    main_dispatch: bool,
+    empty_length_dispatch: Option<ProviderRecoveryBudgetKind>,
     unknown_dispatch: bool,
     dispatched: bool,
     /// The in-flight dispatch's contract rejection is adapter-correctable
@@ -434,6 +436,7 @@ impl ProviderTurnAdmission {
             .state
             .lock()
             .map_err(|_| anyhow!("provider admission poisoned"))?;
+        state.empty_length_dispatch = None;
         if self
             .input_fence
             .lock()
@@ -483,6 +486,8 @@ impl ProviderTurnAdmission {
             ProviderRecoveryDispatchAdmission::Charged { lease, dispatch } => {
                 state.lease = Some(lease);
                 state.dispatch = Some(dispatch);
+                // Only the main inference takes the probe-capable dispatch path.
+                state.main_dispatch = allow_probe;
                 state.dispatched = true;
                 Ok(true)
             }
@@ -633,6 +638,15 @@ impl ProviderTurnAdmission {
         self.recovery_reselection_reason
     }
 
+    pub(super) fn take_empty_length_dispatch(&self) -> Result<Option<ProviderRecoveryBudgetKind>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("provider admission poisoned"))?
+            .empty_length_dispatch
+            .take())
+    }
+
     fn episode(&self) -> Result<ProviderRecoveryEpisode> {
         self.db
             .provider_recovery_episode(&self.episode_key)?
@@ -722,6 +736,13 @@ impl ProviderDispatchGuard for ProviderTurnAdmission {
             .lease
             .take()
             .context("dispatched provider lease missing")?;
+        let empty_length_dispatch = (state.main_dispatch
+            && !lease.is_probe()
+            && matches!(result, Ok(Some(response))
+                if response.stop_reason.as_deref() == Some("length")
+                    && is_empty_output_truncation(response)))
+        .then(|| dispatch.budget_kind());
+        state.main_dispatch = false;
         let outcome = match result {
             Ok(Some(response))
                 if response.blocks.iter().any(|block| match block {
@@ -900,6 +921,7 @@ impl ProviderDispatchGuard for ProviderTurnAdmission {
             state.side_effect_boundary,
             now,
         )?;
+        state.empty_length_dispatch = empty_length_dispatch;
         Ok(())
     }
 }
@@ -1679,6 +1701,8 @@ impl RuntimeHandle {
                             state: Mutex::new(RequestState {
                                 lease: None,
                                 dispatch: None,
+                                main_dispatch: false,
+                                empty_length_dispatch: None,
                                 unknown_dispatch: false,
                                 dispatched: false,
                                 adapter_correctable_dispatch: false,

@@ -25,6 +25,7 @@ use crate::runtime::provider_turn::{
     append_inference_time, build_continuation_request,
     build_initial_provider_turn_request_with_material, build_provider_prompt_frame,
 };
+use crate::runtime_db::provider_admission::ProviderRecoveryBudgetKind;
 use crate::runtime_event::RuntimeEventKind;
 use crate::storage::to_json_value;
 use crate::tool::{ToolCall, ToolError, ToolSpec};
@@ -125,6 +126,7 @@ struct PendingWaitReport {
 type ProviderRoundSuccess = (
     ProviderTurnResponse,
     Option<ProviderAttemptTimeline>,
+    Option<ProviderRecoveryBudgetKind>,
     Map<String, Value>,
     u64,
     DateTime<Utc>,
@@ -1305,15 +1307,24 @@ impl RuntimeHandle {
             .record_model_request_evidence(agent_id, &evidence)
     }
 
-    pub(super) async fn complete_turn_with_abort(
+    async fn complete_turn_with_abort(
         &self,
         provider: std::sync::Arc<dyn AgentProvider>,
         mut request: ProviderTurnRequest,
-    ) -> Result<(ProviderTurnResponse, Option<ProviderAttemptTimeline>)> {
-        request.dispatch_guard = self
-            .active_provider_admission()?
+    ) -> Result<(
+        ProviderTurnResponse,
+        Option<ProviderAttemptTimeline>,
+        Option<ProviderRecoveryBudgetKind>,
+    )> {
+        let admission = self.active_provider_admission()?;
+        if let Some(admission) = &admission {
+            // Only a settlement callback in this provider invocation can supply the cue.
+            admission.take_empty_length_dispatch()?;
+        }
+        request.dispatch_guard = admission
+            .clone()
             .map(|admission| admission as Arc<dyn crate::provider::ProviderDispatchGuard>);
-        if let Some(snapshot) = self.current_run_abort_token().await {
+        let result = if let Some(snapshot) = self.current_run_abort_token().await {
             let result = tokio::select! {
                 result = provider.complete_turn_with_diagnostics(request) => result,
                 _ = snapshot.token.cancelled() => Err(CurrentRunAborted {
@@ -1333,7 +1344,13 @@ impl RuntimeHandle {
             }
         } else {
             provider.complete_turn_with_diagnostics(request).await
-        }
+        };
+        let (response, timeline) = result?;
+        let empty_length_dispatch = match admission {
+            Some(admission) => admission.take_empty_length_dispatch()?,
+            None => None,
+        };
+        Ok((response, timeline, empty_length_dispatch))
     }
 
     fn complete_turn_with_cooling_recovery<'a>(
@@ -1348,7 +1365,13 @@ impl RuntimeHandle {
     ) -> std::pin::Pin<
         Box<
             impl std::future::Future<
-                    Output = (ProviderRoundDispatch, DateTime<Utc>, DateTime<Utc>, u64),
+                    Output = (
+                        ProviderRoundDispatch,
+                        DateTime<Utc>,
+                        DateTime<Utc>,
+                        u64,
+                        Option<ProviderRecoveryBudgetKind>,
+                    ),
                 > + Send
                 + 'a,
         >,
@@ -1374,12 +1397,19 @@ impl RuntimeHandle {
         excluded: &mut std::collections::BTreeSet<String>,
         prior_attempts: Option<&ProviderAttemptTimeline>,
         input: CoolingInputBoundary<'_>,
-    ) -> (ProviderRoundDispatch, DateTime<Utc>, DateTime<Utc>, u64) {
+    ) -> (
+        ProviderRoundDispatch,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        u64,
+        Option<ProviderRecoveryBudgetKind>,
+    ) {
         let started_at = Utc::now();
         let started = Instant::now();
         let mut retained_attempts = prior_attempts.cloned();
         let mut observed_interjections = std::collections::BTreeSet::new();
         let mut interject = false;
+        let mut empty_length_dispatch = None;
         let dispatch = loop {
             let input_revision = self
                 .inner
@@ -1445,9 +1475,13 @@ impl RuntimeHandle {
                     break ProviderRoundDispatch::Completed(Err(error));
                 }
             }
-            let (result, _, _, _) = self
+            let result = self
                 .complete_turn_with_timing(provider.clone(), request.clone(), side_effect_boundary)
-                .await;
+                .await
+                .map(|(response, timeline, cue)| {
+                    empty_length_dispatch = cue;
+                    (response, timeline)
+                });
             let result = merge_reselected_provider_attempts(retained_attempts.as_ref(), result);
             let error = match result {
                 Err(error) if crate::provider::is_dispatch_guard_rejected(&error) => error,
@@ -1489,20 +1523,20 @@ impl RuntimeHandle {
             started_at,
             Utc::now(),
             started.elapsed().as_millis() as u64,
+            empty_length_dispatch,
         )
     }
 
-    pub(super) async fn complete_turn_with_timing(
+    async fn complete_turn_with_timing(
         &self,
         provider: std::sync::Arc<dyn AgentProvider>,
         request: ProviderTurnRequest,
         side_effect_boundary: bool,
-    ) -> (
-        Result<(ProviderTurnResponse, Option<ProviderAttemptTimeline>)>,
-        DateTime<Utc>,
-        DateTime<Utc>,
-        u64,
-    ) {
+    ) -> Result<(
+        ProviderTurnResponse,
+        Option<ProviderAttemptTimeline>,
+        Option<ProviderRecoveryBudgetKind>,
+    )> {
         let started_at = Utc::now();
         let started = Instant::now();
         let boundary = self.active_provider_admission().and_then(|admission| {
@@ -1520,22 +1554,13 @@ impl RuntimeHandle {
         };
         let completed_at = Utc::now();
         let duration_ms = started.elapsed().as_millis() as u64;
-        (
-            result.map(|(response, timeline)| {
-                (
-                    response,
-                    normalize_provider_attempt_timing(
-                        timeline,
-                        started_at,
-                        completed_at,
-                        duration_ms,
-                    ),
-                )
-            }),
-            started_at,
-            completed_at,
-            duration_ms,
-        )
+        result.map(|(response, timeline, cue)| {
+            (
+                response,
+                normalize_provider_attempt_timing(timeline, started_at, completed_at, duration_ms),
+                cue,
+            )
+        })
     }
 
     pub(super) async fn ensure_not_aborted(&self) -> Result<()> {
@@ -3274,6 +3299,7 @@ struct ProviderResponseState<'a> {
     last_assistant_citations: &'a mut Vec<Citation>,
     last_assistant_round_id: &'a mut Option<String>,
     max_output_recovery_count: &'a mut usize,
+    operator_output_recovery_chain: &'a mut bool,
     checkpoint_state: &'a mut TurnLocalCheckpointState,
 }
 
@@ -3376,11 +3402,13 @@ impl RuntimeHandle {
                 last_assistant_citations,
                 last_assistant_round_id,
                 max_output_recovery_count,
+                operator_output_recovery_chain,
                 checkpoint_state,
             } = state;
             let (
                 response,
                 attempt_timeline,
+                empty_length_dispatch,
                 context_management,
                 context_build_ms,
                 provider_started_at,
@@ -3471,6 +3499,18 @@ impl RuntimeHandle {
                     ModelBlock::ProviderToolUse { .. } | ModelBlock::ProviderToolResult { .. } => {}
                 }
             }
+
+            let in_operator_chain = std::mem::take(operator_output_recovery_chain);
+            let recover_empty_length = round_purpose == AssistantRoundPurpose::AgentResponse
+                && stop_reason.as_deref() == Some("length")
+                && text_blocks.is_empty()
+                && match empty_length_dispatch {
+                    Some(ProviderRecoveryBudgetKind::Operator) => true,
+                    Some(ProviderRecoveryBudgetKind::Network) => in_operator_chain,
+                    None => false,
+                };
+            let output_limit_recovery = tool_calls.is_empty()
+                && (is_max_output_stop_reason(stop_reason.as_deref()) || recover_empty_length);
 
             crate::diagnostics::record_turn_provider_round(provider_round_started.elapsed());
             crate::diagnostics::record_provider_round_total(provider_round_started.elapsed());
@@ -3579,8 +3619,7 @@ impl RuntimeHandle {
                     "provider_attempt_timeline": attempt_timeline,
                 }),
             )).await?;
-            let max_output_recovery_pending = tool_calls.is_empty()
-                && is_max_output_stop_reason(stop_reason.as_deref())
+            let max_output_recovery_pending = output_limit_recovery
                 && (*max_output_recovery_count) < MAX_OUTPUT_RECOVERY_ATTEMPTS;
             let should_record_pending_checkpoint =
                 checkpoint_state
@@ -4388,7 +4427,7 @@ impl RuntimeHandle {
                     .await?;
             }
 
-            if tool_calls.is_empty() && is_max_output_stop_reason(stop_reason.as_deref()) {
+            if output_limit_recovery {
                 if (*max_output_recovery_count) < MAX_OUTPUT_RECOVERY_ATTEMPTS {
                     if round_purpose == AssistantRoundPurpose::AgentResponse
                         && !combined_text.is_empty()
@@ -4438,12 +4477,14 @@ impl RuntimeHandle {
                             }),
                         ))
                         .await?;
+                    *operator_output_recovery_chain = recover_empty_length
+                        || (in_operator_chain
+                            && round_purpose == AssistantRoundPurpose::AgentResponse);
                     return Ok(ProviderResponseControl::Continue);
                 }
             }
 
-            if tool_calls.is_empty()
-                && is_max_output_stop_reason(stop_reason.as_deref())
+            if output_limit_recovery
                 && (*max_output_recovery_count) >= MAX_OUTPUT_RECOVERY_ATTEMPTS
                 && last_assistant_message
                     .as_ref()
@@ -5583,6 +5624,7 @@ impl<'a> TurnExecution<'a> {
         let mut last_assistant_citations = Vec::<Citation>::new();
         let mut last_assistant_round_id: Option<String> = None;
         let mut max_output_recovery_count = 0usize;
+        let mut operator_output_recovery_chain = false;
         let mut context_length_recovery_attempts = 0usize;
         let decision_tool_calls = Arc::new(AtomicUsize::new(0));
         let provider_recovery = model_selection.recovery.clone();
@@ -5933,8 +5975,10 @@ impl<'a> TurnExecution<'a> {
                             next_dispatch_reason,
                         )
                         .await?;
-                    let (result, provider_started_at, provider_completed_at, provider_round_ms) =
-                        Box::pin(runtime.complete_turn_with_cooling_recovery(
+                    let (
+                        result, provider_started_at, provider_completed_at,
+                        provider_round_ms, empty_length_dispatch,
+                    ) = Box::pin(runtime.complete_turn_with_cooling_recovery(
                             provider.clone(), request,
                             !completed_rounds.is_empty() || last_assistant_message.is_some(),
                             continuation_supports_candidate_reselection(&completed_rounds),
@@ -6132,6 +6176,7 @@ impl<'a> TurnExecution<'a> {
                             ProviderRoundResult::Completed((
                                 response,
                                 attempt_timeline,
+                                empty_length_dispatch,
                                 context_management
                                     .as_object()
                                     .cloned()
@@ -6561,8 +6606,10 @@ impl<'a> TurnExecution<'a> {
                             next_dispatch_reason,
                         )
                         .await?;
-                    let (result, provider_started_at, provider_completed_at, provider_round_ms) =
-                        Box::pin(runtime.complete_turn_with_cooling_recovery(
+                    let (
+                        result, provider_started_at, provider_completed_at,
+                        provider_round_ms, empty_length_dispatch,
+                    ) = Box::pin(runtime.complete_turn_with_cooling_recovery(
                             provider.clone(), request,
                             !completed_rounds.is_empty() || last_assistant_message.is_some(),
                             continuation_supports_candidate_reselection(&completed_rounds),
@@ -6728,6 +6775,7 @@ impl<'a> TurnExecution<'a> {
                         Ok((response, attempt_timeline)) => ProviderRoundResult::Completed((
                             response,
                             attempt_timeline,
+                            empty_length_dispatch,
                             context_management
                                 .as_object()
                                 .cloned()
@@ -6862,6 +6910,7 @@ impl<'a> TurnExecution<'a> {
                         last_assistant_citations: &mut last_assistant_citations,
                         last_assistant_round_id: &mut last_assistant_round_id,
                         max_output_recovery_count: &mut max_output_recovery_count,
+                        operator_output_recovery_chain: &mut operator_output_recovery_chain,
                         checkpoint_state: &mut checkpoint_state,
                     },
                     provider_round,

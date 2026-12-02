@@ -1101,6 +1101,8 @@ async fn unsafe_pause_denial_scenario() {
         let mut state = RequestState {
             lease: None,
             dispatch: None,
+            main_dispatch: false,
+            empty_length_dispatch: None,
             dispatched,
             unknown_dispatch,
             adapter_correctable_dispatch: false,
@@ -1145,6 +1147,8 @@ async fn unsafe_pause_denial_scenario() {
     let mut clean = RequestState {
         lease: None,
         dispatch: None,
+        main_dispatch: false,
+        empty_length_dispatch: None,
         dispatched: false,
         unknown_dispatch: false,
         adapter_correctable_dispatch: false,
