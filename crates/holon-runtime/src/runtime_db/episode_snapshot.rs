@@ -552,7 +552,6 @@ fn insert_seed_with_candidates_tx(
             "legacy_import",
             true,
         )?;
-        super::work_snapshot::capture_work_domain_seed_if_ready_tx(tx, seed_id, "legacy_import")?;
         super::task_snapshot::capture_task_domain_seed_if_ready_tx(tx, seed_id, "legacy_import")?;
         super::scheduling_snapshot::capture_scheduling_seed_if_ready_tx(
             tx,

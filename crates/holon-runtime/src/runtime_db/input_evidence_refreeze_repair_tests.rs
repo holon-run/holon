@@ -112,6 +112,7 @@ fn repair_refreezes_evidence_and_lifts_quarantine_after_restart() -> Result<()> 
         fingerprint.frozen_payload_digest = Some(digest.clone());
         tx.execute(
             "INSERT INTO input_evidence_eligibility
+                (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
              VALUES('seed-a','upgrade','work_execution',?1,?2,1)",
             params![work_item_id, serde_json::to_string(&fingerprint)?],
         )?;
@@ -219,6 +220,7 @@ fn repair_leaves_mismatched_frozen_proofs_fail_closed_after_restart() -> Result<
         let proof = serde_json::to_string(&fingerprint)?;
         tx.execute(
             "INSERT INTO input_evidence_eligibility
+                (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
              VALUES('seed-a','upgrade','work_execution',?1,?2,1)",
             params![work_item_id, proof],
         )?;

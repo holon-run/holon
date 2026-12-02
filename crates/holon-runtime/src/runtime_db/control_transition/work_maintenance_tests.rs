@@ -411,8 +411,9 @@ fn control_stop_cleans_unqualified_historical_wait_without_adopting_it() -> Resu
     );
     assert!(delta.transition.effects.work_delta.is_none());
     fixture.db.transaction(|tx| {
-        let alias: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_domain_records WHERE record_id=?1)",
+        let qualified: bool = tx.query_row(
+            "SELECT identity_incarnation IS NOT NULL
+             FROM wait_conditions WHERE wait_condition_id=?1",
             [&wait.id],
             |r| r.get(0),
         )?;
@@ -421,7 +422,7 @@ fn control_stop_cleans_unqualified_historical_wait_without_adopting_it() -> Resu
             [&wait.id],
             |r| r.get(0),
         )?;
-        assert!(!alias && !edge);
+        assert!(!qualified && !edge);
         let mut selected = request();
         selected
             .capture

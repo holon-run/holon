@@ -33,11 +33,13 @@ use crate::{
 mod completion;
 mod completion_writes;
 mod loader;
+mod ownership_upgrade;
 mod qualification;
 mod relations;
-mod seed_wait_cleanup;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+#[cfg(test)]
+pub(crate) use tests::strip_retired_work_tables;
 mod writes;
 
 #[cfg(test)]
@@ -56,12 +58,8 @@ pub(crate) use loader::{
     prepare_work_domain_snapshot_tx, validate_work_domain_observation_tx,
     validate_work_domain_observation_with_scope_tx,
 };
-pub(super) use qualification::{
-    capture_work_domain_seed_if_ready_tx, capture_work_domain_upgrade_tx,
-};
-pub(crate) use seed_wait_cleanup::{
-    prepare_unbound_work_wait_cleanup_tx, register_unbound_work_wait_cleanup_tx,
-};
+pub(super) use ownership_upgrade::backfill_canonical_work_ownership_tx;
+pub(super) use qualification::capture_work_domain_upgrade_tx;
 pub(crate) use writes::{
     preflight_work_write_snapshot_tx, prepare_existing_work_wait_cleanup_tx,
     prepare_original_work_write_tx, prepare_work_write_tx, register_existing_work_wait_cleanup_tx,
@@ -107,7 +105,7 @@ pub(crate) enum WorkSnapshotError {
     #[error("Work selected coverage requires preparation")]
     CoverageNeedsPreparation,
     #[error(
-        "qualified Work canonical record changed outside its original transaction: {key:?} seed={seed:?} record={record} expected={expected} actual={actual}"
+        "Work normalized/payload projection mismatch: {key:?} seed={seed:?} record={record} expected={expected} actual={actual}"
     )]
     CanonicalChanged {
         key: WorkKey,
@@ -194,11 +192,9 @@ impl StoredRecord {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Alias {
+struct Publication {
     revision: u64,
     availability: WorkAvailability,
-    digest: Option<String>,
-    fingerprint: Option<Fingerprint>,
 }
 
 fn family_name(family: WorkFamily) -> &'static str {
@@ -213,21 +209,6 @@ fn family_table(family: WorkFamily) -> (&'static str, &'static str) {
         WorkFamily::Work => ("work_items", "work_item_id"),
         WorkFamily::Wait => ("wait_conditions", "wait_condition_id"),
         WorkFamily::Frame => ("work_item_continuations", "continuation_id"),
-    }
-}
-fn availability_name(value: WorkAvailability) -> &'static str {
-    match value {
-        WorkAvailability::Present => "present",
-        WorkAvailability::Absent => "absent",
-        WorkAvailability::Pruned => "pruned",
-    }
-}
-fn parse_availability(value: &str) -> Result<WorkAvailability> {
-    match value {
-        "present" => Ok(WorkAvailability::Present),
-        "absent" => Ok(WorkAvailability::Absent),
-        "pruned" => Ok(WorkAvailability::Pruned),
-        _ => anyhow::bail!("invalid Work availability"),
     }
 }
 fn digest(bytes: &[u8]) -> String {
@@ -293,30 +274,78 @@ fn scope_is_current(
     });
     Ok(current)
 }
-fn alias(tx: &Transaction<'_>, scope: &InputEvidenceScope, key: &WorkKey) -> Result<Option<Alias>> {
-    let row: Option<(i64,String,Option<String>,Option<String>)> = tx.query_row(
-        "SELECT revision,availability,content_digest,fingerprint_json FROM work_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-        params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,family_name(key.family),key.id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    row.map(|(revision, availability, digest, fingerprint)| {
-        Ok(Alias {
-            revision: u64::try_from(revision)?,
-            availability: parse_availability(&availability)?,
-            digest,
-            fingerprint: fingerprint.map(|s| serde_json::from_str(&s)).transpose()?,
-        })
-    })
-    .transpose()
-}
-fn upsert_alias(
+fn publication(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     key: &WorkKey,
-    alias: &Alias,
+) -> Result<Option<Publication>> {
+    let incarnation = i64::try_from(scope.identity_incarnation)?;
+    let pruned: Option<u64> = tx.query_row(
+        "SELECT prune_revision FROM work_prune_tombstones WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
+        params![scope.agent_id, incarnation, family_name(key.family), key.id],
+        |r| r.get(0),
+    ).optional()?;
+    if let Some(revision) = pruned {
+        return Ok(Some(Publication {
+            revision,
+            availability: WorkAvailability::Pruned,
+        }));
+    }
+
+    let (table, id) = family_table(key.family);
+    let present: Option<u64> = tx.query_row(
+        &format!("SELECT work_publication_revision FROM {table} WHERE {id}=?1 AND agent_id=?2 AND identity_incarnation=?3"),
+        params![key.id, scope.agent_id, incarnation],
+        |r| r.get(0),
+    ).optional()?;
+    Ok(present.map(|revision| Publication {
+        revision,
+        availability: WorkAvailability::Present,
+    }))
+}
+
+fn is_pruned_anywhere(tx: &Transaction<'_>, key: &WorkKey) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_prune_tombstones WHERE family=?1 AND record_id=?2)",
+        params![family_name(key.family), key.id],
+        |r| r.get(0),
+    )?)
+}
+
+fn publish_owned(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &WorkKey,
+    revision: u64,
 ) -> Result<()> {
-    tx.execute("INSERT INTO work_domain_records(agent_id,identity_incarnation,family,record_id,revision,availability,content_digest,fingerprint_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO UPDATE SET revision=excluded.revision,availability=excluded.availability,content_digest=excluded.content_digest,fingerprint_json=excluded.fingerprint_json",
-        params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,family_name(key.family),key.id,i64::try_from(alias.revision)?,availability_name(alias.availability),alias.digest,
-            alias.fingerprint.as_ref().map(serde_json::to_string).transpose()?])?;
+    ensure!(
+        !is_pruned_anywhere(tx, key)?,
+        "Work write resurrected a pruned ID"
+    );
+    let (table, id) = family_table(key.family);
+    let affected = tx.execute(
+        &format!("UPDATE {table} SET identity_incarnation=?3, work_publication_revision=?4
+                  WHERE {id}=?1 AND agent_id=?2 AND (identity_incarnation IS NULL OR identity_incarnation=?3)"),
+        params![key.id, scope.agent_id, i64::try_from(scope.identity_incarnation)?, i64::try_from(revision)?],
+    )?;
+    ensure!(
+        affected == 1,
+        "Work publication did not match its canonical owner"
+    );
+    Ok(())
+}
+
+fn publish_pruned(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &WorkKey,
+    revision: u64,
+) -> Result<()> {
+    ensure!(!is_pruned_anywhere(tx, key)?, "Work ID was already pruned");
+    tx.execute(
+        "INSERT INTO work_prune_tombstones(agent_id,identity_incarnation,family,record_id,prune_revision) VALUES(?1,?2,?3,?4,?5)",
+        params![scope.agent_id, i64::try_from(scope.identity_incarnation)?, family_name(key.family), key.id, i64::try_from(revision)?],
+    )?;
     Ok(())
 }
 fn stored_on(tx: &Transaction<'_>, agent: &str, key: &WorkKey) -> Result<Option<StoredRecord>> {
@@ -358,11 +387,17 @@ fn stored_on(tx: &Transaction<'_>, agent: &str, key: &WorkKey) -> Result<Option<
         [&key.id],
         |r| r.get(0),
     )?;
-    ensure!(
-        normalized_projection(&payload_record, &projection)? == expected,
-        "Work normalized/payload projection mismatch: {:?}",
-        key
-    );
+    let actual = normalized_projection(&payload_record, &projection)?;
+    if actual != expected {
+        return Err(WorkSnapshotError::CanonicalChanged {
+            key: key.clone(),
+            seed: None,
+            record: key.id.clone(),
+            expected: digest(&serde_json::to_vec(&expected)?),
+            actual: digest(&serde_json::to_vec(&actual)?),
+        }
+        .into());
+    }
     Ok(Some(StoredRecord {
         fingerprint: Fingerprint {
             projection,
@@ -371,6 +406,38 @@ fn stored_on(tx: &Transaction<'_>, agent: &str, key: &WorkKey) -> Result<Option<
         record,
         payload,
     }))
+}
+
+/// Restore the shadow alias that a pre-v125 writer would have recorded.
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+pub(crate) fn restore_legacy_work_alias_for_test(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    work_id: &str,
+) -> Result<()> {
+    let key = WorkKey::new(WorkFamily::Work, work_id);
+    let stored = stored_on(tx, agent_id, &key)?.context("missing test Work row")?;
+    let (incarnation, revision): (i64, i64) = tx.query_row(
+        "SELECT identity_incarnation,work_publication_revision
+         FROM work_items WHERE agent_id=?1 AND work_item_id=?2",
+        params![agent_id, work_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    tx.execute(
+        "INSERT INTO work_domain_records
+         (agent_id,identity_incarnation,family,record_id,revision,availability,
+          content_digest,fingerprint_json)
+         VALUES (?1,?2,'work',?3,?4,'present',?5,?6)",
+        params![
+            agent_id,
+            incarnation,
+            work_id,
+            revision,
+            stored.digest(),
+            serde_json::to_string(&stored.fingerprint)?
+        ],
+    )?;
+    Ok(())
 }
 
 pub(super) fn canonical_wait_record_tx(

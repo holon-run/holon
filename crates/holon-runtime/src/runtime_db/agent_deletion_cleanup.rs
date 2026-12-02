@@ -100,6 +100,7 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("input_evidence_execution_current_work", "agent_id"),
     ("input_evidence_current", "agent_id"),
     ("work_domain_records", "agent_id"),
+    ("work_prune_tombstones", "agent_id"),
     ("work_domain_result_heads", "agent_id"),
     ("work_domain_wait_edges", "agent_id"),
     ("work_domain_current", "agent_id"),
@@ -1564,6 +1565,13 @@ mod tests {
     }
 
     fn legacy_fixture(bound: bool) -> Result<(tempfile::TempDir, RuntimeDb)> {
+        legacy_fixture_with_work_shadow(bound, false)
+    }
+
+    fn legacy_fixture_with_work_shadow(
+        bound: bool,
+        work_shadow: bool,
+    ) -> Result<(tempfile::TempDir, RuntimeDb)> {
         use super::super::{
             evidence::{append_message_tx, upsert_agent_state_tx},
             migrations::{apply_migration, ensure_migration_table, MIGRATIONS},
@@ -1600,6 +1608,22 @@ mod tests {
             let mut state = AgentState::new(agent);
             state.status = AgentStatus::Stopped;
             upsert_agent_state_tx(&tx, &state)?;
+            if work_shadow {
+                let mut work = crate::types::WorkItemRecord::new(
+                    agent,
+                    format!("legacy work for {agent}"),
+                    crate::types::WorkItemState::Completed,
+                );
+                work.id = format!("legacy-work-{agent}");
+                tx.execute(
+                    "INSERT INTO work_items
+                       (work_item_id,agent_id,state,objective,revision,created_at,updated_at,payload_json)
+                     VALUES(?1,?2,'completed',?3,?4,?5,?6,?7)",
+                    params![work.id, work.agent_id, work.objective, work.revision,
+                        work.created_at.to_rfc3339(), work.updated_at.to_rfc3339(),
+                        serde_json::to_string(&work)?],
+                )?;
+            }
             let mut message = MessageEnvelope::new(
                 agent,
                 MessageKind::OperatorPrompt,
@@ -1654,6 +1678,30 @@ mod tests {
             )?;
         }
         tx.commit()?;
+        if work_shadow {
+            for migration in MIGRATIONS
+                .iter()
+                .filter(|migration| (90..125).contains(&migration.version))
+            {
+                apply_migration(&mut connection, migration)?;
+            }
+            let tx = connection.transaction()?;
+            for agent in ["a", "b"] {
+                tx.execute(
+                    "INSERT INTO work_domain_records
+                     (agent_id,identity_incarnation,family,record_id,revision,availability)
+                     VALUES(?1,1,'wait',?1,1,'pruned')",
+                    [agent],
+                )?;
+                tx.execute(
+                    "INSERT INTO work_domain_seed_recovery_current
+                     SELECT seed_id,'wait',?1,'original','cancelled',1
+                     FROM episode_continuity_seeds WHERE agent_id=?1",
+                    [agent],
+                )?;
+            }
+            tx.commit()?;
+        }
         drop(connection);
         let db = RuntimeDb::open_and_migrate(path, dir.path().join("runtime.lock"))?;
         if !bound {
@@ -1978,6 +2026,7 @@ mod tests {
             super::super::dispatch_memory::DISPATCH_MEMORY_SCHEMA,
             holon_storage::schema::INPUT_MUTATION_RECEIPT_SCHEMA,
             holon_storage::schema::CURRENT_READ_WRITES_SCHEMA,
+            holon_storage::schema::CANONICAL_WORK_OWNERSHIP_SCHEMA,
             holon_storage::schema::COMMAND_TASK_CREATION_SCHEMA,
             holon_storage::schema::TASK_STOP_SCHEMA,
             holon_storage::schema::CONTROL_TRANSITION_SCHEMA,
@@ -2011,7 +2060,7 @@ mod tests {
     fn legacy_seed_archive_and_purge_clear_bound_and_unbound_domains_without_unsealing(
     ) -> Result<()> {
         for bound in [true, false] {
-            let (_dir, db) = legacy_fixture(bound)?;
+            let (dir, db) = legacy_fixture_with_work_shadow(bound, true)?;
             db.transaction(|tx| {
                 let source: String = tx.query_row(
                     "SELECT source_kind FROM episode_continuity_seeds WHERE agent_id='a'",
@@ -2026,6 +2075,7 @@ mod tests {
                         "upgrade_unbound"
                     }
                 );
+                assert!(tx.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))?);
                 Ok(())
             })?;
             fence(&db)?;
@@ -2040,6 +2090,11 @@ mod tests {
                 "episode_continuity_seeds",
                 "input_evidence_captures",
                 "work_domain_captures",
+                "work_domain_eligibility",
+                "work_domain_seed_recovery_current",
+                "work_domain_records",
+                "work_items",
+                "work_prune_tombstones",
                 "task_domain_captures",
                 "scheduling_domain_captures",
                 "scheduling_fixed_members",
@@ -2065,6 +2120,12 @@ mod tests {
             })?;
             purge_private_history(&db, "a", 1, Utc::now())?;
             assert_private_history_cleared(&db, "a")?;
+            let inspection = rusqlite::Connection::open(dir.path().join("runtime.sqlite"))?;
+            assert!(!inspection
+                .prepare("PRAGMA foreign_key_check")?
+                .query([])?
+                .next()?
+                .is_some());
             assert_eq!(guards, fixed_delete_guards(&db)?);
             assert_eq!(foreign, private_rows(&db, "b")?);
             db.transaction(|tx| {
@@ -2103,9 +2164,19 @@ mod tests {
                     .is_err(),
                     "foreign fixed captures must remain immutable"
                 );
+                // A stale completion proof must not mask a residual shadow row
+                // or let the reincarnation guard admit a replacement.
+                tx.execute(
+                    "INSERT INTO work_domain_records
+                     (agent_id,identity_incarnation,family,record_id,revision,availability)
+                     VALUES('a',1,'wait','residual-shadow',1,'pruned')",
+                    [],
+                )?;
+                assert!(assert_private_history_cleared_tx(tx, "a").is_err());
                 Ok(())
             })?;
             purge_private_history(&db, "a", 1, Utc::now())?;
+            assert_private_history_cleared(&db, "a")?;
         }
         Ok(())
     }

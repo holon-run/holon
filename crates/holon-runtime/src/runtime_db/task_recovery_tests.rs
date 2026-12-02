@@ -536,7 +536,8 @@ fn joint_current_task_keeps_legacy_detail_work_owner_without_adopting_work() -> 
         // This helper selects an owning dependency; it cannot grant Work body.
         assert_eq!(
             tx.query_row(
-                "SELECT COUNT(*) FROM work_domain_records WHERE record_id='legacy-detail-work'",
+                "SELECT COUNT(*) FROM work_items WHERE work_item_id='legacy-detail-work'
+                   AND identity_incarnation IS NOT NULL",
                 [],
                 |row| row.get::<_, usize>(0),
             )?,

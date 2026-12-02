@@ -128,13 +128,6 @@ fn work_loader_scope_transfer_rejects_drift_before_sidecar_writes() -> Result<()
     })
 }
 
-fn ensure_schema(tx: &Transaction<'_>) -> Result<()> {
-    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_domain_current')",[],|row|row.get(0))?;
-    if !exists {
-        tx.execute_batch(WORK_DOMAIN_SCHEMA)?;
-    }
-    capture_work_domain_upgrade_tx(tx)
-}
 pub(super) fn fresh() -> Result<(tempfile::TempDir, RuntimeDb)> {
     let dir = tempfile::tempdir()?;
     let db = RuntimeDb::open_and_migrate(
@@ -142,7 +135,6 @@ pub(super) fn fresh() -> Result<(tempfile::TempDir, RuntimeDb)> {
         dir.path().join("runtime.lock"),
     )?;
     db.transaction(|tx| {
-        ensure_schema(tx)?;
         upsert_agent_identity_tx(tx, &identity())?;
         upsert_agent_state_tx(tx, &AgentState::new("agent-a"))?;
         prepare_work_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
@@ -183,6 +175,17 @@ fn legacy_with_import_status(
     imported: bool,
     prepare: impl FnOnce(&Transaction<'_>) -> Result<()>,
 ) -> Result<(tempfile::TempDir, RuntimeDb)> {
+    let dir = legacy_at_v89(imported, prepare)?;
+    let db = RuntimeDb::open_and_migrate(
+        dir.path().join("runtime.sqlite"),
+        dir.path().join("runtime.lock"),
+    )?;
+    Ok((dir, db))
+}
+fn legacy_at_v89(
+    imported: bool,
+    prepare: impl FnOnce(&Transaction<'_>) -> Result<()>,
+) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("runtime.sqlite");
     let mut conn = Connection::open(&path)?;
@@ -200,10 +203,7 @@ fn legacy_with_import_status(
         prepare(&tx)?;
         tx.commit()?;
     }
-    drop(conn);
-    let db = RuntimeDb::open_and_migrate(&path, dir.path().join("runtime.lock"))?;
-    db.transaction(ensure_schema)?;
-    Ok((dir, db))
+    Ok(dir)
 }
 fn brief(id: &str, work: &str) -> BriefRecord {
     let mut brief = BriefRecord::new("agent-a", BriefKind::Result, "result", None, None);
@@ -219,6 +219,70 @@ fn write_brief(tx: &Transaction<'_>, brief: &BriefRecord) -> Result<()> {
         &scope(),
         &[CanonicalInputEvidence::Brief(brief.clone())],
     )?;
+    Ok(())
+}
+
+pub(crate) fn strip_retired_work_tables(db: &RuntimeDb) -> Result<()> {
+    // Test only: production migrations retain these tables for privacy cleanup.
+    db.transaction(|tx| {
+        tx.execute_batch(
+            "DROP TABLE work_domain_seed_recovery_current;
+             DROP TABLE work_domain_eligibility;
+             DROP TABLE work_domain_captures;
+             DROP TABLE work_domain_records;",
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[cfg(holon_lib_test_shard = "b")]
+fn upgraded_work_load_write_and_prune_do_not_touch_retired_shadow_tables() -> Result<()> {
+    let (dir, db) = legacy(|tx| {
+        raw_legacy_work(tx, &work("fixed-open", WorkItemState::Open))?;
+        raw_legacy_work(tx, &work("fixed-closed", WorkItemState::Completed))?;
+        Ok(())
+    })?;
+    strip_retired_work_tables(&db)?;
+    drop(db);
+    let db = RuntimeDb::open_and_migrate(
+        dir.path().join("runtime.sqlite"),
+        dir.path().join("runtime.lock"),
+    )?;
+    let ledger =
+        crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(Default::default())?;
+    db.transaction(|tx| {
+        assert!(
+            crate::runtime_db::cold_summary::prepare_tx(tx, &scope(), &ledger)?
+                .domains
+                .is_some()
+        );
+        assert!(
+            crate::runtime_db::cold_summary::load_tx(tx, &scope(), &ledger)?
+                .domains
+                .is_some()
+        );
+        Ok(())
+    })?;
+    db.transaction(|tx| {
+        let open = WorkKey::new(WorkFamily::Work, "fixed-open");
+        let closed = WorkKey::new(WorkFamily::Work, "fixed-closed");
+        let loaded =
+            prepare_work_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
+        let observations = &loaded.resident.coverage().observations;
+        assert!(observations.contains_key(&open));
+        assert!(observations.contains_key(&closed));
+
+        insert_qualified_work(tx, &work("new-open", WorkItemState::Open))?;
+        let keys = BTreeSet::from([closed.clone()]);
+        let proof = prepare_work_write_tx(tx, &scope(), &keys)?;
+        tx.execute("DELETE FROM work_items WHERE work_item_id=?1", [&closed.id])?;
+        let pruned =
+            register_work_pruned_tx(tx, &proof, &keys, &AgentState::new("agent-a"), &request())?;
+        assert_eq!(pruned.delta.removals[&closed], WorkAvailability::Pruned);
+        assert!(prepare_work_write_tx(tx, &scope(), &keys).is_err());
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -431,7 +495,14 @@ fn implicit_wait_cancellation_returns_actual_millis_rows_and_complete_turn_front
 #[test]
 fn qualification_failure_rolls_back_the_original_work_sql() -> Result<()> {
     let (_dir, db) = fresh()?;
-    db.transaction(|tx| {tx.execute_batch("CREATE TRIGGER fail_work_alias BEFORE INSERT ON work_domain_records BEGIN SELECT RAISE(ABORT,'fixture qualification failure'); END")?;Ok(())})?;
+    db.transaction(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER fail_work_publication BEFORE UPDATE OF work_publication_revision ON work_items
+             WHEN NEW.work_publication_revision IS NOT NULL
+             BEGIN SELECT RAISE(ABORT,'fixture qualification failure'); END",
+        )?;
+        Ok(())
+    })?;
     let error = db
         .transaction(|tx| insert_qualified_work(tx, &work("rolled-back", WorkItemState::Open)))
         .unwrap_err();
@@ -682,12 +753,13 @@ fn revision_change_is_typed_and_valid_body_ignores_legacy_size_hint() -> Result<
         .coverage()
         .observations
         .contains_key(&WorkKey::new(WorkFamily::Work, "bounded")));
-    let aliases: i64 = legacy_db.connection()?.query_row(
-        "SELECT COUNT(*) FROM work_domain_records",
+    let revision: i64 = legacy_db.connection()?.query_row(
+        "SELECT work_publication_revision FROM work_items
+         WHERE work_item_id='bounded' AND identity_incarnation=1",
         [],
         |row| row.get(0),
     )?;
-    assert!(aliases > 0);
+    assert_eq!(revision, 1);
     Ok(())
 }
 
@@ -792,10 +864,13 @@ fn preflight_checks_fixed_bodies_without_writing_sidecars_or_advancing_proof() -
             .observations
             .contains_key(&WorkKey::new(WorkFamily::Work, "fixed-preflight")));
         assert!(loader::current_coverage(tx, &scope())?.is_none());
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM work_domain_records", [], |row| {
-            row.get(0)
-        })?;
-        assert_eq!(count, 0);
+        let revision: i64 = tx.query_row(
+            "SELECT work_publication_revision FROM work_items
+             WHERE work_item_id='fixed-preflight' AND identity_incarnation=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(revision, 1);
         let heads: i64 =
             tx.query_row("SELECT COUNT(*) FROM work_domain_result_heads", [], |row| {
                 row.get(0)
@@ -1039,7 +1114,7 @@ fn raw_late_matching_wait_is_not_an_observed_empty_or_new_qualification() -> Res
         matches!(error.downcast_ref::<WorkSnapshotError>(),Some(WorkSnapshotError::NeedsPreparation(key)) if key==&WorkKey::new(WorkFamily::Wait,"raw-late-wait"))
     );
     db.transaction(|tx| {
-        assert!(alias(
+        assert!(publication(
             tx,
             &scope(),
             &WorkKey::new(WorkFamily::Wait, "raw-late-wait")

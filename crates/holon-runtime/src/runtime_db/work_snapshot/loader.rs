@@ -1,5 +1,5 @@
 use super::*;
-use qualification::{eligible_digest, manifests, validate_member_for_load};
+use qualification::{manifests, validate_member};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkLoadMode {
@@ -134,14 +134,14 @@ fn load_with_scope_facts(
     let revision = previous.as_ref().map_or(1, |coverage| coverage.revision);
     let fixed = manifests(tx, seed.as_deref())?;
     let mut heads = BTreeMap::new();
-    for manifest in fixed {
-        heads.extend(manifest.latest_results.into_iter().map(|(work, head)| {
+    for manifest in &fixed {
+        heads.extend(manifest.latest_results.iter().map(|(work, head)| {
             (
-                work,
-                head.map(|head| WorkCompletionRef {
-                    brief_id: head.brief_id,
-                    transcript_entry_id: head.transcript_entry_id,
-                    source_message_id: head.source_message_id,
+                work.clone(),
+                head.as_ref().map(|head| WorkCompletionRef {
+                    brief_id: head.brief_id.clone(),
+                    transcript_entry_id: head.transcript_entry_id.clone(),
+                    source_message_id: head.source_message_id.clone(),
                 }),
             )
         }));
@@ -152,7 +152,6 @@ fn load_with_scope_facts(
     let live_work_ids = namespace_ids(
         tx,
         scope,
-        seed.as_deref(),
         WorkFamily::Work,
         "c.state IN ('open','completing')",
         None,
@@ -160,23 +159,14 @@ fn load_with_scope_facts(
     let unresolved_wait_ids = namespace_ids(
         tx,
         scope,
-        seed.as_deref(),
         WorkFamily::Wait,
         "c.status IN ('active','triggered')",
         None,
     )?;
-    let active_frame_ids = namespace_ids(
-        tx,
-        scope,
-        seed.as_deref(),
-        WorkFamily::Frame,
-        "c.state='active'",
-        None,
-    )?;
+    let active_frame_ids = namespace_ids(tx, scope, WorkFamily::Frame, "c.state='active'", None)?;
     let candidates = namespace_ids(
         tx,
         scope,
-        seed.as_deref(),
         WorkFamily::Work,
         "c.state!='open'",
         Some(request.capture.nonopen_limit + 1),
@@ -254,10 +244,8 @@ fn load_with_scope_facts(
             metadata_bytes.saturating_add(key.id.len() + std::mem::size_of::<WorkKey>());
         observe_metadata(observations.len() + 1, metadata_bytes)?;
 
-        let alias = alias(tx, scope, &key)?;
-        if alias
-            .as_ref()
-            .is_some_and(|alias| alias.availability == WorkAvailability::Pruned)
+        if publication(tx, scope, &key)?
+            .is_some_and(|publication| publication.availability == WorkAvailability::Pruned)
         {
             observations.insert(key, WorkAvailability::Pruned);
             continue;
@@ -272,46 +260,19 @@ fn load_with_scope_facts(
             .optional()?;
         let Some(length) = length else {
             ensure!(
-                eligible_digest(tx, seed.as_deref(), &key)?.is_none()
-                    && !qualification::known_anywhere(tx, &key)?,
+                !qualification::known_anywhere(tx, &key)?
+                    && !qualification::manifests_contain(&fixed, &key),
                 "known Work body is unavailable, not absent"
             );
-            observations.insert(key.clone(), WorkAvailability::Absent);
-            if mode == WorkLoadMode::Publish {
-                upsert_alias(
-                    tx,
-                    scope,
-                    &key,
-                    &Alias {
-                        revision,
-                        availability: WorkAvailability::Absent,
-                        digest: None,
-                        fingerprint: None,
-                    },
-                )?;
-            }
+            observations.insert(key, WorkAvailability::Absent);
             continue;
         };
         bytes = bytes.saturating_add(length);
 
         let stored = stored_on(tx, &scope.agent_id, &key)?
             .context("Work body disappeared in read transaction")?;
-        let record_revision = validate_member_for_load(tx, scope, seed.as_deref(), &key, &stored)?;
-        if mode == WorkLoadMode::LoadOnly && alias.is_none() {
-            return Err(WorkSnapshotError::NeedsPreparation(key).into());
-        }
+        let record_revision = validate_member(tx, scope, &key)?;
         if mode == WorkLoadMode::Publish {
-            upsert_alias(
-                tx,
-                scope,
-                &key,
-                &Alias {
-                    revision: record_revision,
-                    availability: WorkAvailability::Present,
-                    digest: Some(stored.digest()),
-                    fingerprint: Some(stored.fingerprint.clone()),
-                },
-            )?;
             if let CanonicalWorkRecord::Wait(wait) = &stored.record {
                 super::relations::register_wait_edges_tx(tx, scope, wait, record_revision, false)?;
             }
@@ -647,13 +608,22 @@ fn validate_observation_revision(
 fn namespace_ids(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    seed: Option<&str>,
     family: WorkFamily,
     predicate: &str,
     limit: Option<usize>,
 ) -> Result<Vec<String>> {
     let (table, id) = family_table(family);
-    let sql=format!("SELECT c.{id} FROM {table} c WHERE c.agent_id=?1 AND ({predicate}) AND (EXISTS(SELECT 1 FROM work_domain_records a WHERE a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family=?3 AND a.record_id=c.{id} AND a.availability='present') OR (NOT EXISTS(SELECT 1 FROM work_domain_records a WHERE a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family=?3 AND a.record_id=c.{id}) AND EXISTS(SELECT 1 FROM work_domain_eligibility e WHERE e.seed_id=?4 AND e.family=?3 AND e.record_id=c.{id}))) ORDER BY {} LIMIT ?5",if limit.is_some(){"c.updated_at DESC,c.created_at DESC,c.work_item_id ASC".to_owned()}else{"c.".to_owned()+id+" ASC"});
+    let order = if limit.is_some() {
+        "c.updated_at DESC,c.created_at DESC,c.work_item_id ASC".to_owned()
+    } else {
+        format!("c.{id} ASC")
+    };
+    let sql = format!(
+        "SELECT c.{id} FROM {table} c
+         WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND ({predicate})
+           AND NOT EXISTS(SELECT 1 FROM work_prune_tombstones p WHERE p.family=?3 AND p.record_id=c.{id})
+         ORDER BY {order} LIMIT ?4"
+    );
     let mut query = tx.prepare(&sql)?;
     let ids = query
         .query_map(
@@ -661,7 +631,6 @@ fn namespace_ids(
                 scope.agent_id,
                 scope.identity_incarnation,
                 family_name(family),
-                seed,
                 limit.map(i64::try_from).transpose()?.unwrap_or(-1)
             ],
             |row| row.get::<_, String>(0),

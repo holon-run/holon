@@ -74,11 +74,13 @@ fn freeze_turn_evidence(db: &RuntimeDb, turn_id: &str) -> Result<String> {
         let proof = serde_json::to_string(&fingerprint)?;
         tx.execute(
             "INSERT INTO input_evidence_eligibility
+                (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
              VALUES('seed-a','upgrade','turn',?1,?2,1)",
             params![turn_id, &proof],
         )?;
         tx.execute(
             "INSERT INTO input_evidence_eligibility
+                (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
              VALUES('seed-a','first_import','turn',?1,?2,1)",
             params![turn_id, &proof],
         )?;

@@ -1,10 +1,97 @@
 use anyhow::Result;
 use chrono::Utc;
 use holon_storage::migrations::{
-    backfill_wait_condition_payload_columns, backfill_work_item_recheck_columns,
+    apply_migration, backfill_wait_condition_payload_columns, backfill_work_item_recheck_columns,
     current_schema_version, ensure_migration_table, max_known_migration_version, timestamp,
+    MIGRATIONS,
 };
 use rusqlite::{params, Connection};
+
+#[test]
+fn canonical_work_ownership_copies_bodyless_prunes_and_keeps_old_rows() -> Result<()> {
+    let mut conn = Connection::open_in_memory()?;
+    ensure_migration_table(&conn)?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE work_items(work_item_id TEXT PRIMARY KEY, agent_id TEXT, state TEXT NOT NULL, payload_json TEXT);
+         CREATE TABLE wait_conditions(wait_condition_id TEXT PRIMARY KEY, agent_id TEXT, payload_json TEXT);
+         CREATE TABLE work_item_continuations(continuation_id TEXT PRIMARY KEY, agent_id TEXT, payload_json TEXT);
+         CREATE TABLE episode_continuity_seeds(seed_id TEXT PRIMARY KEY);
+         CREATE TABLE execution_protocol_attempts(agent_id TEXT, payload_json TEXT);
+         CREATE TABLE work_domain_records(
+           agent_id TEXT, identity_incarnation INTEGER, family TEXT, record_id TEXT,
+           revision INTEGER, availability TEXT
+         );
+         INSERT INTO work_domain_records VALUES
+           ('agent', 3, 'work', 'bodyless', 41, 'pruned'),
+           ('agent', 3, 'wait', 'bodyless', 42, 'pruned'),
+           ('agent', 3, 'frame', 'bodyless', 43, 'pruned'),
+           ('agent', 3, 'work', 'unobserved', 44, 'absent');",
+    )?;
+    let payload = serde_json::json!({
+        "id": "existing",
+        "agent_id": "agent",
+        "workspace_id": "ws-test",
+        "revision": 1,
+        "objective": "Test work item",
+        "state": "open",
+        "plan_status": "draft",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    });
+    conn.execute(
+        "INSERT INTO work_items (work_item_id, agent_id, state, payload_json)
+         VALUES ('existing', 'agent', 'open', ?1)",
+        [payload.to_string()],
+    )?;
+    conn.execute_batch(holon_storage::schema::INPUT_EVIDENCE_SCHEMA)?;
+    let migration = MIGRATIONS.iter().find(|row| row.version == 125).unwrap();
+    for _ in 0..2 {
+        apply_migration(&mut conn, migration, |_, _| Ok(()))?;
+    }
+    let revisions = conn
+        .prepare("SELECT prune_revision FROM work_prune_tombstones ORDER BY prune_revision")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(revisions, vec![41, 42, 43]);
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM work_domain_records", [], |row| {
+            row.get::<_, i64>(0)
+        })?,
+        4
+    );
+    assert!(conn
+        .execute("UPDATE work_items SET identity_incarnation=3", [])
+        .is_err());
+    assert_eq!(
+        conn.query_row(
+            "SELECT identity_incarnation, work_publication_revision FROM work_items WHERE work_item_id='existing'",
+            [],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
+        )?,
+        (None, None)
+    );
+    assert!(conn
+        .execute(
+            "UPDATE work_items SET identity_incarnation=0, work_publication_revision=1",
+            []
+        )
+        .is_err());
+    assert!(conn
+        .execute(
+            "UPDATE work_items SET identity_incarnation=1, work_publication_revision=0",
+            []
+        )
+        .is_err());
+    assert_eq!(
+        conn.execute(
+            "UPDATE work_items SET identity_incarnation=1, work_publication_revision=1 WHERE work_item_id='existing'",
+            []
+        )?,
+        1
+    );
+    Ok(())
+}
 
 #[test]
 fn runtime_db_schema_version_comes_from_schema_migrations() -> Result<()> {

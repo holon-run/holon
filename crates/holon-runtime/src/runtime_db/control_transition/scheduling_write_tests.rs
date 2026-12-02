@@ -136,7 +136,10 @@ fn fingerprint(f: &Fixture) -> Result<String> {
         "scheduling_domain_current",
         "scheduling_domain_records",
         "work_domain_current",
-        "work_domain_records",
+        "work_prune_tombstones",
+        "work_items",
+        "wait_conditions",
+        "work_item_continuations",
         "input_evidence_current",
         "task_message_order_headers",
     ] {

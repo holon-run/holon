@@ -615,8 +615,7 @@ impl AgentStateRepository<'_> {
                 }
             }
             let mut prepared_bound = BTreeMap::new();
-            let mut prepared_unbound = BTreeMap::new();
-            if let Some((scopes, admission, request)) = preparation {
+            if let Some((scopes, _admission, request)) = preparation {
                 let candidate_ids = stale_waits.iter().fold(BTreeMap::<String,BTreeSet<String>>::new(),|mut ids,wait| {
                     ids.entry(wait.agent_id.clone()).or_default().insert(wait.id.clone());ids
                 });
@@ -634,9 +633,6 @@ impl AgentStateRepository<'_> {
                         }
                         StartupInputRecoveryScope::Unbound(scope)=>{
                             anyhow::ensure!(legacy_seed_recovery_scope_tx(tx,agent)?==*scope,"startup Wait seed proof changed");
-                            if !ids.is_empty() {
-                                prepared_unbound.insert(agent.to_owned(),work_snapshot::prepare_unbound_work_wait_cleanup_tx(tx,scope,&ids,request,admission)?);
-                            }
                         }
                         StartupInputRecoveryScope::Retired{identity_incarnation,status,..}=>{
                             anyhow::ensure!(*identity_incarnation>0 && *status!=crate::types::AgentRegistryStatus::Active,"invalid retired startup Wait scope");
@@ -699,11 +695,6 @@ impl AgentStateRepository<'_> {
                         // Host is preactivation. Preserve exact qualification in
                         // this ACK; its next bootstrap builds the resident root.
                         work_snapshot::register_existing_work_wait_cleanup_tx(tx,proof,writes,states.get(agent),request)?;
-                    }
-                }
-                for (agent, proof) in &prepared_unbound {
-                    if let Some(writes) = actual.get(agent) {
-                        work_snapshot::register_unbound_work_wait_cleanup_tx(tx,proof,writes)?;
                     }
                 }
             }

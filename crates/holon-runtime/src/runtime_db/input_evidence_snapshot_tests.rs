@@ -95,7 +95,7 @@ fn recent_transcript_upgrade_preserves_qualification_and_bounds_window_work() ->
          SELECT 'seed-a','upgrade','transcript',evidence_id,'{}',0
            FROM transcript_entries WHERE transcript_seq<=50000
               OR evidence_id IN ('legacy-a','legacy-z','tombstone');
-         INSERT INTO input_evidence_eligibility VALUES
+         INSERT INTO input_evidence_eligibility(seed_id,capture_phase,family,record_id,fingerprint_json,mandatory) VALUES
            ('seed-b','upgrade','transcript','wrong-seed','{}',0);
          INSERT INTO input_evidence_seed_recovery_current(
            seed_id,family,record_id,revision,fingerprint_json,origin_kind

@@ -128,7 +128,8 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
     drop(host);
 
     {
-        let db = rusqlite::Connection::open(&db_path)?;
+        let mut connection = rusqlite::Connection::open(&db_path)?;
+        let db = connection.transaction()?;
         // Restore only the retired v120 schema pieces in the disposable fixture.
         let migration = holon_storage::migrations::MIGRATIONS
             .iter()
@@ -148,6 +149,12 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
              INSERT INTO runtime_metadata (key, value, created_at, updated_at)
              VALUES ('destructive_operation_closed:old-closed', '1', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);",
         )?;
+        // The current writer does not create the shadow evidence v121-era
+        // Work would already have. Restore it before dropping v125 ownership.
+        crate::runtime_db::work_snapshot::restore_legacy_work_alias_for_test(
+            &db, agent_id, &work.id,
+        )?;
+        crate::runtime_db::migrations::rewind_canonical_work_schema_for_test(&db)?;
         db.execute(
             "DELETE FROM schema_migrations WHERE version >= ?1",
             [retire_version],
@@ -170,6 +177,7 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
                 1,
             );
         }
+        db.commit()?;
     }
 
     for startup in 0..2 {

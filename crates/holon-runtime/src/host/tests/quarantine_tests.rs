@@ -755,7 +755,7 @@ async fn concurrent_work_and_scheduling_canonical_drift_reloads_and_retries_with
         .unwrap();
 
     // Mutate canonical SQLite rows behind the warm resident Work and Scheduling domains
-    // without refreshing `work_domain_records` or `scheduling_domain_records`.
+    // without publishing a new Work observation or refreshing `scheduling_domain_records`.
     runtime
         .runtime_db()
         .transaction(|tx| {

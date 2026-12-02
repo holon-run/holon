@@ -10069,6 +10069,8 @@ async fn task_result_wait_preserves_business_blocker_inner(
     )
     .unwrap();
 
+    crate::runtime_db::work_snapshot::strip_retired_work_tables(runtime.runtime_db()).unwrap();
+
     // First conversation turn: the agent opens its WorkItem and registers an
     // independent external blocker wait on it (#3463 pre-state).
     let first_scheduled = if !explicit_blocker {

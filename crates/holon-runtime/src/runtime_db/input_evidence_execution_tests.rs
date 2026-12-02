@@ -281,7 +281,7 @@ fn unbound_recovery_updates_only_original_fixed_source_metadata() -> Result<()> 
     // The original unbound recovery adapter separately verifies the canonical
     // command witness and writes this exact existing-member alias in this TX.
     tx.execute(
-        "INSERT INTO input_evidence_eligibility VALUES('seed','upgrade','attempt',?1,'{}',1)",
+        "INSERT INTO input_evidence_eligibility(seed_id,capture_phase,family,record_id,fingerprint_json,mandatory) VALUES('seed','upgrade','attempt',?1,'{}',1)",
         [&item.attempt_id],
     )?;
     tx.execute("INSERT INTO input_evidence_seed_recovery_current(seed_id,family,record_id,revision,fingerprint_json,origin_kind) VALUES('seed','attempt',?1,1,'{}','fixed_member')",[&item.attempt_id])?;

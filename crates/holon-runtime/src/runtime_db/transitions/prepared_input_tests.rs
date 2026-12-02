@@ -1803,7 +1803,7 @@ fn namespace_rows(fixture: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
         "input_evidence_current",
         "runtime_sequences",
         "work_domain_current",
-        "work_domain_records",
+        "work_prune_tombstones",
         "work_domain_result_heads",
     ] {
         let mut statement = connection.prepare(&format!("SELECT * FROM {table}"))?;
