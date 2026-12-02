@@ -223,6 +223,13 @@ pub struct ProviderRecoveryDispatch {
     request_id: String,
     epoch: i64,
     revision: i64,
+    budget_kind: ProviderRecoveryBudgetKind,
+}
+
+impl ProviderRecoveryDispatch {
+    pub(crate) fn budget_kind(&self) -> ProviderRecoveryBudgetKind {
+        self.budget_kind
+    }
 }
 
 #[derive(Debug)]
@@ -1145,6 +1152,7 @@ impl RuntimeDb {
                 request_id: request_id.to_owned(),
                 epoch: episode.epoch,
                 revision: episode.revision,
+                budget_kind: episode.kind,
             },
         ))
     }

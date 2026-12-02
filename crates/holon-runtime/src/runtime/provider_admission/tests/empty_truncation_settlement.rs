@@ -3,14 +3,26 @@ use crate::provider::{
     AgentProvider, ContinuationScopeId, ConversationMessage,
     OpenAiChatCompletionsProvider as ChatProvider, ProviderTurnRequest,
 };
-use crate::runtime_db::provider_admission::MAX_REQUESTS;
+use crate::{
+    config::ProviderTransportKind,
+    runtime::scheduler_executor::ScheduledMessage,
+    types::{BriefKind, TurnTerminalKind},
+};
 
-/// A real HTTP stand-in that answers each send with a real OpenAI Responses
+/// A real HTTP stand-in that answers each send with an OpenAI Chat Completions
 /// body, so the provider parses it into a `ProviderTurnResponse` itself.
 struct TruncationServer {
     url: String,
     calls: Arc<std::sync::atomic::AtomicUsize>,
+    observed: Arc<Mutex<Vec<ObservedRequest>>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ObservedRequest {
+    path: String,
+    model: String,
+    continuations: usize,
 }
 
 impl Drop for TruncationServer {
@@ -35,55 +47,79 @@ impl TruncationServer {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let app = Router::new().fallback(post(move |Json(body): Json<serde_json::Value>| {
-            let observed = observed.clone();
-            async move {
-                let number = observed.fetch_add(1, Ordering::SeqCst);
-                // The in-turn continuation carries this prompt.
-                let continuation = body.to_string().contains("Output token limit hit");
-                if matches!(case, Case::RateLimitedFirst) && number == 0 {
-                    return (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        [("retry-after", "120")],
-                        Json(serde_json::json!({
-                            "error": {
-                                "message": "quota exhausted",
-                                "type": "rate_limit_exceeded",
-                                "code": "rate_limit_exceeded"
-                            }
-                        })),
-                    )
-                        .into_response();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let call_counter = calls.clone();
+        let received = observed.clone();
+        let app = Router::new().fallback(post(
+            move |uri: axum::http::Uri, Json(body): Json<serde_json::Value>| {
+                let calls = call_counter.clone();
+                let received = received.clone();
+                async move {
+                    let number = calls.fetch_add(1, Ordering::SeqCst);
+                    let continuations = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|message| {
+                            message["role"] == "user"
+                                && message["content"]
+                                    .to_string()
+                                    .contains("Output token limit hit")
+                        })
+                        .count();
+                    received.lock().unwrap().push(ObservedRequest {
+                        path: uri.path().to_owned(),
+                        model: body["model"].as_str().unwrap().to_owned(),
+                        continuations,
+                    });
+                    if matches!(case, Case::RateLimitedFirst) && number == 0 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", "120")],
+                            Json(serde_json::json!({
+                                "error": {
+                                    "message": "quota exhausted",
+                                    "type": "rate_limit_exceeded",
+                                    "code": "rate_limit_exceeded"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let truncated = match case {
+                        Case::AlwaysEmpty => true,
+                        Case::EmptyThenText => continuations == 0,
+                        Case::RateLimitedFirst => true,
+                    };
+                    let (text, finish_reason, completion_tokens) = if truncated {
+                        // Truncated before any text was produced.
+                        ("", "length", 0u64)
+                    } else {
+                        ("deliverable report", "stop", 4u64)
+                    };
+                    Json(serde_json::json!({
+                        "id": format!("chatcmpl-{number}"),
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": text},
+                            "finish_reason": finish_reason
+                        }],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": completion_tokens}
+                    }))
+                    .into_response()
                 }
-                let truncated = match case {
-                    Case::AlwaysEmpty => true,
-                    Case::EmptyThenText => !continuation,
-                    Case::RateLimitedFirst => true,
-                };
-                let (text, finish_reason, completion_tokens) = if truncated {
-                    // Truncated before any text was produced.
-                    ("", "length", 0u64)
-                } else {
-                    ("deliverable report", "stop", 4u64)
-                };
-                Json(serde_json::json!({
-                    "id": format!("chatcmpl-{number}"),
-                    "object": "chat.completion",
-                    "choices": [{
-                        "index": 0,
-                        "message": {"role": "assistant", "content": text},
-                        "finish_reason": finish_reason
-                    }],
-                    "usage": {"prompt_tokens": 12, "completion_tokens": completion_tokens}
-                }))
-                .into_response()
-            }
-        }));
+            },
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Self { url, calls, task }
+        Self {
+            url,
+            calls,
+            observed,
+            task,
+        }
     }
 }
 
@@ -126,20 +162,6 @@ fn request(admission: &Arc<ProviderTurnAdmission>) -> ProviderTurnRequest {
     request
 }
 
-fn continuation(
-    request: &ProviderTurnRequest,
-    response: &ProviderTurnResponse,
-) -> ProviderTurnRequest {
-    let mut next = request.clone();
-    next.conversation.extend([
-        ConversationMessage::AssistantBlocks(response.blocks.clone()),
-        ConversationMessage::UserText(
-            "Output token limit hit. Continue exactly where you left off.".into(),
-        ),
-    ]);
-    next
-}
-
 async fn schedule_operator_turn(runtime: &RuntimeHandle) -> Arc<ProviderTurnAdmission> {
     runtime.enqueue(operator()).await.unwrap();
     let RunLoopPoll::Message(scheduled) = SchedulerDecisionExecutor::new(runtime)
@@ -155,45 +177,6 @@ async fn schedule_operator_turn(runtime: &RuntimeHandle) -> Arc<ProviderTurnAdmi
         ProviderRecoveryBudgetKind::Operator
     );
     admission
-}
-
-/// Mirror the runtime's guard-error pipeline: the local denial context is
-/// attached by `local_provider_dispatch_error`, never by the transport.
-async fn local_dispatch_denial(runtime: &RuntimeHandle, error: anyhow::Error) -> anyhow::Error {
-    runtime.local_provider_dispatch_error(error).await
-}
-
-/// Only the operator epoch of this key settled without a failure; a follow-up
-/// epoch that admission keys differently is not part of this assertion.
-fn assert_no_failure_rows_outside_operator_epoch(runtime: &RuntimeHandle, episode_key: &str) {
-    let rows = runtime
-        .runtime_db()
-        .with_read(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT r.outcome, e.budget_kind FROM provider_recovery_requests r
-                 JOIN provider_recovery_episodes e ON e.episode_key = r.episode_key
-                 WHERE r.episode_key = ?1 AND r.outcome IS NOT NULL",
-            )?;
-            let rows = statement.query_map([episode_key], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
-        })
-        .unwrap();
-    let operator_failures = rows
-        .iter()
-        .filter(|(outcome, kind)| {
-            kind == "operator"
-                && !matches!(
-                    outcome.as_str(),
-                    "non_recovery_response" | "available_response"
-                )
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        operator_failures.is_empty(),
-        "empty truncation must not settle as a failure in the operator epoch, got {operator_failures:?}"
-    );
 }
 
 /// No send in this episode settled as a failure.
@@ -239,6 +222,415 @@ where
         .unwrap()
         .join()
         .unwrap();
+}
+
+fn live_turn_runtime(home: &std::path::Path, url: &str) -> RuntimeHandle {
+    let mut config = admission_config(home, url);
+    config.fallback_models.clear();
+    config
+        .providers
+        .get_mut(&ProviderId::openai())
+        .unwrap()
+        .transport = ProviderTransportKind::OpenAiChatCompletions;
+    open_runtime(home, config)
+}
+
+async fn claim_operator_turn(runtime: &RuntimeHandle) -> (MessageEnvelope, ScheduledMessage) {
+    let input = operator();
+    let scheduled = claim_turn(runtime, input.clone()).await;
+    (input, scheduled)
+}
+
+async fn claim_turn(runtime: &RuntimeHandle, input: MessageEnvelope) -> ScheduledMessage {
+    runtime.enqueue(input.clone()).await.unwrap();
+    let RunLoopPoll::Message(scheduled) = SchedulerDecisionExecutor::new(runtime)
+        .poll()
+        .await
+        .unwrap()
+    else {
+        panic!("input must be scheduled");
+    };
+    assert_eq!(scheduled.message.id, input.id);
+    assert!(scheduled.scheduler_decision.model_reentry);
+    scheduled
+}
+
+async fn run_claimed_turn(runtime: &RuntimeHandle, scheduled: ScheduledMessage) {
+    let started = std::time::Instant::now();
+    let claimed = scheduled.message.clone();
+    let processing = runtime
+        .process_message_with_plan_deferred(
+            scheduled.message,
+            scheduled.dispatch_plan,
+            &scheduled.scheduler_decision,
+        )
+        .await;
+    runtime
+        .finish_scheduled_message_processing(
+            &claimed,
+            scheduled.running_state.current_run_id.as_deref().unwrap(),
+            started,
+            processing,
+        )
+        .await
+        .unwrap();
+}
+
+#[derive(Debug)]
+struct Charge {
+    episode_key: String,
+    epoch: i64,
+    scopes: String,
+    outcome: Option<String>,
+    failed_scope: Option<String>,
+}
+
+fn charges(runtime: &RuntimeHandle) -> Vec<Charge> {
+    runtime
+        .runtime_db()
+        .with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT episode_key, epoch, scopes_json, outcome, failed_scope_json
+                     FROM provider_recovery_requests ORDER BY rowid",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(Charge {
+                    episode_key: row.get(0)?,
+                    epoch: row.get(1)?,
+                    scopes: row.get(2)?,
+                    outcome: row.get(3)?,
+                    failed_scope: row.get(4)?,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+        .unwrap()
+}
+
+fn provider_failure_incident_counts(runtime: &RuntimeHandle) -> [i64; 4] {
+    runtime
+        .runtime_db()
+        .with_read(|connection| {
+            // Reservation may create resolved scope rows with zero failures.
+            // They are not availability incidents or cooldowns.
+            Ok(connection.query_row(
+                "SELECT (SELECT COUNT(*) FROM provider_quota_incidents
+                           WHERE resolved_at IS NULL OR consecutive_failures > 0 OR next_retry_at IS NOT NULL),
+                        (SELECT COUNT(*) FROM provider_transport_incidents
+                           WHERE resolved_at IS NULL OR consecutive_failures > 0
+                              OR next_retry_at IS NOT NULL OR server_not_before IS NOT NULL),
+                        (SELECT COUNT(*) FROM provider_route_throttle_incidents
+                           WHERE resolved_at IS NULL OR consecutive_failures > 0
+                              OR next_retry_at IS NOT NULL OR server_not_before IS NOT NULL),
+                        (SELECT COUNT(*) FROM provider_candidate_incidents
+                           WHERE resolved_at IS NULL OR consecutive_failures > 0
+                              OR next_retry_at IS NOT NULL OR server_not_before IS NOT NULL)",
+                [],
+                |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+            )?)
+        })
+        .unwrap()
+}
+
+async fn assert_clean_operator_truncation_turn(case: Case, expected_requests: usize) {
+    let server = TruncationServer::start(case).await;
+    let home = tempfile::tempdir().unwrap();
+    let runtime = live_turn_runtime(home.path(), &server.url);
+    let (input, scheduled) = claim_operator_turn(&runtime).await;
+    let admission = scheduled.dispatch_plan.provider_admission.clone().unwrap();
+    let first = admission.episode().unwrap();
+    assert_eq!(first.kind, ProviderRecoveryBudgetKind::Operator);
+    assert_eq!(first.total_requests, 0);
+    let incidents = provider_failure_incident_counts(&runtime);
+    assert_eq!(incidents, [0; 4]);
+
+    run_claimed_turn(&runtime, scheduled).await;
+
+    let rows = charges(&runtime);
+    let turns = runtime.storage().read_recent_turns(8).unwrap();
+    let events = runtime.storage().read_recent_events(200).unwrap();
+    let requests = server.observed.lock().unwrap();
+    let episode = admission.episode().unwrap();
+    let diagnostics = || {
+        let terminal_failures: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "queue_entry_settled" | "runtime_error" | "turn_terminal_settlement_failed"
+                )
+            })
+            .collect();
+        format!("episode={episode:?}, charges={rows:?}, IO={requests:?}, terminals={:?}, failures={terminal_failures:?}",
+            turns.iter().map(|turn| &turn.terminal).collect::<Vec<_>>())
+    };
+    let initial = rows
+        .first()
+        .unwrap_or_else(|| panic!("first operator dispatch must be charged: {}", diagnostics()));
+    assert_eq!(initial.episode_key, first.key());
+    assert_eq!(initial.epoch, first.epoch());
+    // Must fail here with the historical persisted outcome, not merely for missing continuation.
+    assert_eq!(
+        initial.outcome.as_deref(),
+        Some("non_recovery_response"),
+        "first real operator empty-length dispatch outcome"
+    );
+    assert_eq!(rows.len(), expected_requests, "{}", diagnostics());
+    assert_eq!(requests.len(), expected_requests, "{}", diagnostics());
+    for (index, (row, request)) in rows.iter().zip(requests.iter()).enumerate() {
+        assert_eq!(row.episode_key, first.key());
+        assert_eq!(row.epoch, first.epoch() + i64::try_from(index).unwrap());
+        assert_eq!(row.scopes, initial.scopes);
+        assert!(row.failed_scope.is_none(), "{row:?}");
+        assert_eq!(request.continuations, index);
+        assert_eq!(request.path, "/v1/chat/completions");
+        assert_eq!(request.model, "gpt-5.4");
+    }
+    assert_eq!(episode.kind, ProviderRecoveryBudgetKind::Network);
+    assert_eq!(episode.epoch(), rows.last().unwrap().epoch);
+    assert_eq!(episode.total_requests as usize, expected_requests);
+    assert!(runtime
+        .runtime_db()
+        .provider_admission_blocked(&admission.candidate.scopes, runtime.now())
+        .unwrap()
+        .is_none());
+    assert_eq!(provider_failure_incident_counts(&runtime), incidents);
+
+    assert_eq!(turns.len(), 1);
+    let turn = &turns[0];
+    assert_eq!(
+        turn.trigger
+            .as_ref()
+            .and_then(|trigger| trigger.message_id.as_deref()),
+        Some(input.id.as_str())
+    );
+    assert!(turn.input_message_ids.contains(&input.id));
+    for event in events
+        .iter()
+        .filter(|event| event.kind == "provider_request_started")
+    {
+        assert_eq!(event.data["turn_id"], turn.turn_id);
+    }
+    let rounds: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "provider_round_completed")
+        .collect();
+    assert_eq!(rounds.len(), expected_requests);
+    assert_eq!(rounds[0].data["stop_reason"], "length");
+    assert_eq!(rounds[0].data["text_char_count"], 0);
+    assert_eq!(rounds[0].data["tool_call_count"], 0);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "max_output_tokens_recovery")
+            .count(),
+        expected_requests - 1
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event.kind.as_str(),
+            "provider_dispatch_rejected"
+                | "runtime_error"
+                | "turn_terminal_settlement_failed"
+                | "turn_terminal_brief_settlement_failed"
+        )),
+        "{}",
+        diagnostics()
+    );
+    assert!(turn.runtime_failure.is_none(), "{}", diagnostics());
+    let settlements: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "queue_entry_settled" && event.data["message_id"] == input.id)
+        .collect();
+    assert_eq!(settlements.len(), 1, "{settlements:?}");
+    let exhaustion: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "max_output_tokens_recovery_exhausted")
+        .collect();
+    let briefs = runtime.storage().read_recent_briefs(10).unwrap();
+    let brief = briefs
+        .iter()
+        .find(|brief| brief.turn_id.as_deref() == Some(turn.turn_id.as_str()))
+        .expect("the original Turn must emit a Brief");
+
+    if matches!(case, Case::AlwaysEmpty) {
+        assert_eq!(exhaustion.len(), 1);
+        assert_eq!(exhaustion[0].data["attempts"], 2);
+        assert_eq!(exhaustion[0].data["stop_reason"], "length");
+        assert_eq!(
+            turn.terminal.as_ref().unwrap().kind,
+            TurnTerminalKind::Aborted
+        );
+        assert_eq!(brief.kind, BriefKind::Failure);
+        assert!(brief.text.contains("output recovery was exhausted"));
+        assert_ne!(settlements[0].data["reason"], "runtime_error");
+        assert_ne!(settlements[0].data["reason"], "terminal_settlement_failed");
+    } else {
+        assert!(exhaustion.is_empty());
+        assert_eq!(rows[1].outcome.as_deref(), Some("available_response"));
+        assert_eq!(
+            turn.terminal.as_ref().unwrap().kind,
+            TurnTerminalKind::Completed
+        );
+        assert_eq!(settlements[0].data["status"], "processed");
+        assert_eq!(brief.text, "deliverable report");
+    }
+}
+
+#[test]
+fn operator_empty_then_text_continues_and_processes_original_input() {
+    spawn_runtime("operator-empty-then-text", || {
+        assert_clean_operator_truncation_turn(Case::EmptyThenText, 2)
+    });
+}
+
+#[test]
+fn operator_always_empty_exhausts_two_output_continuations() {
+    spawn_runtime("operator-always-empty", || {
+        assert_clean_operator_truncation_turn(Case::AlwaysEmpty, 3)
+    });
+}
+
+#[test]
+fn independent_network_empty_length_does_not_start_output_recovery() {
+    spawn_runtime("independent-network-empty-length", || async {
+        let server = TruncationServer::start(Case::AlwaysEmpty).await;
+        let home = tempfile::tempdir().unwrap();
+        let runtime = live_turn_runtime(home.path(), &server.url);
+        let input = MessageEnvelope::new(
+            "default",
+            MessageKind::InternalFollowup,
+            MessageOrigin::System {
+                subsystem: "test_followup".into(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "continue".into(),
+            },
+        )
+        .with_admission(
+            MessageDeliverySurface::RuntimeSystem,
+            AdmissionContext::RuntimeOwned,
+        );
+        let scheduled = claim_turn(&runtime, input).await;
+        let admission = scheduled.dispatch_plan.provider_admission.clone().unwrap();
+        assert_eq!(
+            admission.episode().unwrap().kind,
+            ProviderRecoveryBudgetKind::Network
+        );
+        run_claimed_turn(&runtime, scheduled).await;
+
+        let rows = charges(&runtime);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].outcome.as_deref(), Some("other_failure"));
+        let observed = server.observed.lock().unwrap();
+        assert_eq!(observed.len(), 1, "{observed:?}");
+        assert_eq!(observed[0].continuations, 0);
+        let events = runtime.storage().read_recent_events(200).unwrap();
+        assert!(!events.iter().any(|event| matches!(
+            event.kind.as_str(),
+            "max_output_tokens_recovery" | "max_output_tokens_recovery_exhausted"
+        )));
+    });
+}
+
+#[test]
+fn operator_empty_truncation_with_pending_dispatch_does_not_advance_epoch() {
+    spawn_runtime("operator-empty-with-pending-dispatch", || async {
+        let server = TruncationServer::start(Case::EmptyThenText).await;
+        let home = tempfile::tempdir().unwrap();
+        let runtime = live_turn_runtime(home.path(), &server.url);
+        let (input, scheduled) = claim_operator_turn(&runtime).await;
+        let admission = scheduled.dispatch_plan.provider_admission.clone().unwrap();
+        let first = admission.episode().unwrap();
+        assert_eq!(first.kind, ProviderRecoveryBudgetKind::Operator);
+
+        // Model another dispatch whose response is still outstanding. Use the
+        // same canonical attempt and the actual atomic admission transaction
+        // on a non-overlapping route; no outcome is inserted for that send.
+        let other_scope =
+            ProviderAdmissionScope::transport("openai", "http://127.0.0.1:1/v1").unwrap();
+        assert!(!admission.candidate.scopes.contains(&other_scope));
+        let pending = runtime
+            .runtime_db()
+            .admit_provider_recovery_dispatch_for_attempt(
+                &first,
+                &[other_scope],
+                "pending-independent-dispatch",
+                first.candidate_cursor,
+                &admission.attempt,
+                runtime.now(),
+                PROBE_LEASE,
+                true,
+            )
+            .unwrap();
+        assert!(
+            matches!(pending, ProviderRecoveryDispatchAdmission::Charged { .. }),
+            "{pending:?}"
+        );
+        assert_eq!(charges(&runtime).len(), 1);
+        let incidents = provider_failure_incident_counts(&runtime);
+        assert_eq!(incidents, [0; 4]);
+
+        run_claimed_turn(&runtime, scheduled).await;
+
+        let rows = charges(&runtime);
+        assert_eq!(
+            rows.len(),
+            2,
+            "one prior charge and one Turn charge: {rows:?}"
+        );
+        assert!(rows.iter().all(|row| row.episode_key == first.key()
+            && row.epoch == first.epoch()
+            && row.failed_scope.is_none()));
+        assert!(rows[0].outcome.is_none());
+        assert_eq!(rows[1].outcome.as_deref(), Some("non_recovery_response"));
+        let observed = server.observed.lock().unwrap();
+        assert_eq!(observed.len(), 1, "{observed:?}");
+        assert_eq!(observed[0].continuations, 0);
+        let episode = admission.episode().unwrap();
+        assert_eq!(episode.epoch(), first.epoch());
+        assert_eq!(episode.kind, ProviderRecoveryBudgetKind::Operator);
+        assert_ne!(episode.state, ProviderRecoveryBudgetState::Resolved);
+        assert_eq!(episode.total_requests, 2);
+        assert_eq!(provider_failure_incident_counts(&runtime), incidents);
+        assert!(runtime
+            .runtime_db()
+            .provider_admission_blocked(&admission.candidate.scopes, runtime.now())
+            .unwrap()
+            .is_none());
+        let events = runtime.storage().read_recent_events(200).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "max_output_tokens_recovery")
+                .count(),
+            1
+        );
+        let denied = events
+            .iter()
+            .find(|event| event.kind == "provider_dispatch_rejected")
+            .expect("production admission must diagnose the same-scope continuation");
+        assert_eq!(denied.data["dispatch_occurred"], false);
+        assert_eq!(denied.data["episode_key"], first.key());
+        assert_eq!(denied.data["epoch"], first.epoch());
+        let cause = ProviderRecoveryDispatchDenial::ScopeAlreadyAttempted;
+        assert!(
+            [
+                LocalDispatchDenial::Dispatch(cause).to_string(),
+                LocalDispatchDenial::Reservation(cause).to_string()
+            ]
+            .iter()
+            .any(|reason| denied.data["denial"] == reason.as_str()),
+            "{denied:?}"
+        );
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "queue_entry_settled"
+                && event.data["message_id"] == input.id
+                && event.data["status"] == "processed"));
+    });
 }
 
 #[test]
