@@ -68,6 +68,18 @@ pub(crate) use holon_storage::evidence::context_evidence_by_id_on;
 mod active_wait_material;
 use active_wait_material::active_wait_records;
 
+const MESSAGES_APPEND: RuntimeDbWriteContext =
+    RuntimeDbWriteContext::sync("messages.append", "messages");
+const MESSAGES_UPSERT: RuntimeDbWriteContext =
+    RuntimeDbWriteContext::sync("messages.upsert", "messages");
+const TRANSCRIPTS_APPEND: RuntimeDbWriteContext =
+    RuntimeDbWriteContext::sync("transcripts.append", "transcript_entries");
+const TRANSCRIPTS_UPSERT: RuntimeDbWriteContext =
+    RuntimeDbWriteContext::sync("transcripts.upsert", "transcript_entries");
+const TURN_RECORDS_UPSERT: RuntimeDbWriteContext =
+    RuntimeDbWriteContext::sync("turn_records.upsert", "turn_records");
+const BRIEFS_APPEND: RuntimeDbWriteContext = RuntimeDbWriteContext::sync("briefs.append", "briefs");
+
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 #[path = "repositories/active_wait_material_tests.rs"]
@@ -523,7 +535,11 @@ impl AgentStateRepository<'_> {
         use crate::runtime::resident_input_evidence::InputEvidenceScope;
         use crate::runtime_db::transitions::{StartupInputRecoveryScope, TransitionFaultPoint};
 
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync(
+            "agent_states.reconcile_stale_waits_at_startup",
+            "agent_states",
+        );
+        self.db.transaction_with_context(context, |tx| {
             let scheduling_material=if let Some((request,accounting,ledger))=scheduling {
                 let (scopes,admission,_)=preparation.context("Scheduling startup lacks original exclusive actor")?;
                 Some(super::scheduling_snapshot::StartupSchedulingMaterial::prepare_tx(tx,scopes,accounting,request,ledger,admission)?)
@@ -3492,8 +3508,10 @@ impl WaitConditionRepository<'_> {
     }
 
     pub fn upsert(&self, record: &WaitConditionRecord) -> Result<()> {
-        self.db
-            .transaction(|tx| upsert_wait_condition_tx(tx, record).map(|_| ()))
+        self.db.transaction_with_context(
+            RuntimeDbWriteContext::sync("wait_conditions.upsert", "wait_conditions"),
+            |tx| upsert_wait_condition_tx(tx, record).map(|_| ()),
+        )
     }
 
     pub fn latest_all(&self) -> Result<Vec<WaitConditionRecord>> {
@@ -3761,7 +3779,11 @@ impl WaitConditionRepository<'_> {
         agent_id: &str,
         cancelled_at: chrono::DateTime<Utc>,
     ) -> Result<usize> {
-        self.db.transaction(|tx| {
+        let context = RuntimeDbWriteContext::sync(
+            "wait_conditions.cancel_unresolved_for_agent",
+            "wait_conditions",
+        );
+        self.db.transaction_with_context(context, |tx| {
             let mut statement = tx.prepare(
                 "SELECT payload_json
                  FROM wait_conditions
@@ -3788,13 +3810,17 @@ impl WaitConditionRepository<'_> {
 
 impl QueueEntryRepository<'_> {
     pub fn upsert(&self, record: &QueueEntryRecord) -> Result<()> {
-        self.db
-            .transaction(|tx| upsert_queue_entry_tx(tx, record).map(|_| ()))
+        self.db.transaction_with_context(
+            RuntimeDbWriteContext::sync("queue_entries.upsert", "queue_entries"),
+            |tx| upsert_queue_entry_tx(tx, record).map(|_| ()),
+        )
     }
 
     pub fn try_claim_queued_message(&self, record: &QueueEntryRecord) -> Result<bool> {
-        self.db
-            .transaction(|tx| try_claim_queued_message_tx(tx, record))
+        self.db.transaction_with_context(
+            RuntimeDbWriteContext::sync("queue_entries.claim", "queue_entries"),
+            |tx| try_claim_queued_message_tx(tx, record),
+        )
     }
 
     pub fn latest(&self, message_id: &str) -> Result<Option<QueueEntryRecord>> {
@@ -5560,11 +5586,12 @@ fn settle_cancelled_timer_waits_tx(
 
 impl TurnRecordRepository<'_> {
     pub fn upsert(&self, record: &TurnRecord) -> Result<()> {
-        self.db.transaction(|tx| upsert_turn_record_tx(tx, record))
+        self.db
+            .transaction_with_context(TURN_RECORDS_UPSERT, |tx| upsert_turn_record_tx(tx, record))
     }
 
     pub fn upsert_committed(&self, record: &TurnRecord) -> Result<CommittedTurnRecord> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TURN_RECORDS_UPSERT, |tx| {
             upsert_turn_record_tx(tx, record)?;
             committed_turn_record_tx(tx, &record.agent_id, &record.turn_id)
         })
@@ -5637,7 +5664,7 @@ impl MessageRepository<'_> {
     }
 
     pub fn upsert_committed(&self, message: &MessageEnvelope) -> Result<MessageEnvelope> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(MESSAGES_UPSERT, |tx| {
             upsert_message_tx(tx, message)?;
             committed_message_tx(tx, &message.agent_id, &message.id)
         })
@@ -5648,7 +5675,7 @@ impl MessageRepository<'_> {
         message: &MessageEnvelope,
         changes: &[RuntimeIndexChange],
     ) -> Result<MessageEnvelope> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(MESSAGES_APPEND, |tx| {
             let (appended, inserted) = append_message_tx(tx, message)?;
             if inserted {
                 insert_runtime_index_changes_tx(tx, changes)?;
@@ -5671,7 +5698,7 @@ impl MessageRepository<'_> {
         message: &MessageEnvelope,
         changes: &[RuntimeIndexChange],
     ) -> Result<MessageEnvelope> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(MESSAGES_UPSERT, |tx| {
             upsert_message_tx(tx, message)?;
             insert_runtime_index_changes_tx(tx, changes)?;
             committed_message_tx(tx, &message.agent_id, &message.id)
@@ -5686,7 +5713,7 @@ impl MessageRepository<'_> {
         &self,
         messages: &[MessageEnvelope],
     ) -> Result<Vec<MessageEnvelope>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(MESSAGES_UPSERT, |tx| {
             for message in messages {
                 upsert_message_tx(tx, message)?;
             }
@@ -5942,14 +5969,14 @@ impl TranscriptRepository<'_> {
     }
 
     pub fn upsert_committed(&self, entry: &TranscriptEntry) -> Result<TranscriptEntry> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TRANSCRIPTS_UPSERT, |tx| {
             upsert_transcript_entry_tx(tx, entry)?;
             committed_transcript_tx(tx, &entry.agent_id, &entry.id)
         })
     }
 
     pub fn append(&self, entry: &TranscriptEntry) -> Result<TranscriptEntry> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TRANSCRIPTS_APPEND, |tx| {
             append_transcript_entry_tx(tx, entry)?;
             committed_transcript_tx(tx, &entry.agent_id, &entry.id)
         })
@@ -5963,7 +5990,7 @@ impl TranscriptRepository<'_> {
         &self,
         entries: &[TranscriptEntry],
     ) -> Result<Vec<TranscriptEntry>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TRANSCRIPTS_UPSERT, |tx| {
             for entry in entries {
                 upsert_transcript_entry_tx(tx, entry)?;
             }
@@ -6053,7 +6080,7 @@ impl EvidenceRepository<'_> {
     }
 
     pub fn append_message_committed(&self, message: &MessageEnvelope) -> Result<MessageEnvelope> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(MESSAGES_APPEND, |tx| {
             insert_message_evidence_tx(tx, message)?;
             committed_message_tx(tx, &message.agent_id, &message.id)
         })
@@ -6067,7 +6094,7 @@ impl EvidenceRepository<'_> {
         &self,
         entry: &TranscriptEntry,
     ) -> Result<TranscriptEntry> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TRANSCRIPTS_APPEND, |tx| {
             insert_transcript_evidence_tx(tx, entry)?;
             committed_transcript_tx(tx, &entry.agent_id, &entry.id)
         })
@@ -6115,7 +6142,7 @@ impl EvidenceRepository<'_> {
     }
 
     pub fn append_brief_committed(&self, brief: &BriefRecord) -> Result<BriefRecord> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(BRIEFS_APPEND, |tx| {
             insert_brief_evidence_tx(tx, brief)?;
             committed_brief_tx(tx, &brief.agent_id, &brief.id)
         })
@@ -6135,7 +6162,7 @@ impl EvidenceRepository<'_> {
         brief: &BriefRecord,
         changes: &[RuntimeIndexChange],
     ) -> Result<BriefRecord> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(BRIEFS_APPEND, |tx| {
             insert_brief_evidence_tx(tx, brief)?;
             insert_runtime_index_changes_tx(tx, changes)?;
             committed_brief_tx(tx, &brief.agent_id, &brief.id)
@@ -6152,15 +6179,16 @@ impl EvidenceRepository<'_> {
         event: &crate::types::AuditEvent,
         changes: &[RuntimeIndexChange],
     ) -> Result<crate::runtime_db::evidence::BriefCreatedCommit> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(BRIEFS_APPEND, |tx| {
             append_brief_with_created_event_tx(tx, agent_id, brief, event, changes)
         })
     }
 
     pub fn append_delivery_summary(&self, record: &DeliverySummaryRecord) -> Result<()> {
-        let outcome = self
-            .db
-            .transaction(|tx| insert_delivery_summary_evidence_tx(tx, record));
+        let outcome = self.db.transaction_with_context(
+            RuntimeDbWriteContext::sync("delivery_summaries.append", "delivery_summaries"),
+            |tx| insert_delivery_summary_evidence_tx(tx, record),
+        );
         // An uncertain commit also requires the next compatibility read to
         // reload. The write may have moved an existing ID to another WorkItem.
         self.db.writer.bump_delivery_summary_generation();
@@ -9121,7 +9149,7 @@ impl TurnRecordRepository<'_> {
         scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
         record: &TurnRecord,
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<CommittedTurnRecord>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TURN_RECORDS_UPSERT, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
@@ -9159,7 +9187,7 @@ impl MessageRepository<'_> {
         record: &MessageEnvelope,
         changes: &[RuntimeIndexChange],
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<MessageEnvelope>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(MESSAGES_UPSERT, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
@@ -9187,7 +9215,7 @@ impl MessageRepository<'_> {
         record: &MessageEnvelope,
         changes: &[RuntimeIndexChange],
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<MessageEnvelope>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(MESSAGES_APPEND, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
@@ -9219,7 +9247,7 @@ impl TranscriptRepository<'_> {
         scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
         record: &TranscriptEntry,
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<TranscriptEntry>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TRANSCRIPTS_UPSERT, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
@@ -9246,7 +9274,7 @@ impl TranscriptRepository<'_> {
         scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
         record: &TranscriptEntry,
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<TranscriptEntry>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TRANSCRIPTS_APPEND, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
@@ -9276,7 +9304,7 @@ impl EvidenceRepository<'_> {
         scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
         record: &MessageEnvelope,
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<MessageEnvelope>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(MESSAGES_APPEND, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
@@ -9302,7 +9330,7 @@ impl EvidenceRepository<'_> {
         scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
         record: &TranscriptEntry,
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<TranscriptEntry>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(TRANSCRIPTS_APPEND, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
@@ -9359,7 +9387,7 @@ impl EvidenceRepository<'_> {
         record: &BriefRecord,
         changes: &[RuntimeIndexChange],
     ) -> Result<super::input_evidence_writes::InputEvidenceCommit<BriefRecord>> {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(BRIEFS_APPEND, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
@@ -9391,7 +9419,7 @@ impl EvidenceRepository<'_> {
     ) -> Result<
         super::input_evidence_writes::InputEvidenceCommit<super::evidence::BriefCreatedCommit>,
     > {
-        self.db.transaction(|tx| {
+        self.db.transaction_with_context(BRIEFS_APPEND, |tx| {
             super::input_evidence_writes::validate_input_evidence_scope_tx(
                 tx,
                 scope,
