@@ -414,6 +414,38 @@ fn stored_on(tx: &Transaction<'_>, agent: &str, key: &WorkKey) -> Result<Option<
     }))
 }
 
+/// Restore the shadow alias that a pre-v125 writer would have recorded.
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+pub(crate) fn restore_legacy_work_alias_for_test(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    work_id: &str,
+) -> Result<()> {
+    let key = WorkKey::new(WorkFamily::Work, work_id);
+    let stored = stored_on(tx, agent_id, &key)?.context("missing test Work row")?;
+    let (incarnation, revision): (i64, i64) = tx.query_row(
+        "SELECT identity_incarnation,work_publication_revision
+         FROM work_items WHERE agent_id=?1 AND work_item_id=?2",
+        params![agent_id, work_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    tx.execute(
+        "INSERT INTO work_domain_records
+         (agent_id,identity_incarnation,family,record_id,revision,availability,
+          content_digest,fingerprint_json)
+         VALUES (?1,?2,'work',?3,?4,'present',?5,?6)",
+        params![
+            agent_id,
+            incarnation,
+            work_id,
+            revision,
+            stored.digest(),
+            serde_json::to_string(&stored.fingerprint)?
+        ],
+    )?;
+    Ok(())
+}
+
 pub(super) fn canonical_wait_record_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
