@@ -27,12 +27,15 @@ LLM turn per inbound HTTP request or losing intermediate payloads to blind
 
 The Event Inbox core is intentionally **source-agnostic**:
 
-1. **Tier 1 — Unified Agent Webhook Ingress (Zero-Plugin Default)**:
-   Each agent exposes a single default [External Trigger](./external-trigger-capability.md)
-   webhook endpoint (`POST /api/callbacks/wake/{token}`, managed via
-   `holon agent trigger`). All valid callbacks commit into the target agent's
-   Event Inbox before signalling the wake gate—eliminating any split between a
-   "lossy wake webhook" and a "flood-prone enqueue webhook."
+1. **Tier 1 — Dedicated Inbox Webhook Ingress (Zero-Plugin Default, Side-by-Side Coexistence)**:
+   Each agent can provision dedicated Inbox Webhook capabilities (`POST /api/inbox/webhooks/{token}`,
+   managed via `holon inbox webhook <url|list|rotate|revoke>`) whose token hashes
+   and window policies live entirely inside `inbox.db`. All valid deliveries
+   commit into `inbox.db` before signalling the wake gate—while leaving the
+   existing [External Trigger](./external-trigger-capability.md) callback
+   (`POST /api/callbacks/wake/{token}`, `holon agent trigger`) completely
+   untouched so live external `AgentInbox` deployments coexist with zero
+   compatibility risk during rollout and eventual cutover.
 2. **Tier 2 — Structured Standing Subscriptions (MCP Events `SEP-3415`)**:
    External MCP Event servers (`io.modelcontextprotocol/events`) supply typed
    `poll`, `stream`, or signed `webhook` occurrences into the same host-owned
@@ -80,7 +83,7 @@ into `holon-runtime`:
 
 | Tier | Intake Source | Purpose |
 | :--- | :--- | :--- |
-| **Tier 1: Providerless Webhook Ingress** | Agent [External Trigger](./external-trigger-capability.md) HTTP callback | Single per-agent webhook URL providing zero-plugin durable buffering + coalesced wake for bare-URL third-party webhooks, scripts, alerts, and push-only hooks. |
+| **Tier 1: Dedicated Inbox Webhook Ingress** | `POST /api/inbox/webhooks/{token}` (`holon inbox webhook`) | Self-contained `inbox.db` capability URLs providing zero-plugin durable buffering + coalesced wake for third-party webhooks, scripts, and alerts without disturbing legacy `/api/callbacks/wake/{token}` callers. |
 | **Tier 2: Standing Subscriptions** | External MCP Event servers (`io.modelcontextprotocol/events`, `SEP-3415`: `poll`, `stream`, signed `webhook`) | Resource-scoped typed event streams with upstream cursor checkpoints, explicit operator grants, domain settle rollup, and gap detection. |
 
 Existing external `AgentInbox` deployments continue to work unchanged during
@@ -113,19 +116,22 @@ state transitions:
 
 Following [Prompt Single-Owner Architecture and Tool Surface Convergence](./prompt-ownership-and-tool-surface-convergence.md):
 
-- **No sprawl of standing Native Tools**: Reading batches, acknowledging
-  entries, and managing subscriptions are exposed through **`holon inbox` CLI
-  subcommands** + offline `holon docs` (`L5`), not as 7–8 permanent model-facing
-  JSON tool schemas in `tools[]`.
+- **No sprawl of standing Native Tools or premature prompt/docs noise**: Reading
+  batches, acknowledging entries, managing Inbox Webhooks, and managing
+  subscriptions are exposed through **`holon inbox` CLI subcommands**, not as
+  7–8 permanent model-facing JSON tool schemas in `tools[]`. Embedded
+  `holon docs inbox` manuals are intentionally deferred until agents actively
+  cut over to built-in Event Inbox workflows so unaffected agents see zero
+  prompt or manual-catalog distraction.
 - **Native `WaitFor` reuse**: Only `WaitFor(wake = "external", ...)` remains a
-  first-class Native Tool, extended to accept a local inbox wait selector
-  (`binding_id`, `after_position`, optional `subject`) because `WaitFor` is a
-  turn-settling scheduler primitive.
+  first-class Native Tool, extended in a dedicated follow-up slice to accept a
+  local inbox wait selector (`binding_id`, `after_position`, optional `subject`)
+  because `WaitFor` is a turn-settling scheduler primitive.
 - **Just-in-time wake guidance (`L4` / Turn Envelope)**: Ordinary turns pay zero
   system-prompt tokens for inbox rules. When a coalesced inbox notification
-  wakes an agent, the wake envelope itself states the unread count,
-  `high_water_position`, and exact CLI commands (`holon inbox read` /
-  `holon inbox ack --through <pos>`).
+  wakes an agent that actually received inbox events, the wake envelope itself
+  is self-describing—stating the unread count, `through_position`, and exact CLI
+  commands (`holon inbox read` / `holon inbox ack --through <pos>`).
 - **No-shell profile fallback**: If a `process_execution_exposed = false` agent
   profile explicitly requires direct inbox access in the future, expose at most
   one profile-gated `Inbox` tool to that profile rather than adding standing
@@ -237,11 +243,11 @@ CREATE TABLE inbox_agent_state (
 CREATE INDEX idx_inbox_agent_state_pending_wake
     ON inbox_agent_state (eligible_wake_position, discharged_position, wake_hold_until);
 
--- 2. Intake bindings: default ExternalTrigger binding (Tier 1) + MCP subscriptions (Tier 2).
+-- 2. Intake bindings: Inbox Webhooks (Tier 1) + MCP subscriptions (Tier 2).
 CREATE TABLE inbox_bindings (
     binding_id         TEXT PRIMARY KEY,
     owner_agent_id     TEXT NOT NULL,
-    kind               TEXT NOT NULL, -- 'external_trigger' | 'mcp_subscription'
+    kind               TEXT NOT NULL, -- 'webhook' | 'external_trigger' | 'mcp_subscription'
     generation         INTEGER NOT NULL DEFAULT 1,
     notify_policy      TEXT NOT NULL DEFAULT 'coalesced', -- 'coalesced' | 'quiet'
     quiet_window_ms    INTEGER NOT NULL DEFAULT 0,
@@ -339,6 +345,23 @@ CREATE TABLE inbox_wait_claims (
 
 CREATE INDEX idx_inbox_wait_claims_active_match
     ON inbox_wait_claims (binding_id, binding_generation, admission_status, after_position);
+
+-- 7. Dedicated capability tokens for Tier 1 Inbox Webhooks (self-contained in inbox.db,
+--    zero coupling to RuntimeDb external_triggers; migrated cleanly from user_version 1 -> 2).
+CREATE TABLE inbox_webhook_tokens (
+    binding_id         TEXT PRIMARY KEY REFERENCES inbox_bindings(binding_id) ON DELETE CASCADE,
+    owner_agent_id     TEXT NOT NULL,
+    webhook_name       TEXT NOT NULL,
+    token_sha256       TEXT NOT NULL UNIQUE,
+    token_fingerprint  TEXT NOT NULL,
+    token_secret       TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    UNIQUE (owner_agent_id, webhook_name)
+);
+
+CREATE INDEX idx_inbox_webhook_tokens_owner
+    ON inbox_webhook_tokens (owner_agent_id);
 ```
 
 ### Ordering and Deduplication Rules
@@ -485,18 +508,49 @@ can return a page from the same transaction. The ledger lives in the runtime
 state directory as `inbox.db`, independently of the runtime database. Live
 callback intake, wake dispatch, and deletion cleanup remain B3 work.
 
-### 2. Unified Agent Webhook Coordination (`#4774` / `#4772`)
+### 2. Dedicated Inbox Webhook Ingress & Legacy Coexistence (`#4779` / `#4772`)
 
-Each agent maintains a single default External Trigger webhook URL managed via
-`holon agent trigger <url|status|rotate|revoke>`:
+To avoid breaking existing external `AgentInbox` deployments that rely on the
+legacy [External Trigger](./external-trigger-capability.md) wake callback
+(`POST /api/callbacks/wake/{token}`, `holon agent trigger`), Tier 1 Inbox
+Webhooks use a dedicated, side-by-side HTTP ingress and CLI surface backed
+entirely by `inbox.db`:
 
-- Incoming `POST /api/callbacks/wake/{token}` deliveries commit into the target
-  agent's `external_trigger` `InboxBinding` in `inbox.db` and flow through the
-  wake gate—no separate second webhook URL is needed.
-- Rotating or revoking the trigger (`holon agent trigger rotate|revoke`) bumps
-  `inbox_bindings.generation` (or marks it `revoked`) so stale tokens stop
-  intake and wait matching immediately while already-retained `inbox.db` entries
-  remain auditable under owner policy.
+- **Public capability-token ingress (`POST /api/inbox/webhooks/{token}`)**:
+  - Resolves `sha256(token)` in `inbox_webhook_tokens` (`O(1)` lookup inside
+    `inbox.db`, zero `RuntimeDb` writer lock and zero synchronous cold-agent
+    activation on the HTTP thread) and verifies target agent liveness.
+  - Extracts optional standard headers automatically:
+    - `external_event_id`: first non-empty of `Idempotency-Key`, `Webhook-Id`,
+      `X-GitHub-Delivery`, `X-Request-Id`;
+    - `event_name`: first non-empty of `X-Holon-Event`, `X-GitHub-Event`, or
+      default `"webhook"`;
+    - `group_key` / `subject` / `wake_class`: optional `X-Holon-Group-Key`,
+      `X-Holon-Subject`, `X-Holon-Wake-Class` (`immediate` | `windowed` |
+      `record_only`; defaults to `windowed` when `binding.quiet_window_ms > 0`,
+      otherwise `immediate`).
+  - Returns `202 Accepted` (`{ "ok": true, "binding_id", "disposition", "entry_id", "position" }`)
+    once `inbox.db` commits; returns `413` on `PayloadBytes` backpressure and
+    `429` on `UnreadCount` / `UnreadBytes` backpressure so upstream senders back
+    off without silent data loss.
+- **Control & CLI management (`holon inbox webhook`)**:
+  - `holon inbox webhook url [--name default] [--agent <id>] [--quiet-window-ms <ms>] [--max-hold-ms <ms>] [--policy coalesced|quiet]`
+    (`POST /api/control/agents/{agent_id}/inbox/webhooks/ensure`, `Cache-Control: no-store`):
+    idempotently creates or updates the named webhook binding (default name
+    `"default"`) and returns its full `webhook_url`.
+  - `holon inbox webhook list [--agent <id>]`
+    (`GET /api/control/agents/{agent_id}/inbox/webhooks`): lists bindings with
+    `token_fingerprint`, window settings, and health (`GET` never returns plain
+    tokens or URLs).
+  - `holon inbox webhook rotate [--name default] [--agent <id>]`
+    (`POST /api/control/agents/{agent_id}/inbox/webhooks/rotate`, `Cache-Control: no-store`):
+    generates a new token, bumps `inbox_bindings.generation`, and returns the
+    new `webhook_url` while keeping previously received entries readable.
+  - `holon inbox webhook revoke [--name default] [--agent <id>]`
+    (`POST /api/control/agents/{agent_id}/inbox/webhooks/revoke`): revokes the
+    binding and bumps generation so further deliveries fail immediately.
+  - Ambient `x-holon-caller-agent-id` / `HOLON_CALLER_*` enforces `self`-only
+    scope AND checks `allows_external_trigger_capability()` (fail closed).
 
 ### 3. Tier 2 MCP Event Plugin Wire Boundary (`SEP-3415`)
 
@@ -543,20 +597,27 @@ When structured subscriptions are enabled in Phase 2:
 
 Tracked under `#4772`:
 
-### Phase 1 — Core `inbox.db` Ledger, `holon inbox` CLI & Unified Webhook Ingress
+### Phase 1 — Core `inbox.db` Ledger, `holon inbox` CLI & Dedicated Webhook Ingress
 
-1. **B1 (`#4777`)**: Implement the isolated 6-table `inbox.db` store, `O(1)`
+1. **B1 (`#4777`, completed)**: Implement the isolated `inbox.db` store, `O(1)`
    `inbox_agent_state` watermarks & wake-gate transitions (`record_only` /
    `windowed` / `immediate`), scoped deduplication tombstones, empty-ping
-   coalescing, quota backpressure, and agent deletion cleanup.
-2. **B2 (`#4778`)**: Expose `holon inbox <status|read|ack>` CLI commands
-   (including `--ack-through` and `--group-by-key`), HTTP control/caller
-   surfaces, and `holon docs inbox` operational guidance before cutting over
-   live traffic.
-3. **B3 (`#4779`)**: Connect the asynchronous `inbox.db -> RuntimeHandle`
-   dispatch bridge, exact `WaitFor(after_position)` resumption, and cut over
-   `/api/callbacks/wake/{token}` into `inbox.db` alongside `#4774` / `#4775`
-   (followed by unified Web GUI Webhook + Inbox status panel `#4776`).
+   coalescing, quota backpressure, and `purge_agent`.
+2. **B2 (`#4778`, completed)**: Mount `inbox.db` on `RuntimeHost` and expose
+   `holon inbox <status|read|ack>` CLI commands (including `--ack-through` and
+   `--group-by-key`) plus HTTP control/caller surfaces, with zero prompt/docs
+   changes.
+3. **B3 (`#4779`)**: Add dedicated side-by-side Inbox Webhook ingress
+   (`POST /api/inbox/webhooks/{token}` + `holon inbox webhook <url|list|rotate|revoke>`
+   backed by `inbox_webhook_tokens` with `v1 -> v2` schema migration), lazy
+   `inbox.db` mounting in `RuntimeHost::with_inbox`, the asynchronous
+   `inbox.db -> RuntimeHandle` wake bridge (with self-describing CLI hints in
+   the wake notice), and agent deletion `purge_agent` wiring—while leaving
+   legacy `/api/callbacks/wake/{token}` and embedded `holon docs` untouched.
+4. **Follow-up Phase 1 Extensions**: Exact two-phase `WaitFor(after_position)`
+   claim integration, Web GUI Webhook + Inbox status panel (`#4776`), and
+   `holon docs inbox` onboarding once agents actively migrate off external
+   `AgentInbox`.
 
 ### Phase 2 — Structured Standing Subscriptions via MCP Events (`SEP-3415`)
 
