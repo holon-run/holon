@@ -522,7 +522,7 @@ impl RuntimeRegistry {
             .runtime_db()?
             .expect("host storage always has a runtime database")
             .agent_identities()
-            .create_legacy_materialized_with_relations(&record, &relations)?;
+            .create_with_relations(&record, &relations)?;
         self.cache_agent_identity(&record)?;
         Ok(record)
     }

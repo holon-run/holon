@@ -9002,6 +9002,9 @@ pub(crate) mod tests;
 #[path = "runtime/state_mutation_2b_tests.rs"]
 mod state_mutation_2b_tests;
 
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+mod orphan_registration_tests;
+
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
 #[path = "runtime/native_web_search_dispatch_tests.rs"]

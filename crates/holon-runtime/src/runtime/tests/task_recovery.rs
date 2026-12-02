@@ -338,6 +338,7 @@ async fn recovered_agent_with_none_workspace_initializes_active_entry() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
 
     // Create a recovered agent state without active_workspace_entry
     let mut agent = AgentState::new("default");
@@ -380,6 +381,7 @@ async fn recovered_agent_with_missing_worktree_clears_workspace_fields() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
 
     // Create a recovered agent with missing worktree session
     let mut agent = AgentState::new("default");

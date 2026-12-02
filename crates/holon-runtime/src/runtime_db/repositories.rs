@@ -1002,6 +1002,66 @@ pub(crate) struct IdentityRenameFacts {
     pub scheduler_events: super::current_query::SchedulerEventFacts,
 }
 
+/// Called only after checking that no canonical identity exists. Check by
+/// owner key, not by references to the ID or by whether the records are live.
+fn reject_unowned_agent_records_on(connection: &Connection, agent_id: &str) -> Result<()> {
+    let claims_incarnation: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM current_read_qualification WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM current_read_revisions WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM dispatch_memory_checkpoints WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM dispatch_memory_legacy_dispatches WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM control_cancellation_obligations WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM task_stop_effects WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM episode_continuity_seeds
+                       WHERE agent_id = ?1 AND identity_incarnation > 0)",
+        [agent_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !claims_incarnation,
+        "agent_ownership_inconsistent: agent {agent_id} has incarnation evidence without a canonical identity"
+    );
+    let has_unowned_records: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_states WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM episode_continuity_seeds WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM work_items WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM tasks WHERE owner_agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM briefs WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM messages WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM queue_entries WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM turn_records WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM execution_protocol_partitions WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM execution_protocol_work_items WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM execution_protocol_attempts WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM execution_protocol_outcomes WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM task_result_settlements WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM timers WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM wait_conditions WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM external_triggers WHERE target_agent_id = ?1)",
+        [agent_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !has_unowned_records,
+        "agent_orphan_records: agent {agent_id} has retained records without a canonical identity"
+    );
+    Ok(())
+}
+
+fn require_new_agent_scope_on(connection: &Connection, agent_id: &str) -> Result<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id = ?1)",
+        [agent_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !exists,
+        "agent_identity_conflict: agent {agent_id} already exists"
+    );
+    reject_unowned_agent_records_on(connection, agent_id)
+}
+
 impl AgentIdentityRepository<'_> {
     pub fn upsert(&self, record: &AgentIdentityRecord) -> Result<()> {
         self.db
@@ -1027,18 +1087,7 @@ impl AgentIdentityRepository<'_> {
         relations: &AgentCanonicalRecordSet,
     ) -> Result<()> {
         self.db.transaction(|tx| {
-            let existing = tx
-                .query_row(
-                    "SELECT agent_id FROM agent_identities WHERE agent_id = ?1",
-                    [&identity.agent_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            anyhow::ensure!(
-                existing.is_none(),
-                "agent_identity_conflict: agent {} already exists",
-                identity.agent_id
-            );
+            require_new_agent_scope_on(tx, &identity.agent_id)?;
             upsert_agent_identity_tx(tx, identity)?;
             upsert_agent_bootstrap_tx(
                 tx,
@@ -1054,24 +1103,14 @@ impl AgentIdentityRepository<'_> {
         relations: &AgentCanonicalRecordSet,
     ) -> Result<()> {
         self.db.transaction(|tx| {
-            let existing = tx
-                .query_row(
-                    "SELECT agent_id FROM agent_identities WHERE agent_id = ?1",
-                    [&identity.agent_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            anyhow::ensure!(
-                existing.is_none(),
-                "agent_identity_conflict: agent {} already exists",
-                identity.agent_id
-            );
+            require_new_agent_scope_on(tx, &identity.agent_id)?;
             upsert_agent_identity_tx(tx, identity)?;
             upsert_canonical_record_set_tx(tx, relations)
         })
     }
 
-    /// Explicit default/standalone legacy bootstrap; ordinary create never consumes a seed.
+    /// Fixture for historical binding read-side tests, not a runtime creation path.
+    #[cfg(test)]
     pub(crate) fn create_legacy_materialized_with_relations(
         &self,
         identity: &AgentIdentityRecord,
@@ -1124,10 +1163,11 @@ impl AgentIdentityRepository<'_> {
                     [agent_id],
                     |row| row.get::<_, String>(0),
                 )
-                .optional()?
-                .ok_or_else(|| {
-                    anyhow!("agent_reincarnation_rejected: agent {agent_id} not found")
-                })?;
+                .optional()?;
+            let Some(payload) = payload else {
+                reject_unowned_agent_records_on(tx, agent_id)?;
+                anyhow::bail!("agent_reincarnation_rejected: agent {agent_id} not found");
+            };
             let tombstone = decode_agent_identity_payload(&payload)?;
             if tombstone.status != AgentRegistryStatus::Deleted {
                 return Err(anyhow!(
@@ -1376,6 +1416,20 @@ impl AgentIdentityRepository<'_> {
     pub fn latest(&self, agent_id: &str) -> Result<Option<AgentIdentityRecord>> {
         self.db.with_read(|connection| {
             holon_storage::agent_registry::agent_identity_on(&connection, agent_id)
+        })
+    }
+
+    pub(crate) fn reject_unowned_direct_access(&self, agent_id: &str) -> Result<()> {
+        self.db.with_read(|connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id = ?1)",
+                [agent_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                reject_unowned_agent_records_on(&connection, agent_id)?;
+            }
+            Ok(())
         })
     }
 

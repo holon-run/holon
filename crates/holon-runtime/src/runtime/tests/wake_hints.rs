@@ -33,6 +33,7 @@ async fn runtime_emits_pending_wake_hint_as_system_tick_on_restart() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
     let mut agent = AgentState::new("default");
     agent.status = AgentStatus::Asleep;
     agent.pending_wake_hint = Some(PendingWakeHint {
@@ -78,6 +79,7 @@ async fn recovered_duplicate_wake_hint_clears_pending_without_new_tick() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
     let pending = PendingWakeHint {
         reason: "restart duplicate wake".into(),
         description: None,
@@ -475,6 +477,7 @@ async fn idle_tick_prefers_pending_wake_hint_over_work_queue_tick() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let storage = AppStorage::new_for_test(dir.path()).unwrap();
+    super::register_recovered_agent_fixture(&storage, "default");
     let active = WorkItemRecord::new(
         "default",
         "continue active runtime cleanup",

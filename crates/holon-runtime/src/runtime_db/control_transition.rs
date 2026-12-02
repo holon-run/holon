@@ -2985,15 +2985,21 @@ impl RuntimeDb {
         Ok(obligation)
     }
 
-    /// Enumerate original obligation scopes, including retired incarnations.
+    /// Enumerate original obligation scopes, including retired incarnations
+    /// of canonical identities. A detached row is not a recovery authority.
     /// The startup actor reserves these scopes separately from current State.
     pub(crate) fn pending_control_obligation_scopes(&self) -> Result<Vec<(String, u64)>> {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let scopes = {
             let mut statement = tx.prepare(
-                "SELECT DISTINCT agent_id,identity_incarnation FROM control_cancellation_obligations
-                 WHERE state IN ('pending','needs_attention') ORDER BY agent_id,identity_incarnation",
+                "SELECT DISTINCT obligation.agent_id,obligation.identity_incarnation
+                 FROM control_cancellation_obligations AS obligation
+                 JOIN agent_identities AS identity ON identity.agent_id = obligation.agent_id
+                 WHERE obligation.state IN ('pending','needs_attention')
+                   AND COALESCE(json_extract(identity.payload_json, '$.incarnation'), 1)
+                       >= obligation.identity_incarnation
+                 ORDER BY obligation.agent_id,obligation.identity_incarnation",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))

@@ -4205,7 +4205,9 @@ impl RuntimeHost {
             .runtime_db()
             .agent_identities()
             .latest(agent_id)?
-            .is_none_or(|identity| identity.status != AgentRegistryStatus::Active)
+            .is_none_or(|identity| {
+                identity.incarnation == 0 || identity.status != AgentRegistryStatus::Active
+            })
         {
             return Ok(Some("identity_inactive_or_missing"));
         }
@@ -4620,19 +4622,18 @@ impl RuntimeHost {
     }
 
     fn startup_mutation_scopes(&self) -> Result<Vec<(String, u64)>> {
-        self.runtime_db()
-            .agent_states()
-            .startup_mutation_agent_ids()?
-            .into_iter()
-            .map(|agent_id| {
-                let incarnation = self
-                    .runtime_db()
-                    .agent_identities()
-                    .latest(&agent_id)?
-                    .map_or(1, |identity| identity.incarnation);
-                Ok((agent_id, incarnation))
-            })
-            .collect()
+        // The layout inventory includes unbound owners for the file cutover
+        // guard. Only canonical positive identities can authorize recovery.
+        let mut scopes = Vec::new();
+        let db = self.runtime_db();
+        for agent_id in db.agent_states().startup_mutation_agent_ids()? {
+            if let Some(identity) = db.agent_identities().latest(&agent_id)? {
+                if identity.incarnation > 0 {
+                    scopes.push((agent_id, identity.incarnation));
+                }
+            }
+        }
+        Ok(scopes)
     }
 
     #[cfg(test)]
@@ -4812,12 +4813,23 @@ impl RuntimeHost {
         &self,
         agent_id: &str,
     ) -> std::result::Result<AgentIdentityRecord, PublicAgentError> {
-        let identity = self
+        let Some(identity) = self
             .agent_identity_record(agent_id)
             .map_err(PublicAgentError::Runtime)?
-            .ok_or_else(|| PublicAgentError::NotFound {
+        else {
+            self.runtime_db()
+                .agent_identities()
+                .reject_unowned_direct_access(agent_id)
+                .map_err(PublicAgentError::Runtime)?;
+            return Err(PublicAgentError::NotFound {
                 agent_id: agent_id.to_string(),
-            })?;
+            });
+        };
+        if identity.incarnation == 0 {
+            return Err(PublicAgentError::Runtime(anyhow!(
+                "agent_ownership_inconsistent: agent {agent_id} has a nonpositive identity incarnation"
+            )));
+        }
         match identity.status {
             AgentRegistryStatus::Active => Ok(identity),
             AgentRegistryStatus::Deleting => Err(PublicAgentError::Deleting {
