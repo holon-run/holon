@@ -9,6 +9,50 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-04 incremental review
+
+The December 4 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `76b0644279393a59cdc508e4dc901b2c5f09f06167cd49b609fd682aa4baf079`,
+6,713,204 bytes, sampled **December 3, 2026 20:30 UTC**) against main
+`57a851fb1`. The pinned refresh (with `--supplement-path`) reported 10 drafted,
+56 retained, 2 removed, 139 deferred. Nine drafted entries repeat previously
+declined candidates (3 macaron v1.1 variants, 4 openai healthcare variants,
+`stepfun/step-5`, `volcengine/kimi-k3-1-pro-261024`); the 2 removals are the
+same MissingUpstream pair as prior cycles (`openai/gpt-realtime-2.1`,
+`xiaomi/mimo-v2.5-pro-ultraspeed`), both still listed by their official vendor
+pages in prior reviews, so both remain preserved.
+
+**Adopted this cycle: GLM-5.4 on `mistral@default`.** Mistral announced
+day-zero availability of Z.ai's GLM-5.4 on Mistral Cloud on December 3
+([mistral.ai/news/glm-5-4](https://mistral.ai/news/glm-5-4), Model ID
+`zai-glm-5-4`) and the official documentation page
+`docs.mistral.ai/models/zai-glm-5-4` exists; direct fetches of both pages from
+this network remain connection-reset (persistent Mistral blocking observed in
+prior cycles), so page content was confirmed via search-index snippets of the
+official pages plus multiple independent third-party reports (1M context,
+thinking mode, function calling; Mistral news snippet states Model ID
+`zai-glm-5-4`). The new route mirrors the reviewed `mistral/zai-glm-5-3`
+entry (context 1,048,576, 95% budget, reasoning low/high/max) with output
+128,000 per the pinned upstream sample; `image_input` stays false — the sample
+omits it while third-party reports claim image input, so it is recorded as a
+conservative omission pending direct official-page access. Supplement ledger
+grows 58→59 models, routes 584→585; `docs/website/(zh-CN/)reference/models.md`
+gain one mistral row (431→432 header count).
+
+Declined this cycle: the 9 repeat drafted candidates above (no new official
+evidence); upstream field/description drift on existing supplement entries
+(kimi-k3 wording, moonshot kimi-k3.1-pro unreviewed-capacity backfill to
+1M/131072, gemini flash description and 128K output backfill) — none has
+independent endpoint evidence, so the checked-in reviewed values stay; the
+upstream removal of `openai/chatgpt-image-latest`, `gpt-image-1-mini`, and
+`gpt-image-1.5` touches no checked-in Holon route (no action); new upstream
+aggregator plan nodes `amd-tokenlab` and `tokenharbor` are unassociated
+candidates with no Holon endpoint mapping or contract evidence (deferred).
+Special endpoints (coding-plan / code-plan / token-plan / openai-codex
+families) show no new mapped-provider membership changes beyond the glm-5.4
+entries already adopted on 2026-12-03; the upstream `zai`/`zhipuai` glm-5.4
+additions match that adoption.
+
 ## 2026-12-03 incremental review
 
 The December 3 Beijing cycle pinned the live `models.dev` payload

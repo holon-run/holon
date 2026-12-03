@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "upstream_revision": "550dbcd731a6f7de217e91c6060dad35942afe683d77ae3941400292f432edaf",
-  "adapter_version": "0.63.0 (18d5fd494)",
+  "upstream_revision": "76b0644279393a59cdc508e4dc901b2c5f09f06167cd49b609fd682aa4baf079",
+  "adapter_version": "0.64.0 (57a851fb1)",
   "models": [
     {
       "model_ref": "anthropic/claude-fable-5-1",
@@ -783,6 +783,32 @@
         "agent_turn": true,
         "parallel_tool_calls": false,
         "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "high",
+        "max"
+      ],
+      "source": "models_dev_supplement"
+    },
+    {
+      "model_ref": "mistral/zai-glm-5-4",
+      "display_name": "GLM-5.4",
+      "description": "Multimodal GLM flagship model for coding, agents, and complex project delivery",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 128000,
+      "max_output_tokens_upper_limit": 128000,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
         "image_generation": false,
         "supports_reasoning": true,
         "interactive_exec": false
