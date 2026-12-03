@@ -597,3 +597,176 @@ async fn webhook_list_rotate_and_revoke_hit_expected_routes() {
         Some(json!({"name": "default"})),
     );
 }
+
+#[tokio::test]
+async fn inbox_sub_add_list_status_and_remove_hit_expected_routes() {
+    let fixture = Fixture::new().await;
+    fixture.respond(
+        StatusCode::OK,
+        json!({"ok": true, "binding_id": "mcp:abc123", "status": "opening", "start_position": 0}),
+    );
+    fixture.respond(StatusCode::OK, json!({"ok": true, "items": []}));
+    fixture.respond(
+        StatusCode::OK,
+        json!({"ok": true, "subscription": {"binding_id": "mcp:abc123"}}),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({"ok": true, "binding_id": "mcp:abc123", "status": "revoked", "generation": 2}),
+    );
+
+    assert_json_output(
+        run(fixture.caller_command(&[
+            "sub",
+            "add",
+            "github.pr.checks",
+            "--installation",
+            "github-work",
+            "--arg",
+            "repo=holon-run/holon",
+            "--policy",
+            "coalesced",
+            "--delivery",
+            "poll",
+            "--retire-on-terminal",
+            "true",
+            "--ttl",
+            "30m",
+        ]))
+        .await,
+        &json!({"ok": true, "binding_id": "mcp:abc123", "status": "opening", "start_position": 0}),
+    );
+    assert_json_output(
+        run(fixture.caller_command(&["sub", "list"])).await,
+        &json!({"ok": true, "items": []}),
+    );
+    assert_json_output(
+        run(fixture.caller_command(&["sub", "status", "mcp:abc123"])).await,
+        &json!({"ok": true, "subscription": {"binding_id": "mcp:abc123"}}),
+    );
+    assert_json_output(
+        run(fixture.caller_command(&["sub", "remove", "mcp:abc123"])).await,
+        &json!({"ok": true, "binding_id": "mcp:abc123", "status": "revoked", "generation": 2}),
+    );
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 4);
+    assert_request(
+        &requests[0],
+        Method::POST,
+        "/api/control/agents/fixture-agent/inbox/subscriptions",
+        Some(CALLER),
+        Some(json!({
+            "event_name": "github.pr.checks",
+            "installation_id": "github-work",
+            "arguments": { "repo": "holon-run/holon" },
+            "policy": "coalesced",
+            "delivery": "poll",
+            "retire_on_terminal": true,
+            "ttl_ms": 1_800_000
+        })),
+    );
+    assert_request(
+        &requests[1],
+        Method::GET,
+        "/api/control/agents/fixture-agent/inbox/subscriptions",
+        Some(CALLER),
+        None,
+    );
+    assert_request(
+        &requests[2],
+        Method::GET,
+        "/api/control/agents/fixture-agent/inbox/subscriptions/mcp:abc123",
+        Some(CALLER),
+        None,
+    );
+    assert_request(
+        &requests[3],
+        Method::DELETE,
+        "/api/control/agents/fixture-agent/inbox/subscriptions/mcp:abc123",
+        Some(CALLER),
+        Some(json!({})),
+    );
+}
+
+#[tokio::test]
+async fn mcp_list_tools_and_call_hit_expected_routes_with_caller_context() {
+    let fixture = Fixture::new().await;
+    fixture.respond(StatusCode::OK, json!({"ok": true, "items": []}));
+    fixture.respond(
+        StatusCode::OK,
+        json!({"ok": true, "installation_id": "github-work", "tools": []}),
+    );
+    fixture.respond(
+        StatusCode::OK,
+        json!({"ok": true, "is_error": false, "content": []}),
+    );
+
+    let make_mcp_cmd = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_holon"));
+        command
+            .env_clear()
+            .env("HOME", fixture.home.path())
+            .env("HOLON_HOME", fixture.home.path())
+            .env("HOLON_HTTP_ADDR", fixture.addr.to_string())
+            .env("HOLON_CONTROL_TOKEN", "fixture-token")
+            .env("HOLON_AGENT_ID", "fixture-cli-config")
+            .env("HOLON_MODEL", "openai/gpt-5.4")
+            .env(HOLON_CALLER_AGENT_ID_ENV, CALLER)
+            .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction")
+            .current_dir(fixture.home.path())
+            .kill_on_drop(true)
+            .arg("mcp")
+            .args(args);
+        command
+    };
+
+    assert_json_output(
+        run(make_mcp_cmd(&["list"])).await,
+        &json!({"ok": true, "items": []}),
+    );
+    assert_json_output(
+        run(make_mcp_cmd(&["tools", "github-work"])).await,
+        &json!({"ok": true, "installation_id": "github-work", "tools": []}),
+    );
+    assert_json_output(
+        run(make_mcp_cmd(&[
+            "call",
+            "github-work",
+            "get_pr",
+            "--arg",
+            "number=42",
+            "--arg",
+            "repo=holon-run/holon",
+        ]))
+        .await,
+        &json!({"ok": true, "is_error": false, "content": []}),
+    );
+
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 3);
+    assert_request(
+        &requests[0],
+        Method::GET,
+        "/api/control/agents/fixture-agent/mcp/installations",
+        Some(CALLER),
+        None,
+    );
+    assert_request(
+        &requests[1],
+        Method::GET,
+        "/api/control/agents/fixture-agent/mcp/installations/github-work/tools",
+        Some(CALLER),
+        None,
+    );
+    assert_request(
+        &requests[2],
+        Method::POST,
+        "/api/control/agents/fixture-agent/mcp/installations/github-work/tools/call",
+        Some(CALLER),
+        Some(json!({
+            "tool_name": "get_pr",
+            "arguments": { "number": 42, "repo": "holon-run/holon" }
+        })),
+    );
+}

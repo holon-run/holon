@@ -9,6 +9,7 @@ use std::{
 };
 
 mod inbox;
+mod mcp;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
@@ -403,6 +404,7 @@ async fn run_runtime_command(command: Commands) -> Result<()> {
         }
         Commands::Agent { command } => handle_agent_command(&config, command).await,
         Commands::Inbox { command } => inbox::handle(config, command).await,
+        Commands::Mcp { command } => mcp::handle(config, command).await,
         Commands::Skills { command } => handle_skills_command(&config, command).await,
         Commands::Template { command } => handle_template_command(&config, command).await,
         Commands::Workspace { command } => handle_workspace_command(&config, command).await,
@@ -1804,6 +1806,7 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
     host.spawn_daemon_session_activity();
     host.spawn_daemon_deletion_coordinator();
     host.spawn_inbox_wake_bridge();
+    host.spawn_mcp_subscriptions();
     spawn_stale_agent_template_remote_source_sync(&config, &host);
     #[cfg(not(unix))]
     let _ = unix_server;

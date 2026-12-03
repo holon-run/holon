@@ -56,6 +56,79 @@ pub enum InboxCommands {
         #[command(subcommand)]
         command: InboxWebhookCommands,
     },
+    /// Manage MCP event subscriptions feeding this agent's inbox
+    Sub {
+        #[arg(long)]
+        agent: Option<String>,
+        #[command(subcommand)]
+        command: InboxSubCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InboxSubCommands {
+    /// Open or idempotently resume an MCP event subscription
+    Add {
+        event_name: String,
+        #[arg(long = "installation", value_name = "ID")]
+        installation: Option<String>,
+        #[arg(long = "arg", value_name = "KEY=VALUE")]
+        args: Vec<String>,
+        #[arg(long = "args-json", value_name = "JSON")]
+        args_json: Option<String>,
+        #[arg(long = "policy")]
+        policy: Option<InboxWebhookPolicy>,
+        #[arg(long, value_name = "MS")]
+        quiet_window_ms: Option<u64>,
+        #[arg(long, value_name = "MS")]
+        max_hold_ms: Option<u64>,
+        #[arg(long, value_enum)]
+        delivery: Option<InboxSubDelivery>,
+        #[arg(long)]
+        retire_on_terminal: Option<bool>,
+        #[arg(long, value_name = "DURATION")]
+        ttl: Option<String>,
+    },
+    /// List MCP event subscriptions for this agent
+    List,
+    /// Show status and health for one MCP event subscription
+    Status { binding_id: String },
+    /// Remove an MCP event subscription (fences generation before stopping worker)
+    Remove { binding_id: String },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSubDelivery {
+    Auto,
+    Poll,
+    Stream,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommands {
+    /// List granted MCP plugin installations for an agent
+    List {
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// List granted tools on an MCP plugin installation
+    Tools {
+        installation_id: String,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Invoke a granted tool on an MCP plugin installation through the runtime host
+    Call {
+        installation_id: String,
+        tool_name: String,
+        #[arg(long = "arg", value_name = "KEY=VALUE")]
+        args: Vec<String>,
+        #[arg(long = "args-json", value_name = "JSON")]
+        args_json: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -413,6 +486,11 @@ pub enum Commands {
     Inbox {
         #[command(subcommand)]
         command: InboxCommands,
+    },
+    #[command(about = "Discover and invoke host-managed MCP plugin tools")]
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommands,
     },
     Skills {
         #[command(subcommand)]

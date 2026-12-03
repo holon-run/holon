@@ -1541,6 +1541,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/inbox/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List MCP inbox subscriptions
+         * @description List MCP event subscription bindings owned by the target agent.
+         */
+        get: operations["listInboxSubscriptions"];
+        put?: never;
+        /**
+         * Add MCP inbox subscription
+         * @description Validate operator grants and server event descriptor, then idempotently open or resume an MCP event subscription for the target agent.
+         */
+        post: operations["addInboxSubscription"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/subscriptions/{binding_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get MCP inbox subscription status
+         * @description Return current status, checkpoint, health, and lifecycle metadata for one MCP event subscription owned by the target agent.
+         */
+        get: operations["getInboxSubscriptionStatus"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove MCP inbox subscription
+         * @description Fence the subscription generation and cancel armed wait claims before stopping the background MCP poll/stream worker.
+         */
+        delete: operations["removeInboxSubscription"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/inbox/webhooks": {
         parameters: {
             query?: never;
@@ -1615,6 +1663,66 @@ export interface paths {
          * @description Rotate the token of a named inbox webhook binding, bumping its generation so the previous token stops resolving immediately. The response contains the new sensitive webhook_url and uses Cache-Control: no-store.
          */
         post: operations["rotateInboxWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/mcp/installations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List granted MCP installations
+         * @description List enabled MCP plugin installations granted to the target agent without exposing raw credentials or URLs.
+         */
+        get: operations["listAgentMcpInstallations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List granted MCP tools
+         * @description Discover tools exposed by an operator-granted MCP installation and filter them to the target agent's granted tool set.
+         */
+        get: operations["listAgentMcpTools"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools/call": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Invoke granted MCP tool
+         * @description Execute one MCP tools/call inside the runtime host using Holon-managed credentials after verifying the target agent's operator grant.
+         */
+        post: operations["callAgentMcpTool"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7296,6 +7404,101 @@ export interface components {
                 payload_base64: string;
             })) | null;
         };
+        /** InboxMcpSubscriptionAddResponse */
+        InboxMcpSubscriptionAddResponse: {
+            agent_id: string;
+            binding_id: string;
+            created: boolean;
+            delivery_mode: string;
+            event_name: string;
+            /** Format: uint64 */
+            generation: number;
+            installation_id: string;
+            ok: boolean;
+            /** Format: uint64 */
+            start_position: number;
+            /** @enum {string} */
+            status: "opening" | "active" | "paused" | "revoked" | "degraded";
+        };
+        /** InboxMcpSubscriptionListResponse */
+        InboxMcpSubscriptionListResponse: {
+            agent_id: string;
+            items: {
+                arguments: {
+                    [key: string]: unknown;
+                };
+                binding_id: string;
+                /** Format: date-time */
+                created_at: string;
+                delivery_mode: string;
+                event_name: string;
+                /** Format: date-time */
+                expires_at?: string | null;
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                installation_id: string;
+                last_error?: string | null;
+                /** Format: uint64 */
+                max_hold_ms: number;
+                /** @enum {string} */
+                notify_policy: "coalesced" | "quiet";
+                owner_agent_id: string;
+                /** Format: uint64 */
+                quiet_window_ms: number;
+                remote_checkpoint?: string | null;
+                retire_on_terminal: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** Format: date-time */
+                updated_at: string;
+            }[];
+            ok: boolean;
+        };
+        /** InboxMcpSubscriptionRemoveResponse */
+        InboxMcpSubscriptionRemoveResponse: {
+            binding_id: string;
+            /** Format: uint64 */
+            generation: number;
+            ok: boolean;
+            owner_agent_id: string;
+            /** @enum {string} */
+            status: "opening" | "active" | "paused" | "revoked" | "degraded";
+        };
+        /** InboxMcpSubscriptionStatusResponse */
+        InboxMcpSubscriptionStatusResponse: {
+            ok: boolean;
+            subscription: {
+                arguments: {
+                    [key: string]: unknown;
+                };
+                binding_id: string;
+                /** Format: date-time */
+                created_at: string;
+                delivery_mode: string;
+                event_name: string;
+                /** Format: date-time */
+                expires_at?: string | null;
+                gap_detected: boolean;
+                /** Format: uint64 */
+                generation: number;
+                installation_id: string;
+                last_error?: string | null;
+                /** Format: uint64 */
+                max_hold_ms: number;
+                /** @enum {string} */
+                notify_policy: "coalesced" | "quiet";
+                owner_agent_id: string;
+                /** Format: uint64 */
+                quiet_window_ms: number;
+                remote_checkpoint?: string | null;
+                retire_on_terminal: boolean;
+                /** @enum {string} */
+                status: "opening" | "active" | "paused" | "revoked" | "degraded";
+                /** Format: date-time */
+                updated_at: string;
+            };
+        };
         /** InboxNotificationList */
         InboxNotificationList: {
             items: {
@@ -7502,6 +7705,69 @@ export interface components {
             /** Format: int64 */
             applied_read_through_event_seq: number;
             state: components["schemas"]["BriefReadState"];
+        };
+        /** McpInstallationListResponse */
+        McpInstallationListResponse: {
+            agent_id: string;
+            items: {
+                granted_events: string[];
+                granted_tools: string[];
+                has_credential_profile: boolean;
+                installation_id: string;
+                transport: string;
+            }[];
+            ok: boolean;
+        };
+        /** McpSubscriptionAddRequest */
+        McpSubscriptionAddRequest: {
+            /** @default {} */
+            arguments: {
+                [key: string]: unknown;
+            };
+            /** @enum {string|null} */
+            delivery?: "auto" | "poll" | "stream" | null;
+            /** @default  */
+            event_name: string;
+            installation_id?: string | null;
+            /** Format: uint64 */
+            max_hold_ms?: number | null;
+            /** @enum {string|null} */
+            policy?: "coalesced" | "quiet" | null;
+            /** Format: uint64 */
+            quiet_window_ms?: number | null;
+            retire_on_terminal?: boolean | null;
+            /** Format: uint64 */
+            ttl_ms?: number | null;
+        };
+        /** McpToolCallRequest */
+        McpToolCallRequest: {
+            /** @default null */
+            arguments: unknown;
+            tool_name: string;
+        };
+        /** McpToolCallResponse */
+        McpToolCallResponse: {
+            agent_id: string;
+            content: unknown[];
+            installation_id: string;
+            is_error: boolean;
+            meta?: unknown;
+            ok: boolean;
+            structured_content?: unknown;
+            tool_name: string;
+        };
+        /** McpToolListResponse */
+        McpToolListResponse: {
+            agent_id: string;
+            installation_id: string;
+            ok: boolean;
+            tools: {
+                description?: string | null;
+                input_schema?: unknown;
+                name: string;
+                output_schema?: unknown;
+                title?: string | null;
+            }[];
         };
         /** MemoryGetRequest */
         MemoryGetRequest: {
@@ -13921,6 +14187,174 @@ export interface operations {
             };
         };
     };
+    listInboxSubscriptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxMcpSubscriptionListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    addInboxSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpSubscriptionAddRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxMcpSubscriptionAddResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getInboxSubscriptionStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxMcpSubscriptionStatusResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    removeInboxSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxMcpSubscriptionRemoveResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listInboxWebhooks: {
         parameters: {
             query?: never;
@@ -14075,6 +14509,133 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InboxWebhookEnsureResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listAgentMcpInstallations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpInstallationListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listAgentMcpTools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolListResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    callAgentMcpTool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpToolCallRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpToolCallResponse"];
                 };
             };
             /** @description Client error JSON response. */

@@ -1,0 +1,110 @@
+use anyhow::{anyhow, bail, Result};
+use holon::{
+    cli::McpCommands, client::LocalClient, config::AppConfig, types::ids::validate_agent_id_format,
+};
+use serde_json::{json, Map, Value};
+use url::Url;
+
+pub(super) async fn handle(config: AppConfig, command: McpCommands) -> Result<()> {
+    let caller = super::inbox::caller_agent_id()?;
+    let client = LocalClient::new(config)?.with_caller_agent_id(caller.clone())?;
+    let explicit_agent = match &command {
+        McpCommands::List { agent }
+        | McpCommands::Tools { agent, .. }
+        | McpCommands::Call { agent, .. } => agent.as_deref(),
+    };
+    let agent_id = match explicit_agent.or(caller.as_deref()) {
+        Some(agent) => agent.to_owned(),
+        None => client
+            .configured_default_agent_id()
+            .await?
+            .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?,
+    };
+    validate_agent_id_format(&agent_id)?;
+
+    let mut url = Url::parse("http://localhost")?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow!("failed to construct mcp path"))?
+        .extend(["control", "agents", &agent_id, "mcp", "installations"]);
+
+    let response: Value = match command {
+        McpCommands::List { .. } => client.get_control_json(url.path()).await?,
+        McpCommands::Tools {
+            installation_id, ..
+        } => {
+            validate_segment(&installation_id, "installation ID")?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct mcp tools path"))?
+                .extend([&installation_id, "tools"]);
+            client.get_control_json(url.path()).await?
+        }
+        McpCommands::Call {
+            installation_id,
+            tool_name,
+            args,
+            args_json,
+            ..
+        } => {
+            validate_segment(&installation_id, "installation ID")?;
+            if tool_name.trim().is_empty() {
+                bail!("tool_name must not be empty");
+            }
+            let arguments = parse_key_value_and_json_args(&args, args_json.as_deref())?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct mcp tool call path"))?
+                .extend([&installation_id, "tools", "call"]);
+            let body = if arguments.is_empty() && args_json.is_none() {
+                json!({ "tool_name": tool_name })
+            } else {
+                json!({ "tool_name": tool_name, "arguments": Value::Object(arguments) })
+            };
+            client.post_control_json(url.path(), &body).await?
+        }
+    };
+    super::print_json(&response)
+}
+
+pub(super) fn validate_segment(value: &str, label: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || matches!(value, "." | "..")
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("invalid {label}");
+    }
+    Ok(())
+}
+
+pub(super) fn parse_key_value_and_json_args(
+    args: &[String],
+    args_json: Option<&str>,
+) -> Result<Map<String, Value>> {
+    let mut map = match args_json {
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(raw)
+                .map_err(|err| anyhow!("invalid --args-json payload: {err}"))?;
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| anyhow!("--args-json must be a JSON object"))?
+        }
+        None => Map::new(),
+    };
+    for pair in args {
+        let Some((key, raw_value)) = pair.split_once('=') else {
+            bail!("invalid --arg '{pair}'; expected KEY=VALUE");
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            bail!("--arg key must not be empty");
+        }
+        // Parse JSON literals (numbers, booleans, objects, arrays) if valid;
+        // otherwise keep as plain string so `--arg repo=holon-run/holon` works naturally.
+        let value = match serde_json::from_str::<Value>(raw_value) {
+            Ok(parsed) if !matches!(parsed, Value::String(_)) => parsed,
+            _ => Value::String(raw_value.to_string()),
+        };
+        map.insert(key.to_string(), value);
+    }
+    Ok(map)
+}

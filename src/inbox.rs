@@ -1,6 +1,9 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
-    cli::{InboxCommands, InboxReadOptions, InboxWebhookCommands, InboxWebhookPolicy},
+    cli::{
+        InboxCommands, InboxReadOptions, InboxSubCommands, InboxSubDelivery, InboxWebhookCommands,
+        InboxWebhookPolicy,
+    },
     client::LocalClient,
     config::AppConfig,
     types::{
@@ -9,7 +12,7 @@ use holon::{
         HOLON_CALLER_SOURCE_TURN_ID_ENV, HOLON_CALLER_SOURCE_WORK_ITEM_ID_ENV,
     },
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use url::Url;
 
 pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<()> {
@@ -19,7 +22,8 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
         InboxCommands::Status { agent }
         | InboxCommands::Read { agent, .. }
         | InboxCommands::Ack { agent, .. }
-        | InboxCommands::Webhook { agent, .. } => agent.as_deref(),
+        | InboxCommands::Webhook { agent, .. }
+        | InboxCommands::Sub { agent, .. } => agent.as_deref(),
     };
     let agent_id = match explicit_agent.or(caller.as_deref()) {
         Some(agent) => agent.to_owned(),
@@ -132,8 +136,112 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                     .await?
             }
         },
+        InboxCommands::Sub { command, .. } => match command {
+            InboxSubCommands::Add {
+                event_name,
+                installation,
+                args,
+                args_json,
+                policy,
+                quiet_window_ms,
+                max_hold_ms,
+                delivery,
+                retire_on_terminal,
+                ttl,
+            } => {
+                if event_name.trim().is_empty() {
+                    bail!("event_name must not be empty");
+                }
+                let arguments =
+                    super::mcp::parse_key_value_and_json_args(&args, args_json.as_deref())?;
+                let mut body = json!({
+                    "event_name": event_name,
+                    "arguments": Value::Object(arguments),
+                });
+                if let Some(installation_id) = installation {
+                    body["installation_id"] = json!(installation_id);
+                }
+                if let Some(policy) = policy {
+                    body["policy"] = match policy {
+                        InboxWebhookPolicy::Coalesced => json!("coalesced"),
+                        InboxWebhookPolicy::Quiet => json!("quiet"),
+                    };
+                }
+                if let Some(quiet_window_ms) = quiet_window_ms {
+                    body["quiet_window_ms"] = json!(quiet_window_ms);
+                }
+                if let Some(max_hold_ms) = max_hold_ms {
+                    body["max_hold_ms"] = json!(max_hold_ms);
+                }
+                if let Some(delivery) = delivery {
+                    body["delivery"] = match delivery {
+                        InboxSubDelivery::Auto => json!("auto"),
+                        InboxSubDelivery::Poll => json!("poll"),
+                        InboxSubDelivery::Stream => json!("stream"),
+                    };
+                }
+                if let Some(retire) = retire_on_terminal {
+                    body["retire_on_terminal"] = json!(retire);
+                }
+                if let Some(raw_ttl) = ttl {
+                    body["ttl_ms"] = json!(parse_duration_ms(&raw_ttl)?);
+                }
+                client
+                    .post_control_json(&format!("{}/subscriptions", url.path()), &body)
+                    .await?
+            }
+            InboxSubCommands::List => {
+                client
+                    .get_control_json(&format!("{}/subscriptions", url.path()))
+                    .await?
+            }
+            InboxSubCommands::Status { binding_id } => {
+                super::mcp::validate_segment(&binding_id, "subscription binding ID")?;
+                url.path_segments_mut()
+                    .map_err(|_| anyhow!("failed to construct inbox subscription path"))?
+                    .extend(["subscriptions", &binding_id]);
+                client.get_control_json(url.path()).await?
+            }
+            InboxSubCommands::Remove { binding_id } => {
+                super::mcp::validate_segment(&binding_id, "subscription binding ID")?;
+                url.path_segments_mut()
+                    .map_err(|_| anyhow!("failed to construct inbox subscription path"))?
+                    .extend(["subscriptions", &binding_id]);
+                client.delete_control_json(url.path(), &json!({})).await?
+            }
+        },
     };
     super::print_json(&response)
+}
+
+fn parse_duration_ms(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--ttl must not be empty");
+    }
+    let (num_str, multiplier) = if let Some(s) = trimmed.strip_suffix("ms") {
+        (s, 1u64)
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1_000u64)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60_000u64)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3_600_000u64)
+    } else if let Some(s) = trimmed.strip_suffix('d') {
+        (s, 86_400_000u64)
+    } else {
+        (trimmed, 1_000u64)
+    };
+    let value: u64 = num_str.trim().parse().map_err(|_| {
+        anyhow!("invalid --ttl duration '{raw}'; expected e.g. 30s, 15m, 2h, 500ms")
+    })?;
+    let ms = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| anyhow!("--ttl duration '{raw}' overflowed"))?;
+    if ms == 0 {
+        bail!("--ttl duration must be greater than zero");
+    }
+    Ok(ms)
 }
 
 fn validate_webhook_name(name: &str) -> Result<()> {
@@ -149,7 +257,7 @@ fn validate_webhook_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn caller_agent_id() -> Result<Option<String>> {
+pub(super) fn caller_agent_id() -> Result<Option<String>> {
     // The shared context parser treats some present but invalid values as
     // absent. Inbox commands must never turn such a declaration into operator
     // mode (or silently discard malformed optional provenance).

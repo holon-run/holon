@@ -433,6 +433,42 @@ fn component_schemas() -> Map<String, Value> {
             "InboxWebhookRevokeResponse".into(),
             component_schema::<crate::http::inbox::InboxWebhookRevokeResponse>(),
         ),
+        (
+            "McpSubscriptionAddRequest".into(),
+            component_schema::<holon_runtime::mcp::McpSubscriptionAddRequest>(),
+        ),
+        (
+            "InboxMcpSubscriptionListResponse".into(),
+            component_schema::<crate::http::mcp::InboxMcpSubscriptionListResponse>(),
+        ),
+        (
+            "InboxMcpSubscriptionAddResponse".into(),
+            component_schema::<crate::http::mcp::InboxMcpSubscriptionAddResponse>(),
+        ),
+        (
+            "InboxMcpSubscriptionStatusResponse".into(),
+            component_schema::<crate::http::mcp::InboxMcpSubscriptionStatusResponse>(),
+        ),
+        (
+            "InboxMcpSubscriptionRemoveResponse".into(),
+            component_schema::<crate::http::mcp::InboxMcpSubscriptionRemoveResponse>(),
+        ),
+        (
+            "McpInstallationListResponse".into(),
+            component_schema::<crate::http::mcp::McpInstallationListResponse>(),
+        ),
+        (
+            "McpToolListResponse".into(),
+            component_schema::<crate::http::mcp::McpToolListResponse>(),
+        ),
+        (
+            "McpToolCallRequest".into(),
+            component_schema::<crate::http::mcp::McpToolCallRequest>(),
+        ),
+        (
+            "McpToolCallResponse".into(),
+            component_schema::<crate::http::mcp::McpToolCallResponse>(),
+        ),
     ]);
     schemas.insert(
         "ExternalTriggerEnsureResponse".into(),

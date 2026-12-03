@@ -1,0 +1,998 @@
+mod support;
+
+use anyhow::Result;
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::post,
+    Form, Json, Router,
+};
+use futures_util::stream;
+use holon::config::{
+    credential_store_path, save_credential_store_at, CredentialKind, CredentialProfileFile,
+    CredentialStoreFile, McpAgentGrantConfigFile, McpConfigFile, McpEventGrantConfigFile,
+    McpInstallationConfigFile, McpTransportConfigFile, OAuthCredentialState,
+};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use support::{spawn_server_with_config, TestConfigBuilder};
+use tokio::{net::TcpListener, task::JoinHandle};
+
+const CONTROL_TOKEN: &str = "mcp-plugin-test-control-token";
+
+#[derive(Clone)]
+struct MockMcpState {
+    advertise_events: bool,
+    expected_bearer: Arc<Mutex<Option<String>>>,
+    upstream_hits: Arc<AtomicUsize>,
+    poll_pages: Arc<Mutex<VecDeque<Value>>>,
+    stream_events: Arc<Mutex<Vec<Value>>>,
+    poll_count: Arc<AtomicUsize>,
+    oauth_refresh_count: Arc<AtomicUsize>,
+    rotated_access_token: String,
+    rotated_refresh_token: String,
+}
+
+impl Default for MockMcpState {
+    fn default() -> Self {
+        Self {
+            advertise_events: true,
+            expected_bearer: Arc::new(Mutex::new(None)),
+            upstream_hits: Arc::new(AtomicUsize::new(0)),
+            poll_pages: Arc::new(Mutex::new(VecDeque::new())),
+            stream_events: Arc::new(Mutex::new(Vec::new())),
+            poll_count: Arc::new(AtomicUsize::new(0)),
+            oauth_refresh_count: Arc::new(AtomicUsize::new(0)),
+            rotated_access_token: "fresh-oauth-token-2".into(),
+            rotated_refresh_token: "fresh-refresh-token-2".into(),
+        }
+    }
+}
+
+async fn mock_oauth_token(
+    State(state): State<MockMcpState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> impl IntoResponse {
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
+    state.oauth_refresh_count.fetch_add(1, Ordering::SeqCst);
+    *state.expected_bearer.lock().unwrap() = Some(state.rotated_access_token.clone());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": state.rotated_access_token,
+            "refresh_token": state.rotated_refresh_token,
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })),
+    )
+}
+
+async fn mock_mcp_endpoint(
+    State(state): State<MockMcpState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    state.upstream_hits.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(expected) = state.expected_bearer.lock().unwrap().clone() {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if auth != format!("Bearer {expected}") {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid bearer token"})),
+            )
+                .into_response();
+        }
+    }
+
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    match method {
+        "server/discover" => {
+            let mut capabilities = json!({
+                "tools": {}
+            });
+            if state.advertise_events {
+                capabilities["extensions"] = json!({
+                    "io.modelcontextprotocol/events": {}
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": capabilities,
+                        "serverInfo": { "name": "mock-mcp", "version": "1.0.0" }
+                    }
+                })),
+            )
+                .into_response()
+        }
+        "initialize" => {
+            let mut capabilities = json!({
+                "tools": {}
+            });
+            if state.advertise_events {
+                capabilities["extensions"] = json!({
+                    "io.modelcontextprotocol/events": {}
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": capabilities,
+                        "serverInfo": { "name": "mock-mcp", "version": "1.0.0" }
+                    }
+                })),
+            )
+                .into_response()
+        }
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "echo",
+                            "description": "Echo payload back",
+                            "inputSchema": { "type": "object" }
+                        },
+                        {
+                            "name": "secret_tool",
+                            "description": "Ungranted privileged tool",
+                            "inputSchema": { "type": "object" }
+                        }
+                    ]
+                }
+            })),
+        )
+            .into_response(),
+        "tools/call" => {
+            let name = body["params"]["name"].as_str().unwrap_or_default();
+            let args = body["params"]
+                .get("arguments")
+                .cloned()
+                .unwrap_or(json!({}));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": false,
+                        "content": [{ "type": "text", "text": format!("called:{name}") }],
+                        "structuredContent": { "tool": name, "args": args }
+                    }
+                })),
+            )
+                .into_response()
+        }
+        "events/list" => (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "events": [
+                        {
+                            "name": "github.pr.checks",
+                            "title": "PR CI checks",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["repo"],
+                                "properties": { "repo": { "type": "string" } },
+                                "additionalProperties": false
+                            },
+                            "delivery": ["poll"]
+                        },
+                        {
+                            "name": "feishu.mentions",
+                            "title": "Feishu mentions",
+                            "inputSchema": { "type": "object" },
+                            "delivery": ["stream", "poll"]
+                        }
+                    ]
+                }
+            })),
+        )
+            .into_response(),
+        "events/poll" => {
+            state.poll_count.fetch_add(1, Ordering::SeqCst);
+            let next = state
+                .poll_pages
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    json!({
+                        "events": [],
+                        "cursor": "idle-cursor",
+                        "truncated": false,
+                        "hasMore": false,
+                        "nextPollMs": 120
+                    })
+                });
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": next
+                })),
+            )
+                .into_response()
+        }
+        "events/stream" => {
+            let mut frames: Vec<Result<SseEvent, Infallible>> = Vec::new();
+            let active = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/events/active",
+                "params": {
+                    "_meta": { "io.modelcontextprotocol/subscriptionId": id },
+                    "cursor": "stream-c0",
+                    "truncated": false,
+                    "heartbeatMs": 500
+                }
+            });
+            frames.push(Ok(SseEvent::default()
+                .event("message")
+                .data(active.to_string())));
+
+            let items = state.stream_events.lock().unwrap().clone();
+            for mut item in items {
+                let meta = item
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("_meta")
+                    .or_insert_with(|| json!({}));
+                meta.as_object_mut()
+                    .unwrap()
+                    .insert("io.modelcontextprotocol/subscriptionId".into(), id.clone());
+                let msg = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/events/event",
+                    "params": item
+                });
+                frames.push(Ok(SseEvent::default()
+                    .event("message")
+                    .data(msg.to_string())));
+            }
+            let hb = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/events/heartbeat",
+                "params": {
+                    "_meta": { "io.modelcontextprotocol/subscriptionId": id },
+                    "cursor": "stream-c2"
+                }
+            });
+            frames.push(Ok(SseEvent::default()
+                .event("message")
+                .data(hb.to_string())));
+
+            // Keep stream open briefly before completing so client processes all frames.
+            let pending = stream::pending::<Result<SseEvent, Infallible>>();
+            let sse_stream = futures_util::StreamExt::chain(stream::iter(frames), pending);
+            Sse::new(sse_stream)
+                .keep_alive(KeepAlive::default())
+                .into_response()
+        }
+        _ => (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unknown method {method}") }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn spawn_mock_mcp(state: MockMcpState) -> Result<(String, JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = Router::new()
+        .route("/mcp", post(mock_mcp_endpoint))
+        .route("/oauth/token", post(mock_oauth_token))
+        .with_state(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((format!("http://{addr}"), handle))
+}
+
+async fn expect_json(response: reqwest::Response, expected: StatusCode) -> Result<Value> {
+    let actual = response.status();
+    let body: Value = response.json().await?;
+    assert_eq!(actual, expected, "unexpected HTTP response body: {body}");
+    Ok(body)
+}
+
+#[tokio::test]
+async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result<()> {
+    let mock_state = MockMcpState::default();
+    *mock_state.expected_bearer.lock().unwrap() = Some("expired-token-1".into());
+    let (mock_base, mock_server) = spawn_mock_mcp(mock_state.clone()).await?;
+
+    let mut mcp_cfg = McpConfigFile::default();
+    mcp_cfg.installations.insert(
+        "mock-http".into(),
+        McpInstallationConfigFile {
+            enabled: true,
+            transport: McpTransportConfigFile::StreamableHttp {
+                url: format!("{mock_base}/mcp"),
+            },
+            credential_profile: Some("mock-oauth".into()),
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+        },
+    );
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "mock-http".into(),
+        events: vec![],
+        tools: vec!["echo".into()],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.mcp = mcp_cfg;
+
+    // Persist an expired OAuth credential exclusively in `$HOLON_HOME/credentials.json`.
+    let cred_path = credential_store_path(&config.home_dir);
+    let mut store = CredentialStoreFile::default();
+    let mut profile = CredentialProfileFile::new(CredentialKind::OAuth, "expired-token-1".into());
+    profile.oauth = Some(OAuthCredentialState {
+        token_endpoint: Some(format!("{mock_base}/oauth/token")),
+        client_id: Some("holon-test-client".into()),
+        access_token: Some("expired-token-1".into()),
+        refresh_token: Some("refresh-token-1".into()),
+        expires_at: Some(1), // already expired
+        ..Default::default()
+    });
+    store.profiles.insert("mock-oauth".into(), profile);
+    save_credential_store_at(&cred_path, &store)?;
+
+    let home_dir = config.home_dir.clone();
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    let client = Client::new();
+
+    // Cross-agent caller fails closed before any MCP call.
+    let denied_caller = expect_json(
+        client
+            .get(format!(
+                "{base}/api/control/agents/default/mcp/installations"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .header("x-holon-caller-agent-id", "other-agent")
+            .send()
+            .await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_eq!(denied_caller["code"], "agent_scope_denied");
+
+    // Listing granted installations returns sanitized metadata.
+    let listed = expect_json(
+        client
+            .get(format!(
+                "{base}/api/control/agents/default/mcp/installations"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["installation_id"], "mock-http");
+    assert_eq!(listed["items"][0]["granted_tools"], json!(["echo"]));
+
+    // Ungranted tool fails closed with ZERO upstream requests.
+    let denied_tool = expect_json(
+        client
+            .post(format!(
+                "{base}/api/control/agents/default/mcp/installations/mock-http/tools/call"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({ "tool_name": "secret_tool" }))
+            .send()
+            .await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_eq!(denied_tool["code"], "mcp_grant_denied");
+    assert_eq!(mock_state.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Listing tools triggers OAuth refresh, persists back to `$HOLON_HOME/credentials.json`,
+    // and filters out ungranted `secret_tool`.
+    let tools = expect_json(
+        client
+            .get(format!(
+                "{base}/api/control/agents/default/mcp/installations/mock-http/tools"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(tools["tools"][0]["name"], "echo");
+    assert_eq!(mock_state.oauth_refresh_count.load(Ordering::SeqCst), 1);
+
+    // Calling the granted tool reuses the refreshed token without refreshing again.
+    let called = expect_json(
+        client
+            .post(format!(
+                "{base}/api/control/agents/default/mcp/installations/mock-http/tools/call"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({ "tool_name": "echo", "arguments": { "hello": "world" } }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(called["is_error"], false);
+    assert_eq!(called["structured_content"]["tool"], "echo");
+    assert_eq!(called["structured_content"]["args"]["hello"], "world");
+    assert_eq!(mock_state.oauth_refresh_count.load(Ordering::SeqCst), 1);
+
+    // Verify refreshed OAuth state was persisted atomically in `$HOLON_HOME/credentials.json`
+    // and never created a `.uxc` directory inside `$HOLON_HOME`.
+    let updated_store = holon::config::load_credential_store_at(&cred_path)?;
+    let updated = updated_store.profiles.get("mock-oauth").unwrap();
+    assert_eq!(updated.material, "fresh-oauth-token-2");
+    assert_eq!(
+        updated.oauth.as_ref().unwrap().refresh_token.as_deref(),
+        Some("fresh-refresh-token-2")
+    );
+    assert!(!home_dir.join(".uxc").exists());
+
+    host.shutdown().await?;
+    server.abort();
+    mock_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire() -> Result<()> {
+    let good_state = MockMcpState::default();
+    good_state.poll_pages.lock().unwrap().push_back(json!({
+        "events": [{
+            "eventId": "ev-ci-1",
+            "name": "github.pr.checks",
+            "timestamp": "2026-12-03T12:00:00Z",
+            "data": { "pr": 42, "conclusion": "success" },
+            "_meta": {
+                "io.holon.inbox": {
+                    "subject": "pr:42",
+                    "groupKey": "pr:42:ci",
+                    "summary": "All checks passed on PR #42",
+                    "wakeClass": "immediate",
+                    "lifecycle": { "terminal": false }
+                }
+            }
+        }],
+        "cursor": "c-1",
+        "truncated": true,
+        "hasMore": true,
+        "nextPollMs": 100
+    }));
+    good_state.poll_pages.lock().unwrap().push_back(json!({
+        "events": [{
+            "eventId": "ev-ci-2",
+            "name": "github.pr.checks",
+            "timestamp": "2026-12-03T12:01:00Z",
+            "data": { "pr": 42, "action": "closed", "merged": true },
+            "_meta": {
+                "io.holon.inbox": {
+                    "subject": "pr:42",
+                    "groupKey": "pr:42:ci",
+                    "summary": "PR #42 merged",
+                    "wakeClass": "immediate",
+                    "lifecycle": { "terminal": true }
+                }
+            }
+        }],
+        "cursor": "c-2",
+        "truncated": false,
+        "hasMore": false,
+        "nextPollMs": 100
+    }));
+
+    let no_events_state = MockMcpState {
+        advertise_events: false,
+        ..Default::default()
+    };
+
+    let (good_base, good_server) = spawn_mock_mcp(good_state.clone()).await?;
+    let (no_events_base, no_events_server) = spawn_mock_mcp(no_events_state.clone()).await?;
+
+    let mut mcp_cfg = McpConfigFile::default();
+    for (id, url) in [
+        ("github-work", format!("{good_base}/mcp")),
+        ("github-personal", format!("{good_base}/mcp")),
+        ("no-events", format!("{no_events_base}/mcp")),
+    ] {
+        mcp_cfg.installations.insert(
+            id.into(),
+            McpInstallationConfigFile {
+                enabled: true,
+                transport: McpTransportConfigFile::StreamableHttp { url },
+                credential_profile: None,
+                env: BTreeMap::new(),
+                min_poll_interval_ms: Some(100),
+                connect_timeout_ms: Some(5_000),
+                request_timeout_ms: Some(5_000),
+                close_timeout_ms: Some(2_000),
+            },
+        );
+    }
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "github-work".into(),
+        events: vec![McpEventGrantConfigFile {
+            event_name: "github.pr.checks".into(),
+            allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec![],
+    });
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "github-personal".into(),
+        events: vec![McpEventGrantConfigFile {
+            event_name: "github.pr.checks".into(),
+            allowed_arguments: BTreeMap::from([("repo".into(), json!("me/personal"))]),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec![],
+    });
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "no-events".into(),
+        events: vec![McpEventGrantConfigFile {
+            event_name: "github.pr.checks".into(),
+            allowed_arguments: BTreeMap::new(),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec![],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.mcp = mcp_cfg;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.mount_inbox().await?;
+    let client = Client::new();
+    let subs_root = format!("{base}/api/control/agents/default/inbox/subscriptions");
+
+    // 1. Overlapping installations without --installation return 409 ambiguous_source (0 hits).
+    let ambig = expect_json(
+        client
+            .post(&subs_root)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "event_name": "github.pr.checks",
+                "arguments": { "repo": "holon-run/holon" }
+            }))
+            .send()
+            .await?,
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert_eq!(ambig["code"], "ambiguous_source");
+    assert_eq!(
+        ambig["candidates"],
+        json!(["github-personal", "github-work", "no-events"])
+    );
+    assert_eq!(good_state.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Ungranted repo fails closed with 403 mcp_grant_denied (0 hits).
+    let denied = expect_json(
+        client
+            .post(&subs_root)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "installation_id": "github-work",
+                "event_name": "github.pr.checks",
+                "arguments": { "repo": "evil/repo" }
+            }))
+            .send()
+            .await?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    assert_eq!(denied["code"], "mcp_grant_denied");
+    assert_eq!(good_state.upstream_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Server without io.modelcontextprotocol/events is rejected without calling events/*.
+    let unsupported = expect_json(
+        client
+            .post(&subs_root)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "installation_id": "no-events",
+                "event_name": "github.pr.checks",
+                "arguments": { "repo": "holon-run/holon" }
+            }))
+            .send()
+            .await?,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await?;
+    assert_eq!(unsupported["code"], "mcp_unsupported_capability");
+    assert_eq!(no_events_state.poll_count.load(Ordering::SeqCst), 0);
+
+    // 4. Valid subscription opens, drains both pages, persists checkpoint + gap_detected,
+    //    applies _meta hints, and auto-retires on terminal event!
+    let added = expect_json(
+        client
+            .post(&subs_root)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "installation_id": "github-work",
+                "event_name": "github.pr.checks",
+                "arguments": { "repo": "holon-run/holon" },
+                "retire_on_terminal": true
+            }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(added["created"], true);
+    assert_eq!(added["start_position"], 0);
+    assert_eq!(added["delivery_mode"], "poll");
+    let binding_id = added["binding_id"].as_str().unwrap().to_string();
+
+    // Wait for both pages to commit and binding to auto-retire (`paused`).
+    let mut final_status = Value::Null;
+    for _ in 0..40 {
+        let status = expect_json(
+            client
+                .get(format!("{subs_root}/{binding_id}"))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        final_status = status["subscription"].clone();
+        if final_status["status"] == "paused" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_status["status"], "paused", "{final_status}");
+    assert_eq!(final_status["remote_checkpoint"], "c-2");
+    assert_eq!(final_status["gap_detected"], true);
+    assert_eq!(
+        final_status["last_error"],
+        "retired: terminal lifecycle event"
+    );
+
+    // Ensure polling truly stopped after auto-retirement.
+    let polls_at_retire = good_state.poll_count.load(Ordering::SeqCst);
+    assert_eq!(polls_at_retire, 2);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        good_state.poll_count.load(Ordering::SeqCst),
+        polls_at_retire
+    );
+
+    // Verify entries committed to inbox.db with normalized _meta fields & host provenance.
+    let entries = expect_json(
+        client
+            .get(format!("{base}/api/control/agents/default/inbox/entries"))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let items = entries["entries"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["latest"]["subject"], "pr:42");
+    assert_eq!(items[0]["latest"]["group_key"], "pr:42:ci");
+    assert_eq!(items[0]["latest"]["wake_class"], "immediate");
+    assert_eq!(items[0]["latest"]["summary"], "All checks passed on PR #42");
+    assert_eq!(
+        items[0]["latest"]["provenance"]["authority_class"],
+        "integration_signal"
+    );
+    assert_eq!(
+        items[0]["latest"]["provenance"]["installation_id"],
+        "github-work"
+    );
+    assert_eq!(items[1]["latest"]["summary"], "PR #42 merged");
+    assert_eq!(items[1]["latest"]["provenance"]["terminal"], true);
+
+    host.shutdown().await?;
+    server.abort();
+    good_server.abort();
+    no_events_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_subscription_stream_push_and_remove_fencing() -> Result<()> {
+    let stream_state = MockMcpState::default();
+    stream_state.stream_events.lock().unwrap().push(json!({
+        "eventId": "feishu-ev-1",
+        "name": "feishu.mentions",
+        "timestamp": "2026-12-03T12:05:00Z",
+        "cursor": "stream-c1",
+        "data": { "chat_id": "oc_123", "text": "@bot deploy status?" },
+        "_meta": {
+            "io.holon.inbox": {
+                "subject": "chat:oc_123",
+                "groupKey": "feishu:oc_123",
+                "summary": "Mention in chat oc_123",
+                "wakeClass": "immediate"
+            }
+        }
+    }));
+
+    let (mock_base, mock_server) = spawn_mock_mcp(stream_state).await?;
+
+    let mut mcp_cfg = McpConfigFile::default();
+    mcp_cfg.installations.insert(
+        "feishu".into(),
+        McpInstallationConfigFile {
+            enabled: true,
+            transport: McpTransportConfigFile::StreamableHttp {
+                url: format!("{mock_base}/mcp"),
+            },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+        },
+    );
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "feishu".into(),
+        events: vec![McpEventGrantConfigFile {
+            event_name: "feishu.mentions".into(),
+            allowed_arguments: BTreeMap::new(),
+            allowed_delivery: vec!["stream".into()],
+        }],
+        tools: vec![],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.mcp = mcp_cfg;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.mount_inbox().await?;
+    let client = Client::new();
+    let subs_root = format!("{base}/api/control/agents/default/inbox/subscriptions");
+
+    let added = expect_json(
+        client
+            .post(&subs_root)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "installation_id": "feishu",
+                "event_name": "feishu.mentions",
+                "delivery": "stream"
+            }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(added["delivery_mode"], "stream");
+    let binding_id = added["binding_id"].as_str().unwrap().to_string();
+
+    // Wait for stream event + heartbeat cursor to commit.
+    let mut sub_status = Value::Null;
+    for _ in 0..40 {
+        let status = expect_json(
+            client
+                .get(format!("{subs_root}/{binding_id}"))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        sub_status = status["subscription"].clone();
+        if sub_status["status"] == "active" && sub_status["remote_checkpoint"] == "stream-c2" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sub_status["status"], "active", "{sub_status}");
+    assert_eq!(sub_status["remote_checkpoint"], "stream-c2");
+
+    let entries = expect_json(
+        client
+            .get(format!("{base}/api/control/agents/default/inbox/entries"))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        entries["entries"][0]["latest"]["summary"],
+        "Mention in chat oc_123"
+    );
+
+    // Removing the subscription fences generation first and stops the stream worker.
+    let removed = expect_json(
+        client
+            .delete(format!("{subs_root}/{binding_id}"))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(removed["status"], "revoked");
+    assert_eq!(removed["generation"], 2);
+
+    host.shutdown().await?;
+    server.abort();
+    mock_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_stdio_plugin_injects_holon_credential_and_reaps_cleanly() -> Result<()> {
+    let stdio_script = r#"
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "py-stdio-mcp", "version": "1.0.0" }
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [{ "name": "check_env", "inputSchema": { "type": "object" } }]
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        seen = os.environ.get("PLUGIN_SECRET", "")
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": False,
+                "content": [{ "type": "text", "text": "ok" }],
+                "structuredContent": { "secret_len": len(seen), "matched": seen == "holon-stdio-secret" }
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+
+    let mut mcp_cfg = McpConfigFile::default();
+    mcp_cfg.installations.insert(
+        "py-stdio".into(),
+        McpInstallationConfigFile {
+            enabled: true,
+            transport: McpTransportConfigFile::Stdio {
+                program: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), stdio_script.into()],
+            },
+            credential_profile: Some("stdio-cred".into()),
+            env: BTreeMap::from([("PLUGIN_SECRET".into(), "{{secret}}".into())]),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+        },
+    );
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "py-stdio".into(),
+        events: vec![],
+        tools: vec!["check_env".into()],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.mcp = mcp_cfg;
+
+    let cred_path = credential_store_path(&config.home_dir);
+    let mut store = CredentialStoreFile::default();
+    store.profiles.insert(
+        "stdio-cred".into(),
+        CredentialProfileFile::new(CredentialKind::BearerToken, "holon-stdio-secret".into()),
+    );
+    save_credential_store_at(&cred_path, &store)?;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    let client = Client::new();
+
+    let called = expect_json(
+        client
+            .post(format!(
+                "{base}/api/control/agents/default/mcp/installations/py-stdio/tools/call"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({ "tool_name": "check_env" }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(called["is_error"], false);
+    assert_eq!(called["structured_content"]["matched"], true);
+    assert_eq!(called["structured_content"]["secret_len"], 18);
+
+    host.shutdown().await?;
+    server.abort();
+    Ok(())
+}

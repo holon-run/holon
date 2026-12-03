@@ -2148,6 +2148,139 @@
     "aliases": []
   },
   {
+    "path": "inbox.sub",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.add",
+    "positionals": [
+      {
+        "name": "event_name",
+        "value_name": "EVENT_NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-json",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "delivery",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "auto",
+          "poll",
+          "stream"
+        ],
+        "required": false
+      },
+      {
+        "long": "installation",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "max-hold-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "policy",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "coalesced",
+          "quiet"
+        ],
+        "required": false
+      },
+      {
+        "long": "quiet-window-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "retire-on-terminal",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "ttl",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.remove",
+    "positionals": [
+      {
+        "name": "binding_id",
+        "value_name": "BINDING_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.sub.status",
+    "positionals": [
+      {
+        "name": "binding_id",
+        "value_name": "BINDING_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
     "path": "inbox.webhook",
     "positionals": [],
     "flags": [
@@ -2225,6 +2358,88 @@
       },
       {
         "long": "quiet-window-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "mcp",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "mcp.call",
+    "positionals": [
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "tool_name",
+        "value_name": "TOOL_NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-json",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "mcp.list",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "mcp.tools",
+    "positionals": [
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
         "short": null,
         "default_value": null,
         "possible_values": null,
