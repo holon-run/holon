@@ -10,14 +10,17 @@ use std::{
 };
 
 use anyhow::Result;
+use async_trait::async_trait;
 use axum::Router;
 use holon::{
-    client::LocalClient,
+    client::{LocalClient, LocalHttpError},
     config::{load_persisted_config_at, ApiCorsConfigFile, AppConfig, ControlAuthMode},
     daemon::RuntimeServiceHandle,
     host::RuntimeHost,
     http::{self, AppState},
-    provider::{AgentProvider, StubProvider},
+    provider::{
+        AgentProvider, ModelBlock, ProviderTurnRequest, ProviderTurnResponse, StubProvider,
+    },
     system::{WorkspaceAccessMode, WorkspaceProjectionKind},
     types::{
         AdmissionContext, AgentBootstrapStatus, AgentState, AgentStatus, AuthorityClass, BriefKind,
@@ -31,6 +34,7 @@ use reqwest::Client;
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio::sync::Semaphore;
 use tokio::time::{sleep, Duration, Instant};
 
 use super::ready_observer_get;
@@ -6374,5 +6378,242 @@ pub async fn external_trigger_agent_caller_scope_and_capability_fail_closed() ->
     assert!(allowed_body["trigger_url"].is_string());
 
     server.abort();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// #4845: `holon agent delete` routes private parent-supervised children
+// through the shared safe cleanup admission on the same control-plane route
+// and client the CLI uses.
+// ---------------------------------------------------------------------------
+
+/// Provider that keeps the child turn running until released, so the shared
+/// admission can be exercised while the child holds an active task.
+struct HeldChildTurnProvider {
+    release: Arc<Semaphore>,
+}
+
+#[async_trait]
+impl AgentProvider for HeldChildTurnProvider {
+    async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let _permit = self.release.acquire().await.expect("held child permit");
+        Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
+            material: Default::default(),
+            blocks: vec![ModelBlock::Text {
+                text: "held child result".into(),
+            }],
+            stop_reason: None,
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+}
+
+fn local_client_for(base: &str, caller: Option<&str>) -> Result<LocalClient> {
+    let mut config = test_config();
+    config.http_addr = base.trim_start_matches("http://").to_string();
+    LocalClient::new(config)?.with_caller_agent_id(caller.map(str::to_string))
+}
+
+fn assert_delete_forbidden(error: &anyhow::Error, expected_fragment: &str) {
+    let message = format!("{error:#}");
+    let http_error = error.downcast_ref::<LocalHttpError>().unwrap_or_else(|| {
+        panic!("delete admission error should be a local HTTP error, got: {message}")
+    });
+    assert!(
+        http_error.has_code("agent_delete_forbidden"),
+        "expected agent_delete_forbidden, got: {message}"
+    );
+    assert!(
+        message.contains(expected_fragment),
+        "expected {expected_fragment:?} in: {message}"
+    );
+}
+
+/// Invoke a reusable subagent on the default runtime and return its agent id
+/// together with the handle of the parent runtime for follow-up polling.
+async fn invoke_subagent(
+    host: &RuntimeHost,
+) -> Result<(String, holon::runtime::RuntimeHandle, String)> {
+    attach_default_workspace(host).await?;
+    let runtime = host.default_runtime().await?;
+    let resolution = runtime
+        .resolve_agent_model_request("InvokeAgent", None)
+        .await?;
+    let receipt = runtime
+        .agent_invocation_service()
+        .invoke(holon::types::InvokeAgentRequest {
+            target: holon::types::InvokeAgentTarget::NewSubagent {
+                template: None,
+                workspace_mode: holon::types::ChildAgentWorkspaceMode::Inherit,
+                model_resolution: Some(resolution),
+            },
+            message: "shared admission fixture".into(),
+            authority_class: AuthorityClass::OperatorInstruction,
+        })
+        .await?;
+    Ok((
+        receipt.agent_id,
+        runtime,
+        receipt.task_handle.task_id.clone(),
+    ))
+}
+
+/// Wait until the subagent task reached the expected status.
+async fn wait_for_task_status(
+    runtime: &holon::runtime::RuntimeHandle,
+    task_id: &str,
+    status: holon::types::TaskStatus,
+) -> Result<()> {
+    wait_until_async_for(Duration::from_secs(30), || {
+        let runtime = runtime.clone();
+        let task_id = task_id.to_string();
+        let status = status.clone();
+        async move {
+            Ok(runtime
+                .task_record(&task_id)
+                .await?
+                .is_some_and(|record| record.status == status))
+        }
+    })
+    .await
+}
+
+/// Invoke a reusable subagent and wait for its task to complete; the child is
+/// retained and idle afterwards.
+async fn invoke_completed_subagent(host: &RuntimeHost) -> Result<String> {
+    let (agent_id, runtime, task_id) = invoke_subagent(host).await?;
+    wait_for_task_status(&runtime, &task_id, holon::types::TaskStatus::Completed).await?;
+    Ok(agent_id)
+}
+
+pub async fn control_agent_delete_cli_shared_admission_matches_tool_entry() -> Result<()> {
+    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("done")))?;
+    let child_id = invoke_completed_subagent(&host).await?;
+    let (base, server) = spawn_server_for_host(host.clone()).await?;
+
+    // Matching declared caller (the default agent supervises the child): the
+    // shared admission accepts and stays silent about the caller.
+    let client = local_client_for(&base, Some("default"))?;
+    let detail = client.agent_detail(&child_id).await?;
+    let incarnation = detail.identity.incarnation;
+    assert!(detail.identity.parent_agent_id.is_some());
+    let first = client
+        .delete_agent_supervised(&child_id, incarnation)
+        .await?;
+    assert_eq!(first.created, true);
+    assert_eq!(first.job.agent_id, child_id);
+    assert!(first.caller_supervision_warning.is_none());
+
+    // Idempotent repeat with a mismatched declared caller: the same
+    // persistent job (same deletion_id, created=false) plus a visible
+    // advisory warning that never changes the outcome.
+    let mismatched = local_client_for(&base, Some("unrelated-agent"))?;
+    let second = mismatched
+        .delete_agent_supervised(&child_id, incarnation)
+        .await?;
+    assert_eq!(second.created, false);
+    assert_eq!(second.job.deletion_id, first.job.deletion_id);
+    assert!(
+        second
+            .caller_supervision_warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("unrelated-agent")),
+        "expected a caller supervision warning, got: {:?}",
+        second.caller_supervision_warning
+    );
+
+    // No declaration at all behaves identically apart from the warning.
+    let undeclared = local_client_for(&base, None)?;
+    let third = undeclared
+        .delete_agent_supervised(&child_id, incarnation)
+        .await?;
+    assert_eq!(third.job.deletion_id, first.job.deletion_id);
+    assert!(third.caller_supervision_warning.is_none());
+
+    // An explicitly malformed declaration (repeated header) fails closed at
+    // the control plane instead of silently dropping the declaration.
+    let raw = Client::new();
+    let malformed = raw
+        .delete(format!("{base}/api/control/agents/{child_id}"))
+        .header("x-holon-caller-agent-id", "default")
+        .header("x-holon-caller-agent-id", "default")
+        .json(&serde_json::json!({ "expected_incarnation": incarnation }))
+        .send()
+        .await?;
+    assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server.abort();
+    Ok(())
+}
+
+pub async fn control_agent_delete_cli_shared_admission_rejects_unsafe_targets() -> Result<()> {
+    // Non-private targets never enter the shared admission.
+    let host = RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("done")))?;
+    attach_default_workspace(&host).await?;
+    host.create_named_agent("cli-shared-public-target", None)
+        .await?;
+    let (base, server) = spawn_server_for_host(host.clone()).await?;
+    let client = local_client_for(&base, None)?;
+    let public_error = client
+        .delete_agent_supervised("cli-shared-public-target", 1)
+        .await
+        .unwrap_err();
+    assert_delete_forbidden(&public_error, "safe cleanup only applies");
+    server.abort();
+
+    // Stale incarnations are rejected instead of deleting a recreated target.
+    let stale_host =
+        RuntimeHost::new_with_provider(test_config(), Arc::new(StubProvider::new("done")))?;
+    let stale_child = invoke_completed_subagent(&stale_host).await?;
+    let (stale_base, stale_server) = spawn_server_for_host(stale_host.clone()).await?;
+    let stale_client = local_client_for(&stale_base, None)?;
+    let stale_incarnation = stale_client
+        .agent_detail(&stale_child)
+        .await?
+        .identity
+        .incarnation;
+    let stale_error = stale_client
+        .delete_agent_supervised(&stale_child, stale_incarnation + 7)
+        .await
+        .unwrap_err();
+    assert_delete_forbidden(&stale_error, "incarnation");
+    stale_server.abort();
+
+    // Active execution keeps refusing at the CLI-shared entry exactly like
+    // the DeleteAgent tool entry.
+    let release = Arc::new(Semaphore::new(0));
+    let held_host = RuntimeHost::new_with_provider(
+        test_config(),
+        Arc::new(HeldChildTurnProvider {
+            release: release.clone(),
+        }),
+    )?;
+    let (held_child, held_runtime, held_task) = invoke_subagent(&held_host).await?;
+    wait_for_task_status(&held_runtime, &held_task, holon::types::TaskStatus::Running).await?;
+    let (held_base, held_server) = spawn_server_for_host(held_host.clone()).await?;
+    let held_client = local_client_for(&held_base, None)?;
+    let held_incarnation = held_client
+        .agent_detail(&held_child)
+        .await?
+        .identity
+        .incarnation;
+    let running_error = held_client
+        .delete_agent_supervised(&held_child, held_incarnation)
+        .await
+        .unwrap_err();
+    assert!(
+        running_error
+            .downcast_ref::<LocalHttpError>()
+            .is_some_and(|error| error.has_code("agent_delete_forbidden")),
+        "running child refusal should stay an admission error, got: {running_error:#}"
+    );
+    release.add_permits(1);
+    held_server.abort();
     Ok(())
 }

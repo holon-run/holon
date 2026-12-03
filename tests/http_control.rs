@@ -43,6 +43,8 @@ http_async_tests!(
     control_agent_model_override_validates_codex_reasoning_effort,
     control_agent_model_service_tier_is_route_scoped,
     control_agent_delete_fences_runtime_and_is_idempotent,
+    control_agent_delete_cli_shared_admission_matches_tool_entry,
+    control_agent_delete_cli_shared_admission_rejects_unsafe_targets,
     control_agent_delete_archive_is_explicit_and_survives_recreation,
     control_agent_delete_rejects_default_and_reports_unknown,
     control_agent_recreate_after_completed_deletion_reincarnates,

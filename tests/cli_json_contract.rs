@@ -432,6 +432,32 @@ fn assert_success(output: Output, args: &[&str]) -> Value {
         .unwrap_or_else(|error| panic!("stdout should be JSON for {args:?}: {error}\n{stdout}"))
 }
 
+/// `runtime_db_busy` is a retryable transient storage condition; boundedly
+/// retry the read so a parallel-load busy window does not flake the test.
+fn run_json_with_env_retrying_busy(
+    home: &tempfile::TempDir,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Value {
+    for _ in 0..20 {
+        let mut command = isolated_holon_command(home);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = command
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("run holon {args:?}: {error}"));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if stderr.contains("runtime_db_busy") {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        return assert_success(output, args);
+    }
+    run_json_with_env(home, args, envs)
+}
+
 fn run_json_with_stderr(home: &tempfile::TempDir, args: &[&str]) -> (Value, String) {
     let output = isolated_holon_command(home)
         .args(args)
@@ -1648,6 +1674,96 @@ fn agent_delete_then_recreate_reports_incarnation_json() {
     assert_eq!(recreated["identity"]["status"], json!("active"));
     assert_eq!(recreated["identity"]["incarnation"], json!(2));
     assert_eq!(recreated["receipt"]["created"], json!(true));
+}
+
+#[test]
+fn agent_delete_expected_incarnation_rejects_public_target_without_fallback() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
+
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
+    run_json_with_env(&home, &["agent", "create", "shared-cli-public"], &envs);
+
+    // `--expected-incarnation` selects the shared safe cleanup admission, so
+    // a public self-owned agent is rejected exactly like the `DeleteAgent`
+    // tool entry instead of silently falling back to the operator path.
+    let (_stdout, stderr) = run_failure_with_env(
+        &home,
+        &[
+            "agent",
+            "delete",
+            "shared-cli-public",
+            "-y",
+            "--expected-incarnation",
+            "1",
+        ],
+        &envs,
+    );
+    assert!(
+        stderr.contains("safe cleanup only applies"),
+        "expected the shared admission rejection in stderr: {stderr}"
+    );
+
+    // The agent must still exist: no operator-path fallback happened.
+    let status =
+        run_json_with_env_retrying_busy(&home, &["agent", "get", "shared-cli-public"], &envs);
+    assert_eq!(status["identity"]["agent_id"], json!("shared-cli-public"));
+}
+
+#[test]
+fn agent_delete_expected_incarnation_conflicts_with_admin_flags() {
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    // Usage errors fail before any server contact is needed.
+    let (_stdout, stderr) = run_failure_with_env(
+        &home,
+        &[
+            "agent",
+            "delete",
+            "any-agent",
+            "-y",
+            "--expected-incarnation",
+            "1",
+            "--archive",
+        ],
+        &[],
+    );
+    assert!(
+        stderr.contains("cannot be combined"),
+        "expected the admin-flag conflict error in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn agent_delete_malformed_caller_declaration_fails_closed() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let (_serve, addr) = spawn_local_serve(&home);
+    let envs = [
+        ("HOLON_HTTP_ADDR", addr.as_str()),
+        // Newlines are not valid header values; the CLI must reject the
+        // declaration before any control request leaves the process.
+        ("HOLON_CALLER_AGENT_ID", "bad\nagent"),
+    ];
+
+    run_json_with_env(&home, &["agent", "create", "main"], &envs);
+    run_json_with_env(&home, &["agent", "create", "caller-fixture"], &envs);
+
+    let (_stdout, stderr) =
+        run_failure_with_env(&home, &["agent", "delete", "caller-fixture", "-y"], &envs);
+    assert!(
+        stderr.contains("x-holon-caller-agent-id"),
+        "expected the malformed caller declaration error in stderr: {stderr}"
+    );
+
+    // The target was untouched: the request never left the process.
+    let status = run_json_with_env(&home, &["agent", "get", "caller-fixture"], &envs);
+    assert_eq!(status["identity"]["agent_id"], json!("caller-fixture"));
 }
 
 #[test]
