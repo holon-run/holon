@@ -238,9 +238,18 @@ Do not assume hidden provider continuation state is still available. Do not
 repeat completed tool work unless current evidence shows it is necessary.
 ```
 
-Automatic fallback/recovery should be bounded. A repeated failure should stop
-and surface the failure to the operator instead of creating an infinite recovery
-loop. Holon must also prevent fallback loops where each new turn retries the
+Automatic cross-turn recovery has a durable limit of eight enqueued successors
+per agent and root input, independent of provider admission. The original input
+does not spend this budget. Settlement and successor admission account for the
+same budget atomically; exhausting it settles the source turn without creating
+another successor and records `provider_recovery_budget_exhausted`. Existing
+stricter limits still apply. The first settlement to reach a budget persists a
+bounded baseline from the provable predecessor chain (at most 64 hops), including
+historical successors with an explicit matching root. A missing proof stops the
+walk and records a reason with the partial baseline. Migration does not scan
+historical messages. Legacy directives without a root use the directive's source
+message as the inherited budget key, without rewriting historical messages.
+Holon must also prevent fallback loops where each new turn retries the
 same failed primary model instead of promoting the next candidate.
 
 #### Shared availability and request admission

@@ -5,42 +5,25 @@ use crate::domain::execution_protocol::ExecutionAttemptState;
 use crate::runtime::resident_input_evidence::ExecutionInputCoverage;
 use crate::types::TurnTerminalKind;
 
-pub(super) fn validate(
-    records: &BTreeMap<Key, Arc<QualifiedInputEvidence>>,
+pub(super) fn validate_with(
+    mut load: impl FnMut(Key) -> Result<Arc<QualifiedInputEvidence>>,
     execution: &ExecutionInputCoverage,
     source: &str,
     terminal_turn: &str,
     assigned_turn: &str,
 ) -> Result<()> {
-    let record = |family: Family, id: &str| -> Result<&QualifiedInputEvidence> {
-        let key = Key::new(family, id);
-        records.get(&key).map(Arc::as_ref).ok_or_else(|| {
-            InputEvidenceSnapshotError::NeedsPreparation(format!(
-                "provider replay {}:{} is not qualified",
-                family.as_str(),
-                id
-            ))
-            .into()
-        })
-    };
-    let turn = |id| -> Result<&TurnRecord> {
-        match &record(Family::Turn, id)?.record {
-            PreparedInputEvidence::Turn(turn) => Ok(turn),
-            _ => anyhow::bail!("provider replay Turn family differs"),
-        }
-    };
-    let attempt = |id| -> Result<&ExecutionAttempt> {
-        match &record(Family::Attempt, id)?.record {
-            PreparedInputEvidence::Attempt(attempt) => Ok(attempt),
-            _ => anyhow::bail!("provider replay Attempt family differs"),
-        }
-    };
-    let message = match &record(Family::Message, source)?.record {
+    let message_record = load(Key::new(Family::Message, source))?;
+    let message = match &message_record.record {
         PreparedInputEvidence::Message(message) => message,
         _ => anyhow::bail!("provider replay Message family differs"),
     };
-    let current = turn(terminal_turn)?;
-    let original = turn(assigned_turn)?;
+    let current_record = load(Key::new(Family::Turn, terminal_turn))?;
+    let original_record = load(Key::new(Family::Turn, assigned_turn))?;
+    let (PreparedInputEvidence::Turn(current), PreparedInputEvidence::Turn(original)) =
+        (&current_record.record, &original_record.record)
+    else {
+        anyhow::bail!("provider replay Turn family differs");
+    };
     let replay = current
         .replay
         .as_ref()
@@ -84,7 +67,10 @@ pub(super) fn validate(
                 )
         })
     {
-        let current_attempt = attempt(&observed.attempt_id)?;
+        let current_record = load(Key::new(Family::Attempt, &observed.attempt_id))?;
+        let PreparedInputEvidence::Attempt(current_attempt) = &current_record.record else {
+            anyhow::bail!("provider replay Attempt family differs");
+        };
         ensure!(
             observed.matches(current_attempt)
                 && current_attempt.agent_id == message.agent_id
@@ -94,7 +80,10 @@ pub(super) fn validate(
         let Some(prior_id) = current_attempt.recovery_of_attempt_id.as_deref() else {
             continue;
         };
-        let prior = attempt(prior_id)?;
+        let prior_record = load(Key::new(Family::Attempt, prior_id))?;
+        let PreparedInputEvidence::Attempt(prior) = &prior_record.record else {
+            anyhow::bail!("provider replay Attempt family differs");
+        };
         if current.effective_owner() != current_attempt.turn_owner()
             || prior.attempt_id == current_attempt.attempt_id
             || prior.state != ExecutionAttemptState::Interrupted
@@ -106,7 +95,7 @@ pub(super) fn validate(
                 .binding
                 .matches_in_agent(&current_attempt.binding, &current_attempt.agent_id)
             || prior.provenance != current_attempt.provenance
-            || !record(Family::Attempt, &current_attempt.attempt_id)?
+            || !current_record
                 .attempt_turn_keys
                 .as_ref()
                 .is_some_and(|keys| keys.contains(&Key::new(Family::Turn, terminal_turn)))
@@ -114,7 +103,11 @@ pub(super) fn validate(
             continue;
         }
         if let Some(ancestor_id) = prior.recovery_of_attempt_id.as_deref() {
-            if attempt(ancestor_id)?.source_message_id == prior.source_message_id {
+            let ancestor_record = load(Key::new(Family::Attempt, ancestor_id))?;
+            let PreparedInputEvidence::Attempt(ancestor) = &ancestor_record.record else {
+                anyhow::bail!("provider replay Attempt family differs");
+            };
+            if ancestor.source_message_id == prior.source_message_id {
                 continue;
             }
         }
@@ -123,7 +116,7 @@ pub(super) fn validate(
             .as_deref()
             .context("provider replay candidate lost its terminal outcome")?;
         ensure!(
-            matches!(&record(Family::Outcome, outcome)?.record,
+            matches!(&load(Key::new(Family::Outcome, outcome))?.record,
                 PreparedInputEvidence::Outcome(outcome)
                     if outcome.attempt_id == current_attempt.attempt_id),
             "provider replay candidate has no exact terminal outcome"
@@ -135,4 +128,29 @@ pub(super) fn validate(
         "provider replay needs exactly one original interrupted Attempt predecessor"
     );
     Ok(())
+}
+
+pub(super) fn validate(
+    records: &BTreeMap<Key, Arc<QualifiedInputEvidence>>,
+    execution: &ExecutionInputCoverage,
+    source: &str,
+    terminal_turn: &str,
+    assigned_turn: &str,
+) -> Result<()> {
+    validate_with(
+        |key| {
+            records.get(&key).cloned().ok_or_else(|| {
+                InputEvidenceSnapshotError::NeedsPreparation(format!(
+                    "provider replay {}:{} is not qualified",
+                    key.family.as_str(),
+                    key.id
+                ))
+                .into()
+            })
+        },
+        execution,
+        source,
+        terminal_turn,
+        assigned_turn,
+    )
 }

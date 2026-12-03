@@ -18,6 +18,66 @@ struct TruncationServer {
     task: tokio::task::JoinHandle<()>,
 }
 
+#[test]
+fn provider_recovery_durable_budget_applies_with_provider_admission() {
+    spawn_runtime("provider-recovery-admitted-root-budget", || async {
+        use std::sync::atomic::Ordering;
+
+        let server = TruncationServer::start(Case::Unauthorized).await;
+        // Use fresh admission episodes so cooldown/parking cannot decide either
+        // boundary. The persistent writer test covers sequential charges and
+        // restart; here the real admitted provider must reach that same writer.
+        for used in [7, 8] {
+            let home = tempfile::tempdir().unwrap();
+            let runtime = live_turn_runtime(home.path(), &server.url);
+            let (root, scheduled) = claim_operator_turn(&runtime).await;
+            assert!(scheduled.dispatch_plan.provider_admission.is_some());
+            runtime
+                .runtime_db()
+                .transaction(|tx| {
+                    for index in 0..used {
+                        tx.execute(
+                            "INSERT INTO provider_recovery_successors
+                             (agent_id, root_message_id, source_turn_id, successor_message_id)
+                             VALUES ('default', ?1, ?2, ?3)",
+                            rusqlite::params![
+                                root.id,
+                                format!("charged-turn-{index}"),
+                                format!("charged-successor-{index}")
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let before = server.calls.load(Ordering::SeqCst);
+            run_claimed_turn(&runtime, scheduled).await;
+            assert_eq!(server.calls.load(Ordering::SeqCst), before + 1);
+            let state = runtime.agent_state().await.unwrap();
+            assert_eq!(
+                state.last_turn_terminal.expect("source settled").kind,
+                TurnTerminalKind::DeferredToFallback
+            );
+            assert_eq!(
+                runtime.inner.agent.lock().await.queue.len(),
+                usize::from(used == 7)
+            );
+            let events = runtime.storage().read_recent_events(50).unwrap();
+            let exhausted = events.iter().find(|event| {
+                event.kind == "provider_recovery_budget_exhausted"
+                    && event.data["root_message_id"].as_str() == Some(root.id.as_str())
+            });
+            if used == 7 {
+                assert!(exhausted.is_none());
+            } else {
+                let exhausted = exhausted.expect("ninth successor must be refused");
+                assert_eq!(exhausted.data["used"].as_u64(), Some(8));
+                assert_eq!(exhausted.data["limit"].as_u64(), Some(8));
+            }
+        }
+    });
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ObservedRequest {
     path: String,
@@ -39,6 +99,8 @@ enum Case {
     AlwaysEmpty,
     /// The first send is a real 429.
     RateLimitedFirst,
+    /// Reject the dispatched request without a transport retry.
+    Unauthorized,
 }
 
 impl TruncationServer {
@@ -86,10 +148,15 @@ impl TruncationServer {
                         )
                             .into_response();
                     }
+                    if matches!(case, Case::Unauthorized) {
+                        return (StatusCode::UNAUTHORIZED, "fixture rejected request")
+                            .into_response();
+                    }
                     let truncated = match case {
                         Case::AlwaysEmpty => true,
                         Case::EmptyThenText => continuations == 0,
                         Case::RateLimitedFirst => true,
+                        Case::Unauthorized => unreachable!(),
                     };
                     let (text, finish_reason, completion_tokens) = if truncated {
                         // Truncated before any text was produced.

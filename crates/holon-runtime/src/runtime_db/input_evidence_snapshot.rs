@@ -14,9 +14,9 @@ use crate::{
         CommittedInputEvidenceDelta, EvidenceLocator, InputEvidenceCoverage,
         InputEvidenceFamily as Family, InputEvidenceKey as Key, InputEvidenceScope,
         InputWindowCoverage, InputWindowSelector, PreparedInputEvidence, QualifiedInputEvidence,
-        RecoverySourceAbsence, ReplaySourceAbsence, ResidentInputEvidence, ToolContextProjection,
-        INPUT_EVIDENCE_POLICY, LEGACY_INPUT_WINDOW, MAX_COMMAND_PREVIEW_INPUT_BYTES,
-        OVERSIZED_COMMAND_PREVIEW,
+        RecoveryBranchStop, RecoverySourceAbsence, ReplaySourceAbsence, ResidentInputEvidence,
+        ToolContextProjection, INPUT_EVIDENCE_POLICY, LEGACY_INPUT_WINDOW,
+        MAX_COMMAND_PREVIEW_INPUT_BYTES, OVERSIZED_COMMAND_PREVIEW,
     },
     types::{
         AgentIdentityRecord, AgentRegistryStatus, BriefRecord, MessageEnvelope,
@@ -108,6 +108,12 @@ pub(crate) enum InputEvidenceSnapshotError {
     PolicyOutsideQualification { requested: usize, maximum: usize },
     #[error("input evidence resource exhausted: {0}")]
     ResourceExhausted(&'static str),
+    #[error("current provider recovery source cannot be proved: message={message_id}")]
+    UnprovenCurrentRecoverySource {
+        agent_id: String,
+        incarnation: u64,
+        message_id: String,
+    },
 }
 
 pub(super) fn observed_projection_drift(record: &str) {
@@ -1391,7 +1397,7 @@ fn affected_projection_keys_for_agent_tx(
     }
     Ok(keys)
 }
-/// Activation/OwnerChange/PolicyExpansion only: selected legacy IDs already
+/// Bootstrap only: selected legacy IDs already
 /// belong to the frozen eligibility set. This never extends that set by scanning
 /// current agent history and never rewrites canonical payloads.
 pub(crate) fn prepare_input_evidence_snapshot_tx(
@@ -1406,7 +1412,7 @@ pub(crate) fn prepare_input_evidence_snapshot_tx(
         true,
         false,
         None,
-        prepare_attribution::Source::OwnerChange,
+        prepare_attribution::Source::Bootstrap,
     )
 }
 /// A fresh coherent read transaction, requiring previously prepared membership.
@@ -1423,7 +1429,7 @@ pub(crate) fn load_input_evidence_snapshot_tx(
         false,
         false,
         None,
-        prepare_attribution::Source::OwnerChange,
+        prepare_attribution::Source::Bootstrap,
     )
 }
 /// Only a positive original receipt resolver may prepare a Deleting scope.
@@ -1790,6 +1796,10 @@ fn prepare_input_records_tx(
     let mut timer = crate::diagnostics::attribution::INPUT_PREPARE_RECORDS.start();
     let mut source_timer = source.stage().start();
     prepare_attribution::begin_run(source.label());
+    // At bootstrap an unverifiable required source prevents safe construction.
+    // For a running agent the scheduler can reject the individual input
+    // against this same fenced negative observation.
+    let fail_unproven_current = matches!(source, prepare_attribution::Source::Bootstrap);
     let binding = binding_on(tx, scope)?;
     let query = request
         .query
@@ -1868,7 +1878,7 @@ fn prepare_input_records_tx(
             execution_sources.insert(source);
         }
     }
-    let mut provider_lineage_messages = execution_sources.clone();
+    let provider_lineage_roots = execution_sources.clone();
     let mut execution_coverage = execution::load_coverage_tx(
         tx,
         scope,
@@ -2089,7 +2099,7 @@ fn prepare_input_records_tx(
                 refs.insert(Key::new(Family::Turn, turn));
             }
             message_turn_keys.insert(message.id.clone(), assigned);
-            if let Some((turn, source, terminal)) = provider_lineage_messages
+            if let Some((turn, source, terminal)) = provider_lineage_roots
                 .contains(&message.id)
                 .then(|| crate::runtime::provider_recovery::continuity_sources(message))
                 .and_then(|source| source.ok().flatten())
@@ -2097,18 +2107,21 @@ fn prepare_input_records_tx(
                 recovery_lineage_messages.insert(message.id.clone());
                 // Asserted IDs are observed only after their incoming Message
                 // qualified, on this original coherent transaction.
-                let (children, absent) = recovery_source_children_tx(
+                let (children, actual) = recovery_source_children_tx(
                     tx,
                     scope,
+                    &binding,
                     &qualified,
                     &turn,
                     &source,
                     terminal,
                     &mut recovery_source_absences,
+                    fail_unproven_current,
                     (request.record_limit, request.byte_limit),
+                    (depth + 1 > MAX_DEPTH)
+                        .then_some(RecoveryBranchStop::ReferenceDepth(depth + 1)),
                 )?;
-                if !absent {
-                    provider_lineage_messages.insert(source.clone());
+                if let Some(terminal) = actual {
                     if let Some((previous_turn, previous_terminal, _)) =
                         provider_sources.get(&source)
                     {
@@ -2123,7 +2136,8 @@ fn prepare_input_records_tx(
                 }
                 for child in children {
                     mandatory_roots.insert(child.clone());
-                    refs.insert(child);
+                    selected.insert(child.clone());
+                    pending.push_back((child, 0, CompletionInputPath::Strict));
                 }
             }
         }
@@ -2170,13 +2184,8 @@ fn prepare_input_records_tx(
             if ready_sources.is_empty() {
                 break;
             }
-            for (source, (turn_id, terminal, source_depth)) in ready_sources {
-                if source_depth > MAX_DEPTH {
-                    return Err(InputEvidenceSnapshotError::ResourceExhausted(
-                        "provider lineage depth",
-                    )
-                    .into());
-                }
+            for (source, (turn_id, _terminal, source_depth)) in ready_sources {
+                debug_assert!(source_depth <= MAX_DEPTH);
                 let source_key = Key::new(Family::Message, &source);
                 let source_record = records
                     .get(&source_key)
@@ -2184,63 +2193,35 @@ fn prepare_input_records_tx(
                 let PreparedInputEvidence::Message(source_message) = &source_record.record else {
                     anyhow::bail!("provider lineage source key has a different family");
                 };
-                let turn = ContextDurableRead::new(tx, &scope.agent_id)
-                    .turn_by_id(&turn_id)?
-                    .context("provider recovery source Turn missing")?;
                 let assigned = message_turn_keys
                     .get(&source)
                     .and_then(|turn| turn.as_deref())
-                    .context("provider recovery source has no actual Turn assignment")?;
-                let source_agent_matches = source_message.agent_id == scope.agent_id;
-                let turn_agent_matches = turn.agent_id == scope.agent_id;
-                let assignment_matches = assigned == turn_id;
-                let replay_matches = turn.replay.as_ref().is_some_and(|replay| {
-                    replay.source_turn_id == assigned
-                        && replay.source_message_id == source
-                        && replay.reason == "interrupted_queue_claim_reentry"
-                });
-                let trigger_matches = turn
-                    .trigger
-                    .as_ref()
-                    .and_then(|trigger| trigger.message_id.as_deref())
-                    == Some(source.as_str());
-                let input_matches = turn.input_message_ids.contains(&source);
-                let actual_terminal = turn.terminal.as_ref().map(|summary| summary.kind);
-                let terminal_matches = actual_terminal == Some(terminal);
-                ensure!(
-                    source_agent_matches
-                        && turn_agent_matches
-                        && (assignment_matches || replay_matches)
-                        && trigger_matches
-                        && input_matches
-                        && terminal_matches,
-                    "provider recovery lineage source lacks its actual terminal Turn assignment: \
-                     source_agent_matches={source_agent_matches}, turn_agent_matches={turn_agent_matches}, \
-                     assignment_matches={assignment_matches}, replay_matches={replay_matches}, \
-                     trigger_matches={trigger_matches}, input_matches={input_matches}, \
-                     terminal_matches={terminal_matches}, expected_terminal={terminal:?}, \
-                     actual_terminal={actual_terminal:?}, source_id={source}, \
-                     assigned_turn_id={assigned}, turn_id={turn_id}"
-                );
+                    .context("proved provider source assignment disappeared")?;
                 // The immutable assignment selects the complete original-hint
                 // candidate set. Replay authority is checked after its finite
                 // canonical Turn/Attempt closure has qualified below.
                 mandatory_roots.insert(Key::new(Family::Turn, assigned));
-                if let Ok(Some((prior_turn, prior_source, prior_terminal))) =
+                if let Some((prior_turn, prior_source, prior_terminal)) =
                     crate::runtime::provider_recovery::continuity_sources(source_message)
+                        .ok()
+                        .flatten()
+                        .filter(|_| recovery_lineage_messages.insert(source.clone()))
                 {
-                    recovery_lineage_messages.insert(source_message.id.clone());
-                    let (children, absent) = recovery_source_children_tx(
+                    let (children, actual) = recovery_source_children_tx(
                         tx,
                         scope,
+                        &binding,
                         source_record,
                         &prior_turn,
                         &prior_source,
                         prior_terminal,
                         &mut recovery_source_absences,
+                        false,
                         (request.record_limit, request.byte_limit),
+                        (source_depth + 1 > MAX_DEPTH)
+                            .then_some(RecoveryBranchStop::ProviderLineageDepth(source_depth + 1)),
                     )?;
-                    if !absent {
+                    if let Some(prior_terminal) = actual {
                         if let Some((previous_turn, previous_terminal, _)) =
                             provider_sources.get(&prior_source)
                         {
@@ -2255,12 +2236,11 @@ fn prepare_input_records_tx(
                                 (prior_turn.clone(), prior_terminal, source_depth + 1),
                             );
                         }
-                        provider_lineage_messages.insert(prior_source);
                     }
                     for child in children {
                         mandatory_roots.insert(child.clone());
                         selected.insert(child.clone());
-                        pending.push_back((child, source_depth + 1, CompletionInputPath::Strict));
+                        pending.push_back((child, 0, CompletionInputPath::Strict));
                     }
                 }
                 execution_sources.insert(source.clone());
@@ -2304,11 +2284,11 @@ fn prepare_input_records_tx(
                 for child in candidates {
                     mandatory_roots.insert(child.clone());
                     selected.insert(child.clone());
-                    pending.push_back((child, source_depth + 1, CompletionInputPath::Strict));
+                    pending.push_back((child, 0, CompletionInputPath::Strict));
                 }
                 transcript_turns
                     .entry(Key::new(Family::Turn, turn_id))
-                    .or_insert(source_depth);
+                    .or_insert(0);
                 expanded_provider_sources.insert(source);
             }
         }
@@ -2422,38 +2402,164 @@ fn replay_source_absence_tx(
 fn recovery_source_children_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
+    binding: &Binding,
     recovery: &QualifiedInputEvidence,
     turn: &str,
     source: &str,
     terminal: crate::types::TurnTerminalKind,
     observations: &mut BTreeMap<String, RecoverySourceAbsence>,
-    (_record_limit, _byte_limit): (usize, usize),
-) -> Result<(Vec<Key>, bool)> {
+    required: bool,
+    limits: (usize, usize),
+    mut stop: Option<RecoveryBranchStop>,
+) -> Result<(Vec<Key>, Option<crate::types::TurnTerminalKind>)> {
     let children = [
         Key::new(Family::Message, source),
         Key::new(Family::Turn, turn),
     ];
     let mut absent = BTreeSet::new();
-    for key in &children {
+    let mut unproven_body = false;
+    for key in children.iter().filter(|_| stop.is_none()) {
         let (table, id) = table(key.family);
+        // A foreign record using the asserted address is not proof of
+        // absence. Only this incarnation's alias or fixed seed may qualify
+        // an existing body.
         let canonical: bool = tx.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {id}=?1)"),
             [&key.id],
             |row| row.get(0),
         )?;
-        let qualified: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family=?1 AND record_id=?2)
-              OR EXISTS(SELECT 1 FROM input_evidence_seed_membership m
-                        WHERE m.family=?1 AND m.record_id=?2)",
-            params![key.family.as_str(), key.id],
+        let seed_member: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM input_evidence_seed_membership
+                           WHERE seed_id=?1 AND family=?2 AND record_id=?3)",
+            params![binding.seed_id, key.family.as_str(), key.id],
             |row| row.get(0),
         )?;
-        if !canonical && !qualified {
-            absent.insert(key.clone());
+        let alias = alias_on(tx, scope, key)?;
+        if !canonical && alias.is_none() && !seed_member {
+            // Cross-scope evidence cannot qualify the source, but even a
+            // foreign tombstone prevents proving the address never existed.
+            let known_address: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family=?1 AND record_id=?2)
+                  OR EXISTS(SELECT 1 FROM input_evidence_seed_membership WHERE family=?1 AND record_id=?2)",
+                params![key.family.as_str(), key.id],
+                |row| row.get(0),
+            )?;
+            if known_address {
+                unproven_body = true;
+            } else {
+                absent.insert(key.clone());
+            }
+        } else if !canonical || !alias.map_or(seed_member, |alias| alias.present) {
+            unproven_body = true;
         }
     }
-    let has_absence = !absent.is_empty();
-    if has_absence {
+    if stop.is_none() && (unproven_body || !absent.is_empty()) {
+        // Two never-existing records already have a negative proof. A
+        // partial pair cannot supply authority for a live recovery.
+        if required && (unproven_body || absent.len() != children.len()) {
+            return Err(InputEvidenceSnapshotError::UnprovenCurrentRecoverySource {
+                agent_id: scope.agent_id.clone(),
+                incarnation: scope.identity_incarnation,
+                message_id: recovery.locator.key.id.clone(),
+            }
+            .into());
+        }
+        if !required {
+            stop = Some(RecoveryBranchStop::UnprovenSource);
+        }
+    }
+    let mut actual_terminal = None;
+    if stop.is_none() && absent.is_empty() {
+        let row: Option<(bool, Option<String>)> = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE agent_id=?1 AND evidence_id=?2),
+                    terminal_kind
+               FROM turn_records WHERE agent_id=?1 AND turn_id=?3",
+                params![scope.agent_id, source, turn],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let assigned = present_input_turn_on(tx, scope, source)?;
+        if let (Some((true, Some(kind))), Some(assigned)) = (row, assigned) {
+            let proof = recovery_terminal_proof_tx(
+                tx, scope, binding, source, turn, &assigned, &kind, limits,
+            );
+            match proof {
+                Ok(kind) => actual_terminal = Some(kind),
+                // A proof can fail because its evidence is unavailable or
+                // disagrees. A database or policy failure is not a local
+                // lineage observation and must still fail the caller.
+                Err(error)
+                    if error.downcast_ref::<rusqlite::Error>().is_some()
+                        || error
+                            .downcast_ref::<InputEvidenceSnapshotError>()
+                            .is_some_and(|error| {
+                                matches!(
+                                    error,
+                                    InputEvidenceSnapshotError::RetiredScope
+                                        | InputEvidenceSnapshotError::PolicyOutsideQualification {
+                                            ..
+                                        }
+                                        | InputEvidenceSnapshotError::ResourceExhausted(_)
+                                )
+                            }) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+        }
+        match actual_terminal {
+            None if required => {
+                return Err(InputEvidenceSnapshotError::UnprovenCurrentRecoverySource {
+                    agent_id: scope.agent_id.clone(),
+                    incarnation: scope.identity_incarnation,
+                    message_id: recovery.locator.key.id.clone(),
+                }
+                .into());
+            }
+            None => stop = Some(RecoveryBranchStop::UnprovenSource),
+            Some(kind) if !crate::runtime::provider_recovery::is_recoverable_terminal(kind) => {
+                stop = Some(RecoveryBranchStop::TerminalDoesNotPermitRecovery(kind));
+            }
+            Some(_) => {}
+        }
+    }
+    if stop.is_some()
+        || !absent.is_empty()
+        || actual_terminal.is_some_and(|actual| actual != terminal)
+    {
+        let reason = match stop {
+            Some(RecoveryBranchStop::ReferenceDepth(_)) => "reference_depth",
+            Some(RecoveryBranchStop::ProviderLineageDepth(_)) => "provider_lineage_depth",
+            Some(RecoveryBranchStop::UnprovenSource) => "unproven_source",
+            Some(RecoveryBranchStop::TerminalDoesNotPermitRecovery(_)) => {
+                "terminal_not_recoverable"
+            }
+            None if !absent.is_empty() => "source_absent",
+            None => "durable_terminal_selected",
+        };
+        let boundary_depth = match stop {
+            Some(
+                RecoveryBranchStop::ReferenceDepth(depth)
+                | RecoveryBranchStop::ProviderLineageDepth(depth),
+            ) => Some(depth),
+            _ => None,
+        };
+        tracing::info!(
+            agent_id = %scope.agent_id,
+            recovery_message_id = %recovery.locator.key.id,
+            source_message_id = source,
+            source_turn_id = turn,
+            reason,
+            ?boundary_depth,
+            expected_terminal = ?terminal,
+            ?actual_terminal,
+            disposition = if stop.is_some() || !absent.is_empty() { "not_followed" } else { "followed" },
+            "provider recovery snapshot lineage decision"
+        );
+    }
+    if stop.is_some() || !absent.is_empty() {
         ensure!(
             recovery.locator.scope == *scope && recovery.locator.key.family == Family::Message,
             "recovery absence observation scope differs"
@@ -2466,16 +2572,94 @@ fn recovery_source_children_tx(
                 source_turn_id: turn.into(),
                 terminal_kind: terminal,
                 absent: absent.clone(),
+                stop,
             },
         );
     }
     Ok((
         children
             .into_iter()
-            .filter(|key| !absent.contains(key))
+            .filter(|key| stop.is_none() && !absent.contains(key))
             .collect(),
-        has_absence,
+        actual_terminal.filter(|_| stop.is_none()),
     ))
+}
+
+/// Prove a finite terminal edge before letting it grant any new closure
+/// roots. Fixed-seed evidence can qualify here without updating an alias;
+/// the normal snapshot walk materializes only the accepted branch.
+fn recovery_terminal_proof_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    binding: &Binding,
+    source: &str,
+    turn: &str,
+    assigned: &str,
+    terminal: &str,
+    (record_limit, byte_limit): (usize, usize),
+) -> Result<crate::types::TurnTerminalKind> {
+    let mut records = BTreeMap::<Key, Arc<QualifiedInputEvidence>>::new();
+    let mut bytes = 0usize;
+    let mut load = |key: Key| -> Result<_> {
+        if let Some(record) = records.get(&key) {
+            return Ok(Arc::clone(record));
+        }
+        let fingerprint = fingerprint_on(tx, &scope.agent_id, &key)?
+            .context("provider terminal proof body is missing")?;
+        if records.len() >= record_limit.min(MAX_RECORDS) {
+            return Err(InputEvidenceSnapshotError::ResourceExhausted("reference count").into());
+        }
+        bytes = bytes.saturating_add(fingerprint.payload_bytes);
+        if bytes > byte_limit {
+            return Err(InputEvidenceSnapshotError::ResourceExhausted("reference bytes").into());
+        }
+        let observed =
+            observe_input_qualification_tx(tx, scope, binding, &key, fingerprint, false)?;
+        let record = prepare_record_on(tx, &scope.agent_id, &key, observed.canonical)?;
+        let qualified = Arc::new(qualified(
+            scope,
+            key.clone(),
+            observed.revision,
+            observed.digest,
+            observed.fingerprint,
+            record,
+            observed.attempt_turn_proof,
+        )?);
+        records.insert(key, qualified.clone());
+        Ok(qualified)
+    };
+    let message = load(Key::new(Family::Message, source))?;
+    let terminal_turn = load(Key::new(Family::Turn, turn))?;
+    let PreparedInputEvidence::Turn(record) = &terminal_turn.record else {
+        anyhow::bail!("provider terminal proof has no Turn");
+    };
+    let kind = serde_json::from_value(serde_json::Value::String(terminal.to_owned()))?;
+    ensure!(
+        matches!(&message.record, PreparedInputEvidence::Message(message)
+            if message.agent_id == scope.agent_id && message.id == source)
+            && record.agent_id == scope.agent_id
+            && record.turn_id == turn
+            && record
+                .trigger
+                .as_ref()
+                .and_then(|trigger| trigger.message_id.as_deref())
+                == Some(source)
+            && record.input_message_ids.iter().any(|id| id == source)
+            && record.terminal.as_ref().map(|summary| summary.kind) == Some(kind),
+        "provider terminal proof does not match the durable input and Turn"
+    );
+    if assigned != turn {
+        let execution = execution::load_coverage_tx(
+            tx,
+            scope,
+            binding,
+            &BTreeSet::from([source.to_owned()]),
+            record_limit,
+            byte_limit,
+        )?;
+        provider_replay::validate_with(load, &execution, source, turn, assigned)?;
+    }
+    Ok(kind)
 }
 
 /// Metadata-only attribution for Input reference-closure preparation.
@@ -2491,7 +2675,7 @@ mod prepare_attribution {
     /// Entry surface that triggered a preparation pass.
     #[derive(Clone, Copy)]
     pub(super) enum Source {
-        OwnerChange,
+        Bootstrap,
         ValidatedRecovery,
         Context,
         Generic,
@@ -2500,7 +2684,7 @@ mod prepare_attribution {
     impl Source {
         pub(super) fn stage(self) -> &'static Stage {
             match self {
-                Source::OwnerChange => &attribution::INPUT_PREPARE_SOURCE_OWNER_CHANGE,
+                Source::Bootstrap => &attribution::INPUT_PREPARE_SOURCE_OWNER_CHANGE,
                 Source::ValidatedRecovery => &attribution::INPUT_PREPARE_SOURCE_VALIDATED_RECOVERY,
                 Source::Context => &attribution::INPUT_PREPARE_SOURCE_CONTEXT,
                 Source::Generic => &attribution::INPUT_PREPARE_SOURCE_GENERIC,
@@ -2580,7 +2764,7 @@ mod prepare_attribution {
     impl Source {
         pub(super) fn label(self) -> &'static str {
             match self {
-                Source::OwnerChange => "owner_change",
+                Source::Bootstrap => "owner_change",
                 Source::ValidatedRecovery => "validated_recovery",
                 Source::Context => "context",
                 Source::Generic => "generic",

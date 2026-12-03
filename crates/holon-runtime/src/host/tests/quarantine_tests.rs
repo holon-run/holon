@@ -57,6 +57,422 @@ async fn quarantine_startup_recovery_continues_past_isolated_candidate() {
 }
 
 #[tokio::test]
+async fn provider_recovery_constructor_quarantine_retries_the_real_startup_path(
+) -> anyhow::Result<()> {
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime_db::{
+        evidence::append_message_tx,
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
+        repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
+    };
+    use crate::types::{
+        AdmissionContext, MessageDeliverySurface, QueueEntryRecord, QueueEntryStatus, TurnRecord,
+        TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+    };
+
+    let (_home, host) = canonical_test_host();
+    let isolated = "b-unproven-recovery";
+    for id in ["a-healthy", isolated] {
+        seed_observed_startup_owner(&host, id).await;
+    }
+    let incarnation = host.active_agent_identity(isolated)?.incarnation;
+    let scope = InputEvidenceScope {
+        agent_id: isolated.into(),
+        identity_incarnation: incarnation,
+    };
+    let source = MessageEnvelope::new(
+        isolated,
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "original input".into(),
+        },
+    );
+    let turn_id = "turn-provider-constructor-test";
+    let mut recovery = MessageEnvelope::new(
+        isolated,
+        MessageKind::InternalFollowup,
+        MessageOrigin::System {
+            subsystem: "model_lineage_recovery".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Next,
+        MessageBody::Text {
+            text: "automatic fallback".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::RuntimeSystem,
+        AdmissionContext::RuntimeOwned,
+    );
+    recovery.causation_id = Some(source.id.clone());
+    recovery
+        .source_refs
+        .insert("source_message_id".into(), source.id.clone());
+    recovery
+        .source_refs
+        .insert("source_turn_id".into(), turn_id.into());
+    recovery.metadata = Some(serde_json::json!({"provider_recovery": {
+        "fallback_model_ref": "anthropic/claude-sonnet-4-6",
+        "source_message_id": source.id, "source_turn_id": turn_id,
+        "source_terminal_kind": "deferred_to_fallback", "source_round": 1
+    }}));
+    let source = host.runtime_db().transaction(|tx| {
+        let (source, _) = append_message_tx(tx, &source)?;
+        let (recovery, _) = append_message_tx(tx, &recovery)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope,
+            &[
+                CanonicalInputEvidence::Message(source.clone()),
+                CanonicalInputEvidence::Message(recovery.clone()),
+            ],
+        )?;
+        upsert_queue_entry_tx(
+            tx,
+            &QueueEntryRecord {
+                message_id: recovery.id,
+                agent_id: isolated.into(),
+                priority: recovery.priority,
+                status: QueueEntryStatus::Queued,
+                created_at: recovery.created_at,
+                updated_at: recovery.created_at,
+            },
+        )?;
+        Ok(source)
+    })?;
+    let host = restart_fixture_host(host).await;
+    let observation = StartupObservation::with_id("startup_provider_recovery_scope".into());
+    host.begin_quarantine_report(&observation).await;
+    // Inspect bootstrap registration before the scheduler consumes the fixture.
+    let (_, dispatch) = host.recover_startup_deferred_observed(&observation).await?;
+    assert!(host.try_get_loaded_runtime("a-healthy").await.is_some());
+    assert!(host.try_get_loaded_runtime(isolated).await.is_none());
+    let report = || serde_json::to_value(read_quarantine_report(host.config().as_ref())).unwrap();
+    assert_eq!(
+        report()["summary"]["current"]["entries"][0]["reason"],
+        "current_provider_recovery_evidence_unproven"
+    );
+    assert!(host.retry_constructor_quarantine(isolated).await.is_err());
+    assert!(host.agent_is_quarantined(isolated, incarnation).await);
+    assert!(host.try_get_loaded_runtime(isolated).await.is_none());
+
+    // Normal retry reads authentic new evidence, not a bypass of the gate.
+    host.runtime_db().transaction(|tx| {
+        let mut turn = TurnRecord::new(isolated, turn_id, 1);
+        turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+        turn.input_message_ids = vec![source.id.clone()];
+        turn.terminal = Some(TurnTerminalSummary {
+            kind: TurnTerminalKind::Completed,
+            reason: None,
+            no_brief_reason: None,
+            completed_at: Utc::now(),
+            duration_ms: 1,
+        });
+        upsert_turn_record_tx(tx, &turn)?;
+        register_committed_input_evidence_tx(tx, &scope, &[CanonicalInputEvidence::Turn(turn)])?;
+        Ok(())
+    })?;
+    assert_eq!(
+        host.retry_constructor_quarantine(isolated).await?,
+        incarnation
+    );
+    assert!(!host.agent_is_quarantined(isolated, incarnation).await);
+    assert!(host.try_get_loaded_runtime(isolated).await.is_some());
+    assert_eq!(
+        report()["summary"]["current"]["entries"],
+        serde_json::json!([])
+    );
+    dispatch.release();
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> anyhow::Result<()> {
+    const CHILD_TEST: &str = "HOLON_PROVIDER_RECOVERY_STARTUP_CHILD_TEST";
+    let thread = std::thread::current();
+    let test_name = thread.name().expect("named libtest thread");
+    if std::env::var(CHILD_TEST).as_deref() != Ok(test_name) {
+        // Tracing callsite interest is process-global. Capture both async and
+        // blocking startup logs without changing other tests' subscribers.
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test_name)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "isolated {test_name} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime_db::{
+        evidence::append_message_tx,
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
+        repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
+    };
+    use crate::types::{
+        AdmissionContext, MessageDeliverySurface, QueueEntryRecord, QueueEntryStatus, TurnRecord,
+        TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+    };
+
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (_home, host) = canonical_test_host();
+    let agent_id = "legacy-recovery";
+    seed_observed_startup_owner(&host, agent_id).await;
+    let scope = InputEvidenceScope {
+        agent_id: agent_id.into(),
+        identity_incarnation: host.active_agent_identity(agent_id)?.incarnation,
+    };
+    host.runtime_db().transaction(|tx| {
+        for (prefix, hops, mismatches) in [("deep", 65, 8), ("gap-a", 2, 0), ("gap-b", 2, 0)] {
+            let mut evidence = Vec::new();
+            let mut source: Option<(String, String)> = None;
+            for hop in 0..=hops {
+                let mut message = if let Some((source_id, source_turn)) = &source {
+                    let mut recovery = MessageEnvelope::new(
+                        agent_id,
+                        MessageKind::InternalFollowup,
+                        MessageOrigin::System {
+                            subsystem: "model_lineage_recovery".into(),
+                        },
+                        AuthorityClass::RuntimeInstruction,
+                        Priority::Next,
+                        MessageBody::Text {
+                            text: "legacy fallback".into(),
+                        },
+                    )
+                    .with_admission(
+                        MessageDeliverySurface::RuntimeSystem,
+                        AdmissionContext::RuntimeOwned,
+                    );
+                    recovery.causation_id = Some(source_id.clone());
+                    recovery
+                        .source_refs
+                        .insert("source_message_id".into(), source_id.clone());
+                    recovery
+                        .source_refs
+                        .insert("source_turn_id".into(), source_turn.clone());
+                    recovery.metadata = Some(serde_json::json!({"provider_recovery": {
+                        "fallback_model_ref": "anthropic/claude-sonnet-4-6",
+                        "source_message_id": source_id, "source_turn_id": source_turn,
+                        "source_terminal_kind": if hop > hops - mismatches {
+                            "provider_failed_needs_recovery"
+                        } else {
+                            "deferred_to_fallback"
+                        },
+                        "source_round": 1
+                    }}));
+                    recovery
+                } else {
+                    MessageEnvelope::new(
+                        agent_id,
+                        MessageKind::OperatorPrompt,
+                        MessageOrigin::Operator {
+                            actor_id: None,
+                            actor_display_name: None,
+                        },
+                        AuthorityClass::OperatorInstruction,
+                        Priority::Normal,
+                        MessageBody::Text {
+                            text: "legacy original".into(),
+                        },
+                    )
+                };
+                let turn_id = format!("legacy-turn-{prefix}-{hop}");
+                message.id = format!("legacy-msg-{prefix}-{hop}");
+                message.turn_id = (hop < hops).then(|| turn_id.clone());
+                let (message, _) = append_message_tx(tx, &message)?;
+                evidence.push(CanonicalInputEvidence::Message(message.clone()));
+                if hop == hops {
+                    upsert_queue_entry_tx(
+                        tx,
+                        &QueueEntryRecord {
+                            message_id: message.id,
+                            agent_id: agent_id.into(),
+                            priority: message.priority,
+                            status: QueueEntryStatus::Queued,
+                            created_at: message.created_at,
+                            updated_at: message.created_at,
+                        },
+                    )?;
+                    continue;
+                }
+                let mut turn = TurnRecord::new(agent_id, &turn_id, hop as u64 + 1);
+                turn.trigger = Some(TurnTriggerSummary::from_message(&message));
+                turn.input_message_ids = vec![message.id.clone()];
+                turn.terminal = Some(TurnTerminalSummary {
+                    kind: TurnTerminalKind::DeferredToFallback,
+                    reason: None,
+                    no_brief_reason: None,
+                    completed_at: Utc::now(),
+                    duration_ms: 1,
+                });
+                upsert_turn_record_tx(tx, &turn)?;
+                evidence.push(CanonicalInputEvidence::Turn(turn));
+                source = Some((message.id, turn_id));
+            }
+            register_committed_input_evidence_tx(tx, &scope, &evidence)?;
+        }
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM conversation_input_assignments WHERE agent_id = ?1
+                 AND message_id IN ('legacy-msg-gap-a-0', 'legacy-msg-gap-b-0')",
+                [agent_id],
+            )?,
+            2
+        );
+        Ok(())
+    })?;
+    let history = |host: &RuntimeHost| {
+        host.runtime_db().transaction(|tx| {
+            [
+                "SELECT json_array(message_id, payload_json, content_hash) FROM messages
+                 WHERE agent_id=?1 AND message_id GLOB 'legacy-msg-*' ORDER BY message_id",
+                "SELECT json_array(record_id, content_digest, fingerprint_json) FROM input_evidence_current
+                 WHERE agent_id=?1 AND record_id GLOB 'legacy-msg-*' ORDER BY record_id",
+                "SELECT json_array(source_message_id, metadata_json, content_digest)
+                 FROM input_evidence_execution_current_sources
+                 WHERE agent_id=?1 AND source_message_id GLOB 'legacy-msg-*' ORDER BY source_message_id",
+                "SELECT json_array(message_id, turn_id) FROM conversation_input_assignments
+                 WHERE agent_id=?1 AND message_id GLOB 'legacy-msg-*' ORDER BY message_id",
+            ]
+            .into_iter()
+            .map(|sql| {
+                let mut statement = tx.prepare(sql)?;
+                let rows = statement
+                    .query_map([agent_id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+        })
+    };
+    let before = history(&host)?;
+    assert_eq!(before[0].len(), 72);
+    let config = host.config().as_ref().clone();
+    host.shutdown().await?;
+    drop(host);
+    rusqlite::Connection::open(config.runtime_db_path())?.execute_batch(
+        "DROP TABLE provider_recovery_successors;
+         DROP TABLE provider_recovery_budget_baselines;
+         DELETE FROM schema_migrations WHERE version=126;",
+    )?;
+    let mut host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || LogWriter(writer.clone()))
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)?;
+    for iteration in 0..2 {
+        let observation = StartupObservation::new();
+        host.begin_quarantine_report(&observation).await;
+        let (_, _dispatch) = host.recover_startup_deferred_observed(&observation).await?;
+        let captured = String::from_utf8(std::mem::take(&mut *output.lock().unwrap()))?;
+        assert!(
+            captured.lines().any(|line| {
+                line.contains("startup agent recovery summary") && line.contains("outcome=\"ok\"")
+            }),
+            "{captured}"
+        );
+        for id in ["legacy-msg-gap-a-1", "legacy-msg-gap-b-1"] {
+            assert!(
+                captured.lines().any(|line| {
+                    line.contains(&format!("recovery_message_id={id} "))
+                        && line.contains("reason=\"unproven_source\"")
+                        && line.contains("disposition=\"not_followed\"")
+                }),
+                "startup did not report the truncated historical branch {id}:\n{captured}"
+            );
+        }
+        for hop in 58..=65 {
+            let id = format!("recovery_message_id=legacy-msg-deep-{hop} ");
+            assert!(
+                captured.lines().any(|line| {
+                    line.contains(&id) && line.contains("reason=\"durable_terminal_selected\"")
+                }),
+                "startup did not select the durable terminal for {id}:\n{captured}"
+            );
+        }
+        assert!(
+            !captured
+                .lines()
+                .any(|line| line.contains("ERROR") && line.contains(agent_id)),
+            "{captured}"
+        );
+        assert!(host.try_get_loaded_runtime(agent_id).await.is_some());
+        assert!(
+            !host
+                .agent_is_quarantined(agent_id, scope.identity_incarnation)
+                .await
+        );
+        assert_eq!(history(&host)?, before);
+        if iteration == 0 {
+            // Restart without releasing dispatch, so these exact inputs are
+            // observed at startup again rather than consumed by the provider.
+            host = restart_fixture_host(host).await;
+        }
+    }
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_recovery_constructor_quarantine_does_not_hide_shared_storage_failure(
+) -> anyhow::Result<()> {
+    for (block_open, expected_error) in [
+        (true, "opening runtime db"),
+        (false, "newer than this binary supports"),
+    ] {
+        let (home, host) = canonical_test_host();
+        let mut config = host.config().as_ref().clone();
+        host.shutdown().await?;
+        drop(host);
+        if block_open {
+            config.data_dir = home.path().join("unopenable");
+            std::fs::create_dir_all(config.runtime_db_path())?;
+        } else {
+            let connection = rusqlite::Connection::open(config.runtime_db_path())?;
+            connection.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at)
+                 SELECT MAX(version) + 1, 'unsupported_fixture_schema', ?1 FROM schema_migrations",
+                [Utc::now().to_rfc3339()],
+            )?;
+        }
+        let Err(error) =
+            RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))
+        else {
+            anyhow::bail!("shared runtime database failure was not fatal: {expected_error}");
+        };
+        assert!(format!("{error:#}").contains(expected_error), "{error:#}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn quarantine_default_first_activation_binds_first_and_unknown_failure_aborts_startup() {
     for (isolated, already_isolated) in [(true, false), (true, true), (false, false)] {
         let (_home, host) = canonical_test_host();

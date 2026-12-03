@@ -2580,6 +2580,15 @@ pub(crate) struct AgentConstructorQuarantine {
     pub incarnation: u64,
 }
 
+/// Scoped failure during derived input preparation. The canonical posture
+/// already has its own receipt; the failed derived snapshot was not published.
+#[derive(Debug, thiserror::Error)]
+#[error("agent-local constructor cannot prove current provider recovery input")]
+pub(crate) struct AgentRecoveryConstructorQuarantine {
+    pub agent_id: String,
+    pub incarnation: u64,
+}
+
 /// A pre-commit dispatch-memory resolution observed exactly one local scope
 /// whose original start is missing. This is failure-source evidence only: the
 /// bootstrap boundary must still match the activation target and confirm that
@@ -3259,7 +3268,34 @@ fn prepare_runtime_storage_owned(
         )
         .with_agent_id(agent_id.clone()),
         &derived_body,
-    )?;
+    )
+    .map_err(|error| {
+        use crate::runtime_db::{
+            input_evidence_snapshot::InputEvidenceSnapshotError, persistence_certainty,
+            PersistenceCertainty,
+        };
+        let exact_scope = matches!(
+            error.downcast_ref::<InputEvidenceSnapshotError>(),
+            Some(InputEvidenceSnapshotError::UnprovenCurrentRecoverySource {
+                agent_id: failed_agent,
+                incarnation,
+                ..
+            }) if failed_agent == &agent_id && *incarnation == durable_identity.incarnation
+        );
+        if exact_scope
+            && !matches!(
+                persistence_certainty(&error),
+                Some(certainty) if certainty != PersistenceCertainty::DefinitelyNotCommitted
+            )
+        {
+            error.context(AgentRecoveryConstructorQuarantine {
+                agent_id: agent_id.clone(),
+                incarnation: durable_identity.incarnation,
+            })
+        } else {
+            error
+        }
+    })?;
     let (tasks, recovered_tasks) = tasks;
     let recovered_timers =
         scheduling.capture(&super::resident_scheduling::SchedulingCaptureRequest::current())?;

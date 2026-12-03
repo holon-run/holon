@@ -4859,6 +4859,159 @@ async fn network_failure_delays_one_recovery_instead_of_immediate_fallback() {
 }
 
 #[tokio::test]
+async fn provider_recovery_durable_budget_rejects_successor_from_static_provider() -> Result<()> {
+    struct TwoFailingLineages {
+        on_fallback: bool,
+    }
+
+    #[async_trait]
+    impl AgentProvider for TwoFailingLineages {
+        async fn complete_turn(
+            &self,
+            request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            if self.on_fallback {
+                Err(DeferredFallbackProvider::failure(
+                    "anthropic/claude-sonnet-4-6",
+                    "openai/gpt-5.4",
+                ))
+            } else {
+                DeferredFallbackProvider.complete_turn(request).await
+            }
+        }
+
+        fn select_model_lineage(
+            &self,
+            route: &crate::config::ModelRouteRef,
+        ) -> Option<Arc<dyn AgentProvider>> {
+            (route.as_string() == "anthropic@default/claude-sonnet-4-6")
+                .then(|| Arc::new(Self { on_fallback: true }) as Arc<dyn AgentProvider>)
+        }
+    }
+
+    async fn dispatch(runtime: &RuntimeHandle, message: &MessageEnvelope) -> Result<()> {
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+                .poll()
+                .await?
+        else {
+            anyhow::bail!("provider budget source was not claimed");
+        };
+        assert_eq!(scheduled.message.id, message.id);
+        assert!(scheduled.dispatch_plan.provider_admission.is_none());
+        let run_id = scheduled
+            .running_state
+            .current_run_id
+            .as_deref()
+            .context("provider budget source has no run")?;
+        let started = std::time::Instant::now();
+        let terminal = runtime
+            .process_interactive_dispatch_with_cleanup(
+                &scheduled.message,
+                scheduled.dispatch_plan.continuation_resolution.as_ref(),
+                scheduled
+                    .dispatch_plan
+                    .execution_admission_provenance
+                    .clone(),
+                LoopControlOptions {
+                    max_tool_rounds: None,
+                },
+                None,
+                Some(&scheduled.dispatch_plan.prior_closure),
+            )
+            .await?;
+        runtime
+            .finish_scheduled_message_processing(&scheduled.message, run_id, started, Ok(terminal))
+            .await?;
+        drop(scheduled);
+        Ok(())
+    }
+
+    let dir = tempdir()?;
+    let workspace = tempdir()?;
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(TwoFailingLineages { on_fallback: false }),
+        "default".into(),
+        context_config(),
+    )?;
+    let prompt = |text: &str| {
+        MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text { text: text.into() },
+        )
+    };
+    let original = runtime.enqueue(prompt("bounded recovery")).await?;
+    assert!(runtime.active_provider_admission()?.is_none());
+    // The writer's restart test populates these charges through canonical
+    // settlements. Preload seven charges here to drive the real provider path
+    // at the root limit without relaxing its stricter per-branch limit.
+    runtime.inner.runtime_db.transaction(|tx| {
+        for index in 0..7 {
+            tx.execute(
+                "INSERT INTO provider_recovery_successors
+                 (agent_id, root_message_id, source_turn_id, successor_message_id)
+                 VALUES ('default', ?1, ?2, ?3)",
+                rusqlite::params![
+                    &original.id,
+                    format!("charged-turn-{index}"),
+                    format!("charged-successor-{index}")
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+    dispatch(&runtime, &original).await?;
+    let recovery = runtime
+        .inner
+        .agent
+        .lock()
+        .await
+        .queue
+        .peek()
+        .cloned()
+        .context("eighth durable successor was not published")?;
+    dispatch(&runtime, &recovery).await?;
+    assert_eq!(runtime.inner.agent.lock().await.queue.len(), 0);
+    let terminal = runtime
+        .storage()
+        .read_turn_by_id(
+            runtime
+                .agent_state()
+                .await?
+                .last_turn_terminal
+                .as_ref()
+                .context("missing source terminal")?
+                .turn_id
+                .as_str(),
+        )?
+        .and_then(|turn| turn.terminal)
+        .context("source terminal must persist even when successor is rejected")?;
+    assert_eq!(terminal.kind, TurnTerminalKind::DeferredToFallback);
+    let events = runtime.storage().read_recent_events(50)?;
+    assert!(events.iter().any(|event| {
+        event.kind == "provider_recovery_budget_exhausted"
+            && event.data["root_message_id"].as_str() == Some(original.id.as_str())
+            && event.data["used"].as_u64() == Some(8)
+            && event.data["limit"].as_u64() == Some(8)
+    }));
+    let independent = runtime.enqueue(prompt("independent input")).await?;
+    dispatch(&runtime, &independent).await?;
+    assert_eq!(runtime.inner.agent.lock().await.queue.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_recovery_budget_exhaustion_stops_the_lineage() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();

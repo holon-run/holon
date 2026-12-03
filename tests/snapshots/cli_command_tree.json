@@ -973,7 +973,15 @@
   {
     "path": "daemon.quarantine",
     "positionals": [],
-    "flags": [],
+    "flags": [
+      {
+        "long": "retry",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {

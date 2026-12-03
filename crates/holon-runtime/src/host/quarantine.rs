@@ -39,12 +39,16 @@ impl AgentQuarantines {
     ) -> bool {
         self.entries.get(agent_id).is_some_and(|(retry_at, entry)| {
             entry.incarnation == incarnation
-                && (now < *retry_at
-                    || !matches!(
-                        reason,
-                        RuntimeActivationReason::OperatorControl
-                            | RuntimeActivationReason::ExternalIngress
-                    ))
+                && if entry.reason == QuarantineReason::CurrentProviderRecoveryEvidenceUnproven {
+                    reason != RuntimeActivationReason::OperatorQuarantineRetry
+                } else {
+                    now < *retry_at
+                        || !matches!(
+                            reason,
+                            RuntimeActivationReason::OperatorControl
+                                | RuntimeActivationReason::ExternalIngress
+                        )
+                }
         })
     }
 
@@ -108,11 +112,10 @@ impl AgentQuarantines {
     /// Constructor isolation is consumed by a successful install. Startup
     /// recovery isolation survives installation until bootstrap succeeds.
     pub(super) fn clear_on_install(&mut self, agent_id: &str) -> bool {
-        if self
-            .entries
-            .get(agent_id)
-            .is_some_and(|(_, entry)| entry.stage == QuarantineStage::StorageConstructor)
-        {
+        if self.entries.get(agent_id).is_some_and(|(_, entry)| {
+            entry.stage == QuarantineStage::StorageConstructor
+                && entry.reason != QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
+        }) {
             self.entries.remove(agent_id).is_some()
         } else {
             false
@@ -121,7 +124,9 @@ impl AgentQuarantines {
 
     pub(super) fn clear_after_bootstrap(&mut self, agent_id: &str, incarnation: u64) -> bool {
         if self.entries.get(agent_id).is_some_and(|(_, entry)| {
-            entry.stage == QuarantineStage::StartupRecovery && entry.incarnation == incarnation
+            entry.incarnation == incarnation
+                && (entry.stage == QuarantineStage::StartupRecovery
+                    || entry.reason == QuarantineReason::CurrentProviderRecoveryEvidenceUnproven)
         }) {
             self.entries.remove(agent_id).is_some()
         } else {
@@ -149,6 +154,53 @@ impl AgentQuarantines {
 }
 
 impl RuntimeHost {
+    /// Retry this incarnation's production constructor quarantine through
+    /// normal activation. No durable evidence is repaired or bypassed.
+    pub async fn retry_constructor_quarantine(
+        &self,
+        agent_id: &str,
+    ) -> std::result::Result<u64, super::PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        let incarnation = identity.incarnation;
+        if !matches!(
+            self.inner
+                .runtimes
+                .read()
+                .await
+                .quarantines
+                .entry(agent_id, incarnation),
+            Some((
+                QuarantineStage::StorageConstructor,
+                QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
+            ))
+        ) {
+            return Err(super::PublicAgentError::Runtime(
+                crate::runtime_error::RuntimeError::policy(
+                    "agent_not_constructor_quarantined",
+                    "this agent incarnation has no provider recovery constructor quarantine",
+                )
+                .into(),
+            ));
+        }
+        let host = self.clone();
+        let agent_id = agent_id.to_owned();
+        self.run_owned_external_mutation(async move {
+            let runtime = host
+                .activate_agent_observed_for_incarnation(
+                    &agent_id,
+                    RuntimeActivationReason::OperatorQuarantineRetry,
+                    None,
+                    Some(incarnation),
+                )
+                .await?;
+            host.await_bootstrap_isolating_local_failure(&runtime, &agent_id, incarnation)
+                .await?;
+            Ok(incarnation)
+        })
+        .await
+        .map_err(Self::public_activation_error)
+    }
+
     /// Track the diagnostic boot; persisted reports are never admission input.
     pub async fn begin_quarantine_report(&self, observation: &StartupObservation) {
         let mut registry = self.inner.runtimes.write().await;
@@ -305,6 +357,20 @@ impl RuntimeHost {
         match runtime.wait_for_bootstrap().await {
             Ok(()) => {
                 let mut registry = self.inner.runtimes.write().await;
+                if matches!(
+                    registry.quarantines.entry(agent_id, incarnation),
+                    Some((
+                        QuarantineStage::StorageConstructor,
+                        QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
+                    ))
+                ) {
+                    let entry = registry
+                        .agents
+                        .get_mut(agent_id)
+                        .filter(|entry| entry.runtime.same_instance(runtime))
+                        .ok_or_else(|| anyhow::anyhow!("quarantine retry runtime was replaced"))?;
+                    entry.quarantine_retry_pending = false;
+                }
                 if registry
                     .quarantines
                     .clear_after_bootstrap(agent_id, incarnation)
@@ -409,6 +475,40 @@ impl RuntimeHost {
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_recovery_constructor_quarantine_requires_explicit_retry_and_bootstrap_success() {
+        let mut state = AgentQuarantines::default();
+        let now = Instant::now();
+        let reason = QuarantineReason::CurrentProviderRecoveryEvidenceUnproven;
+        state.record(
+            "isolated",
+            3,
+            5,
+            QuarantineStage::StorageConstructor,
+            reason,
+            now,
+        );
+        for activation in [
+            RuntimeActivationReason::OperatorControl,
+            RuntimeActivationReason::ExternalIngress,
+            RuntimeActivationReason::StartupRecovery,
+            RuntimeActivationReason::SchedulerDispatch,
+            RuntimeActivationReason::Wake,
+        ] {
+            assert!(state.blocks_activation("isolated", 3, activation, now + COOLDOWN));
+        }
+        assert!(!state.blocks_activation(
+            "isolated",
+            3,
+            RuntimeActivationReason::OperatorQuarantineRetry,
+            now
+        ));
+        assert!(!state.clear_on_install("isolated"));
+        assert!(!state.clear_after_bootstrap("isolated", 2));
+        assert!(state.clear_after_bootstrap("isolated", 3));
+        assert!(!state.contains("isolated", 3));
+    }
 
     #[test]
     fn bounded_cooldown_fences_incarnations_and_resets_on_failure() {

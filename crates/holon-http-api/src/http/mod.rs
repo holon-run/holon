@@ -666,6 +666,10 @@ pub fn router(state: AppState) -> Router {
             post(control::repair_agent),
         )
         .route(
+            "/control/agents/{agent_id}/quarantine/retry",
+            post(control::retry_constructor_quarantine),
+        )
+        .route(
             "/control/agents/{agent_id}/name",
             patch(control::rename_agent),
         )

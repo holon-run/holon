@@ -2314,13 +2314,35 @@ fn install_provider_lineage_with_legacy_outcome(
     tx: &Transaction<'_>,
     legacy_outcome: bool,
 ) -> Result<MessageEnvelope> {
+    install_provider_lineage_chain(tx, 2, legacy_outcome, 0)
+}
+
+fn install_provider_lineage_chain(
+    tx: &Transaction<'_>,
+    hops: usize,
+    legacy_outcome: bool,
+    terminal_mismatches: usize,
+) -> Result<MessageEnvelope> {
     use crate::domain::execution_protocol::*;
     let mut first = message("lineage-original");
     first.turn_id = Some("lineage-turn-0".into());
-    let mut recovery = provider_lineage_recovery("lineage-recovery-1", &first.id, "lineage-turn-0");
-    recovery.turn_id = Some("lineage-turn-1".into());
-    let second = provider_lineage_recovery("lineage-recovery-2", &recovery.id, "lineage-turn-1");
-    let messages = [first, recovery, second]
+    let mut chain = vec![first];
+    for index in 1..=hops {
+        let mut recovery = provider_lineage_recovery(
+            &format!("lineage-recovery-{index}"),
+            &chain[index - 1].id,
+            &format!("lineage-turn-{}", index - 1),
+        );
+        if index < hops {
+            recovery.turn_id = Some(format!("lineage-turn-{index}"));
+        }
+        if index > hops - terminal_mismatches {
+            recovery.metadata.as_mut().context("fixture metadata")?["provider_recovery"]
+                ["source_terminal_kind"] = serde_json::json!("provider_failed_needs_recovery");
+        }
+        chain.push(recovery);
+    }
+    let messages = chain
         .into_iter()
         .map(|message| append_message_tx(tx, &message).map(|(stored, _)| stored))
         .collect::<Result<Vec<_>>>()?;
@@ -2329,7 +2351,7 @@ fn install_provider_lineage_with_legacy_outcome(
         .cloned()
         .map(CanonicalInputEvidence::Message)
         .collect::<Vec<_>>();
-    for (index, source) in messages.iter().take(2).enumerate() {
+    for (index, source) in messages.iter().take(hops).enumerate() {
         let turn_id = format!("lineage-turn-{index}");
         let mut turn = TurnRecord::new("agent-a", &turn_id, index as u64 + 1);
         turn.owner = Some(TurnOwner::AgentLifecycle {
@@ -2434,7 +2456,7 @@ fn install_provider_lineage_with_legacy_outcome(
         ]);
     }
     register_committed_input_evidence_tx(tx, &scope(), &evidence)?;
-    Ok(messages[2].clone())
+    Ok(messages[hops].clone())
 }
 
 fn provider_lineage_fixture() -> Result<(tempfile::TempDir, RuntimeDb, MessageEnvelope)> {
@@ -2453,6 +2475,180 @@ fn provider_lineage_request(latest: &MessageEnvelope) -> InputEvidenceLoadReques
         record_limit: 64,
         byte_limit: 1024 * 1024,
     }
+}
+
+#[test]
+fn provider_lineage_missing_assignment_distinguishes_current_and_historical_sources() -> Result<()>
+{
+    let (_directory, db, latest) = provider_lineage_fixture()?;
+    let previous = db.transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM conversation_input_assignments
+                 WHERE agent_id='agent-a' AND message_id='lineage-original'",
+                [],
+            )?,
+            1
+        );
+        Ok(ContextDurableRead::new(tx, "agent-a")
+            .message_by_id("lineage-recovery-1")?
+            .context("fixture recovery source")?)
+    })?;
+    let wanted = provider_lineage_request(&latest);
+    let captured =
+        current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted))?)
+            .resident
+            .capture()?;
+    assert_eq!(
+        captured.recovery_source_absences["lineage-recovery-1"].stop,
+        Some(RecoveryBranchStop::UnprovenSource)
+    );
+    assert!(captured
+        .lookup(&Key::new(Family::Message, &latest.id))?
+        .is_some());
+
+    let error = db
+        .transaction(|tx| {
+            prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&previous))
+        })
+        .err()
+        .context("a current unproven source must not qualify")?;
+    assert!(matches!(
+        error.downcast_ref::<InputEvidenceSnapshotError>(),
+        Some(InputEvidenceSnapshotError::UnprovenCurrentRecoverySource {
+            agent_id, incarnation: 1, message_id
+        }) if agent_id == "agent-a" && message_id == "lineage-recovery-1"
+    ));
+    Ok(())
+}
+
+#[test]
+fn provider_lineage_terminal_mismatch_uses_the_proven_durable_turn() -> Result<()> {
+    let (_directory, db, _) = provider_lineage_fixture()?;
+    let incoming = db.transaction(|tx| {
+        let mut incoming = provider_lineage_recovery(
+            "lineage-terminal-mismatch",
+            "lineage-recovery-1",
+            "lineage-turn-1",
+        );
+        incoming.metadata.as_mut().context("fixture metadata")?["provider_recovery"]
+            ["source_terminal_kind"] = serde_json::json!("provider_failed_needs_recovery");
+        let (incoming, _) = append_message_tx(tx, &incoming)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope(),
+            &[CanonicalInputEvidence::Message(incoming.clone())],
+        )?;
+        Ok(incoming)
+    })?;
+    let wanted = provider_lineage_request(&incoming);
+    let captured =
+        current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted))?)
+            .resident
+            .capture()?;
+    let protocol = captured
+        .execution_state_if_initialized()?
+        .context("fixture protocol")?;
+    let resolved =
+        crate::runtime::provider_recovery::resolve_from_captured(&captured, &incoming, &protocol)?;
+    assert_eq!(resolved.predecessor.attempt_id, "lineage-attempt-1");
+    assert_eq!(resolved.root_message.id, "lineage-original");
+    Ok(())
+}
+
+#[test]
+fn provider_lineage_depth_65_keeps_the_qualified_prefix_on_cold_reads() -> Result<()> {
+    let (_directory, db) = fresh()?;
+    let latest = db.transaction(|tx| install_provider_lineage_chain(tx, 65, false, 8))?;
+    let mut wanted = provider_lineage_request(&latest);
+    wanted.record_limit = 512;
+    wanted.byte_limit = 4 * 1024 * 1024;
+    let prepare = || db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted));
+    let load = || db.transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &wanted));
+    for result in [prepare()?, load()?] {
+        let captured = current(result).resident.capture_for_request(&wanted)?;
+        assert_eq!(
+            captured.recovery_source_absences["lineage-recovery-1"].stop,
+            Some(RecoveryBranchStop::ProviderLineageDepth(65))
+        );
+        assert_eq!(
+            captured.message_turn_keys["lineage-recovery-1"].as_deref(),
+            Some("lineage-turn-1")
+        );
+        assert!(captured
+            .lookup(&Key::new(Family::Message, &latest.id))?
+            .is_some());
+        assert!(!captured.execution.sources.contains_key("lineage-original"));
+    }
+    Ok(())
+}
+
+#[test]
+fn provider_lineage_reference_limit_does_not_relax_ordinary_references() -> Result<()> {
+    let (_directory, db, latest) = provider_lineage_fixture()?;
+    let (at_limit, beyond_limit) = db.transaction(|tx| {
+        let mut previous = latest.id.clone();
+        let mut messages = Vec::new();
+        for depth in 1..=MAX_DEPTH + 1 {
+            let task_id = format!("reply-task-{depth}");
+            let mut reply = message(&format!("reply-message-{depth}"));
+            reply.kind = MessageKind::TaskResult;
+            reply.origin = MessageOrigin::Task {
+                task_id: task_id.clone(),
+            };
+            reply.task_id = Some(task_id.clone());
+            reply.authority_class = AuthorityClass::RuntimeInstruction;
+            reply = reply.with_admission(
+                crate::types::MessageDeliverySurface::TaskRejoin,
+                crate::types::AdmissionContext::RuntimeOwned,
+            );
+            reply.metadata = Some(serde_json::json!({
+                "task_id": task_id,
+                "task_kind": "agent_message_wait",
+                "task_status": "completed",
+                "task_detail": {"reply_content_source": "original_message", "message_id": previous}
+            }));
+            assert_eq!(
+                crate::wake_contract::agent_message_reply_reference(&reply),
+                Some(previous.as_str())
+            );
+            let (reply, _) = append_message_tx(tx, &reply)?;
+            previous.clone_from(&reply.id);
+            messages.push(CanonicalInputEvidence::Message(reply));
+        }
+        register_committed_input_evidence_tx(tx, &scope(), &messages)?;
+        Ok((
+            format!("reply-message-{MAX_DEPTH}"),
+            format!("reply-message-{}", MAX_DEPTH + 1),
+        ))
+    })?;
+    let mut wanted = provider_lineage_request(&latest);
+    wanted.record_limit = 512;
+    wanted.mandatory_roots = BTreeSet::from([Key::new(Family::Message, at_limit)]);
+    let captured =
+        current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted))?)
+            .resident
+            .capture()?;
+    assert_eq!(
+        captured.recovery_source_absences[&latest.id].stop,
+        Some(RecoveryBranchStop::ReferenceDepth(MAX_DEPTH + 1))
+    );
+    assert!(captured
+        .lookup(&Key::new(Family::Message, &latest.id))?
+        .is_some());
+
+    wanted.mandatory_roots = BTreeSet::from([Key::new(Family::Message, beyond_limit)]);
+    let error = db
+        .transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted))
+        .err()
+        .context("a non-recovery reference at depth 65 must still fail")?;
+    assert!(matches!(
+        error.downcast_ref::<InputEvidenceSnapshotError>(),
+        Some(InputEvidenceSnapshotError::ResourceExhausted(
+            "reference depth"
+        ))
+    ));
+    Ok(())
 }
 
 #[path = "input_evidence_retired_outcome_upgrade_tests.rs"]
@@ -2617,22 +2813,31 @@ fn multihop_provider_lineage_requires_actual_assignment_and_does_not_adopt_old_b
         "DELETE FROM conversation_input_assignments WHERE message_id='lineage-original'",
         [],
     )?;
-    assert!(db
-        .transaction(|tx| prepare_input_evidence_snapshot_tx(
-            tx,
-            &scope(),
-            &provider_lineage_request(&latest)
-        ))
-        .is_err());
+    let captured = current(db.transaction(|tx| {
+        prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&latest))
+    })?)
+    .resident
+    .capture()?;
+    assert_eq!(
+        captured.recovery_source_absences["lineage-recovery-1"].stop,
+        Some(RecoveryBranchStop::UnprovenSource)
+    );
+    assert!(!captured.execution.sources.contains_key("lineage-original"));
     let (_directory, db, latest) = provider_lineage_fixture()?;
     db.connection()?.execute("DELETE FROM input_evidence_current WHERE family='message' AND record_id='lineage-original'", [])?;
-    assert!(db
-        .transaction(|tx| prepare_input_evidence_snapshot_tx(
-            tx,
-            &scope(),
-            &provider_lineage_request(&latest)
-        ))
-        .is_err());
+    // The independently selected Attempt has a strict reference to the
+    // predecessor Attempt and its source; stopping the recovery edge does
+    // not waive that requirement or qualify the historical body.
+    let error = db
+        .transaction(|tx| {
+            prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&latest))
+        })
+        .err()
+        .context("unqualified body required by the Attempt closure")?;
+    assert!(matches!(
+        error.downcast_ref::<InputEvidenceSnapshotError>(),
+        Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == "lineage-original"
+    ));
     let adopted: bool = db.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family='message' AND record_id='lineage-original')", [], |row| row.get(0))?;
     assert!(!adopted);
     Ok(())

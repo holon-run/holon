@@ -2051,6 +2051,33 @@ pub async fn resolve_agent_deletion(
     }))
 }
 
+/// Retry one agent without bypassing the constructor or evidence validation.
+pub async fn retry_constructor_quarantine(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    if !state.uses_trusted_local_admission()
+        && !state.require_control_token
+        && state.host.config().auth.mode == crate::authentication::AuthenticationMode::Local
+    {
+        return Err(super::forbidden(
+            "quarantine retry requires trusted local control or authenticated operator control",
+        ));
+    }
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let incarnation = state
+        .host
+        .retry_constructor_quarantine(&agent_id)
+        .await
+        .map_err(agent_access_error)?;
+    Ok(Json(serde_json::json!({
+        "status": "recovered",
+        "agent_id": agent_id,
+        "incarnation": incarnation,
+    })))
+}
+
 pub async fn control(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
