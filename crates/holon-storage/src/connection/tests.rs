@@ -832,16 +832,24 @@ fn write_callback_phases_follow_transaction_outcomes() -> Result<()> {
                 .map(|phases| (*level, fields.message.as_str(), phases))
         })
         .collect::<Vec<_>>();
-    let [(rolled_back, error, business), (committed, slow, preflight)] = attributed.as_slice()
+    let [(rolled_back, error, business), (committed_slow, slow, preflight), (committed_preflight, preflight_message, preflight_phase), (committed_finalize, finalize_message, finalize_phase)] =
+        attributed.as_slice()
     else {
-        panic!("expected timings on one rollback and one slow commit: {attributed:?}");
+        panic!(
+            "expected one rollback, one slow commit, and two phase-carrying commits: \
+             {attributed:?}"
+        );
     };
     assert_eq!(
-        (*rolled_back, *committed),
+        (*rolled_back, *committed_slow),
         (tracing::Level::WARN, tracing::Level::WARN)
     );
+    assert_eq!(*committed_preflight, tracing::Level::TRACE);
+    assert_eq!(*committed_finalize, tracing::Level::TRACE);
     assert!(error.contains("write callback failed"));
     assert_eq!(*slow, "slow runtime db write");
+    assert_eq!(*preflight_message, "runtime db write committed");
+    assert_eq!(*finalize_message, "runtime db write committed");
     assert!(business
         .strip_prefix("queue_business:")
         .unwrap()
@@ -849,6 +857,16 @@ fn write_callback_phases_follow_transaction_outcomes() -> Result<()> {
         .is_ok());
     assert!(preflight
         .strip_prefix("queue_preflight:")
+        .unwrap()
+        .parse::<u128>()
+        .is_ok());
+    assert!(preflight_phase
+        .strip_prefix("queue_preflight:")
+        .unwrap()
+        .parse::<u128>()
+        .is_ok());
+    assert!(finalize_phase
+        .strip_prefix("queue_finalize:")
         .unwrap()
         .parse::<u128>()
         .is_ok());
