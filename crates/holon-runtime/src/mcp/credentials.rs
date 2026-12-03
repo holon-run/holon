@@ -1,0 +1,334 @@
+//! Host-owned MCP credential provider backed exclusively by
+//! `$HOLON_HOME/credentials.json` (never reading or writing `~/.uxc/`).
+
+use super::McpHostError;
+use async_trait::async_trait;
+use chrono::Utc;
+use holon_config::{
+    credential_store_path, load_credential_store_at, render_credential_template,
+    save_credential_store_at, CredentialProfileFile, McpInstallationConfigFile,
+    McpTransportConfigFile, OAuthCredentialState,
+};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Mutex as AsyncMutex;
+use uxc_mcp::{
+    CredentialError, CredentialProvider, ManagedCredentials, McpConnectOptions, McpEndpoint,
+    McpHttpAuth, McpTimeouts,
+};
+
+const OAUTH_REFRESH_SKEW_SECONDS: i64 = 60;
+
+/// Host-owned `CredentialProvider` reading and persisting refreshed credentials
+/// strictly in `$HOLON_HOME/credentials.json`.
+pub(crate) struct HolonMcpCredentialProvider {
+    store_path: PathBuf,
+    profile_id: String,
+    lock: Arc<AsyncMutex<()>>,
+    http: reqwest::Client,
+}
+
+impl HolonMcpCredentialProvider {
+    pub(crate) fn new(
+        home_dir: &Path,
+        profile_id: String,
+        lock: Arc<AsyncMutex<()>>,
+    ) -> Result<Self, McpHostError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Configuration))?;
+        Ok(Self {
+            store_path: credential_store_path(home_dir),
+            profile_id,
+            lock,
+            http,
+        })
+    }
+
+    async fn load_profile(&self) -> Result<CredentialProfileFile, CredentialError> {
+        let path = self.store_path.clone();
+        let profile_id = self.profile_id.clone();
+        let store = tokio::task::spawn_blocking(move || load_credential_store_at(&path))
+            .await
+            .map_err(|e| CredentialError::Message(format!("credential load task failed: {e}")))?
+            .map_err(|_| {
+                CredentialError::Message("failed to load Holon credential store".into())
+            })?;
+        store
+            .profiles
+            .get(&profile_id)
+            .cloned()
+            .filter(CredentialProfileFile::is_configured)
+            .ok_or_else(|| {
+                CredentialError::Message(format!(
+                    "credential profile '{profile_id}' is not configured in Holon"
+                ))
+            })
+    }
+
+    async fn maybe_refresh_oauth(
+        &self,
+        profile: &mut CredentialProfileFile,
+    ) -> Result<bool, CredentialError> {
+        let Some(oauth) = profile.oauth.as_ref() else {
+            return Ok(false);
+        };
+        let now = Utc::now().timestamp();
+        let needs_refresh = match (oauth.access_token.as_deref(), oauth.expires_at) {
+            (None, _) | (Some(""), _) => true,
+            (Some(_), Some(expires_at)) => expires_at <= now + OAUTH_REFRESH_SKEW_SECONDS,
+            (Some(_), None) => false,
+        };
+        if !needs_refresh {
+            return Ok(false);
+        }
+        let (Some(token_endpoint), Some(refresh_token)) = (
+            oauth
+                .token_endpoint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
+            oauth
+                .refresh_token
+                .as_deref()
+                .filter(|s| !s.trim().is_empty()),
+        ) else {
+            // No refresh flow configured; fall back to whatever access_token exists.
+            return Ok(false);
+        };
+
+        let mut form: Vec<(&str, String)> = vec![
+            ("grant_type", "refresh_token".to_string()),
+            ("refresh_token", refresh_token.to_string()),
+        ];
+        if let Some(client_id) = oauth.client_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            form.push(("client_id", client_id.to_string()));
+        }
+        if let Some(client_secret) = oauth
+            .client_secret
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            form.push(("client_secret", client_secret.to_string()));
+        }
+        if !oauth.scopes.is_empty() {
+            form.push(("scope", oauth.scopes.join(" ")));
+        }
+
+        let response = self
+            .http
+            .post(token_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|_| CredentialError::Message("OAuth token refresh request failed".into()))?;
+        if !response.status().is_success() {
+            return Err(CredentialError::Message(format!(
+                "OAuth token refresh rejected with HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let parsed: OAuthRefreshResponse = response
+            .json()
+            .await
+            .map_err(|_| CredentialError::Message("invalid OAuth token refresh response".into()))?;
+        if parsed.access_token.trim().is_empty() {
+            return Err(CredentialError::Message(
+                "OAuth token refresh returned empty access_token".into(),
+            ));
+        }
+
+        let updated_oauth = profile
+            .oauth
+            .get_or_insert_with(OAuthCredentialState::default);
+        updated_oauth.access_token = Some(parsed.access_token.clone());
+        if let Some(new_refresh) = parsed
+            .refresh_token
+            .filter(|token| !token.trim().is_empty())
+        {
+            updated_oauth.refresh_token = Some(new_refresh);
+        }
+        if let Some(token_type) = parsed.token_type.filter(|value| !value.trim().is_empty()) {
+            updated_oauth.token_type = Some(token_type);
+        }
+        if let Some(expires_in) = parsed.expires_in {
+            updated_oauth.expires_at = Some(now.saturating_add(expires_in.max(0)));
+        }
+        profile.material = parsed.access_token;
+        Ok(true)
+    }
+
+    async fn persist_profile(&self, updated: CredentialProfileFile) -> Result<(), CredentialError> {
+        let path = self.store_path.clone();
+        let profile_id = self.profile_id.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut store = load_credential_store_at(&path)?;
+            store.profiles.insert(profile_id, updated);
+            save_credential_store_at(&path, &store)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| CredentialError::Message(format!("credential save task failed: {e}")))?
+        .map_err(|_| {
+            CredentialError::Message("failed to persist refreshed Holon credential".into())
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthRefreshResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+}
+
+fn managed_from_profile(
+    profile: &CredentialProfileFile,
+) -> Result<ManagedCredentials, CredentialError> {
+    let mut managed = ManagedCredentials::default();
+    if let (Some(username), Some(password)) = (
+        profile.username.as_deref().filter(|s| !s.is_empty()),
+        profile.password.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        managed.username = Some(username.to_string());
+        managed.password = Some(password.to_string());
+    } else if let Some(secret) = profile.primary_secret() {
+        managed.token = Some(secret.to_string());
+    }
+    if !profile.headers.is_empty() {
+        let mut rendered = Vec::with_capacity(profile.headers.len());
+        for (name, template) in &profile.headers {
+            let value = render_credential_template(template, Some(profile))
+                .map_err(|e| CredentialError::Message(e.to_string()))?;
+            rendered.push((name.clone(), value));
+        }
+        managed.headers = rendered;
+    }
+    if managed.token.is_none()
+        && managed.username.is_none()
+        && managed.password.is_none()
+        && managed.headers.is_empty()
+    {
+        return Err(CredentialError::Message(
+            "Holon credential profile produced no usable HTTP auth material".into(),
+        ));
+    }
+    Ok(managed)
+}
+
+#[async_trait]
+impl CredentialProvider for HolonMcpCredentialProvider {
+    async fn credentials(&self) -> Result<ManagedCredentials, CredentialError> {
+        let _guard = self.lock.lock().await;
+        let mut profile = self.load_profile().await?;
+        if self.maybe_refresh_oauth(&mut profile).await? {
+            self.persist_profile(profile.clone()).await?;
+        }
+        managed_from_profile(&profile)
+    }
+
+    async fn on_refresh(&self, credentials: &ManagedCredentials) -> Result<(), CredentialError> {
+        let _guard = self.lock.lock().await;
+        let mut profile = self.load_profile().await?;
+        if let Some(token) = credentials
+            .token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            profile.material = token.to_string();
+            if let Some(oauth) = profile.oauth.as_mut() {
+                oauth.access_token = Some(token.to_string());
+            }
+        }
+        self.persist_profile(profile).await
+    }
+}
+
+/// Build `uxc_mcp::McpConnectOptions` for one operator-registered installation.
+///
+/// Never reads or writes `~/.uxc/`. All secrets come from `$HOLON_HOME/credentials.json`.
+pub(crate) async fn build_connect_options(
+    home_dir: &Path,
+    installation_id: &str,
+    installation: &McpInstallationConfigFile,
+    credential_lock: Arc<AsyncMutex<()>>,
+) -> Result<McpConnectOptions, McpHostError> {
+    installation
+        .validate(installation_id)
+        .map_err(|e| McpHostError::InvalidArguments(e.to_string()))?;
+
+    let timeouts = McpTimeouts {
+        connect: Duration::from_millis(installation.connect_timeout_ms()),
+        request: Duration::from_millis(installation.request_timeout_ms()),
+        close: Duration::from_millis(installation.close_timeout_ms()),
+    };
+
+    let endpoint = match &installation.transport {
+        McpTransportConfigFile::Stdio { program, args } => {
+            let profile = match &installation.credential_profile {
+                Some(profile_id) => {
+                    let provider = HolonMcpCredentialProvider::new(
+                        home_dir,
+                        profile_id.clone(),
+                        credential_lock,
+                    )?;
+                    // Trigger OAuth refresh if needed before materializing child env.
+                    let _ = provider
+                        .credentials()
+                        .await
+                        .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                    let loaded = provider
+                        .load_profile()
+                        .await
+                        .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                    Some(loaded)
+                }
+                None => None,
+            };
+            let mut env_overrides = HashMap::with_capacity(installation.env.len());
+            for (key, template) in &installation.env {
+                let value = render_credential_template(template, profile.as_ref())
+                    .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                env_overrides.insert(key.clone(), value);
+            }
+            McpEndpoint::Stdio {
+                program: program.clone(),
+                args: args.clone(),
+                env_overrides,
+            }
+        }
+        McpTransportConfigFile::StreamableHttp { url } => {
+            let auth = match &installation.credential_profile {
+                None => McpHttpAuth::Anonymous,
+                Some(profile_id) => {
+                    let provider = Arc::new(HolonMcpCredentialProvider::new(
+                        home_dir,
+                        profile_id.clone(),
+                        credential_lock,
+                    )?);
+                    let initial = provider
+                        .credentials()
+                        .await
+                        .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                    McpHttpAuth::Managed(initial.with_shared_provider(provider))
+                }
+            };
+            McpEndpoint::StreamableHttp {
+                url: url.clone(),
+                auth,
+            }
+        }
+    };
+
+    Ok(McpConnectOptions { endpoint, timeouts })
+}

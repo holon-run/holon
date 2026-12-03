@@ -1901,6 +1901,9 @@ impl RuntimeHost {
             identity.incarnation,
             Utc::now(),
         )?;
+        // Stop live MCP subscription workers for this agent before clearing
+        // its inbox ledger so no worker or stdio child outlives the identity.
+        self.cancel_agent_mcp_subscriptions(agent_id).await;
         // The inbox ledger is a separate database; clear this agent's rows so
         // webhook tokens and queued entries cannot outlive the identity.
         let purge_agent = agent_id.to_string();

@@ -1,0 +1,1394 @@
+//! `BindingKind::McpSubscription` supervisor (`poll` + `stream` workers),
+//! `_meta["io.holon.inbox"]` wake-gate normalization, and auto-retirement.
+
+use super::{
+    credentials::build_connect_options, load_effective_mcp_config, ActiveWorker,
+    McpDeliveryPreference, McpHostError, McpSubscriptionAddRequest, McpSubscriptionAddResult,
+    McpSubscriptionRemoveResult, McpSubscriptionSummary, PersistedMcpSubscriptionConfig,
+};
+use crate::host::RuntimeHost;
+use chrono::{DateTime, TimeDelta, Utc};
+use holon_inbox::{
+    mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
+    InboxBinding, InboxError, IncomingEvent, IncomingPayload, McpSubscriptionOptions, NotifyPolicy,
+    Receipt, WakeClass,
+};
+use serde_json::{json, Map, Value};
+use std::{collections::BTreeMap, time::Duration};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+use uxc_mcp::{
+    EventDescriptor, EventItem, EventStreamMessage, ListEventsParams, McpClient, McpError,
+    PollEventsParams, StreamEventsParams,
+};
+
+const MAX_EVENT_CATALOG_PAGES: usize = 16;
+const MAX_BURST_POLL_PAGES: usize = 8;
+const DEFAULT_POLL_MAX_EVENTS: u64 = 100;
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_SUMMARY_CHARS: usize = 240;
+const MAX_LABEL_CHARS: usize = 128;
+
+pub(crate) async fn add_subscription(
+    host: &RuntimeHost,
+    agent_id: &str,
+    request: McpSubscriptionAddRequest,
+) -> Result<McpSubscriptionAddResult, McpHostError> {
+    let cfg = load_effective_mcp_config(host)?;
+    let resolved = cfg.resolve_event_grant(
+        agent_id,
+        request.installation_id.as_deref(),
+        &request.event_name,
+        &request.arguments,
+    )?;
+
+    let installation_id = resolved.installation_id.clone();
+    let installation = resolved.installation.clone();
+    let event_grant = resolved.event_grant.clone();
+
+    // Connect and verify server capability + EventDescriptor + inputSchema
+    // before admitting or modifying any inbox binding.
+    let options = build_connect_options(
+        &host.config().home_dir,
+        &installation_id,
+        &installation,
+        host.inner.mcp_host.credential_lock.clone(),
+    )
+    .await?;
+    let mut client = McpClient::connect(options).await?;
+    let discovery_result = async {
+        let discovery = client.discover().await?;
+        if !discovery.capabilities.events {
+            return Err(McpHostError::UnsupportedCapability(format!(
+                "MCP installation '{installation_id}' does not advertise io.modelcontextprotocol/events"
+            )));
+        }
+        let descriptor = find_event_descriptor(&mut client, &request.event_name).await?;
+        Ok::<EventDescriptor, McpHostError>(descriptor)
+    }
+    .await;
+    let _ = client.close().await;
+    let descriptor = discovery_result?;
+
+    validate_arguments_against_schema(&request.arguments, descriptor.input_schema.as_ref())?;
+
+    let delivery_mode = select_delivery_mode(
+        &descriptor.delivery,
+        &event_grant,
+        request.delivery.unwrap_or_default(),
+    )?;
+
+    let canonical_args_json = canonical_json_object(&request.arguments);
+    let binding_id = mcp_subscription_binding_id(
+        agent_id,
+        &installation_id,
+        &request.event_name,
+        &canonical_args_json,
+    );
+
+    let now = Utc::now();
+    let expires_at = match request.ttl_ms {
+        Some(0) => {
+            return Err(McpHostError::InvalidArguments(
+                "ttl_ms must be greater than zero".to_string(),
+            ))
+        }
+        Some(ms) => {
+            let delta = TimeDelta::milliseconds(
+                i64::try_from(ms)
+                    .map_err(|_| McpHostError::InvalidArguments("ttl_ms out of range".into()))?,
+            );
+            Some(
+                now.checked_add_signed(delta)
+                    .ok_or_else(|| McpHostError::InvalidArguments("ttl_ms out of range".into()))?,
+            )
+        }
+        None => None,
+    };
+
+    let persisted_cfg = PersistedMcpSubscriptionConfig {
+        installation_id: installation_id.clone(),
+        event_name: request.event_name.clone(),
+        arguments: request.arguments.clone(),
+        delivery_mode: delivery_mode.clone(),
+        retire_on_terminal: request.retire_on_terminal.unwrap_or(true),
+        expires_at,
+    };
+    let config_value =
+        serde_json::to_value(&persisted_cfg).map_err(|e| McpHostError::Storage(e.into()))?;
+
+    let ensure_owner = agent_id.to_string();
+    let ensure_binding_id = binding_id.clone();
+    let options = McpSubscriptionOptions {
+        notify_policy: request.policy.unwrap_or(NotifyPolicy::Coalesced),
+        quiet_window_ms: request.quiet_window_ms.unwrap_or(0),
+        max_hold_ms: request.max_hold_ms.unwrap_or(0),
+        config: config_value,
+    };
+
+    let ensured = host
+        .with_inbox(move |store| {
+            store.ensure_mcp_subscription_binding(&ensure_owner, &ensure_binding_id, options, now)
+        })
+        .await
+        .map_err(McpHostError::Storage)?;
+
+    spawn_worker_if_needed(host, ensured.binding.clone());
+
+    Ok(McpSubscriptionAddResult {
+        binding_id: ensured.binding.spec.binding_id,
+        installation_id,
+        event_name: request.event_name,
+        delivery_mode,
+        status: ensured.binding.spec.status,
+        generation: ensured.binding.generation,
+        start_position: ensured.start_position,
+        created: ensured.created,
+    })
+}
+
+pub(crate) async fn list_subscriptions(
+    host: &RuntimeHost,
+    agent_id: &str,
+) -> Result<Vec<McpSubscriptionSummary>, McpHostError> {
+    let owner = agent_id.to_string();
+    let bindings = host
+        .with_inbox(move |store| store.list_mcp_subscription_bindings(&owner))
+        .await
+        .map_err(McpHostError::Storage)?;
+    Ok(bindings.into_iter().map(summary_from_binding).collect())
+}
+
+pub(crate) async fn subscription_status(
+    host: &RuntimeHost,
+    agent_id: &str,
+    binding_id: &str,
+) -> Result<McpSubscriptionSummary, McpHostError> {
+    let owner = agent_id.to_string();
+    let id = binding_id.to_string();
+    let binding = host
+        .with_inbox(move |store| store.get_binding(&owner, &id))
+        .await
+        .map_err(|error| match error.downcast_ref::<InboxError>() {
+            Some(InboxError::ScopeMismatch) => {
+                McpHostError::SubscriptionNotFound(format!("subscription '{binding_id}' not found"))
+            }
+            _ => McpHostError::Storage(error),
+        })?;
+    let Some(binding) = binding.filter(|b| b.spec.kind == BindingKind::McpSubscription) else {
+        return Err(McpHostError::SubscriptionNotFound(format!(
+            "subscription '{binding_id}' not found"
+        )));
+    };
+    Ok(summary_from_binding(binding))
+}
+
+/// Fence `inbox_bindings.generation` and cancel armed `WaitClaim`s **before**
+/// stopping the background worker so late events can never be re-admitted.
+pub(crate) async fn remove_subscription(
+    host: &RuntimeHost,
+    agent_id: &str,
+    binding_id: &str,
+) -> Result<McpSubscriptionRemoveResult, McpHostError> {
+    let owner = agent_id.to_string();
+    let id = binding_id.to_string();
+    let revoked = host
+        .with_inbox(move |store| {
+            let Some(existing) = store.get_binding(&owner, &id)? else {
+                return Err(InboxError::BindingNotFound);
+            };
+            if existing.spec.kind != BindingKind::McpSubscription {
+                return Err(InboxError::BindingNotFound);
+            }
+            let scope = BindingScope {
+                owner_agent_id: &owner,
+                binding_id: &id,
+                generation: existing.generation,
+            };
+            store.bump_or_revoke_binding_generation(scope, BindingStatus::Revoked, Utc::now())
+        })
+        .await
+        .map_err(|error| match error.downcast_ref::<InboxError>() {
+            Some(InboxError::BindingNotFound | InboxError::ScopeMismatch) => {
+                McpHostError::SubscriptionNotFound(format!("subscription '{binding_id}' not found"))
+            }
+            _ => McpHostError::Storage(error),
+        })?;
+
+    stop_worker(host, binding_id).await;
+
+    Ok(McpSubscriptionRemoveResult {
+        binding_id: revoked.spec.binding_id,
+        owner_agent_id: revoked.spec.owner_agent_id,
+        status: revoked.spec.status,
+        generation: revoked.generation,
+    })
+}
+
+pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let host = host.clone();
+    tokio::spawn(async move {
+        let bindings = match host
+            .with_inbox(|store| store.list_all_bindings_by_kind(BindingKind::McpSubscription))
+            .await
+        {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                warn!(%error, "failed to load persisted MCP subscriptions on startup");
+                return;
+            }
+        };
+        for binding in bindings {
+            if matches!(
+                binding.spec.status,
+                BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+            ) {
+                spawn_worker_if_needed(&host, binding);
+            }
+        }
+    });
+}
+
+pub(crate) async fn cancel_agent_subscriptions(host: &RuntimeHost, agent_id: &str) {
+    let handles: Vec<ActiveWorker> = {
+        let mut workers = host.inner.mcp_host.workers.lock().unwrap();
+        let keys: Vec<String> = workers
+            .iter()
+            .filter(|(_, w)| w.owner_agent_id == agent_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| workers.remove(&k))
+            .collect()
+    };
+    for worker in handles {
+        worker.cancel.cancel();
+        let _ = worker.handle.await;
+    }
+}
+
+pub(crate) async fn shutdown_all(host: &RuntimeHost) {
+    host.inner.mcp_host.shutdown_token.cancel();
+    let workers: Vec<ActiveWorker> = {
+        let mut guard = host.inner.mcp_host.workers.lock().unwrap();
+        guard.drain().map(|(_, worker)| worker).collect()
+    };
+    for worker in workers {
+        worker.cancel.cancel();
+        let _ = worker.handle.await;
+    }
+}
+
+async fn stop_worker(host: &RuntimeHost, binding_id: &str) {
+    let worker = {
+        let mut workers = host.inner.mcp_host.workers.lock().unwrap();
+        workers.remove(binding_id)
+    };
+    if let Some(worker) = worker {
+        worker.cancel.cancel();
+        let _ = worker.handle.await;
+    }
+}
+
+fn spawn_worker_if_needed(host: &RuntimeHost, binding: InboxBinding) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    if host.inner.mcp_host.shutdown_token.is_cancelled() {
+        return;
+    }
+    let binding_id = binding.spec.binding_id.clone();
+    let owner_agent_id = binding.spec.owner_agent_id.clone();
+    let generation = binding.generation;
+
+    let mut workers = host.inner.mcp_host.workers.lock().unwrap();
+    if let Some(existing) = workers.get(&binding_id) {
+        if existing.generation == generation && !existing.handle.is_finished() {
+            return;
+        }
+        existing.cancel.cancel();
+    }
+
+    let cancel = host.inner.mcp_host.shutdown_token.child_token();
+    let worker_cancel = cancel.clone();
+    let worker_host = host.clone();
+    let handle = tokio::spawn(async move {
+        run_subscription_worker(worker_host, binding, worker_cancel).await;
+    });
+    workers.insert(
+        binding_id,
+        ActiveWorker {
+            owner_agent_id,
+            generation,
+            cancel,
+            handle,
+        },
+    );
+}
+
+async fn run_subscription_worker(
+    host: RuntimeHost,
+    binding: InboxBinding,
+    cancel: CancellationToken,
+) {
+    let binding_id = binding.spec.binding_id.clone();
+    let owner_agent_id = binding.spec.owner_agent_id.clone();
+    let generation = binding.generation;
+
+    let parsed: PersistedMcpSubscriptionConfig = match serde_json::from_value(binding.spec.config) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            warn!(binding_id = %binding_id, %error, "invalid persisted MCP subscription config");
+            record_health_degraded(
+                &host,
+                &owner_agent_id,
+                &binding_id,
+                generation,
+                "invalid MCP subscription config",
+            )
+            .await;
+            return;
+        }
+    };
+
+    if parsed.delivery_mode == "stream" {
+        run_stream_worker(host, owner_agent_id, binding_id, generation, parsed, cancel).await;
+    } else {
+        run_poll_worker(host, owner_agent_id, binding_id, generation, parsed, cancel).await;
+    }
+}
+
+async fn run_poll_worker(
+    host: RuntimeHost,
+    owner_agent_id: String,
+    binding_id: String,
+    generation: u64,
+    sub_cfg: PersistedMcpSubscriptionConfig,
+    cancel: CancellationToken,
+) {
+    let mut client: Option<McpClient> = None;
+    let mut backoff = INITIAL_RETRY_BACKOFF;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Some(expires_at) = sub_cfg.expires_at {
+            if Utc::now() >= expires_at {
+                retire_subscription(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    "retired: ttl expired",
+                )
+                .await;
+                break;
+            }
+        }
+
+        let current =
+            match load_current_binding(&host, &owner_agent_id, &binding_id, generation).await {
+                Some(binding) => binding,
+                None => break,
+            };
+
+        let mcp_cfg = match load_effective_mcp_config(&host) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &err.to_string(),
+                )
+                .await;
+                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        };
+
+        let resolved = match mcp_cfg.resolve_event_grant(
+            &owner_agent_id,
+            Some(&sub_cfg.installation_id),
+            &sub_cfg.event_name,
+            &sub_cfg.arguments,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &err.to_string(),
+                )
+                .await;
+                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        };
+
+        let min_poll_ms = resolved.installation.min_poll_interval_ms();
+        let transport_kind = resolved.installation.transport.kind_str().to_string();
+
+        if client.is_none() {
+            let options = match build_connect_options(
+                &host.config().home_dir,
+                &sub_cfg.installation_id,
+                resolved.installation,
+                host.inner.mcp_host.credential_lock.clone(),
+            )
+            .await
+            {
+                Ok(opts) => opts,
+                Err(err) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &err.to_string(),
+                    )
+                    .await;
+                    if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                    continue;
+                }
+            };
+            match McpClient::connect(options).await {
+                Ok(connected) => {
+                    client = Some(connected);
+                }
+                Err(err) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &err.to_string(),
+                    )
+                    .await;
+                    if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                    continue;
+                }
+            }
+        }
+
+        let mut cursor = current.remote_checkpoint.clone();
+        let mut is_opening = current.spec.status == BindingStatus::Opening;
+        let mut next_delay = Duration::from_millis(min_poll_ms);
+        let mut retired = false;
+        let mut stop_loop = false;
+        let mut failed_transport = false;
+
+        for _ in 0..MAX_BURST_POLL_PAGES {
+            if cancel.is_cancelled() {
+                stop_loop = true;
+                break;
+            }
+            let Some(active_client) = client.as_mut() else {
+                break;
+            };
+            let mut params = PollEventsParams::new(sub_cfg.event_name.clone());
+            params.arguments = sub_cfg.arguments.clone();
+            params.cursor = cursor.clone();
+            params.max_events = Some(DEFAULT_POLL_MAX_EVENTS);
+
+            let poll_outcome = tokio::select! {
+                _ = cancel.cancelled() => {
+                    stop_loop = true;
+                    break;
+                }
+                res = active_client.poll_events_once(params) => res,
+            };
+
+            match poll_outcome {
+                Ok(page) => {
+                    backoff = INITIAL_RETRY_BACKOFF;
+                    let page_cursor = (!page.cursor.is_empty()).then_some(page.cursor.clone());
+                    let commit_res = commit_mcp_items(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &sub_cfg.installation_id,
+                        &transport_kind,
+                        &page.events,
+                        page_cursor.as_deref(),
+                        page.truncated.then_some(true),
+                        is_opening,
+                    )
+                    .await;
+
+                    match commit_res {
+                        Ok(outcome) => {
+                            is_opening = false;
+                            if let Some(next_cursor) = page_cursor {
+                                cursor = Some(next_cursor);
+                            }
+                            if outcome.inserted > 0 {
+                                host.notify_inbox_wake();
+                            }
+                            if sub_cfg.retire_on_terminal && outcome.saw_terminal {
+                                retire_subscription(
+                                    &host,
+                                    &owner_agent_id,
+                                    &binding_id,
+                                    generation,
+                                    "retired: terminal lifecycle event",
+                                )
+                                .await;
+                                retired = true;
+                                break;
+                            }
+                            let suggested = page.next_poll_ms.unwrap_or(min_poll_ms);
+                            next_delay = Duration::from_millis(suggested.max(min_poll_ms));
+                            if !page.has_more {
+                                break;
+                            }
+                        }
+                        Err(CommitError::StopWorker) => {
+                            stop_loop = true;
+                            break;
+                        }
+                        Err(CommitError::Retryable) => {
+                            // Checkpoint was NOT advanced; back off and retry.
+                            next_delay = backoff;
+                            backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    record_health_degraded(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &err.to_string(),
+                    )
+                    .await;
+                    failed_transport = true;
+                    next_delay = backoff;
+                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                    break;
+                }
+            }
+        }
+
+        if failed_transport {
+            if let Some(old) = client.take() {
+                let _ = old.close().await;
+            }
+        }
+        if stop_loop || retired {
+            break;
+        }
+        if sleep_or_cancel(next_delay, sub_cfg.expires_at, &cancel).await {
+            break;
+        }
+    }
+
+    if let Some(old) = client.take() {
+        let _ = old.close().await;
+    }
+    debug!(binding_id = %binding_id, generation, "MCP poll worker exited");
+}
+
+async fn run_stream_worker(
+    host: RuntimeHost,
+    owner_agent_id: String,
+    binding_id: String,
+    generation: u64,
+    sub_cfg: PersistedMcpSubscriptionConfig,
+    cancel: CancellationToken,
+) {
+    let mut backoff = INITIAL_RETRY_BACKOFF;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Some(expires_at) = sub_cfg.expires_at {
+            if Utc::now() >= expires_at {
+                retire_subscription(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    "retired: ttl expired",
+                )
+                .await;
+                break;
+            }
+        }
+
+        let current =
+            match load_current_binding(&host, &owner_agent_id, &binding_id, generation).await {
+                Some(binding) => binding,
+                None => break,
+            };
+
+        let mcp_cfg = match load_effective_mcp_config(&host) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &err.to_string(),
+                )
+                .await;
+                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        };
+
+        let resolved = match mcp_cfg.resolve_event_grant(
+            &owner_agent_id,
+            Some(&sub_cfg.installation_id),
+            &sub_cfg.event_name,
+            &sub_cfg.arguments,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &err.to_string(),
+                )
+                .await;
+                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        };
+        let transport_kind = resolved.installation.transport.kind_str().to_string();
+
+        let options = match build_connect_options(
+            &host.config().home_dir,
+            &sub_cfg.installation_id,
+            resolved.installation,
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+        .await
+        {
+            Ok(opts) => opts,
+            Err(err) => {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &err.to_string(),
+                )
+                .await;
+                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        };
+
+        let mut client = match McpClient::connect(options).await {
+            Ok(client) => client,
+            Err(err) => {
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &err.to_string(),
+                )
+                .await;
+                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        };
+
+        let mut stream_params = StreamEventsParams::new(sub_cfg.event_name.clone());
+        stream_params.arguments = sub_cfg.arguments.clone();
+        stream_params.cursor = current.remote_checkpoint.clone();
+
+        let mut handle = match client.open_event_stream(stream_params).await {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = client.close().await;
+                record_health_degraded(
+                    &host,
+                    &owner_agent_id,
+                    &binding_id,
+                    generation,
+                    &err.to_string(),
+                )
+                .await;
+                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        };
+
+        // Transition opening -> active on open_event_stream confirmation.
+        let initial_cursor = handle.latest_cursor().map(str::to_string);
+        match commit_mcp_items(
+            &host,
+            &owner_agent_id,
+            &binding_id,
+            generation,
+            &sub_cfg.installation_id,
+            &transport_kind,
+            &[],
+            initial_cursor.as_deref(),
+            None,
+            true,
+        )
+        .await
+        {
+            Ok(_) => {
+                backoff = INITIAL_RETRY_BACKOFF;
+            }
+            Err(CommitError::StopWorker) => {
+                let _ = client.close_event_stream(handle).await;
+                let _ = client.close().await;
+                break;
+            }
+            Err(CommitError::Retryable) => {
+                let _ = client.close_event_stream(handle).await;
+                let _ = client.close().await;
+                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                continue;
+            }
+        }
+
+        let mut stop_permanently = false;
+
+        loop {
+            let ttl_sleep = async {
+                match sub_cfg.expires_at {
+                    Some(deadline) => {
+                        let remaining = (deadline - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+                        tokio::time::sleep(remaining).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            let next_msg = tokio::select! {
+                _ = cancel.cancelled() => {
+                    stop_permanently = true;
+                    break;
+                }
+                _ = ttl_sleep => {
+                    retire_subscription(&host, &owner_agent_id, &binding_id, generation, "retired: ttl expired").await;
+                    stop_permanently = true;
+                    break;
+                }
+                msg = client.next_event_message(&mut handle) => msg,
+            };
+
+            match next_msg {
+                Some(EventStreamMessage::Active {
+                    cursor, truncated, ..
+                }) => {
+                    if let Err(CommitError::StopWorker) = commit_mcp_items(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &sub_cfg.installation_id,
+                        &transport_kind,
+                        &[],
+                        cursor.as_deref(),
+                        truncated.then_some(true),
+                        true,
+                    )
+                    .await
+                    {
+                        stop_permanently = true;
+                        break;
+                    }
+                }
+                Some(EventStreamMessage::Event(item)) => {
+                    let cursor = item.cursor.clone();
+                    match commit_mcp_items(
+                        &host,
+                        &owner_agent_id,
+                        &binding_id,
+                        generation,
+                        &sub_cfg.installation_id,
+                        &transport_kind,
+                        &[item],
+                        cursor.as_deref(),
+                        None,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            if outcome.inserted > 0 {
+                                host.notify_inbox_wake();
+                            }
+                            if sub_cfg.retire_on_terminal && outcome.saw_terminal {
+                                retire_subscription(
+                                    &host,
+                                    &owner_agent_id,
+                                    &binding_id,
+                                    generation,
+                                    "retired: terminal lifecycle event",
+                                )
+                                .await;
+                                stop_permanently = true;
+                                break;
+                            }
+                        }
+                        Err(CommitError::StopWorker) => {
+                            stop_permanently = true;
+                            break;
+                        }
+                        Err(CommitError::Retryable) => {
+                            // Reconnect from last committed checkpoint after backoff.
+                            break;
+                        }
+                    }
+                }
+                Some(EventStreamMessage::Heartbeat { cursor }) => {
+                    if let Some(cursor) = cursor {
+                        if let Err(CommitError::StopWorker) = commit_mcp_items(
+                            &host,
+                            &owner_agent_id,
+                            &binding_id,
+                            generation,
+                            &sub_cfg.installation_id,
+                            &transport_kind,
+                            &[],
+                            Some(&cursor),
+                            None,
+                            false,
+                        )
+                        .await
+                        {
+                            stop_permanently = true;
+                            break;
+                        }
+                    }
+                }
+                Some(EventStreamMessage::Error { code, .. }) => {
+                    let msg = format!("MCP stream occurrence error (code: {code})");
+                    record_health_degraded(&host, &owner_agent_id, &binding_id, generation, &msg)
+                        .await;
+                }
+                Some(EventStreamMessage::Terminated) | None => {
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+
+        let _ = client.close_event_stream(handle).await;
+        let _ = client.close().await;
+
+        if stop_permanently {
+            break;
+        }
+        if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
+            break;
+        }
+        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+    }
+
+    debug!(binding_id = %binding_id, generation, "MCP stream worker exited");
+}
+
+struct CommitOutcome {
+    inserted: usize,
+    saw_terminal: bool,
+}
+
+enum CommitError {
+    StopWorker,
+    Retryable,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_mcp_items(
+    host: &RuntimeHost,
+    owner_agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+    installation_id: &str,
+    transport_kind: &str,
+    items: &[EventItem],
+    remote_checkpoint: Option<&str>,
+    gap_detected: Option<bool>,
+    activate_opening: bool,
+) -> Result<CommitOutcome, CommitError> {
+    let normalized: Vec<NormalizedEvent> = items
+        .iter()
+        .map(|item| normalize_event_item(item, installation_id, transport_kind))
+        .collect();
+    let saw_terminal = normalized.iter().any(|ev| ev.terminal);
+
+    let owner = owner_agent_id.to_string();
+    let bid = binding_id.to_string();
+    let checkpoint = remote_checkpoint.map(str::to_string);
+    let now = Utc::now();
+
+    let result = host
+        .with_inbox(move |store| {
+            let scope = BindingScope {
+                owner_agent_id: &owner,
+                binding_id: &bid,
+                generation,
+            };
+            let incoming: Vec<IncomingEvent<'_>> = normalized
+                .iter()
+                .map(|ev| IncomingEvent {
+                    external_event_id: ev.external_event_id.as_deref(),
+                    source: &ev.source,
+                    event_name: &ev.event_name,
+                    subject: ev.subject.as_deref(),
+                    group_key: ev.group_key.as_deref(),
+                    wake_class: ev.wake_class,
+                    summary: &ev.summary,
+                    provenance: &ev.provenance,
+                    occurred_at: ev.occurred_at,
+                    payload: Some(IncomingPayload {
+                        content_type: "application/json",
+                        bytes: &ev.payload_bytes,
+                    }),
+                })
+                .collect();
+            let progress = BatchProgress {
+                remote_checkpoint: checkpoint.as_deref(),
+                gap_detected,
+            };
+            if activate_opening {
+                store.activate_and_ingest_batch(scope, &incoming, progress, now)
+            } else {
+                store.ingest_batch(scope, &incoming, progress, now)
+            }
+        })
+        .await;
+
+    match result {
+        Ok(receipts) => {
+            let inserted = receipts
+                .iter()
+                .filter(|r| matches!(r, Receipt::Inserted(_)))
+                .count();
+            Ok(CommitOutcome {
+                inserted,
+                saw_terminal,
+            })
+        }
+        Err(error) => match error.downcast_ref::<InboxError>() {
+            Some(
+                InboxError::StaleGeneration { .. }
+                | InboxError::BindingNotFound
+                | InboxError::ScopeMismatch
+                | InboxError::BindingInactive(BindingStatus::Revoked | BindingStatus::Paused),
+            ) => Err(CommitError::StopWorker),
+            _ => {
+                warn!(binding_id = %binding_id, %error, "MCP inbox batch commit failed");
+                Err(CommitError::Retryable)
+            }
+        },
+    }
+}
+
+struct NormalizedEvent {
+    external_event_id: Option<String>,
+    source: String,
+    event_name: String,
+    subject: Option<String>,
+    group_key: Option<String>,
+    wake_class: WakeClass,
+    summary: String,
+    provenance: Value,
+    occurred_at: DateTime<Utc>,
+    payload_bytes: Vec<u8>,
+    terminal: bool,
+}
+
+fn normalize_event_item(
+    item: &EventItem,
+    installation_id: &str,
+    transport_kind: &str,
+) -> NormalizedEvent {
+    let inbox_meta = item
+        ._meta
+        .as_ref()
+        .and_then(|meta| meta.get("io.holon.inbox"))
+        .and_then(Value::as_object);
+
+    let subject = inbox_meta
+        .and_then(|m| m.get("subject"))
+        .and_then(Value::as_str)
+        .map(|s| truncate_chars(s.trim(), MAX_LABEL_CHARS))
+        .filter(|s| !s.is_empty());
+
+    let group_key = inbox_meta
+        .and_then(|m| m.get("groupKey"))
+        .and_then(Value::as_str)
+        .map(|s| truncate_chars(s.trim(), MAX_LABEL_CHARS))
+        .filter(|s| !s.is_empty());
+
+    let wake_class = match inbox_meta
+        .and_then(|m| m.get("wakeClass"))
+        .and_then(Value::as_str)
+    {
+        Some("immediate") => WakeClass::Immediate,
+        Some("record_only") => WakeClass::RecordOnly,
+        _ => WakeClass::Windowed,
+    };
+
+    let terminal = inbox_meta
+        .and_then(|m| m.get("lifecycle"))
+        .and_then(|l| l.get("terminal"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let summary = inbox_meta
+        .and_then(|m| m.get("summary"))
+        .and_then(Value::as_str)
+        .map(|s| truncate_chars(s.trim(), MAX_SUMMARY_CHARS))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            truncate_chars(
+                &format!("{} ({})", item.name, item.event_id),
+                MAX_SUMMARY_CHARS,
+            )
+        });
+
+    let occurred_at = item
+        .timestamp
+        .as_deref()
+        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.to_utc())
+        .unwrap_or_else(Utc::now);
+
+    let payload_bytes = serde_json::to_vec(&item.data).unwrap_or_else(|_| b"{}".to_vec());
+
+    // Strict trust boundary: provenance and authority_class are always host-owned.
+    let provenance = json!({
+        "authority_class": "integration_signal",
+        "kind": "mcp_event",
+        "installation_id": installation_id,
+        "transport": transport_kind,
+        "event_name": item.name,
+        "terminal": terminal,
+    });
+
+    NormalizedEvent {
+        external_event_id: (!item.event_id.trim().is_empty()).then(|| item.event_id.clone()),
+        source: format!("mcp:{installation_id}"),
+        event_name: item.name.clone(),
+        subject,
+        group_key,
+        wake_class,
+        summary,
+        provenance,
+        occurred_at,
+        payload_bytes,
+        terminal,
+    }
+}
+
+async fn load_current_binding(
+    host: &RuntimeHost,
+    owner_agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+) -> Option<InboxBinding> {
+    let owner = owner_agent_id.to_string();
+    let bid = binding_id.to_string();
+    match host
+        .with_inbox(move |store| store.get_binding(&owner, &bid))
+        .await
+    {
+        Ok(Some(binding))
+            if binding.generation == generation
+                && matches!(
+                    binding.spec.status,
+                    BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+                ) =>
+        {
+            Some(binding)
+        }
+        _ => None,
+    }
+}
+
+async fn record_health_degraded(
+    host: &RuntimeHost,
+    owner_agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+    error_message: &str,
+) {
+    let owner = owner_agent_id.to_string();
+    let bid = binding_id.to_string();
+    let sanitized = truncate_chars(error_message, 200);
+    let _ = host
+        .with_inbox(move |store| {
+            let scope = BindingScope {
+                owner_agent_id: &owner,
+                binding_id: &bid,
+                generation,
+            };
+            store.set_binding_health(scope, BindingStatus::Degraded, Some(&sanitized), Utc::now())
+        })
+        .await;
+}
+
+async fn retire_subscription(
+    host: &RuntimeHost,
+    owner_agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+    reason: &str,
+) {
+    let owner = owner_agent_id.to_string();
+    let bid = binding_id.to_string();
+    let reason = reason.to_string();
+    let _ = host
+        .with_inbox(move |store| {
+            let scope = BindingScope {
+                owner_agent_id: &owner,
+                binding_id: &bid,
+                generation,
+            };
+            store.retire_mcp_subscription_binding(scope, &reason, Utc::now())
+        })
+        .await;
+}
+
+async fn sleep_or_cancel(
+    duration: Duration,
+    expires_at: Option<DateTime<Utc>>,
+    cancel: &CancellationToken,
+) -> bool {
+    let effective = match expires_at {
+        Some(deadline) => {
+            let until_expiry = (deadline - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+            duration.min(until_expiry)
+        }
+        None => duration,
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => true,
+        _ = tokio::time::sleep(effective) => false,
+    }
+}
+
+async fn find_event_descriptor(
+    client: &mut McpClient,
+    event_name: &str,
+) -> Result<EventDescriptor, McpHostError> {
+    let mut cursor = None;
+    for _ in 0..MAX_EVENT_CATALOG_PAGES {
+        let page = client
+            .list_events_page(ListEventsParams { cursor })
+            .await
+            .map_err(|err| match err {
+                McpError::UnsupportedCapability => McpHostError::UnsupportedCapability(
+                    "MCP server does not support events/list".to_string(),
+                ),
+                other => McpHostError::Client(other),
+            })?;
+        if let Some(found) = page.events.into_iter().find(|d| d.name == event_name) {
+            return Ok(found);
+        }
+        match page.next_cursor {
+            Some(next) if !next.is_empty() => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Err(McpHostError::SourceUnavailable(format!(
+        "event '{event_name}' is not advertised by the MCP server"
+    )))
+}
+
+fn select_delivery_mode(
+    advertised: &[String],
+    grant: &holon_config::McpEventGrantConfigFile,
+    preference: McpDeliveryPreference,
+) -> Result<String, McpHostError> {
+    let server_supports = |mode: &str| {
+        if advertised.is_empty() {
+            mode == "poll"
+        } else {
+            advertised.iter().any(|m| m == mode)
+        }
+    };
+    let candidates: &[&str] = match preference {
+        McpDeliveryPreference::Poll => &["poll"],
+        McpDeliveryPreference::Stream => &["stream"],
+        McpDeliveryPreference::Auto => &["stream", "poll"],
+    };
+    for mode in candidates {
+        if server_supports(mode) && grant.allows_delivery(mode) {
+            return Ok((*mode).to_string());
+        }
+    }
+    Err(McpHostError::UnsupportedCapability(format!(
+        "no mutually supported delivery mode (requested={preference:?}, advertised={advertised:?})"
+    )))
+}
+
+fn validate_arguments_against_schema(
+    arguments: &Map<String, Value>,
+    schema: Option<&Value>,
+) -> Result<(), McpHostError> {
+    let Some(schema_obj) = schema.and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !arguments.contains_key(key) {
+                return Err(McpHostError::InvalidArguments(format!(
+                    "missing required event argument '{key}'"
+                )));
+            }
+        }
+    }
+    if schema_obj
+        .get("additionalProperties")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+            for key in arguments.keys() {
+                if !props.contains_key(key) {
+                    return Err(McpHostError::InvalidArguments(format!(
+                        "unexpected event argument '{key}'"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(props) = schema_obj.get("properties").and_then(Value::as_object) {
+        for (key, value) in arguments {
+            if let Some(prop_type) = props
+                .get(key)
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+            {
+                let matches = match prop_type {
+                    "string" => value.is_string(),
+                    "integer" => value.is_i64() || value.is_u64(),
+                    "number" => value.is_number(),
+                    "boolean" => value.is_boolean(),
+                    "array" => value.is_array(),
+                    "object" => value.is_object(),
+                    "null" => value.is_null(),
+                    _ => true,
+                };
+                if !matches {
+                    return Err(McpHostError::InvalidArguments(format!(
+                        "event argument '{key}' does not match expected JSON Schema type '{prop_type}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonical_json_object(map: &Map<String, Value>) -> String {
+    fn canonicalize(value: &Value) -> Value {
+        match value {
+            Value::Object(obj) => {
+                let sorted: BTreeMap<&String, Value> =
+                    obj.iter().map(|(k, v)| (k, canonicalize(v))).collect();
+                let mut out = Map::new();
+                for (k, v) in sorted {
+                    out.insert(k.clone(), v);
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(canonicalize).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_string(&canonicalize(&Value::Object(map.clone())))
+        .unwrap_or_else(|_| "{}".into())
+}
+
+fn summary_from_binding(binding: InboxBinding) -> McpSubscriptionSummary {
+    let parsed: Option<PersistedMcpSubscriptionConfig> =
+        serde_json::from_value(binding.spec.config).ok();
+    McpSubscriptionSummary {
+        binding_id: binding.spec.binding_id,
+        owner_agent_id: binding.spec.owner_agent_id,
+        installation_id: parsed
+            .as_ref()
+            .map(|p| p.installation_id.clone())
+            .unwrap_or_default(),
+        event_name: parsed
+            .as_ref()
+            .map(|p| p.event_name.clone())
+            .unwrap_or_default(),
+        arguments: parsed
+            .as_ref()
+            .map(|p| p.arguments.clone())
+            .unwrap_or_default(),
+        delivery_mode: parsed
+            .as_ref()
+            .map(|p| p.delivery_mode.clone())
+            .unwrap_or_else(|| "poll".to_string()),
+        status: binding.spec.status,
+        generation: binding.generation,
+        notify_policy: binding.spec.notify_policy,
+        quiet_window_ms: binding.spec.quiet_window_ms,
+        max_hold_ms: binding.spec.max_hold_ms,
+        retire_on_terminal: parsed
+            .as_ref()
+            .map(|p| p.retire_on_terminal)
+            .unwrap_or(true),
+        expires_at: parsed.and_then(|p| p.expires_at),
+        remote_checkpoint: binding.remote_checkpoint,
+        gap_detected: binding.gap_detected,
+        last_error: binding.last_error,
+        created_at: binding.created_at,
+        updated_at: binding.updated_at,
+    }
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
