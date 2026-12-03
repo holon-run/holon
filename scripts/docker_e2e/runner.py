@@ -4407,16 +4407,12 @@ def run_workitem_case(harness: CaseHarness, case: dict[str, Any]) -> None:
         ],
         f"WorkItem todos do not match the checked-in case: {item}",
     )
-    require(
-        state["agent"]["agent"].get("current_turn_work_item_id") is None,
-        "waiting WorkItem should release its turn binding after WaitFor",
-    )
 
     # The /state projection is served through a short-TTL HTTP cache, and the
     # atomic wait settlement lands immediately after the turn terminal, so a
     # snapshot taken in the same instant can predate the settlement. Poll
-    # until the operator wait is observable and current focus is released
-    # before asserting the settled contract.
+    # until the operator wait is observable and both current focus and the
+    # turn binding are released before asserting the settled contract.
     deadline = time.monotonic() + 30.0
     while True:
         agent_view = state["agent"]["agent"]
@@ -4440,6 +4436,10 @@ def run_workitem_case(harness: CaseHarness, case: dict[str, Any]) -> None:
                 "waiting WorkItem should release current focus after WaitFor",
             )
             require(
+                agent_view.get("current_turn_work_item_id") is None,
+                "waiting WorkItem should release its turn binding after WaitFor",
+            )
+            require(
                 waits_settled,
                 "WorkItem operator wait did not become observable in agent state",
             )
@@ -4450,6 +4450,10 @@ def run_workitem_case(harness: CaseHarness, case: dict[str, Any]) -> None:
     require(
         state["agent"]["agent"].get("current_work_item_id") is None,
         "waiting WorkItem should release current focus after WaitFor",
+    )
+    require(
+        state["agent"]["agent"].get("current_turn_work_item_id") is None,
+        "waiting WorkItem should release its turn binding after WaitFor",
     )
     require(
         item.get("has_active_waits") is True,
