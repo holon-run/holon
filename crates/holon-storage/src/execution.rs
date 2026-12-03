@@ -20,8 +20,9 @@ pub use command_receipts::{
     ExecutionCommandReceipt,
 };
 pub use read::{
-    load_committed_work_item_tx, load_live_work_items_on, load_retired_scheduler_state_tx,
-    load_state_on, load_state_unchecked_on, partition_exists_on, ExecutionReadMaterial,
+    load_committed_attempt_tx, load_committed_outcome_tx, load_committed_work_item_tx,
+    load_live_work_items_on, load_retired_scheduler_state_tx, load_state_on,
+    load_state_unchecked_on, partition_exists_on, ExecutionReadMaterial,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

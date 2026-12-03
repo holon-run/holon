@@ -35,8 +35,6 @@ use super::{
 #[cfg(test)]
 pub(crate) use holon_storage::schema::DISPATCH_MEMORY_SCHEMA;
 
-const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DispatchMemoryError {
     #[error("actual dispatch has no original memory start")]

@@ -517,6 +517,13 @@ pub(crate) fn persist_execution_commands_tx(
     let Some(prepared) = prepared else {
         return Ok(());
     };
+    persist_execution_commands_rows_tx(tx, &prepared)
+}
+
+fn persist_execution_commands_rows_tx(
+    tx: &Transaction<'_>,
+    prepared: &PreparedExecutionProtocolCommands,
+) -> Result<()> {
     use crate::runtime::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey};
 
     crate::runtime_db::reclamation::ensure_work_admission_tx(tx, &prepared.state.agent_id)?;
@@ -571,6 +578,32 @@ pub(super) fn persist_execution_commands_with_cleanup_input_facts_tx(
     crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
 )> {
     let (state, facts) = persist_execution_commands_with_touched_facts_tx(tx, prepared)?;
+    register_execution_input_facts_tx(tx, state, &facts, scope, cleanup)
+}
+
+pub(super) fn persist_queue_execution_commands_tx(
+    tx: &Transaction<'_>,
+    prepared: Option<PreparedExecutionProtocolCommands>,
+    scope: Option<&crate::runtime::resident_input_evidence::InputEvidenceScope>,
+    cleanup: Option<&crate::runtime_db::input_evidence_snapshot::ExistingAdmissionInputProof>,
+) -> Result<(
+    Option<ExecutionProtocolState>,
+    crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
+)> {
+    let (state, facts) = persist_execution_commands_and_read_facts_tx(tx, prepared, true)?;
+    register_execution_input_facts_tx(tx, state, &facts, scope, cleanup)
+}
+
+fn register_execution_input_facts_tx(
+    tx: &Transaction<'_>,
+    state: Option<ExecutionProtocolState>,
+    facts: &[crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence],
+    scope: Option<&crate::runtime::resident_input_evidence::InputEvidenceScope>,
+    cleanup: Option<&crate::runtime_db::input_evidence_snapshot::ExistingAdmissionInputProof>,
+) -> Result<(
+    Option<ExecutionProtocolState>,
+    crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
+)> {
     let Some(scope) = scope else {
         return Ok((state, Default::default()));
     };
@@ -585,11 +618,11 @@ pub(super) fn persist_execution_commands_with_cleanup_input_facts_tx(
     }
     let delta = if let Some(proof) = cleanup {
         crate::runtime_db::input_evidence_snapshot::register_committed_cleanup_input_evidence_tx(
-            tx, scope, &facts, proof,
+            tx, scope, facts, proof,
         )?
     } else {
         crate::runtime_db::input_evidence_snapshot::register_committed_input_evidence_tx(
-            tx, scope, &facts,
+            tx, scope, facts,
         )?
     };
     Ok((state, delta))
@@ -602,13 +635,29 @@ pub(crate) fn persist_execution_commands_with_touched_facts_tx(
     Option<ExecutionProtocolState>,
     Vec<crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence>,
 )> {
+    persist_execution_commands_and_read_facts_tx(tx, prepared, false)
+}
+
+fn persist_execution_commands_and_read_facts_tx(
+    tx: &Transaction<'_>,
+    prepared: Option<PreparedExecutionProtocolCommands>,
+    read_back_only_changes: bool,
+) -> Result<(
+    Option<ExecutionProtocolState>,
+    Vec<crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence>,
+)> {
     use crate::runtime::resident_input_evidence::InputEvidenceFamily as Family;
     use crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence as Fact;
     let touched = prepared
         .as_ref()
         .map(|prepared| prepared.touched_keys.clone())
         .unwrap_or_default();
-    let state = persist_execution_commands_with_facts_tx(tx, prepared)?;
+    let state = match prepared {
+        Some(prepared) if read_back_only_changes && !prepared.initialized_partition => {
+            Some(persist_queue_protocol_and_qualify_tx(tx, prepared)?)
+        }
+        prepared => persist_execution_commands_with_facts_tx(tx, prepared)?,
+    };
     let Some(actual) = state.as_ref() else {
         return Ok((state, Vec::new()));
     };
@@ -641,6 +690,61 @@ pub(crate) fn persist_execution_commands_with_touched_facts_tx(
         });
     }
     Ok((state, facts))
+}
+
+fn persist_queue_protocol_and_qualify_tx(
+    tx: &Transaction<'_>,
+    prepared: PreparedExecutionProtocolCommands,
+) -> Result<ExecutionProtocolState> {
+    use crate::runtime::resident_input_evidence::InputEvidenceFamily as Family;
+    // Both halves use the same transaction. The canonical before-image was
+    // validated before the first write, and the writer only mutates these keys.
+    // Qualify those writes from SQL rather than scanning the unchanged history.
+    persist_execution_commands_rows_tx(tx, &prepared)?;
+    let mut state = prepared.state;
+    let agent_id = &state.agent_id;
+    anyhow::ensure!(
+        partition_exists_tx(tx, agent_id)?,
+        "committed execution protocol partition disappeared",
+    );
+    for key in prepared.touched_keys {
+        match key.family {
+            Family::Attempt => {
+                let actual = execution_storage::load_committed_attempt_tx(
+                    tx,
+                    agent_id,
+                    &key.id,
+                    EXECUTION_READ_MATERIAL,
+                )?;
+                anyhow::ensure!(
+                    state.attempts.get(&key.id) == Some(&actual),
+                    "committed attempt differs from validated command"
+                );
+            }
+            Family::Outcome => {
+                let actual = execution_storage::load_committed_outcome_tx(tx, agent_id, &key.id)?;
+                anyhow::ensure!(
+                    state
+                        .outcomes
+                        .get(&key.id)
+                        .is_some_and(|expected| actual.same_terminal_as(expected)),
+                    "committed outcome differs from validated command"
+                );
+                // Immutable outcomes may retain their original timestamp and
+                // legacy encoding; expose the canonically decoded SQL value.
+                state.outcomes.insert(key.id, actual);
+            }
+            Family::WorkExecution => {
+                let actual = execution_storage::load_committed_work_item_tx(tx, agent_id, &key.id)?;
+                anyhow::ensure!(
+                    state.work_items.get(&key.id) == Some(&actual),
+                    "committed WorkExecution differs from validated command"
+                );
+            }
+            _ => bail!("non-protocol touched execution key"),
+        }
+    }
+    Ok(state)
 }
 
 /// Persists the already validated commands, then qualifies only the WorkExecution

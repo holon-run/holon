@@ -64,6 +64,7 @@ pub(crate) use prepared_task_result::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
+use holon_storage::write_callback_phases::{WriteCallbackPhase, WriteCallbackPhases};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -3753,6 +3754,7 @@ impl RuntimeTransitionRepository<'_> {
                     ledger: &ledger,
                     memory: None,
                 }),
+                None,
             )
         })
     }
@@ -3893,6 +3895,7 @@ impl RuntimeTransitionRepository<'_> {
             task_result_settlement,
             None,
             None,
+            None,
         )
     }
 
@@ -3919,7 +3922,18 @@ impl RuntimeTransitionRepository<'_> {
         mut message_wait_budget: Option<
             super::agent_message_delivery::MessageWaitTaskWriteBudget<'_>,
         >,
+        phases: Option<&WriteCallbackPhases>,
     ) -> Result<TransitionCommit> {
+        // Validate against the same snapshot used for writes. In a DEFERRED
+        // attempt a stale read snapshot cannot upgrade to the write lock.
+        let mut read_prefix = WriteCallbackPhase::QueuePreflight.start(phases);
+        let mut begin_writes = || {
+            drop(read_prefix.take());
+            if let Some(phases) = phases {
+                phases.mark_write_upgrade();
+            }
+            WriteCallbackPhase::QueueBusiness.start(phases)
+        };
         let _evidence_validation_stage =
             crate::diagnostics::attribution::QUEUE_BUSINESS_EVIDENCE_VALIDATION.start();
         self.validate_input_scope_tx(tx, &command.agent_id)?;
@@ -4017,6 +4031,7 @@ impl RuntimeTransitionRepository<'_> {
         if let Some(decision @ AgentMessageDeliveryAdmissionDecision::Complete { .. }) =
             delivery.as_ref()
         {
+            let _business = begin_writes();
             persist_completed_admission_tx(tx, decision)?;
             return Ok(TransitionCommit {
                 applied: true,
@@ -4294,6 +4309,7 @@ impl RuntimeTransitionRepository<'_> {
                 .transpose()?
                 .flatten();
             if let (Some(chain_id), Some(max_deliveries)) = (message_chain, exhausted) {
+                let _business = begin_writes();
                 let receipt = super::agent_message_delivery::record_chain_budget_rejection_tx(
                     tx,
                     record,
@@ -4326,6 +4342,7 @@ impl RuntimeTransitionRepository<'_> {
                 });
             }
         }
+        let _business = begin_writes();
         let mut trigger_wait_and_enqueue = if command.operation == QueueOperation::Admit
             && !command.message_evidence.is_empty()
         {
@@ -4649,7 +4666,7 @@ impl RuntimeTransitionRepository<'_> {
             )?;
         }
         let (execution_protocol, input_evidence_delta) =
-            execution_protocol_repository::persist_execution_commands_with_cleanup_input_facts_tx(
+            execution_protocol_repository::persist_queue_execution_commands_tx(
                 tx,
                 execution_protocol,
                 self.input_scope.as_ref(),

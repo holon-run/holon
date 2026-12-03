@@ -194,6 +194,7 @@ pub(crate) fn finish_dispatch_memory_tx(
     final_business_state: &AgentState,
     final_work: super::AdmittedFinalWork<'_, '_>,
     request: &WorkDomainLoadRequest,
+    queue_protocol: Option<&crate::domain::execution_protocol::ExecutionProtocolState>,
 ) -> Result<TransitionCommit> {
     final_work.validate_final_state(final_business_state)?;
     let tx = validated.tx;
@@ -217,6 +218,7 @@ pub(crate) fn finish_dispatch_memory_tx(
         &final_work,
         request,
         validated.frozen.timestamp,
+        queue_protocol,
     )?;
     let snapshot =
         derive_working_memory_snapshot_from_observations(&work_queue, &active_waits, &closure);
@@ -275,37 +277,14 @@ fn final_closure_tx(
     admitted: &super::AdmittedFinalWork<'_, '_>,
     request: &WorkDomainLoadRequest,
     now: DateTime<Utc>,
+    queue_protocol: Option<&crate::domain::execution_protocol::ExecutionProtocolState>,
 ) -> Result<(
     ClosureDecision,
     crate::storage::WorkQueueReadModel,
     Vec<WaitConditionRecord>,
 )> {
     let work = admitted.work();
-    // These remain explicit D5/D6 adapters. Preflight bounds their materialized
-    // legacy facts in this same read view, before decoding any payload.
-    let budget = request.byte_limit.min(MAX_METADATA_BYTES);
-    let mut bytes = 0usize;
-    let mut records = 0usize;
-    for (table, predicate) in [
-        (
-            "tasks",
-            "owner_agent_id=?1 AND status IN ('queued','running','cancelling')",
-        ),
-        ("external_triggers", "target_agent_id=?1"),
-        ("execution_protocol_work_items", "agent_id=?1"),
-        ("execution_protocol_attempts", "agent_id=?1"),
-        ("execution_protocol_outcomes", "agent_id=?1"),
-    ] {
-        let (count, size): (usize, usize) = tx.query_row(&format!(
-            "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM {table} WHERE {predicate}"),
-            [&state.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
-        records = records
-            .checked_add(count)
-            .context(DispatchMemoryError::ResourceExhausted)?;
-        bytes = bytes
-            .checked_add(size)
-            .context(DispatchMemoryError::ResourceExhausted)?;
-    }
+    // The original budget has already admitted the final D5/D6 adapters.
     let read = ContextDurableRead::new(tx, &state.id);
     let triggers = read.external_triggers()?;
     let work_queue = work.work_queue(state, triggers)?;
@@ -347,7 +326,22 @@ fn final_closure_tx(
             .then_with(|| a.id.cmp(&b.id))
     });
     let active_tasks = read.active_tasks(&state.id)?;
-    let execution = super::super::transitions::execution_protocol_repository::read_validated_closure_protocol_tx(tx, &state.id, admitted)?;
+    use super::super::transitions::execution_protocol_repository as protocol;
+    let execution = match queue_protocol {
+        Some(canonical) => {
+            admitted.validate_protocol_read(tx, &state.id)?;
+            ensure!(
+                canonical.agent_id == state.id,
+                "Queue protocol scope differs"
+            );
+            // Queue validated the original aggregate before its writes, then
+            // read the changed rows back from SQL in this same transaction.
+            Some(protocol::ValidatedClosureProtocol::from_canonical_state(
+                canonical,
+            ))
+        }
+        None => protocol::read_validated_closure_protocol_tx(tx, &state.id, admitted)?,
+    };
     let (queue_len, has_interrupted_replay): (usize, bool) = tx.query_row(
         "SELECT COUNT(*),COALESCE(MAX(status='interrupted'),0) FROM queue_entries WHERE agent_id=?1 AND status IN ('queued','interrupted')",
         [&state.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
@@ -363,15 +357,12 @@ fn final_closure_tx(
         [&state.id],
         |r| r.get(0),
     )?;
-    let (events, event_bytes) = recent_events_tx(tx, &state.id, budget.saturating_sub(bytes))?;
-    bytes = bytes
-        .checked_add(event_bytes)
-        .context(DispatchMemoryError::ResourceExhausted)?;
+    let events = recent_events_tx(tx, &state.id)?;
     let briefs = super::super::input_evidence_snapshot::qualified_dispatch_briefs_tx(
         tx,
         &work.scope,
         64,
-        budget.saturating_sub(bytes),
+        request.byte_limit,
     )?;
     let runtime_error = runtime_error_active(&events, &briefs);
     let projection = SchedulerProjection::from_borrowed_observations(
@@ -394,13 +385,7 @@ fn final_closure_tx(
     Ok((closure, work_queue, active_waits))
 }
 
-fn recent_events_tx(
-    tx: &Transaction<'_>,
-    agent_id: &str,
-    _byte_limit: usize,
-) -> Result<(Vec<AuditEvent>, usize)> {
-    let size:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(data_json AS BLOB))),0) FROM (SELECT data_json FROM audit_events WHERE agent_id=?1 ORDER BY event_seq DESC,created_at DESC LIMIT 64)", [agent_id], |r|r.get(0))?;
-
+fn recent_events_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Vec<AuditEvent>> {
     let mut statement=tx.prepare("SELECT audit_event_id,event_seq,kind,created_at,data_json FROM audit_events WHERE agent_id=?1 ORDER BY event_seq DESC,created_at DESC LIMIT 64")?;
     let mut result = Vec::new();
     for row in statement.query_map([agent_id], |r| {
@@ -424,7 +409,7 @@ fn recent_events_tx(
         result.push(event);
     }
     result.reverse();
-    Ok((result, size))
+    Ok(result)
 }
 
 /// Shared dry-run/inventory/delete path. Mutable obligation metadata cannot

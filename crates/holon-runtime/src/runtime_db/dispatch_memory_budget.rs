@@ -346,16 +346,10 @@ impl DispatchMemoryTransactionBudget {
                 "owner_agent_id=?1 AND status IN ('queued','running','cancelling')",
             ),
             ("external_triggers", "target_agent_id=?1"),
-            ("execution_protocol_work_items", "agent_id=?1"),
-            ("execution_protocol_attempts", "agent_id=?1"),
-            ("execution_protocol_outcomes", "agent_id=?1"),
         ] {
             let (count,size):(usize,usize)=tx.query_row(&format!(
                 "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM {table} WHERE {predicate}"),
                 [&self.scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            if table.starts_with("execution_protocol_") {
-                continue;
-            }
             records = records
                 .checked_add(count)
                 .context(DispatchMemoryError::ResourceExhausted)?;
