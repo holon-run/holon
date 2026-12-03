@@ -2255,7 +2255,10 @@ class DockerE2ERunnerTests(unittest.TestCase):
             self.assertIsNotNone(docker_args)
             assert docker_args is not None
             user_index = docker_args.index("--user")
-            self.assertEqual(docker_args[user_index + 1], "0:0")
+            self.assertEqual(
+                docker_args[user_index + 1],
+                runner.host_user_spec(),
+            )
 
     def test_docker_circuit_breaker_opens_after_consecutive_timeouts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2917,7 +2920,23 @@ class DockerE2ERunnerTests(unittest.TestCase):
             harness.wait_agent_idle = lambda: None
             harness.start()
 
-            docker_run = next(command for command in commands if command[0] == "run")
+            chown_runs = [
+                command
+                for command in commands
+                if command[:4] == ("run", "--rm", "--user", "0:0")
+                and "chown -R" in " ".join(command)
+            ]
+            self.assertEqual(len(chown_runs), 1)
+            self.assertIn(
+                f"chown -R {runner.host_user_spec()} /var/lib/holon",
+                chown_runs[0],
+            )
+            docker_run = next(
+                command
+                for command in commands
+                if command[0] == "run"
+                and "HOLON_DISABLE_PROVIDER_FALLBACK=false" in command
+            )
             self.assertEqual(harness.volume, "drill-volume")
             self.assertEqual(harness.network, "drill-network")
             self.assertEqual(harness.container, "drill-container")
