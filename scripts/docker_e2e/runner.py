@@ -94,6 +94,10 @@ class DockerCircuitBreakerOpen(RuntimeError):
     pass
 
 
+class StartupGateClosed(Exception):
+    """A startup state probe reached the listen-first router."""
+
+
 def run(
     args: list[str],
     *,
@@ -1126,6 +1130,7 @@ class CaseHarness:
         require(bool(port), "failed to resolve the container's published port")
         self.base_url = f"http://127.0.0.1:{port}"
         self.wait_readiness()
+        self.wait_startup_gate()
         self.ensure_bootstrap_agent()
         if wait_idle:
             self.wait_agent_idle()
@@ -1381,6 +1386,7 @@ class CaseHarness:
         *,
         expected_status: int | tuple[int, ...] = 200,
         authenticated: bool = True,
+        startup_probe_deadline: float | None = None,
     ) -> Any:
         data = None
         headers = {"Accept": "application/json"}
@@ -1390,7 +1396,14 @@ class CaseHarness:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         retry_deadline = time.monotonic() + min(self.timeout_seconds, 30)
+        if startup_probe_deadline is not None:
+            retry_deadline = min(retry_deadline, startup_probe_deadline)
         while True:
+            timeout = 30
+            if startup_probe_deadline is not None:
+                timeout = min(30, startup_probe_deadline - time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError("startup state probe deadline expired")
             request = urllib.request.Request(
                 f"{self.base_url}{path}",
                 data=data,
@@ -1398,7 +1411,7 @@ class CaseHarness:
                 method=method,
             )
             try:
-                with urllib.request.urlopen(request, timeout=30) as response:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
                     status = response.status
                     payload = response.read()
                     response_headers = response.headers
@@ -1438,13 +1451,30 @@ class CaseHarness:
             except ValueError:
                 retry_delay = 1.0
             time.sleep(min(retry_delay, max(0.0, retry_deadline - time.monotonic())))
+            if (
+                startup_probe_deadline is not None
+                and time.monotonic() >= startup_probe_deadline
+            ):
+                break
         expected_statuses = (
             (expected_status,) if isinstance(expected_status, int) else expected_status
         )
         if status not in expected_statuses:
+            detail = payload.decode(errors="replace")
+            if startup_probe_deadline is not None and method == "GET" and status == 503:
+                try:
+                    error_body = json.loads(detail)
+                except json.JSONDecodeError:
+                    error_body = None
+                if (
+                    isinstance(error_body, dict)
+                    and error_body.get("code") == "service_unavailable"
+                    and error_body.get("error")
+                    == "daemon startup is in progress; business routes become available once startup completes"
+                ):
+                    raise StartupGateClosed(detail)
             raise AssertionError(
-                f"{method} {path} returned {status}, expected {expected_statuses}: "
-                f"{payload.decode(errors='replace')}"
+                f"{method} {path} returned {status}, expected {expected_statuses}: {detail}"
             )
         if not payload.strip():
             return None
@@ -1574,6 +1604,47 @@ class CaseHarness:
                 time.sleep(1)
         self.capture_logs()
         raise TimeoutError(f"Holon did not become ready: {last_error}")
+
+    def wait_startup_gate(self) -> None:
+        # Readiness is served before the business router is installed.
+        path = self.agent_path("state")
+        # A fresh volume may not have a default agent yet. A 404 proves that the
+        # router is serving; leave creation to ensure_bootstrap_agent().
+        expected_status = (200, 404) if self.bootstrap_agent_id else 200
+        deadline = time.monotonic() + 90
+        last_response = ""
+        while time.monotonic() < deadline:
+            running = self.docker(
+                "inspect", "--format", "{{.State.Running}}", self.container, check=False
+            )
+            require(
+                running.returncode == 0 and running.stdout.strip() == "true",
+                f"container exited before the startup gate opened; see {self.evidence}",
+            )
+            try:
+                self.request(
+                    "GET",
+                    path,
+                    expected_status=expected_status,
+                    startup_probe_deadline=deadline,
+                )
+                return
+            except StartupGateClosed as error:
+                last_response = str(error)
+            except TimeoutError:
+                if time.monotonic() < deadline:
+                    raise
+                break
+            time.sleep(min(1, max(0.0, deadline - time.monotonic())))
+
+        (self.evidence / "startup-gate-timeout-response.txt").write_text(
+            redact_evidence(last_response, [self.token]) + "\n"
+        )
+        self.capture_logs()
+        raise TimeoutError(
+            f"Holon startup gate did not open for GET {path} within 90s; "
+            "see startup-gate-timeout-response.txt and container logs"
+        )
 
     def wait_agent_idle(self) -> None:
         deadline = time.monotonic() + 90

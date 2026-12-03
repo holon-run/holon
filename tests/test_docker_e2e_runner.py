@@ -2066,6 +2066,247 @@ class DockerE2ERunnerTests(unittest.TestCase):
             self.assertNotIn("cb_secret-capability", captured)
             self.assertIn("/api/callbacks/wake/<redacted>", captured)
 
+    def startup_gate_harness(self, directory: str, *, running=None):
+        harness = runner.CaseHarness(
+            case_id="startup-gate-test",
+            image="holon:test",
+            model="deepseek/deepseek-v4-flash",
+            credential_envs=[],
+            env_file=None,
+            runtime_env={},
+            evidence_root=Path(directory),
+            timeout_seconds=1,
+            keep=False,
+            bootstrap_agent_id="main",
+        )
+
+        def fake_docker(*args: str, **_: object) -> subprocess.CompletedProcess[str]:
+            output = ""
+            if args[0] == "port":
+                output = "127.0.0.1:49152\n"
+            elif args[0] == "inspect":
+                output = next(running) if running is not None else "true\n"
+            elif args[0] == "logs":
+                output = "startup router is still active\n"
+            return subprocess.CompletedProcess(args, 0, output, "")
+
+        harness.docker = fake_docker
+        return harness
+
+    @staticmethod
+    def startup_response(body):
+        response = MagicMock(status=200, headers={})
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps(body).encode()
+        return response
+
+    @staticmethod
+    def startup_http_error(status, **body):
+        return urllib.error.HTTPError(
+            "http://127.0.0.1:49152/api/agents/startup-default/state",
+            status,
+            "probe failed",
+            {"Retry-After": "1"},
+            io.BytesIO(json.dumps(body).encode()),
+        )
+
+    def closed_startup_gate(self, **extra):
+        return self.startup_http_error(
+            503,
+            code="service_unavailable",
+            error="daemon startup is in progress; business routes become available once startup completes",
+            ok=False,
+            **extra,
+        )
+
+    def startup_readiness(self):
+        return self.startup_response(
+            {"startup_surface": {"default_agent_id": "startup-default"}}
+        )
+
+    def test_start_waits_for_default_agent_state_before_bootstrapping(self) -> None:
+        for retries in range(4):
+            with (
+                self.subTest(retries=retries),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                harness = self.startup_gate_harness(directory)
+                state = {
+                    "agent": {"agent": {"status": "asleep"}},
+                    "session": {"pending_count": 0},
+                }
+                with (
+                    patch.object(
+                        runner.urllib.request,
+                        "urlopen",
+                        side_effect=[
+                            self.startup_readiness(),
+                            *(self.closed_startup_gate() for _ in range(retries)),
+                            *(self.startup_response(state) for _ in range(3)),
+                        ],
+                    ) as urlopen,
+                    patch.object(runner.time, "sleep") as sleep,
+                ):
+                    harness.start()
+
+                self.assertEqual(
+                    [call.args[0].selector for call in urlopen.call_args_list],
+                    ["/api/control/runtime/readiness"]
+                    + ["/api/agents/startup-default/state"] * (retries + 1)
+                    + ["/api/agents/main/state"] * 2,
+                )
+                self.assertTrue(
+                    all(call.args[0].method == "GET" for call in urlopen.call_args_list)
+                )
+                self.assertEqual(sleep.call_count, retries)
+                self.assertTrue(all(call.args == (1,) for call in sleep.call_args_list))
+
+    def test_startup_gate_timeout_preserves_last_response_and_container_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self.startup_gate_harness(directory)
+            now = 0.0
+            probes = 0
+
+            def advance(delay: float) -> None:
+                nonlocal now
+                now += delay
+
+            def urlopen(request, *, timeout):
+                nonlocal probes
+                if request.selector == "/api/control/runtime/readiness":
+                    return self.startup_readiness()
+                self.assertEqual(request.selector, "/api/agents/startup-default/state")
+                self.assertLessEqual(timeout, 90 - now)
+                probes += 1
+                raise self.closed_startup_gate(attempt=probes)
+
+            with (
+                patch.object(runner.urllib.request, "urlopen", side_effect=urlopen),
+                patch.object(runner.time, "monotonic", side_effect=lambda: now),
+                patch.object(runner.time, "sleep", side_effect=advance),
+                self.assertRaisesRegex(TimeoutError, "startup gate did not open"),
+            ):
+                harness.start(wait_idle=False)
+
+            self.assertEqual(now, 90)
+            self.assertEqual(probes, 90)
+            last_response = json.loads(
+                (harness.evidence / "startup-gate-timeout-response.txt").read_text()
+            )
+            self.assertEqual(last_response["attempt"], probes)
+            self.assertEqual(last_response["code"], "service_unavailable")
+            self.assertIn("daemon startup is in progress", last_response["error"])
+            self.assertIn(
+                "startup router is still active",
+                (harness.evidence / "container-1.log").read_text(),
+            )
+
+    def test_start_passes_gate_on_404_then_bootstraps_missing_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self.startup_gate_harness(directory)
+            missing = {"code": "not_found", "error": "agent main not found", "ok": False}
+            settled = {
+                "agent": {"agent": {"status": "asleep", "turn_index": 1}},
+                "session": {"pending_count": 0},
+            }
+            with (
+                patch.object(
+                    runner.urllib.request,
+                    "urlopen",
+                    side_effect=[
+                        self.startup_response(
+                            {"startup_surface": {"default_agent_id": "main"}}
+                        ),
+                        self.closed_startup_gate(),
+                        self.startup_http_error(404, **missing),
+                        self.startup_http_error(404, **missing),
+                        self.startup_response({}),
+                        self.startup_response(settled),
+                        self.startup_response(settled),
+                    ],
+                ) as urlopen,
+                patch.object(runner.time, "sleep") as sleep,
+            ):
+                harness.start(wait_idle=False)
+            self.assertEqual(
+                [(call.args[0].method, call.args[0].selector) for call in urlopen.call_args_list],
+                [
+                    ("GET", "/api/control/runtime/readiness"),
+                    ("GET", "/api/agents/main/state"),
+                    ("GET", "/api/agents/main/state"),
+                    ("GET", "/api/agents/main/state"),
+                    ("POST", "/api/control/agents/main/create"),
+                    ("GET", "/api/agents/main/state"),
+                    ("GET", "/api/agents/main/state"),
+                ],
+            )
+            sleep.assert_called_once_with(1)
+
+    def test_startup_gate_does_not_retry_other_http_failures(self) -> None:
+        for status, code in (
+            (500, "internal_error"),
+            (401, "unauthorized"),
+            (503, "another_error"),
+            (503, "service_unavailable"),
+        ):
+            with (
+                self.subTest(status=status, code=code),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                harness = self.startup_gate_harness(directory)
+                error = self.startup_http_error(status, code=code, error="other failure")
+                with (
+                    patch.object(
+                        runner.urllib.request,
+                        "urlopen",
+                        side_effect=[self.startup_readiness(), error],
+                    ) as urlopen,
+                    patch.object(runner.time, "sleep") as sleep,
+                    self.assertRaisesRegex(
+                        AssertionError,
+                        f"GET /api/agents/startup-default/state returned {status}.*other failure",
+                    ),
+                ):
+                    harness.start(wait_idle=False)
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_not_called()
+
+    def test_startup_gate_aborts_if_container_exits_during_polling(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self.startup_gate_harness(
+                directory, running=iter(["true", "true", "false"])
+            )
+            with (
+                patch.object(
+                    runner.urllib.request,
+                    "urlopen",
+                    side_effect=[self.startup_readiness(), self.closed_startup_gate()],
+                ) as urlopen,
+                patch.object(runner.time, "sleep"),
+                self.assertRaisesRegex(
+                    AssertionError, "container exited before the startup gate opened"
+                ),
+            ):
+                harness.start()
+            self.assertEqual(urlopen.call_count, 2)
+
+    def test_request_does_not_retry_startup_gate_outside_start(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            harness = self.startup_gate_harness(directory)
+            harness.base_url = "http://127.0.0.1:49152"
+            with (
+                patch.object(
+                    runner.urllib.request, "urlopen", side_effect=[self.closed_startup_gate()]
+                ) as urlopen,
+                patch.object(runner.time, "sleep") as sleep,
+                self.assertRaisesRegex(
+                    AssertionError, "returned 503.*daemon startup is in progress"
+                ),
+            ):
+                harness.request("GET", "/api/agents/startup-default/state")
+            urlopen.assert_called_once()
+            sleep.assert_not_called()
+
     def test_request_retries_retryable_projection_busy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             harness = runner.CaseHarness(
@@ -2917,6 +3158,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
 
             harness.docker = fake_docker
             harness.wait_readiness = lambda: None
+            harness.wait_startup_gate = lambda: None
             harness.wait_agent_idle = lambda: None
             harness.start()
 
@@ -2989,6 +3231,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
 
             harness.docker = fake_docker
             harness.wait_readiness = lambda: None
+            harness.wait_startup_gate = lambda: None
             harness.wait_agent_idle = lambda: None
 
             harness.start()
