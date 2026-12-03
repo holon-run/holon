@@ -12,6 +12,96 @@ are deploying a shared assistant for your team on a central server (see
 [Share AI assistants with your team](./share-with-your-team.md)), Holon lets
 the runtime stay active remotely while you interact from any client.
 
+## Reach your agent from your phone without opening router ports
+
+Holon does not punch through NAT for you, but you never need to expose an
+inbound port on your router. Your phone and the runtime still need a network
+path; pick the one that matches where you use the phone:
+
+| Where you use the phone | Path | Holon setup | HTTPS |
+|---|---|---|---|
+| Only on home Wi-Fi | Local network | `--access lan` | Optional; add Tailscale Serve |
+| Anywhere, private (recommended) | Tailscale tailnet | Default `local` listener plus Tailscale Serve | Automatic certificate from Serve |
+| Anywhere, public | Cloudflare Named Tunnel | `--access cloudflare` | Yes, on your hostname |
+
+None of these paths requires an inbound router rule or port forwarding. For a
+personal assistant on a home Mac or Linux host, use Tailscale Serve with the
+default local listener: the phone reaches the runtime over cellular data or
+remote Wi-Fi, Holon stays bound to loopback, and no public DNS record is
+involved.
+
+### Set up the private path
+
+1. **Prepare a control token.** `--access lan`, `--access tailnet`, and
+   `--access cloudflare` refuse to start without one, and Tailscale Serve also
+   requires effective control authentication. Generate a secret and keep the
+   file owner-readable:
+
+   ```bash
+   mkdir -p ~/.holon
+   openssl rand -hex 32 > ~/.holon/remote.token
+   chmod 600 ~/.holon/remote.token
+   ```
+
+   Start or restart the runtime with `--token-file ~/.holon/remote.token`
+   instead of an inline `--token`; see [Providing a Token](#providing-a-token).
+   On macOS, the menu app can prepare a token and restart its managed daemon
+   after confirmation.
+
+2. **Join both devices to your tailnet.** Install and sign in to Tailscale on
+   the host and the phone, then confirm your tailnet ACLs allow the phone to
+   reach the host. The phone stays on the tailnet when it switches to cellular
+   data.
+
+3. **Enable Tailscale Serve.** Open the host's Web GUI
+   (`http://127.0.0.1:7878/` by default), go to **Settings** ->
+   **Access & Pairing**, and turn on **Tailscale Serve**. If the Web GUI asks
+   for an access token, paste the control token. Serve publishes the loopback
+   runtime to your tailnet with an automatic HTTPS certificate and does not
+   require LAN access or a reverse proxy. On macOS, the menu app exposes the
+   same toggle. On a headless host, forward the Web GUI port over SSH:
+   `ssh -L 7878:127.0.0.1:7878 user@host`.
+
+   `--access tailnet` is a different option: it gives the phone direct tailnet
+   connectivity without HTTPS. Mobile clients prefer HTTPS and ask for explicit
+   confirmation before using unencrypted HTTP.
+
+4. **Pair by QR code, not by typing an address.** Do not enter `localhost`,
+   `127.0.0.1`, or a LAN IP such as `192.168.1.10` on the phone: on a physical
+   phone those either point at the phone itself or stop working away from home.
+   In the Web GUI, open **Settings** -> **Device Pairing** (or choose **Pair
+   Device** in the macOS status menu), then scan the code:
+   - [iOS client](./connect-ios-client.md): tap **Scan connection QR code** on
+     the onboarding screen. The app redeems the single-use ticket and stores
+     the session credential in the Keychain.
+   - [Android client](./connect-android-client.md): tap **Scan QR Code**. The
+     app redeems the ticket and stores the credential in Android Keystore.
+
+   Pairing prefers a valid Tailscale Serve HTTPS destination. It exchanges a
+   short-lived, single-use ticket for a revocable session credential, so the
+   long-lived control token never goes on the phone.
+
+### Verify the phone really reached the host
+
+Both mobile apps cache conversations and queue prompts while offline, so
+seeing old history or a queued message does not prove the request left the
+phone. Before relying on remote access:
+
+1. Turn off Wi-Fi on the phone and use cellular data. Confirm the connection
+   points at the Serve HTTPS URL.
+2. Send a harmless prompt to a known agent:
+   `Reply with "Mobile connection verified". Do not change any files.` Wait for
+   a **new** completion brief from the host, not just for the message to leave
+   the queue.
+3. From another tailnet device, request `/api/agents/list` with the control
+   token and confirm a JSON response; repeat without credentials and confirm
+   an authentication error. See [Verify the connection](#verify-the-connection)
+   for the full check.
+
+For public HTTPS instead of Tailscale, use a Cloudflare Named Tunnel; see
+[Tunnel Mode (Cloudflare)](#tunnel-mode-cloudflare). Quick Tunnels are
+unsupported because they do not support SSE.
+
 ## Prerequisites
 
 - Holon is installed on the runtime host and, for TUI access, on the client.
@@ -76,18 +166,21 @@ SIGKILL cleanup on other platforms is not guaranteed.
 
 ### Tailnet Mode (Tailscale)
 
-For private mesh access between your own devices:
+For private mesh access between your own devices, use the host's tailnet IP
+(`tailscale ip -4` prints it):
 
 ```bash
-holon daemon start --access tailnet --token-file ~/.holon/remote.token
+holon daemon start --access tailnet --host <tailscale-ip> \
+  --token-file ~/.holon/remote.token
 # Or run in the foreground:
-holon serve --access tailnet --token-file ~/.holon/remote.token
+holon serve --access tailnet --host <tailscale-ip> \
+  --token-file ~/.holon/remote.token
 ```
 
-Requires Tailscale to be installed and authenticated on the host machine.
-The client must also have tailnet access to the host. Tailnet connectivity and
-Tailscale Serve HTTPS are separate choices; use the scheme and URL actually
-configured for your endpoint.
+`--access tailnet` requires `--host` or `--advertise`. It provides tailnet
+connectivity without HTTPS; use Tailscale Serve when you want an automatic
+certificate. Tailscale must be installed and authenticated on the host, and
+the client must also have tailnet access to the host.
 
 ### LAN Mode
 

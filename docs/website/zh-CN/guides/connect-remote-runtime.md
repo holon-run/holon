@@ -8,6 +8,52 @@ order: 160
 
 将 Holon 部署在服务器或远程主机上，并从笔记本电脑、台式机或手机发起连接。无论是需要在移动设备上随时查验个人助手的任务简报，还是在公用服务器上为全组搭建一个长期待命的 AI 助手（详见[与团队共用 AI 助手](./share-with-your-team.md)），你都可以让运行时持续驻留后台，并通过安全网络连接。
 
+## 不开路由器端口，用手机连回家里的 Agent
+
+Holon 不会替你做 NAT 穿透，但你不必在路由器上开放任何入站端口。手机与运行时之间仍需要一条可达的网络路径，按手机的使用场景选择：
+
+| 手机使用场景 | 网络路径 | Holon 配置 | HTTPS |
+|---|---|---|---|
+| 只在家里 Wi-Fi | 局域网 | `--access lan` | 可选；可再加 Tailscale Serve |
+| 任意网络，私有（推荐） | Tailscale tailnet | 默认 `local` 监听 + Tailscale Serve | Serve 自动签发证书 |
+| 任意网络，公网 | Cloudflare Named Tunnel | `--access cloudflare` | 使用你的域名提供 HTTPS |
+
+以上路径都不需要在路由器上做入站端口转发。对家里 Mac / Linux 上的个人助手，推荐使用默认本地监听加 Tailscale Serve：手机在蜂窝数据或外部 Wi-Fi 下都能连回，Holon 仍只绑定回环地址，也不需要公网 DNS 记录。
+
+### 配通私有链路
+
+1. **准备控制 Token。** `--access lan`、`--access tailnet` 与 `--access cloudflare` 在未设置 Token 时会拒绝启动；启用 Tailscale Serve 同样要求有效的控制鉴权。生成随机机密，并确保文件仅当前账户可读：
+
+   ```bash
+   mkdir -p ~/.holon
+   openssl rand -hex 32 > ~/.holon/remote.token
+   chmod 600 ~/.holon/remote.token
+   ```
+
+   启动或重启运行时，请使用 `--token-file ~/.holon/remote.token`，不要用明文的 `--token`；详见[提供 Token](#providing-a-token)。macOS 菜单应用可以在你确认后自动准备 Token 并重启其托管的守护进程。
+
+2. **让两台设备加入同一个 tailnet。** 在主机和手机上安装并登录 Tailscale，确认 tailnet ACL 允许手机访问主机。手机切换到蜂窝数据后仍需保持 tailnet 在线。
+
+3. **启用 Tailscale Serve。** 打开主机的 Web GUI（默认 `http://127.0.0.1:7878/`），进入 **Settings** -> **Access & Pairing**，开启 **Tailscale Serve**。如果 Web GUI 要求输入访问 Token，粘贴控制 Token。Serve 会把回环上的运行时以自动签发的 HTTPS 证书发布到你的 tailnet，不需要绑定局域网接口，也不需要反向代理。macOS 菜单应用提供同一个开关。主机没有图形界面时，可以通过 SSH 转发 Web GUI 端口：`ssh -L 7878:127.0.0.1:7878 user@host`。
+
+   `--access tailnet` 是另一种选择：它让手机直接通过 tailnet 访问，但不提供 HTTPS。移动客户端优先使用 HTTPS，在使用未加密 HTTP 前会要求你明确确认。
+
+4. **用扫码配对，不要手输地址。** 不要在手机上填写 `localhost`、`127.0.0.1` 或 `192.168.1.10` 这类地址：在真实手机上，`localhost` 指向手机自己，局域网 IP 离开家里 Wi-Fi 后就会失效。在 Web GUI 中打开 **Settings** -> **Device Pairing**（或使用 macOS 状态菜单的 **Pair Device**），然后扫码：
+   - [iOS 客户端](./connect-ios-client.md)：在引导页点击 **Scan connection QR code** 扫描。应用会兑换一次性票据，并把会话凭据存入 Keychain。
+   - [Android 客户端](./connect-android-client.md)：点击 **Scan QR Code** 扫描。应用会兑换票据，并把凭据存入 Android Keystore。
+
+   配对会优先使用有效的 Tailscale Serve HTTPS 地址。它用短期、一次性的票据换取可吊销的会话凭据，因此长期控制 Token 不需要出现在手机上。
+
+### 验收手机是否真的连到了主机
+
+两款移动应用都会缓存对话历史，并在离线时把提示词排入本地队列。因此，能看到旧历史或消息显示“已排队”，并不代表请求已经到达主机。依赖远程访问前，请做一次真实验收：
+
+1. 关闭手机 Wi-Fi，改用蜂窝数据，确认当前连接指向 Serve 的 HTTPS 地址。
+2. 向一个已知 Agent 发送一条无副作用的提示词：`Reply with "Mobile connection verified". Do not change any files.`。等待主机产生一条**新的**完成简报，而不是只看消息离开队列。
+3. 在同一 tailnet 的另一台设备上，携带控制 Token 请求 `/api/agents/list`，确认返回 JSON；再不带凭据请求一次，确认返回鉴权错误。完整检查见[验证连接](#验证连接)。
+
+如果不用 Tailscale，而是需要公网 HTTPS，请使用 Cloudflare Named Tunnel，详见[隧道模式（Cloudflare Tunnel）](#tunnel-mode-cloudflare)。Quick Tunnels 不支持 SSE，因此不在支持范围内。
+
 ## 前置条件
 
 - 运行时主机已安装 Holon；若使用 TUI 访问，客户端机器上也需安装。
@@ -30,6 +76,8 @@ order: 160
 | `tailnet` | Tailscale 虚拟网格 | 仅限你名下设备间的私有互联 |
 
 ## 启动远程服务
+
+<a id="tunnel-mode-cloudflare"></a>
 
 ### 隧道模式（Cloudflare Tunnel）
 
@@ -67,15 +115,19 @@ Holon 仅托管 connector 进程，不创建账户、隧道或 DNS。首期不�
 
 ### Tailnet 模式（Tailscale）
 
-适用于在你的私有设备互联网络中安全访问：
+适用于在你的私有设备互联网络中安全访问。请使用主机的 tailnet IP
+（`tailscale ip -4` 可查看）：
 
 ```bash
-holon daemon start --access tailnet --token-file ~/.holon/remote.token
+holon daemon start --access tailnet --host <tailscale-ip> \
+  --token-file ~/.holon/remote.token
 # 或在前台运行：
-holon serve --access tailnet --token-file ~/.holon/remote.token
+holon serve --access tailnet --host <tailscale-ip> \
+  --token-file ~/.holon/remote.token
 ```
 
-要求主机已安装并登录认证 Tailscale。客户端也必须加入同一 tailnet 才能触达主机。Tailnet 连通性与 Tailscale Serve 提供的 HTTPS 是两码事；请以实际配置的协议与 URL 为准。
+`--access tailnet` 需要配合 `--host` 或 `--advertise`。它只提供 tailnet
+连通性，不提供 HTTPS；需要自动证书时请使用 Tailscale Serve。主机必须已安装并登录认证 Tailscale，客户端也必须加入同一 tailnet 才能触达主机。
 
 ### 局域网模式（LAN）
 
