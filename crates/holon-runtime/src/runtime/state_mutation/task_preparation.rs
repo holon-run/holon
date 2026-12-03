@@ -586,6 +586,10 @@ impl RuntimeMutation {
                         TaskPreparationCommitRetry::StaleReRead => {
                             // A semantic dependency moved; staleness does not
                             // consume the busy backoff budget.
+                            // Note the asymmetry: busy retries DO consume the
+                            // staleness iteration budget (stale_attempts is
+                            // incremented once per loop iteration), so total
+                            // iterations stay bounded by the staleness cap.
                             tracing::trace!(
                                 target: "holon::performance",
                                 attempts = stale_attempts,
