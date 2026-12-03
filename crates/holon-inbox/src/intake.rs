@@ -22,13 +22,39 @@ impl InboxStore {
         progress: BatchProgress<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Receipt>> {
+        self.ingest_batch_inner(scope, events, progress, false, now)
+    }
+
+    /// Atomically transition an `opening` (or recover a `degraded`) binding to
+    /// `active` while committing its initial page and remote checkpoint in one
+    /// SQLite transaction.
+    pub fn activate_and_ingest_batch(
+        &mut self,
+        scope: BindingScope<'_>,
+        events: &[IncomingEvent<'_>],
+        progress: BatchProgress<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Receipt>> {
+        self.ingest_batch_inner(scope, events, progress, true, now)
+    }
+
+    fn ingest_batch_inner(
+        &mut self,
+        scope: BindingScope<'_>,
+        events: &[IncomingEvent<'_>],
+        progress: BatchProgress<'_>,
+        activate_opening: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Receipt>> {
         let config = self.config.clone();
         let mut tx = self.write()?;
         let binding = scoped_binding(&tx, scope)?;
-        if !matches!(
-            binding.spec.status,
-            BindingStatus::Active | BindingStatus::Degraded
-        ) {
+        let allowed = match binding.spec.status {
+            BindingStatus::Active | BindingStatus::Degraded => true,
+            BindingStatus::Opening => activate_opening,
+            _ => false,
+        };
+        if !allowed {
             return Err(InboxError::BindingInactive(binding.spec.status));
         }
         let mut conflicting_key = None;
@@ -63,9 +89,15 @@ impl InboxStore {
 
         match result {
             Ok(receipts) => {
-                if binding.spec.status == BindingStatus::Degraded && !receipts.is_empty() {
+                let should_activate = (activate_opening
+                    && matches!(
+                        binding.spec.status,
+                        BindingStatus::Opening | BindingStatus::Degraded
+                    ))
+                    || (binding.spec.status == BindingStatus::Degraded && !receipts.is_empty());
+                if should_activate {
                     page.execute(
-                        "UPDATE inbox_bindings SET status='active',updated_at=?2
+                        "UPDATE inbox_bindings SET status='active',last_error=NULL,updated_at=?2
                          WHERE binding_id=?1",
                         params![scope.binding_id, stamp(now)],
                     )?;

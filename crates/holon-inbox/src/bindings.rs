@@ -73,6 +73,39 @@ impl InboxStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn list_all_bindings_by_kind(&self, kind: BindingKind) -> Result<Vec<InboxBinding>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {BINDING_COLUMNS} FROM inbox_bindings WHERE kind=?1
+             ORDER BY owner_agent_id, binding_id"
+        ))?;
+        let rows = stmt.query_map([kind.sql()], read_binding)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_binding_health(
+        &mut self,
+        scope: BindingScope<'_>,
+        status: BindingStatus,
+        last_error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        let tx = self.write()?;
+        let old = scoped_binding(&tx, scope)?;
+        if old.spec.status != status
+            && (old.spec.status == BindingStatus::Revoked || status == BindingStatus::Revoked)
+        {
+            return Err(InboxError::Invalid(
+                "revocation or reuse requires a generation bump",
+            ));
+        }
+        tx.execute(
+            "UPDATE inbox_bindings SET status=?2,last_error=?3,updated_at=?4
+             WHERE binding_id=?1",
+            params![scope.binding_id, status.sql(), last_error, stamp(now)],
+        )?;
+        finish_binding(tx, scope.binding_id)
+    }
+
     pub fn set_binding_status(
         &mut self,
         scope: BindingScope<'_>,

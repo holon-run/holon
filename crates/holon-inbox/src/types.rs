@@ -229,6 +229,23 @@ pub struct ResolvedWebhook {
     pub webhook_name: String,
 }
 
+/// Caller-supplied options for `ensure_mcp_subscription_binding`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpSubscriptionOptions {
+    pub notify_policy: NotifyPolicy,
+    pub quiet_window_ms: u64,
+    pub max_hold_ms: u64,
+    pub config: Value,
+}
+
+/// Result of an idempotent MCP subscription binding ensure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpSubscriptionEnsureOutcome {
+    pub binding: InboxBinding,
+    pub start_position: u64,
+    pub created: bool,
+}
+
 /// Fence supplied by an authorized caller when operating on a binding.
 #[derive(Debug, Clone, Copy)]
 pub struct BindingScope<'a> {
