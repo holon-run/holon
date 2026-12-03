@@ -7833,6 +7833,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
         Some(AgentCommands::Delete {
             agent_id,
             yes,
+            expected_incarnation,
             cascade_private_children,
             archive,
             wait,
@@ -7844,6 +7845,7 @@ async fn handle_agent_command(config: &AppConfig, command: Option<AgentCommands>
                 config,
                 &agent_id,
                 yes,
+                expected_incarnation,
                 cascade_private_children,
                 archive,
                 wait,
@@ -8000,6 +8002,7 @@ async fn handle_agent_delete(
     config: &AppConfig,
     agent_id: &str,
     yes: bool,
+    expected_incarnation: Option<u64>,
     cascade_private_children: bool,
     archive: bool,
     wait: bool,
@@ -8010,7 +8013,22 @@ async fn handle_agent_delete(
     if let Some(decision) = resolve {
         return handle_agent_deletion_resolution(config, agent_id, decision, json).await;
     }
-    let client = LocalClient::new(config.clone())?;
+    // Fail closed on a malformed ambient caller context before any control
+    // request leaves this process (#4845). The declaration is advisory and
+    // never authorizes; control-plane authentication stays the only source.
+    let context = cli_invocation_context()?;
+    let client = LocalClient::new(config.clone())?.with_caller_agent_id(
+        context
+            .as_ref()
+            .map(|context| context.caller_agent_id.clone()),
+    )?;
+
+    if expected_incarnation.is_some() && (cascade_private_children || archive) {
+        anyhow::bail!(
+            "--expected-incarnation selects the shared safe cleanup admission and cannot be \
+             combined with --cascade-private-children or --archive"
+        );
+    }
 
     // Confirmation
     if !yes {
@@ -8036,11 +8054,27 @@ async fn handle_agent_delete(
         }
     }
 
+    // Route selection (#4845): private parent-supervised child agents without
+    // explicit admin options go through the shared safe cleanup admission —
+    // the same admission, persistent job, and idempotency as the `DeleteAgent`
+    // tool entry. Admission failures surface as errors; the CLI never
+    // silently falls back to the operator delete path.
+    let supervised_incarnation =
+        if expected_incarnation.is_none() && !cascade_private_children && !archive {
+            supervised_child_incarnation(&client, agent_id).await?
+        } else {
+            None
+        };
+    let shared_admission_incarnation = expected_incarnation.or(supervised_incarnation);
+
     // Initiate deletion
-    let response = match client
-        .delete_agent_with_archive(agent_id, cascade_private_children, archive)
-        .await
-    {
+    let response = match if let Some(incarnation) = shared_admission_incarnation {
+        client.delete_agent_supervised(agent_id, incarnation).await
+    } else {
+        client
+            .delete_agent_with_archive(agent_id, cascade_private_children, archive)
+            .await
+    } {
         Ok(resp) => resp,
         Err(err) => {
             if let Some(http_err) = err.downcast_ref::<LocalHttpError>() {
@@ -8068,6 +8102,9 @@ async fn handle_agent_delete(
         "Deleting agent \"{agent_id}\" (phase: {})",
         format_deletion_phase(&response.job.phase)
     );
+    if let Some(warning) = &response.caller_supervision_warning {
+        eprintln!("⚠  Caller supervision warning: {warning}");
+    }
     if let Some(path) = &response.job.archive_path {
         eprintln!("Archive destination on the server: {}", path.display());
     }
@@ -8077,6 +8114,25 @@ async fn handle_agent_delete(
         wait_for_deletion(&client, agent_id, timeout_secs).await?;
     }
     Ok(())
+}
+
+/// Read the current incarnation for a private parent-supervised child target
+/// so the CLI can use the shared safe cleanup admission (#4845). Returns
+/// `None` for anything else; read failures are deferred to the deletion
+/// request itself so its error surfaces unchanged.
+async fn supervised_child_incarnation(client: &LocalClient, agent_id: &str) -> Result<Option<u64>> {
+    match client.agent_detail(agent_id).await {
+        Ok(detail) => {
+            if detail.identity.parent_agent_id.is_some()
+                && detail.canonical_relations.supervision.is_some()
+            {
+                Ok(Some(detail.identity.incarnation))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 async fn handle_agent_deletion_resolution(

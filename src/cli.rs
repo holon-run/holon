@@ -1381,6 +1381,12 @@ pub enum AgentCommands {
         /// Skip interactive confirmation (required in non-interactive mode)
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Target incarnation for the shared safe cleanup admission; stale
+        /// incarnations are rejected instead of deleting a recreated target.
+        /// Defaults to the target's current incarnation for private
+        /// parent-supervised child agents (#4845).
+        #[arg(long, value_name = "N")]
+        expected_incarnation: Option<u64>,
         /// Also delete private supervised child agents
         #[arg(long)]
         cascade_private_children: bool,
