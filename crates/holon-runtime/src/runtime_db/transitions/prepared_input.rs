@@ -3341,6 +3341,23 @@ impl RuntimeTransitionRepository<'_> {
         Ok(PreparedTransitionPreflight::Ready(context))
     }
 
+    // Keep the full State clone off the transaction callback's stack frame.
+    // That frame is also live during the deep recovery preflight.
+    #[inline(never)]
+    fn project_final_work_pending(
+        state: &AgentState,
+        queue_pending: Option<usize>,
+    ) -> Result<Option<Box<AgentState>>> {
+        let Some(pending) = queue_pending.filter(|pending| *pending != state.pending) else {
+            return Ok(None);
+        };
+        crate::diagnostics::resource_io::admit_cloned_value(state)?;
+        Ok(Some(Box::new(AgentState {
+            pending,
+            ..state.clone()
+        })))
+    }
+
     fn commit_prepared_transition_with_domains_and_input_query(
         &self,
         prepared: &PreparedInputTransition,
@@ -4013,6 +4030,7 @@ impl RuntimeTransitionRepository<'_> {
                 .map(|budget| budget.work_request(work_request))
                 .transpose()?
                 .unwrap_or_else(|| work_request.clone());
+            let projected_work_state;
             let mut final_memory_work = None;
             if let Some(proof) = &preflight.work_proof {
                 let actual = &actual_work;
@@ -4033,19 +4051,9 @@ impl RuntimeTransitionRepository<'_> {
                     .map(|state| state.record.as_ref())
                     .or(facts.state.as_deref())
                     .context("Work finalizer requires actual final State")?;
-                let projected_state;
-                let final_state =
-                    match queue_pending.filter(|pending| *pending != final_state.pending) {
-                        Some(pending) => {
-                            crate::diagnostics::resource_io::admit_cloned_value(final_state)?;
-                            projected_state = AgentState {
-                                pending,
-                                ..final_state.clone()
-                            };
-                            &projected_state
-                        }
-                        None => final_state,
-                    };
+                projected_work_state =
+                    Self::project_final_work_pending(final_state, queue_pending)?;
+                let final_state = projected_work_state.as_deref().unwrap_or(final_state);
                 mark_write_upgrade();
                 let work = if preflight.finish_memory.is_some() {
                     let (facts, view) = {
@@ -4062,8 +4070,7 @@ impl RuntimeTransitionRepository<'_> {
                     };
                     // The Work finalizer compared this exact State to canonical
                     // SQL. Neither memory membership branch writes State.
-                    crate::diagnostics::resource_io::admit_cloned_value(final_state)?;
-                    final_memory_work = Some((view, final_state.clone()));
+                    final_memory_work = Some((view, final_state));
                     facts
                 } else {
                     {
@@ -4170,13 +4177,12 @@ impl RuntimeTransitionRepository<'_> {
             }
             if let Some(token) = preflight.finish_memory {
                 let (work, state) = final_memory_work
-                    .as_ref()
                     .context("memory finish omitted exact final Work view and State")?;
                 let final_work = preflight
                     .memory_budget
                     .as_mut()
                     .context("memory finish omitted original transaction budget")?
-                    .capture_final_work(tx, work, state)?;
+                    .capture_final_work(tx, &work, state)?;
                 mark_write_upgrade();
                 let memory = crate::runtime_db::dispatch_memory::finish_dispatch_memory_tx(
                     token,
