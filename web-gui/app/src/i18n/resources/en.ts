@@ -1117,6 +1117,10 @@ const en = {
         label: "SearchApi",
         description: "Google's results page as structured JSON through the SearchApi Google engine.",
       },
+      tapline: {
+        label: "Tapline",
+        description: "Brave web results through the Tapline API.",
+      },
       tavily: {
         label: "Tavily",
         description: "Search API optimized for agent and RAG workflows.",

@@ -341,6 +341,23 @@ fn searchapi_kind_serializes_as_searchapi_and_consumes_region_or_language() {
 }
 
 #[test]
+fn tapline_kind_serializes_as_tapline_and_requires_an_api_key() {
+    assert_eq!(WebProviderKind::Tapline.as_str(), "tapline");
+    assert_eq!(
+        serde_json::to_value(WebProviderKind::Tapline).unwrap(),
+        "tapline"
+    );
+    assert_eq!(
+        serde_json::from_value::<WebProviderKind>(serde_json::json!("tapline")).unwrap(),
+        WebProviderKind::Tapline
+    );
+    let capabilities = WebProviderKind::Tapline.capabilities();
+    assert_eq!(capabilities.auth, WebProviderAuthClass::ApiKey);
+    assert!(!capabilities.supports_region_or_language);
+    assert_eq!(capabilities.status, WebProviderSupportStatus::Supported);
+}
+
+#[test]
 fn provider_capabilities_mark_reserved_kinds() {
     assert_eq!(
         WebProviderKind::OpenAiNative.capabilities().status,

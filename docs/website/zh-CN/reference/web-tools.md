@@ -156,6 +156,10 @@ Holon 使用基于提供商的搜索模型，有多种提供商可选。未配�
   无需创建搜索引擎 ID。需要把 API key 存为凭据 profile。配置方式：
   `holon config set web.providers.searchapi.kind searchapi` 和
   `holon config set web.providers.searchapi.credential_profile <profile>`。
+- **Tapline**：通过 Tapline API 获取 Brave 网页结果。需要把 API key 存为凭据
+  profile。配置方式：
+  `holon config set web.providers.tapline.kind tapline` 和
+  `holon config set web.providers.tapline.credential_profile <profile>`。
 - **Keenable**：面向 Agent 的独立网页索引。公共端点无需 API key，配置密钥后改用
   认证端点，且属于默认免 key 回退链。配置方式：`holon config set web.providers.keenable.kind keenable`；
   需要密钥时再加

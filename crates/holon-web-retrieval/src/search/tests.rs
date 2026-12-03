@@ -1404,6 +1404,28 @@ fn empty_searchapi_results_json() -> serde_json::Value {
     })
 }
 
+fn tapline_results_json() -> serde_json::Value {
+    serde_json::json!({
+        "query": { "original": "test" },
+        "results": [
+            {
+                "title": "Tapline",
+                "url": "https://tapline.sh/",
+                "description": "Structured data from public websites",
+                "published_at": "2026-11-30T10:00:00Z"
+            },
+            {
+                "title": "Tapline Docs",
+                "url": "https://tapline.sh/docs",
+                "description": null,
+                "published_at": null
+            },
+            { "title": "No url", "description": "skipped" }
+        ],
+        "pagination": { "next_cursor": "abc" }
+    })
+}
+
 fn exa_results_json() -> serde_json::Value {
     serde_json::json!({
         "results": [
@@ -2921,6 +2943,159 @@ async fn searchapi_search_missing_api_key_is_error() {
 }
 
 #[tokio::test]
+async fn tapline_search_integration_success() {
+    let router = axum::Router::new().route(
+        "/v1/brave-search/search",
+        axum::routing::get(
+            |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+                assert_eq!(headers["x-api-key"], "test-key-123");
+                assert_eq!(headers["user-agent"], "holon-web-search");
+                let query = uri.query().unwrap_or_default();
+                assert_eq!(query, "query=rust+web", "query: {query}");
+                axum::Json(tapline_results_json())
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let base_url = format!("http://{addr}/");
+
+    let provider = test_provider(WebProviderKind::Tapline, &base_url);
+    let results = tapline_search(
+        "rust web",
+        5,
+        "tapline_test",
+        &provider,
+        &test_fetch_config(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 2, "the entry without a url is skipped");
+    assert_eq!(results[0].title, "Tapline");
+    assert_eq!(results[0].url, "https://tapline.sh/");
+    assert_eq!(
+        results[0].snippet.as_deref(),
+        Some("Structured data from public websites")
+    );
+    assert_eq!(
+        results[0].published_at.as_deref(),
+        Some("2026-11-30T10:00:00Z")
+    );
+    assert_eq!(results[0].source, "tapline_test");
+    assert_eq!(results[0].rank, Some(1));
+    assert_eq!(results[1].snippet, None);
+
+    let results = tapline_search(
+        "rust web",
+        1,
+        "tapline_test",
+        &provider,
+        &test_fetch_config(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 1, "max_results caps the page");
+}
+
+#[tokio::test]
+async fn tapline_search_empty_results_is_error() {
+    let router = axum::Router::new().route(
+        "/v1/brave-search/search",
+        axum::routing::get(|| async { axum::Json(serde_json::json!({ "results": [] })) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let base_url = format!("http://{}", addr);
+
+    let provider = test_provider(WebProviderKind::Tapline, &base_url);
+    let err = tapline_search("test", 5, "tapline_test", &provider, &test_fetch_config())
+        .await
+        .unwrap_err();
+    let tool_error = crate::test_tool_error(&err);
+    assert_eq!(tool_error.kind, "parse_failed");
+}
+
+#[tokio::test]
+async fn tapline_search_http_401_is_error() {
+    let router = axum::Router::new().route(
+        "/v1/brave-search/search",
+        axum::routing::get(|| async {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({ "detail": "Invalid API key" })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let base_url = format!("http://{}", addr);
+
+    let provider = test_provider(WebProviderKind::Tapline, &base_url);
+    let err = tapline_search("test", 5, "tapline_test", &provider, &test_fetch_config())
+        .await
+        .unwrap_err();
+    let tool_error = crate::test_tool_error(&err);
+    assert_eq!(tool_error.kind, "provider_unavailable");
+    assert!(
+        format!("{err}").contains("HTTP 401"),
+        "expected HTTP 401 error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn tapline_search_http_429_is_error() {
+    let router = axum::Router::new().route(
+        "/v1/brave-search/search",
+        axum::routing::get(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let base_url = format!("http://{}", addr);
+
+    let provider = test_provider(WebProviderKind::Tapline, &base_url);
+    let err = tapline_search("test", 5, "tapline_test", &provider, &test_fetch_config())
+        .await
+        .unwrap_err();
+    let tool_error = crate::test_tool_error(&err);
+    assert_eq!(tool_error.kind, "rate_limited");
+}
+
+#[tokio::test]
+async fn tapline_search_missing_api_key_is_error() {
+    let provider = WebProviderConfig {
+        kind: WebProviderKind::Tapline,
+        base_url: Some("http://localhost:1".to_string()),
+        engine_id: None,
+        api_key: String::new(),
+        model_route: None,
+        command: None,
+        output: None,
+        limits: Default::default(),
+    };
+    let err = tapline_search("test", 5, "tapline_test", &provider, &test_fetch_config())
+        .await
+        .unwrap_err();
+    let tool_error = crate::test_tool_error(&err);
+    assert_eq!(tool_error.kind, "provider_unavailable");
+    assert!(
+        format!("{err}").contains("API key"),
+        "expected API key error, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn exa_search_integration_success() {
     let router = axum::Router::new().route(
         "/search",
@@ -3726,6 +3901,62 @@ async fn searchapi_search_live_integration() {
     assert!(
         !results.is_empty(),
         "SearchApi live search should return at least 1 result"
+    );
+    assert!(
+        !results[0].title.is_empty(),
+        "first result should have a title"
+    );
+    assert!(
+        results[0].url.starts_with("http"),
+        "first result should have a URL"
+    );
+}
+
+/// Real Tapline integration test.
+/// Set TAPLINE_API_KEY env var to run: TAPLINE_API_KEY=... cargo test tapline_search_live -- --ignored
+#[tokio::test]
+#[ignore = "requires TAPLINE_API_KEY env var and network access"]
+async fn tapline_search_live_integration() {
+    let api_key = std::env::var("TAPLINE_API_KEY").ok();
+    if api_key.is_none() {
+        eprintln!("SKIP: TAPLINE_API_KEY not set");
+        return;
+    }
+    let api_key = api_key.unwrap();
+    assert!(!api_key.is_empty(), "TAPLINE_API_KEY is empty");
+
+    let provider = WebProviderConfig {
+        kind: WebProviderKind::Tapline,
+        base_url: None, // use default https://api.tapline.sh
+        engine_id: None,
+        api_key,
+        model_route: None,
+        command: None,
+        output: None,
+        limits: Default::default(),
+    };
+    let fetch_config = test_fetch_config();
+
+    let results = tapline_search(
+        "Rust programming language",
+        3,
+        "tapline_live",
+        &provider,
+        &fetch_config,
+    )
+    .await
+    .expect("Tapline live search should succeed");
+
+    eprintln!("Tapline live search returned {} results", results.len());
+    for (i, r) in results.iter().enumerate() {
+        eprintln!(
+            "  [{i}] title={} url={} snippet={:?}",
+            r.title, r.url, r.snippet
+        );
+    }
+    assert!(
+        !results.is_empty(),
+        "Tapline live search should return at least 1 result"
     );
     assert!(
         !results[0].title.is_empty(),

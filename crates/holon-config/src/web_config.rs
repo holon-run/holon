@@ -907,6 +907,7 @@ pub enum WebProviderKind {
     Exa,
     #[serde(rename = "searchapi")]
     SearchApi,
+    Tapline,
     Perplexity,
     Firecrawl,
     OpenAiNative,
@@ -920,7 +921,7 @@ impl WebProviderKind {
     ///
     /// Missing entries are not caught at compile time, so keep this in sync
     /// when adding or removing enum variants.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::DuckDuckGo,
         Self::Searxng,
         Self::Brave,
@@ -934,6 +935,7 @@ impl WebProviderKind {
         Self::Keenable,
         Self::Exa,
         Self::SearchApi,
+        Self::Tapline,
         Self::Perplexity,
         Self::Firecrawl,
         Self::OpenAiNative,
@@ -966,6 +968,7 @@ impl WebProviderKind {
             WebProviderKind::Keenable => "keenable",
             WebProviderKind::Exa => "exa",
             WebProviderKind::SearchApi => "searchapi",
+            WebProviderKind::Tapline => "tapline",
             WebProviderKind::Perplexity => "perplexity",
             WebProviderKind::Firecrawl => "firecrawl",
             WebProviderKind::OpenAiNative => "open_ai_native",
@@ -1145,6 +1148,18 @@ impl WebProviderKind {
                 supports_full_content: false,
                 supports_native_citations: false,
                 default_priority: 78,
+                status: WebProviderSupportStatus::Supported,
+            },
+            WebProviderKind::Tapline => WebProviderCapabilityMetadata {
+                auth: WebProviderAuthClass::ApiKey,
+                cost_class: WebProviderCostClass::Paid,
+                quality_hint: WebProviderQualityHint::Keyword,
+                supports_domain_filter: false,
+                supports_freshness: false,
+                supports_region_or_language: false,
+                supports_full_content: false,
+                supports_native_citations: false,
+                default_priority: 77,
                 status: WebProviderSupportStatus::Supported,
             },
             WebProviderKind::Perplexity => WebProviderCapabilityMetadata {
