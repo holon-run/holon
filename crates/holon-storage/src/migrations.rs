@@ -4718,6 +4718,11 @@ CREATE INDEX IF NOT EXISTS idx_usage_attempts_model_day ON usage_attempts(model_
         name: "canonical_work_ownership",
         sql: schema::CANONICAL_WORK_OWNERSHIP_SCHEMA,
     },
+    Migration {
+        version: 126,
+        name: "canonical_input_current_read",
+        sql: schema::CANONICAL_INPUT_CURRENT_READ_SCHEMA,
+    },
 ];
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {

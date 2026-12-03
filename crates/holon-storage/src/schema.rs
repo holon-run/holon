@@ -153,6 +153,8 @@ pub const WORK_DOMAIN_SCHEMA: &str = include_str!("schema/work_snapshot.sql");
 
 pub const CANONICAL_WORK_OWNERSHIP_SCHEMA: &str =
     include_str!("schema/canonical_work_ownership.sql");
+pub const CANONICAL_INPUT_CURRENT_READ_SCHEMA: &str =
+    include_str!("schema/canonical_input_current_read.sql");
 
 pub const DISPATCH_MEMORY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS dispatch_memory_checkpoints (

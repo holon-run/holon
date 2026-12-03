@@ -22,24 +22,14 @@ pub(in crate::runtime_db) fn original_material_limits(
 }
 
 pub(super) fn installed(tx: &Transaction<'_>) -> Result<bool> {
-    let (cursors, members, migrations): (bool, bool, bool) = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_query_birth_cursors'),EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_query_birth_members'),EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    if cursors && members {
-        return Ok(true);
-    }
-    let required = migrations
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version>=?1)",
-            [VERSION],
-            |row| row.get::<_, bool>(0),
-        )?;
-    ensure!(
-        !required && !cursors && !members,
-        "installed Input birth source is incomplete"
-    );
-    Ok(false)
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pragma_table_info('messages')
+              WHERE name='input_evidence_birth_seq'
+         )",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn original_absent(tx: &Transaction<'_>, family: Family, id: &str) -> Result<bool> {
@@ -50,7 +40,7 @@ fn original_absent(tx: &Transaction<'_>, family: Family, id: &str) -> Result<boo
         format!("{column}=?2")
     };
     let known: bool = tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {address}) OR EXISTS(SELECT 1 FROM input_evidence_current WHERE family=?1 AND record_id=?2) OR EXISTS(SELECT 1 FROM input_evidence_eligibility WHERE family=?1 AND record_id=?2) OR EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current WHERE family=?1 AND record_id=?2) OR EXISTS(SELECT 1 FROM input_query_birth_members WHERE family=?1 AND record_id=?2)"),
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {address}) OR EXISTS(SELECT 1 FROM input_evidence_prune_tombstones WHERE family=?1 AND record_id=?2)"),
         params![family.as_str(), id], |row| row.get(0),
     )?;
     Ok(!known)
@@ -265,7 +255,6 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         // pre-admitted slots become the ACK; no second map/locator is built.
         self.with_input_phase(tx, ledger, memory.as_deref_mut(), |_| Ok(()))?;
         let original_cursor = cursor_tx(tx, &self.scope)?;
-        let mut cursor_exists = original_cursor.is_some();
         ensure!(
             original_cursor.unwrap_or(0) == self.base_cursor,
             "Input birth cursor changed within original transaction"
@@ -276,10 +265,24 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
                 locator.scope == self.scope,
                 "Input birth actual ACK crossed scope"
             );
+            let (table, id_column) = super::table(locator.key.family);
             let exact: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4 AND revision=?5 AND content_digest=?6 AND availability='present' AND qualification='committed_writer')",
-                params![self.scope.agent_id, self.scope.identity_incarnation,
-                    locator.key.family.as_str(), locator.key.id, locator.revision, locator.content_digest],
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM {table}
+                         WHERE agent_id=?1 AND {id_column}=?2
+                           AND input_evidence_identity_incarnation=?3
+                           AND input_evidence_revision=?4
+                           AND input_evidence_content_digest=?5
+                    )"
+                ),
+                params![
+                    self.scope.agent_id,
+                    locator.key.id,
+                    self.scope.identity_incarnation,
+                    locator.revision,
+                    locator.content_digest
+                ],
                 |row| row.get(0),
             )?;
             ensure!(
@@ -289,32 +292,38 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
                 locator.revision
             );
             let existing: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4)",
-                params![self.scope.agent_id, self.scope.identity_incarnation, locator.key.family.as_str(), locator.key.id],
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM {table}
+                         WHERE agent_id=?1 AND {id_column}=?2
+                           AND input_evidence_identity_incarnation=?3
+                           AND input_evidence_birth_seq IS NOT NULL
+                    )"
+                ),
+                params![
+                    self.scope.agent_id,
+                    locator.key.id,
+                    self.scope.identity_incarnation
+                ],
                 |row| row.get(0),
             )?;
             if existing {
                 continue;
             }
-            if !cursor_exists {
-                // The first member needs its foreign-key parent even at sequence zero.
-                tx.execute(
-                    "INSERT INTO input_query_birth_cursors(agent_id,identity_incarnation,high_water) VALUES(?1,?2,0)",
-                    params![self.scope.agent_id, self.scope.identity_incarnation],
-                )?;
-                cursor_exists = true;
-            }
             let seq: u64 = if self.first.contains_key(&locator.key) {
-                tx.query_row(
-                    "UPDATE input_query_birth_cursors SET high_water=high_water+1 WHERE agent_id=?1 AND identity_incarnation=?2 AND high_water<9223372036854775807 RETURNING high_water",
-                    params![self.scope.agent_id, self.scope.identity_incarnation], |row| row.get(0),
-                )?
+                cursor_tx(tx, &self.scope)?
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .context("Input birth cursor overflow")?
             } else {
                 0
             };
             tx.execute(
-                "INSERT INTO input_query_birth_members(agent_id,identity_incarnation,family,record_id,birth_seq) VALUES(?1,?2,?3,?4,?5)",
-                params![self.scope.agent_id, self.scope.identity_incarnation, locator.key.family.as_str(), locator.key.id, seq],
+                &format!(
+                    "UPDATE {table} SET input_evidence_birth_seq=?1
+                      WHERE agent_id=?2 AND {id_column}=?3"
+                ),
+                params![seq, self.scope.agent_id, locator.key.id],
             )?;
             if seq > 0 {
                 *self
@@ -523,10 +532,36 @@ fn address_bytes(scope: &InputEvidenceScope, id: &str) -> Result<usize> {
 }
 
 fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<u64>> {
-    Ok(tx.query_row(
-        "SELECT high_water FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
-    ).optional()?)
+    Ok(tx
+        .query_row(
+            "SELECT MAX(birth_seq) FROM (
+             SELECT input_evidence_birth_seq AS birth_seq FROM messages
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM turn_records
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM tool_executions
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM briefs
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM transcript_entries
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_attempts
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_outcomes
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_work_items
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+         )",
+            params![scope.agent_id, scope.identity_incarnation],
+        |row| row.get::<_, Option<u64>>(0),
+    )?)
 }
 
 pub(in crate::runtime_db) fn visit_execution_commands(

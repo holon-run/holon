@@ -559,7 +559,7 @@ fn charge_input_key(
     key: &Key,
 ) -> Result<()> {
     let scope = authorization.scope();
-    let (table, id) = table(key.family);
+    let (current_table, id) = table(key.family);
     let projection = match key.family {
         Family::Message => "COALESCE(length(CAST(content_hash AS BLOB)),0)+COALESCE(length(CAST(message_id AS BLOB)),0)+length(CAST(created_at AS BLOB))+COALESCE((SELECT length(CAST(a.turn_id AS BLOB))+length(CAST(a.agent_id AS BLOB)) FROM conversation_input_assignments a WHERE a.agent_id=?1 AND a.message_id=?2),0)",
         Family::Turn => "length(CAST(created_at AS BLOB))+COALESCE(length(CAST(owner_kind AS BLOB)),0)+COALESCE(length(CAST(owner_id AS BLOB)),0)",
@@ -570,8 +570,22 @@ fn charge_input_key(
         Family::Outcome => "length(CAST(attempt_id AS BLOB))",
         Family::WorkExecution => "length(CAST(lifecycle_state AS BLOB))",
     };
-    let current: usize = tx.query_row(&format!("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST({id} AS BLOB))+{projection} FROM {table} WHERE agent_id=?1 AND {id}=?2),0)"),params![scope.agent_id,key.id],|row|row.get(0))?;
-    let alias: usize = tx.query_row("SELECT COALESCE((SELECT length(CAST(fingerprint_json AS BLOB))+COALESCE(length(CAST(content_digest AS BLOB)),0)+length(CAST(availability AS BLOB))+COALESCE(length(CAST(attempt_turn_proof_json AS BLOB)),0) FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4),0)",params![scope.agent_id,scope.identity_incarnation,key.family.as_str(),key.id],|row|row.get(0))?;
+    let current: usize = tx.query_row(&format!("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST({id} AS BLOB))+{projection} FROM {current_table} WHERE agent_id=?1 AND {id}=?2),0)"),params![scope.agent_id,key.id],|row|row.get(0))?;
+    let (alias_table, alias_id) = table(key.family);
+    let alias: usize = tx.query_row(
+        &format!(
+            "SELECT COALESCE((
+                SELECT COALESCE(length(CAST(input_evidence_fingerprint_json AS BLOB)),0)
+                     +COALESCE(length(CAST(input_evidence_content_digest AS BLOB)),0)
+                     +COALESCE(length(CAST(input_evidence_attempt_turn_proof_json AS BLOB)),0)
+                  FROM {alias_table}
+                 WHERE agent_id=?1 AND {alias_id}=?2
+                   AND input_evidence_identity_incarnation=?3
+            ),0)"
+        ),
+        params![scope.agent_id, key.id, scope.identity_incarnation],
+        |row| row.get(0),
+    )?;
     authorization.charge_body(
         current
             .checked_add(alias)
@@ -585,26 +599,43 @@ fn frozen_versions(
     authorization: &mut TaskInputReadAuthorization<'_, '_, '_>,
     key: &Key,
 ) -> Result<Vec<Fingerprint>> {
-    if authorization.seed().is_some() {
-        let bytes: usize = tx.query_row("SELECT COALESCE((SELECT COALESCE(length(CAST(origin_kind AS BLOB)),0)+COALESCE(length(CAST(origin_attempt_id AS BLOB)),0)+COALESCE(length(CAST(command_kind AS BLOB)),0)+COALESCE(length(CAST(command_identity AS BLOB)),0)+COALESCE(length(CAST(command_hash AS BLOB)),0)+COALESCE(length(CAST(maintenance_proof_json AS BLOB)),0) FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3),0)+COALESCE((SELECT length(CAST(agent_id AS BLOB))+length(CAST(boundary_id AS BLOB))+length(CAST(source_kind AS BLOB)) FROM episode_continuity_seeds WHERE seed_id=?1),0)+COALESCE((SELECT SUM(length(CAST(c.payload_hash AS BLOB))) FROM execution_protocol_command_results c JOIN episode_continuity_seeds s ON s.agent_id=c.agent_id JOIN input_evidence_seed_recovery_current r ON r.seed_id=s.seed_id AND r.command_kind=c.command_kind AND r.command_identity=c.command_identity WHERE s.seed_id=?1 AND r.family=?2 AND r.record_id=?3),0)",params![authorization.seed(),key.family.as_str(),key.id],|row|row.get(0))?;
-        authorization.charge_body(bytes)?;
-        let nodes: usize = tx.query_row("SELECT COALESCE((SELECT COUNT(*) FROM input_evidence_seed_recovery_current r,json_tree(r.maintenance_proof_json) WHERE r.seed_id=?1 AND r.family=?2 AND r.record_id=?3),0)",params![authorization.seed(),key.family.as_str(),key.id],|row|row.get(0))?;
-        authorization.charge(0, nodes)?;
-        legacy_recovery::validate_seed_overlay_on(tx, authorization.seed().unwrap(), key)?;
+    let scope = authorization.scope();
+    let (canonical_table, canonical_id) = table(key.family);
+    let canonical: Option<String> = tx
+        .query_row(
+            &format!(
+                "SELECT input_evidence_fingerprint_json FROM {canonical_table}
+                  WHERE agent_id=?1 AND {canonical_id}=?2
+                    AND input_evidence_identity_incarnation=?3"
+            ),
+            params![scope.agent_id, key.id, scope.identity_incarnation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut versions = Vec::new();
+    if let Some(json) = canonical {
+        versions.push(serde_json::from_str::<Fingerprint>(&json)?);
     }
-    let sql = "SELECT fingerprint_json FROM input_evidence_seed_membership WHERE seed_id=?1 AND family=?2 AND record_id=?3 UNION ALL SELECT fingerprint_json FROM task_query_fixed_input_members WHERE inventory_id=?4 AND family=?2 AND record_id=?3 AND NOT EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3) UNION ALL SELECT fingerprint_json FROM task_query_fixed_messages WHERE inventory_id=?4 AND ?2='message' AND evidence_id=?3 AND NOT EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3)";
-    let (count, bytes): (usize, usize) = tx.query_row(
-        &format!(
-            "SELECT COUNT(*),COALESCE(SUM(length(CAST(fingerprint_json AS BLOB))),0) FROM ({sql})"
-        ),
-        params![
-            authorization.seed(),
-            key.family.as_str(),
-            key.id,
-            authorization.fixed_inventory()
-        ],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+    let fixed_sql = "SELECT fingerprint_json FROM task_query_fixed_input_members
+                      WHERE inventory_id=?1 AND family=?2 AND record_id=?3
+                     UNION ALL
+                     SELECT fingerprint_json FROM task_query_fixed_messages
+                      WHERE inventory_id=?1 AND ?2='message' AND evidence_id=?3";
+    let mut fixed = tx.prepare(fixed_sql)?;
+    let rows = fixed.query_map(
+        params![authorization.fixed_inventory(), key.family.as_str(), key.id],
+        |row| row.get::<_, String>(0),
     )?;
+    for row in rows {
+        versions.push(serde_json::from_str(&row?)?);
+    }
+    let count = versions.len();
+    let bytes: usize = versions
+        .iter()
+        .map(|fingerprint| Ok(serde_json::to_vec(fingerprint)?.len()))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .sum();
     authorization.charge_body(
         bytes
             .checked_add(
@@ -627,18 +658,7 @@ fn frozen_versions(
             key.id
         ))
     );
-    let mut query = tx.prepare(sql)?;
-    let rows = query.query_map(
-        params![
-            authorization.seed(),
-            key.family.as_str(),
-            key.id,
-            authorization.fixed_inventory()
-        ],
-        |row| row.get::<_, String>(0),
-    )?;
-    rows.map(|raw| serde_json::from_str(&raw?).map_err(Into::into))
-        .collect()
+    Ok(versions)
 }
 fn output_turn_transcripts(
     tx: &Transaction<'_>,
@@ -647,7 +667,13 @@ fn output_turn_transcripts(
     _limit: usize,
 ) -> Result<BTreeSet<Key>> {
     let scope = authorization.scope();
-    let sql = "SELECT r.record_id FROM task_output_current_input_relations r JOIN input_evidence_current a ON a.agent_id=r.agent_id AND a.identity_incarnation=r.identity_incarnation AND a.family=r.family AND a.record_id=r.record_id AND a.revision=r.revision WHERE r.agent_id=?1 AND r.identity_incarnation=?2 AND r.family='transcript' AND r.related_turn_id=?3 UNION SELECT f.record_id FROM task_query_fixed_input_members f WHERE f.inventory_id=?4 AND f.family='transcript' AND f.related_turn_id=?3 AND NOT EXISTS(SELECT 1 FROM input_evidence_current a WHERE a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family='transcript' AND a.record_id=f.record_id)";
+    let sql = "SELECT r.record_id FROM task_output_current_input_relations r
+                WHERE r.agent_id=?1 AND r.identity_incarnation=?2
+                  AND r.family='transcript' AND r.related_turn_id=?3
+               UNION
+               SELECT f.record_id FROM task_query_fixed_input_members f
+                WHERE f.inventory_id=?4 AND f.family='transcript'
+                  AND f.related_turn_id=?3";
     let (count, bytes): (usize, usize) = tx.query_row(
         &format!(
             "SELECT COUNT(*),COALESCE(SUM(length(CAST(record_id AS BLOB))+128),0) FROM ({sql})"
@@ -688,7 +714,29 @@ fn accepted_key_exists(
     key: &Key,
 ) -> Result<bool> {
     let scope = authorization.scope();
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4 UNION ALL SELECT 1 FROM input_evidence_seed_membership WHERE seed_id=?5 AND family=?3 AND record_id=?4 UNION ALL SELECT 1 FROM task_query_fixed_input_members WHERE inventory_id=?6 AND family=?3 AND record_id=?4)",params![scope.agent_id,scope.identity_incarnation,key.family.as_str(),key.id,authorization.seed(),authorization.fixed_inventory()],|row|row.get(0)).map_err(Into::into)
+    let (canonical_table, canonical_id) = table(key.family);
+    tx.query_row(
+        &format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM {canonical_table}
+                  WHERE agent_id=?1 AND {canonical_id}=?2
+                    AND input_evidence_identity_incarnation=?3
+                    AND input_evidence_revision IS NOT NULL
+             ) OR EXISTS(
+                 SELECT 1 FROM task_query_fixed_input_members
+                  WHERE inventory_id=?4 AND family=?5 AND record_id=?2
+             )"
+        ),
+        params![
+            scope.agent_id,
+            key.id,
+            scope.identity_incarnation,
+            authorization.fixed_inventory(),
+            key.family.as_str()
+        ],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 /// Denial-only cache observation, minted by the original actual prune actor.

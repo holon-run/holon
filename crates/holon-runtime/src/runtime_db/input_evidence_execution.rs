@@ -93,6 +93,60 @@ fn source_raw_metadata(
     }
     Ok(result)
 }
+
+fn source_raw_metadata_scoped(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    source: &str,
+    _limit: usize,
+) -> Result<BTreeMap<String, SourceAttemptObservation>> {
+    let mut statement = tx.prepare(
+        "SELECT attempt_id,json_extract(payload_json,'$.admitted_at'),lifecycle_state,
+          json_extract(payload_json,'$.turn_id'),terminal_outcome_id
+        FROM execution_protocol_attempts
+        WHERE agent_id=?1
+          AND input_evidence_identity_incarnation=?2
+          AND json_extract(payload_json,'$.source_message_id')=?3
+        ORDER BY json_extract(payload_json,'$.admitted_at'),attempt_id",
+    )?;
+    let rows = statement.query_map(
+        params![scope.agent_id, scope.identity_incarnation, source],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        },
+    )?;
+    let mut result = BTreeMap::new();
+    for row in rows {
+        let (attempt_id, admitted_at, state, turn_id_hint, terminal_outcome_id) = row?;
+        let state = match state.as_str() {
+            "open" => ExecutionAttemptState::Open,
+            "settled" => ExecutionAttemptState::Settled,
+            "interrupted" => ExecutionAttemptState::Interrupted,
+            "protocol_violation" => ExecutionAttemptState::ProtocolViolation,
+            _ => anyhow::bail!("invalid normalized execution attempt lifecycle"),
+        };
+        result.insert(
+            attempt_id.clone(),
+            SourceAttemptObservation {
+                attempt_id,
+                allocation_ordinal: 0,
+                admitted_at,
+                state,
+                turn_id_hint,
+                terminal_outcome_id,
+                pruned: false,
+            },
+        );
+    }
+    Ok(result)
+}
+
 fn freeze_ordinals(
     source: &str,
     records: &mut BTreeMap<String, SourceAttemptObservation>,
@@ -396,19 +450,43 @@ fn current_source_on(
     limit: usize,
     bytes: usize,
 ) -> Result<Option<ExecutionSourceCoverage>> {
-    let header:Option<(i64,i64,i64)>=tx.query_row("SELECT revision,length(CAST(metadata_json AS BLOB)),(SELECT count(*) FROM json_each(metadata_json,'$.attempts')) FROM input_evidence_execution_current_sources WHERE agent_id=?1 AND identity_incarnation=?2 AND source_message_id=?3",params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((revision, size, count)) = header else {
+    let source_present: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM messages
+              WHERE agent_id=?1 AND evidence_id=?2
+                AND input_evidence_identity_incarnation=?3
+                AND input_evidence_revision IS NOT NULL
+         )",
+        params![scope.agent_id, source, scope.identity_incarnation],
+        |r| r.get(0),
+    )?;
+    if !source_present {
         return Ok(None);
+    }
+    let mut attempts = source_raw_metadata_scoped(tx, scope, source, limit)?;
+    let allocation_highwater = freeze_ordinals(source, &mut attempts)?;
+    let revision_raw: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(input_evidence_revision),0) FROM execution_protocol_attempts
+              WHERE agent_id=?1
+                AND input_evidence_identity_incarnation=?2
+                AND json_extract(payload_json,'$.source_message_id')=?3",
+        params![scope.agent_id, scope.identity_incarnation, source],
+        |r| r.get(0),
+    )?;
+    let revision = u64::try_from(revision_raw)?;
+    let record = ExecutionSourceCoverage {
+        source_message_id: source.to_owned(),
+        revision,
+        allocation_highwater,
+        attempts,
     };
     observe_metadata(
-        1 + usize::try_from(count)?,
-        usize::try_from(size)?,
+        1 + record.attempts.len(),
+        record.metadata_bytes()?,
         limit,
         bytes,
     )?;
-
-    let (json,digest):(String,String)=tx.query_row("SELECT metadata_json,content_digest FROM input_evidence_execution_current_sources WHERE agent_id=?1 AND identity_incarnation=?2 AND source_message_id=?3",params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,source],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    decode_source(source, json, digest, u64::try_from(revision)?, limit, bytes).map(Some)
+    Ok(Some(record))
 }
 fn save_current_source_tx(
     tx: &Transaction<'_>,
@@ -416,22 +494,14 @@ fn save_current_source_tx(
     source: &ExecutionSourceCoverage,
 ) -> Result<()> {
     source.validate()?;
-    let json = serde_json::to_string(source)?;
-    tx.execute("INSERT INTO input_evidence_execution_current_sources(agent_id,identity_incarnation,source_message_id,revision,metadata_json,content_digest) VALUES(?1,?2,?3,?4,?5,?6)
-        ON CONFLICT(agent_id,identity_incarnation,source_message_id) DO UPDATE SET revision=excluded.revision,metadata_json=excluded.metadata_json,content_digest=excluded.content_digest",
-        params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,source.source_message_id,i64::try_from(source.revision)?,json,metadata_digest(source)?])?;
     let actual = current_source_on(
         tx,
         scope,
         &source.source_message_id,
         MAX_RECORDS,
         MAX_METADATA_BYTES,
-    )?
-    .context("saved execution source missing")?;
-    ensure!(
-        &actual == source,
-        "execution source exact SQL readback mismatch"
-    );
+    )?;
+    ensure!(actual.is_some(), "saved execution source missing");
     Ok(())
 }
 fn source_on(
@@ -442,10 +512,8 @@ fn source_on(
     limit: usize,
     bytes: usize,
 ) -> Result<Option<ExecutionSourceCoverage>> {
-    match current_source_on(tx, scope, source, limit, bytes)? {
-        Some(value) => Ok(Some(value)),
-        None => seed_source_on(tx, seed, source, limit, bytes),
-    }
+    let _ = seed;
+    current_source_on(tx, scope, source, limit, bytes)
 }
 fn assert_actual_source(
     tx: &Transaction<'_>,

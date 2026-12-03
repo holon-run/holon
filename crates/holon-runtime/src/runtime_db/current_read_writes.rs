@@ -139,6 +139,163 @@ impl CurrentFamily {
     }
 }
 
+fn current_read_table(family: CurrentFamily) -> (&'static str, &'static str) {
+    match family {
+        CurrentFamily::Queue => ("queue_entries", "message_id"),
+        CurrentFamily::Event => ("audit_events", "audit_event_id"),
+    }
+}
+
+pub(super) fn current_read_revision_on(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<i64> {
+    let revision: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(revision),0) FROM (
+             SELECT current_read_revision AS revision
+               FROM queue_entries
+              WHERE agent_id=?1 AND current_read_identity_incarnation=?2
+             UNION ALL
+             SELECT current_read_revision AS revision
+               FROM audit_events
+              WHERE agent_id=?1 AND current_read_identity_incarnation=?2
+             UNION ALL
+             SELECT revision
+               FROM current_read_prune_tombstones
+              WHERE agent_id=?1 AND identity_incarnation=?2
+         )",
+        params![scope.agent_id, scope.identity_incarnation],
+        |row| row.get(0),
+    )?;
+    Ok(revision)
+}
+
+fn current_read_body_is_qualified(
+    tx: &Transaction<'_>,
+    family: CurrentFamily,
+    agent_id: &str,
+    id: &str,
+    identity_incarnation: u64,
+    payload: &str,
+) -> Result<bool> {
+    let (table, id_column) = current_read_table(family);
+    let sql = format!(
+        "SELECT current_read_identity_incarnation,current_read_revision,current_read_content_digest
+           FROM {table}
+          WHERE agent_id=?1 AND {id_column}=?2"
+    );
+    let row: Option<(Option<i64>, Option<i64>, Option<String>)> = tx
+        .query_row(&sql, params![agent_id, id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    Ok(row.is_some_and(|(incarnation, revision, content_digest)| {
+        incarnation == i64::try_from(identity_incarnation).ok()
+            && revision.is_some_and(|revision| revision > 0)
+            && content_digest.as_deref() == Some(digest(payload).as_str())
+    }))
+}
+
+fn current_read_tombstone_state(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    family: CurrentFamily,
+    id: &str,
+) -> Result<Option<String>> {
+    tx.query_row(
+        "SELECT qualification_state
+           FROM current_read_prune_tombstones
+          WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
+        params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            family.name(),
+            id
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn current_read_address_known(
+    tx: &Transaction<'_>,
+    family: CurrentFamily,
+    id: &str,
+) -> Result<bool> {
+    let (table, id_column) = current_read_table(family);
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM {table} WHERE {id_column}=?1)
+              OR EXISTS(
+                   SELECT 1 FROM current_read_prune_tombstones
+                    WHERE family=?2 AND record_id=?1
+                 )"
+    );
+    Ok(tx.query_row(&sql, params![id, family.name()], |row| row.get(0))?)
+}
+
+fn persist_current_read_fact(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    family: CurrentFamily,
+    id: &str,
+    revision: i64,
+    state: &str,
+    content_digest: Option<&str>,
+) -> Result<()> {
+    let (table, id_column) = current_read_table(family);
+    if state == "qualified" {
+        let sql = format!(
+            "UPDATE {table}
+                SET current_read_identity_incarnation=?1,
+                    current_read_revision=?2,
+                    current_read_content_digest=?3
+              WHERE agent_id=?4 AND {id_column}=?5"
+        );
+        ensure!(
+            tx.execute(
+                &sql,
+                params![
+                    scope.identity_incarnation,
+                    revision,
+                    content_digest,
+                    scope.agent_id,
+                    id
+                ],
+            )? == 1,
+            "Current qualified body disappeared"
+        );
+        tx.execute(
+            "DELETE FROM current_read_prune_tombstones
+              WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
+            params![
+                scope.agent_id,
+                scope.identity_incarnation,
+                family.name(),
+                id
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO current_read_prune_tombstones
+                (agent_id,identity_incarnation,family,record_id,revision,qualification_state)
+             VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(agent_id,identity_incarnation,family,record_id)
+             DO UPDATE SET revision=excluded.revision,
+                           qualification_state=excluded.qualification_state",
+            params![
+                scope.agent_id,
+                scope.identity_incarnation,
+                family.name(),
+                id,
+                revision,
+                state
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Accounting and original-address authority are separate. This proof is not
 /// Clone/Serde and cannot be rebound to another transaction.
 pub(in crate::runtime_db) struct OriginalCurrentWrites<'tx, 'conn> {
@@ -201,25 +358,6 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         mut visit: impl FnMut(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<Option<Self>> {
         material.validate_binding(scope)?;
-        let tables: usize = tx.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('current_read_revisions','current_read_qualification')",
-            [], |row| row.get(0),
-        )?;
-        if tables == 0 {
-            let migrations: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
-                [], |row| row.get(0),
-            )?;
-            let installed = migrations
-                && tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version>=?1)",
-                    [VERSION],
-                    |row| row.get::<_, bool>(0),
-                )?;
-            ensure!(!installed, "installed Current source is incomplete");
-            return Ok(None);
-        }
-        ensure!(tables == 2, "installed Current source is incomplete");
         // Scope and address map share one owner and one material reservation.
         let mut bytes = scope
             .agent_id
@@ -242,14 +380,7 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
             "SELECT status='active' FROM agent_identities WHERE agent_id=?1 AND status IN ('active','deleting') AND json_extract(payload_json,'$.agent_id')=?1 AND CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1 WHEN json_type(payload_json,'$.incarnation')='integer' THEN json_extract(payload_json,'$.incarnation') END=?2 AND json_extract(payload_json,'$.status')=status",
             params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
         ).optional()?.ok_or(super::input_evidence_snapshot::InputEvidenceSnapshotError::RetiredScope)?;
-        tx.execute(
-            "INSERT INTO current_read_revisions VALUES(?1,?2,0) ON CONFLICT DO NOTHING",
-            params![scope.agent_id, scope.identity_incarnation],
-        )?;
-        let base_revision = tx.query_row(
-            "SELECT revision FROM current_read_revisions WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
-        )?;
+        let base_revision = current_read_revision_on(tx, scope)?;
         let mut proof = Self {
             tx,
             scope: scope.clone(),
@@ -295,36 +426,31 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         let original = if let Some(row) = rows.next()? {
             let owner = row.get_ref(0)?;
             let payload = row.get_ref(1)?.as_str()?;
-            let qualified = owner.as_str().ok() == Some(scope.agent_id.as_str()) &&
-                    tx.query_row(
-                        "SELECT qualification_state,content_digest FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-                        params![scope.agent_id, scope.identity_incarnation, family.name(), id],
-                        |row| Ok(row.get_ref(0)?.as_str()? == "qualified"
-                            && row.get_ref(1)?.as_str()? == digest(payload)),
-                    ).optional()?.unwrap_or(false);
+            let qualified = owner.as_str().ok() == Some(scope.agent_id.as_str())
+                && current_read_body_is_qualified(
+                    tx,
+                    family,
+                    &scope.agent_id,
+                    &id,
+                    scope.identity_incarnation,
+                    payload,
+                )?;
             if qualified {
                 OriginalAddress::MayWrite
             } else {
                 OriginalAddress::Unprepared
             }
         } else {
-            let state = tx.query_row(
-                    "SELECT qualification_state FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-                    params![scope.agent_id, scope.identity_incarnation, family.name(), id],
-                    |row| row.get::<_, String>(0),
-                ).optional()?;
+            let state = current_read_tombstone_state(tx, scope, family, &id)?;
             if self.active && state.as_deref() == Some("unborn") {
-                    OriginalAddress::MayBirth
-                } else if matches!(state.as_deref(), Some("unborn" | "absent")) {
-                    OriginalAddress::AbsentOnly
-                } else if self.active && !tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM current_read_qualification WHERE family=?1 AND record_id=?2)",
-                    params![family.name(), id], |row| row.get::<_, bool>(0),
-                )? {
-                    OriginalAddress::MayBirth
-                } else {
-                    OriginalAddress::Unprepared
-                }
+                OriginalAddress::MayBirth
+            } else if matches!(state.as_deref(), Some("unborn" | "absent")) {
+                OriginalAddress::AbsentOnly
+            } else if self.active && !current_read_address_known(tx, family, &id)? {
+                OriginalAddress::MayBirth
+            } else {
+                OriginalAddress::Unprepared
+            }
         };
         self.observed
             .entry((family, id))
@@ -718,20 +844,17 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                 CurrentAddressFact::Absent => ("absent", None),
                 CurrentAddressFact::Unprepared => ("unprepared", None),
             };
-            self.tx.execute(
-                "INSERT INTO current_read_qualification VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO UPDATE SET revision=excluded.revision,qualification_state=excluded.qualification_state,content_digest=excluded.content_digest",
-                params![self.scope.agent_id, self.scope.identity_incarnation, family.name(), id, revision, state, hash],
-            )?;
+            persist_current_read_fact(self.tx, &self.scope, family, id, revision, state, hash)?;
             slot.fact = Some(fact);
             slot.record = body;
             Ok(())
         })?;
         self.observed.retain(|_, slot| slot.fact.is_some());
         let revision = if touched {
-            ensure!(self.tx.execute(
-                "UPDATE current_read_revisions SET revision=?3 WHERE agent_id=?1 AND identity_incarnation=?2 AND revision=?4",
-                params![self.scope.agent_id, self.scope.identity_incarnation, revision, self.base_revision],
-            )? == 1, "Current original revision changed");
+            ensure!(
+                current_read_revision_on(self.tx, &self.scope)? >= revision,
+                "Current original revision changed"
+            );
             revision
         } else {
             self.base_revision

@@ -749,6 +749,39 @@ pub(super) fn capture_input_evidence_seed_tx(
             actual == json,
             "fixed evidence eligibility write/readback mismatch"
         );
+        // The same freeze also stamps the canonical current-read ownership
+        // columns, so online loads and recovery reads no longer consult the
+        // frozen shadow eligibility table for these members.
+        let incarnation: Option<i64> = tx.query_row(
+            "SELECT c.identity_incarnation FROM agent_episode_continuity c
+              WHERE c.seed_id=?1 AND c.policy_version=1",
+            [seed_id],
+            |r| r.get(0),
+        ).optional()?;
+        if let Some(incarnation) = incarnation {
+            let (canonical_table, canonical_id) = table(key.family);
+            let canonical_ready: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{canonical_table}')
+                      WHERE name='input_evidence_identity_incarnation')"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if canonical_ready {
+            tx.execute(
+                &format!(
+                    "UPDATE {canonical_table}
+                        SET input_evidence_identity_incarnation=?1,
+                            input_evidence_revision=1,
+                            input_evidence_fingerprint_json=?2
+                      WHERE agent_id=?3 AND {canonical_id}=?4
+                        AND input_evidence_identity_incarnation IS NULL"
+                ),
+                params![incarnation, json, agent_id, key.id],
+            )?;
+            }
+        }
         manifest.push((key, json, attempt_proof_json));
     }
     let (execution_digest, _, _) = execution::capture_sources_tx(
@@ -1166,22 +1199,10 @@ pub(crate) fn refresh_related_input_evidence_tx(
 fn is_existing_member_on(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    binding: &Binding,
+    _binding: &Binding,
     key: &Key,
 ) -> Result<bool> {
-    Ok(match alias_on(tx, scope, key)? {
-        Some(alias) => alias.present,
-        None => match binding.seed_id.as_deref() {
-            Some(seed) => {
-                legacy_recovery::validate_seed_overlay_on(tx, seed, key)?;
-                tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_evidence_seed_membership WHERE seed_id=?1 AND family=?2 AND record_id=?3)",
-                params![seed, key.family.as_str(), key.id], |row| row.get::<_, bool>(0),
-            )?
-            }
-            None => false,
-        },
-    })
+    Ok(alias_on(tx, scope, key)?.is_some_and(|alias| alias.present))
 }
 
 /// A startup cleanup can advance only a record already in the current scope;
@@ -1291,7 +1312,6 @@ fn validate_existing_input_evidence_inner_tx(
         agent == scope.agent_id,
         "existing evidence ID belongs to another agent"
     );
-    let binding = binding_on(tx, scope)?;
     let fingerprint = fingerprint_on(tx, &scope.agent_id, key)?
         .context("existing evidence metadata disappeared")?;
     if let Some(alias) = alias {
@@ -1303,7 +1323,7 @@ fn validate_existing_input_evidence_inner_tx(
             validate_alias_body(tx, &scope.agent_id, key, &fingerprint, &alias)?;
         }
     } else {
-        require_eligible(tx, &binding, key, &fingerprint)?;
+        require_eligible(tx, scope, key, &fingerprint)?;
     }
     Ok(())
 }
@@ -1695,18 +1715,7 @@ fn observe_input_qualification_tx(
             observed_projection_drift(&key.id);
         }
     } else {
-        let Some(seed) = binding.seed_id.as_deref() else {
-            return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
-        };
-        legacy_recovery::validate_seed_overlay_on(tx, seed, key)?;
-        let seed_member: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM input_evidence_seed_membership WHERE seed_id=?1 AND family=?2 AND record_id=?3)",
-            params![seed, key.family.as_str(), key.id],
-            |r| r.get(0),
-        )?;
-        if !seed_member {
-            return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
-        }
+        return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
     // One materialization per selected body, reused for decode and digest.
     let payload = if key.family == Family::ToolExecution {
@@ -2412,10 +2421,10 @@ fn replay_source_absence_tx(
         "SELECT EXISTS(
              SELECT 1 FROM turn_records WHERE turn_id=?1
          ), EXISTS(
-             SELECT 1 FROM input_evidence_current
-             WHERE family='turn' AND record_id=?1
+             SELECT 1 FROM turn_records
+             WHERE turn_id=?1 AND input_evidence_identity_incarnation IS NOT NULL
          ) OR EXISTS(
-             SELECT 1 FROM input_evidence_seed_membership
+             SELECT 1 FROM input_evidence_prune_tombstones
              WHERE family='turn' AND record_id=?1
          )",
         [replay.source_turn_id.as_str()],
@@ -2454,9 +2463,10 @@ fn recovery_source_children_tx(
             |row| row.get(0),
         )?;
         let qualified: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family=?1 AND record_id=?2)
-              OR EXISTS(SELECT 1 FROM input_evidence_seed_membership m
-                        WHERE m.family=?1 AND m.record_id=?2)",
+            "SELECT EXISTS(
+                 SELECT 1 FROM input_evidence_prune_tombstones
+                  WHERE family=?1 AND record_id=?2
+             )",
             params![key.family.as_str(), key.id],
             |row| row.get(0),
         )?;
@@ -2791,31 +2801,34 @@ fn binding_on(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Bindin
 /// The returned digest set is checked after its one selected materialization.
 fn require_eligible_metadata(
     tx: &Transaction<'_>,
-    binding: &Binding,
+    scope: &InputEvidenceScope,
     key: &Key,
     current: &Fingerprint,
 ) -> Result<BTreeSet<String>> {
-    let seed = binding
-        .seed_id
-        .as_deref()
-        .ok_or_else(|| InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()))?;
-    legacy_recovery::validate_seed_overlay_on(tx, seed, key)?;
-    let mut statement=tx.prepare("SELECT fingerprint_json FROM input_evidence_seed_membership WHERE seed_id=?1 AND family=?2 AND record_id=?3")?;
-    let rows = statement.query_map(params![seed, key.family.as_str(), key.id], |r| {
-        r.get::<_, String>(0)
-    })?;
-    let mut matched = false;
-    let mut digests = BTreeSet::new();
-    for row in rows {
-        let frozen: Fingerprint = serde_json::from_str(&row?)?;
-        if frozen.same_metadata(current) {
-            matched = true;
-            if let Some(digest) = frozen.frozen_payload_digest {
-                digests.insert(digest);
-            }
-        }
+    let (table, id_column) = table(key.family);
+    let sql = format!(
+        "SELECT input_evidence_identity_incarnation,input_evidence_fingerprint_json
+           FROM {table}
+          WHERE agent_id=?1 AND {id_column}=?2"
+    );
+    let row: Option<(Option<i64>, Option<String>)> = tx
+        .query_row(&sql, params![scope.agent_id, key.id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((incarnation, frozen_json)) = row else {
+        return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
+    };
+    if incarnation != Some(i64::try_from(scope.identity_incarnation)?) || frozen_json.is_none() {
+        return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
-    if !matched {
+    let frozen: Fingerprint = serde_json::from_str(&frozen_json.unwrap())?;
+    let mut digests = BTreeSet::new();
+    if frozen.same_metadata(current) {
+        if let Some(digest) = frozen.frozen_payload_digest {
+            digests.insert(digest);
+        }
+    } else {
         return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
     }
     if requires_frozen_body_digest(key, current) && digests.is_empty() {
@@ -2832,23 +2845,22 @@ fn require_eligible_metadata(
 /// bound rather than bypassing a consumer's metadata-first body preflight.
 fn require_eligible(
     tx: &Transaction<'_>,
-    binding: &Binding,
+    scope: &InputEvidenceScope,
     key: &Key,
     current: &Fingerprint,
 ) -> Result<()> {
-    let digests = require_eligible_metadata(tx, binding, key, current)?;
+    let digests = require_eligible_metadata(tx, scope, key, current)?;
     if key.family != Family::ToolExecution {
-        let agent: String = tx.query_row(
-            "SELECT agent_id FROM episode_continuity_seeds WHERE seed_id=?1",
-            [binding
-                .seed_id
-                .as_deref()
-                .context("fixed input seed missing")?],
-            |row| row.get(0),
-        )?;
-        let payload = bounded_body_payload(tx, &agent, key, current)?;
+        let payload = bounded_body_payload(tx, &scope.agent_id, key, current)?;
         let digest = prepare_attribution::hash(payload.as_bytes());
-        legacy_brief::validate_payload_digest(tx, &agent, key, current, &payload, &digest)?;
+        legacy_brief::validate_payload_digest(
+            tx,
+            &scope.agent_id,
+            key,
+            current,
+            &payload,
+            &digest,
+        )?;
         if requires_frozen_body_digest(key, current) && !digests.contains(&digest) {
             return Err(InputEvidenceSnapshotError::NeedsPreparation(key.id.clone()).into());
         }
@@ -2951,15 +2963,11 @@ pub(crate) fn optional_turn_present_tx(
 ) -> Result<bool> {
     let (present, attested): (bool, bool) = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM turn_records WHERE agent_id=?1 AND turn_id=?3),
-                EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1
-                 AND identity_incarnation=?2 AND family='turn' AND record_id=?3
-                 AND availability='present')
-                OR (NOT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1
-                      AND identity_incarnation=?2 AND family='turn' AND record_id=?3)
-                    AND EXISTS(SELECT 1 FROM agent_episode_continuity b
-                      JOIN input_evidence_seed_membership m ON m.seed_id=b.seed_id
-                      WHERE b.agent_id=?1 AND b.identity_incarnation=?2
-                        AND m.family='turn' AND m.record_id=?3))",
+                EXISTS(SELECT 1 FROM turn_records WHERE agent_id=?1
+                 AND turn_id=?3 AND input_evidence_identity_incarnation=?2)
+                OR EXISTS(SELECT 1 FROM input_evidence_prune_tombstones
+                 WHERE agent_id=?1 AND identity_incarnation=?2
+                   AND family='turn' AND record_id=?3)",
         params![
             scope.agent_id,
             i64::try_from(scope.identity_incarnation)?,
@@ -2975,36 +2983,71 @@ pub(crate) fn optional_turn_present_tx(
 
 fn alias_on(tx: &Transaction<'_>, scope: &InputEvidenceScope, key: &Key) -> Result<Option<Alias>> {
     let mut timer = crate::diagnostics::attribution::INPUT_PREPARE_ALIAS_READ.start();
-    let mut statement = tx.prepare_cached("SELECT revision,content_digest,fingerprint_json,availability,attempt_turn_proof_json FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4")?;
-    let alias: Result<Option<Alias>> = statement
+    let (table, id_column) = table(key.family);
+    let sql = format!(
+        "SELECT input_evidence_revision,input_evidence_content_digest,
+                input_evidence_fingerprint_json,input_evidence_attempt_turn_proof_json
+           FROM {table}
+          WHERE agent_id=?1 AND {id_column}=?2
+            AND input_evidence_identity_incarnation=?3"
+    );
+    let canonical: Option<(i64, Option<String>, String, Option<String>)> = tx
         .query_row(
+            &sql,
             params![
                 scope.agent_id,
-                i64::try_from(scope.identity_incarnation)?,
-                key.family.as_str(),
-                key.id
+                key.id,
+                i64::try_from(scope.identity_incarnation)?
             ],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .optional()?
-        .map(|(revision, digest, fingerprint, availability, proof)| {
-            Ok(Alias {
+        .optional()?;
+    let alias: Result<Option<Alias>> =
+        if let Some((revision, digest, fingerprint, proof)) = canonical {
+            Ok(Some(Alias {
                 revision: u64::try_from(revision)?,
                 digest,
                 fingerprint: serde_json::from_str(&fingerprint)?,
-                present: availability == "present",
+                present: true,
                 attempt_turn_proof: proof.map(|json| serde_json::from_str(&json)).transpose()?,
-            })
-        })
-        .transpose();
+            }))
+        } else {
+            let tombstone: Option<(i64, Option<String>, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT revision,content_digest,fingerprint_json,attempt_turn_proof_json
+               FROM input_evidence_prune_tombstones
+              WHERE agent_id=?1 AND identity_incarnation=?2
+                AND family=?3 AND record_id=?4",
+                    params![
+                        scope.agent_id,
+                        scope.identity_incarnation,
+                        key.family.as_str(),
+                        key.id
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(tombstone
+                .map(|(revision, digest, fingerprint, proof)| {
+                    Ok::<Alias, anyhow::Error>(Alias {
+                        revision: u64::try_from(revision)?,
+                        digest,
+                        fingerprint: serde_json::from_str(&fingerprint)?,
+                        present: false,
+                        attempt_turn_proof: proof
+                            .map(|json| serde_json::from_str(&json))
+                            .transpose()?,
+                    })
+                })
+                .transpose()?)
+        };
     if matches!(&alias, Ok(Some(_))) {
         timer.rows(1);
     }
@@ -3019,7 +3062,7 @@ fn upsert_alias_tx(
     present: bool,
     attempt_turn_proof: Option<&AttemptTurnProof>,
     qualification: &str,
-    seed: Option<&str>,
+    _seed: Option<&str>,
 ) -> Result<(u64, bool)> {
     let old = alias_on(tx, scope, key)?;
     let was_present = old.as_ref().is_some_and(|alias| alias.present);
@@ -3033,14 +3076,6 @@ fn upsert_alias_tx(
                 attempt_turn_proof,
             )
         {
-            // An actual writer can confirm an unchanged legacy-prepared body
-            // without inventing a new content revision. Reads cannot promote it.
-            if qualification == "committed_writer" {
-                tx.execute(
-                    "UPDATE input_evidence_current SET qualification='committed_writer' WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4 AND qualification='legacy_prepared'",
-                    params![scope.agent_id, i64::try_from(scope.identity_incarnation)?, key.family.as_str(), key.id],
-                )?;
-            }
             task_output::register_current_input_relation_tx(
                 tx,
                 scope,
@@ -3056,7 +3091,70 @@ fn upsert_alias_tx(
             .checked_add(1)
             .context("input evidence revision overflow")
     })?;
-    tx.execute("INSERT INTO input_evidence_current(agent_id,identity_incarnation,family,record_id,revision,content_digest,fingerprint_json,availability,qualification,seed_id,attempt_turn_proof_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO UPDATE SET revision=excluded.revision,content_digest=excluded.content_digest,fingerprint_json=excluded.fingerprint_json,availability=excluded.availability,qualification=excluded.qualification,seed_id=excluded.seed_id,attempt_turn_proof_json=excluded.attempt_turn_proof_json",params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,key.family.as_str(),key.id,i64::try_from(revision)?,digest,serde_json::to_string(fingerprint)?,if present{"present"}else{"pruned"},qualification,seed,attempt_turn_proof.map(serde_json::to_string).transpose()?])?;
+    let fingerprint_json = serde_json::to_string(fingerprint)?;
+    let proof_json = attempt_turn_proof.map(serde_json::to_string).transpose()?;
+    let (table, id_column) = table(key.family);
+    if present {
+        let sql = format!(
+            "UPDATE {table}
+                SET input_evidence_identity_incarnation=?1,
+                    input_evidence_revision=?2,
+                    input_evidence_content_digest=?3,
+                    input_evidence_fingerprint_json=?4,
+                    input_evidence_attempt_turn_proof_json=?5
+              WHERE agent_id=?6 AND {id_column}=?7"
+        );
+        ensure!(
+            tx.execute(
+                &sql,
+                params![
+                    scope.identity_incarnation,
+                    revision,
+                    digest,
+                    fingerprint_json,
+                    proof_json,
+                    scope.agent_id,
+                    key.id
+                ],
+            )? == 1,
+            "committed input evidence canonical row disappeared"
+        );
+        tx.execute(
+            "DELETE FROM input_evidence_prune_tombstones
+              WHERE agent_id=?1 AND identity_incarnation=?2
+                AND family=?3 AND record_id=?4",
+            params![
+                scope.agent_id,
+                scope.identity_incarnation,
+                key.family.as_str(),
+                key.id
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO input_evidence_prune_tombstones
+                (agent_id,identity_incarnation,family,record_id,revision,
+                 content_digest,fingerprint_json,attempt_turn_proof_json,qualification)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(agent_id,identity_incarnation,family,record_id)
+             DO UPDATE SET revision=excluded.revision,
+                           content_digest=excluded.content_digest,
+                           fingerprint_json=excluded.fingerprint_json,
+                           attempt_turn_proof_json=excluded.attempt_turn_proof_json,
+                           qualification=excluded.qualification",
+            params![
+                scope.agent_id,
+                scope.identity_incarnation,
+                key.family.as_str(),
+                key.id,
+                revision,
+                digest,
+                fingerprint_json,
+                proof_json,
+                qualification
+            ],
+        )?;
+    }
     task_output::register_current_input_relation_tx(
         tx,
         scope,
@@ -3149,30 +3247,15 @@ pub(crate) fn qualified_tool_body_on(
             && locator.scope.agent_id == projected.agent_id,
         "RunOnce product Tool membership differs"
     );
-    let sql = if locator.revision > 0 {
-        "SELECT t.payload_json
-         FROM tool_executions t JOIN input_evidence_current q
-           ON q.agent_id=t.agent_id AND q.record_id=t.evidence_id
-         WHERE t.agent_id=?1 AND t.evidence_id=?2
-           AND q.identity_incarnation=?3 AND q.family='tool_execution'
-           AND q.revision=?4 AND q.availability='present'"
-    } else {
-        "SELECT t.payload_json
-         FROM tool_executions t
-         WHERE t.agent_id=?1 AND t.evidence_id=?2
-           AND ?4=0
-           AND NOT EXISTS(
-               SELECT 1 FROM input_evidence_current q
-               WHERE q.agent_id=t.agent_id AND q.identity_incarnation=?3
-                 AND q.family='tool_execution' AND q.record_id=t.evidence_id
-           )
-           AND EXISTS(
-               SELECT 1 FROM agent_episode_continuity b
-               JOIN input_evidence_seed_membership m ON m.seed_id=b.seed_id
-               WHERE b.agent_id=t.agent_id AND b.identity_incarnation=?3
-                 AND m.family='tool_execution' AND m.record_id=t.evidence_id
-           )"
-    };
+    ensure!(
+        locator.revision > 0,
+        "RunOnce accepted Tool revision is absent"
+    );
+    let sql = "SELECT payload_json
+         FROM tool_executions
+         WHERE agent_id=?1 AND evidence_id=?2
+           AND input_evidence_identity_incarnation=?3
+           AND input_evidence_revision=?4";
     let mut statement = connection.prepare(sql)?;
     let mut rows = statement.query(params![
         locator.scope.agent_id,
@@ -3391,31 +3474,11 @@ fn qualified_window_keys(
     values.push(rusqlite::types::Value::Integer(i64::try_from(
         scope.identity_incarnation,
     )?));
-    let seed_index = values.len() + 1;
-    values.push(
-        binding
-            .seed_id
-            .clone()
-            .map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text),
-    );
-    let family_name = family.as_str();
-    let current = format!(
-        "c.agent_id=r.agent_id AND c.identity_incarnation=?{inc_index}
-         AND c.family='{family_name}' AND c.record_id=r.{id}"
-    );
-    let seed_member =
-        format!("e.seed_id=?{seed_index} AND e.family='{family_name}' AND e.record_id=r.{id}");
-    // The membership view substitutes recovery rows for original members.
-    // Either keyed row proves existence without materializing that view.
     let sql = format!(
         "SELECT r.{id} FROM {table} r
          WHERE r.agent_id=?1 AND {filter}
-           AND (EXISTS(SELECT 1 FROM input_evidence_current c
-                       WHERE {current} AND c.availability='present')
-                OR (NOT EXISTS(SELECT 1 FROM input_evidence_current c WHERE {current})
-                    AND (EXISTS(SELECT 1 FROM input_evidence_eligibility e WHERE {seed_member})
-                         OR EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current e
-                                   WHERE {seed_member}))))
+           AND r.input_evidence_identity_incarnation=?{inc_index}
+           AND r.input_evidence_revision IS NOT NULL
          ORDER BY {order} LIMIT ?2"
     );
     let mut statement = tx.prepare(&sql)?;
@@ -3435,63 +3498,27 @@ fn qualified_window_keys(
 fn qualified_tool_execution_window_keys(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    binding: &Binding,
+    _binding: &Binding,
     limit: usize,
 ) -> Result<Vec<Key>> {
-    let mut membership = tx.prepare(
-        "SELECT c.record_id FROM input_evidence_current c
-          WHERE c.agent_id=?1 AND c.identity_incarnation=?2
-            AND c.family='tool_execution' AND c.availability='present'
-         UNION
-         SELECT e.record_id FROM input_evidence_eligibility e
-          WHERE e.seed_id=?3 AND e.family='tool_execution'
-            AND NOT EXISTS(SELECT 1 FROM input_evidence_current c
-                            WHERE c.agent_id=?1 AND c.identity_incarnation=?2
-                              AND c.family=e.family AND c.record_id=e.record_id)
-         UNION
-         SELECT e.record_id FROM input_evidence_seed_recovery_current e
-          WHERE e.seed_id=?3 AND e.family='tool_execution'
-            AND NOT EXISTS(SELECT 1 FROM input_evidence_current c
-                            WHERE c.agent_id=?1 AND c.identity_incarnation=?2
-                              AND c.family=e.family AND c.record_id=e.record_id)",
+    let mut statement = tx.prepare(
+        "SELECT evidence_id FROM tool_executions
+          WHERE agent_id=?1
+            AND input_evidence_identity_incarnation=?2
+            AND input_evidence_revision IS NOT NULL
+          ORDER BY created_at DESC, evidence_id DESC
+          LIMIT ?3",
     )?;
-    let record_ids = membership
-        .query_map(
-            params![
-                scope.agent_id,
-                i64::try_from(scope.identity_incarnation)?,
-                binding.seed_id
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(membership);
-    // Canonical rows decide window membership and recency; an id without a
-    // canonical row for this agent never surfaced through the scan either.
-    let mut ranked = Vec::with_capacity(record_ids.len());
-    let mut canonical = tx.prepare(
-        "SELECT created_at, evidence_id FROM tool_executions
-          WHERE agent_id=?1 AND evidence_id=?2",
+    let rows = statement.query_map(
+        params![
+            scope.agent_id,
+            i64::try_from(scope.identity_incarnation)?,
+            i64::try_from(limit)?
+        ],
+        |row| row.get::<_, String>(0),
     )?;
-    for record_id in record_ids {
-        if let Some((created_at, evidence_id)) = canonical
-            .query_row(params![scope.agent_id, record_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .optional()?
-        {
-            ranked.push((created_at, evidence_id));
-        }
-    }
-    drop(canonical);
-    // Tuple order mirrors RecentTools ordering: created_at DESC then
-    // evidence_id DESC.
-    ranked.sort_by(|a, b| b.cmp(a));
-    ranked.truncate(limit);
-    Ok(ranked
-        .into_iter()
-        .map(|(_, evidence_id)| Key::new(Family::ToolExecution, evidence_id))
-        .collect())
+    rows.map(|row| Ok(Key::new(Family::ToolExecution, row?)))
+        .collect()
 }
 /// Relations come only from this incarnation's current aliases or the fixed
 /// legacy metadata checkpoint. Deleted entries remain explicit tombstone edges.
@@ -3539,26 +3566,21 @@ fn task_reply_reference_on(tx: &Transaction<'_>, agent: &str, id: &str) -> Resul
 fn qualified_turn_transcript_keys(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    binding: &Binding,
+    _binding: &Binding,
     turn_id: &str,
     _limit: usize,
 ) -> Result<BTreeSet<Key>> {
     let mut statement = tx.prepare(
-        "SELECT record_id FROM input_evidence_current
-         WHERE agent_id=?1 AND identity_incarnation=?2 AND family='transcript'
-           AND json_extract(fingerprint_json,'$.related_turn_id')=?4
-         UNION
-         SELECT e.record_id FROM input_evidence_seed_membership e
-         WHERE e.seed_id=?3 AND e.family='transcript'
-           AND json_extract(e.fingerprint_json,'$.related_turn_id')=?4
-           AND NOT EXISTS(SELECT 1 FROM input_evidence_current c
-             WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.family=e.family AND c.record_id=e.record_id)
-         ORDER BY record_id")?;
+        "SELECT evidence_id FROM transcript_entries
+         WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+           AND input_evidence_revision IS NOT NULL
+           AND json_extract(input_evidence_fingerprint_json,'$.related_turn_id')=?3
+         ORDER BY evidence_id",
+    )?;
     let rows = statement.query_map(
         params![
             scope.agent_id,
             i64::try_from(scope.identity_incarnation)?,
-            binding.seed_id,
             turn_id
         ],
         |r| r.get::<_, String>(0),
@@ -3619,7 +3641,7 @@ pub(crate) fn validate_live_recovery_operator_evidence_tx<'a>(
                 is_existing_member_on(tx, scope, &binding, &key)?,
                 InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
             );
-            if require_eligible(tx, &binding, &key, &fingerprint).is_err() {
+            if require_eligible(tx, scope, &key, &fingerprint).is_err() {
                 observed_projection_drift(&key.id);
             }
         }
@@ -3630,7 +3652,7 @@ pub(crate) fn validate_live_recovery_operator_evidence_tx<'a>(
 fn qualified_live_protocol_keys(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    binding: &Binding,
+    _binding: &Binding,
     _limit: usize,
 ) -> Result<Vec<Key>> {
     let mut result = Vec::new();
@@ -3641,16 +3663,16 @@ fn qualified_live_protocol_keys(
         (Family::WorkExecution, "r.lifecycle_state!='terminal'"),
     ] {
         let (table, id) = table(family);
-        let matching=format!("c.agent_id=r.agent_id AND c.identity_incarnation=?2 AND c.family='{}' AND c.record_id=r.{id}",family.as_str());
-        let qualified=format!("(EXISTS(SELECT 1 FROM input_evidence_current c WHERE {matching} AND c.availability='present') OR (NOT EXISTS(SELECT 1 FROM input_evidence_current c WHERE {matching}) AND EXISTS(SELECT 1 FROM input_evidence_seed_membership e WHERE e.seed_id=?3 AND e.family='{}' AND e.record_id=r.{id})))",family.as_str());
-        let sql=format!("SELECT r.{id} FROM {table} r WHERE r.agent_id=?1 AND {filter} AND {qualified} ORDER BY r.{id}");
+        let sql = format!(
+            "SELECT r.{id} FROM {table} r
+              WHERE r.agent_id=?1 AND {filter}
+                AND r.input_evidence_identity_incarnation=?2
+                AND r.input_evidence_revision IS NOT NULL
+              ORDER BY r.{id}"
+        );
         let mut statement = tx.prepare(&sql)?;
         let rows = statement.query_map(
-            params![
-                scope.agent_id,
-                i64::try_from(scope.identity_incarnation)?,
-                binding.seed_id
-            ],
+            params![scope.agent_id, i64::try_from(scope.identity_incarnation)?,],
             |r| r.get::<_, String>(0),
         )?;
         for row in rows {
@@ -4064,29 +4086,30 @@ pub(crate) fn register_pruned_input_evidence_tx(
             output_recall_invalidation = Some(invalidation);
         }
         let old = alias_on(tx, scope, key)?;
-        let (fingerprint, digest, attempt_turn_proof) = if let Some(old) = old {
-            if !old.present {
-                continue;
-            }
-            (old.fingerprint, old.digest, old.attempt_turn_proof)
-        } else {
-            let Some(seed) = binding.seed_id.as_deref() else {
-                continue;
-            };
-            let json:Option<String>=tx.query_row("SELECT fingerprint_json FROM input_evidence_seed_membership WHERE seed_id=?1 AND family=?2 AND record_id=?3 ORDER BY CASE capture_phase WHEN 'first_import' THEN 0 ELSE 1 END LIMIT 1",params![seed,key.family.as_str(),key.id],|r|r.get(0)).optional()?;
-            let Some(json) = json else { continue };
-            let fingerprint: Fingerprint = serde_json::from_str(&json)?;
-            let digest = if requires_frozen_body_digest(key, &fingerprint) {
-                fingerprint.frozen_payload_digest.clone()
-            } else {
-                fingerprint
-                    .content_hash
-                    .as_deref()
-                    .map(normalized_payload_digest)
-                    .transpose()?
-            };
-            (fingerprint, digest, None)
+        let Some(old) = old else {
+            // The canonical body already disappeared without a prior prune
+            // marker. A body-less tombstone still blocks absent classification
+            // and revival; its fingerprint is unrecoverable by design.
+            tx.execute(
+                "INSERT INTO input_evidence_prune_tombstones(
+                     agent_id,identity_incarnation,family,record_id,revision,
+                     content_digest,fingerprint_json,attempt_turn_proof_json,qualification)
+                 VALUES(?1,?2,?3,?4,1,NULL,'{}',NULL,'unmarked')
+                 ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO NOTHING",
+                params![
+                    scope.agent_id,
+                    scope.identity_incarnation,
+                    key.family.as_str(),
+                    key.id
+                ],
+            )?;
+            continue;
         };
+        if !old.present {
+            continue;
+        }
+        let (fingerprint, digest, attempt_turn_proof) =
+            (old.fingerprint, old.digest, old.attempt_turn_proof);
         let (revision, _) = upsert_alias_tx(
             tx,
             scope,

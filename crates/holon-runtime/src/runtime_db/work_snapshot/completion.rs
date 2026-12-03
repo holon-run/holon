@@ -189,9 +189,23 @@ fn qualified_payload(
         InputEvidenceFamily::Message => ("messages", "evidence_id"),
         _ => anyhow::bail!("invalid completion source family"),
     };
-    let alias: Option<(u64, Option<String>, String)> = tx
+    let alias: Option<(i64, Option<String>, String)> = tx
         .query_row(
-            "SELECT revision,content_digest,availability FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
+            &format!(
+                "SELECT input_evidence_revision,input_evidence_content_digest,availability
+                   FROM (
+                     SELECT {id} AS record_id, input_evidence_revision,
+                            input_evidence_content_digest, 'present' AS availability
+                       FROM {table}
+                      WHERE agent_id=?1 AND {id}=?4
+                        AND input_evidence_identity_incarnation=?2
+                     UNION ALL
+                     SELECT record_id, revision, content_digest, 'pruned' AS availability
+                       FROM input_evidence_prune_tombstones
+                      WHERE agent_id=?1 AND identity_incarnation=?2
+                        AND family=?3 AND record_id=?4
+                   )"
+            ),
             params![scope.agent_id, scope.identity_incarnation, key.family.as_str(), key.id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -201,7 +215,7 @@ fn qualified_payload(
             status == "present" && revision > 0,
             "completion source is pruned or unprepared"
         );
-        (revision, expected)
+        (u64::try_from(revision)?, expected)
     } else {
         ensure!(
             super::super::input_evidence_snapshot::existing_cleanup_input_evidence_member_tx(
@@ -289,7 +303,7 @@ fn source_absence_with_scope(
         let _ = proven_payload_with_scope(tx, scope, key, read)?;
         return Ok(None);
     }
-    let known:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family=?1 AND record_id=?2 UNION ALL SELECT 1 FROM input_evidence_eligibility WHERE family=?1 AND record_id=?2 UNION ALL SELECT 1 FROM input_evidence_seed_recovery_current WHERE family=?1 AND record_id=?2)",params![key.family.as_str(),key.id],|row|row.get(0))?;
+    let known:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones WHERE family=?1 AND record_id=?2 UNION ALL SELECT 1 FROM turn_records WHERE input_evidence_identity_incarnation IS NOT NULL AND turn_id=?2 UNION ALL SELECT 1 FROM messages WHERE input_evidence_identity_incarnation IS NOT NULL AND evidence_id=?2 UNION ALL SELECT 1 FROM transcript_entries WHERE input_evidence_identity_incarnation IS NOT NULL AND evidence_id=?2 UNION ALL SELECT 1 FROM briefs WHERE input_evidence_identity_incarnation IS NOT NULL AND evidence_id=?2 UNION ALL SELECT 1 FROM tool_executions WHERE input_evidence_identity_incarnation IS NOT NULL AND evidence_id=?2)",params![key.family.as_str(),key.id],|row|row.get(0))?;
     ensure!(
         !known,
         "completion source is unavailable or pruned, not globally absent"

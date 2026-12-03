@@ -998,8 +998,13 @@ pub(crate) struct IdentityRenameFacts {
 fn reject_unowned_agent_records_on(connection: &Connection, agent_id: &str) -> Result<()> {
     let claims_incarnation: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id = ?1)
-             OR EXISTS(SELECT 1 FROM current_read_qualification WHERE agent_id = ?1)
-             OR EXISTS(SELECT 1 FROM current_read_revisions WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM queue_entries
+                       WHERE agent_id = ?1
+                         AND current_read_identity_incarnation IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM audit_events
+                       WHERE agent_id = ?1
+                         AND current_read_identity_incarnation IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM current_read_prune_tombstones WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM dispatch_memory_checkpoints WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM dispatch_memory_legacy_dispatches WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM control_cancellation_obligations WHERE agent_id = ?1)
@@ -1026,7 +1031,9 @@ fn reject_unowned_agent_records_on(connection: &Connection, agent_id: &str) -> R
              OR EXISTS(SELECT 1 FROM execution_protocol_work_items WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM execution_protocol_attempts WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM execution_protocol_outcomes WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM audit_events WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM task_result_settlements WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM work_item_continuations WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM timers WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM wait_conditions WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM external_triggers WHERE target_agent_id = ?1)",

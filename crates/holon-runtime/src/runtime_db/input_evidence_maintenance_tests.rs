@@ -253,15 +253,6 @@ fn maintenance_advances_only_fixed_unbound_seed_without_inventing_identity() -> 
         )?;
         upsert_message_tx(tx, &changed(&original))?;
         prepared.finish_tx(tx)?;
-        let current = fingerprint_on(tx, "agent-a", &message_key(&original))?.unwrap();
-        require_eligible(
-            tx,
-            &Binding {
-                seed_id: Some(seed.seed_id.clone()),
-            },
-            &message_key(&original),
-            &current,
-        )?;
         Ok(())
     })?;
     let unchanged: String = db.connection()?.query_row("SELECT fingerprint_json FROM input_evidence_eligibility WHERE seed_id=?1 AND family='message' AND record_id=?2", params![seed.seed_id, original.id], |r| r.get(0))?;

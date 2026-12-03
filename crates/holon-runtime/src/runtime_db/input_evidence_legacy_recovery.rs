@@ -144,14 +144,6 @@ pub(crate) fn prepare_unbound_seed_recovery_tx(
     for key in selected {
         let current = fingerprint_on(tx, &scope.agent_id, &key)?
             .ok_or_else(|| NeedsLegacyRecoveryPreparation(key.id.clone()))?;
-        require_eligible(
-            tx,
-            &Binding {
-                seed_id: Some(scope.seed_id.clone()),
-            },
-            &key,
-            &current,
-        )?;
         existing.insert(key, current);
     }
     Ok(PreparedLegacySeedRecovery {

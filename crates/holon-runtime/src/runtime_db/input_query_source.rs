@@ -21,20 +21,97 @@ pub(super) fn prepare_tx(
         InputQueryError::NeedsPreparation
     );
     let mut material = read_material::InputReadMaterial::new(scope, ledger, limits, None)?;
-    let cursor: Option<u64> = tx.query_row(
-        "SELECT high_water FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
-    ).optional()?;
+    let cursor: Option<u64> = tx
+        .query_row(
+            "SELECT MAX(birth_seq) FROM (
+             SELECT input_evidence_birth_seq AS birth_seq FROM messages
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM turn_records
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM tool_executions
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM briefs
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM transcript_entries
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_attempts
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_outcomes
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_work_items
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+         )",
+            params![scope.agent_id, scope.identity_incarnation],
+            |row| row.get::<_, Option<u64>>(0),
+        )?;
     let highest: u64 = tx.query_row(
-        "SELECT COALESCE(MAX(birth_seq),0) FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
+        "SELECT COALESCE(MAX(birth_seq),0) FROM (
+             SELECT input_evidence_birth_seq AS birth_seq FROM messages
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM turn_records
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM tool_executions
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM briefs
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM transcript_entries
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_attempts
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_outcomes
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             UNION ALL
+             SELECT input_evidence_birth_seq FROM execution_protocol_work_items
+              WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+         )",
+        params![scope.agent_id, scope.identity_incarnation],
+        |row| row.get(0),
     )?;
     let cursor = cursor.unwrap_or(highest);
     ensure!(highest == cursor, InputQueryError::Incomplete);
     let (rows, raw): (usize, usize) = if let Some(after) = selection.birth_after {
         ensure!(after <= cursor, InputQueryError::FrontierNotPrepared);
         let counts = tx.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(length(CAST(family AS BLOB))+length(CAST(record_id AS BLOB))),0) FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND birth_seq>?3 AND birth_seq<=?4",
+            "SELECT COUNT(*),COALESCE(SUM(length(CAST(family AS BLOB))+length(CAST(record_id AS BLOB))),0)
+               FROM (
+                 SELECT input_evidence_birth_seq AS birth_seq,'message' AS family,evidence_id AS record_id FROM messages
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'turn',turn_id FROM turn_records
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'tool_execution',evidence_id FROM tool_executions
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'brief',evidence_id FROM briefs
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'transcript',evidence_id FROM transcript_entries
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'attempt',attempt_id FROM execution_protocol_attempts
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'outcome',outcome_id FROM execution_protocol_outcomes
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'work_execution',work_item_id FROM execution_protocol_work_items
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+               )
+              WHERE birth_seq>?3 AND birth_seq<=?4",
             params![scope.agent_id, scope.identity_incarnation, after, cursor],
             |row| Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?)),
         )?;
@@ -69,7 +146,33 @@ pub(super) fn prepare_tx(
     let mut born = BTreeMap::new();
     if let Some(after) = selection.birth_after {
         let mut statement = tx.prepare(
-            "SELECT birth_seq,family,record_id FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND birth_seq>?3 AND birth_seq<=?4 ORDER BY birth_seq",
+            "SELECT birth_seq,family,record_id FROM (
+                 SELECT input_evidence_birth_seq AS birth_seq,'message' AS family,evidence_id AS record_id FROM messages
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'turn',turn_id FROM turn_records
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'tool_execution',evidence_id FROM tool_executions
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'brief',evidence_id FROM briefs
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'transcript',evidence_id FROM transcript_entries
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'attempt',attempt_id FROM execution_protocol_attempts
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'outcome',outcome_id FROM execution_protocol_outcomes
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+                 UNION ALL
+                 SELECT input_evidence_birth_seq,'work_execution',work_item_id FROM execution_protocol_work_items
+                  WHERE agent_id=?1 AND input_evidence_identity_incarnation=?2
+             )
+             WHERE birth_seq>?3 AND birth_seq<=?4
+             ORDER BY birth_seq",
         )?;
         let mut selected = statement.query(params![
             scope.agent_id,

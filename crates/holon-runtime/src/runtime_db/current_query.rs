@@ -5,8 +5,8 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::current_read_writes::{
-    digest, CommittedEventRead, CurrentAddressFact, CurrentFamily, CurrentRecord,
-    OwnedCurrentRecord,
+    current_read_revision_on, digest, CommittedEventRead, CurrentAddressFact, CurrentFamily,
+    CurrentRecord, OwnedCurrentRecord,
 };
 use super::input_evidence_snapshot::read_material::InputReadMaterial;
 use crate::runtime::{
@@ -561,10 +561,7 @@ fn prepare_inner(
         selection.events_after.is_none_or(|after| after <= cursor),
         "Current query frontier is not prepared"
     );
-    let revision = tx.query_row(
-        "SELECT revision FROM current_read_revisions WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation], |row| row.get::<_, u64>(0),
-    ).optional()?.unwrap_or(0);
+    let revision = u64::try_from(current_read_revision_on(tx, scope)?)?;
     let (count, raw): (usize, usize) = match selection.events_after {
         Some(after) => tx.query_row(
             "SELECT COUNT(*),COALESCE(SUM(length(CAST(audit_event_id AS BLOB))),0) FROM audit_events WHERE agent_id=?1 AND event_seq>?2 AND event_seq<=?3",
@@ -670,11 +667,19 @@ fn load_body(
     let mut statement = tx.prepare_cached(family.sql())?;
     let mut rows = statement.query([id])?;
     let Some(row) = rows.next()? else {
-        let state = tx.query_row(
-            "SELECT qualification_state FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-            params![scope.agent_id, scope.identity_incarnation, family.name(), id],
-            |row| row.get::<_, String>(0),
-        ).optional()?;
+        let state = tx
+            .query_row(
+                "SELECT qualification_state FROM current_read_prune_tombstones
+              WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
+                params![
+                    scope.agent_id,
+                    scope.identity_incarnation,
+                    family.name(),
+                    id
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
         ensure!(
             matches!(state.as_deref(), Some("unborn" | "absent")),
             "Current absent address needs preparation"
@@ -687,11 +692,32 @@ fn load_body(
         "Current body owner differs"
     );
     let hash = digest(payload);
-    let qualified = tx.query_row(
-        "SELECT qualification_state='qualified' AND content_digest=?5 FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-        params![scope.agent_id, scope.identity_incarnation, family.name(), id, hash],
-        |row| row.get::<_, bool>(0),
-    ).optional()?.unwrap_or(false);
+    let qualified = match family {
+        CurrentFamily::Queue => tx
+            .query_row(
+                "SELECT current_read_identity_incarnation=?2
+                        AND current_read_revision IS NOT NULL
+                        AND current_read_content_digest=?3
+                   FROM queue_entries
+                  WHERE agent_id=?1 AND message_id=?4",
+                params![scope.agent_id, scope.identity_incarnation, hash, id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false),
+        CurrentFamily::Event => tx
+            .query_row(
+                "SELECT current_read_identity_incarnation=?2
+                        AND current_read_revision IS NOT NULL
+                        AND current_read_content_digest=?3
+                   FROM audit_events
+                  WHERE agent_id=?1 AND audit_event_id=?4",
+                params![scope.agent_id, scope.identity_incarnation, hash, id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false),
+    };
     ensure!(qualified, "Current body needs original writer preparation");
     decode_body(tx, scope, family, id, payload, hash, material, None).map(Some)
 }
