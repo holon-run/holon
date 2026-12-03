@@ -310,34 +310,36 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             if existing {
                 continue;
             }
-            let seq: u64 = if self.first.contains_key(&locator.key) {
-                cursor_tx(tx, &self.scope)?
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .context("Input birth cursor overflow")?
-            } else {
-                0
-            };
-            tx.execute(
-                &format!(
-                    "UPDATE {table} SET input_evidence_birth_seq=?1
-                      WHERE agent_id=?2 AND {id_column}=?3"
-                ),
-                params![seq, self.scope.agent_id, locator.key.id],
-            )?;
-            if seq > 0 {
-                *self
-                    .first
-                    .get_mut(&locator.key)
-                    .expect("original birth slot") = Some(NativeInputBirth {
-                    seq,
-                    revision: locator.revision,
-                    content_digest: locator
-                        .content_digest
-                        .as_bytes()
-                        .try_into()
-                        .context("Input birth ACK digest is not SHA-256")?,
-                });
+            let seq: Option<u64> = self
+                .first
+                .contains_key(&locator.key)
+                .then(|| {
+                    cursor_tx(tx, &self.scope)?
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .context("Input birth cursor overflow")
+                })
+                .transpose()?;
+            if let Some(seq) = seq {
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET input_evidence_birth_seq=?1
+                          WHERE agent_id=?2 AND {id_column}=?3"
+                    ),
+                    params![seq, self.scope.agent_id, locator.key.id],
+                )?;
+            }
+            if let Some(seq) = seq {
+                *self.first.get_mut(&locator.key).expect("original birth slot") =
+                    Some(NativeInputBirth {
+                        seq,
+                        revision: locator.revision,
+                        content_digest: locator
+                            .content_digest
+                            .as_bytes()
+                            .try_into()
+                            .context("Input birth ACK digest is not SHA-256")?,
+                    });
             }
         }
         self.first.retain(|_, birth| birth.is_some());
