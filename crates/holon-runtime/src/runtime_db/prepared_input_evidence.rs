@@ -2,6 +2,7 @@
 //! No command body, mutable current record, or large tool output is a receipt.
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
+use holon_storage::write_callback_phases::WriteCallbackPhases;
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 
@@ -693,7 +694,20 @@ impl EvidenceRepository<'_> {
             EvidenceCommand::BriefCreated { .. } => ("runtime_db.input_brief", "briefs"),
         };
         let context = RuntimeDbWriteContext::sync(operation, table);
-        self.db.transaction_with_context(context, |tx| {
+        // Tool execution/result callbacks start with a history-sensitive
+        // read-only prefix (scope validation, receipt replay lookup, native
+        // input and current preparation). Run those attempts DEFERRED so the
+        // prefix holds no SQLite write lock and the first write statement
+        // upgrades it. A concurrent writer that invalidated the read snapshot
+        // rolls the attempt back definitely-not-committed; retry once on the
+        // immediate path, which owns the bounded busy retry policy.
+        let tool_write = matches!(
+            prepared.command.as_ref(),
+            EvidenceCommand::Tool { .. } | EvidenceCommand::ToolResult { .. }
+        );
+        let phases = tool_write.then(WriteCallbackPhases::default);
+        let phase_recorder = phases.as_ref();
+        let commit = |tx: &Transaction<'_>| {
             ensure!(
                 scope.agent_id == agent && prepared.descriptor.scopes().contains(scope),
                 "prepared evidence primary scope differs from its command group"
@@ -734,7 +748,11 @@ impl EvidenceRepository<'_> {
                     None,
                     |visit| {
                         visit(family, id)?;
-                        if let EvidenceCommand::ToolResult { barrier: Some(barrier), .. } = prepared.command.as_ref() {
+                        if let EvidenceCommand::ToolResult {
+                            barrier: Some(barrier),
+                            ..
+                        } = prepared.command.as_ref()
+                        {
                             visit(Family::Turn, &barrier.record.turn_id)?;
                         }
                         Ok(())
@@ -760,10 +778,15 @@ impl EvidenceRepository<'_> {
                             {
                                 visit(super::current_read_writes::CurrentFamily::Event, &event.id)?;
                             }
-                            if let EvidenceCommand::ToolResult { event, barrier, .. } = prepared.command.as_ref() {
+                            if let EvidenceCommand::ToolResult { event, barrier, .. } =
+                                prepared.command.as_ref()
+                            {
                                 visit(super::current_read_writes::CurrentFamily::Event, &event.id)?;
                                 if let Some(barrier) = barrier {
-                                    visit(super::current_read_writes::CurrentFamily::Event, &barrier.event.id)?;
+                                    visit(
+                                        super::current_read_writes::CurrentFamily::Event,
+                                        &barrier.event.id,
+                                    )?;
                                 }
                             }
                             Ok(())
@@ -792,7 +815,10 @@ impl EvidenceRepository<'_> {
                 } else {
                     None
                 };
-            if matches!(prepared.command.as_ref(), EvidenceCommand::TurnBarrier { .. } | EvidenceCommand::TurnIdleBatch { .. }) {
+            if matches!(
+                prepared.command.as_ref(),
+                EvidenceCommand::TurnBarrier { .. } | EvidenceCommand::TurnIdleBatch { .. }
+            ) {
                 native_input
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("Turn barrier requires original Native Input"))?
@@ -825,132 +851,164 @@ impl EvidenceRepository<'_> {
                     index_frontier_tx(tx, agent)?,
                 ))
             };
-            let (record, fact, actual_seq, created_event_seq, mut audit_events) =
-                match prepared.command.as_ref() {
-                    #[cfg(test)]
-                    EvidenceCommand::Message {
-                        record,
-                        index_changes,
-                    } => {
-                        let (_, inserted) = append_message_tx(tx, record)?;
-                        if inserted {
-                            insert_runtime_index_changes_tx(tx, index_changes)?;
-                        }
-                        let actual = committed_message_tx(tx, agent, id)?;
-                        let seq = actual.message_seq;
-                        (
-                            PreparedEvidenceValue::Message(actual.clone()),
-                            Fact::Message(actual),
-                            seq,
-                            None,
-                            Vec::new(),
-                        )
+            // The read-only validation prefix ends here; from the first write
+            // statement on, a DEFERRED attempt holds the SQLite write lock.
+            if let Some(phases) = phase_recorder {
+                phases.mark_write_upgrade();
+            }
+            let (record, fact, actual_seq, created_event_seq, mut audit_events) = match prepared
+                .command
+                .as_ref()
+            {
+                #[cfg(test)]
+                EvidenceCommand::Message {
+                    record,
+                    index_changes,
+                } => {
+                    let (_, inserted) = append_message_tx(tx, record)?;
+                    if inserted {
+                        insert_runtime_index_changes_tx(tx, index_changes)?;
                     }
-                    #[cfg(test)]
-                    EvidenceCommand::Turn { record } => {
-                        upsert_turn_record_tx(tx, record)?;
-                        let actual = committed_turn_record_tx(tx, agent, id)?;
-                        let fact = Fact::Turn(actual.record.clone());
-                        (
-                            PreparedEvidenceValue::Turn(actual),
-                            fact,
-                            None,
-                            None,
-                            Vec::new(),
-                        )
-                    }
-                    EvidenceCommand::TurnBarrier { record, prior_digest }
-                    | EvidenceCommand::TurnIdleBatch { record, prior_digest } => {
-                        let prior = committed_turn_record_tx(tx, agent, id)?;
-                        ensure!(
-                            prior.record.terminal.is_none()
-                                && canonical_command_digest(&prior.record)? == *prior_digest,
-                            "Turn barrier prior changed"
-                        );
-                        let current: bool = tx.query_row(
+                    let actual = committed_message_tx(tx, agent, id)?;
+                    let seq = actual.message_seq;
+                    (
+                        PreparedEvidenceValue::Message(actual.clone()),
+                        Fact::Message(actual),
+                        seq,
+                        None,
+                        Vec::new(),
+                    )
+                }
+                #[cfg(test)]
+                EvidenceCommand::Turn { record } => {
+                    upsert_turn_record_tx(tx, record)?;
+                    let actual = committed_turn_record_tx(tx, agent, id)?;
+                    let fact = Fact::Turn(actual.record.clone());
+                    (
+                        PreparedEvidenceValue::Turn(actual),
+                        fact,
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                }
+                EvidenceCommand::TurnBarrier {
+                    record,
+                    prior_digest,
+                }
+                | EvidenceCommand::TurnIdleBatch {
+                    record,
+                    prior_digest,
+                } => {
+                    let prior = committed_turn_record_tx(tx, agent, id)?;
+                    ensure!(
+                        prior.record.terminal.is_none()
+                            && canonical_command_digest(&prior.record)? == *prior_digest,
+                        "Turn barrier prior changed"
+                    );
+                    let current: bool = tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM agent_states WHERE agent_id=?1 AND turn_index=?2 AND json_extract(payload_json,'$.current_turn_id')=?3 AND json_extract(payload_json,'$.turn_index')=?2 AND json_extract(payload_json,'$.current_run_id') IS ?4)",
                             params![agent, record.turn_index, id, record.run_id],
                             |row| row.get(0),
                         )?;
-                        ensure!(current, "Turn barrier is no longer current");
-                        upsert_turn_record_tx(tx, record)?;
-                        let actual = committed_turn_record_tx(tx, agent, id)?;
-                        (
-                            PreparedEvidenceValue::TurnBarrierDone,
-                            Fact::Turn(actual.record),
-                            None,
-                            None,
-                            Vec::new(),
-                        )
+                    ensure!(current, "Turn barrier is no longer current");
+                    upsert_turn_record_tx(tx, record)?;
+                    let actual = committed_turn_record_tx(tx, agent, id)?;
+                    (
+                        PreparedEvidenceValue::TurnBarrierDone,
+                        Fact::Turn(actual.record),
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                }
+                EvidenceCommand::Transcript { record } => {
+                    append_transcript_entry_tx(tx, record)?;
+                    let actual = committed_transcript_tx(tx, agent, id)?;
+                    let seq = actual.transcript_seq;
+                    (
+                        PreparedEvidenceValue::Transcript(actual.clone()),
+                        Fact::Transcript(actual),
+                        seq,
+                        None,
+                        Vec::new(),
+                    )
+                }
+                EvidenceCommand::Tool {
+                    record,
+                    index_changes,
+                }
+                | EvidenceCommand::ToolResult {
+                    record,
+                    index_changes,
+                    ..
+                } => {
+                    if record.call_binding.is_some()
+                        || record.status == crate::types::ToolExecutionStatus::Pending
+                    {
+                        super::external_command_attempts::validate_write_tx(
+                            tx,
+                            scope,
+                            record,
+                            tool_result,
+                        )?;
                     }
-                    EvidenceCommand::Transcript { record } => {
-                        append_transcript_entry_tx(tx, record)?;
-                        let actual = committed_transcript_tx(tx, agent, id)?;
-                        let seq = actual.transcript_seq;
-                        (
-                            PreparedEvidenceValue::Transcript(actual.clone()),
-                            Fact::Transcript(actual),
-                            seq,
-                            None,
-                            Vec::new(),
-                        )
-                    }
-                    EvidenceCommand::Tool { record, index_changes }
-                    | EvidenceCommand::ToolResult { record, index_changes, .. } => {
-                        if record.call_binding.is_some() || record.status == crate::types::ToolExecutionStatus::Pending {
-                            super::external_command_attempts::validate_write_tx(tx, scope, record,
-                                tool_result)?;
-                        }
-                        insert_tool_evidence_tx(tx, record)?;
-                        insert_runtime_index_changes_tx(tx, index_changes)?;
-                        let actual = committed_tool_tx(tx, agent, id)?;
-                        (
-                            PreparedEvidenceValue::ToolDone,
-                            Fact::ToolExecution(actual),
-                            None,
-                            None,
-                            Vec::new(),
-                        )
-                    }
-                    EvidenceCommand::BriefCreated {
+                    insert_tool_evidence_tx(tx, record)?;
+                    insert_runtime_index_changes_tx(tx, index_changes)?;
+                    let actual = committed_tool_tx(tx, agent, id)?;
+                    (
+                        PreparedEvidenceValue::ToolDone,
+                        Fact::ToolExecution(actual),
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                }
+                EvidenceCommand::BriefCreated {
+                    record,
+                    event,
+                    index_changes,
+                } => {
+                    let actual = append_brief_with_created_event_tx(
+                        tx,
+                        Some(agent),
                         record,
                         event,
                         index_changes,
-                    } => {
-                        let actual = append_brief_with_created_event_tx(
-                            tx,
-                            Some(agent),
-                            record,
-                            event,
-                            index_changes,
-                        )?;
-                        let events = if actual.event_inserted {
-                            vec![actual.event.clone()]
-                        } else {
-                            Vec::new()
-                        };
-                        let seq = actual.brief.created_event_seq;
-                        let fact = Fact::Brief(actual.brief.clone());
-                        (
-                            PreparedEvidenceValue::BriefCreated(actual),
-                            fact,
-                            None,
-                            seq,
-                            events,
-                        )
-                    }
-                };
+                    )?;
+                    let events = if actual.event_inserted {
+                        vec![actual.event.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    let seq = actual.brief.created_event_seq;
+                    let fact = Fact::Brief(actual.brief.clone());
+                    (
+                        PreparedEvidenceValue::BriefCreated(actual),
+                        fact,
+                        None,
+                        seq,
+                        events,
+                    )
+                }
+            };
             let mut facts = vec![fact];
             if let EvidenceCommand::ToolResult { event, barrier, .. } = prepared.command.as_ref() {
                 let (actual, _) = super::evidence::append_audit_event_tx(tx, Some(agent), event)?;
                 audit_events.push(actual);
                 if let Some(barrier) = barrier {
                     let turn_id = &barrier.record.turn_id;
-                    validate_existing_input_evidence_tx(tx, scope, &InputEvidenceKey::new(Family::Turn, turn_id))?;
+                    validate_existing_input_evidence_tx(
+                        tx,
+                        scope,
+                        &InputEvidenceKey::new(Family::Turn, turn_id),
+                    )?;
                     let prior = committed_turn_record_tx(tx, agent, turn_id)?;
-                    ensure!(prior.record.terminal.is_none()
-                        && canonical_command_digest(&prior.record)? == barrier.prior_digest,
-                        "Tool result Turn barrier changed outside its original transaction");
+                    ensure!(
+                        prior.record.terminal.is_none()
+                            && canonical_command_digest(&prior.record)? == barrier.prior_digest,
+                        "Tool result Turn barrier changed outside its original transaction"
+                    );
                     let current: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM agent_states WHERE agent_id=?1 AND turn_index=?2 AND json_extract(payload_json,'$.current_turn_id')=?3 AND json_extract(payload_json,'$.current_run_id') IS ?4)",
                         params![agent, barrier.record.turn_index, turn_id, barrier.record.run_id],
@@ -958,8 +1016,11 @@ impl EvidenceRepository<'_> {
                     )?;
                     ensure!(current, "Tool result Turn barrier is no longer current");
                     upsert_turn_record_tx(tx, &barrier.record)?;
-                    facts.push(Fact::Turn(committed_turn_record_tx(tx, agent, turn_id)?.record));
-                    let (actual, _) = super::evidence::append_audit_event_tx(tx, Some(agent), &barrier.event)?;
+                    facts.push(Fact::Turn(
+                        committed_turn_record_tx(tx, agent, turn_id)?.record,
+                    ));
+                    let (actual, _) =
+                        super::evidence::append_audit_event_tx(tx, Some(agent), &barrier.event)?;
                     audit_events.push(actual);
                 }
             }
@@ -968,7 +1029,9 @@ impl EvidenceRepository<'_> {
             // count before the receipt. These are never reconstructed late.
             let mut value = acknowledge_input_evidence_tx(tx, scope, record, &facts)?;
             if tool_result {
-                value.record = PreparedEvidenceValue::ToolResult(super::transitions::AuditEventAck::clone_batch(&audit_events)?);
+                value.record = PreparedEvidenceValue::ToolResult(
+                    super::transitions::AuditEventAck::clone_batch(&audit_events)?,
+                );
             }
             let mut result_work_ids = std::collections::BTreeSet::new();
             if let Some(completion) = completion {
@@ -1052,9 +1115,12 @@ impl EvidenceRepository<'_> {
                         let primary = reserved_scope == scope;
                         InputMutationScopeOutcome {
                             install_keys: super::input_recovery_install::InputMutationInstallKeys {
-                                input_roots: if primary && (tool_result || begins_external_command) {
+                                input_roots: if primary && (tool_result || begins_external_command)
+                                {
                                     facts.iter().map(Fact::key).collect()
-                                } else { Default::default() },
+                                } else {
+                                    Default::default()
+                                },
                                 work_items: if primary {
                                     result_work_ids.clone()
                                 } else {
@@ -1078,7 +1144,33 @@ impl EvidenceRepository<'_> {
             let receipt =
                 insert_input_mutation_receipt_tx(tx, &prepared.descriptor, &outcome, Utc::now())?;
             Ok(InputMutationExecution::Committed { value, receipt })
-        })
+        };
+        if let Some(phases) = phase_recorder {
+            let deferred = self.db.transaction_deferred_once_with_callback_phases(
+                context.clone(),
+                phases,
+                |tx| commit(tx),
+            );
+            match deferred {
+                Ok(value) => Ok(value),
+                Err(error)
+                    if crate::runtime_db::persistence_certainty(&error)
+                        == Some(
+                            crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
+                        )
+                        && crate::runtime_db::is_sqlite_busy_snapshot(&error) =>
+                {
+                    tracing::debug!(
+                        operation = context.operation(),
+                        "tool evidence deferred write raced a concurrent writer; retrying on the immediate path"
+                    );
+                    self.db.transaction_with_context(context, |tx| commit(tx))
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            self.db.transaction_with_context(context, |tx| commit(tx))
+        }
     }
 }
 

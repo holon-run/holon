@@ -528,6 +528,20 @@ impl RuntimeDbWriter {
         let context = context.with_caller();
         at_blocking_boundary(|| self.state.append_wait_deferred_once(context, None, f))
     }
+
+    /// Same DEFERRED one-shot attempt as
+    /// [`Self::append_wait_deferred_once_with_context`], with a callback
+    /// phase recorder so the attempt can mark its read-to-write upgrade.
+    #[track_caller]
+    pub fn append_wait_deferred_once_with_callback_phases<T>(
+        &self,
+        context: RuntimeDbWriteContext,
+        phases: Option<&crate::write_callback_phases::WriteCallbackPhases>,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let context = context.with_caller();
+        at_blocking_boundary(|| self.state.append_wait_deferred_once(context, phases, f))
+    }
 }
 
 impl RuntimeDbWriterState {

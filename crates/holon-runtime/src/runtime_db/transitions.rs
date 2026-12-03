@@ -3920,6 +3920,8 @@ impl RuntimeTransitionRepository<'_> {
             super::agent_message_delivery::MessageWaitTaskWriteBudget<'_>,
         >,
     ) -> Result<TransitionCommit> {
+        let _evidence_validation_stage =
+            crate::diagnostics::attribution::QUEUE_BUSINESS_EVIDENCE_VALIDATION.start();
         self.validate_input_scope_tx(tx, &command.agent_id)?;
         if let Some(turn) = &command.turn_record {
             super::current_run_abort::validate_terminal_tx(tx, turn)?;
@@ -3984,7 +3986,10 @@ impl RuntimeTransitionRepository<'_> {
                 &completion.tool_execution.id,
             )?;
         }
+        drop(_evidence_validation_stage);
 
+        let _delivery_sync_stage =
+            crate::diagnostics::attribution::QUEUE_BUSINESS_DELIVERY_SYNC.start();
         let synchronize_delivery = match delivery_synchronization {
             DeliverySynchronization::Required => true,
             DeliverySynchronization::IfAvailable { .. } => tx.query_row(
@@ -4158,6 +4163,8 @@ impl RuntimeTransitionRepository<'_> {
                 return Ok(TransitionCommit::default());
             }
         }
+        drop(_delivery_sync_stage);
+        let _claimable_stage = crate::diagnostics::attribution::QUEUE_BUSINESS_CLAIMABLE.start();
         validate_agent_state_mutation_tx(tx, command.agent_state.as_ref())?;
         validate_scheduler_claim_work_item_tx(
             tx,
@@ -4165,6 +4172,7 @@ impl RuntimeTransitionRepository<'_> {
             command.operation,
             command.scheduler_claim_work_item.as_ref(),
         )?;
+        drop(_claimable_stage);
         let final_brief_reply = command
             .turn_record
             .as_ref()
@@ -4224,6 +4232,8 @@ impl RuntimeTransitionRepository<'_> {
         if let Some(completion) = completion {
             advance_only_mutations.extend(completion.work_items.iter().cloned());
         }
+        let _protocol_sync_stage =
+            crate::diagnostics::attribution::QUEUE_BUSINESS_PROTOCOL_SYNC.start();
         let advance_synchronized = if advance_only_mutations.is_empty() {
             execution_protocol_transition.clone()
         } else {
@@ -4246,6 +4256,9 @@ impl RuntimeTransitionRepository<'_> {
             advance_synchronized
         };
         let execution_protocol_transition = &synchronized_execution_protocol;
+        drop(_protocol_sync_stage);
+        let _validate_commands_stage =
+            crate::diagnostics::attribution::QUEUE_BUSINESS_VALIDATE_COMMANDS.start();
         let execution_protocol = execution_protocol_repository::validate_execution_commands_tx(
             tx,
             &command.agent_id,
@@ -4264,6 +4277,7 @@ impl RuntimeTransitionRepository<'_> {
                 execution_work_items,
             )?;
         }
+        drop(_validate_commands_stage);
         inject_fault(command.fault, TransitionFaultPoint::AfterValidation)?;
         // Reject an exhausted chain before any target queue or wait writes.
         let mut message_chain = None;

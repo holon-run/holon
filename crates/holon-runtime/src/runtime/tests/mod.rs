@@ -14,6 +14,8 @@ mod input_consumption_p2;
 #[cfg(holon_lib_test_shard = "a")]
 mod input_consumption_shared_reply;
 #[cfg(holon_lib_test_shard = "a")]
+mod issue4800_write_lock_history;
+#[cfg(holon_lib_test_shard = "a")]
 mod message_dispatch;
 // Shared startup fixtures stay visible even when their own tests are not built.
 mod runtime_state;

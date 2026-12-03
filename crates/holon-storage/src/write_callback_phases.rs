@@ -31,7 +31,10 @@ const PHASE_NAMES: [&str; WriteCallbackPhase::RecoveryPrepare as usize + 1] = [
 /// Supply the same recorder to the synchronous writer and callback. Do not
 /// share it between logical writes. Timings may nest and are not additive.
 #[derive(Default)]
-pub struct WriteCallbackPhases([Cell<Option<Duration>>; PHASE_NAMES.len()]);
+pub struct WriteCallbackPhases {
+    phases: [Cell<Option<Duration>>; PHASE_NAMES.len()],
+    write_upgrade: Cell<Option<Instant>>,
+}
 
 impl WriteCallbackPhase {
     #[must_use]
@@ -40,7 +43,7 @@ impl WriteCallbackPhase {
         phases: Option<&WriteCallbackPhases>,
     ) -> Option<WriteCallbackPhaseTimer<'_>> {
         phases.map(|phases| WriteCallbackPhaseTimer {
-            slot: &phases.0[self as usize],
+            slot: &phases.phases[self as usize],
             started: Instant::now(),
         })
     }
@@ -60,14 +63,31 @@ impl Drop for WriteCallbackPhaseTimer<'_> {
 }
 
 impl WriteCallbackPhases {
+    /// Record where the callback's read-only prefix ends and its first write
+    /// statement begins. DEFERRED attempts report the write-lock hold from
+    /// this mark instead of from `BEGIN`.
+    pub fn mark_write_upgrade(&self) {
+        if self.write_upgrade.get().is_none() {
+            self.write_upgrade.set(Some(Instant::now()));
+        }
+    }
+
+    /// Write-lock hold measured from the first-write mark, when present.
+    pub(crate) fn held_since_write_upgrade(&self, now: Instant) -> Option<Duration> {
+        self.write_upgrade
+            .get()
+            .map(|started| now.duration_since(started))
+    }
+
     pub(crate) fn reset(&self) {
-        for slot in &self.0 {
+        self.write_upgrade.set(None);
+        for slot in &self.phases {
             slot.set(None);
         }
     }
 
     pub(crate) fn log_value(&self) -> Option<impl tracing::Value + '_> {
-        self.0
+        self.phases
             .iter()
             .any(|slot| slot.get().is_some())
             .then(|| tracing::field::display(self))
@@ -77,7 +97,7 @@ impl WriteCallbackPhases {
 impl fmt::Display for WriteCallbackPhases {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut separator = "";
-        for (name, slot) in PHASE_NAMES.iter().zip(&self.0) {
+        for (name, slot) in PHASE_NAMES.iter().zip(&self.phases) {
             if let Some(elapsed) = slot.get() {
                 write!(f, "{separator}{name}:{}", elapsed.as_micros())?;
                 separator = ",";

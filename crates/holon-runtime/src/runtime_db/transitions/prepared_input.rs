@@ -3368,17 +3368,21 @@ impl RuntimeTransitionRepository<'_> {
         );
         let measure_defer = prepared.is_task_result_defer();
         let write_context = prepared.command.write_context();
-        let settle_phases = matches!(
+        let queue_phases = matches!(
             prepared.command.as_ref(),
-            InputTransitionCommand::Queue(queue) if queue.command.operation == QueueOperation::Settle
+            InputTransitionCommand::Queue(queue)
+                if matches!(
+                    queue.command.operation,
+                    QueueOperation::Admit | QueueOperation::Claim | QueueOperation::Settle
+                )
         )
         .then(WriteCallbackPhases::default);
-        let phases = settle_phases.as_ref();
+        let phases = queue_phases.as_ref();
         let queue = match prepared.command.as_ref() {
             InputTransitionCommand::Queue(queue)
                 if matches!(
                     queue.command.operation,
-                    QueueOperation::Admit | QueueOperation::Claim
+                    QueueOperation::Admit | QueueOperation::Claim | QueueOperation::Settle
                 ) =>
             {
                 Some(queue)
@@ -3510,6 +3514,12 @@ impl RuntimeTransitionRepository<'_> {
             if let Some(lane) = &prepared.work_command_lane {
                 lane.validate(tx, &scope.agent_id)?;
             }
+            // The history-sensitive preflight prefix ends here. From the
+            // first write statement on, a DEFERRED attempt holds the SQLite
+            // write lock; record that upgrade point for lock-hold reporting.
+            if let Some(phases) = phases {
+                phases.mark_write_upgrade();
+            }
             let facts = preflight.scope_read.facts();
             let mut supervised_parent_applied = false;
             let mut inserted_stop = None;
@@ -3535,6 +3545,8 @@ impl RuntimeTransitionRepository<'_> {
                 cleanup_input: preflight.cleanup.as_ref(),
             };
             let settle_business = WriteCallbackPhase::QueueBusiness.start(phases);
+            let business_dispatch_stage =
+                measure_queue.then(|| attribution::QUEUE_INPUT_BUSINESS_DISPATCH.start());
             let (mut value, mut result) = match prepared.command.as_ref() {
                 InputTransitionCommand::Audit {
                     agent_id,
@@ -3965,6 +3977,7 @@ impl RuntimeTransitionRepository<'_> {
                     }
                 }
             };
+            drop(business_dispatch_stage);
             drop(settle_business);
             let _settle_finalization = WriteCallbackPhase::QueueFinalize.start(phases);
             let _queue_finalization =
@@ -3985,7 +3998,11 @@ impl RuntimeTransitionRepository<'_> {
             // D3 Result writes, once, before the whole-transaction receipt.
             let actual_work = prepared.actual_work_keys(&value.effects);
             if let Some(budget) = &mut preflight.memory_budget {
-                budget.before_finalizer_tx(tx)?;
+                {
+                    let _stage =
+                        measure_queue.then(|| attribution::QUEUE_FINALIZER_MEMORY_BUDGET.start());
+                    budget.before_finalizer_tx(tx)?;
+                }
             }
             let final_request = preflight
                 .memory_budget
@@ -4027,7 +4044,9 @@ impl RuntimeTransitionRepository<'_> {
                         None => final_state,
                     };
                 let work = if preflight.finish_memory.is_some() {
-                    let (facts, view) =
+                    let (facts, view) = {
+                        let _stage =
+                            measure_queue.then(|| attribution::WORK_FINALIZER_REGISTER.start());
                         crate::runtime_db::work_snapshot::register_work_writes_with_view_tx(
                             tx,
                             proof,
@@ -4035,18 +4054,23 @@ impl RuntimeTransitionRepository<'_> {
                             &result_briefs,
                             final_state,
                             &final_request,
-                        )?;
+                        )?
+                    };
                     final_work_view = Some(view);
                     facts
                 } else {
-                    crate::runtime_db::work_snapshot::register_work_writes_tx(
-                        tx,
-                        proof,
-                        actual,
-                        &result_briefs,
-                        final_state,
-                        &final_request,
-                    )?
+                    {
+                        let _stage =
+                            measure_queue.then(|| attribution::WORK_FINALIZER_REGISTER.start());
+                        crate::runtime_db::work_snapshot::register_work_writes_tx(
+                            tx,
+                            proof,
+                            actual,
+                            &result_briefs,
+                            final_state,
+                            &final_request,
+                        )?
+                    }
                 };
                 value.effects.work_input_preparation = Some(WorkInputPreparation {
                     scope: scope.clone(),
@@ -4482,8 +4506,35 @@ impl RuntimeTransitionRepository<'_> {
             // invisibly consume extra attempts inside the generic write queue.
             self.db.transaction_once_with_context(write_context, commit)
         } else if let Some(phases) = phases {
-            self.db
-                .transaction_with_callback_phases(write_context, phases, commit)
+            // Queue admit/claim/settle callbacks start with a history-sensitive
+            // read-only preflight. Run the attempt DEFERRED so those reads hold
+            // no SQLite write lock and the first write statement upgrades it.
+            // A concurrent writer that invalidated the read snapshot rolls the
+            // attempt back definitely-not-committed; retry once on the
+            // immediate path, which owns the bounded busy retry policy.
+            let deferred = self.db.transaction_deferred_once_with_callback_phases(
+                write_context.clone(),
+                phases,
+                |tx| commit(tx),
+            );
+            match deferred {
+                Ok(value) => Ok(value),
+                Err(error)
+                    if crate::runtime_db::persistence_certainty(&error)
+                        == Some(
+                            crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
+                        )
+                        && crate::runtime_db::is_sqlite_busy_snapshot(&error) =>
+                {
+                    tracing::debug!(
+                        operation = write_context.operation(),
+                        "queue deferred write raced a concurrent writer; retrying on the immediate path"
+                    );
+                    self.db
+                        .transaction_with_callback_phases(write_context, phases, |tx| commit(tx))
+                }
+                Err(error) => Err(error),
+            }
         } else {
             self.db.transaction_with_context(write_context, commit)
         }

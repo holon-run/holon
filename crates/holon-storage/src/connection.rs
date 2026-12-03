@@ -639,7 +639,15 @@ fn run_transaction_attempt<T>(
             let committed_at = Instant::now();
             let commit_elapsed = committed_at.duration_since(callback_finished_at);
             let elapsed = committed_at.duration_since(started_at);
-            let held_write_lock = elapsed.saturating_sub(begin_wait);
+            // DEFERRED attempts hold the SQLite write lock only from the
+            // callback's first write statement; report that window when the
+            // callback marked its read-to-write upgrade.
+            let held_write_lock = match begin {
+                RuntimeDbTransactionBegin::Deferred => callback_phases
+                    .and_then(|phases| phases.held_since_write_upgrade(committed_at))
+                    .unwrap_or_else(|| elapsed.saturating_sub(begin_wait)),
+                RuntimeDbTransactionBegin::Immediate => elapsed.saturating_sub(begin_wait),
+            };
             commit.map_err(|error| {
                 tracing::warn!(
                     operation = context.operation,
@@ -710,6 +718,7 @@ fn run_transaction_attempt<T>(
                 held_write_lock_us = held_write_lock.as_micros(),
                 callback_us = callback_elapsed.as_micros(),
                 commit_us = commit_elapsed.as_micros(),
+                callback_phases_us = callback_phases.and_then(WriteCallbackPhases::log_value),
                 "runtime db write committed"
             );
             Ok(value)

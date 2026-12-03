@@ -1162,6 +1162,20 @@ impl RuntimeDb {
             .append_wait_deferred_once_with_context(context, f)
     }
 
+    /// Same DEFERRED one-shot attempt as
+    /// [`Self::transaction_deferred_once_with_context`], with a callback
+    /// phase recorder so the callback can mark its read-to-write upgrade.
+    #[track_caller]
+    pub(crate) fn transaction_deferred_once_with_callback_phases<T>(
+        &self,
+        context: RuntimeDbWriteContext,
+        phases: &WriteCallbackPhases,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.writer
+            .append_wait_deferred_once_with_callback_phases(context, Some(phases), f)
+    }
+
     #[track_caller]
     #[cfg(test)]
     pub(crate) fn recovery_transaction_once<T>(
@@ -1682,6 +1696,22 @@ impl RuntimeDb {
                 .with_context(|| format!("invalid visibility policy generation {value}"))
         })
     }
+}
+
+/// `SQLITE_BUSY_SNAPSHOT` (517): a DEFERRED transaction's first write could
+/// not upgrade to the write lock because another writer committed after the
+/// read snapshot began. The attempt is rolled back definitely-not-committed;
+/// callers own the bounded retry decision.
+pub(crate) fn is_sqlite_busy_snapshot(error: &anyhow::Error) -> bool {
+    error.chain().any(|source| {
+        source
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|failure| {
+                failure.sqlite_error().is_some_and(|sqlite| {
+                    sqlite.extended_code == rusqlite::ffi::SQLITE_BUSY_SNAPSHOT
+                })
+            })
+    })
 }
 
 fn ensure_runtime_identity_metadata(connection: &Connection) -> Result<()> {
