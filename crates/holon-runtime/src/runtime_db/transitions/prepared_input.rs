@@ -3514,16 +3514,16 @@ impl RuntimeTransitionRepository<'_> {
             if let Some(lane) = &prepared.work_command_lane {
                 lane.validate(tx, &scope.agent_id)?;
             }
-            // The history-sensitive preflight prefix ends here. From the
-            // first write statement on, a DEFERRED attempt holds the SQLite
-            // write lock; record that upgrade point for lock-hold reporting.
-            if let Some(phases) = phases {
-                phases.mark_write_upgrade();
-            }
+            let mark_write_upgrade = || {
+                if let Some(phases) = phases {
+                    phases.mark_write_upgrade();
+                }
+            };
             let facts = preflight.scope_read.facts();
             let mut supervised_parent_applied = false;
             let mut inserted_stop = None;
             let child_source_phase = if prepared.original_child_terminal().is_some() {
+                mark_write_upgrade();
                 Some(
                     preflight
                         .task_transaction
@@ -3544,7 +3544,6 @@ impl RuntimeTransitionRepository<'_> {
                 input_scope: Some(scope.clone()),
                 cleanup_input: preflight.cleanup.as_ref(),
             };
-            let settle_business = WriteCallbackPhase::QueueBusiness.start(phases);
             let business_dispatch_stage =
                 measure_queue.then(|| attribution::QUEUE_INPUT_BUSINESS_DISPATCH.start());
             let (mut value, mut result) = match prepared.command.as_ref() {
@@ -3860,6 +3859,8 @@ impl RuntimeTransitionRepository<'_> {
                             admission.child_incarnation,
                         )? {
                             Some(task) => {
+                                mark_write_upgrade();
+                                let _business = WriteCallbackPhase::QueueBusiness.start(phases);
                                 upsert_task_tx(tx, &task)?;
                                 supervised_parent_applied = true;
                                 true
@@ -3880,6 +3881,8 @@ impl RuntimeTransitionRepository<'_> {
                             memory_ledger,
                             preflight.memory_budget.as_mut(),
                         )?;
+                        mark_write_upgrade();
+                        let _business = WriteCallbackPhase::QueueBusiness.start(phases);
                         acknowledge_frozen_stopped_provider_pause_tx(tx, frozen)?;
                         // The frozen ACK never enters the generic queue writer:
                         // repeating the Stop-owned terminal Upsert is Idempotent
@@ -3925,6 +3928,7 @@ impl RuntimeTransitionRepository<'_> {
                                 .as_mut()
                                 .and_then(|tasks| tasks.take_result()),
                             message_wait_budget,
+                            phases,
                         )?
                     } else {
                         TransitionCommit::default()
@@ -3978,7 +3982,6 @@ impl RuntimeTransitionRepository<'_> {
                 }
             };
             drop(business_dispatch_stage);
-            drop(settle_business);
             let _settle_finalization = WriteCallbackPhase::QueueFinalize.start(phases);
             let _queue_finalization =
                 measure_queue.then(|| attribution::QUEUE_INPUT_FINALIZATION.start());
@@ -4010,7 +4013,7 @@ impl RuntimeTransitionRepository<'_> {
                 .map(|budget| budget.work_request(work_request))
                 .transpose()?
                 .unwrap_or_else(|| work_request.clone());
-            let mut final_work_view = None;
+            let mut final_memory_work = None;
             if let Some(proof) = &preflight.work_proof {
                 let actual = &actual_work;
                 let result_briefs = value
@@ -4043,6 +4046,7 @@ impl RuntimeTransitionRepository<'_> {
                         }
                         None => final_state,
                     };
+                mark_write_upgrade();
                 let work = if preflight.finish_memory.is_some() {
                     let (facts, view) = {
                         let _stage =
@@ -4056,7 +4060,10 @@ impl RuntimeTransitionRepository<'_> {
                             &final_request,
                         )?
                     };
-                    final_work_view = Some(view);
+                    // The Work finalizer compared this exact State to canonical
+                    // SQL. Neither memory membership branch writes State.
+                    crate::diagnostics::resource_io::admit_cloned_value(final_state)?;
+                    final_memory_work = Some((view, final_state.clone()));
                     facts
                 } else {
                     {
@@ -4091,6 +4098,7 @@ impl RuntimeTransitionRepository<'_> {
                 start,
             }) = &prepared.memory
             {
+                mark_write_upgrade();
                 crate::runtime_db::dispatch_memory::install_dispatch_memory_start_tx(
                     tx,
                     start,
@@ -4151,6 +4159,7 @@ impl RuntimeTransitionRepository<'_> {
                     if let Some(budget) = &mut preflight.memory_budget {
                         budget.detached_member(&actual_work, &refs, &prepared.descriptor)?;
                     }
+                    mark_write_upgrade();
                     let record = crate::runtime_db::dispatch_memory::record_detached_memory_tx(
                         token,
                         actual_work,
@@ -4160,27 +4169,21 @@ impl RuntimeTransitionRepository<'_> {
                 }
             }
             if let Some(token) = preflight.finish_memory {
-                let state =
-                    crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
-                        .scope_facts()?
-                        .state
-                        .context("memory finish requires final business State")?;
+                let (work, state) = final_memory_work
+                    .as_ref()
+                    .context("memory finish omitted exact final Work view and State")?;
                 let final_work = preflight
                     .memory_budget
                     .as_mut()
                     .context("memory finish omitted original transaction budget")?
-                    .capture_final_work(
-                        tx,
-                        final_work_view
-                            .as_ref()
-                            .context("memory finish omitted exact final Work view")?,
-                        &state,
-                    )?;
+                    .capture_final_work(tx, work, state)?;
+                mark_write_upgrade();
                 let memory = crate::runtime_db::dispatch_memory::finish_dispatch_memory_tx(
                     token,
-                    &state,
+                    state,
                     final_work,
                     work_request,
+                    queue.and(value.effects.execution_protocol.as_ref()),
                 )?;
                 if let Some(final_state) = memory.effects.agent_state {
                     if let Some(outer_state) = &mut value.effects.agent_state {
@@ -4206,6 +4209,7 @@ impl RuntimeTransitionRepository<'_> {
                 && value.effects.task_delta.is_none()
                 && !matches!(prepared.command.as_ref(), InputTransitionCommand::Timer(_))
             {
+                mark_write_upgrade();
                 if let Some((delta, guards)) =
                     crate::runtime_db::task_snapshot::register_task_source_metadata_tx(
                         tx,
@@ -4226,6 +4230,7 @@ impl RuntimeTransitionRepository<'_> {
                 unchanged.finish(&mut value)?;
             }
             if let Some(tasks) = preflight.task_transaction {
+                mark_write_upgrade();
                 let _defer_finalization =
                     measure_defer.then(|| attribution::TASK_RESULT_DEFER_FINALIZATION.start());
                 if prepared.original_child_terminal().is_some() {
@@ -4277,6 +4282,7 @@ impl RuntimeTransitionRepository<'_> {
                 value.effects.fault = task.command.fault;
             }
             if let Some(scheduling) = preflight.scheduling_transaction {
+                mark_write_upgrade();
                 scheduling.finish(
                     tx,
                     &mut value,
@@ -4334,6 +4340,7 @@ impl RuntimeTransitionRepository<'_> {
                 )?);
             }
             if let Some(native) = preflight.native_input {
+                mark_write_upgrade();
                 native.finish_delta_tx(
                     tx,
                     &mut value.effects.input_evidence_delta,
@@ -4450,6 +4457,7 @@ impl RuntimeTransitionRepository<'_> {
                     .collect(),
             };
             if let Some(base) = &prepared.auto_base_descriptor {
+                mark_write_upgrade();
                 crate::runtime_db::dispatch_memory::insert_original_auto_memory_tx(
                     tx,
                     base,
@@ -4464,6 +4472,7 @@ impl RuntimeTransitionRepository<'_> {
                 let _defer_receipt =
                     measure_defer.then(|| attribution::TASK_RESULT_DEFER_RECEIPT.start());
                 let _settle_receipt = WriteCallbackPhase::QueueReceiptPersist.start(phases);
+                mark_write_upgrade();
                 insert_input_mutation_receipt_tx(tx, &prepared.descriptor, &outcome, Utc::now())?
             };
             // A successful no-op still wrote its receipt in this transaction.

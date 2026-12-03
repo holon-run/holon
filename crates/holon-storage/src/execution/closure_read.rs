@@ -16,6 +16,16 @@ pub struct ValidatedClosureProtocol {
     work_items: BTreeMap<String, WorkItemExecutionRecord>,
 }
 impl ValidatedClosureProtocol {
+    /// Project a canonical aggregate already qualified by the original writer.
+    pub fn from_canonical_state(
+        state: &holon_domain::execution_protocol::ExecutionProtocolState,
+    ) -> Self {
+        Self {
+            agent_id: state.agent_id.clone(),
+            work_items: state.work_items.clone(),
+        }
+    }
+
     pub fn into_work_items(
         self,
         agent_id: &str,
@@ -49,7 +59,15 @@ pub fn closure_protocol_material_tx(
         ("execution_protocol_attempts", "attempt_id"),
         ("execution_protocol_outcomes", "outcome_id"),
     ] {
-        let (count, total): (usize, usize) = tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM {table} WHERE agent_id=?1"), [agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (count, total, peak): (usize, usize, usize) = tx.query_row(
+            &format!(
+                "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0),
+                      COALESCE(MAX(length(CAST(payload_json AS BLOB))+length(CAST({id} AS BLOB))),0)
+                      FROM {table} WHERE agent_id=?1"
+            ),
+            [agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         inventory_records = inventory_records
             .checked_add(count)
             .context("closure inventory overflow")?;
@@ -57,7 +75,6 @@ pub fn closure_protocol_material_tx(
             .checked_add(total)
             .context("closure inventory overflow")?;
 
-        let peak: usize = tx.query_row(&format!("SELECT COALESCE(MAX(length(CAST(payload_json AS BLOB))+length(CAST({id} AS BLOB))),0) FROM {table} WHERE agent_id=?1"), [agent_id], |r| r.get(0))?;
         bytes = bytes
             .checked_add(
                 peak.checked_mul(2)

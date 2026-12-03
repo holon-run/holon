@@ -11,10 +11,28 @@ use super::*;
 pub(crate) struct WorkWriteProof {
     scope: InputEvidenceScope,
     base_revision: u64,
+    coverage: Option<WorkCoverage>,
     before: BTreeMap<WorkKey, Option<StoredRecord>>,
     original_recovery: bool,
     decoded_state: Option<super::super::context_inputs::ContextStateDecode>,
     preparation_guards: Vec<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
+}
+
+fn validate_coverage_revision_tx(tx: &Transaction<'_>, proof: &WorkWriteProof) -> Result<()> {
+    // The prepared writer owns the only Work coverage finalizer in this
+    // transaction. Still reject a changed revision or row presence.
+    let revision: Option<u64> = tx
+        .query_row(
+            "SELECT revision FROM work_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
+            params![proof.scope.agent_id, proof.scope.identity_incarnation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    ensure!(
+        revision == proof.coverage.as_ref().map(|coverage| coverage.revision),
+        "Work proof coverage changed before finalization"
+    );
+    Ok(())
 }
 
 impl WorkWriteProof {
@@ -165,9 +183,11 @@ fn prepare(
         }
         before.insert(key.clone(), stored);
     }
+    let coverage = loader::current_coverage(tx, scope)?;
     Ok(WorkWriteProof {
         scope: scope.clone(),
-        base_revision: loader::current_coverage(tx, scope)?.map_or(1, |coverage| coverage.revision),
+        base_revision: coverage.as_ref().map_or(1, |coverage| coverage.revision),
+        coverage,
         before,
         original_recovery,
         decoded_state: scope_read.decoded_state(),
@@ -181,13 +201,7 @@ pub(crate) fn preflight_work_write_snapshot_tx(
     request: &WorkDomainLoadRequest,
 ) -> Result<WorkBootstrapSnapshot> {
     // Preflight uses the proof's original scope and never advances its base.
-    ensure!(
-        loader::current_coverage(tx, &proof.scope)?
-            .as_ref()
-            .map_or(1, |coverage| coverage.revision)
-            == proof.base_revision,
-        "Work preflight proof base changed"
-    );
+    validate_coverage_revision_tx(tx, proof)?;
     loader::preflight_original_work_snapshot_tx(
         tx,
         &proof.scope,
@@ -322,15 +336,9 @@ fn register_work_writes_inner_tx(
     );
     let original_coverage = {
         let _stage = crate::diagnostics::attribution::WORK_FINALIZER_COVERAGE.start();
-        loader::current_coverage(tx, &proof.scope)?
+        validate_coverage_revision_tx(tx, proof)?;
+        &proof.coverage
     };
-    ensure!(
-        original_coverage
-            .as_ref()
-            .map_or(1, |coverage| coverage.revision)
-            == proof.base_revision,
-        "Work proof coverage changed before finalization"
-    );
     let mut coverage = original_coverage
         .clone()
         .or_else(|| Some(empty_coverage(proof.base_revision)));
@@ -751,4 +759,31 @@ fn original_work_proof_reuses_canonical_state_and_rejects_changed_final_state() 
     drop(decoded);
     assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+#[test]
+fn original_work_proof_checks_coverage_presence_and_revision() -> Result<()> {
+    let (_home, db) = super::tests::fresh()?;
+    let scope = InputEvidenceScope {
+        agent_id: "agent-a".into(),
+        identity_incarnation: 1,
+    };
+    db.transaction(|tx| {
+        tx.execute(
+            "DELETE FROM work_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
+            params![scope.agent_id, scope.identity_incarnation],
+        )?;
+        let before = prepare_work_write_tx(tx, &scope, &BTreeSet::new())?;
+        validate_coverage_revision_tx(tx, &before)?;
+        // A missing row uses logical revision 1. Inserting a row at
+        // revision 1 must not pass the observed absence fence.
+        loader::persist_coverage(tx, &scope, &empty_coverage(1))?;
+        assert!(validate_coverage_revision_tx(tx, &before).is_err());
+        let observed = prepare_work_write_tx(tx, &scope, &BTreeSet::new())?;
+        validate_coverage_revision_tx(tx, &observed)?;
+        loader::persist_coverage(tx, &scope, &empty_coverage(2))?;
+        assert!(validate_coverage_revision_tx(tx, &observed).is_err());
+        Ok(())
+    })
 }

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, io};
 
 use anyhow::{anyhow, Context, Result};
 use holon_domain::execution_protocol::{
-    self, ExecutionOutcomeRecord, ExecutionProtocolState, WorkItemExecutionRecord,
+    self, ExecutionAttempt, ExecutionOutcomeRecord, ExecutionProtocolState, WorkItemExecutionRecord,
 };
 use rusqlite::{params, Connection, Transaction};
 use serde::de::DeserializeOwned;
@@ -37,15 +37,55 @@ pub fn load_committed_work_item_tx(
     agent_id: &str,
     work_item_id: &str,
 ) -> Result<WorkItemExecutionRecord> {
-    let payload: String = tx
-        .query_row(
-            "SELECT payload_json FROM execution_protocol_work_items
-             WHERE agent_id=?1 AND work_item_id=?2",
-            params![agent_id, work_item_id],
-            |row| row.get(0),
-        )
+    let mut statement = tx.prepare(
+        "SELECT payload_json, source_revision||':'||generation||':'||lifecycle_state
+         FROM execution_protocol_work_items WHERE agent_id=?1 AND work_item_id=?2",
+    )?;
+    let mut rows = statement.query(params![agent_id, work_item_id])?;
+    let row = rows
+        .next()?
         .context("committed touched work execution disappeared")?;
-    Ok(serde_json::from_str(&payload)?)
+    let (record, _) = project_legacy_in_flight_work_item(
+        tx,
+        agent_id,
+        work_item_id,
+        borrowed_sql_text(row, 0)?,
+        borrowed_sql_text(row, 1)?,
+    )?;
+    Ok(record)
+}
+
+pub fn load_committed_attempt_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    attempt_id: &str,
+    material: ExecutionReadMaterial,
+) -> Result<ExecutionAttempt> {
+    let mut statement = tx.prepare(
+        "SELECT payload_json FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2",
+    )?;
+    let mut rows = statement.query(params![agent_id, attempt_id])?;
+    let row = rows
+        .next()?
+        .context("committed touched attempt disappeared")?;
+    let payload = borrowed_sql_text(row, 0)?;
+    (material.admit_typed_json_payload)(payload)?;
+    Ok(serde_json::from_str(payload)?)
+}
+
+pub fn load_committed_outcome_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    outcome_id: &str,
+) -> Result<ExecutionOutcomeRecord> {
+    let mut statement = tx.prepare(
+        "SELECT payload_json FROM execution_protocol_outcomes WHERE agent_id=?1 AND outcome_id=?2",
+    )?;
+    let mut rows = statement.query(params![agent_id, outcome_id])?;
+    let row = rows
+        .next()?
+        .context("committed touched outcome disappeared")?;
+    decode_outcome_record_with_migration(borrowed_sql_text(row, 0)?)
 }
 
 /// The pre-v47 offline fallback can open a database before schema migrations.
