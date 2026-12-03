@@ -1,5 +1,7 @@
 use super::super::*;
 use super::support::*;
+use crate::provider::ProviderTurnRequest;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing_subscriber::prelude::*;
@@ -179,14 +181,38 @@ fn print_stages(stages: &[StageSample]) {
     }
 }
 
+struct AttributionProvider {
+    text: StubProvider,
+    emit_tool_once: AtomicBool,
+}
+
+#[async_trait]
+impl AgentProvider for AttributionProvider {
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let mut response = self.text.complete_turn(request).await?;
+        if self.emit_tool_once.swap(false, Ordering::Relaxed) {
+            response.blocks = vec![ModelBlock::ToolUse {
+                id: "issue4800_tool".into(),
+                name: "ExecCommand".into(),
+                input: serde_json::json!({ "cmd": "echo attribution" }),
+                kind: Default::default(),
+                provider_data: None,
+            }];
+        }
+        Ok(response)
+    }
+
+    fn configured_model_refs(&self) -> Vec<String> {
+        self.text.configured_model_refs()
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn issue4800_write_lock_history_attribution() {
-    // The regression matrix keeps history large enough for the history
-    // sensitive reads to dominate the callback. The full cardinality sweep
-    // (1000 turns) stays available as a diagnostic via ISSUE4800_FULL_MATRIX=1.
-    let matrix: &[(usize, usize)] = &match std::env::var("ISSUE4800_FULL_MATRIX") {
-        Ok(value) if value == "1" => vec![(1000, 5)],
-        _ => vec![(200, 3)],
+    // Include a zero-history baseline and opt in to the largest case.
+    let matrix: &[(usize, usize)] = match std::env::var("ISSUE4800_FULL_MATRIX") {
+        Ok(value) if value == "1" => &[(0, 3), (200, 3), (1000, 5)],
+        _ => &[(0, 3), (200, 3)],
     };
     let collector = WriteCollector::default();
     // Stage events may be emitted from blocking worker threads; a thread-local
@@ -197,12 +223,16 @@ async fn issue4800_write_lock_history_attribution() {
     for &(history_turns, measured_turns) in matrix.iter() {
         let dir = tempdir().unwrap();
         let workspace = tempdir().unwrap();
+        let provider = Arc::new(AttributionProvider {
+            text: StubProvider::new("offline attribution reply"),
+            emit_tool_once: AtomicBool::new(false),
+        });
         let runtime = RuntimeHandle::new(
             "default",
             dir.path().to_path_buf(),
             workspace.path().to_path_buf(),
             "http://127.0.0.1:7878".into(),
-            Arc::new(StubProvider::new("offline attribution reply")),
+            provider.clone(),
             "default".into(),
             context_config(),
         )
@@ -215,8 +245,12 @@ async fn issue4800_write_lock_history_attribution() {
         {
             let mut inner = collector.0.lock().unwrap();
             inner.samples.clear();
+            inner.stages.clear();
             inner.measuring = true;
         }
+        // Keep filler turns unchanged and exercise both tool writes in the
+        // measured window at every history size.
+        provider.emit_tool_once.store(true, Ordering::Relaxed);
         let measured_started = Instant::now();
         for index in 0..measured_turns {
             send_operator_turn(&runtime, format!("measured turn {index}")).await;
@@ -256,7 +290,7 @@ async fn issue4800_write_lock_history_attribution() {
                 .max()
                 .unwrap_or(0);
             println!(
-                "ISSUE4800 op={operation} n={} callback_us_med={:?} held_us_med={:?} commit_us_med={:?} held_us_max={held_max}",
+                "ISSUE4800 op={operation} n={} callback_us_med={:?} held_us_med={:?} commit_us_med={:?} held_us_max={held_max} history_turns={history_turns}",
                 group.len(),
                 median(&mut callbacks),
                 median(&mut held),
@@ -304,9 +338,9 @@ async fn issue4800_write_lock_history_attribution() {
             "runtime_db.tool_execution",
             "runtime_db.tool_result",
         ] {
-            let Some(group) = by_operation.get(op) else {
-                continue;
-            };
+            let group = by_operation.get(op).unwrap_or_else(|| {
+                panic!("ISSUE4800 history_turns={history_turns} op={op} has no write samples")
+            });
             let non_deferred: Vec<&WriteSample> = group
                 .iter()
                 .filter(|sample| sample.begin_mode.as_deref() != Some("deferred"))
@@ -348,10 +382,6 @@ fn issue4800_probe_statements(data_dir: &std::path::Path, history_turns: usize) 
     use rusqlite::OpenFlags;
 
     let db_path = data_dir.join(".holon/state/runtime.sqlite");
-    if !db_path.is_file() {
-        println!("ISSUE4800 stmt history_turns={history_turns} db=missing");
-        return;
-    }
     let conn = rusqlite::Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -387,6 +417,12 @@ fn issue4800_probe_statements(data_dir: &std::path::Path, history_turns: usize) 
             })
             .unwrap_or(-1);
         println!("ISSUE4800 rows history_turns={history_turns} table={table} count={count}");
+        if table == "tool_executions" {
+            assert!(
+                count > 0,
+                "ISSUE4800 history_turns={history_turns} must persist a tool execution, got count={count}",
+            );
+        }
     }
 
     let battery: Vec<(&str, &str, Vec<Box<dyn rusqlite::ToSql>>)> = vec![
