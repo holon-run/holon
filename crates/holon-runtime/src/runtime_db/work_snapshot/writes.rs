@@ -306,8 +306,11 @@ fn register_work_writes_inner_tx(
         final_state.id == proof.scope.agent_id,
         "Work final State scope mismatch"
     );
-    let scope_read = ContextDurableRead::new(tx, &proof.scope.agent_id)
-        .scope_read_using_decode(proof.decoded_state.as_ref())?;
+    let scope_read = {
+        let _stage = crate::diagnostics::attribution::WORK_FINALIZER_SCOPE_READ.start();
+        ContextDurableRead::new(tx, &proof.scope.agent_id)
+            .scope_read_using_decode(proof.decoded_state.as_ref())?
+    };
     let facts = scope_read.facts();
     ensure!(
         scope_is_current(tx, &proof.scope, facts, proof.original_recovery)?,
@@ -317,7 +320,10 @@ fn register_work_writes_inner_tx(
         facts.state.as_deref() == Some(final_state),
         "Work delta does not use exact final canonical State"
     );
-    let original_coverage = loader::current_coverage(tx, &proof.scope)?;
+    let original_coverage = {
+        let _stage = crate::diagnostics::attribution::WORK_FINALIZER_COVERAGE.start();
+        loader::current_coverage(tx, &proof.scope)?
+    };
     ensure!(
         original_coverage
             .as_ref()
