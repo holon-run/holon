@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **39 provider accounts**
-across **53 endpoints** and **431 models**.
+across **53 endpoints** and **432 models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -262,6 +262,7 @@ and capabilities.
 | `mistral` | `mistral-small-latest` | `mistral/mistral-small-latest` | 256000 | 16384 | — | ✅ |
 | `mistral` | `zai-glm-5-3` | `mistral/zai-glm-5-3` | 1048576 | 131072 | ✅ | — |
 | `mistral` | `zai-glm-5-3-flash` | `mistral/zai-glm-5-3-flash` | 1048576 | 131072 | ✅ | ✅ |
+| `mistral` | `zai-glm-5-4` | `mistral/zai-glm-5-4` | 1048576 | 128000 | ✅ | — |
 | `moonshot` | `kimi-k2.6` | `moonshot/kimi-k2.6` | 262144 | 262144 | ✅ | ✅ |
 | `moonshot` | `kimi-k2.7-code` | `moonshot/kimi-k2.7-code` | 262144 | 262144 | ✅ | ✅ |
 | `moonshot` | `kimi-k2.7-code-highspeed` | `moonshot/kimi-k2.7-code-highspeed` | 262144 | 262144 | ✅ | ✅ |

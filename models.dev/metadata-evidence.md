@@ -5,6 +5,39 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-04
+
+Pinned payload: SHA-256
+`76b0644279393a59cdc508e4dc901b2c5f09f06167cd49b609fd682aa4baf079`,
+6,713,204 bytes, sampled December 3, 2026 20:30 UTC, against main
+`57a851fb1`. Pinned refresh (with `--supplement-path`): 10 drafted / 56
+retained / 2 removed / 139 deferred.
+
+**New model metadata — GLM-5.4 (mistral@default/zai-glm-5-4).** Mirrors the
+reviewed mistral zai-glm-5-3 entry: context_window_tokens 1,048,576,
+effective_context_window_percent 95, auto_compact_token_limit 996,147,
+default_max_output_tokens and max_output_tokens_upper_limit 128,000 (pinned
+upstream sample value; Mistral official pages unreachable from this network,
+existence and 1M context corroborated by the official news announcement and
+search-index snippets), supports_reasoning true with low/high/max effort
+options, image_input false (conservative omission: third-party reports claim
+image input, the upstream sample does not). Field sources are `model_builtin`
+for reviewed fields and `derived` for budget fields, matching the sibling
+entries. Supplement ledger 58→59 models; coverage routes 584→585; docs tables
+gain one row (431→432). `metadata-review.json` gains the
+`mistral@default/zai-glm-5-4` baseline entry; `coverage --check` passes
+against it.
+
+Declined / deferred metadata signals: the 9 repeat drafted candidates carry no
+new official capacity evidence; the two MissingUpstream removals remain
+preserved per prior official-page listings; upstream description and capacity
+backfill drift on existing supplement entries (moonshot kimi-k3.1-pro, gemini
+flash) lacks endpoint-specific review and is not adopted; `mistral/zai-glm-5-4`
+upstream fields were adopted only after the December 3 day-zero announcement
+provided official existence evidence (the same candidate was declined on
+December 3 for lack of an official listing). Special endpoint membership shows
+no new mapped candidates; `amd-tokenlab` / `tokenharbor` stay unassociated.
+
 ## Incremental review: 2026-12-03
 
 Pinned payload: SHA-256
