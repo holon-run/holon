@@ -17,6 +17,8 @@ order: 100
 - 外部发送方（如 GitHub 仓库设置、监控报警系统或自建服务）能够通过网络访问该回调 URL（本机调试可使用内网或端口映射工具如 Cloudflare Tunnel / tailscale）。
 - 无需手写底层 JSON：通过 `holon agent trigger url`（或让具备 `ExternalTrigger` 能力的 Agent）获取回调 URL，再在对话中交待等待与核验规则。
 
+> **需要持久化缓冲 Webhook 载荷、去重或静默窗口合并唤醒？** 请改用 `holon inbox webhook url` 与 `holon inbox read` / `ack`；详情见[事件与定时器参考](/zh-CN/reference/events-and-timers.md#收件箱-webhook-与消费契约)和[用 Agent Inbox 统一收口外部通知](connect-event-inbox.md)。
+
 ---
 
 ## 操作步骤

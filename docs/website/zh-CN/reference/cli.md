@@ -128,6 +128,15 @@ holon (v0.61.0)
 │       ├── get  获取 Agent 模型覆盖
 │       ├── set  设置 Agent 模型覆盖
 │       └── clear 清除 Agent 模型覆盖
+├── inbox        读取并确认 Agent 的收件箱条目
+│   ├── status   显示收件箱水位线、未读总量与绑定健康状态
+│   ├── read     读取单条收件箱条目或分页浏览条目
+│   ├── ack      按条目 ID 或位置上限确认条目
+│   └── webhook  管理专用收件箱 Webhook 能力绑定
+│       ├── url     输出 Webhook 能力 URL（幂等确保存在）
+│       ├── list    列出脱敏后的 Webhook 绑定（不含 token）
+│       ├── rotate  轮换 Webhook token 并输出新 URL
+│       └── revoke  吊销 Webhook 绑定
 ├── skills         管理 skill
 │   ├── catalog    列出 Skill Library 目录
 │   ├── add        向库中添加 skill
@@ -354,6 +363,7 @@ JSON 模式会在 stdout 上只输出一个 `{ schema_version, command, status, 
 在停止流程中，stop 路径会在短暂延迟后复核进程存活状态，并将僵尸进程（状态 Z 或 X）正确视作
 已退出而非仍在运行的守护进程，避免因操作系统进程回收延迟引发多余的 TERM+KILL 失败报警。
 `holon daemon status` 通过有界的诊断检查报告就绪状态，并避免等待繁忙的运行时数据库。
+daemon 会在启动恢复完成前先行绑定监听端口，因此 `holon daemon status` 会立即返回结构化的 `startup` 阶段进度，而不是拒绝连接。
 `holon daemon quarantine` 直接从磁盘读取最近记录的启动隔离报告，无需连接运行中的
 daemon，即使 daemon 已离线也能查看被隔离的 Agent 启动故障。
 
@@ -365,6 +375,7 @@ holon daemon quarantine
 可以基于现有运行时目录启动。默认以只读方式运行（只读打开数据库，遇到需要迁移
 时以退出码 `22` 报告 `migration_required`）；当 daemon 已停止时，传入 `--migrate`
 可在执行同一套校验前先完成待处理的 schema 迁移与回填。
+其他只读的离线 CLI 查询命令遵循同一规则，不会隐式执行数据库 schema 迁移。
 
 ```bash
 holon daemon validate-startup
@@ -415,6 +426,13 @@ holon config credentials list    # 已存储的凭据配置
 `holon config providers remove` 和 `holon config credentials set/list/remove`。
 其他配置查看命令也会输出 JSON，但在其提供商/运行时 DTO 归属完全稳定之前仍属
 实验性。人类可读的帮助和文本输出与这些 JSON 契约相互独立。
+
+切换 `auth.mode`（例如从 `local` 切到 `oidc`）时，连续执行单键 `holon config set auth.*`
+会被 fail-closed 拒绝，避免中间状态破坏配置加载。请用 `--file` 一次性原子替换整段 `auth` 配置：
+
+```bash
+holon config set auth --file auth-section.json
+```
 
 ### 离线内置手册
 
@@ -535,6 +553,33 @@ holon events stream --after-seq 42 --max-events 100
 
 `events tail --offline` 会从本地运行时数据库读取同样稳定的事件信封，无需运行中
 的 daemon。在线和离线分页都返回原始事件信封；展示级别过滤属于客户端行为。
+
+### Agent 收件箱
+
+```bash
+holon inbox status
+holon inbox read --limit 20
+holon inbox read <ENTRY_ID>
+holon inbox read --ack-through 42 --limit 20
+holon inbox ack --id <ENTRY_ID>
+holon inbox ack --through 42
+holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 30000
+holon inbox webhook list
+holon inbox webhook rotate
+holon inbox webhook revoke
+```
+
+`holon inbox` 用于读取 Agent 的持久化收件箱账本并管理专用收件箱 Webhook 绑定。
+省略 `--agent <AGENT>` 时，Agent 子进程模式默认作用于调用方自身（格式异常的
+`HOLON_CALLER_*` 环境变量会按 fail-closed 拒绝），操作者模式默认作用于已配置的默认
+Agent。Agent 子进程只能访问自己的收件箱，且 `webhook` 子命令还要求持有
+`ExternalTrigger` 能力族权限。
+
+`read` 支持 `--binding <ID>`、`--group <KEY>`、`--group-by-key`、
+`--after <POSITION>`、`--ack-through <POSITION>`、`--limit <N>`（默认 50，上限
+200）与 `--include-acked`。`webhook url|rotate|revoke` 的 `--name` 默认为
+`"default"`；`url` 的 `--policy` 默认为 `coalesced`（可选 `coalesced` 或
+`quiet`），`--quiet-window-ms` 与 `--max-hold-ms` 默认为 `0`。
 
 ### 终端 UI
 

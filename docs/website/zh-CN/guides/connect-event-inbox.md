@@ -10,6 +10,8 @@ order: 105
 
 在[为 Agent 配置外部事件 Webhook](connect-external-events.md) 中介绍的直连 Webhook 适合“一个外部回调唤醒一个挂起任务”的点对点场景；而当多个 Agent 需要复用同一套仓库或邮箱监听源，或事件本身需要过滤、合并摘要、分批确认与归档时，更适合由 **Agent Inbox** 作为共享的本地事件收口层。
 
+> **内置单 Agent 收件箱 Webhook：** 如果你只需要为单个 Holon Agent 提供持久化 Webhook 缓冲、投递 ID 去重、静默窗口合并唤醒与 `read`/`ack` 游标管理，而不想额外部署 Node.js `agentinbox` 服务，可以直接使用 Holon 内置的 `holon inbox webhook` 与 `holon inbox status|read|ack`。详情见[事件与定时器参考](/zh-CN/reference/events-and-timers.md#收件箱-webhook-与消费契约)。
+
 ## 适用场景
 
 - 常驻代码审查或文档维护 Agent 需要长期关注仓库协作动态，同时针对单个 PR 挂载临时评审/CI 订阅并在合入后自动清理。
@@ -91,13 +93,13 @@ Agent Inbox 将**共享事件源**（按仓库、邮箱或群连接托管一次�
 
 ## Agent Inbox 与直连 Webhook 的分工对比
 
-| 对比维度 | 直连 Webhook（[配置外部事件](connect-external-events.md)） | Agent Inbox（`agentinbox`） |
-|---|---|---|
-| **最适用场景** | 单点对单点唤醒（单个 CI 回调、changedetection.io、GlitchTip 告警） | 多来源、需过滤、需复用或高突发通知（GitHub、邮箱、飞书） |
-| **连接器托管** | 外部服务直接向 Holon 回调 URL 发 POST | 本地 `agentinbox` 守护进程通过 `uxc` 统一托管共享源 |
-| **多 Agent 复用** | 每个 Agent 各自暴露并维护回调地址 | 一个共享仓库/邮箱源可同时服务多个 Agent，各自订阅不同子集 |
-| **突发与降噪能力** | 每次 POST 立即触发一次唤醒 | 支持结构化过滤、摘要线程聚合、有限批次拉取与 `--through` 确认 |
-| **回复与出站能力** | Agent 自行调用外部 CLI 或 API | 随条目附带受控 `DeliveryHandle` / 线程元数据（受 `AGENTS.md` 门禁约束） |
+| 对比维度 | 直连 Webhook（`holon agent trigger`） | 内置收件箱 Webhook（`holon inbox webhook`） | 外部 Agent Inbox（`@holon-run/agentinbox`） |
+|---|---|---|---|
+| **最适用场景** | 无状态单点对单点唤醒（单个 CI 回调、changedetection.io、GlitchTip） | 无需额外服务的单 Agent Webhook 缓冲、去重与合并唤醒 | 多来源、需过滤、需复用或高突发通知（GitHub、邮箱、飞书） |
+| **连接器托管** | 外部服务直接向 Holon 回调 URL 发 POST | 外部服务直接向 `/api/inbox/webhooks/:token` 发 POST | 本地 `agentinbox` 守护进程通过 `uxc` 统一托管共享源 |
+| **多 Agent 复用** | 每个 Agent 各自暴露并维护回调地址 | 每个 Agent 独立维护自己的收件箱账本与 Webhook 绑定 | 一个共享仓库/邮箱源可同时服务多个 Agent，各自订阅不同子集 |
+| **突发与降噪能力** | 每次 POST 立即触发一次唤醒 | 按投递 ID 去重、按静默窗口合并唤醒，支持有界 `read` / `ack` | 支持结构化过滤、摘要线程聚合、有限批次拉取与 `--through` 确认 |
+| **回复与出站能力** | Agent 自行调用外部 CLI 或 API | Agent 自行调用外部 CLI 或 API | 随条目附带受控 `DeliveryHandle` / 线程元数据（受 `AGENTS.md` 门禁约束） |
 
 两条路径底层都复用 Holon 的 `wake_hint` 唤醒机制，并遵守同一条安全红线：外部事件载荷永远不等于操作者授权。
 

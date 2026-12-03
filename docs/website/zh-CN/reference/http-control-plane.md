@@ -453,7 +453,7 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 
 **`DELETE /api/control/agents/:id`** — 永久删除 Agent
 
-调度异步删除 Agent 及其关联数据。传入 `?cascade_private_children=true` 可级联删除私有子 Agent。返回删除作业句柄。
+调度异步删除 Agent 及其关联数据。传入 `?cascade_private_children=true` 可级联删除私有子 Agent。在请求体中传入 `expected_incarnation` 时，会走与 `DeleteAgent` 工具统一的代际围栏安全清理路径，并可能返回提示性的 `caller_supervision_warning`。返回删除作业句柄。
 
 **`GET /api/control/agents/:id/delete-status`** — 查询删除作业状态
 
@@ -761,6 +761,62 @@ control token 凭据访问，拒绝受信任本地准入、浏览器 session 与
 请求体格式无效时返回 `400`，目标 Agent 或交互 ID 不存在时返回 `404`；若交互已被结算，返回 `409`
 并附带 `settled_reason`（`timed_out`、`cancelled` 或 `resolved`）。超时回退后补发的答复不会授予任何权限。
 
+### 收件箱与收件箱 Webhook
+
+Agent 收件箱控制路由要求标准控制平面认证；Agent 子进程调用方（`x-holon-caller-agent-id`）
+只能访问自己的收件箱，Webhook 管理路由（`webhooks*`）还要求持有 `ExternalTrigger` 能力族权限。
+
+**`GET /api/control/agents/:id/inbox/status`** — 收件箱水位线与健康状态
+
+返回 `head_position`、`retained_floor_position`、`eligible_wake_position`、
+`discharged_position`、唤醒重试诊断、未读总量（`unread_count`、`unread_bytes`、
+`oldest_unread_at`）以及 `bindings` 健康状态。
+
+**`GET /api/control/agents/:id/inbox/entries`** — 分页读取收件箱条目
+
+返回有界分页（`limit` 为 1–200，默认 50），支持 `after_position`、`binding_id`、
+`group_key`、`group_by_key` 与 `include_acked`。若 `after_position` 低于
+`retained_floor_position`，返回 `409 gap_detected`。
+
+**`GET /api/control/agents/:id/inbox/entries/:entry_id`** — 读取单条收件箱条目详情
+
+返回条目元数据及解码后的载荷（`payload_json`、`payload_text` 或 `payload_base64`），
+响应头附带 `Cache-Control: no-store`。
+
+**`POST /api/control/agents/:id/inbox/ack`** — 确认收件箱条目
+
+接收 `{"entry_ids": ["..."]}` 或 `{"through_position": N, "read_next": {...}}`。返回
+`ok`、`agent_id`、`acked_count` 及可选的 `page`。若 `through_position` 超过
+`head_position`，返回 `409 position_beyond_head`。
+
+**`GET /api/control/agents/:id/inbox/webhooks`** — 列出收件箱 Webhook 绑定
+
+列出脱敏后的 Webhook 绑定元数据（`binding_id`、`webhook_name`、`status`、
+`generation`、`notify_policy`、`quiet_window_ms`、`max_hold_ms`、
+`token_fingerprint` 与 `callback_base_url_is_loopback`），不会返回明文 token。
+
+**`POST /api/control/agents/:id/inbox/webhooks/ensure`** — 获取或按需创建收件箱 Webhook URL
+
+幂等返回或创建指定名称的 Webhook 绑定（`name` 默认 `"default"`，`policy` 默认
+`"coalesced"`，可选 `"coalesced"` 或 `"quiet"`，`quiet_window_ms` 与 `max_hold_ms`
+默认 `0`）。返回 `webhook_url` 与 `token_fingerprint`，附带 `Cache-Control: no-store`。
+
+**`POST /api/control/agents/:id/inbox/webhooks/rotate`** — 轮换收件箱 Webhook token
+
+轮换指定名称绑定（`name` 默认 `"default"`）的 token 并返回新的 `webhook_url`，附带 `Cache-Control: no-store`。
+
+**`POST /api/control/agents/:id/inbox/webhooks/revoke`** — 吊销收件箱 Webhook 绑定
+
+吊销指定名称的 Webhook 绑定（`name` 默认 `"default"`）。
+
+**`POST /api/inbox/webhooks/:webhook_token`** — 公开收件箱 Webhook 入口
+
+接收持 capability token 的 Webhook 请求（HTTP 请求体上限 `256 KB`），在不触发冷
+Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒桥。返回 `202 Accepted` 及
+`ok`、`binding_id`、`disposition`（`inserted`、`duplicate` 或 `coalesced_ping`）、
+`entry_id` 与 `position`。载荷超限时返回 `413 payload_too_large`；达到未读上限
+（`10,000` 条或 `64 MiB`）时返回 `429 inbox_backpressure`。
+
 **`GET /api/control/network/tailscale/serve`** — Tailscale Serve 状态
 
 返回当前 Tailscale Serve 的运行状态、本地目标端口以及激活的 tailnet 域名。`control_authentication_available` 表示有效的 TCP 控制认证，不暴露凭据；禁用认证不算可用。
@@ -824,6 +880,15 @@ Holon 支持托管由 Agent 自主拥有的静态 HTML/JS 应用。这些应用�
 返回应用目录下的静态资源文件（JS、CSS、图片、字体等）。服务内置路径安全检查，拒绝任何路径穿越或符号链接越界访问。
 
 ### 运行时管理
+
+**`GET /health`** — 免认证存活与启动探针
+
+daemon 在存储准备完成后立即绑定监听（listen-first 启动），直接返回 `200 OK`，包含
+`ok`、`healthy`、`startup`（`phase`：`starting`、`reconciling`、
+`preparing_default_agent` 或 `ready`，以及耗时与恢复计数）和 `disk_monitor`。
+启动恢复期间，`/api/control/runtime/status` 与 `/api/control/runtime/readiness`
+同样返回结构化的 `Starting` 状态，未匹配的业务路由则返回 `503 Service Unavailable`
+并附带 `Retry-After: 1`，直到启动完成。
 
 **`GET /api/control/runtime/status`** — 运行时状态
 

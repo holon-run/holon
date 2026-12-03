@@ -17,6 +17,8 @@ In Holon, you can connect external Webhook callbacks to an agent so it parks lon
 - Network reachability from the external sender (GitHub, CI server, or monitoring service) to the Holon HTTP port (use Cloudflare Tunnel or Tailscale for local development).
 - No manual JSON payload construction required: obtain the callback URL via `holon agent trigger url` (or an authorized agent with the `ExternalTrigger` capability), then drive waits and verification in conversation.
 
+> **Need webhook buffering, deduplication, or quiet-window coalescing?** Use `holon inbox webhook url` and `holon inbox read` / `ack` instead of `holon agent trigger url`; see [Events and timers](/reference/events-and-timers.md#inbox-webhooks-and-consumption) and [Unify external notifications with Agent Inbox](connect-event-inbox.md).
+
 ---
 
 ## Practical Steps

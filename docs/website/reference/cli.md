@@ -132,6 +132,15 @@ holon (v0.61.0)
 │       ├── get  Get agent model override
 │       ├── set  Set agent model override
 │       └── clear Clear agent model override
+├── inbox        Read and acknowledge an agent's inbox
+│   ├── status   Show inbox watermarks, unread totals, and binding health
+│   ├── read     Read one inbox entry or page through entries
+│   ├── ack      Acknowledge explicit entry IDs or all entries through a position
+│   └── webhook  Manage dedicated inbox webhook capability bindings
+│       ├── url     Print the capability webhook URL (idempotent ensure)
+│       ├── list    List sanitized webhook bindings (no tokens)
+│       ├── rotate  Rotate a webhook token and print the new URL
+│       └── revoke  Revoke a webhook binding
 ├── skills         Manage skills
 │   ├── catalog    List Skill Library catalog
 │   ├── add        Add a skill to the library
@@ -373,6 +382,8 @@ treats zombie processes (state Z or X) as exited rather than running daemons,
 preventing spurious TERM+KILL failures when system reaping lags behind process
 termination. `holon daemon status` reports readiness with bounded diagnostic
 checks and avoids waiting on a busy runtime database.
+The daemon binds its listeners before startup recovery completes, so `holon daemon status`
+responds immediately with structured `startup` progress instead of refusing connections.
 `holon daemon quarantine` reads the last recorded startup quarantine report
 directly from disk without contacting a running daemon, so operators can inspect
 isolated agent startup faults even when the daemon is offline.
@@ -386,6 +397,8 @@ against the existing runtime library without starting the daemon. It is
 read-only by default (opening the database read-only and exiting with `22` when
 `migration_required`); pass `--migrate` when the daemon is stopped to apply
 pending schema migrations and backfills before running the same checks.
+Other read-only offline CLI inspection commands follow the same rule and never
+apply database schema migrations implicitly.
 
 ```bash
 holon daemon validate-startup
@@ -481,6 +494,14 @@ Stable script-facing JSON contracts currently cover `holon config schema`,
 Other configuration inspection commands emit JSON too, but remain experimental
 until their provider/runtime DTO ownership is fully stabilized. Human-readable
 help and prose output are separate from these JSON contracts.
+
+When switching `auth.mode` (for example from `local` to `oidc`), sequential
+`holon config set auth.*` updates are rejected fail-closed so intermediate
+states never break config loading. Replace the full `auth` section atomically:
+
+```bash
+holon config set auth --file auth-section.json
+```
 
 ### Embedded manuals
 
@@ -611,6 +632,34 @@ holon events stream --after-seq 42 --max-events 100
 `events tail --offline` reads the same stable event envelope from the local
 runtime database without requiring a running daemon. Both online and offline
 pages return raw event envelopes; display-level filtering belongs in clients.
+
+### Agent inbox
+
+```bash
+holon inbox status
+holon inbox read --limit 20
+holon inbox read <ENTRY_ID>
+holon inbox read --ack-through 42 --limit 20
+holon inbox ack --id <ENTRY_ID>
+holon inbox ack --through 42
+holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 30000
+holon inbox webhook list
+holon inbox webhook rotate
+holon inbox webhook revoke
+```
+
+`holon inbox` reads an agent's persisted inbox ledger and manages dedicated
+inbox webhook bindings. Omit `--agent <AGENT>` to target the calling agent in
+agent subprocess mode (malformed `HOLON_CALLER_*` variables fail closed) or the
+configured default agent in operator mode. Agent subprocesses may access only
+their own inbox, and `webhook` subcommands require the `ExternalTrigger`
+capability family.
+
+`read` accepts `--binding <ID>`, `--group <KEY>`, `--group-by-key`,
+`--after <POSITION>`, `--ack-through <POSITION>`, `--limit <N>` (default 50,
+max 200), and `--include-acked`. `webhook url|rotate|revoke` default `--name`
+to `"default"`; `url` defaults `--policy` to `coalesced` (`coalesced` or
+`quiet`) and defaults `--quiet-window-ms` and `--max-hold-ms` to `0`.
 
 ### Terminal UI
 

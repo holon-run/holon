@@ -72,6 +72,49 @@ calling agent's own ID and require the `ExternalTrigger` capability family.
 Stopping an agent revokes its external triggers; do not assume a sender's old
 secret remains valid when the agent is restarted.
 
+## Inbox webhooks and consumption
+
+Use `ExternalTrigger` callbacks above for stateless `wake_hint` signals with no
+persisted payload buffer. When external senders burst, share a delivery ID, or
+require durable payload storage with quiet-window wake coalescing, use an
+agent's built-in **Inbox webhook** and read/acknowledge entries from its inbox:
+
+| Method and route | Contract |
+|---|---|
+| `POST /api/inbox/webhooks/:webhook_token` | Public capability-token ingress; returns `202 Accepted` with `binding_id`, `disposition` (`inserted`, `duplicate`, or `coalesced_ping`), `entry_id`, and `position` |
+| `GET /api/control/agents/:agent_id/inbox/status` | Return inbox watermarks, unread counts/bytes, wake retry state, and binding health |
+| `GET /api/control/agents/:agent_id/inbox/entries` | Page inbox entries (`after_position`, `binding_id`, `group_key`, `group_by_key`, `include_acked`, `limit` 1–200 default 50); returns `409 gap_detected` below `retained_floor_position` |
+| `GET /api/control/agents/:agent_id/inbox/entries/:entry_id` | Read one entry's metadata and decoded payload (`Cache-Control: no-store`) |
+| `POST /api/control/agents/:agent_id/inbox/ack` | Acknowledge `entry_ids` or `through_position` (optionally with `read_next`); returns `409 position_beyond_head` above `head_position` |
+| `GET /api/control/agents/:agent_id/inbox/webhooks` | List sanitized webhook bindings (`token_fingerprint`, `callback_base_url_is_loopback`) |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` | Idempotently return or provision a named webhook (`name` default `"default"`, `policy`: `coalesced` or `quiet`, `quiet_window_ms`, `max_hold_ms`; `Cache-Control: no-store`) |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | Rotate the named webhook token and return the new URL (`Cache-Control: no-store`) |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | Revoke the named webhook binding |
+
+Inbox webhook ingress maps standard headers when present:
+
+- **Deduplication ID**: first nonempty value of `Idempotency-Key`, `Webhook-Id`, `X-GitHub-Delivery`, or `X-Request-Id`.
+- **Event metadata**: `X-Holon-Event` or `X-GitHub-Event` (defaults to `"webhook"`), `X-Holon-Group-Key`, and `X-Holon-Subject`.
+- **Wake class**: `X-Holon-Wake-Class` (`immediate`, `windowed`, or `record_only`); when omitted, defaults to `windowed` if `quiet_window_ms > 0` and `immediate` otherwise.
+
+Inbound payloads remain untrusted external evidence and are committed without
+synchronously cold-starting a sleeping agent; the wake bridge schedules wakes
+asynchronously. HTTP ingress enforces a 256 KB body limit (`413
+payload_too_large` on payload overflow) and per-agent unread limits of 10,000
+entries or 64 MiB (`429 inbox_backpressure`).
+
+Operate an agent's inbox from the CLI with `holon inbox`:
+
+- `holon inbox status [--agent ID]`
+- `holon inbox read [<ENTRY_ID>] [--agent ID] [--binding ID] [--group KEY] [--group-by-key] [--after POS] [--ack-through POS] [--limit N] [--include-acked]`
+- `holon inbox ack [--agent ID] (--id ID... | --through POS)`
+- `holon inbox webhook url|list|rotate|revoke [--agent ID] [--name NAME]`
+
+In agent subprocess mode, `holon inbox` targets the calling agent and rejects
+access to other agents (`403 agent_scope_denied`); `holon inbox webhook`
+subcommands and the `/inbox/webhooks*` control routes also require the
+`ExternalTrigger` capability family.
+
 ## Timer operations
 
 | Operation | Operator CLI | Agent tool |
