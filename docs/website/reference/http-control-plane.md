@@ -515,7 +515,7 @@ Retries incomplete post-create bootstrap steps (template files, workspace bindin
 
 **`DELETE /api/control/agents/:id`** — Permanently delete agent
 
-Schedules asynchronous deletion of an agent and its data. Pass `?cascade_private_children=true` to delete private subagents. Returns a deletion job handle.
+Schedules asynchronous deletion of an agent and its data. Pass `?cascade_private_children=true` to delete private subagents. Supplying `expected_incarnation` in the request body selects the generation-fenced safe cleanup path shared with the `DeleteAgent` tool and may return an advisory `caller_supervision_warning`. Returns a deletion job handle.
 
 **`GET /api/control/agents/:id/delete-status`** — Query deletion job status
 
@@ -857,6 +857,69 @@ unknown, and `409` with `settled_reason` (`timed_out`, `cancelled`, or
 `resolved`) if the interaction already settled; late replies never grant authority
 after a timeout fallback.
 
+### Inbox and inbox webhooks
+
+Agent inbox control routes require standard control-plane authentication; agent
+subprocess callers (`x-holon-caller-agent-id`) may access only their own inbox,
+and webhook management routes (`webhooks*`) additionally require the
+`ExternalTrigger` capability family.
+
+**`GET /api/control/agents/:id/inbox/status`** — Inbox watermarks and health
+
+Returns `head_position`, `retained_floor_position`, `eligible_wake_position`,
+`discharged_position`, wake retry diagnostics, unread totals (`unread_count`,
+`unread_bytes`, `oldest_unread_at`), and `bindings` health.
+
+**`GET /api/control/agents/:id/inbox/entries`** — Page inbox entries
+
+Returns a bounded page (`limit` 1–200, default 50). Supports `after_position`,
+`binding_id`, `group_key`, `group_by_key`, and `include_acked`. Returns `409
+gap_detected` if `after_position` falls below `retained_floor_position`.
+
+**`GET /api/control/agents/:id/inbox/entries/:entry_id`** — Read inbox entry detail
+
+Returns entry metadata and decoded payload (`payload_json`, `payload_text`, or
+`payload_base64`) with `Cache-Control: no-store`.
+
+**`POST /api/control/agents/:id/inbox/ack`** — Acknowledge inbox entries
+
+Accepts `{"entry_ids": ["..."]}` or `{"through_position": N, "read_next": {...}}`.
+Returns `ok`, `agent_id`, `acked_count`, and optional `page`. Returns `409
+position_beyond_head` if `through_position` exceeds `head_position`.
+
+**`GET /api/control/agents/:id/inbox/webhooks`** — List inbox webhook bindings
+
+Lists sanitized webhook bindings (`binding_id`, `webhook_name`, `status`,
+`generation`, `notify_policy`, `quiet_window_ms`, `max_hold_ms`,
+`token_fingerprint`, and `callback_base_url_is_loopback`); tokens are never
+returned.
+
+**`POST /api/control/agents/:id/inbox/webhooks/ensure`** — Ensure inbox webhook URL
+
+Idempotently returns or provisions a named webhook binding (`name` defaults to
+`"default"`, `policy` defaults to `"coalesced"` (`"coalesced"` or `"quiet"`),
+`quiet_window_ms` and `max_hold_ms` default to `0`). Returns `webhook_url` and
+`token_fingerprint` with `Cache-Control: no-store`.
+
+**`POST /api/control/agents/:id/inbox/webhooks/rotate`** — Rotate inbox webhook token
+
+Rotates the named binding (`name` defaults to `"default"`) and returns the new
+`webhook_url` with `Cache-Control: no-store`.
+
+**`POST /api/control/agents/:id/inbox/webhooks/revoke`** — Revoke inbox webhook binding
+
+Revokes the named webhook binding (`name` defaults to `"default"`).
+
+**`POST /api/inbox/webhooks/:webhook_token`** — Public inbox webhook ingress
+
+Accepts capability-token webhook requests (`256 KB` HTTP body limit), commits
+the event to the agent's inbox without synchronously cold-starting the agent,
+and triggers the asynchronous wake bridge. Returns `202 Accepted` with `ok`,
+`binding_id`, `disposition` (`inserted`, `duplicate`, or `coalesced_ping`),
+`entry_id`, and `position`. Returns `413 payload_too_large` when payload limits
+are exceeded and `429 inbox_backpressure` when unread limits (`10,000` entries
+or `64 MiB`) are reached.
+
 **`GET /api/control/network/tailscale/serve`** — Tailscale Serve status
 
 Returns current Tailscale Serve status, target loopback port, and the active tailnet domain when configured. `control_authentication_available` indicates effective TCP control authentication without exposing credentials; disabled authentication does not qualify.
@@ -920,6 +983,16 @@ Serves the built `@holon/app-sdk` client artifact exposing `window.Holon`.
 Serves allowlisted static assets (JS, CSS, images, fonts) within the app root directory. Path traversal attempts and symlinks pointing outside the app root are rejected.
 
 ### Runtime management
+
+**`GET /health`** — Unauthenticated liveness and startup probe
+
+Bound immediately after storage preparation (listen-first startup), returning
+`200 OK` with `ok`, `healthy`, `startup` (`phase`: `starting`, `reconciling`,
+`preparing_default_agent`, or `ready`, elapsed ms, and recovery counters), and
+`disk_monitor`. During startup recovery, `/api/control/runtime/status` and
+`/api/control/runtime/readiness` also return the structured `Starting` state,
+while unmatched business routes return `503 Service Unavailable` with
+`Retry-After: 1` until startup completes.
 
 **`GET /api/control/runtime/status`** — Runtime status
 

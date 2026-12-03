@@ -47,6 +47,44 @@ Holon 按需为 Agent 创建默认的 `wake_hint` 接入凭据，不在初始化
 
 在 Agent 子进程模式下，`holon agent trigger` 及对应控制路由（`ensure`、`revoke`、`reset-callback` 与列表查询）仅限操作当前调用方自身的 Agent，且要求具备 `ExternalTrigger` 能力族权限。停止 Agent 会自动吊销其所有外部触发器；当 Agent 重新启动时，不要假定外部发送方保存的历史密钥依然有效。
 
+## 收件箱 Webhook 与消费契约
+
+上面的 `ExternalTrigger` 回调适合无状态、不保留载荷的纯 `wake_hint` 信号。当外部发送方
+存在突发潮汐、携带投递 ID 需要去重，或需要持久化缓冲载荷并按静默窗口合并唤醒时，请使用
+Agent 内置的**收件箱 Webhook**（Inbox Webhook），并从收件箱读取与确认条目：
+
+| 方法与路由 | 契约 |
+|---|---|
+| `POST /api/inbox/webhooks/:webhook_token` | 公开 capability-token 入口；返回 `202 Accepted` 及 `binding_id`、`disposition`（`inserted`、`duplicate` 或 `coalesced_ping`）、`entry_id` 与 `position` |
+| `GET /api/control/agents/:agent_id/inbox/status` | 返回收件箱水位线、未读条数与字节数、唤醒重试状态及绑定健康状态 |
+| `GET /api/control/agents/:agent_id/inbox/entries` | 分页读取收件箱条目（`after_position`、`binding_id`、`group_key`、`group_by_key`、`include_acked`、`limit` 1–200 默认 50）；游标低于 `retained_floor_position` 时返回 `409 gap_detected` |
+| `GET /api/control/agents/:agent_id/inbox/entries/:entry_id` | 读取单条条目元数据及解码后的载荷（`Cache-Control: no-store`） |
+| `POST /api/control/agents/:agent_id/inbox/ack` | 按 `entry_ids` 或 `through_position`（可选附带 `read_next`）确认条目；超过 `head_position` 返回 `409 position_beyond_head` |
+| `GET /api/control/agents/:agent_id/inbox/webhooks` | 列出脱敏后的 Webhook 绑定（`token_fingerprint`、`callback_base_url_is_loopback`） |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/ensure` | 幂等返回或创建命名 Webhook（`name` 默认 `"default"`，`policy` 为 `coalesced` 或 `quiet`，可设 `quiet_window_ms`、`max_hold_ms`；`Cache-Control: no-store`） |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/rotate` | 轮换命名 Webhook token 并返回新 URL（`Cache-Control: no-store`） |
+| `POST /api/control/agents/:agent_id/inbox/webhooks/revoke` | 吊销命名 Webhook 绑定 |
+
+收件箱 Webhook 入口会按以下规则映射常见请求头：
+
+- **去重 ID**：依次取 `Idempotency-Key`、`Webhook-Id`、`X-GitHub-Delivery` 或 `X-Request-Id` 中的首个非空值。
+- **事件元数据**：`X-Holon-Event` 或 `X-GitHub-Event`（默认 `"webhook"`）、`X-Holon-Group-Key` 与 `X-Holon-Subject`。
+- **唤醒级别**：`X-Holon-Wake-Class`（`immediate`、`windowed` 或 `record_only`）；未传时，若 `quiet_window_ms > 0` 则默认 `windowed`，否则默认 `immediate`。
+
+入站载荷仍属于非受信任外部证据；写入过程中不会同步冷启动处于休眠状态的 Agent，唤醒由异步
+唤醒桥按策略调度。HTTP 入口对请求体限制为 256 KB（超限返回 `413 payload_too_large`），
+单个 Agent 的未读上限为 10,000 条或 64 MiB（达到上限返回 `429 inbox_backpressure`）。
+
+CLI 可通过 `holon inbox` 操作收件箱：
+
+- `holon inbox status [--agent ID]`
+- `holon inbox read [<ENTRY_ID>] [--agent ID] [--binding ID] [--group KEY] [--group-by-key] [--after POS] [--ack-through POS] [--limit N] [--include-acked]`
+- `holon inbox ack [--agent ID] (--id ID... | --through POS)`
+- `holon inbox webhook url|list|rotate|revoke [--agent ID] [--name NAME]`
+
+在 Agent 子进程模式下，`holon inbox` 仅作用于调用方自身，跨 Agent 访问会返回
+`403 agent_scope_denied`；`holon inbox webhook` 子命令与 `/inbox/webhooks*` 控制路由同样要求持有 `ExternalTrigger` 能力族权限。
+
 ## 定时器操作
 
 | 操作 | 操作者 CLI | Agent 工具 |

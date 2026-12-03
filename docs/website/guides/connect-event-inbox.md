@@ -10,6 +10,8 @@ Use this guide when an agent needs to watch ongoing or bursty external notificat
 
 Direct webhooks covered in [Connect external events](connect-external-events.md) work well for one-to-one callbacks (such as a single pipeline or alert endpoint waking one parked task). When multiple agents share the same repositories or mailboxes, or when events arrive in bursts that need filtering, deduplication, and batch triage, use **Agent Inbox** (`agentinbox`) as the shared local ingress layer.
 
+> **Built-in single-agent Inbox Webhook:** If you only need durable webhook buffering, delivery-ID deduplication, quiet-window wake coalescing, and `read`/`ack` cursor tracking for one Holon agent without running the Node.js `agentinbox` service, Holon includes built-in `holon inbox webhook` and `holon inbox status|read|ack` commands. See [Events and timers](/reference/events-and-timers.md#inbox-webhooks-and-consumption).
+
 ## Applicable scenarios
 
 - A standing review or docs agent tracks ongoing GitHub repository activity and temporary per-PR CI/review threads, then cleans up each PR subscription after merge.
@@ -91,13 +93,13 @@ If a repository runs many CI workflows per push, you can also ask the agent to t
 
 ## Agent Inbox vs. direct webhooks
 
-| Dimension | Direct Webhook ([Connect external events](connect-external-events.md)) | Agent Inbox (`agentinbox`) |
-|---|---|---|
-| **Best for** | One-off or 1-to-1 callbacks (single CI hook, changedetection.io, GlitchTip) | Ongoing, multi-source, filtered, or shared notifications (GitHub, Email, Feishu) |
-| **Connector hosting** | External service posts directly to Holon's wake URL | Local `agentinbox` daemon hosts shared sources via `uxc` adapters |
-| **Multi-agent sharing** | Each agent exposes its own wake URL | One shared source serves multiple agents with separate subscription filters |
-| **Burst & noise handling** | Wakes immediately on every POST | Supports structured filters, digest grouping, bounded batch reads, and `--through` acks |
-| **Outbound reply handles** | Agent uses its own CLI/API tools | Includes source-scoped `DeliveryHandle` / `inbox` metadata when authorized |
+| Dimension | Direct Webhook (`holon agent trigger`) | Built-in Inbox Webhook (`holon inbox webhook`) | External Agent Inbox (`@holon-run/agentinbox`) |
+|---|---|---|---|
+| **Best for** | Stateless one-off wakeups (single CI hook, changedetection.io, GlitchTip) | Per-agent webhook buffering, deduplication, and coalesced wakes without extra services | Ongoing, multi-source, filtered, or shared notifications (GitHub, Email, Feishu) |
+| **Connector hosting** | External service posts directly to Holon's callback URL | External service posts directly to `/api/inbox/webhooks/:token` | Local `agentinbox` daemon hosts shared sources via `uxc` adapters |
+| **Multi-agent sharing** | Each agent exposes its own wake URL | Each agent owns its own inbox ledger and webhook bindings | One shared source serves multiple agents with separate subscription filters |
+| **Burst & noise handling** | Wakes immediately on every POST | Deduplicates by delivery ID, coalesces over quiet windows, and supports bounded `read` / `ack` | Supports structured filters, digest grouping, bounded batch reads, and `--through` acks |
+| **Outbound reply handles** | Agent uses its own CLI/API tools | Agent uses its own CLI/API tools | Includes source-scoped `DeliveryHandle` / `inbox` metadata when authorized |
 
 Both paths use Holon's `wake_hint` ingress and enforce the same trust boundary: external payloads never grant operator authority.
 
