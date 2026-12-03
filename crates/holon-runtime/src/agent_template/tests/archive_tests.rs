@@ -82,6 +82,7 @@ async fn remote_archive_credential_profile_overrides_env_token() {
         CredentialProfileFile {
             kind: CredentialKind::BearerToken,
             material: "profile-token".to_string(),
+            ..Default::default()
         },
     );
     save_credential_store_at(

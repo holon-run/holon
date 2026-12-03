@@ -11,6 +11,7 @@ fn credential_store_with(profile: &str, material: &str) -> CredentialStoreFile {
         CredentialProfileFile {
             kind: crate::CredentialKind::ApiKey,
             material: material.to_string(),
+            ..Default::default()
         },
     );
     CredentialStoreFile { profiles }
@@ -140,6 +141,7 @@ fn materialize_non_api_key_credential_kind_yields_empty_key() {
         crate::CredentialProfileFile {
             kind: crate::CredentialKind::SessionToken,
             material: "some-session-hash".to_string(),
+            ..Default::default()
         },
     );
     let config = materialize_web_config(&file, &store).unwrap();

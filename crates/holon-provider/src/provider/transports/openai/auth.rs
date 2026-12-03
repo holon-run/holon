@@ -162,6 +162,7 @@ impl OpenAiBearerAuth {
             CredentialProfileFile {
                 kind: CredentialKind::OAuth,
                 material: refreshed.material,
+                ..Default::default()
             },
         );
         save_credential_store_at(store_path, &store)?;
@@ -323,6 +324,7 @@ impl OpenAiCodexProvider {
             CredentialProfileFile {
                 kind: CredentialKind::OAuth,
                 material: refreshed.material,
+                ..Default::default()
             },
         );
         save_credential_store_at(store_path, &store)?;

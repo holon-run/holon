@@ -1942,6 +1942,7 @@ fn materialize_provider_config_resolves_credential_profile() {
         super::CredentialProfileFile {
             kind: CredentialKind::ApiKey,
             material: "profile-value".into(),
+            ..Default::default()
         },
     );
 
@@ -3786,6 +3787,7 @@ fn credential_profile_store(profile: &str, material: &str) -> CredentialStoreFil
         super::CredentialProfileFile {
             kind: CredentialKind::ApiKey,
             material: material.to_string(),
+            ..Default::default()
         },
     );
     credential_store
