@@ -18,6 +18,68 @@ const SOURCE_CHAIN_MAX_ENTRIES: usize = 8;
 
 mod idle_input_recovery;
 mod round_limit;
+/// A retryable transient storage-busy failure (`runtime_db_busy`): a
+/// rolled-back definitely-not-committed SQLITE_BUSY/LOCKED condition that a
+/// bounded caller-side retry can safely absorb.
+pub(crate) fn is_retryable_storage_busy(error: &AnyhowError) -> bool {
+    if crate::runtime_db::persistence::persistence_certainty(error)
+        == Some(PersistenceCertainty::Indeterminate)
+    {
+        return false;
+    }
+    error.chain().any(|source| {
+        source.downcast_ref::<RuntimeDbRetryableError>().is_some()
+            || source
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(crate::runtime_db::connection::is_sqlite_locked)
+    })
+}
+
+/// Bounded exponential-backoff policy shared by the task-preparation commit
+/// loop and the context-preparation settlement path. Three attempts total,
+/// doubling delays capped at `MAX_DELAY`; the initial delay is small enough
+/// that an exhausted loop still fails fast.
+pub(crate) struct StorageBusyRetry {
+    attempts: u8,
+    delay: std::time::Duration,
+}
+
+impl StorageBusyRetry {
+    pub(crate) const MAX_ATTEMPTS: u8 = 3;
+    const INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    const MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
+    pub(crate) fn new() -> Self {
+        Self {
+            attempts: 0,
+            delay: Self::INITIAL_DELAY,
+        }
+    }
+
+    /// Record one attempted execution and report whether a retryable error
+    /// still leaves budget for another attempt.
+    pub(crate) fn record_attempt_and_should_retry(&mut self, error: &AnyhowError) -> bool {
+        self.attempts += 1;
+        self.attempts < Self::MAX_ATTEMPTS && is_retryable_storage_busy(error)
+    }
+
+    /// Consume the next backoff delay, doubling it for the following retry.
+    pub(crate) fn next_backoff(&mut self) -> std::time::Duration {
+        let delay = self.delay;
+        self.delay = delay.saturating_mul(2).min(Self::MAX_DELAY);
+        delay
+    }
+
+    pub(crate) fn attempts(&self) -> u8 {
+        self.attempts
+    }
+}
+
+impl Default for StorageBusyRetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 pub(crate) use idle_input_recovery::safe_recovery_id as safe_runtime_evidence_id;
 pub(crate) use idle_input_recovery::{IdleInputRecoveryPredicate, IdleInputRecoveryRejection};
 pub(crate) use round_limit::{
@@ -400,6 +462,14 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
         safe_context
             .entry("operation".into())
             .or_insert_with(|| db_error.operation().to_string());
+        // Retryable busy is classified only after a confirmed rollback, so
+        // the transaction certainty defaults to definitely_not_committed.
+        safe_context
+            .entry("phase".into())
+            .or_insert_with(|| "unknown".into());
+        safe_context
+            .entry("persistence_certainty".into())
+            .or_insert_with(|| "definitely_not_committed".into());
         return RuntimeErrorDescriptor {
             domain: RuntimeErrorDomain::Storage,
             code: "runtime_db_busy".into(),
@@ -421,6 +491,22 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
     }) {
         let retryable = crate::runtime_db::persistence_certainty(error)
             == Some(PersistenceCertainty::DefinitelyNotCommitted);
+        let mut locked_safe_context = runtime_db_failure_context(error);
+        locked_safe_context
+            .entry("operation".into())
+            .or_insert_with(|| "unknown".into());
+        locked_safe_context
+            .entry("phase".into())
+            .or_insert_with(|| "unknown".into());
+        locked_safe_context
+            .entry("persistence_certainty".into())
+            .or_insert_with(|| {
+                if retryable {
+                    "definitely_not_committed".into()
+                } else {
+                    "indeterminate".into()
+                }
+            });
         return RuntimeErrorDescriptor {
             domain: RuntimeErrorDomain::Storage,
             code: if retryable {
@@ -439,7 +525,7 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
                 }
                 .into(),
             ),
-            safe_context: runtime_db_failure_context(error),
+            safe_context: locked_safe_context,
             source_chain,
         };
     }
@@ -1192,6 +1278,90 @@ mod tests {
         assert!(!unknown.retryable);
         assert_eq!(unknown.safe_context["phase"], "commit");
         assert_eq!(unknown.safe_context["sqlite_extended_code"], "517");
+    }
+    #[test]
+    fn storage_busy_and_locked_safe_context_carry_operation_phase_certainty() {
+        use crate::runtime_db::persistence::mark_persistence_failure;
+
+        // Retryable busy without persistence evidence: operation comes from
+        // the retryable marker; phase defaults; certainty is the confirmed
+        // rollback that justified the retryable classification.
+        let busy = AnyhowError::new(RuntimeDbRetryableError::new(
+            "task preparation commit",
+            std::path::Path::new("runtime.sqlite"),
+            "database is locked",
+        ));
+        let descriptor = describe_runtime_error(&busy);
+        assert_eq!(descriptor.code, "runtime_db_busy");
+        assert!(descriptor.retryable);
+        assert_eq!(
+            descriptor.safe_context["operation"],
+            "task preparation commit"
+        );
+        assert_eq!(descriptor.safe_context["phase"], "unknown");
+        assert_eq!(
+            descriptor.safe_context["persistence_certainty"],
+            "definitely_not_committed"
+        );
+
+        // Locked without a known transaction outcome: consistent keys with
+        // an indeterminate certainty.
+        let locked = AnyhowError::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".into()),
+        ));
+        let descriptor = describe_runtime_error(&locked);
+        assert_eq!(descriptor.code, "runtime_db_locked");
+        assert!(!descriptor.retryable);
+        assert_eq!(descriptor.safe_context["operation"], "unknown");
+        assert_eq!(descriptor.safe_context["phase"], "unknown");
+        assert_eq!(
+            descriptor.safe_context["persistence_certainty"],
+            "indeterminate"
+        );
+
+        // Busy with persistence evidence keeps the observed phase.
+        let rolled_back = mark_persistence_failure(
+            locked,
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Callback,
+            None,
+        );
+        let descriptor = describe_runtime_error(&rolled_back);
+        assert_eq!(descriptor.code, "runtime_db_busy");
+        assert!(descriptor.retryable);
+        assert_eq!(descriptor.safe_context["phase"], "callback");
+        assert_eq!(
+            descriptor.safe_context["persistence_certainty"],
+            "definitely_not_committed"
+        );
+    }
+    #[test]
+    fn storage_busy_retry_policy_bounds_backoff_and_excludes_indeterminate() {
+        use std::time::Duration;
+
+        let busy = AnyhowError::new(RuntimeDbRetryableError::new(
+            "task preparation commit",
+            std::path::Path::new("runtime.sqlite"),
+            "database is locked",
+        ));
+        let mut policy = StorageBusyRetry::new();
+        assert!(policy.record_attempt_and_should_retry(&busy));
+        assert_eq!(policy.next_backoff(), Duration::from_millis(50));
+        assert!(policy.record_attempt_and_should_retry(&busy));
+        assert_eq!(policy.next_backoff(), Duration::from_millis(100));
+        assert!(!policy.record_attempt_and_should_retry(&busy));
+
+        // Ambiguous outcomes are never safe to replay.
+        let indeterminate = crate::runtime_db::persistence::mark_persistence_failure(
+            busy,
+            PersistenceCertainty::Indeterminate,
+            PersistenceFailurePhase::Commit,
+            None,
+        );
+        assert!(!is_retryable_storage_busy(&indeterminate));
+        // Unrelated errors never consume the retry budget.
+        assert!(!is_retryable_storage_busy(&AnyhowError::msg("unrelated")));
     }
 
     #[test]

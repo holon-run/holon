@@ -3675,6 +3675,41 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         message: &MessageEnvelope,
         error: &anyhow::Error,
     ) -> Result<bool> {
+        // Settlement is a storage write: transient SQLITE_BUSY must not
+        // immediately abort the queue entry. Retry the whole settlement
+        // attempt with the same bounded exponential backoff as the
+        // task-preparation commit loop; exhaustion keeps the aborted
+        // terminal error path and its audit fields.
+        let mut busy_retry = crate::runtime_error::StorageBusyRetry::new();
+        loop {
+            match self
+                .interrupt_unclaimed_context_preparation_once(candidate, message, error)
+                .await
+            {
+                Ok(applied) => return Ok(applied),
+                Err(settlement_error) => {
+                    if !busy_retry.record_attempt_and_should_retry(&settlement_error) {
+                        return Err(settlement_error);
+                    }
+                    let backoff = busy_retry.next_backoff();
+                    tracing::trace!(
+                        target: "holon::performance",
+                        attempts = busy_retry.attempts(),
+                        retry_delay_ms = backoff.as_millis() as u64,
+                        "context preparation settlement storage busy; retrying after backoff"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        }
+    }
+
+    async fn interrupt_unclaimed_context_preparation_once(
+        &self,
+        candidate: &QueueCandidate,
+        message: &MessageEnvelope,
+        error: &anyhow::Error,
+    ) -> Result<bool> {
         let expected = self
             .runtime
             .inner

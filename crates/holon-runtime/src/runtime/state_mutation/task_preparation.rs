@@ -1,5 +1,104 @@
 //! Explicit Task preparation under the original Ready owner reservation.
 
+/// Test-only busy injection for the task-preparation qualification commit.
+///
+/// Armed with N, the next N commit transactions fail before their body runs
+/// with the same rolled-back `runtime_db_busy` shape a contended SQLite
+/// writer surfaces, letting tests exercise the bounded retry loop without
+/// timing-dependent cross-process lock juggling.
+#[cfg(test)]
+pub(crate) mod busy_injection {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
+    use std::sync::Mutex;
+
+    struct Injection {
+        remaining: usize,
+        commit_attempts: usize,
+    }
+
+    static TARGETED: LazyLock<Mutex<HashMap<PathBuf, Injection>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// Arm N failing commits for one runtime DB (by canonical path) and
+    /// reset its attempt counter. Other tempdir databases stay unaffected,
+    /// including tests running concurrently in the same process.
+    pub(crate) fn arm(db_path: &Path, commits_to_fail: usize) {
+        TARGETED.lock().unwrap().insert(
+            db_path.to_path_buf(),
+            Injection {
+                remaining: commits_to_fail,
+                commit_attempts: 0,
+            },
+        );
+    }
+
+    pub(crate) fn commit_attempts(db_path: &Path) -> usize {
+        TARGETED
+            .lock()
+            .unwrap()
+            .get(db_path)
+            .map(|injection| injection.commit_attempts)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn take(db_path: &Path) -> bool {
+        let mut guarded = TARGETED.lock().unwrap();
+        match guarded.get_mut(db_path) {
+            Some(injection) => {
+                injection.commit_attempts += 1;
+                if injection.remaining == 0 {
+                    false
+                } else {
+                    injection.remaining -= 1;
+                    true
+                }
+            }
+            None => false,
+        }
+    }
+}
+
+use crate::runtime_error::StorageBusyRetry;
+
+/// Retry decision for one failed task-preparation qualification commit.
+///
+/// Staleness re-reads the candidate (bounded at three reads); a retryable
+/// transient SQLITE_BUSY (`runtime_db_busy`) backs off exponentially with the
+/// shared [`StorageBusyRetry`] budget; anything else, or an exhausted budget,
+/// propagates to the existing aborted terminal path.
+#[derive(Debug)]
+pub(super) enum TaskPreparationCommitRetry {
+    /// A semantic dependency moved; re-read the candidate on the pool.
+    StaleReRead,
+    /// A retryable storage-busy commit; sleep the returned backoff and retry.
+    BusyBackoff(std::time::Duration),
+    /// Propagate the error; the caller settles the aborted terminal state.
+    Exhausted,
+}
+
+pub(super) fn task_preparation_commit_retry(
+    error: &anyhow::Error,
+    stale_attempts: u8,
+    busy_retry: &mut StorageBusyRetry,
+) -> TaskPreparationCommitRetry {
+    if error
+        .downcast_ref::<task_snapshot::TaskPreparationCandidateStale>()
+        .is_some()
+    {
+        return if stale_attempts < 3 {
+            TaskPreparationCommitRetry::StaleReRead
+        } else {
+            TaskPreparationCommitRetry::Exhausted
+        };
+    }
+    if !busy_retry.record_attempt_and_should_retry(error) {
+        return TaskPreparationCommitRetry::Exhausted;
+    }
+    TaskPreparationCommitRetry::BusyBackoff(busy_retry.next_backoff())
+}
+
 use super::*;
 use crate::{
     runtime::resident_task::{
@@ -448,9 +547,13 @@ impl RuntimeMutation {
         // domain. A changed dependency re-reads the candidate on the pool.
         // Bootstrap must initialize the domain before Ready publication.
         let _stage = crate::diagnostics::attribution::TASK_DOMAIN_PREPARE.start();
-        let mut attempts = 0u8;
+        // The loop absorbs candidate staleness and transient SQLITE_BUSY on
+        // the qualification commit. Busy retries back off exponentially and
+        // exhaust into the existing error path (no automatic requeue).
+        let mut stale_attempts = 0u8;
+        let mut busy_retry = crate::runtime_error::StorageBusyRetry::new();
         let tasks = loop {
-            attempts += 1;
+            stale_attempts += 1;
             let candidate = self.runtime.inner.runtime_db.read_for_preparation(|tx| {
                 task_snapshot::prepare_task_candidate_tx(
                     tx,
@@ -463,23 +566,44 @@ impl RuntimeMutation {
             let candidate = candidate.context(
                 "Task preparation requires domain initialization before Ready publication",
             )?;
+            #[cfg(test)]
+            let busy_injection_path = self.runtime.inner.runtime_db.path().to_path_buf();
             match self.runtime.inner.runtime_db.transaction_once(|tx| {
+                #[cfg(test)]
+                if busy_injection::take(&busy_injection_path) {
+                    return Err(crate::runtime_db::RuntimeDbRetryableError::new(
+                        "task preparation commit",
+                        std::path::Path::new("runtime.sqlite"),
+                        "database is locked",
+                    )
+                    .into());
+                }
                 task_snapshot::commit_task_candidate_tx(tx, &scope, candidate)
             }) {
                 Ok(tasks) => break tasks,
-                Err(error)
-                    if attempts < 3
-                        && error
-                            .downcast_ref::<task_snapshot::TaskPreparationCandidateStale>()
-                            .is_some() =>
-                {
-                    tracing::trace!(
-                        target: "holon::performance",
-                        attempts,
-                        "Task preparation candidate stale; re-reading"
-                    );
+                Err(error) => {
+                    match task_preparation_commit_retry(&error, stale_attempts, &mut busy_retry) {
+                        TaskPreparationCommitRetry::StaleReRead => {
+                            // A semantic dependency moved; staleness does not
+                            // consume the busy backoff budget.
+                            tracing::trace!(
+                                target: "holon::performance",
+                                attempts = stale_attempts,
+                                "Task preparation candidate stale; re-reading"
+                            );
+                        }
+                        TaskPreparationCommitRetry::BusyBackoff(backoff) => {
+                            tracing::trace!(
+                                target: "holon::performance",
+                                attempts = busy_retry.attempts(),
+                                retry_delay_ms = backoff.as_millis() as u64,
+                                "Task preparation commit storage busy; retrying after backoff"
+                            );
+                            tokio::time::sleep(backoff).await;
+                        }
+                        TaskPreparationCommitRetry::Exhausted => return Err(error),
+                    }
                 }
-                Err(error) => return Err(error),
             }
         };
         let current = self.reservations[self.primary_index]
@@ -530,6 +654,182 @@ mod tests {
         resident_task::{TaskFamily, TaskKey},
         tests::support::{context_config, tempdir, StubProvider},
     };
+
+    #[test]
+    fn task_preparation_commit_retry_bounds_busy_and_keeps_stale_budget() {
+        use crate::runtime_db::RuntimeDbRetryableError;
+        use std::time::Duration;
+
+        // Injected busy: a rolled-back definitely-not-committed locked error,
+        // the same shape `transaction_once` surfaces on SQLITE_BUSY.
+        let busy = anyhow::Error::new(RuntimeDbRetryableError::new(
+            "task preparation commit",
+            std::path::Path::new("runtime.sqlite"),
+            "database is locked",
+        ));
+        let mut busy_retry = crate::runtime_error::StorageBusyRetry::new();
+        let stale_attempts = 1;
+
+        // Three attempts total: two retries with doubling backoff.
+        match task_preparation_commit_retry(&busy, stale_attempts, &mut busy_retry) {
+            TaskPreparationCommitRetry::BusyBackoff(backoff) => {
+                assert_eq!(backoff, Duration::from_millis(50));
+            }
+            other => panic!("first busy commit must back off, got {other:?}"),
+        }
+        match task_preparation_commit_retry(&busy, stale_attempts, &mut busy_retry) {
+            TaskPreparationCommitRetry::BusyBackoff(backoff) => {
+                assert_eq!(backoff, Duration::from_millis(100));
+            }
+            other => panic!("second busy commit must back off, got {other:?}"),
+        }
+        // The third busy commit exhausts the budget and propagates.
+        assert!(matches!(
+            task_preparation_commit_retry(&busy, stale_attempts, &mut busy_retry),
+            TaskPreparationCommitRetry::Exhausted
+        ));
+
+        // Candidate staleness re-reads up to three reads and never consumes
+        // the busy backoff budget.
+        let stale = anyhow::Error::new(task_snapshot::TaskPreparationCandidateStale(
+            "base revision",
+        ));
+        let mut busy_retry = crate::runtime_error::StorageBusyRetry::new();
+        assert!(matches!(
+            task_preparation_commit_retry(&stale, 1, &mut busy_retry),
+            TaskPreparationCommitRetry::StaleReRead
+        ));
+        assert!(matches!(
+            task_preparation_commit_retry(&stale, 2, &mut busy_retry),
+            TaskPreparationCommitRetry::StaleReRead
+        ));
+        assert!(matches!(
+            task_preparation_commit_retry(&stale, 3, &mut busy_retry),
+            TaskPreparationCommitRetry::Exhausted
+        ));
+        assert_eq!(busy_retry.attempts(), 0);
+
+        // Unrelated errors never retry.
+        let unrelated = anyhow::Error::msg("commit rejected");
+        let mut busy_retry = crate::runtime_error::StorageBusyRetry::new();
+        assert!(matches!(
+            task_preparation_commit_retry(&unrelated, 1, &mut busy_retry),
+            TaskPreparationCommitRetry::Exhausted
+        ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_prepare_commits_after_transient_busy_retries() -> Result<()> {
+        let home = tempdir()?;
+        let runtime = RuntimeHandle::new(
+            "busy-retry-task-owner",
+            home.path().into(),
+            None::<crate::types::WorkspaceEntry>,
+            String::new(),
+            Arc::new(StubProvider::new("unused")),
+            "busy-retry-task-owner".into(),
+            context_config(),
+        )?;
+        let source = runtime
+            .enqueue(MessageEnvelope::new(
+                "busy-retry-task-owner",
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "survives transient busy".into(),
+                },
+            ))
+            .await?;
+        let mut mutation = runtime.begin_mutation().await?;
+        let request = TaskCaptureRequest {
+            recovery_source_ids: std::collections::BTreeSet::from([source.id]),
+            ..TaskCaptureRequest::current()
+        };
+        let at = runtime.now();
+        let db_path = runtime.inner.runtime_db.path().to_path_buf();
+        busy_injection::arm(&db_path, 2);
+        mutation.prepare_dispatch_tasks(&request, Some(at)).await?;
+        // Two injected busy commits were absorbed by the bounded retry loop
+        // (two retries, exponential backoff) and the third attempt committed.
+        assert_eq!(busy_injection::commit_attempts(&db_path), 3);
+        busy_injection::arm(&db_path, 0);
+        let prepared = mutation.capture_published_root()?;
+        assert!(prepared.tasks.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatch_prepare_aborts_when_busy_retries_exhaust() -> Result<()> {
+        let home = tempdir()?;
+        let runtime = RuntimeHandle::new(
+            "busy-exhausted-task-owner",
+            home.path().into(),
+            None::<crate::types::WorkspaceEntry>,
+            String::new(),
+            Arc::new(StubProvider::new("unused")),
+            "busy-exhausted-task-owner".into(),
+            context_config(),
+        )?;
+        let source = runtime
+            .enqueue(MessageEnvelope::new(
+                "busy-exhausted-task-owner",
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "aborts after exhausted busy".into(),
+                },
+            ))
+            .await?;
+        let mut mutation = runtime.begin_mutation().await?;
+        let request = TaskCaptureRequest {
+            recovery_source_ids: std::collections::BTreeSet::from([source.id]),
+            ..TaskCaptureRequest::current()
+        };
+        let at = runtime.now();
+        // More busy commits than the shared retry budget: exactly three
+        // attempts run, then the loop propagates the busy error (aborted).
+        let db_path = runtime.inner.runtime_db.path().to_path_buf();
+        busy_injection::arm(&db_path, 9);
+        let error = mutation
+            .prepare_dispatch_tasks(&request, Some(at))
+            .await
+            .unwrap_err();
+        assert_eq!(busy_injection::commit_attempts(&db_path), 3);
+        busy_injection::arm(&db_path, 0);
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::runtime_db::RuntimeDbRetryableError>()),
+            "exhausted busy must propagate the retryable storage error: {error:#}"
+        );
+        let descriptor = crate::runtime_error::describe_runtime_error(&error);
+        assert_eq!(descriptor.code, "runtime_db_busy");
+        assert!(descriptor.retryable);
+        assert_eq!(
+            descriptor.domain,
+            crate::runtime_error::RuntimeErrorDomain::Storage
+        );
+        assert!(descriptor.recovery_hint.is_some());
+        // The write context supplies the operation; the injected busy error
+        // carries no phase evidence, so the default phase applies.
+        assert!(descriptor.safe_context.contains_key("operation"));
+        assert!(descriptor.safe_context.contains_key("phase"));
+        assert_eq!(
+            descriptor.safe_context["persistence_certainty"],
+            "definitely_not_committed"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn dispatch_reuses_recovery_sources_after_clock_advance_without_loading_tasks(
