@@ -204,6 +204,7 @@ fn backfill_report_does_not_migrate_and_apply_can_record_pre_migration_backup() 
             None,
         ))?;
         let connection = db.connection()?;
+        crate::runtime_db::migrations::rewind_post_v126_schema_for_test(&connection)?;
         crate::runtime_db::migrations::rewind_canonical_work_schema_for_test(&connection)?;
         connection.execute_batch(
             "DROP TABLE operator_inbox_causes;

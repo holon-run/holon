@@ -153,7 +153,7 @@ fn loader_live_and_history_selectors_reject_before_sql_prepare() -> Result<()> {
                     &tx,
                     &scope,
                     SchedulingFamily::Timer,
-                    true,
+                    IdWindow::Live,
                     None,
                     &mut material,
                 )
@@ -181,7 +181,7 @@ fn loader_live_and_history_selectors_reject_before_sql_prepare() -> Result<()> {
                 &tx,
                 &scope,
                 SchedulingFamily::Timer,
-                true,
+                IdWindow::Live,
                 None,
                 &mut material,
             )

@@ -191,21 +191,6 @@ fn expected_projection(fact: &CanonicalSchedulingFact, sort_at: &str) -> Result<
         CanonicalSchedulingFact::TimerWake(_) => None,
     })
 }
-/// Inspect only the selected normalized owner relation, without acquiring a body.
-/// This negative observation grants no membership, absence, or other scope access.
-pub(super) fn has_foreign_owner(
-    connection: &Connection,
-    key: &SchedulingKey,
-    agent: &str,
-) -> Result<bool> {
-    let (from, id, owner, _, _) = source(key.family);
-    Ok(connection.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM {from} WHERE {id}=?1 AND {owner} IS NOT ?2)"),
-        params![key.id, agent],
-        |row| row.get(0),
-    )?)
-}
-
 pub(super) fn exists_global(connection: &Connection, key: &SchedulingKey) -> Result<bool> {
     if key.family == SchedulingFamily::TimerWake {
         let pair = key.wake_pair()?;

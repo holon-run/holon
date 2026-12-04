@@ -123,6 +123,7 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("scheduling_domain_records", "agent_id"),
     ("scheduling_domain_current", "agent_id"),
     ("scheduling_import_inventory", "agent_id"),
+    ("scheduling_prune_tombstones", "agent_id"),
     ("dispatch_memory_checkpoints", "agent_id"),
     ("dispatch_memory_legacy_dispatches", "agent_id"),
     ("dispatch_memory_retired_handoffs", "agent_id"),
@@ -2023,6 +2024,7 @@ mod tests {
             super::super::work_snapshot::WORK_DOMAIN_SCHEMA,
             holon_storage::schema::TASK_DOMAIN_SCHEMA,
             holon_storage::schema::SCHEDULING_SCHEMA,
+            holon_storage::schema::CANONICAL_SCHEDULING_OWNERSHIP_SCHEMA,
             super::super::dispatch_memory::DISPATCH_MEMORY_SCHEMA,
             holon_storage::schema::INPUT_MUTATION_RECEIPT_SCHEMA,
             holon_storage::schema::CURRENT_READ_WRITES_SCHEMA,
@@ -2054,6 +2056,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scheduling_prune_tombstones_are_private_history() -> Result<()> {
+        let (_dir, db) = fixture()?;
+        let insert = "INSERT INTO scheduling_prune_tombstones
+                      (agent_id, identity_incarnation, family, record_id, prune_revision)
+                      VALUES (?1, 1, 'timer', 'shared-id', ?2)";
+        db.transaction(|tx| {
+            tx.execute(insert, params!["a", 7])?;
+            tx.execute(insert, params!["b", 9])?;
+            Ok(())
+        })?;
+
+        fence(&db)?;
+        settle_execution(&db, "a", 1, Utc::now())?;
+        let before = private_rows(&db, "a")?;
+        let archive = export_private_history(&db, "a", 1)?;
+        assert_eq!(
+            archive["tables"]["scheduling_prune_tombstones"],
+            serde_json::json!([{
+                "agent_id": "a",
+                "identity_incarnation": 1,
+                "family": "timer",
+                "record_id": "shared-id",
+                "prune_revision": 7,
+            }])
+        );
+        assert_eq!(before, private_rows(&db, "a")?);
+
+        purge_private_history(&db, "a", 1, Utc::now())?;
+        assert_private_history_cleared(&db, "a")?;
+        db.transaction(|tx| {
+            let remaining: (String, i64) = tx.query_row(
+                "SELECT agent_id, prune_revision FROM scheduling_prune_tombstones
+                 WHERE family = 'timer' AND record_id = 'shared-id'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(remaining, ("b".to_owned(), 9));
+            tx.execute(insert, params!["a", 7])?;
+            Ok(())
+        })?;
+        let error = assert_private_history_cleared(&db, "a").unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("private history remains in scheduling_prune_tombstones"));
+        Ok(())
     }
 
     #[test]

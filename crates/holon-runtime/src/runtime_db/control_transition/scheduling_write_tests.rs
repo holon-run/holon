@@ -134,7 +134,7 @@ fn fingerprint(f: &Fixture) -> Result<String> {
     let connection = f.db.connection()?;
     for table in [
         "scheduling_domain_current",
-        "scheduling_domain_records",
+        "scheduling_prune_tombstones",
         "work_domain_current",
         "work_prune_tombstones",
         "work_items",
@@ -262,20 +262,8 @@ fn control_stop_raw_existing_cleanup_never_adopts_scheduling_body() -> Result<()
     let ControlCommit::Applied { delta, .. } = commit(&f, &command, &ledger)? else {
         anyhow::bail!("raw Stop replayed");
     };
-    // #4708: cleanup no longer writes shadow aliases; it declares its actual
-    // scheduling writes, and the raw Stop footprint is exactly the cancelled
-    // members — nothing else gains scheduling authority.
-    assert_eq!(
-        delta.transition.effects.scheduling_write_keys,
-        BTreeSet::from([
-            SchedulingKey::new(SchedulingFamily::Timer, "original-active-timer"),
-            SchedulingKey::wake("original-completed-timer", "original-completed-wake"),
-            SchedulingKey::new(
-                SchedulingFamily::ExternalTrigger,
-                "original-scheduling-trigger"
-            ),
-        ])
-    );
+    // Stop can cancel its exact legacy targets without publishing them.
+    assert!(delta.transition.effects.scheduling_write_keys.is_empty());
     let change = delta
         .transition
         .effects
@@ -283,31 +271,37 @@ fn control_stop_raw_existing_cleanup_never_adopts_scheduling_body() -> Result<()
         .as_ref()
         .context("delta")?;
     assert_eq!(change.revision, change.base_revision + 1);
-    // The cancelled members themselves are the declared observations; the raw
-    // Stop never adopts any other scheduling body.
-    assert_eq!(
-        change.records.keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            SchedulingKey::new(SchedulingFamily::Timer, "original-active-timer"),
-            SchedulingKey::new(SchedulingFamily::Timer, "original-completed-timer"),
-            SchedulingKey::wake("original-completed-timer", "original-completed-wake"),
-            SchedulingKey::new(
-                SchedulingFamily::ExternalTrigger,
-                "original-scheduling-trigger"
-            ),
-        ])
-    );
+    assert!(change.records.is_empty());
+    assert!(change.coverage.observations.is_empty());
     assert!(change.coverage.active_timers.is_empty());
     assert!(change.coverage.pending_wakes.is_empty());
     assert!(change.coverage.active_triggers.is_empty());
-    let aliases: usize = f.db.connection()?.query_row(
-        "SELECT COUNT(*) FROM scheduling_domain_records",
+    for (table, count) in [("timers", 2), ("timer_wakes", 1), ("external_triggers", 1)] {
+        let unpublished: usize = f.db.connection()?.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM {table}
+                WHERE identity_incarnation IS NULL AND scheduling_publication_revision IS NULL"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(unpublished, count, "{table}");
+    }
+    assert_eq!(delta.timers[0].status, TimerStatus::Cancelled);
+    assert_eq!(delta.timer_wakes[0].status, "cancelled");
+    let trigger_status: String = f.db.connection()?.query_row(
+        "SELECT status FROM external_triggers WHERE external_trigger_id='original-scheduling-trigger'",
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(aliases, 0);
-    assert_eq!(delta.timers[0].status, TimerStatus::Cancelled);
-    assert_eq!(delta.timer_wakes[0].status, "cancelled");
+    assert_eq!(trigger_status, "revoked");
+    f.db.transaction(|tx| {
+        let current =
+            scheduling::load_scheduling_domain_snapshot_tx(tx, &scope(&f), &request(), &ledger)?
+                .require_current()?;
+        assert_eq!(current.resident.coverage(), &change.coverage);
+        Ok(())
+    })?;
     drop((delta, command));
     assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
@@ -490,9 +484,8 @@ fn control_exact_original_receipt_precedes_new_scope_and_scheduling_budget() -> 
 }
 
 #[test]
-fn existing_scheduling_maintenance_rejects_pruned_members_and_undeclared_body_changes() -> Result<()>
-{
-    for pruned in [false, true] {
+fn existing_scheduling_cleanup_rejects_removal_and_undeclared_body_changes() -> Result<()> {
+    for removed in [false, true] {
         let f = Fixture::new();
         let ledger = ledger()?;
         seed(&f, &ledger, true)?;
@@ -506,11 +499,9 @@ fn existing_scheduling_maintenance_rejects_pruned_members_and_undeclared_body_ch
                     &request(),
                     &ledger,
                 )?;
-                if pruned {
-                    // #4708: retirement is the canonical row's removal. A
-                    // declared member that disappears mid-maintenance is
-                    // the retired (pruned) member; the register must refuse
-                    // it instead of acking over the removal.
+                if removed {
+                    // Control cleanup is not a pruning actor, even for an
+                    // observed member; it must not ACK a canonical removal.
                     tx.execute(
                         "DELETE FROM external_triggers WHERE external_trigger_id='original-scheduling-trigger'",
                         [],
@@ -533,7 +524,7 @@ fn existing_scheduling_maintenance_rejects_pruned_members_and_undeclared_body_ch
             .unwrap_err();
         let text = format!("{error:#}");
         assert!(
-            if pruned {
+            if removed {
                 text.contains("cannot remove a canonical target")
             } else {
                 text.contains("changed an undeclared target")

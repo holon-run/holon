@@ -2,7 +2,8 @@
 //!
 //! Regeneration is opt-in and never happens in CI: run
 //! `GOLDEN_DB_REGEN=1 RUSTFLAGS='--cfg holon_lib_test_shard="d"' \
-//! cargo test -p holon-runtime --lib golden_db` to rebuild the snapshot
+//! cargo test --manifest-path crates/holon-runtime/Cargo.toml --lib golden_db`
+//! to rebuild the snapshot
 //! files under `tests/fixtures/golden_db/` from the scenarios below.
 //! `tests/golden_db_recovery.rs` replays the checked-in snapshots on every
 //! PR through the normal test shards. The checked-in artifacts and the
@@ -11,6 +12,7 @@
 //! validates them.
 
 mod golden_db_scenarios_v123;
+mod golden_db_scenarios_v125;
 mod golden_db_scenarios_v46;
 mod golden_db_scenarios_v95;
 
@@ -117,26 +119,38 @@ pub(super) fn head_schema_version() -> i64 {
         .unwrap_or_default()
 }
 
-/// Regenerate the checked-in Golden-DB snapshots. Dev-only (GOLDEN_DB_REGEN=1);
+/// Regenerate the checked-in Golden-DB snapshots. Dev-only;
 /// CI replays the artifacts instead. Regeneration is a procedure, not a
 /// byte-stable function: backfills and host bootstrap stamp wall-clock times,
 /// so `scripts/golden_db/verify.py --update` must refresh manifest digests
 /// after every regeneration.
 #[tokio::test]
 async fn golden_db_regenerate_snapshots() -> Result<()> {
-    if std::env::var("GOLDEN_DB_REGEN").ok().as_deref() != Some("1") {
+    let mode = std::env::var("GOLDEN_DB_REGEN").unwrap_or_default();
+    if !matches!(mode.as_str(), "1" | "123" | "125") {
         return Ok(());
     }
-    let dir = fixtures_dir();
+    let fixtures = fixtures_dir();
+    let dir = std::env::var_os("GOLDEN_DB_REGEN_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| fixtures.clone());
     std::fs::create_dir_all(&dir)?;
-    golden_db_scenarios_v46::regenerate(&dir)?;
-    golden_db_scenarios_v95::regenerate(&dir)?;
-    golden_db_scenarios_v123::regenerate(&dir).await?;
+    if mode == "1" {
+        golden_db_scenarios_v46::regenerate(&dir)?;
+        golden_db_scenarios_v95::regenerate(&dir)?;
+    }
+    if matches!(mode.as_str(), "1" | "123") {
+        golden_db_scenarios_v123::regenerate(&dir).await?;
+    }
+    if matches!(mode.as_str(), "1" | "125") {
+        let parent = if mode == "1" { &dir } else { &fixtures };
+        golden_db_scenarios_v125::regenerate(&parent.join(golden_db_scenarios_v123::FILE), &dir)?;
+    }
     println!("golden-db snapshots regenerated under {}", dir.display());
     Ok(())
 }
 
-/// Development aid: `GOLDEN_DB_DUMP=46,95,123` prints the table shapes the
+/// Development aid: `GOLDEN_DB_DUMP=46,95,123,125` prints the table shapes the
 /// scenario authors write against. Not part of CI.
 #[test]
 fn golden_db_dump_schema() -> Result<()> {

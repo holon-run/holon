@@ -34,7 +34,7 @@ use holon::types::{
     AgentStatus, AuthorityClass, ControlAction, MessageBody, MessageEnvelope, MessageKind,
     MessageOrigin, Priority, QueueEntryStatus,
 };
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use tempfile::tempdir;
 use tokio::time::{sleep, Duration};
 
@@ -42,7 +42,7 @@ use tokio::time::{sleep, Duration};
 /// `crates/holon-storage/src/migrations.rs::MIGRATIONS`; the regeneration
 /// test in `crates/holon-runtime/src/host/tests/golden_db_fixture_tests.rs`
 /// fails if the fixtures disagree.
-const HEAD_SCHEMA_VERSION: i64 = 127;
+const HEAD_SCHEMA_VERSION: i64 = 128;
 
 struct SnapshotCase {
     file: &'static str,
@@ -69,6 +69,12 @@ const SNAPSHOTS: &[SnapshotCase] = &[
     SnapshotCase {
         file: "v123_interrupted_turn_drift.sqlite",
         source_schema_version: 123,
+        live_agents: &["golden-agent-v123"],
+        pending_inputs: &[("golden-agent-v123", "golden-pending-v123")],
+    },
+    SnapshotCase {
+        file: "v125_pre_canonical_scheduling.sqlite",
+        source_schema_version: 125,
         live_agents: &["golden-agent-v123"],
         pending_inputs: &[("golden-agent-v123", "golden-pending-v123")],
     },
@@ -254,6 +260,17 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
             "golden-db snapshot missing: {} (regenerate per tests/fixtures/golden_db/README.md)",
             source.display()
         );
+        let source_prune_scope = if case.source_schema_version == 125 {
+            Some(open_readonly(&source)?.query_row(
+                "SELECT identity_incarnation,revision FROM scheduling_domain_records
+                 WHERE agent_id='golden-agent-v123' AND family='timer'
+                   AND record_id='golden-pruned-timer-v125' AND availability='pruned'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        } else {
+            None
+        };
 
         let home = tempdir()?;
         let state_dir = home.path().join("state");
@@ -281,6 +298,24 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 "{}: applied history",
                 case.file
             );
+            if let Some((incarnation, revision)) = source_prune_scope {
+                assert_eq!(
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM scheduling_prune_tombstones t
+                         JOIN scheduling_domain_records r
+                           USING(agent_id, identity_incarnation, family, record_id)
+                         WHERE t.agent_id='golden-agent-v123' AND t.family='timer'
+                           AND t.record_id='golden-pruned-timer-v125'
+                           AND t.identity_incarnation=?1 AND t.prune_revision=?2
+                           AND r.availability='pruned' AND r.revision=t.prune_revision",
+                        params![incarnation, revision],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    1,
+                    "{}: the Scheduling migration must preserve the v125 scoped prune revision",
+                    case.file
+                );
+            }
             let integrity: String =
                 connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
             assert_eq!(integrity, "ok", "{}: PRAGMA integrity_check", case.file);
@@ -306,12 +341,18 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 "{}: verified pre-upgrade backup",
                 case.file
             );
+            let backup = open_readonly(&backups[0])?;
             let backup_integrity: String =
-                open_readonly(&backups[0])?
-                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+                backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
             assert_eq!(
                 backup_integrity, "ok",
                 "{}: pre-upgrade backup integrity",
+                case.file
+            );
+            assert_eq!(
+                scalar_i64(&backup, "SELECT MAX(version) FROM schema_migrations")?,
+                case.source_schema_version,
+                "{}: verified backup must retain the source migration ledger",
                 case.file
             );
         }

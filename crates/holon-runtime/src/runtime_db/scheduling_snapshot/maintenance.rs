@@ -7,6 +7,7 @@ pub(crate) use bootstrap_wakes::prepare_bootstrap_wake_normalization_tx;
 struct ExistingTarget {
     content: String,
     projection: String,
+    was_published: bool,
 }
 /// Qualification proof only. The original actor retains its business fences.
 /// NoState is supported without reading State or constructing a Ready domain.
@@ -34,9 +35,10 @@ impl SchedulingMaintenanceAck {
 }
 impl ExistingSchedulingMaintenanceProof<'_, '_> {
     pub(crate) fn qualified_keys(&self) -> impl Iterator<Item = &SchedulingKey> {
-        // The canonical row alone is membership authority (#4708): every
-        // observed target key is qualified.
-        self.targets.keys()
+        self.targets
+            .iter()
+            .filter(|(_, target)| target.was_published)
+            .map(|(key, _)| key)
     }
 }
 pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
@@ -65,6 +67,13 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
                 "Scheduling maintenance Wake omitted its owning Timer"
             );
         }
+        ensure!(
+            matches!(
+                ownership::ownership(tx, scope, key)?,
+                ownership::Ownership::Published(_) | ownership::Ownership::Unpublished
+            ),
+            "Scheduling maintenance cannot change a foreign or pruned target: {key:?}"
+        );
         // The canonical row alone is the original before-state (#4708): an
         // absent ID or a foreign canonical body cannot be adopted here.
         let value = stored::read_stored(tx, key, &scope.agent_id, Some(&mut material))?
@@ -74,6 +83,10 @@ pub(crate) fn prepare_existing_scheduling_maintenance_tx<'tx, 'conn>(
             ExistingTarget {
                 content: value.content.clone(),
                 projection: value.projection.clone(),
+                was_published: matches!(
+                    ownership::ownership(tx, scope, key)?,
+                    ownership::Ownership::Published(_)
+                ),
             },
         );
         before.insert(key.clone(), Some(value));
@@ -101,6 +114,8 @@ struct ValidatedMaintenance {
     changed: bool,
     current: Option<SchedulingCoverage>,
     reactivated: BTreeSet<SchedulingKey>,
+    pruned: BTreeSet<SchedulingKey>,
+    republish: BTreeSet<SchedulingKey>,
 }
 
 fn validate_actual(
@@ -108,6 +123,7 @@ fn validate_actual(
     proof: &mut ExistingSchedulingMaintenanceProof<'_, '_>,
     actual: &BTreeSet<SchedulingKey>,
     request: &SchedulingDomainLoadRequest,
+    allow_prune: bool,
 ) -> Result<ValidatedMaintenance> {
     ensure!(
         std::ptr::eq(tx, proof.inner.tx),
@@ -131,13 +147,30 @@ fn validate_actual(
     let mut selected = BTreeSet::new();
     let mut changed_any = false;
     let mut reactivated = BTreeSet::new();
-    let mut manifests = None;
+    let mut pruned = BTreeSet::new();
+    let mut republish = BTreeSet::new();
     for (key, target) in &proof.targets {
         if actual.contains(key) {
             selected.insert(key.clone());
         }
-        let after = stored::read_stored(tx, key, &proof.inner.scope.agent_id, Some(&mut material))?
-            .context("Scheduling maintenance cannot remove a canonical target")?;
+        let before = proof.inner.before[key]
+            .as_ref()
+            .context("Scheduling maintenance original row missing")?;
+        let Some(after) =
+            stored::read_stored(tx, key, &proof.inner.scope.agent_id, Some(&mut material))?
+        else {
+            ensure!(
+                allow_prune,
+                "Scheduling cleanup cannot remove a canonical target"
+            );
+            ensure!(
+                actual.contains(key) && target.was_published && !before.is_live(),
+                "Scheduling maintenance can only prune a declared, published history member"
+            );
+            changed_any = true;
+            pruned.insert(key.clone());
+            continue;
+        };
         let changed = after.content != target.content || after.projection != target.projection;
         ensure!(
             !changed || actual.contains(key),
@@ -145,51 +178,9 @@ fn validate_actual(
         );
         if changed {
             changed_any = true;
-            let before = proof.inner.before[key]
-                .as_ref()
-                .context("Scheduling maintenance original row missing")?;
-            if !before.is_live() && after.is_live() {
-                if current.as_ref().is_some_and(|coverage| {
-                    coverage
-                        .observations
-                        .iter()
-                        .any(|o| o.key == *key && o.availability == SchedulingAvailability::Pruned)
-                }) {
-                    continue;
-                }
-                let mut known = current
-                    .as_ref()
-                    .is_some_and(|coverage| loader::acknowledged_member(coverage, key));
-                if !known {
-                    if let Some(coverage) =
-                        current.as_ref().filter(|c| loader::unpublished_history(c))
-                    {
-                        known = loader::legacy_present_member(
-                            tx,
-                            key,
-                            Some(before),
-                            coverage.revision,
-                            &mut material,
-                        )?;
-                    }
-                }
-                if !known {
-                    if manifests.is_none() {
-                        manifests = Some(qualification::manifests(
-                            tx,
-                            &proof.inner.scope,
-                            &mut material,
-                        )?);
-                    }
-                    for manifest in manifests.iter().flatten().rev() {
-                        material.charge(128, 0)?;
-                        if qualification::fixed_digest(tx, manifest, key)?.is_some() {
-                            known = true;
-                            break;
-                        }
-                    }
-                }
-                if known {
+            if target.was_published {
+                republish.insert(key.clone());
+                if !before.is_live() && after.is_live() {
                     reactivated.insert(key.clone());
                 }
             }
@@ -203,10 +194,12 @@ fn validate_actual(
         changed: changed_any,
         current,
         reactivated,
+        pruned,
+        republish,
     })
 }
 /// Current actor only: its actual final State and all complete live frontiers
-/// are validated by the same ordinary finalizer. Raw cleanup never adds aliases.
+/// are validated by the same ordinary finalizer. Raw cleanup never grants ownership.
 pub(crate) fn register_existing_scheduling_cleanup_tx(
     tx: &Transaction<'_>,
     mut proof: ExistingSchedulingMaintenanceProof<'_, '_>,
@@ -214,7 +207,8 @@ pub(crate) fn register_existing_scheduling_cleanup_tx(
     final_state: &AgentState,
     request: &SchedulingDomainLoadRequest,
 ) -> Result<CommittedSchedulingFacts> {
-    let validated = validate_actual(tx, &mut proof, actual, request)?;
+    let validated = validate_actual(tx, &mut proof, actual, request, false)?;
+    let qualified = proof.qualified_keys().cloned().collect();
     register_scheduling_writes_inner(
         tx,
         &proof.inner,
@@ -222,7 +216,7 @@ pub(crate) fn register_existing_scheduling_cleanup_tx(
         final_state,
         request,
         None,
-        validated.changed,
+        Some(&qualified),
     )
 }
 /// Sparse original-scope maintenance ACK; it cannot install a Ready domain.
@@ -237,7 +231,9 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
         changed,
         current,
         reactivated,
-    } = validate_actual(tx, &mut proof, actual, request)?;
+        pruned,
+        republish,
+    } = validate_actual(tx, &mut proof, actual, request, true)?;
     let mut material = Material::new(&proof.inner.scope, request, &proof.inner.ledger);
     material.bytes = proof.inner.material_bytes;
     material.records = proof.inner.material_records;
@@ -246,6 +242,12 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
         .base_revision
         .checked_add(u64::from(changed))
         .context("Scheduling maintenance revision overflow")?;
+    for key in republish {
+        ownership::publish_owned(tx, &proof.inner.scope, &key, revision)?;
+    }
+    for key in &pruned {
+        ownership::publish_pruned(tx, &proof.inner.scope, key, revision)?;
+    }
     let invalidation = if changed {
         invalidate_coverage_tx(
             tx,
@@ -253,6 +255,7 @@ pub(crate) fn register_existing_scheduling_maintenance_tx(
             revision,
             reactivated,
             BTreeSet::new(),
+            &pruned,
             &mut material,
         )?;
         Some(SchedulingScopeInvalidation {
@@ -281,6 +284,7 @@ fn invalidate_coverage_tx(
     revision: u64,
     reactivated: BTreeSet<SchedulingKey>,
     first_wakes: BTreeSet<SchedulingKey>,
+    pruned: &BTreeSet<SchedulingKey>,
     material: &mut Material<'_, '_>,
 ) -> Result<()> {
     let mut coverage = current.unwrap_or_else(|| SchedulingCoverage::empty(revision));
@@ -296,6 +300,11 @@ fn invalidate_coverage_tx(
         };
     }
     coverage.pending_wakes.extend(first_wakes);
+    for observation in &mut coverage.observations {
+        if pruned.contains(&observation.key) {
+            observation.availability = SchedulingAvailability::Pruned;
+        }
+    }
     material.charge(usize::try_from(serialized_bytes(&coverage)?)?, 1)?;
     tx.execute(
         "INSERT INTO scheduling_domain_current(agent_id,identity_incarnation,revision,coverage_json)

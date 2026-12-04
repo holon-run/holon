@@ -31,7 +31,11 @@ fn validate_unbound(
         legacy_seed_recovery_scope_tx(tx, &scope.agent_id)? == *scope,
         "unbound Scheduling original seed changed"
     );
-    ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduling_domain_current WHERE agent_id=?1 UNION ALL SELECT 1 FROM scheduling_domain_records WHERE agent_id=?1)",[&scope.agent_id],|r|r.get::<_,bool>(0))?,"unbound Scheduling has a published namespace");
+    ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduling_domain_current WHERE agent_id=?1 UNION ALL SELECT 1 FROM scheduling_prune_tombstones WHERE agent_id=?1
+        UNION ALL SELECT 1 FROM timers WHERE agent_id=?1 AND identity_incarnation IS NOT NULL
+        UNION ALL SELECT 1 FROM external_triggers WHERE target_agent_id=?1 AND identity_incarnation IS NOT NULL
+        UNION ALL SELECT 1 FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id
+        WHERE t.agent_id=?1 AND w.identity_incarnation IS NOT NULL)",[&scope.agent_id],|r|r.get::<_,bool>(0))?,"unbound Scheduling has a published namespace");
     Ok(())
 }
 pub(super) fn validate_unbound_scope_tx(
@@ -153,30 +157,8 @@ pub(super) fn register_unbound_scheduling_cleanup_tx(
             cancelled_version(&target.before.fact, &after.fact),
             "unbound Scheduling is not original cancellation"
         );
-        // The replay overlay tracks only members the seed checkpoint
-        // actually captured: a late raw row no accepted writer ever
-        // acknowledged never gains seed-backed membership (#4708 keeps the
-        // retired alias-present proof on this write face).
-        let captured: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM scheduling_domain_captures c JOIN scheduling_fixed_members m ON m.inventory_id=c.inventory_id WHERE c.seed_id=?1 AND m.family=?2 AND m.record_id=?3 AND m.content_digest=?4 AND m.projection_digest=?5)",
-            params![
-                proof.scope.seed_id,
-                family_name(key.family),
-                key.id,
-                target.before.content,
-                target.before.projection
-            ],
-            |r| r.get(0),
-        )?;
-        if !captured {
-            continue;
-        }
-        // The pre-cleanup canonical body is the replay anchor (#4708): no
-        // fixed-checkpoint digest participates. The first insert freezes the
-        // original anchor; retries only advance its version.
-        tx.execute("INSERT INTO scheduling_seed_recovery_current(seed_id,family,record_id,original_content_digest,original_projection_digest,content_digest,projection_digest,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,1) ON CONFLICT(seed_id,family,record_id) DO UPDATE SET content_digest=excluded.content_digest,projection_digest=excluded.projection_digest,revision=revision+1 WHERE content_digest=?4 AND projection_digest=?5",params![proof.scope.seed_id,family_name(key.family),key.id,target.before.content.clone(),target.before.projection.clone(),after.content,after.projection])?;
-        let matches:bool=tx.query_row("SELECT content_digest=?4 AND projection_digest=?5 FROM scheduling_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3",params![proof.scope.seed_id,family_name(key.family),key.id,after.content,after.projection],|r|r.get(0))?;
-        ensure!(matches, "unbound Scheduling version overlay conflicts");
+        // A cleanup without an identity may cancel an exact original row,
+        // but cannot publish that row into a generation.
     }
     proof.guards.extend(material.guards);
     Ok(proof.guards)

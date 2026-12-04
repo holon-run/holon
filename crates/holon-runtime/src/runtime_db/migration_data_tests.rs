@@ -42,15 +42,28 @@ fn canonical(connection: &Connection) -> Result<Vec<Vec<Vec<Value>>>> {
     CANONICAL_TABLES
         .iter()
         .map(|table| {
-            // Main adds recovery columns at 83; compare the unchanged original
-            // business projection across that additive schema boundary.
-            let projection = if *table == "task_result_settlements" {
-                "result_identity,agent_id,task_id,message_id,work_item_id,
-                 rejoin_generation,parent_turn_id,state,activation_id,disposition,
-                 created_at,updated_at,admitted_at,settled_at,deferred_reason,
-                 deferred_at,next_recheck_at,payload_json"
-            } else {
-                "*"
+            // Compare original business columns across the additive recovery
+            // (v83) and Scheduling ownership schema boundaries.
+            let projection = match *table {
+                "task_result_settlements" => {
+                    "result_identity,agent_id,task_id,message_id,work_item_id,
+                     rejoin_generation,parent_turn_id,state,activation_id,disposition,
+                     created_at,updated_at,admitted_at,settled_at,deferred_reason,
+                     deferred_at,next_recheck_at,payload_json"
+                }
+                "timers" => {
+                    "timer_id,agent_id,status,summary,created_at,duration_ms,interval_ms,
+                     repeat,next_fire_at,last_fired_at,fire_count,updated_at,payload_json"
+                }
+                "timer_wakes" => {
+                    "timer_id,message_id,fire_count,status,created_at,updated_at,
+                     incorporated_at,cancelled_at"
+                }
+                "external_triggers" => {
+                    "external_trigger_id,target_agent_id,trigger_url,token_hash,status,
+                     created_at,revoked_at,last_delivered_at,delivery_count,payload_json"
+                }
+                _ => "*",
             };
             rows(
                 connection,

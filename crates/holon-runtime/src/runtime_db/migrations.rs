@@ -12,29 +12,36 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
     migrations::apply_migration(connection, migration, apply_runtime_backfill)
 }
 
+/// Undo the Scheduling ownership and ACP model request schema in legacy fixtures.
 #[cfg(test)]
-fn rewind_acp_model_requests_schema_for_test(connection: &Connection) -> Result<()> {
-    connection.execute_batch("DROP TABLE acp_model_requests;")?;
-    Ok(())
-}
-
-/// Rewind a fully migrated fixture to the schema and ledger before recovery budgets.
-#[cfg(test)]
-pub(crate) fn rewind_to_v125_for_test(connection: &Connection) -> Result<()> {
-    rewind_acp_model_requests_schema_for_test(connection)?;
+pub(crate) fn rewind_post_v126_schema_for_test(connection: &Connection) -> Result<()> {
     connection.execute_batch(
-        "DROP TABLE provider_recovery_successors;
-         DROP TABLE provider_recovery_budget_baselines;
-         DELETE FROM schema_migrations WHERE version > 125;",
+        "ALTER TABLE timers DROP COLUMN scheduling_publication_revision;
+         ALTER TABLE timers DROP COLUMN identity_incarnation;
+         ALTER TABLE timer_wakes DROP COLUMN scheduling_publication_revision;
+         ALTER TABLE timer_wakes DROP COLUMN identity_incarnation;
+         ALTER TABLE external_triggers DROP COLUMN scheduling_publication_revision;
+         ALTER TABLE external_triggers DROP COLUMN identity_incarnation;
+         DROP TABLE scheduling_prune_tombstones;
+         DROP TABLE acp_model_requests;",
     )?;
     Ok(())
 }
 
-/// Remove canonical work ownership and ACP model request schema before the caller
-/// rewinds a fully migrated fixture's ledger to a version older than v125.
+/// Remove schema changes after v125; the fixture owns the ledger rewind.
+#[cfg(test)]
+pub(crate) fn rewind_to_v125_schema_for_test(connection: &Connection) -> Result<()> {
+    rewind_post_v126_schema_for_test(connection)?;
+    connection.execute_batch(
+        "DROP TABLE provider_recovery_successors;
+         DROP TABLE provider_recovery_budget_baselines;",
+    )?;
+    Ok(())
+}
+
+/// Remove v125's schema before a test rewinds a fully migrated fixture's ledger.
 #[cfg(test)]
 pub(crate) fn rewind_canonical_work_schema_for_test(connection: &Connection) -> Result<()> {
-    rewind_acp_model_requests_schema_for_test(connection)?;
     connection.execute_batch(
         "ALTER TABLE work_items DROP COLUMN work_publication_revision;
          ALTER TABLE work_items DROP COLUMN identity_incarnation;
@@ -96,6 +103,9 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         }
         RuntimeBackfill::Scheduling => {
             super::scheduling_snapshot::consume_scheduling_upgrade_tx(transaction)?;
+        }
+        RuntimeBackfill::CanonicalSchedulingOwnership => {
+            super::scheduling_snapshot::backfill_canonical_scheduling_ownership_tx(transaction)?;
         }
         RuntimeBackfill::CurrentRead => {
             super::episode_snapshot::current_upgrade::capture_tx(transaction)?;

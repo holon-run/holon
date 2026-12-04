@@ -4715,6 +4715,7 @@ mod tests {
         // The fixture contains only legacy deliveries. Rewind to a contiguous
         // ledger before chain budgets, including every newer schema step.
         db.transaction(|tx| {
+            crate::runtime_db::migrations::rewind_post_v126_schema_for_test(tx)?;
             crate::runtime_db::migrations::rewind_canonical_work_schema_for_test(tx)?;
             tx.execute_batch(
                 "DROP TABLE operator_inbox_causes;

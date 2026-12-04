@@ -154,6 +154,7 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
         crate::runtime_db::work_snapshot::restore_legacy_work_alias_for_test(
             &db, agent_id, &work.id,
         )?;
+        crate::runtime_db::migrations::rewind_post_v126_schema_for_test(&db)?;
         crate::runtime_db::migrations::rewind_canonical_work_schema_for_test(&db)?;
         db.execute(
             "DELETE FROM schema_migrations WHERE version >= ?1",

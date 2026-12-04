@@ -389,22 +389,58 @@ pub(super) fn current(
 const IDS_AGGREGATE_PREFIX: &str =
     "SELECT COUNT(*),COALESCE(SUM(length(CAST(selected_id AS BLOB))+64),0) FROM (";
 
+#[derive(Clone, Copy)]
+enum IdWindow {
+    Live,
+    History,
+    LoadedHistory,
+}
+
 fn id_selector(
     family: SchedulingFamily,
-    live: bool,
+    window: IdWindow,
     limit: Option<usize>,
     material: &mut Material<'_, '_>,
 ) -> Result<String> {
     use super::selector_sql::{borrowed_fragment, format_selector, Limit};
     let (from, id, owner, predicate, sort) = stored::source(family);
-    // Canonical status decides both windows: live rows pass the predicate,
-    // history rows fail it (#4708: no shadow or fixed-member gating).
-    let selected = borrowed_fragment(|f| {
-        if live {
-            write!(f, "SELECT {id} AS selected_id FROM {from} WHERE {owner}=?1 AND ({predicate}) ORDER BY {sort} DESC,c.created_at DESC,{id} ASC{}", Limit(limit))
-        } else {
-            write!(f, "SELECT {id} AS selected_id FROM {from} WHERE {owner}=?1 AND NOT ({predicate}) ORDER BY {sort} DESC,c.created_at DESC,{id} ASC{}", Limit(limit))
+    let live = matches!(window, IdWindow::Live);
+    let ownership = if live {
+        "(c.identity_incarnation IS NULL OR c.identity_incarnation=?2)"
+    } else {
+        "c.identity_incarnation=?2"
+    };
+    let parent = if family == SchedulingFamily::TimerWake {
+        " AND (t.identity_incarnation IS NULL OR t.identity_incarnation=?2)"
+    } else {
+        ""
+    };
+    let polarity = if live { "" } else { "NOT " };
+    // Loaded history retains full-precision order from canonical bodies,
+    // while the declared window uses stable key order before truncation.
+    let loaded_created = match family {
+        SchedulingFamily::TimerWake => "c.created_at",
+        _ => {
+            "COALESCE(CASE WHEN json_valid(c.payload_json)
+              THEN json_extract(c.payload_json,'$.created_at') END,c.created_at)"
         }
+    };
+    let order = borrowed_fragment(|f| match window {
+        IdWindow::Live => write!(f, "{sort} DESC,c.created_at DESC,{id} ASC"),
+        IdWindow::History => write!(f, "{id} ASC"),
+        IdWindow::LoadedHistory => {
+            write!(
+                f,
+                "{loaded_created} DESC,{sort} DESC,c.created_at DESC,{id} ASC"
+            )
+        }
+    });
+    let family = family_name(family);
+    let selected = borrowed_fragment(|f| {
+        write!(f, "SELECT {id} AS selected_id FROM {from}
+            WHERE {owner}=?1 AND {ownership}{parent} AND {polarity}({predicate})
+            AND NOT EXISTS(SELECT 1 FROM scheduling_prune_tombstones p WHERE p.family='{family}' AND p.record_id={id})
+            ORDER BY {order}{}", Limit(limit))
     });
     format_selector(material, format_args!("{IDS_AGGREGATE_PREFIX}{selected})"))
 }
@@ -412,29 +448,28 @@ fn ids(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     family: SchedulingFamily,
-    live: bool,
+    window: IdWindow,
     limit: Option<usize>,
     material: &mut Material<'_, '_>,
 ) -> Result<Vec<SchedulingKey>> {
-    let sql = id_selector(family, live, limit, material)?;
-    let (count, bytes): (usize, usize) = tx.query_row(&sql, params![scope.agent_id], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?;
+    let sql = id_selector(family, window, limit, material)?;
+    let (count, bytes): (usize, usize) = tx.query_row(
+        &sql,
+        params![scope.agent_id, scope.identity_incarnation],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     material.charge(bytes, count)?;
     // Both executions borrow the single admitted allocation; the wrapper is ASCII.
     let selected = &sql[IDS_AGGREGATE_PREFIX.len()..sql.len() - 1];
     let mut statement = tx.prepare(selected)?;
     let read = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
     let values: Vec<String> = statement
-        .query_map(params![scope.agent_id], read)?
+        .query_map(params![scope.agent_id, scope.identity_incarnation], read)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(values
         .into_iter()
         .map(|id| SchedulingKey::new(family, id))
         .collect())
-}
-pub(super) fn member_revision(revision: u64) -> u64 {
-    revision
 }
 fn load(
     tx: &Transaction<'_>,
@@ -503,19 +538,14 @@ pub(super) fn load_with_revision(
     crate::diagnostics::resource_io::admit_typed_cloned_value(&request.capture.required_keys)?;
     coverage.required_keys = request.capture.required_keys.clone();
     crate::diagnostics::resource_io::admit_typed_cloned_value(&request.capture.required_keys)?;
-    // (#4708) The published coverage is the only acknowledged-membership
-    // record. Loads trust it; registering transactions rebuild it from the
-    // published members plus their acknowledged actual writes. Only a cold
-    // scope with no publication discovers canonical live rows directly.
-    let rebuild_keys = match &mode {
-        SchedulingLoadMode::LoadOnly => None,
-        SchedulingLoadMode::Publish => None,
-        SchedulingLoadMode::Register { keys } => Some(*keys),
-    };
-    let unpublished = previous.as_ref().filter(|c| unpublished_history(c));
+    use ownership::Ownership;
+    qualification::ensure_sealed_tx(tx, scope, &mut material)?;
     let cold_discovery = !matches!(mode, SchedulingLoadMode::LoadOnly)
-        && (previous.is_none() || unpublished.is_some());
-    let mut live_candidates: BTreeSet<SchedulingKey> = BTreeSet::new();
+        && previous.as_ref().is_none_or(unpublished_history);
+    if previous.is_none() && !cold_discovery {
+        return Err(SchedulingReadError::IncompleteLive.into());
+    }
+    let mut live_candidates = BTreeSet::new();
     if let Some(previous) = &previous {
         live_candidates.extend(
             previous
@@ -526,236 +556,70 @@ pub(super) fn load_with_revision(
                 .cloned(),
         );
     }
-    let mut next_history: BTreeMap<SchedulingFamily, SchedulingHistory> = BTreeMap::new();
+    if let SchedulingLoadMode::Register { keys } = &mode {
+        live_candidates.extend(keys.iter().cloned());
+    }
+    let mut next_history = BTreeMap::new();
     let mut selected = request.capture.required_keys.clone();
-    // Other incarnations' published coverage owns their observed keys, and
-    // global fixed members belong to seed continuities: a fresh incarnation
-    // never inherits either through discovery (#4708 replaces the retired
-    // global alias exclusion with coverage and seed checks).
-    let mut foreign_keys: BTreeSet<SchedulingKey> = BTreeSet::new();
-    let foreign_bytes: usize = tx.query_row(
-        "SELECT COALESCE(SUM(length(CAST(coverage_json AS BLOB))+64),0) FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation<>?2",
-        params![scope.agent_id, scope.identity_incarnation],
-        |row| row.get(0),
-    )?;
-    material.charge(foreign_bytes, 1)?;
-    {
-        let mut statement = tx.prepare(
-            "SELECT coverage_json FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation<>?2",
-        )?;
-        let mut rows = statement.query(params![scope.agent_id, scope.identity_incarnation])?;
-        while let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            let published: SchedulingCoverage = serde_json::from_str(&raw)?;
-            foreign_keys.extend(
-                published
-                    .active_timers
-                    .into_iter()
-                    .chain(published.pending_wakes)
-                    .chain(published.active_triggers),
-            );
-            for history in published.history.values() {
-                foreign_keys.extend(history.keys.iter().chain(&history.loaded_keys).cloned());
-            }
-            foreign_keys.extend(
-                published
-                    .observations
-                    .into_iter()
-                    .map(|observation| observation.key),
-            );
-        }
-    }
-    let fixed_bytes: usize = tx.query_row(
-        "SELECT COALESCE(SUM(length(CAST(family AS BLOB))+length(CAST(record_id AS BLOB))+64),0) FROM scheduling_fixed_members",
-        [],
-        |row| row.get(0),
-    )?;
-    material.charge(fixed_bytes, 1)?;
-    {
-        let mut statement = tx.prepare("SELECT family,record_id FROM scheduling_fixed_members")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let family: String = row.get(0)?;
-            let family = match family.as_str() {
-                "timer" => SchedulingFamily::Timer,
-                "timer_wake" => SchedulingFamily::TimerWake,
-                "external_trigger" => SchedulingFamily::ExternalTrigger,
-                _ => anyhow::bail!("invalid fixed Scheduling family"),
-            };
-            foreign_keys.insert(SchedulingKey::new(family, row.get::<_, String>(1)?));
-        }
-    }
-    if cold_discovery {
-        let seed_checkpoints = qualification::manifests(tx, scope, &mut material)?;
-        // Registering transactions authorize their declared keys up front
-        // (the retired reserve alias wrote the same proof); fixed seed
-        // members are the only other qualification joining the live set
-        // before discovery checks any remaining canonical row (#4708).
-        if let Some(keys) = rebuild_keys {
-            for key in keys {
-                live_candidates.insert(key.clone());
+    for family in [
+        SchedulingFamily::Timer,
+        SchedulingFamily::TimerWake,
+        SchedulingFamily::ExternalTrigger,
+    ] {
+        for key in ids(tx, scope, family, IdWindow::Live, None, &mut material)? {
+            match ownership::ownership(tx, scope, &key)? {
+                Ownership::Published(member_revision)
+                    if member_revision <= revision
+                        && (cold_discovery || live_candidates.contains(&key)) =>
+                {
+                    live_candidates.insert(key);
+                }
+                Ownership::Pruned | Ownership::Foreign => {}
+                _ => return Err(SchedulingSnapshotError::NeedsPreparation(key).into()),
             }
         }
-        let fixed = fixed_live_keys(tx, &seed_checkpoints, &mut material)?;
-        if !fixed.is_empty() {
-            crate::diagnostics::resource_io::admit_typed_cloned_value(&fixed)?;
-        }
-        live_candidates.extend(fixed);
-        for family in [
-            SchedulingFamily::Timer,
-            SchedulingFamily::TimerWake,
-            SchedulingFamily::ExternalTrigger,
-        ] {
-            let live = ids(tx, scope, family, true, None, &mut material)?;
-            // Cold discovery never adopts on its own: only the fixed seed
-            // grants cross-incarnation membership, and any remaining
-            // discovered row fails loudly instead of joining the domain
-            // silently (#4708 replaces the retired alias-present proof).
-            for key in live {
-                if live_candidates.contains(&key) {
-                    continue;
-                }
-                if let Some(coverage) = unpublished {
-                    if legacy_present_member(tx, &key, None, coverage.revision, &mut material)? {
-                        live_candidates.insert(key);
-                        continue;
-                    }
-                }
-                if !foreign_keys.contains(&key) {
-                    return Err(SchedulingSnapshotError::NeedsPreparation(key).into());
-                }
-            }
-            // Cold history seeds only from the fixed manifest heads the
-            // retained seed checkpoint system granted: a raw canonical tail
-            // never enters the window without qualification (#4708).
-            let mut history: Vec<SchedulingKey> = Vec::new();
-            {
-                use super::selector_sql::{Inventories, Ranks};
-                let (key_family, family) = (family, family_name(family));
-                let (from, id, _, _, _) = stored::source(key_family);
-                let payload_created = match key_family {
-                    SchedulingFamily::Timer | SchedulingFamily::ExternalTrigger => {
-                        "CASE WHEN json_valid(c.payload_json) THEN json_extract(c.payload_json,'$.created_at') END"
-                    }
-                    SchedulingFamily::TimerWake => "c.created_at",
-                };
-                let inventories = Inventories(&seed_checkpoints);
-                let ranks = Ranks(&seed_checkpoints);
-                // The loaded window orders by the canonical row's created_at
-                // (full precision, including sub-millisecond ties) with the
-                // frozen seed values as fallback (#4708 preserves the retired
-                // loaded-heads observation order).
-                let mut statement = tx.prepare(&format!(
-                    "SELECT f.record_id FROM scheduling_fixed_members f LEFT JOIN (SELECT {id} AS join_id, {payload_created} AS canonical_created FROM {from}) k ON k.join_id=f.record_id WHERE f.family='{family}' AND f.inventory_id IN ({inventories}) \
-                     AND NOT ((f.family='timer' AND f.status IN ('active','scheduled','paused')) OR (f.family='timer_wake' AND f.status='pending') OR (f.family='external_trigger' AND f.status='active')) \
-                     AND NOT EXISTS(SELECT 1 FROM scheduling_fixed_members newer WHERE newer.family=f.family \
-                      AND newer.record_id=f.record_id AND newer.inventory_id IN ({inventories}) AND CASE newer.inventory_id {ranks} ELSE -1 END>CASE f.inventory_id {ranks} ELSE -1 END) \
-                     ORDER BY COALESCE(k.canonical_created,f.created_at) DESC,f.sort_at DESC,f.created_at DESC,f.record_id ASC"
-                ))?;
-                let mut rows = statement.query([])?;
-                while let Some(row) = rows.next()? {
-                    history.push(SchedulingKey::new(key_family, row.get::<_, String>(0)?));
-                }
-            }
-            if !history.is_empty() {
-                crate::diagnostics::resource_io::admit_typed_cloned_value(&history)?;
-            }
-            // The declared window truncates in natural key order (the
-            // retired accepted-heads enumeration), while the loaded window
-            // keeps the canonical payload observation order it selected in
-            // (#4708 preserves both published orders and both windows).
-            let mut loaded_history = history;
-            let mut history: Vec<SchedulingKey> = loaded_history.clone();
-            history.sort();
-            let exhaustive = loaded_history.len() <= request.capture.history_limit
-                && history.len() <= request.capture.history_limit;
-            history.truncate(request.capture.history_limit);
-            loaded_history.truncate(request.capture.history_limit);
-            for key in history.iter().chain(&loaded_history) {
-                include_missing_key(&mut selected, key)?;
-            }
-            next_history.insert(
+        let history = if cold_discovery {
+            let limit = request.capture.history_limit;
+            let mut keys = ids(
+                tx,
+                scope,
                 family,
-                SchedulingHistory {
-                    keys: history,
-                    loaded_keys: loaded_history,
-                    is_exhaustive: exhaustive,
-                },
-            );
-        }
-    } else if let Some(previous) = &previous {
-        // The legacy-import seal gates every publication, not only cold
-        // discovery: a pending import blocks warm rebuilds identically
-        // (#4708 keeps the retired unconditional gate).
-        qualification::ensure_sealed_tx(tx, scope, &mut material)?;
-        if let Some(keys) = rebuild_keys {
-            for key in keys {
-                live_candidates.insert(key.clone());
+                IdWindow::History,
+                Some(limit.saturating_add(1)),
+                &mut material,
+            )?;
+            let is_exhaustive = keys.len() <= limit;
+            keys.truncate(limit);
+            let loaded_keys = ids(
+                tx,
+                scope,
+                family,
+                IdWindow::LoadedHistory,
+                Some(limit),
+                &mut material,
+            )?;
+            SchedulingHistory {
+                keys,
+                loaded_keys,
+                is_exhaustive,
             }
-        }
-        // A canonical live row that no publication acknowledged and no
-        // registering transaction declared fails loudly: unregistered writes
-        // never wait silently beside the published domain (#4708 keeps the
-        // retired NeedsPreparation refusal, proven by coverage instead).
-        for family in [
-            SchedulingFamily::Timer,
-            SchedulingFamily::TimerWake,
-            SchedulingFamily::ExternalTrigger,
-        ] {
-            let discovered = ids(tx, scope, family, true, None, &mut material)?;
-            for key in discovered {
-                if foreign_keys.contains(&key) && !acknowledged_member(previous, &key) {
-                    continue;
-                }
-                if !live_candidates.contains(&key) {
-                    return Err(SchedulingSnapshotError::NeedsPreparation(key).into());
-                }
-            }
-        }
-        for family in [
-            SchedulingFamily::Timer,
-            SchedulingFamily::TimerWake,
-            SchedulingFamily::ExternalTrigger,
-        ] {
-            let history = previous
-                .history
-                .get(&family)
+        } else {
+            previous
+                .as_ref()
+                .and_then(|coverage| coverage.history.get(&family))
                 .cloned()
                 .unwrap_or(SchedulingHistory {
                     keys: Vec::new(),
                     loaded_keys: Vec::new(),
                     is_exhaustive: true,
-                });
-            for key in history.keys.iter().chain(&history.loaded_keys) {
-                include_missing_key(&mut selected, key)?;
-            }
-            next_history.insert(family, history);
+                })
+        };
+        for key in history.keys.iter().chain(&history.loaded_keys) {
+            include_missing_key(&mut selected, key)?;
         }
-    } else {
-        // LoadOnly on a cold scope: nothing is published yet, so nothing can
-        // hold scheduling authority until a registering transaction runs.
-        return Err(SchedulingReadError::IncompleteLive.into());
+        next_history.insert(family, history);
     }
-    // A required key must already be acknowledged: a raw canonical row that no
-    // registering transaction ever published never gains observation authority
-    // through a load (#4708 replaces the retired alias-present proof with the
-    // published coverage plus the retained seed-checkpoint qualification).
-    let seed_manifests = if request.capture.required_keys.is_empty() {
-        Vec::new()
-    } else {
-        qualification::manifests(tx, scope, &mut material)?
-    };
-    let mut acknowledged_keys = live_candidates.clone();
-    if let Some(previous) = &previous {
-        for key in previous
-            .history
-            .values()
-            .flat_map(|history| history.keys.iter().chain(&history.loaded_keys))
-        {
-            acknowledged_keys.insert(key.clone());
-        }
-    }
-    for key in live_candidates.iter() {
+    for key in &live_candidates {
         include_missing_key(&mut selected, key)?;
     }
     // History-declared keys (seed heads or inherited windows) count as
@@ -776,43 +640,54 @@ pub(super) fn load_with_revision(
         if observations.contains_key(&key) {
             continue;
         }
-        // A declared history head whose same-id canonical successor is
-        // foreign keeps its retired-member observation without reading that
-        // successor body (#4708 preserves the retired pruned-alias guard).
-        if declared_keys.contains(&key) && stored::has_foreign_owner(tx, &key, &scope.agent_id)? {
-            observations.insert(key.clone(), SchedulingAvailability::Pruned);
-            continue;
-        }
-        // Track pruned observations so the loaded window drops retired
-        // members it can no longer observe, while the declared keys stay.
-        // A foreign normalized owner is a refusal, never adoption authority.
-        // Check its scalar relation before any foreign body read (#4708:
-        // the canonical row alone decides membership and revision).
+        let member_revision = match ownership::ownership(tx, scope, &key)? {
+            Ownership::Pruned => {
+                observations.insert(key.clone(), SchedulingAvailability::Pruned);
+                continue;
+            }
+            Ownership::Foreign if declared_keys.contains(&key) => {
+                observations.insert(key.clone(), SchedulingAvailability::Pruned);
+                continue;
+            }
+            Ownership::Foreign => return Err(SchedulingSnapshotError::ForeignRecord(key).into()),
+            Ownership::Missing => {
+                ensure!(
+                    !live_candidates.contains(&key),
+                    SchedulingSnapshotError::CanonicalChanged(key.clone())
+                );
+                let was_member = declared_keys.contains(&key)
+                    || previous.as_ref().is_some_and(|coverage| {
+                        coverage.observations.iter().any(|observation| {
+                            observation.key == key
+                                && matches!(
+                                    observation.availability,
+                                    SchedulingAvailability::Present
+                                        | SchedulingAvailability::Pruned
+                                )
+                        })
+                    });
+                observations.insert(
+                    key,
+                    if was_member {
+                        SchedulingAvailability::Pruned
+                    } else {
+                        SchedulingAvailability::Absent
+                    },
+                );
+                continue;
+            }
+            Ownership::Unpublished => {
+                return Err(SchedulingSnapshotError::NeedsPreparation(key).into())
+            }
+            Ownership::Published(member_revision) => member_revision,
+        };
         ensure!(
-            !stored::has_foreign_owner(tx, &key, &scope.agent_id)?,
-            SchedulingSnapshotError::ForeignRecord(key.clone())
+            member_revision <= revision,
+            SchedulingSnapshotError::NeedsPreparation(key.clone())
         );
-        // A required observation of an unpublished row is a refusal made
-        // before any body decode: qualification comes from the published
-        // coverage or the retained seed checkpoints alone (#4708).
-        if request.capture.required_keys.contains(&key) && !acknowledged_keys.contains(&key) {
-            let mut seed_qualified = false;
-            for manifest in seed_manifests.iter().rev() {
-                if qualification::fixed_digest(tx, manifest, &key)?.is_some() {
-                    seed_qualified = true;
-                    break;
-                }
-            }
-            // The refusal applies only when a same-name row exists anywhere:
-            // a missing row observes plain absence (or a historical gap)
-            // instead of demanding preparation (#4708 keeps the retired
-            // exists_global distinction).
-            if !seed_qualified && stored::exists_global(tx, &key)? {
-                return Err(SchedulingSnapshotError::NeedsPreparation(key.clone()).into());
-            }
-        }
-        if let Some(stored) = stored::read_stored(tx, &key, &scope.agent_id, Some(&mut material))? {
-            let member_revision = revision;
+        {
+            let stored = stored::read_stored(tx, &key, &scope.agent_id, Some(&mut material))?
+                .context("published canonical Scheduling row missing")?;
             let value = stored.qualified(scope, member_revision)?;
             let acknowledged_live = live_candidates.contains(&key);
             let canonical_live = stored.is_live();
@@ -862,45 +737,6 @@ pub(super) fn load_with_revision(
             }
             observations.insert(key.clone(), SchedulingAvailability::Present);
             records.insert(key, value);
-        } else {
-            // A published live member losing its canonical row mid-flight is
-            // drift: maintenance must register the removal; loads never
-            // silently demote acknowledged authority into absence (#4708).
-            ensure!(
-                !live_candidates.contains(&key),
-                SchedulingSnapshotError::CanonicalChanged(key.clone())
-            );
-            // No canonical row: a previously observed member keeps its
-            // Pruned observation so callers distinguish a retired member
-            // from a never-observed key; seed-era gaps stay historical, and
-            // everything else records plain absence (#4708).
-            // Only member observations (Present or the retired Pruned) make
-            // the key a former member; a prior Absent observation must stay
-            // Absent instead of escalating into a retired-member view.
-            let was_member = declared_keys.contains(&key)
-                || previous.as_ref().is_some_and(|prev| {
-                    prev.observations.iter().any(|observation| {
-                        observation.key == key
-                            && matches!(
-                                observation.availability,
-                                SchedulingAvailability::Present | SchedulingAvailability::Pruned
-                            )
-                    })
-                });
-            let unavailable = !seed_manifests.is_empty()
-                && seed_manifests
-                    .iter()
-                    .all(|manifest| !manifest.observed_tables.contains(&key.family));
-            observations.insert(
-                key,
-                if was_member {
-                    SchedulingAvailability::Pruned
-                } else if unavailable {
-                    SchedulingAvailability::HistoricalUnavailable
-                } else {
-                    SchedulingAvailability::Absent
-                },
-            );
         }
     }
     // Retired members keep their declared keys; their loaded slot survives
@@ -1026,26 +862,6 @@ fn demote_history_key(
     Ok(())
 }
 
-/// Fixed seed members that still sit on the live side of their stored status:
-/// their qualification crosses incarnations, so a cold discovery admits them
-/// as live candidates for their canonical rows (#4708 keeps the seed
-/// checkpoint system as the only cross-incarnation membership grant).
-pub(super) fn acknowledged_member(coverage: &SchedulingCoverage, key: &SchedulingKey) -> bool {
-    coverage.active_timers.contains(key)
-        || coverage.pending_wakes.contains(key)
-        || coverage.active_triggers.contains(key)
-        || coverage
-            .history
-            .get(&key.family)
-            .is_some_and(|history| history.keys.contains(key) || history.loaded_keys.contains(key))
-        || coverage
-            .observations
-            .iter()
-            .any(|o| &o.key == key && o.availability == SchedulingAvailability::Present)
-}
-
-/// Sparse recovery before the first full publication (including the old
-/// empty incomplete ACK) has no history window to carry forward.
 pub(super) fn unpublished_history(coverage: &SchedulingCoverage) -> bool {
     coverage.revision > 1
         && !coverage.active_timers_complete
@@ -1054,83 +870,6 @@ pub(super) fn unpublished_history(coverage: &SchedulingCoverage) -> bool {
         && coverage.history.is_empty()
         && coverage.required_keys.is_empty()
         && coverage.observations.is_empty()
-}
-
-/// Read-only bridge for old sparse ACKs. A frozen alias must describe the
-/// exact canonical version in this scope and must not postdate its ACK.
-pub(super) fn legacy_present_member(
-    tx: &Transaction<'_>,
-    key: &SchedulingKey,
-    known_version: Option<&stored::StoredScheduling>,
-    revision: u64,
-    material: &mut Material<'_, '_>,
-) -> Result<bool> {
-    const MATCH: &str = "agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4
-        AND revision<=?5 AND availability='present'";
-    let scope = material.scope;
-    let loaded_version;
-    let version = if let Some(version) = known_version {
-        version
-    } else {
-        let exists: bool = tx.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE {MATCH})"),
-            params![
-                scope.agent_id,
-                scope.identity_incarnation,
-                family_name(key.family),
-                key.id,
-                revision
-            ],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Ok(false);
-        }
-        loaded_version = stored::read_stored(tx, key, &scope.agent_id, Some(material))?;
-        let Some(version) = loaded_version.as_ref() else {
-            return Ok(false);
-        };
-        version
-    };
-    Ok(tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE {MATCH}
-            AND content_digest=?6 AND projection_digest=?7 AND status=?8 AND sort_at=?9 AND created_at=?10)"),
-        params![scope.agent_id, scope.identity_incarnation, family_name(key.family), key.id, revision,
-            version.content, version.projection, version.status, version.sort_at, version.created_at],
-        |r| r.get(0),
-    )?)
-}
-
-fn fixed_live_keys(
-    tx: &Transaction<'_>,
-    checkpoints: &[SchedulingContinuityCheckpoint],
-    material: &mut Material<'_, '_>,
-) -> Result<BTreeSet<SchedulingKey>> {
-    let mut keys = BTreeSet::new();
-    for checkpoint in checkpoints {
-        let predicate = "((family='timer' AND status IN ('active','scheduled','paused')) OR (family='timer_wake' AND status='pending') OR (family='external_trigger' AND status='active'))";
-        let (count, bytes): (usize, usize) = tx.query_row(
-            &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(family AS BLOB))+length(CAST(record_id AS BLOB))+64),0) FROM scheduling_fixed_members WHERE inventory_id=?1 AND {predicate}"),
-            [&checkpoint.inventory_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        material.charge(bytes, count)?;
-        let mut statement = tx.prepare(&format!(
-            "SELECT family,record_id FROM scheduling_fixed_members WHERE inventory_id=?1 AND {predicate} ORDER BY family,record_id"
-        ))?;
-        let mut rows = statement.query([&checkpoint.inventory_id])?;
-        while let Some(row) = rows.next()? {
-            let family: String = row.get(0)?;
-            let family = match family.as_str() {
-                "timer" => SchedulingFamily::Timer,
-                "timer_wake" => SchedulingFamily::TimerWake,
-                "external_trigger" => SchedulingFamily::ExternalTrigger,
-                _ => anyhow::bail!("invalid fixed Scheduling family"),
-            };
-            keys.insert(SchedulingKey::new(family, row.get::<_, String>(1)?));
-        }
-    }
-    Ok(keys)
 }
 
 fn include_missing_key(selected: &mut BTreeSet<SchedulingKey>, key: &SchedulingKey) -> Result<()> {

@@ -4752,6 +4752,11 @@ CREATE TABLE acp_model_requests (
 ) WITHOUT ROWID;
 "#,
     },
+    Migration {
+        version: 128,
+        name: "canonical_scheduling_ownership",
+        sql: schema::CANONICAL_SCHEDULING_OWNERSHIP_SCHEMA,
+    },
 ];
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {
@@ -5037,6 +5042,7 @@ pub enum RuntimeBackfill {
     InputEvidence,
     WorkDomain,
     CanonicalWorkOwnership,
+    CanonicalSchedulingOwnership,
     TaskDomain,
     Scheduling,
     CurrentRead,
@@ -5216,6 +5222,7 @@ fn apply_migration_transaction(
         "qualified_input_evidence" => Some(RuntimeBackfill::InputEvidence),
         "qualified_work_wait_continuation" => Some(RuntimeBackfill::WorkDomain),
         "canonical_work_ownership" => Some(RuntimeBackfill::CanonicalWorkOwnership),
+        "canonical_scheduling_ownership" => Some(RuntimeBackfill::CanonicalSchedulingOwnership),
         "qualified_task_result_domain" => {
             transaction.execute_batch(schema::TASK_STOP_SCHEMA)?;
             Some(RuntimeBackfill::TaskDomain)
