@@ -28,7 +28,6 @@ pub(crate) const TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT: usize = 8;
 // repair reuses its strict attached-turn matcher.
 mod dropped_reply;
 mod exact_waiter;
-pub(crate) use dropped_reply::{dropped_reply_source_tx, DroppedReplySource};
 mod local_dispatch;
 pub(crate) use local_dispatch::pause_local_dispatch_rejected_tx;
 pub(crate) mod live_turn;
@@ -480,9 +479,7 @@ impl TaskResultSettlementRepository<'_> {
                         continue;
                     }
                 }
-                if !dropped_reply::terminal_source_admits_tx(
-                    tx, &record, current.as_ref(), work_item_id, message_id,
-                )? {
+                if !dropped_reply::terminal_source_admits_tx(tx, &record, message_id)? {
                     continue;
                 }
                 if !charge_selected_recovery_tx(tx, &mut record, activation_id, cutoff)? {
@@ -1041,6 +1038,15 @@ fn matching_durable_task_read(
 }
 
 impl TaskResultSettlementRepository<'_> {
+    #[cfg(all(test, holon_lib_test_shard = "a"))]
+    pub(crate) fn exact_source_is_available_for_test(
+        &self,
+        record: &TaskResultSettlementRecord,
+    ) -> Result<bool> {
+        self.db
+            .read_for_preparation(|tx| dropped_reply::exact_source_is_available_tx(tx, record))
+    }
+
     pub(crate) fn recovery_can_converge(
         &self,
         expected: &TaskResultSettlementRecord,
@@ -1056,16 +1062,11 @@ impl TaskResultSettlementRepository<'_> {
     }
 }
 
-enum RecoveryConvergence {
-    Settle(TaskResultSettlementDisposition),
-    AwaitExactWaiter,
-}
-
 fn recovery_convergence_tx(
     tx: &Transaction<'_>,
     record: &TaskResultSettlementRecord,
     now: DateTime<Utc>,
-) -> Result<Option<RecoveryConvergence>> {
+) -> Result<Option<TaskResultSettlementDisposition>> {
     use crate::domain::execution_protocol::ExecutionAttemptState;
     use TaskResultSettlementDisposition as Disposition;
     if record.state == TaskResultSettlementState::Settled
@@ -1084,55 +1085,54 @@ fn recovery_convergence_tx(
         }
     }
     match obligation::classify_obligation_tx(tx, record, None, record.work_item_id.as_deref())? {
-        TaskResultObligation::InvalidOrStale => {
-            let owner_state: Option<String> = match record.work_item_id.as_deref() {
-                Some(owner) => tx
-                    .query_row(
-                        "SELECT state FROM work_items WHERE work_item_id=?1 AND agent_id=?2",
-                        params![owner, record.agent_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-                None => None,
-            };
-            Ok(Some(RecoveryConvergence::Settle(
-                match owner_state.as_deref() {
-                    None if record.work_item_id.is_some() => Disposition::OwnerMissing,
-                    Some(state) if state != "open" => Disposition::OwnerClosed,
-                    _ => Disposition::InvalidOrStale,
-                },
-            )))
-        }
+        TaskResultObligation::InvalidOrStale => {}
+        // A dropped reply is terminally unavailable, so no waiter can ever
+        // consume it: settle by owner state without consulting wait facts.
         TaskResultObligation::Recoverable
             if record.state == TaskResultSettlementState::PersistedPending
-                && dropped_reply_source_tx(tx, record)?.is_some() =>
-        {
-            if reply_source_consumption_matches_tx(tx, record, false)? {
-                return Ok(Some(RecoveryConvergence::Settle(
-                    Disposition::ReplyConsumedElsewhere,
-                )));
-            }
-            let mut waits = tx.prepare(
-                "SELECT payload_json FROM wait_conditions WHERE agent_id=?1
-                 AND status IN ('active','triggered','resolved') AND kind='task'",
-            )?;
-            for payload in waits.query_map([&record.agent_id], |row| row.get::<_, String>(0))? {
-                let wait: crate::types::WaitConditionRecord = serde_json::from_str(&payload?)?;
-                if wait.cancelled_at.is_none()
-                    && wait.expires_at.is_none_or(|deadline| deadline > now)
-                    && wait.wake_sources.iter().any(|source| {
-                        matches!(source, crate::types::WakeSource::TaskResult { task_id } if task_id == &record.task_id)
-                    })
-                    && (wait.status == crate::types::WaitConditionStatus::Active
-                        || exact_waiter::wait_claims_result_tx(tx, &wait, record)?)
-                {
-                    return Ok(None);
-                }
-            }
-            Ok(Some(RecoveryConvergence::AwaitExactWaiter))
-        }
-        _ => Ok(None),
+                && reply_is_dropped_tx(tx, record)? => {}
+        _ => return Ok(None),
     }
+    let owner_state: Option<String> = match record.work_item_id.as_deref() {
+        Some(owner) => tx
+            .query_row(
+                "SELECT state FROM work_items WHERE work_item_id=?1 AND agent_id=?2",
+                params![owner, record.agent_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    Ok(Some(match owner_state.as_deref() {
+        None if record.work_item_id.is_some() => Disposition::OwnerMissing,
+        Some(state) if state != "open" => Disposition::OwnerClosed,
+        _ => Disposition::InvalidOrStale,
+    }))
+}
+
+fn reply_is_dropped_tx(tx: &Transaction<'_>, record: &TaskResultSettlementRecord) -> Result<bool> {
+    let result: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM messages WHERE message_id = ?1",
+            [&record.message_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(result) = result else {
+        return Ok(false);
+    };
+    let result: MessageEnvelope = serde_json::from_str(&result)?;
+    let Some(reply_id) = crate::wake_contract::agent_message_reply_reference(&result) else {
+        return Ok(false);
+    };
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM queue_entries WHERE message_id = ?1",
+            [reply_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(status.as_deref() == Some("dropped"))
 }
 
 fn settle_invalid_or_stale_tx(
@@ -3271,125 +3271,6 @@ impl<'a, 'connection> TaskResultSourceRead<'a, 'connection> {
     ) -> Result<bool> {
         self.validate_cut(self.tx, &record.agent_id)?;
         reply_source_consumption_matches_read(self, record, false)
-    }
-
-    /// Dropped is available only to an independently proved exact waiter.
-    /// Queue is supplied by the caller's qualified current-state reader.
-    pub(crate) fn dropped_reply_source_matches(
-        &self,
-        record: &TaskResultSettlementRecord,
-        queue: &crate::types::QueueEntryRecord,
-    ) -> Result<bool> {
-        self.validate_cut(self.tx, &record.agent_id)?;
-        ensure!(
-            self.resolver.is_some(),
-            "dropped reply predicate requires a material reader"
-        );
-        if queue.status != crate::types::QueueEntryStatus::Dropped {
-            return Ok(false);
-        }
-        let Some(task) = matching_durable_task_read(self, record)? else {
-            return Ok(false);
-        };
-        let Some(result) = self.message(&record.message_id)? else {
-            return Ok(false);
-        };
-        let Some(reply_id) = crate::wake_contract::agent_message_reply_reference(&result) else {
-            return Ok(false);
-        };
-        let Some(reply) = self.message(reply_id)? else {
-            return Ok(false);
-        };
-        let Some(delivery_id) = reply
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("agent_message_delivery"))
-            .and_then(|delivery| delivery.get("delivery_id"))
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(false);
-        };
-        let Some(delivery) = self.delivery_with_state(delivery_id, reply_id, "failed")? else {
-            return Ok(false);
-        };
-        if !dropped_reply::source_matches(record, &task, &result, &reply, queue, &delivery) {
-            return Ok(false);
-        }
-        let mut statement = self
-            .tx
-            .prepare_cached(dropped_reply::CANONICAL_REJECTION_SQL)?;
-        let mut rows = statement.query(params![record.agent_id, reply_id])?;
-        let Some(row) = rows.next()? else {
-            return Ok(false);
-        };
-        // The SQL selection is exact, but the body must still be admitted and decoded.
-        let payload = row.get_ref(1)?.as_str()?;
-        self.admit_fresh_payload(payload)?;
-        let _: serde_json::Value = serde_json::from_str(payload)?;
-        self.validate_cut(self.tx, &record.agent_id)?;
-        Ok(true)
-    }
-
-    /// Capture a writer guard only from the same qualified selection cut.
-    pub(crate) fn dropped_reply_source(
-        &self,
-        record: &TaskResultSettlementRecord,
-        queue: &crate::types::QueueEntryRecord,
-    ) -> Result<Option<DroppedReplySource>> {
-        if !self.dropped_reply_source_matches(record, queue)? {
-            return Ok(None);
-        }
-        let task = self
-            .task(&record.task_id)?
-            .context("validated dropped Task missing")?;
-        let result = self
-            .message(&record.message_id)?
-            .context("validated result missing")?;
-        let reply_id = crate::wake_contract::agent_message_reply_reference(&result)
-            .context("validated dropped reply reference missing")?;
-        let reply = self
-            .message(reply_id)?
-            .context("validated dropped reply missing")?;
-        let delivery_id = reply
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("agent_message_delivery"))
-            .and_then(|delivery| delivery.get("delivery_id"))
-            .and_then(serde_json::Value::as_str)
-            .context("validated dropped Delivery identity missing")?;
-        let delivery = self
-            .delivery_with_state(delivery_id, reply_id, "failed")?
-            .context("validated dropped Delivery missing")?;
-        let mut statement = self
-            .tx
-            .prepare_cached(dropped_reply::CANONICAL_REJECTION_SQL)?;
-        let mut rows = statement.query(params![record.agent_id, reply_id])?;
-        let row = rows
-            .next()?
-            .context("validated dropped rejection missing")?;
-        let rejection_id = row.get_ref(0)?.as_str()?;
-        let payload = row.get_ref(1)?.as_str()?;
-        self.admit_fresh_payload(rejection_id)?;
-        self.admit_fresh_payload(payload)?;
-        let rejection_data: serde_json::Value = serde_json::from_str(payload)?;
-        resource_io::admit_cloned_value(&(
-            &*task,
-            &*result,
-            &*reply,
-            queue,
-            delivery.as_ref(),
-            rejection_id,
-        ))?;
-        self.validate_cut(self.tx, &record.agent_id)?;
-        Ok(Some(DroppedReplySource {
-            task: (*task).clone(),
-            result: (*result).clone(),
-            reply: (*reply).clone(),
-            queue: queue.clone(),
-            delivery: (*delivery).clone(),
-            rejection_id: rejection_id.to_owned(),
-            rejection_data,
-        }))
     }
 
     pub(crate) fn exact_waiter_candidate(

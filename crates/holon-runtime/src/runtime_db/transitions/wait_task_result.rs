@@ -8,8 +8,7 @@ use crate::{
     runtime::resident_input_evidence::InputEvidenceScope,
     runtime_db::{
         task_result_settlement::{
-            classify_obligation_with_waits_tx, dropped_reply_source_tx, DroppedReplySource,
-            TaskResultObligation, TaskResultSettlementState,
+            classify_obligation_with_waits_tx, TaskResultObligation, TaskResultSettlementState,
         },
         work_snapshot::canonical_wait_record_tx,
         TaskResultSettlementRecord,
@@ -194,7 +193,6 @@ pub(crate) struct WaitTaskResultObligation {
     pub canonical_recovery: bool,
     pub source_message_id: String,
     pub source_queue: Option<QueueEntryRecord>,
-    pub dropped_reply_source: Option<DroppedReplySource>,
     pub wait_witness: WaitTaskResultWitness,
 }
 
@@ -256,11 +254,6 @@ pub(super) fn validate_obligation_tx(
     }
     if !guard.canonical_recovery {
         return Ok(());
-    }
-    if let Some(expected) = &guard.dropped_reply_source {
-        if dropped_reply_source_tx(tx, &guard.expected)?.as_ref() != Some(expected) {
-            return Err(conflict().into());
-        }
     }
     // Closing the captured owner need not mutate the waiter or agent CAS.
     // Recheck both owners in the transaction that publishes the repaired wait.

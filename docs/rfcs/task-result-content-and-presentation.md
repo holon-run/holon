@@ -35,23 +35,19 @@ transaction. Runtime validates the original Task, Turn, reply, and queue
 evidence and owns the transaction that commits the settlement with its effects.
 
 Late WaitFor never reopens a terminal reply queue entry or retries its failed
-delivery. A reply dropped by canonical autonomous-continuation admission can
-still carry an unfulfilled result obligation. Only a validated, unconsumed
-obligation and an exact consuming wait may authorize a distinct runtime-owned
-recovery wake. The original reply supplies content and provenance, not wake
-authority or a new delivery receipt. Its message, terminal queue and failed
-delivery remain unchanged. Preparation and the publishing transaction validate
-the same reply, delivery and canonical rejection evidence. Missing evidence,
-unknown rejection, aborted reply sources without a recovery grant, and
-quarantined sources fail closed; a fresh wake cannot bypass quarantine. Queueing
-the wake does not charge or reset the existing recovery admission budget.
+delivery. A `Dropped` reply is terminally unavailable to WaitFor, including
+an exact wait. It cannot authorize a recovery wake. A due pending Result backed
+by that reply settles without model delivery as `owner_missing`, `owner_closed`,
+or `invalid_or_stale`. The original message and provenance remain queryable via
+`message:<reply_id>`, and its queue, delivery and audit history are not rewritten.
+Admission and recovery do not look up audit events to decide whether a dropped
+reply may be consumed. Aborted reply sources without a recovery grant and
+quarantined sources still fail closed.
 
 A validated, unconsumed agent reply bound to an open but temporarily waiting
 WorkItem remains on its original queue entry. Later eligible inputs can pass
 it. Once the owner is runnable, the scheduler can claim the original message
 through normal admission. An exact wait retains its existing precedence.
-Historical canonically dropped replies may suspend automatic rechecks while
-remaining available to an exact waiter.
 
 Reply disposition and model reading are separate facts. An accepted original
 reply with an unfulfilled, authorized delivery obligation must still reach its

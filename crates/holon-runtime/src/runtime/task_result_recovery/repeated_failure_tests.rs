@@ -13,6 +13,9 @@ use crate::types::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "dropped_reply_audit_tests.rs"]
+mod dropped_reply_audit_tests;
+
 #[path = "live_command_tests.rs"]
 mod live_command_tests;
 
@@ -1478,7 +1481,6 @@ async fn prepared_exact_successor_rejects_a_detached_captured_owner_close_atomic
                     .queue_entries()
                     .latest(source_id)
                     .unwrap(),
-                dropped_reply_source: None,
                 wait_witness,
             },
         }),

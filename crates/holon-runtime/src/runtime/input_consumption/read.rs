@@ -791,6 +791,17 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         }
         Ok(eligible)
     }
+    /// A deny-only point read; unlike a qualified Queue body, this does not
+    /// need an event cursor and cannot authorize admission.
+    pub(in crate::runtime) fn queue_is_dropped(&self, id: &str) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_entries
+             WHERE message_id = ?1 AND agent_id = ?2 AND status = 'dropped')",
+            rusqlite::params![id, self.scope.agent_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(in crate::runtime) fn queue(&self, id: &str) -> Result<Option<QualifiedQueueRead>> {
         resource_io::admit_cloned_value(&id)?;
         let selection = crate::runtime_db::current_query::CurrentSelection {
@@ -872,34 +883,8 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         record: &TaskResultSettlementRecord,
     ) -> Result<bool> {
         self.source_predicate(record, |source, record| {
-            if source.reply_source_consumed(record)? {
-                return Ok(true);
-            }
-            let Some(result) = self.shared_message(&record.message_id)? else {
-                return Ok(false);
-            };
-            let Some(reply_id) = crate::wake_contract::agent_message_reply_reference(&result)
-            else {
-                return Ok(false);
-            };
-            let Some(queue) = self.queue(reply_id)? else {
-                return Ok(false);
-            };
-            source.dropped_reply_source_matches(record, &queue)
+            source.reply_source_consumed(record)
         })
-    }
-
-    pub(in crate::runtime) fn dropped_reply_source(
-        &self,
-        record: &TaskResultSettlementRecord,
-        queue: &QueueEntryRecord,
-    ) -> Result<Option<results::DroppedReplySource>> {
-        let mut captured = None;
-        self.source_predicate(record, |source, record| {
-            captured = source.dropped_reply_source(record, queue)?;
-            Ok(captured.is_some())
-        })?;
-        Ok(captured)
     }
 
     pub(in crate::runtime) fn source_revision_repair_retains_source(

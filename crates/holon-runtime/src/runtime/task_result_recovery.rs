@@ -531,7 +531,6 @@ impl RuntimeHandle {
                                 .runtime_db
                                 .queue_entries()
                                 .latest(source_id)?,
-                            dropped_reply_source: None,
                             wait_witness,
                         },
                     }),
@@ -823,6 +822,28 @@ impl RuntimeHandle {
                 );
                 continue;
             }
+            if record.state
+                == crate::runtime_db::task_result_settlement::TaskResultSettlementState::PersistedPending
+                && !read.reply_recoverable(&record.result_identity)
+                && metadata
+                    .reply_message_id
+                    .as_deref()
+                    .is_some_and(|id| read.reply_dropped(id))
+            {
+                // Recheck the Dropped status, owner and open attempt in the
+                // same transaction; an ordinary wait cannot consume this reply.
+                if !self.converge_task_result(record, now).await? {
+                    self.defer_task_result_probe(
+                        record,
+                        consuming_owner,
+                        None,
+                        "dropped_reply_terminal_unavailable",
+                        now,
+                        result_revision,
+                    );
+                }
+                continue;
+            }
             // A lifecycle-owned settlement whose result message already exists
             // can only be delivered through its anchor turn, a live exact
             // waiter, a work-item wake root, or its own terminal re-entry
@@ -927,20 +948,11 @@ impl RuntimeHandle {
                         at:now}).await?.changed()?;
                     continue;
                 }
-                if !recoverable && read.reply_dropped(reply_id)
-                    && record.state == crate::runtime_db::task_result_settlement::TaskResultSettlementState::PersistedPending
-                {
-                    if self.converge_task_result(record, now).await? {
-                        continue;
-                    }
-                    self.defer_task_result_probe(record, consuming_owner, None, "dropped_reply_evidence_unavailable", now, result_revision);
-                    continue;
-                }
                 if !recoverable {
                     // The original queue source still owns first delivery.
                     eligible = false;
                     reason = if read.reply_dropped(reply_id) {
-                        "dropped_reply_evidence_unavailable"
+                        "dropped_reply_terminal_unavailable"
                     } else {
                         "awaiting_original_agent_reply_admission"
                     };

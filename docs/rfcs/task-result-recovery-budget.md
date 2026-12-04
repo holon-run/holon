@@ -109,11 +109,15 @@ at claim time.
 
 Proven invalid obligations converge in the Result transaction. The transaction
 selects the exact Result identity and revalidates the current obligation before
-settling it. An in-flight activation retains its existing admission. A proven
-historical reply rejected while its owner was waiting can suspend automatic
-rechecks with reason `awaiting_exact_waiter` and an empty deadline. The pending
-obligation and its admission budget remain available to the existing exact
-`WaitFor` path.
+settling it. An open execution attempt retains its existing admission. A due
+pending Result backed by a `Dropped` reply settles in that transaction as
+`OwnerMissing` for a named owner that no longer exists, `OwnerClosed` for a
+non-open owner, or `InvalidOrStale` for an open or unspecified owner. A normal
+wait does not defer that settlement. `ReplyConsumedElsewhere` still requires
+valid shared-reply consumption evidence, which a `Dropped` queue entry cannot
+supply. No new `awaiting_exact_waiter` backoff is written. Historical rows with
+that reason and no deadline remain dormant. The existing rearm command only
+accepts explicitly paused rows and does not apply to these historical rows.
 
 ## Repeated failed exact-wait recovery
 
