@@ -21,6 +21,11 @@ fn borrowed_detail(host: &RuntimeHost, identity: &AgentIdentityRecord) -> Result
         .runtime_db()
         .agent_canonical_relations()
         .lineage_children(&identity.agent_id)?;
+    let execution_driver = host
+        .runtime_db()
+        .agent_states()
+        .latest(&identity.agent_id)?
+        .map(|state| state.execution_driver);
     Ok(AgentDetail {
         display_name: identity.display_name(),
         name: identity.name.clone(),
@@ -31,6 +36,7 @@ fn borrowed_detail(host: &RuntimeHost, identity: &AgentIdentityRecord) -> Result
         lineage_children,
         bootstrap,
         deletion,
+        execution_driver,
     })
 }
 

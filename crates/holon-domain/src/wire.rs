@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use crate::{
     execution_types::{WorkspaceAccessMode, WorkspaceProjectionKind},
     model_values::ModelRouteRef,
-    ActiveWorkspaceEntry, AgentIdentityView, AgentLifecycleHint, AgentListEntry,
-    AgentListModelSummary, AgentModelSource, AgentPostureProjection, AgentState, AgentStatus,
-    AgentSummary, ChildAgentBlockedReason, ChildAgentObservabilitySnapshot, ChildAgentPhase,
-    ChildAgentSummary, ClosureDecision, ClosureOutcome, RuntimeFailureSummary, RuntimePosture,
-    TurnTerminalRecord, WaitingReason,
+    ActiveWorkspaceEntry, AgentExecutionDriver, AgentIdentityView, AgentLifecycleHint,
+    AgentListEntry, AgentListModelSummary, AgentModelSource, AgentPostureProjection, AgentState,
+    AgentStatus, AgentSummary, ChildAgentBlockedReason, ChildAgentObservabilitySnapshot,
+    ChildAgentPhase, ChildAgentSummary, ClosureDecision, ClosureOutcome, RuntimeFailureSummary,
+    RuntimePosture, TurnTerminalRecord, WaitingReason,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -76,6 +76,9 @@ pub struct SlimAgentDto {
     pub lifecycle: AgentLifecycleHint,
     pub model: SlimAgentModelDto,
     pub closure: SlimClosureDto,
+    /// Configuration-level execution driver; omitted for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_driver: Option<AgentExecutionDriver>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_children: Vec<SlimChildAgentDto>,
 }
@@ -196,6 +199,7 @@ impl From<&AgentSummary> for SlimAgentDto {
             lifecycle: summary.lifecycle.clone(),
             model: (&summary.model).into(),
             closure: (&summary.closure).into(),
+            execution_driver: Some(summary.agent.execution_driver.clone()),
             active_children: summary.active_children.iter().map(Into::into).collect(),
         }
     }
@@ -381,6 +385,9 @@ impl SlimAgentDto {
         summary.agent.current_work_item_id = self.agent.current_work_item_id;
         summary.agent.last_turn_terminal = self.agent.last_turn_terminal;
         summary.agent.last_runtime_failure = self.agent.last_runtime_failure;
+        if let Some(driver) = self.execution_driver {
+            summary.agent.execution_driver = driver;
+        }
         summary.provider_cooldown_wait = self.agent.provider_cooldown_wait;
         summary.active_task_count = self.active_task_count;
         summary.closure = ClosureDecision {

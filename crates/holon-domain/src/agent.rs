@@ -556,6 +556,10 @@ pub struct AgentDetail {
     pub bootstrap: Option<AgentBootstrapSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deletion: Option<AgentDeletionJob>,
+    /// Configuration-level execution driver. `None` (or omitted) keeps the
+    /// native-driver interpretation for older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_driver: Option<crate::AgentExecutionDriver>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]

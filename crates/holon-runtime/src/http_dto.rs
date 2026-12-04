@@ -12,6 +12,7 @@ impl From<&crate::runtime::LightweightAgentStateProjection> for SlimAgentDto {
             lifecycle: projection.lifecycle.clone(),
             model: (&projection.model).into(),
             closure: (&projection.closure).into(),
+            execution_driver: Some(projection.agent.execution_driver.clone()),
             active_children: Vec::new(),
         }
     }

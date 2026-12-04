@@ -468,6 +468,7 @@ fn build_agent_state_projection(
             let work_items_started = std::time::Instant::now();
             let work_items = slim_state_work_items(&work_queue.items)?;
             crate::diagnostics::record_projection_state_work_items(work_items_started.elapsed());
+            let execution_driver = Some(projection.agent.execution_driver.clone());
             let (agent, session) = slim_state_agent_runtime_dto(projection.agent)?;
             let agent_dto = crate::http_dto::SlimAgentDto {
                 identity: projection.identity,
@@ -477,6 +478,7 @@ fn build_agent_state_projection(
                 lifecycle: projection.lifecycle,
                 model: projection.model.into(),
                 closure: (&projection.closure).into(),
+                execution_driver,
                 active_children: Vec::new(),
             };
             tracing::debug!(

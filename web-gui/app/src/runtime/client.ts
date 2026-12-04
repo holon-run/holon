@@ -2583,6 +2583,13 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
   const modelSource = state?.agent?.model?.source ?? entry.model?.source;
   const serviceTierModel = state?.agent?.model ?? entry.model;
   const modelReasoningEffort = state?.agent?.model?.override_reasoning_effort ?? entry.model?.override_reasoning_effort ?? undefined;
+  const executionDriver = state?.agent?.execution_driver
+    ? {
+      kind: state.agent.execution_driver.kind,
+      harnessProfile: state.agent.execution_driver.harness_profile ?? undefined,
+      role: state.agent.execution_driver.role ?? undefined,
+    }
+    : undefined;
   const lifecycle = stringifyLifecycle(state?.agent?.lifecycle ?? entry.lifecycle ?? status);
   const lifecycleHint = state?.agent?.lifecycle ?? (typeof entry.lifecycle === "object" ? entry.lifecycle : undefined);
   const currentRunId = state?.session?.current_run_id ?? entry.current_run_id ?? null;
@@ -2606,6 +2613,7 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
     modelReasoningEffort: modelReasoningEffort ?? undefined,
     modelServiceTier: serviceTierModel?.effective_service_tier ?? undefined,
     modelServiceTierOverride: serviceTierModel?.override_service_tier ?? undefined,
+    executionDriver,
     footer: `${lifecycle} · ${posture}`,
     acceptsInput: lifecycleHint?.accepts_external_messages !== false,
     inputDisabledReason: typeof lifecycleHint?.operator_hint === "string" ? lifecycleHint.operator_hint : undefined,

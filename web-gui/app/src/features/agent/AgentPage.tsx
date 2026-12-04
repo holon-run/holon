@@ -302,6 +302,12 @@ export function AgentPage({
   }, [modelPickerOpen]);
 
   const activeAgent = detail?.agent ?? agent;
+  const isAcpDriver = activeAgent.executionDriver?.kind === "acp";
+  const acpDriverLabel = isAcpDriver
+    ? (activeAgent.executionDriver?.harnessProfile
+      ? t("modelUi.acpHarnessModel", { profile: activeAgent.executionDriver.harnessProfile })
+      : t("modelUi.acpHarnessModelNoProfile"))
+    : undefined;
   const trimmedPrompt = prompt.trim();
   const composerHasDraft = trimmedPrompt.length > 0 || attachments.length > 0;
   const composerAction = composerPrimaryAction({
@@ -1055,6 +1061,13 @@ export function AgentPage({
                   <Paperclip size={16} />
                 </Button>
                 <div className="model-picker" ref={modelPickerRef}>
+                  {isAcpDriver ? (
+                    <span className="acp-driver-hint" role="status" title={t("modelUi.acpHarnessHint")}>
+                      <span className="model-button-label">{acpDriverLabel}</span>
+                      <a className="acp-driver-link" href="https://github.com/holon-run/holon/issues/4873" target="_blank" rel="noreferrer">#4873</a>
+                    </span>
+                  ) : (
+                  <>
                   <Button
                     className={`model-button${activeAgent.modelSource === "agent_override" ? " is-override" : ""}`}
                     type="button"
@@ -1156,6 +1169,8 @@ export function AgentPage({
                       document.body,
                     )
                   ) : null}
+                  </>
+                  )}
                 </div>
                 {composerAction === "stop-run" ? (
                   <Button

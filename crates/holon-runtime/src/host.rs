@@ -6232,6 +6232,11 @@ impl RuntimeHost {
             .runtime_db()
             .agent_canonical_relations()
             .lineage_children(&identity.agent_id)?;
+        let execution_driver = self
+            .runtime_db()
+            .agent_states()
+            .latest(&identity.agent_id)?
+            .map(|state| state.execution_driver);
         Ok(AgentDetail {
             display_name: identity.display_name(),
             name: identity.name.clone(),
@@ -6245,6 +6250,7 @@ impl RuntimeHost {
             lineage_children,
             bootstrap,
             deletion,
+            execution_driver,
         })
     }
 

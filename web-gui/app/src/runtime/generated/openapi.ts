@@ -3999,6 +3999,25 @@ export interface components {
                 updated_at: string;
             } | null;
             display_name: string;
+            /**
+             * @description Configuration-level execution driver. `None` (or omitted) keeps the
+             *      native-driver interpretation for older payloads.
+             */
+            execution_driver?: {
+                /** @description ACP harness profile name; falls back to the runtime default profile. */
+                harness_profile?: string | null;
+                /**
+                 * @description Which execution engine owns an agent's inner turn loop.
+                 *
+                 *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                 *      external ACP harness process that the runtime supervises.
+                 * @default native
+                 * @enum {string}
+                 */
+                kind: "native" | "acp";
+                /** @description Role text delivered through the negotiated persona channel. */
+                role?: string | null;
+            } | null;
             identity: {
                 agent_id: string;
                 /**
@@ -4451,6 +4470,22 @@ export interface components {
                     /** @enum {string|null} */
                     waiting_reason?: "awaiting_operator_input" | "awaiting_external_change" | "awaiting_task_result" | "awaiting_timer" | null;
                 };
+                /** @description Configuration-level execution driver; omitted for older payloads. */
+                execution_driver?: {
+                    /** @description ACP harness profile name; falls back to the runtime default profile. */
+                    harness_profile?: string | null;
+                    /**
+                     * @description Which execution engine owns an agent's inner turn loop.
+                     *
+                     *      `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
+                     *      external ACP harness process that the runtime supervises.
+                     * @default native
+                     * @enum {string}
+                     */
+                    kind: "native" | "acp";
+                    /** @description Role text delivered through the negotiated persona channel. */
+                    role?: string | null;
+                } | null;
                 identity: {
                     agent_id: string;
                     /**

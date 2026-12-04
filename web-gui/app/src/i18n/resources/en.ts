@@ -155,7 +155,10 @@ const en = {
     "defaultDraftUpdated": "Default model draft updated. Save the default model section to apply.",
     "manageServices": "Manage model services →",
     "nextRunSelection": "Next run selection: {{model}}",
-    "scopeHint": "Applies to this agent. Changes during execution take effect on the next run."
+    "scopeHint": "Applies to this agent. Changes during execution take effect on the next run.",
+    "acpHarnessModel": "Model: chosen by ACP harness ({{profile}})",
+    "acpHarnessModelNoProfile": "Model: chosen by ACP harness",
+    "acpHarnessHint": "This agent's turns run in an external ACP harness, which decides the model for its sessions. Holon model, speed, and thinking selections do not apply. See #4873 for planned harness model selection."
 },
   badge: {
     ready: "Ready",

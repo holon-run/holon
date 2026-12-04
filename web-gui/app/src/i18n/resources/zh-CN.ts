@@ -158,7 +158,10 @@ const zh: Record<string, any> = {
     "defaultDraftUpdated": "已更新默认模型草稿，请在默认模型区域保存后生效。",
     "manageServices": "管理模型服务 →",
     "nextRunSelection": "下轮使用：{{model}}",
-    "scopeHint": "应用于当前智能体，执行期间的修改将在下一轮生效。"
+    "scopeHint": "应用于当前智能体，执行期间的修改将在下一轮生效。",
+    "acpHarnessModel": "模型由 ACP harness 决定（{{profile}}）",
+    "acpHarnessModelNoProfile": "模型由 ACP harness 决定",
+    "acpHarnessHint": "该智能体的执行由外部 ACP harness 驱动，会话模型由 harness 决定，Holon 的模型/速度/思考选择不生效。harness 模型选择计划见 #4873。"
 },
   badge: {
     ready: "就绪",
