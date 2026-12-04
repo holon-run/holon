@@ -162,6 +162,7 @@ impl OpenAiBearerAuth {
             CredentialProfileFile {
                 kind: CredentialKind::OAuth,
                 material: refreshed.material,
+                ..Default::default()
             },
         );
         save_credential_store_at(store_path, &store)?;
@@ -323,6 +324,7 @@ impl OpenAiCodexProvider {
             CredentialProfileFile {
                 kind: CredentialKind::OAuth,
                 material: refreshed.material,
+                ..Default::default()
             },
         );
         save_credential_store_at(store_path, &store)?;
@@ -340,58 +342,15 @@ impl OpenAiCodexProvider {
     }
 }
 
-pub(super) struct CredentialStoreRefreshLock {
-    path: PathBuf,
-}
+pub(super) struct CredentialStoreRefreshLock(
+    #[expect(dead_code)] crate::config::CredentialStoreLock,
+);
 
 impl CredentialStoreRefreshLock {
     pub(super) fn acquire_for(path: &Path, provider: &str, profile: &str) -> Result<Self> {
-        match Self::try_acquire(path) {
-            Ok(lock) => return Ok(lock),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to create credential refresh lock {}",
-                        path.display()
-                    )
-                });
-            }
-        }
-        if Self::is_stale(path)? {
-            std::fs::remove_file(path).with_context(|| {
-                format!(
-                    "failed to remove stale credential refresh lock {}",
-                    path.display()
-                )
-            })?;
-            return Self::try_acquire(path)
-                .map_err(|error| Self::acquire_error(path, provider, profile, error));
-        }
-        Self::try_acquire(path).map_err(|error| Self::acquire_error(path, provider, profile, error))
-    }
-
-    fn try_acquire(path: &Path) -> std::io::Result<Self> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(path).map(|_| Self {
-            path: path.to_path_buf(),
-        })
-    }
-
-    fn acquire_error(
-        path: &Path,
-        provider: &str,
-        profile: &str,
-        error: std::io::Error,
-    ) -> anyhow::Error {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            crate::provider::retry::provider_transport_error(
+        match crate::config::CredentialStoreLock::try_acquire_lock_file(path)? {
+            Some(lock) => Ok(Self(lock)),
+            None => Err(crate::provider::retry::provider_transport_error(
                 crate::provider::retry::ProviderFailureClassification {
                     kind: crate::provider::retry::ProviderFailureKind::CredentialRefreshBusy,
                     disposition: crate::provider::retry::RetryDisposition::Retryable,
@@ -401,42 +360,8 @@ impl CredentialStoreRefreshLock {
                 format!(
                     "OAuth credential refresh is already in progress for provider {provider}/profile {profile}; retry shortly"
                 ),
-            )
-        } else {
-            anyhow::Error::new(error).context(format!(
-                "failed to create credential refresh lock {}",
-                path.display()
-            ))
+            )),
         }
-    }
-
-    fn is_stale(path: &Path) -> Result<bool> {
-        const STALE_LOCK_AFTER: Duration = Duration::from_secs(10 * 60);
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .open(path)
-            .and_then(|file| file.metadata())
-        {
-            Ok(metadata) => Ok(metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .map(|elapsed| elapsed >= STALE_LOCK_AFTER)
-                .unwrap_or(false)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "failed to inspect credential refresh lock {}",
-                    path.display()
-                )
-            }),
-        }
-    }
-}
-
-impl Drop for CredentialStoreRefreshLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 

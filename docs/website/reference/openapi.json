@@ -14447,6 +14447,347 @@
         "title": "InboxEntryDetail",
         "type": "object"
       },
+      "InboxMcpSubscriptionAddResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "binding_id": {
+            "type": "string"
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "delivery_mode": {
+            "type": "string"
+          },
+          "event_name": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "installation_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "start_position": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "opening",
+              "active",
+              "paused",
+              "revoked",
+              "degraded"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "binding_id",
+          "installation_id",
+          "event_name",
+          "delivery_mode",
+          "status",
+          "generation",
+          "start_position",
+          "created"
+        ],
+        "title": "InboxMcpSubscriptionAddResponse",
+        "type": "object"
+      },
+      "InboxMcpSubscriptionListResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "binding_id": {
+                  "type": "string"
+                },
+                "created_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "delivery_mode": {
+                  "type": "string"
+                },
+                "event_name": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "gap_detected": {
+                  "type": "boolean"
+                },
+                "generation": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "installation_id": {
+                  "type": "string"
+                },
+                "last_error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "max_hold_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "notify_policy": {
+                  "enum": [
+                    "coalesced",
+                    "quiet"
+                  ],
+                  "type": "string"
+                },
+                "owner_agent_id": {
+                  "type": "string"
+                },
+                "quiet_window_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "remote_checkpoint": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "retire_on_terminal": {
+                  "type": "boolean"
+                },
+                "status": {
+                  "enum": [
+                    "opening",
+                    "active",
+                    "paused",
+                    "revoked",
+                    "degraded"
+                  ],
+                  "type": "string"
+                },
+                "updated_at": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "binding_id",
+                "owner_agent_id",
+                "installation_id",
+                "event_name",
+                "arguments",
+                "delivery_mode",
+                "status",
+                "generation",
+                "notify_policy",
+                "quiet_window_ms",
+                "max_hold_ms",
+                "retire_on_terminal",
+                "gap_detected",
+                "created_at",
+                "updated_at"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "items"
+        ],
+        "title": "InboxMcpSubscriptionListResponse",
+        "type": "object"
+      },
+      "InboxMcpSubscriptionRemoveResponse": {
+        "properties": {
+          "binding_id": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "owner_agent_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "opening",
+              "active",
+              "paused",
+              "revoked",
+              "degraded"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "binding_id",
+          "owner_agent_id",
+          "status",
+          "generation"
+        ],
+        "title": "InboxMcpSubscriptionRemoveResponse",
+        "type": "object"
+      },
+      "InboxMcpSubscriptionStatusResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "subscription": {
+            "properties": {
+              "arguments": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "binding_id": {
+                "type": "string"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "delivery_mode": {
+                "type": "string"
+              },
+              "event_name": {
+                "type": "string"
+              },
+              "expires_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "gap_detected": {
+                "type": "boolean"
+              },
+              "generation": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "installation_id": {
+                "type": "string"
+              },
+              "last_error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "max_hold_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "notify_policy": {
+                "enum": [
+                  "coalesced",
+                  "quiet"
+                ],
+                "type": "string"
+              },
+              "owner_agent_id": {
+                "type": "string"
+              },
+              "quiet_window_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remote_checkpoint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retire_on_terminal": {
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "opening",
+                  "active",
+                  "paused",
+                  "revoked",
+                  "degraded"
+                ],
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "binding_id",
+              "owner_agent_id",
+              "installation_id",
+              "event_name",
+              "arguments",
+              "delivery_mode",
+              "status",
+              "generation",
+              "notify_policy",
+              "quiet_window_ms",
+              "max_hold_ms",
+              "retire_on_terminal",
+              "gap_detected",
+              "created_at",
+              "updated_at"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "ok",
+          "subscription"
+        ],
+        "title": "InboxMcpSubscriptionStatusResponse",
+        "type": "object"
+      },
       "InboxNotificationList": {
         "properties": {
           "items": {
@@ -15107,6 +15448,234 @@
           "state",
           "applied_read_through_event_seq"
         ],
+        "type": "object"
+      },
+      "McpInstallationListResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "granted_events": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "granted_tools": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "has_credential_profile": {
+                  "type": "boolean"
+                },
+                "installation_id": {
+                  "type": "string"
+                },
+                "transport": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "installation_id",
+                "transport",
+                "has_credential_profile",
+                "granted_events",
+                "granted_tools"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "items"
+        ],
+        "title": "McpInstallationListResponse",
+        "type": "object"
+      },
+      "McpSubscriptionAddRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": true,
+            "default": {},
+            "type": "object"
+          },
+          "delivery": {
+            "enum": [
+              "auto",
+              "poll",
+              "stream",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_name": {
+            "default": "",
+            "type": "string"
+          },
+          "installation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_hold_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "policy": {
+            "enum": [
+              "coalesced",
+              "quiet",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quiet_window_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retire_on_terminal": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ttl_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "McpSubscriptionAddRequest",
+        "type": "object"
+      },
+      "McpToolCallRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "default": null
+          },
+          "tool_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_name"
+        ],
+        "title": "McpToolCallRequest",
+        "type": "object"
+      },
+      "McpToolCallResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "content": {
+            "items": true,
+            "type": "array"
+          },
+          "installation_id": {
+            "type": "string"
+          },
+          "is_error": {
+            "type": "boolean"
+          },
+          "meta": true,
+          "ok": {
+            "type": "boolean"
+          },
+          "structured_content": true,
+          "tool_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "installation_id",
+          "tool_name",
+          "is_error",
+          "content"
+        ],
+        "title": "McpToolCallResponse",
+        "type": "object"
+      },
+      "McpToolListResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "installation_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "tools": {
+            "items": {
+              "properties": {
+                "description": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "input_schema": true,
+                "name": {
+                  "type": "string"
+                },
+                "output_schema": true,
+                "title": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "agent_id",
+          "installation_id",
+          "tools"
+        ],
+        "title": "McpToolListResponse",
         "type": "object"
       },
       "MemoryGetRequest": {
@@ -30372,6 +30941,262 @@
         ]
       }
     },
+    "/api/control/agents/{agent_id}/inbox/subscriptions": {
+      "get": {
+        "description": "List MCP event subscription bindings owned by the target agent.",
+        "operationId": "listInboxSubscriptions",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxMcpSubscriptionListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List MCP inbox subscriptions",
+        "tags": [
+          "control"
+        ]
+      },
+      "post": {
+        "description": "Validate operator grants and server event descriptor, then idempotently open or resume an MCP event subscription for the target agent.",
+        "operationId": "addInboxSubscription",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpSubscriptionAddRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxMcpSubscriptionAddResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Add MCP inbox subscription",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/subscriptions/{binding_id}": {
+      "delete": {
+        "description": "Fence the subscription generation and cancel armed wait claims before stopping the background MCP poll/stream worker.",
+        "operationId": "removeInboxSubscription",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inbox subscription binding id.",
+            "in": "path",
+            "name": "binding_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxMcpSubscriptionRemoveResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Remove MCP inbox subscription",
+        "tags": [
+          "control"
+        ]
+      },
+      "get": {
+        "description": "Return current status, checkpoint, health, and lifecycle metadata for one MCP event subscription owned by the target agent.",
+        "operationId": "getInboxSubscriptionStatus",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inbox subscription binding id.",
+            "in": "path",
+            "name": "binding_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxMcpSubscriptionStatusResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get MCP inbox subscription status",
+        "tags": [
+          "control"
+        ]
+      }
+    },
     "/api/control/agents/{agent_id}/inbox/webhooks": {
       "get": {
         "description": "Sanitized listing of the target agent's dedicated inbox webhook bindings: binding IDs, names, status, generation, window policy, token fingerprints, and health. Never returns tokens or webhook URLs.",
@@ -30629,6 +31454,208 @@
           }
         ],
         "summary": "Rotate inbox webhook token",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/mcp/installations": {
+      "get": {
+        "description": "List enabled MCP plugin installations granted to the target agent without exposing raw credentials or URLs.",
+        "operationId": "listAgentMcpInstallations",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpInstallationListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List granted MCP installations",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools": {
+      "get": {
+        "description": "Discover tools exposed by an operator-granted MCP installation and filter them to the target agent's granted tool set.",
+        "operationId": "listAgentMcpTools",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "MCP installation id.",
+            "in": "path",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolListResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List granted MCP tools",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/mcp/installations/{installation_id}/tools/call": {
+      "post": {
+        "description": "Execute one MCP tools/call inside the runtime host using Holon-managed credentials after verifying the target agent's operator grant.",
+        "operationId": "callAgentMcpTool",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "MCP installation id.",
+            "in": "path",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpToolCallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolCallResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Invoke granted MCP tool",
         "tags": [
           "control"
         ]

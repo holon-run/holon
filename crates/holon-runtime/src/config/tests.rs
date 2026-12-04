@@ -1852,6 +1852,7 @@ fn otlp_exporter_config_loads_authorization_from_credential_profile() {
         crate::config::CredentialProfileFile {
             kind: CredentialKind::BearerToken,
             material: "secret-token".to_string(),
+            ..Default::default()
         },
     );
 

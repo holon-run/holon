@@ -639,6 +639,7 @@ async fn check_chat_completions_oauth_refresh(initial_status: axum::http::Status
         CredentialProfileFile {
             kind: CredentialKind::OAuth,
             material: expiring_material.clone(),
+            ..Default::default()
         },
     );
     save_credential_store_at(&credential_store_path, &CredentialStoreFile { profiles }).unwrap();
@@ -956,6 +957,7 @@ async fn openai_codex_refreshes_and_persists_holon_oauth_profile() {
         CredentialProfileFile {
             kind: CredentialKind::OAuth,
             material: expiring_material.clone(),
+            ..Default::default()
         },
     );
     save_credential_store_at(&credential_store_path, &CredentialStoreFile { profiles }).unwrap();
@@ -1045,6 +1047,7 @@ async fn openai_codex_falls_back_to_cli_credential_when_profile_refresh_fails() 
         CredentialProfileFile {
             kind: CredentialKind::OAuth,
             material: expiring_material.clone(),
+            ..Default::default()
         },
     );
     save_credential_store_at(&credential_store_path, &CredentialStoreFile { profiles }).unwrap();
@@ -1113,6 +1116,7 @@ async fn openai_codex_auth_failure_forces_profile_refresh_even_when_jwt_is_not_e
         CredentialProfileFile {
             kind: CredentialKind::OAuth,
             material: valid_but_invalidated_material.clone(),
+            ..Default::default()
         },
     );
     save_credential_store_at(&credential_store_path, &CredentialStoreFile { profiles }).unwrap();
@@ -1186,6 +1190,7 @@ async fn openai_codex_refresh_fails_without_access_token() {
         CredentialProfileFile {
             kind: CredentialKind::OAuth,
             material: expiring_material.clone(),
+            ..Default::default()
         },
     );
     save_credential_store_at(&credential_store_path, &CredentialStoreFile { profiles }).unwrap();

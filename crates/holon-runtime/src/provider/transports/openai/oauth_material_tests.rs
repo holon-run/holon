@@ -181,6 +181,7 @@ async fn oauth_refresh_rejection_is_classified_and_safely_explained() {
                     CredentialProfileFile {
                         kind: CredentialKind::OAuth,
                         material: material.clone(),
+                        ..Default::default()
                     },
                 )]),
             },

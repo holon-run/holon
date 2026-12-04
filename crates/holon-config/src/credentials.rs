@@ -1,8 +1,11 @@
 use super::*;
 
 pub use holon_provider::config::{
-    load_credential_store_at, save_credential_store_at, CredentialProfileFile, CredentialStoreFile,
+    credential_store_lock_path, load_credential_store_at, save_credential_store_at,
+    CredentialProfileFile, CredentialStoreFile, CredentialStoreLock, OAuthCredentialState,
 };
+
+const CREDENTIAL_STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CredentialProfileStatus {
@@ -26,10 +29,11 @@ pub fn set_credential_profile_at(
     if material.trim().is_empty() {
         return Err(anyhow!("credential material must not be empty"));
     }
+    let _lock = CredentialStoreLock::acquire_blocking(path, CREDENTIAL_STORE_LOCK_TIMEOUT)?;
     let mut store = load_credential_store_at(path)?;
     store
         .profiles
-        .insert(profile.clone(), CredentialProfileFile { kind, material });
+        .insert(profile.clone(), CredentialProfileFile::new(kind, material));
     save_credential_store_at(path, &store)?;
     Ok(CredentialProfileStatus {
         profile,
@@ -40,6 +44,7 @@ pub fn set_credential_profile_at(
 
 pub fn remove_credential_profile_at(path: &Path, profile: &str) -> Result<CredentialProfileStatus> {
     let profile = normalize_credential_profile_id(profile)?;
+    let _lock = CredentialStoreLock::acquire_blocking(path, CREDENTIAL_STORE_LOCK_TIMEOUT)?;
     let mut store = load_credential_store_at(path)?;
     let removed = store.profiles.remove(&profile);
     save_credential_store_at(path, &store)?;
@@ -60,7 +65,7 @@ pub fn list_credential_profiles_at(path: &Path) -> Result<Vec<CredentialProfileS
         .map(|(profile, entry)| CredentialProfileStatus {
             profile,
             kind: entry.kind.as_str().to_string(),
-            configured: !entry.material.trim().is_empty(),
+            configured: entry.is_configured(),
         })
         .collect())
 }
@@ -113,4 +118,9 @@ pub fn config_uses_credential_profiles(config: &HolonConfigFile) -> bool {
             .otlp
             .credential_profile
             .is_some()
+        || config
+            .mcp
+            .installations
+            .values()
+            .any(|installation| installation.credential_profile.is_some())
 }

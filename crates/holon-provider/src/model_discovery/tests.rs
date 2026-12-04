@@ -1589,6 +1589,7 @@ async fn check_oauth_discovery_lifecycle(case: OAuthDiscoveryCase) {
         CredentialProfileFile {
             kind: CredentialKind::OAuth,
             material: stored.to_string(),
+            ..Default::default()
         },
     );
     save_credential_store_at(&store_path, &store).unwrap();

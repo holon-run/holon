@@ -1,0 +1,182 @@
+use crate::*;
+use rusqlite::{params, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+/// Deterministic binding ID for `(owner, installation_id, event_name, canonical_arguments_json)`.
+pub fn mcp_subscription_binding_id(
+    owner: &str,
+    installation_id: &str,
+    event_name: &str,
+    canonical_arguments_json: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        "mcp_subscription",
+        owner,
+        installation_id,
+        event_name,
+        canonical_arguments_json,
+    ] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    format!("mcp:{}", &hex[..32])
+}
+
+impl InboxStore {
+    /// Idempotently create or reactivate an MCP subscription binding in `opening`
+    /// state while capturing the owner's `head_position` before intake opens.
+    ///
+    /// Repeating the identical subscription while `opening`, `active`, or
+    /// `degraded` returns the existing binding without resetting its checkpoint.
+    /// Reactivating a `revoked` or `paused` binding bumps its generation and
+    /// clears stale polling progress.
+    pub fn ensure_mcp_subscription_binding(
+        &mut self,
+        owner: &str,
+        binding_id: &str,
+        options: McpSubscriptionOptions,
+        now: DateTime<Utc>,
+    ) -> Result<McpSubscriptionEnsureOutcome> {
+        if owner.is_empty() || binding_id.is_empty() {
+            return Err(InboxError::Invalid(
+                "binding and owner IDs must be nonempty",
+            ));
+        }
+        if options.quiet_window_ms > i64::MAX as u64 || options.max_hold_ms > i64::MAX as u64 {
+            return Err(InboxError::Invalid("binding wake window out of range"));
+        }
+        let tx = self.write()?;
+        let start_position = tx
+            .query_row(
+                "SELECT head_position FROM inbox_agent_state WHERE owner_agent_id=?1",
+                [owner],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let stamped = stamp(now);
+        let existing = crate::bindings::binding_by_id(&tx, binding_id)?;
+        let created = match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO inbox_bindings
+                        (binding_id,owner_agent_id,kind,notify_policy,quiet_window_ms,max_hold_ms,
+                         status,config_json,created_at,updated_at)
+                     VALUES (?1,?2,'mcp_subscription',?3,?4,?5,'opening',?6,?7,?7)",
+                    params![
+                        binding_id,
+                        owner,
+                        options.notify_policy.sql(),
+                        options.quiet_window_ms,
+                        options.max_hold_ms,
+                        options.config.to_string(),
+                        stamped
+                    ],
+                )?;
+                true
+            }
+            Some(existing) => {
+                if existing.spec.owner_agent_id != owner
+                    || existing.spec.kind != BindingKind::McpSubscription
+                {
+                    return Err(InboxError::ScopeMismatch);
+                }
+                match existing.spec.status {
+                    BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded => {
+                        tx.execute(
+                            "UPDATE inbox_bindings
+                             SET notify_policy=?2,quiet_window_ms=?3,max_hold_ms=?4,
+                                 config_json=?5,updated_at=?6
+                             WHERE binding_id=?1",
+                            params![
+                                binding_id,
+                                options.notify_policy.sql(),
+                                options.quiet_window_ms,
+                                options.max_hold_ms,
+                                options.config.to_string(),
+                                stamped
+                            ],
+                        )?;
+                        false
+                    }
+                    BindingStatus::Revoked | BindingStatus::Paused => {
+                        if existing.generation == i64::MAX as u64 {
+                            return Err(InboxError::Invalid("binding generation exhausted"));
+                        }
+                        tx.execute(
+                            "UPDATE inbox_bindings
+                             SET generation=generation+1,notify_policy=?2,quiet_window_ms=?3,
+                                 max_hold_ms=?4,status='opening',config_json=?5,
+                                 remote_checkpoint=NULL,gap_detected=0,last_error=NULL,
+                                 updated_at=?6
+                             WHERE binding_id=?1",
+                            params![
+                                binding_id,
+                                options.notify_policy.sql(),
+                                options.quiet_window_ms,
+                                options.max_hold_ms,
+                                options.config.to_string(),
+                                stamped
+                            ],
+                        )?;
+                        tx.execute(
+                            "UPDATE inbox_wait_claims
+                             SET admission_status='cancelled',updated_at=?4
+                             WHERE owner_agent_id=?1 AND binding_id=?2 AND binding_generation=?3
+                               AND admission_status IN ('armed','matched_pending')",
+                            params![owner, binding_id, existing.generation, stamped],
+                        )?;
+                        true
+                    }
+                }
+            }
+        };
+        let binding =
+            crate::bindings::binding_by_id(&tx, binding_id)?.ok_or(InboxError::BindingNotFound)?;
+        tx.commit()?;
+        Ok(McpSubscriptionEnsureOutcome {
+            binding,
+            start_position,
+            created,
+        })
+    }
+
+    /// List MCP subscription bindings owned by `owner`.
+    pub fn list_mcp_subscription_bindings(&self, owner: &str) -> Result<Vec<InboxBinding>> {
+        let bindings = self.list_bindings(owner)?;
+        Ok(bindings
+            .into_iter()
+            .filter(|b| b.spec.kind == BindingKind::McpSubscription)
+            .collect())
+    }
+
+    /// Transition an active/opening/degraded MCP subscription out of active
+    /// polling (into `paused`) with a terminal reason, retaining all committed
+    /// entries, matched wait claims, and pending wake watermarks.
+    pub fn retire_mcp_subscription_binding(
+        &mut self,
+        scope: BindingScope<'_>,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<InboxBinding> {
+        let tx = self.write()?;
+        let binding = crate::bindings::scoped_binding(&tx, scope)?;
+        if binding.spec.kind != BindingKind::McpSubscription {
+            return Err(InboxError::ScopeMismatch);
+        }
+        if binding.spec.status == BindingStatus::Revoked {
+            return Err(InboxError::BindingInactive(BindingStatus::Revoked));
+        }
+        tx.execute(
+            "UPDATE inbox_bindings SET status='paused',last_error=?2,updated_at=?3
+             WHERE binding_id=?1",
+            params![scope.binding_id, reason, stamp(now)],
+        )?;
+        let updated = crate::bindings::binding_by_id(&tx, scope.binding_id)?
+            .ok_or(InboxError::BindingNotFound)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+}

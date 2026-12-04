@@ -141,6 +141,14 @@ impl From<EntryDetail> for InboxEntryDetail {
     }
 }
 
+pub(super) fn authorize_inbox_target(
+    headers: &HeaderMap,
+    state: &AppState,
+    target: &str,
+) -> HttpResult<()> {
+    authorize(headers, state, target)
+}
+
 fn authorize(headers: &HeaderMap, state: &AppState, target: &str) -> HttpResult<()> {
     authorize_control(headers, state).map_err(authentication_error_response)?;
     if let Some(caller) = declared_control_caller(headers)? {

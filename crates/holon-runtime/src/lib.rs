@@ -43,6 +43,7 @@ pub mod host;
 mod host_registry;
 pub mod http_dto;
 pub mod ingress;
+pub mod mcp;
 pub mod memory;
 pub mod model_catalog;
 pub mod model_config_migration;

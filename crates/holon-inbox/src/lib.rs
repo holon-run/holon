@@ -11,11 +11,13 @@ mod bindings;
 mod intake;
 mod read;
 mod retention;
+mod subscriptions;
 mod types;
 mod waits;
 mod wake;
 mod webhooks;
 
+pub use subscriptions::mcp_subscription_binding_id;
 pub use types::*;
 
 use chrono::{DateTime, SecondsFormat, Utc};

@@ -81,6 +81,7 @@ mod events;
 pub(crate) mod inbox;
 mod ingress;
 mod jobs;
+pub(crate) mod mcp;
 #[cfg(test)]
 mod model_refresh_tests;
 mod notifications;
@@ -718,6 +719,26 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/control/agents/{agent_id}/inbox/webhooks/revoke",
             post(inbox::webhooks_revoke),
+        )
+        .route(
+            "/control/agents/{agent_id}/inbox/subscriptions",
+            get(mcp::subscriptions_list).post(mcp::subscriptions_add),
+        )
+        .route(
+            "/control/agents/{agent_id}/inbox/subscriptions/{binding_id}",
+            get(mcp::subscriptions_status).delete(mcp::subscriptions_remove),
+        )
+        .route(
+            "/control/agents/{agent_id}/mcp/installations",
+            get(mcp::installations_list),
+        )
+        .route(
+            "/control/agents/{agent_id}/mcp/installations/{installation_id}/tools",
+            get(mcp::tools_list),
+        )
+        .route(
+            "/control/agents/{agent_id}/mcp/installations/{installation_id}/tools/call",
+            post(mcp::tools_call),
         )
         .route(
             "/control/agents/{agent_id}/external-triggers",

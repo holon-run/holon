@@ -481,6 +481,7 @@ pub(crate) struct HostInner {
     pub(crate) inbox_wake_notify: Arc<Notify>,
     pub(crate) inbox_wake_token: CancellationToken,
     pub(crate) inbox_wake_handle: Mutex<Option<JoinHandle<()>>>,
+    pub(crate) mcp_host: crate::mcp::McpHostState,
     session_activity: Arc<crate::authentication::activity::SessionActivity>,
     session_activity_token: CancellationToken,
     session_activity_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1444,6 +1445,7 @@ impl RuntimeHost {
                 inbox_wake_notify: Arc::new(Notify::new()),
                 inbox_wake_token: CancellationToken::new(),
                 inbox_wake_handle: Mutex::new(None),
+                mcp_host: crate::mcp::McpHostState::default(),
                 session_activity: Arc::new(Default::default()),
                 session_activity_token: CancellationToken::new(),
                 session_activity_handle: Mutex::new(None),
@@ -3556,6 +3558,7 @@ impl RuntimeHost {
         }
         self.shutdown_daemon_memory_indexer().await;
         self.shutdown_daemon_deletion_coordinator().await;
+        self.shutdown_mcp_host().await;
         self.shutdown_inbox_wake_bridge().await;
         let mut external_error = None;
         let mut retired_temporary = Vec::new();
