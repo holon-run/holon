@@ -23,6 +23,7 @@ import {
   Wrench,
   ExternalLink,
   GitBranch,
+  Trash2,
 } from "lucide-react";
 import { Fragment, memo, useEffect, useMemo, useState, useRef, useId, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -33,8 +34,11 @@ import type {
   ConversationBriefLoadState,
   ConversationDetailLoadState,
   PendingInput,
+  TurnContentDeletion,
+  TurnContentDeletionPreview,
   TurnInputSummary,
 } from "@holon/conversation-sdk";
+import { TurnDeleteDialog } from "./TurnDeleteDialog";
 
 import type { LocalPendingOperatorPrompt } from "../../runtime/conversation-view-model";
 import { MarkdownContent } from "../../components/MarkdownContent";
@@ -69,6 +73,9 @@ export interface ConversationTimelineActions {
   briefRecord: (briefId: string) => BriefRecord | null;
   briefLoadState: (briefId: string) => ConversationBriefLoadState | null;
   detailLoadState: (turnId: string) => ConversationDetailLoadState;
+  /** Optional turn content deletion wiring; absent hides the entry. */
+  onPreviewTurnDeletion?: (turnId: string) => Promise<TurnContentDeletionPreview | null>;
+  onDeleteTurnContent?: (turnId: string, expectedRevision: number) => Promise<TurnContentDeletion | null>;
 }
 
 export interface ConversationTimelineProps extends ConversationTimelineActions {
@@ -377,9 +384,19 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
   const detailRef = useRef<HTMLDivElement>(null);
   const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
   const [readingDetail, setReadingDetail] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const wasActive = useRef(turn.execution.kind === "active");
   const presentation = turnResultPresentation(turn);
   const execution = turnExecutionPresentation(turn);
+  // Deletion only targets settled, terminal turns with no live execution:
+  // the runtime rejects anything unsettled or claimed, so hide the entry
+  // instead of offering a click that can only conflict.
+  const turnDeletionAvailable = actions.onPreviewTurnDeletion !== undefined
+    && actions.onDeleteTurnContent !== undefined
+    && turn.execution.kind === "terminal"
+    && turn.settled
+    && turn.contentDeleted !== true
+    && presentation.kind !== "deleted";
   const detailState = actions.detailLoadState(turn.turnId);
   const briefReady = turn.briefIds.every((id) => actions.briefRecord(id) !== null);
   const hasReadableBrief = turn.briefIds.length > 0 && briefReady;
@@ -508,6 +525,13 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
       aria-label={t("agentPage.turnAria", { index: turn.turnIndex })}>
       <TurnBoundaryHeader turn={turn} execution={execution} timingStatus={timingStatus} syncing={syncing || actions.historyOnly === true}
         onInspectActivity={actions.onInspectActivity} modelRoute={modelRoute}>
+        {turnDeletionAvailable ? (
+          <button type="button" className="conversation-turn-delete"
+            title={t("agentPage.turnDeleteAction")} aria-label={t("agentPage.turnDeleteAction")}
+            onClick={() => setDeleteDialogOpen(true)}>
+            <Trash2 size={14} aria-hidden="true" />
+          </button>
+        ) : null}
         <button type="button" className={`conversation-detail-toggle ${expanded ? "is-expanded" : ""}`}
           data-conversation-anchor={`process:${turn.turnId}`} aria-expanded={expanded} aria-controls={detailId}
           aria-label={t(expanded ? "agentPage.hideExecutionProcess" : "agentPage.executionDetails")}
@@ -582,6 +606,14 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
           <div className="conversation-turn-notice is-error" role="note">{t("agentPage.turnResultUnavailable")}</div>
         ) : null}
       </div>
+      {deleteDialogOpen && turnDeletionAvailable ? (
+        <TurnDeleteDialog
+          turn={turn}
+          onPreview={actions.onPreviewTurnDeletion!}
+          onDelete={actions.onDeleteTurnContent!}
+          onClose={() => setDeleteDialogOpen(false)}
+        />
+      ) : null}
     </section>
   );
 });

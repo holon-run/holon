@@ -1150,6 +1150,8 @@ export function App() {
                     onLoadBrief: conversationSession.loadBrief,
                     onLoadDetail: conversationSession.loadDetail,
                     onLoadOlderActivities: conversationSession.loadOlderActivities,
+                    onPreviewTurnDeletion: conversationSession.previewTurnDeletion,
+                    onDeleteTurnContent: conversationSession.deleteTurnContent,
                     onRetry: conversationSession.retry,
                     onOpenWorkItemId: (id) => {
                       const state = useRuntimeStore.getState();

@@ -940,6 +940,8 @@ export function AgentPage({
                   onLoadDetail={conversation.onLoadDetail}
                   onLoadOlderActivities={conversation.onLoadOlderActivities}
                   onRetry={conversation.onRetry}
+                  onPreviewTurnDeletion={conversation.onPreviewTurnDeletion}
+                  onDeleteTurnContent={conversation.onDeleteTurnContent}
                   briefRecord={conversation.briefRecord}
                   briefLoadState={conversation.briefLoadState}
                   detailLoadState={conversation.detailLoadState}

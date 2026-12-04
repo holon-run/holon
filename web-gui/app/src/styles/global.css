@@ -6870,6 +6870,40 @@ code {
   gap: 12px;
 }
 
+.turn-delete-dialog .modal-body {
+  font-size: 13px;
+}
+
+.turn-delete-derived {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.turn-delete-preserved {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.turn-delete-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.turn-delete-error {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.turn-delete-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .agent-creation-status {
   margin: 12px 20px;
   padding: 10px 14px;
@@ -8134,6 +8168,37 @@ code {
   margin-bottom: 0;
   padding: 0;
   font-size: inherit;
+}
+
+.conversation-turn-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 4px;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.conversation-turn-delete:hover {
+  background: var(--surface-hover);
+  color: var(--danger);
+}
+
+@media (hover: hover) {
+  .conversation-turn .conversation-turn-delete {
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+
+  .conversation-turn:hover .conversation-turn-delete,
+  .conversation-turn:focus-within .conversation-turn-delete {
+    opacity: 1;
+  }
 }
 
 .conversation-turn-header .conversation-detail-toggle:hover {

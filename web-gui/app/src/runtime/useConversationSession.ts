@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
-import { ConversationCapabilityError } from "@holon/conversation-sdk";
+import { ConversationCapabilityError, ConversationClient } from "@holon/conversation-sdk";
 
 import type {
   BriefRecord,
   ConversationBriefLoadState,
   ConversationController,
   ConversationDetailLoadState,
+  TurnContentDeletion,
+  TurnContentDeletionPreview,
 } from "@holon/conversation-sdk";
 
 import { resolveRuntimeApiBase } from "./client";
@@ -50,6 +52,10 @@ export interface UseConversationSessionResult {
   briefRecord: (briefId: string) => BriefRecord | null;
   briefState: (briefId: string) => ConversationBriefLoadState | null;
   detailState: (turnId: string) => ConversationDetailLoadState;
+  /** Body-free impact scope for one turn content deletion. */
+  previewTurnDeletion: (turnId: string) => Promise<TurnContentDeletionPreview | null>;
+  /** Delete one turn's content; triggers a conversation re-sync. */
+  deleteTurnContent: (turnId: string, expectedRevision: number) => Promise<TurnContentDeletion | null>;
 }
 
 /**
@@ -321,6 +327,42 @@ export function useConversationSession(
     [controller],
   );
 
+  // Direct mutation client for turn content deletion. The controller's own
+  // client is gated and structural; deletion is a page-level action that does
+  // not participate in the stream lifecycle, so it gets a plain client bound
+  // to the same connection.
+  const deletionClient = useMemo(() => {
+    if (agentId === undefined || apiBase === undefined || previewOnly) return null;
+    const config = getRuntimeConnectionConfig();
+    return new ConversationClient({
+      baseUrl: apiBase,
+      ...(config.token === undefined ? {} : { bearerToken: config.token }),
+    });
+  }, [agentId, apiBase, previewOnly]);
+
+  const previewTurnDeletion = useCallback(
+    (turnId: string): Promise<TurnContentDeletionPreview | null> => {
+      if (agentId === undefined || deletionClient === null) return Promise.resolve(null);
+      return deletionClient.turnDeletionPreview(agentId, turnId);
+    },
+    [agentId, deletionClient],
+  );
+
+  const deleteTurnContent = useCallback(
+    (turnId: string, expectedRevision: number): Promise<TurnContentDeletion | null> => {
+      if (agentId === undefined || deletionClient === null) return Promise.resolve(null);
+      return deletionClient
+        .deleteTurnContent(agentId, turnId, expectedRevision)
+        .then((result) => {
+          // The change stream observes the deletion audit event; an explicit
+          // re-sync also refreshes the summary when the stream is paused.
+          controller?.retry();
+          return result;
+        });
+    },
+    [agentId, deletionClient, controller],
+  );
+
   const retry = useCallback(() => {
     if (!previewOnly) controller?.retry();
   }, [controller, previewOnly]);
@@ -345,5 +387,7 @@ export function useConversationSession(
     briefRecord,
     briefState,
     detailState,
+    previewTurnDeletion,
+    deleteTurnContent,
   };
 }
