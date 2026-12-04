@@ -1,4 +1,4 @@
-use super::super::super::tests::{at, ledger, legacy, request, scope, timer, wake};
+use super::super::super::tests::{at, identity, ledger, legacy, request, scope, timer, wake};
 use super::*;
 use crate::{
     config::StateMemoryLimits,
@@ -23,7 +23,8 @@ fn sparse_maintenance_only_publishes_actual_qualified_reactivation() -> Result<(
     let original = db.transaction(publish)?;
     let history = &original.resident.coverage().history[&SchedulingFamily::Timer].keys;
     assert!(history.contains(&key) && history.contains(&raw));
-    let next_revision = original.resident.coverage().revision + 1;
+    let original_revision = original.resident.coverage().revision;
+    let next_revision = original_revision + 1;
     drop(original);
     // At the same fire count a completed timer wins over an active upsert.
     let active = |id| {
@@ -47,6 +48,12 @@ fn sparse_maintenance_only_publishes_actual_qualified_reactivation() -> Result<(
                 .revision,
             next_revision
         );
+        for (key, revision) in [(&key, next_revision), (&raw, original_revision)] {
+            assert_eq!(
+                ownership::ownership(tx, &scope, key)?,
+                ownership::Ownership::Published(revision)
+            );
+        }
         Ok(())
     })?;
     db.transaction(|tx| {
@@ -56,10 +63,14 @@ fn sparse_maintenance_only_publishes_actual_qualified_reactivation() -> Result<(
         )?);
         Ok(())
     })?;
-    assert!(
-        matches!(db.transaction(publish).err().unwrap().downcast_ref::<SchedulingSnapshotError>(),
-        Some(SchedulingSnapshotError::NeedsPreparation(key)) if key == &raw)
-    );
+    let refused = db
+        .transaction(publish)
+        .err()
+        .expect("a raw reactivation of an already owned historical timer must not publish");
+    assert!(matches!(
+        refused.downcast_ref::<SchedulingSnapshotError>(),
+        Some(SchedulingSnapshotError::NeedsPreparation(key)) if key == &raw
+    ));
     db.transaction(|tx| {
         let mut record = active("raw-drift");
         record.status = TimerStatus::Completed;
@@ -77,60 +88,87 @@ fn sparse_maintenance_only_publishes_actual_qualified_reactivation() -> Result<(
 
 #[test]
 fn legacy_empty_invalidation_requires_same_scope_acknowledged_version() -> Result<()> {
-    let (_home, db) = legacy(true, |_| Ok(()))?;
-    let (scope, request, budget) = (scope(), request(), ledger()?);
+    use crate::runtime_db::{
+        evidence::upsert_agent_identity_tx,
+        migrations::{apply_migration, ensure_migration_table, MIGRATIONS},
+        RuntimeDb,
+    };
+
+    let (scope, mut request, budget) = (scope(), request(), ledger()?);
     let key = SchedulingKey::new(SchedulingFamily::Timer, "old-ack");
-    db.transaction(|tx| {
-        repositories::upsert_timer_tx(tx, &timer("old-ack", TimerStatus::Active))?;
-        let row = stored::read_stored(tx, &key, &scope.agent_id, None)?.unwrap();
+    request.capture.required_keys.insert(key.clone());
+    let publish = |tx: &Transaction<'_>| {
+        loader::prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &budget)?
+            .require_current()
+    };
+    for (generation, revision) in [
+        (scope.identity_incarnation + 1, 2),
+        (scope.identity_incarnation, 3),
+        (scope.identity_incarnation, 2),
+    ] {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("runtime.sqlite");
+        let mut connection = Connection::open(&path)?;
+        ensure_migration_table(&connection)?;
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 126) {
+            apply_migration(&mut connection, migration)?;
+        }
+        crate::runtime_db::ensure_runtime_identity_metadata(&connection)?;
+        let tx = connection.transaction()?;
+        upsert_agent_identity_tx(&tx, &identity())?;
+        upsert_agent_state_tx(&tx, &AgentState::new(&scope.agent_id))?;
+        tx.execute(
+            "INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at)
+             VALUES('context_episode_anchors',1,'complete','db',?1)",
+            [repositories::timestamp(at())],
+        )?;
+        repositories::upsert_timer_tx(&tx, &timer("old-ack", TimerStatus::Active))?;
+        let row = stored::read_stored(&tx, &key, &scope.agent_id, None)?.unwrap();
         let mut coverage = SchedulingCoverage::empty(2);
         coverage.active_timers_complete = false;
         coverage.pending_wakes_complete = false;
         coverage.active_triggers_complete = false;
         tx.execute(
             "INSERT INTO scheduling_domain_current VALUES (?1,?2,2,?3)",
-            params![scope.agent_id, scope.identity_incarnation, serde_json::to_string(&coverage)?],
+            params![
+                scope.agent_id,
+                scope.identity_incarnation,
+                serde_json::to_string(&coverage)?
+            ],
         )?;
+        // Historical writer evidence is installed *before* v128; no online
+        // read is expected to consult this alias.
         tx.execute(
             "INSERT INTO scheduling_domain_records (agent_id,identity_incarnation,family,record_id,revision,
                 availability,content_digest,projection_digest,status,sort_at,created_at)
-             VALUES (?1,?2,'timer',?3,3,'present',?4,?5,?6,?7,?8)",
-            params![scope.agent_id, scope.identity_incarnation + 1, key.id, row.content, row.projection, row.status, row.sort_at, row.created_at],
+             VALUES (?1,?2,'timer',?3,?4,'present',?5,?6,?7,?8,?9)",
+            params![scope.agent_id, generation, key.id, revision, row.content, row.projection, row.status, row.sort_at, row.created_at],
         )?;
-        Ok(())
-    })?;
-    let publish = |tx: &Transaction<'_>| {
-        loader::prepare_scheduling_domain_snapshot_tx(tx, &scope, &request, &budget)?
-            .require_current()
-    };
-    let assert_refused = || {
-        let error = db
-            .transaction(publish)
-            .err()
-            .expect("unacknowledged legacy row");
-        assert!(matches!(error.downcast_ref::<SchedulingSnapshotError>(),
-            Some(SchedulingSnapshotError::NeedsPreparation(found)) if found == &key));
-    };
-    for (generation, revision) in [
-        (scope.identity_incarnation + 1, 2),
-        (scope.identity_incarnation, 3),
-    ] {
-        db.connection()?.execute(
-            "UPDATE scheduling_domain_records SET identity_incarnation=?1,revision=?2 WHERE record_id=?3",
-            params![generation, revision, key.id],
-        )?;
-        assert_refused();
+        tx.commit()?;
+        drop(connection);
+        let db = RuntimeDb::open_and_migrate(&path, home.path().join("runtime.lock"))?;
+        let result = db.transaction(publish);
+        if generation != scope.identity_incarnation {
+            let error = result
+                .err()
+                .expect("another incarnation cannot acknowledge this scope");
+            assert!(matches!(error.downcast_ref::<SchedulingSnapshotError>(),
+                Some(SchedulingSnapshotError::ForeignRecord(found)) if found == &key));
+        } else if revision > coverage.revision {
+            let error = result
+                .err()
+                .expect("canonical row revision is newer than coverage");
+            assert!(matches!(error.downcast_ref::<SchedulingSnapshotError>(),
+                Some(SchedulingSnapshotError::NeedsPreparation(found)) if found == &key));
+        } else {
+            let published = result?;
+            assert_eq!(published.resident.coverage().revision, coverage.revision);
+            assert_eq!(
+                published.resident.coverage().active_timers,
+                BTreeSet::from([key.clone()])
+            );
+        }
     }
-    db.connection()?.execute(
-        "UPDATE scheduling_domain_records SET revision=2 WHERE record_id=?1",
-        [&key.id],
-    )?;
-    let published = db.transaction(publish)?;
-    assert_eq!(published.resident.coverage().revision, 2);
-    assert_eq!(
-        published.resident.coverage().active_timers,
-        BTreeSet::from([key])
-    );
     Ok(())
 }
 

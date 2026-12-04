@@ -40,52 +40,6 @@ pub(super) fn format_selector(
     Ok(sql)
 }
 
-struct Literal<'a>(&'a str);
-impl fmt::Display for Literal<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("'")?;
-        for (index, part) in self.0.split('\'').enumerate() {
-            if index > 0 {
-                f.write_str("''")?;
-            }
-            f.write_str(part)?;
-        }
-        f.write_str("'")
-    }
-}
-
-pub(super) struct Inventories<'a>(pub &'a [SchedulingContinuityCheckpoint]);
-impl fmt::Display for Inventories<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.is_empty() {
-            return f.write_str("NULL");
-        }
-        for (index, manifest) in self.0.iter().enumerate() {
-            if index > 0 {
-                f.write_str(",")?;
-            }
-            write!(f, "{}", Literal(&manifest.inventory_id))?;
-        }
-        Ok(())
-    }
-}
-
-pub(super) struct Ranks<'a>(pub &'a [SchedulingContinuityCheckpoint]);
-impl fmt::Display for Ranks<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.is_empty() {
-            return f.write_str("WHEN '' THEN -1");
-        }
-        for (index, manifest) in self.0.iter().enumerate() {
-            if index > 0 {
-                f.write_str(" ")?;
-            }
-            write!(f, "WHEN {} THEN {index}", Literal(&manifest.inventory_id))?;
-        }
-        Ok(())
-    }
-}
-
 pub(super) struct Limit(pub Option<usize>);
 impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

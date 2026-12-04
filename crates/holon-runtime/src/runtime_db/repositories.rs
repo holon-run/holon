@@ -775,9 +775,7 @@ impl AgentStateRepository<'_> {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM agent_states WHERE agent_id=?1)
                  OR EXISTS(SELECT 1 FROM scheduling_domain_current WHERE agent_id=?1)
-                 OR EXISTS(SELECT 1 FROM scheduling_domain_records WHERE agent_id=?1)
-                 OR EXISTS(SELECT 1 FROM scheduling_fixed_manifests WHERE agent_id=?1)
-                 OR EXISTS(SELECT 1 FROM scheduling_import_inventory WHERE agent_id=?1)
+                 OR EXISTS(SELECT 1 FROM scheduling_prune_tombstones WHERE agent_id=?1)
                  OR EXISTS(SELECT 1 FROM episode_continuity_seeds WHERE agent_id=?1)
                  OR EXISTS(SELECT 1 FROM timers WHERE agent_id=?1)
                  OR EXISTS(SELECT 1 FROM external_triggers WHERE target_agent_id=?1)",

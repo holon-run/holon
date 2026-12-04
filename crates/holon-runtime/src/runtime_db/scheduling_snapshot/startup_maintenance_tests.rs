@@ -11,11 +11,15 @@ use crate::runtime_db::{
 };
 use crate::types::{AgentState, AgentStatus, TimerStatus};
 fn fixture(bound: bool) -> Result<(tempfile::TempDir, RuntimeDb)> {
+    fixture_at_version(bound, 89)
+}
+
+fn fixture_at_version(bound: bool, version: i64) -> Result<(tempfile::TempDir, RuntimeDb)> {
     let home = tempfile::tempdir()?;
     let path = home.path().join("runtime.sqlite");
     let mut connection = Connection::open(&path)?;
     ensure_migration_table(&connection)?;
-    for migration in MIGRATIONS.iter().filter(|m| m.version <= 89) {
+    for migration in MIGRATIONS.iter().filter(|m| m.version <= version) {
         apply_migration(&mut connection, migration)?;
     }
     let tx = connection.transaction()?;
@@ -51,9 +55,8 @@ fn fingerprint(db: &RuntimeDb) -> Result<Vec<Vec<String>>> {
     }).collect()
 }
 #[test]
-fn true_v81_unbound_stopped_cleanup_keeps_fixed_anchor_and_adopts_only_acknowledged_versions(
-) -> Result<()> {
-    let (_home, db) = fixture(false)?;
+fn true_v81_unbound_stopped_cleanup_keeps_fixed_anchor_without_granting_ownership() -> Result<()> {
+    let (_home, db) = fixture_at_version(false, 81)?;
     let budget = ledger()?;
     let lease = RuntimeDbLock::lock(db.lock_path())?;
     let mutex = tokio::sync::Mutex::new(());
@@ -73,6 +76,7 @@ fn true_v81_unbound_stopped_cleanup_keeps_fixed_anchor_and_adopts_only_acknowled
             .collect::<rusqlite::Result<_>>()?;
         values
     };
+    assert_eq!(frozen.len(), 2);
     let authorities = [StartupInputRecoveryScope::Unbound(seed.clone())];
     let (cancelled, states, ack) = db
         .agent_states()
@@ -102,15 +106,16 @@ fn true_v81_unbound_stopped_cleanup_keeps_fixed_anchor_and_adopts_only_acknowled
         )?,
         "cancelled"
     );
-    assert_eq!(
-        c.query_row(
-            "SELECT COUNT(*) FROM scheduling_seed_recovery_current",
-            [],
-            |r| r.get::<_, u64>(0)
-        )?,
-        2
-    );
-    assert_eq!(c.query_row("SELECT (SELECT COUNT(*) FROM agent_identities)+(SELECT COUNT(*) FROM scheduling_domain_current)+(SELECT COUNT(*) FROM scheduling_domain_records)",[],|r|r.get::<_,u64>(0))?,0);
+    // The exclusive cleanup acknowledges cancellation without claiming a
+    // generation before an identity is bound.
+    let unpublished = |sql| {
+        c.query_row(sql, [], |r| {
+            Ok((r.get::<_, Option<u64>>(0)?, r.get::<_, Option<u64>>(1)?))
+        })
+    };
+    assert_eq!(unpublished("SELECT identity_incarnation,scheduling_publication_revision FROM timers WHERE timer_id='startup-original'")?, (None, None));
+    assert_eq!(unpublished("SELECT identity_incarnation,scheduling_publication_revision FROM timer_wakes WHERE timer_id='startup-original' AND message_id='startup-wake'")?, (None, None));
+    assert_eq!(c.query_row("SELECT (SELECT COUNT(*) FROM agent_identities)+(SELECT COUNT(*) FROM scheduling_domain_current)",[],|r|r.get::<_,u64>(0))?,0);
     let mut q=c.prepare("SELECT record_id,content_digest,projection_digest FROM scheduling_fixed_members ORDER BY inventory_id,family,record_id")?;
     assert_eq!(
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -121,21 +126,16 @@ fn true_v81_unbound_stopped_cleanup_keeps_fixed_anchor_and_adopts_only_acknowled
     drop(c);
     drop(ack);
     assert_eq!(budget.report()?.observed_bytes, 0);
-    db.transaction(|tx|{
-        assert!(crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(tx,&identity(),at()+chrono::Duration::seconds(2))?);
-        upsert_agent_identity_tx(tx,&identity())?;
-        let mut load=request();load.capture.required_keys=BTreeSet::from([SchedulingKey::new(SchedulingFamily::Timer,"startup-original"),SchedulingKey::wake("startup-original","startup-wake")]);
-        let current=prepare_scheduling_domain_snapshot_tx(tx,&scope(),&load,&budget)?.require_current()?;
-        let capture=current.resident.capture(&load.capture)?;
-        assert!(matches!(&capture.lookup(&SchedulingKey::new(SchedulingFamily::Timer,"startup-original"))?.unwrap().fact,CanonicalSchedulingFact::Timer(t) if t.status==TimerStatus::Cancelled));
-        assert!(matches!(&capture.lookup(&SchedulingKey::wake("startup-original","startup-wake"))?.unwrap().fact,CanonicalSchedulingFact::TimerWake(w) if w.status==SchedulingWakeStatus::Cancelled && w.fire_count==2));
-        // First prove the original fixed cancellation versions. A later raw
-        // active row must then block complete live preparation, never be adopted.
-        repositories::upsert_timer_tx(tx,&timer("late-unqualified",TimerStatus::Active))?;
-        load.capture.required_keys.insert(SchedulingKey::new(SchedulingFamily::Timer,"late-unqualified"));
-        assert!(prepare_scheduling_domain_snapshot_tx(tx,&scope(),&load,&budget).is_err());
-        Ok(())
-    })?;
+    // Historical cleanup is not an identity claim. Exercise the real
+    // registration gate, not the test-only legacy binding helper.
+    let error = db
+        .agent_identities()
+        .create_with_relations(&identity(), &Default::default())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("agent_orphan_records"),
+        "{error:#}"
+    );
     assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

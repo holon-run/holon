@@ -570,8 +570,16 @@ async fn cold_host_projects_actual_qualified_timer_and_trigger_without_activatio
     Ok(())
 }
 #[tokio::test]
-async fn no_state_cold_empty_display_requires_every_original_inventory_empty() -> Result<()> {
-    for origin in ["empty", "raw_timer", "qualified", "fixed", "import", "wake"] {
+async fn no_state_cold_empty_display_checks_canonical_material_and_ignores_shadows() -> Result<()> {
+    for (origin, expect_empty) in [
+        ("empty", true),
+        ("raw_timer", false),
+        ("tombstone", false),
+        ("qualified", true),
+        ("fixed", true),
+        ("import", true),
+        ("wake", false),
+    ] {
         let (_home, host) = test_host();
         let identity = host.ensure_default_agent_identity()?;
         let scope = InputEvidenceScope {
@@ -594,6 +602,14 @@ async fn no_state_cold_empty_display_requires_every_original_inventory_empty() -
                         status:TimerStatus::Active,content:Default::default(),next_fire_at:None,last_fired_at:None,fire_count:0};
                     crate::runtime_db::repositories::upsert_timer_tx(tx,&timer)?;
                     tx.execute("UPDATE timers SET payload_json='bad-unqualified-body' WHERE timer_id=?1",[&timer.id])?;
+                }
+                "tombstone" => {
+                    tx.execute(
+                        "INSERT INTO scheduling_prune_tombstones
+                         (agent_id,identity_incarnation,family,record_id,prune_revision)
+                         VALUES(?1,?2,'timer','pruned',1)",
+                        rusqlite::params![scope.agent_id, scope.identity_incarnation],
+                    )?;
                 }
                 "qualified"=>{tx.execute("INSERT INTO scheduling_domain_records(agent_id,identity_incarnation,family,record_id,revision,availability) VALUES(?1,?2,'timer','known-absent',1,'absent')",rusqlite::params![scope.agent_id,scope.identity_incarnation])?;}
                 "fixed"=>{
@@ -624,8 +640,8 @@ async fn no_state_cold_empty_display_requires_every_original_inventory_empty() -
         let result = host
             .operator_agent_state_projection(&identity.agent_id, 10, 10)
             .await;
-        if origin == "empty" {
-            let projection = result.map_err(|error| anyhow!("{error:?}"))?;
+        if expect_empty {
+            let projection = result.map_err(|error| anyhow!("{origin}: {error:?}"))?;
             assert_eq!(projection.agent.agent.status, AgentStatus::Stopped);
             assert!(projection.timers.is_empty() && projection.external_triggers.is_empty());
             assert!(projection.material._scheduling.is_some());

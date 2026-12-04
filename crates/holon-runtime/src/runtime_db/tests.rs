@@ -189,9 +189,8 @@ mod tests {
         for case in [
             "state",
             "current",
-            "record",
-            "manifest",
-            "inventory",
+            "tombstone",
+            "timer",
             "wrong_incarnation",
             "zero_incarnation",
             "missing_identity",
@@ -214,26 +213,33 @@ mod tests {
             match case {
                 "state" => db.agent_states().upsert_for_fixture(&state)?,
                 "current" => {
-                    db.agent_states().initialize_cold_for_fixture(&state, identity.incarnation)?;
+                    db.agent_states()
+                        .initialize_cold_for_fixture(&state, identity.incarnation)?;
                     db.transaction(|tx| {
                         tx.execute("DELETE FROM agent_states WHERE agent_id=?1", [&state.id])?;
                         Ok(())
                     })?;
                 }
-                "record" => db.transaction(|tx| {
-                    tx.execute("INSERT INTO scheduling_domain_records(agent_id,identity_incarnation,family,record_id,revision,availability) VALUES(?1,?2,'timer','old',1,'absent')", params![state.id, identity.incarnation])?;
+                "tombstone" => db.transaction(|tx| {
+                    tx.execute(
+                        "INSERT INTO scheduling_prune_tombstones
+                         (agent_id,identity_incarnation,family,record_id,prune_revision)
+                         VALUES(?1,?2,'timer','old',1)",
+                        params![state.id, identity.incarnation],
+                    )?;
                     Ok(())
                 })?,
-                "manifest" => db.transaction(|tx| {
-                    tx.execute("INSERT INTO scheduling_fixed_manifests(inventory_id,agent_id,tables_json,member_count,metadata_bytes,content_digest,sealed) VALUES('old',?1,'[]',0,0,?2,1)", params![state.id, "a".repeat(64)])?;
-                    Ok(())
-                })?,
-                "inventory" => db.transaction(|tx| {
-                    tx.execute("INSERT INTO scheduling_import_inventory(agent_id,family,record_id,received_digest,content_digest,projection_digest) VALUES(?1,'timer','old',?2,?2,?2)", params![state.id, "a".repeat(64)])?;
-                    Ok(())
-                })?,
+                "timer" => db.timers().upsert(&timer_record_fixture(
+                    "old",
+                    &state.id,
+                    TimerStatus::Cancelled,
+                    None,
+                ))?,
                 "identity_projection" => db.transaction(|tx| {
-                    tx.execute("UPDATE agent_identities SET status='deleted' WHERE agent_id=?1", [&state.id])?;
+                    tx.execute(
+                        "UPDATE agent_identities SET status='deleted' WHERE agent_id=?1",
+                        [&state.id],
+                    )?;
                     Ok(())
                 })?,
                 _ => {}
@@ -1371,6 +1377,7 @@ mod tests {
 
     fn downgrade_before_execution_protocol(db_path: &std::path::Path) -> Result<()> {
         let connection = open_connection(db_path)?;
+        crate::runtime_db::migrations::rewind_post_v126_schema_for_test(&connection)?;
         crate::runtime_db::migrations::rewind_canonical_work_schema_for_test(&connection)?;
         connection.execute_batch(
             "DELETE FROM schema_migrations WHERE version >= 41;
@@ -2827,8 +2834,8 @@ INSERT INTO storage_domains (
 );
 "#,
             )?;
-            // Materialize the foundation and canonical Work projections recorded below.
-            for version in [1, 2, 6, 12] {
+            // Materialize the foundation and canonical Work/Scheduling tables recorded below.
+            for version in [1, 2, 4, 6, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()
@@ -4533,8 +4540,8 @@ INSERT INTO queue_entries (
   );
 "#,
             )?;
-            // Materialize the foundation and canonical Work projections recorded below.
-            for version in [1, 2, 6, 12] {
+            // Materialize the foundation and canonical Work/Scheduling tables recorded below.
+            for version in [1, 2, 4, 6, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()
@@ -5118,8 +5125,8 @@ CREATE TABLE working_memory_deltas (
         {
             let connection = open_connection(&db_path)?;
             ensure_migration_table(&connection)?;
-            // Materialize the foundation and canonical Work projections recorded below.
-            for version in [1, 2, 6, 12] {
+            // Materialize the foundation and canonical Work/Scheduling tables recorded below.
+            for version in [1, 2, 4, 6, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()

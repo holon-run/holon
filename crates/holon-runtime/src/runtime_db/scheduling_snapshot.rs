@@ -36,6 +36,9 @@ pub(crate) use token_discovery::{
     ExternalTriggerTokenLocator, ExternalTriggerTokenRecordRead,
 };
 mod loader;
+mod ownership;
+mod ownership_upgrade;
+pub(in crate::runtime_db) use ownership_upgrade::backfill_canonical_scheduling_ownership_tx;
 #[cfg(test)]
 pub(in crate::runtime_db) mod material_cost_fixture;
 mod pending_wake;

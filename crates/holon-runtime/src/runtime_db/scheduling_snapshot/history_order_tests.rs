@@ -42,19 +42,6 @@ fn read_orders(
     let current = db.transaction(|tx| {
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, ledger)?.require_current()
     })?;
-    {
-        let conn = db.connection()?;
-        let mut stmt =
-            conn.prepare("SELECT timer_id,created_at FROM timers ORDER BY timer_id LIMIT 3")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            eprintln!(
-                "CANON {:?} {:?}",
-                r.get::<_, String>(0),
-                r.get::<_, String>(1)
-            );
-        }
-    }
     let timer_history = &current.resident.coverage().history[&SchedulingFamily::Timer];
     let cold_keys = timer_history
         .keys
@@ -313,8 +300,12 @@ fn history_keeps_late_raw_tail_unqualified_and_rejects_foreign_missing_or_pruned
         let read = read_orders(&db, &ledger, false, 1, 2);
         if corruption == "late_tail" {
             assert_eq!(read?.0, vec!["timer-z-newest"]);
-            let adopted:bool=db.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE record_id='late-tail')",[],|r|r.get(0))?;
-            assert!(!adopted);
+            let incarnation: Option<u64> = db.connection()?.query_row(
+                "SELECT identity_incarnation FROM timers WHERE timer_id='late-tail'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(incarnation, None);
         } else {
             // Foreign, missing, and retired members all keep their declared
             // keys and inherited loaded order while losing the retired body:

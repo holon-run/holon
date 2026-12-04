@@ -125,7 +125,7 @@ pub(in crate::runtime_db) fn capture_fixed_checkpoint_on(
         content_digest: content,
     })
 }
-fn validate_manifest(
+pub(super) fn validate_manifest(
     connection: &Connection,
     checkpoint: &SchedulingContinuityCheckpoint,
 ) -> Result<()> {
@@ -202,18 +202,6 @@ pub(super) fn fixed_digest(
     );
     Ok(Some(current))
 }
-pub(super) fn manifests(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    material: &mut Material<'_, '_>,
-) -> Result<Vec<SchedulingContinuityCheckpoint>> {
-    let seed = continuity_sealed(tx, scope, material)?;
-    let Some(seed) = seed else {
-        return Ok(Vec::new());
-    };
-    manifests_for_seed(tx, &scope.agent_id, &seed, material)
-}
-
 /// Continuity binding plus the legacy-import seal gate. Every load pays this
 /// small row read: a pending legacy import blocks warm publications exactly
 /// like cold discovery (#4708 keeps the retired unconditional gate while the
@@ -249,66 +237,6 @@ fn continuity_sealed(
     Ok(Some(seed))
 }
 
-fn continuity_binding(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    material: &mut Material<'_, '_>,
-) -> Result<Option<String>> {
-    let size:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(mode AS BLOB))+COALESCE(length(CAST(seed_id AS BLOB)),0)),0) FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
-    material.charge(size, 1)?;
-    let (mode,seed):(String,Option<String>)=tx.query_row("SELECT mode,seed_id FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",params![scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    if mode == "fresh_empty" {
-        ensure!(seed.is_none(), "Fresh Scheduling binding has a seed");
-        return Ok(None);
-    }
-    ensure!(
-        mode == "legacy_adopted",
-        "invalid Scheduling continuity mode"
-    );
-    Ok(Some(seed.context("legacy Scheduling seed missing")?))
-}
-pub(super) fn manifests_for_seed(
-    tx: &Transaction<'_>,
-    agent: &str,
-    seed: &str,
-    material: &mut Material<'_, '_>,
-) -> Result<Vec<SchedulingContinuityCheckpoint>> {
-    let size:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(inventory_id AS BLOB))+64),0) FROM scheduling_domain_captures WHERE seed_id=?1",[&seed],|r|r.get(0))?;
-    material.charge(size, 3)?;
-    let mut statement=tx.prepare("SELECT inventory_id FROM scheduling_domain_captures WHERE seed_id=?1 ORDER BY CASE capture_phase WHEN 'first_import' THEN 1 ELSE 0 END")?;
-    let ids = statement
-        .query_map([&seed], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    ensure!(
-        !ids.is_empty() && ids.len() <= 3,
-        "Scheduling fixed capture missing"
-    );
-    let mut out = Vec::new();
-    for id in ids {
-        let bytes:usize=tx.query_row("SELECT length(CAST(agent_id AS BLOB))+length(CAST(tables_json AS BLOB))+length(CAST(content_digest AS BLOB))+128 FROM scheduling_fixed_manifests WHERE inventory_id=?1",[&id],|r|r.get(0))?;
-        material.charge(bytes, 1)?;
-        let (actual_agent,tables,count,bytes,content):(String,String,u64,u64,String)=tx.query_row("SELECT agent_id,tables_json,member_count,metadata_bytes,content_digest FROM scheduling_fixed_manifests WHERE inventory_id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-        let checkpoint = SchedulingContinuityCheckpoint {
-            policy_version: 1,
-            inventory_id: id,
-            agent_id: actual_agent,
-            observed_tables: serde_json::from_str(&tables)?,
-            member_count: count,
-            metadata_bytes: bytes,
-            content_digest: content,
-        };
-        validate_manifest(tx, &checkpoint)?;
-        ensure!(
-            checkpoint.agent_id == agent,
-            "Scheduling fixed owner changed"
-        );
-        out.push(checkpoint);
-    }
-    Ok(out)
-}
-pub(super) fn known_anywhere(tx: &Connection, key: &SchedulingKey) -> Result<bool> {
-    Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE family=?1 AND record_id=?2 AND availability!='absent' UNION ALL SELECT 1 FROM scheduling_fixed_members WHERE family=?1 AND record_id=?2)",params![family_name(key.family),key.id],|r|r.get(0))?)
-}
 pub(in crate::runtime_db) fn consume_scheduling_upgrade_tx(tx: &Transaction<'_>) -> Result<()> {
     let (_count,_bytes):(usize,usize)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(seed_id AS BLOB))+length(CAST(source_kind AS BLOB))),0) FROM episode_continuity_seeds",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
 

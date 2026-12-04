@@ -204,12 +204,16 @@ async fn cold_summary_owned_queue_keeps_empty_fallback_and_scheduling_rejection(
 }
 
 #[tokio::test]
-async fn cold_summary_no_state_known_timer_is_typed_and_never_becomes_empty_ready() -> Result<()> {
+async fn cold_summary_no_state_pruned_timer_is_typed_and_never_becomes_empty_ready() -> Result<()> {
     let (_home, host) = test_host();
     let identity = host.ensure_default_agent_identity()?;
     host.runtime_db().transaction(|tx| {
-        tx.execute("INSERT INTO scheduling_domain_records(agent_id,identity_incarnation,family,record_id,revision,availability) VALUES(?1,?2,'timer','summary-known-absent',1,'absent')",
-            rusqlite::params![identity.agent_id, identity.incarnation])?;
+        tx.execute(
+            "INSERT INTO scheduling_prune_tombstones
+             (agent_id,identity_incarnation,family,record_id,prune_revision)
+             VALUES(?1,?2,'timer','summary-pruned',1)",
+            rusqlite::params![identity.agent_id, identity.incarnation],
+        )?;
         Ok(())
     })?;
     let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;

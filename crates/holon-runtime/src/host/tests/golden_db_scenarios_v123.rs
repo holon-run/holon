@@ -39,7 +39,7 @@ pub(super) const PENDING: &str = "golden-pending-v123";
 const CRASHED: &str = "golden-crashed-v123";
 const WORK: &str = "golden-work-v123";
 const TURN: &str = "golden-turn-v123";
-const SNAPSHOT_VERSION: i64 = 123;
+pub(super) const SNAPSHOT_VERSION: i64 = 123;
 
 async fn wait_processed(host: &RuntimeHost, message_id: &str) -> Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -453,11 +453,23 @@ pub(super) async fn regenerate(dir: &std::path::Path) -> Result<()> {
     inject_turn_fingerprint_drift(&db)?;
     insert_deletion_job(&db.connection()?)?;
 
-    // Rewind from HEAD to v123: v124 is DDL-free, so deleting its history
-    // row and dialing user_version back reproduces the pre-repair state.
-    let head = head_schema_version();
+    // v124 is DDL-free and the scenario explicitly introduces its drift.
+    // Undo later DDL before rewinding the migration ledger; otherwise the
+    // replay tries to add columns already present in the fixture.
+    anyhow::ensure!(
+        head_schema_version() == 128,
+        "update the v123 fixture rewind for the new head schema"
+    );
     db.transaction(|tx| {
-        tx.execute("DELETE FROM schema_migrations WHERE version = ?1", [head])?;
+        use crate::runtime_db::migrations::{
+            rewind_canonical_work_schema_for_test, rewind_to_v125_schema_for_test,
+        };
+        rewind_to_v125_schema_for_test(tx)?;
+        rewind_canonical_work_schema_for_test(tx)?;
+        tx.execute(
+            "DELETE FROM schema_migrations WHERE version > ?1",
+            [SNAPSHOT_VERSION],
+        )?;
         tx.execute_batch(&format!("PRAGMA user_version = {SNAPSHOT_VERSION}"))?;
         Ok::<_, anyhow::Error>(())
     })?;

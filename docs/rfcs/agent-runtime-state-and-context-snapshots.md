@@ -231,6 +231,13 @@ ProviderInput   = render(BuiltContext, ProviderFormat)
   canonical writers that advance or invalidate resident windows so pruned
   records are not served as available to new captures.
 
+Scheduling keeps positive membership on the canonical Timer, TimerWake, and
+ExternalTrigger rows, scoped to the owning identity incarnation and publication
+revision. A bodyless tombstone prevents reuse of a pruned key, even by a later
+incarnation. `scheduling_domain_current` retains the per-scope publication
+revision and coverage; historical manifests and alias rows are upgrade evidence,
+not inputs to online reads, writes, or startup recovery.
+
 Storage reads and writes Dispatch Memory checkpoints on the caller's SQLite
 view, including the metadata used before decoding. Runtime owns the budget
 guards and validates the original Turn, Work writes, and Episode Memory

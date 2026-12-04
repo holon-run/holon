@@ -195,8 +195,14 @@ fn observe_keys(
                 "Scheduling Wake proof omitted its owning Timer"
             );
         }
-        // The canonical row alone decides the original before-state (#4708):
-        // present rows hydrate directly, absent keys must stay absent.
+        use ownership::Ownership;
+        match ownership::ownership(tx, scope, key)? {
+            Ownership::Foreign => {
+                return Err(SchedulingSnapshotError::ForeignRecord(key.clone()).into())
+            }
+            Ownership::Pruned => anyhow::bail!("cannot write pruned Scheduling key: {key:?}"),
+            _ => {}
+        }
         let value = stored::read_stored(tx, key, &scope.agent_id, Some(material))?;
         if let Some(value) = value {
             before.insert(key.clone(), Some(value));
@@ -277,7 +283,7 @@ pub(crate) fn register_scheduling_writes_with_memory_budget_tx(
     request: &SchedulingDomainLoadRequest,
     memory: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
 ) -> Result<CommittedSchedulingFacts> {
-    register_scheduling_writes_inner(tx, proof, actual_keys, final_state, request, memory, false)
+    register_scheduling_writes_inner(tx, proof, actual_keys, final_state, request, memory, None)
 }
 fn register_scheduling_writes_inner(
     tx: &Transaction<'_>,
@@ -286,7 +292,7 @@ fn register_scheduling_writes_inner(
     final_state: &AgentState,
     request: &SchedulingDomainLoadRequest,
     mut memory: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
-    raw_changed: bool,
+    cleanup_qualified: Option<&BTreeSet<SchedulingKey>>,
 ) -> Result<CommittedSchedulingFacts> {
     ensure!(
         std::ptr::eq(tx, proof.tx),
@@ -321,8 +327,7 @@ fn register_scheduling_writes_inner(
             actual: current.as_ref().map(|c| c.revision)
         }
     );
-    let mut after = BTreeMap::new();
-    let mut changed = raw_changed;
+    let mut changed = false;
     for (key, before) in &proof.before {
         let actual = stored::read_stored(tx, key, &proof.scope.agent_id, Some(&mut material))?;
         let equal = match (before, actual.as_ref()) {
@@ -337,25 +342,28 @@ fn register_scheduling_writes_inner(
         if actual_keys.contains(key) {
             ensure!(actual.is_some(),"Scheduling upsert ACK has no actual canonical row; removal needs its own maintenance actor");
             changed |= !equal;
-            after.insert(key.clone(), actual.unwrap());
         }
     }
     let revision = proof
         .base_revision
         .checked_add(u64::from(changed))
         .context("Scheduling revision overflow")?;
+    let may_publish = |key| cleanup_qualified.is_none_or(|keys| keys.contains(key));
+    for key in actual_keys.iter().filter(|key| may_publish(key)) {
+        ownership::publish_owned(tx, &proof.scope, key, revision)?;
+    }
     let material_bytes = material.bytes;
     let material_records = material.records;
     let material_guards = std::mem::take(&mut material.guards);
     drop(material);
-    // The registering transaction authorizes every key its proof observed
-    // alongside its declared actual writes (the retired reserve alias wrote
-    // the same membership proof): loads refuse anything outside this set
-    // (#4708).
-    let mut authorized_keys = actual_keys.clone();
-    for key in proof.before.keys() {
-        authorized_keys.insert(key.clone());
-    }
+    // Cleanup validates raw business changes above, but only previously
+    // published keys may enter its Scheduling coverage or selected install.
+    let authorized_keys = proof
+        .before
+        .keys()
+        .filter(|key| may_publish(key))
+        .cloned()
+        .collect();
     let snapshot = loader::load_with_revision(
         tx,
         &proof.scope,

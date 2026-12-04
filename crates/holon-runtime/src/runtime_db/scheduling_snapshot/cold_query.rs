@@ -65,24 +65,9 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
         current._read_material.extend(material.guards);
         return Ok(ColdSchedulingQuery::Current(Box::new(current)));
     }
-    // No State is not proof of emptiness. No canonical/fixed/current/import
-    // member may disappear behind the old stopped display fallback.
-    let manifests = qualification::manifests(tx, scope, &mut material)?;
-    let fresh:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1 AND mode='fresh_empty' AND seed_id IS NULL)",params![scope.agent_id,scope.identity_incarnation],|row|row.get(0))?;
-    let original_empty = fresh
-        || (!manifests.is_empty()
-            && manifests.iter().all(|manifest| manifest.member_count == 0)
-            && [
-                SchedulingFamily::Timer,
-                SchedulingFamily::TimerWake,
-                SchedulingFamily::ExternalTrigger,
-            ]
-            .iter()
-            .all(|family| {
-                manifests
-                    .iter()
-                    .any(|manifest| manifest.observed_tables.contains(family))
-            }));
+    // A missing State permits an empty result only when no canonical
+    // Scheduling evidence exists. The legacy-import seal still applies.
+    qualification::ensure_sealed_tx(tx, scope, &mut material)?;
     let empty: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM timers WHERE agent_id=?1)
           AND NOT EXISTS(SELECT 1 FROM external_triggers WHERE target_agent_id=?1)
@@ -91,12 +76,9 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
             LEFT JOIN messages m ON m.message_id=w.message_id
             WHERE t.agent_id=?1 OR m.agent_id=?1)
           AND NOT EXISTS(SELECT 1 FROM scheduling_domain_current WHERE agent_id=?1 AND identity_incarnation=?2)
-          AND NOT EXISTS(SELECT 1 FROM scheduling_domain_records WHERE agent_id=?1 AND identity_incarnation=?2)
-          AND NOT EXISTS(SELECT 1 FROM scheduling_fixed_members s
-            JOIN scheduling_fixed_manifests f ON f.inventory_id=s.inventory_id WHERE f.agent_id=?1)
-          AND NOT EXISTS(SELECT 1 FROM scheduling_import_inventory WHERE agent_id=?1)",
+          AND NOT EXISTS(SELECT 1 FROM scheduling_prune_tombstones WHERE agent_id=?1)",
         params![scope.agent_id, scope.identity_incarnation], |row|row.get(0))?;
-    ensure!(original_empty && empty, SchedulingReadError::IncompleteLive);
+    ensure!(empty, SchedulingReadError::IncompleteLive);
     Ok(ColdSchedulingQuery::ProvenEmptyNoState {
         identity,
         material_usage: (material.bytes, material.records),

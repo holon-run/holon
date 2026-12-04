@@ -370,30 +370,12 @@ fn scheduling_loader_copies_share_context_remainder_and_rollback() -> Result<()>
         let one = measure.finish()?.1;
         charge_single_key_selector_clone(&request.capture.required_keys)?;
         let two = measure.finish()?.1;
-        // No live/history/prior keys in this fixture: both traversal
-        // worklists have the same shape as the requested absent key.
-        for family in [
-            SchedulingFamily::Timer,
-            SchedulingFamily::TimerWake,
-            SchedulingFamily::ExternalTrigger,
-        ] {
-            sql.ids(family, true, None, &BTreeSet::new())?;
-            sql.ids(
-                family,
-                false,
-                Some(request.capture.history_limit + 1),
-                &BTreeSet::new(),
-            )?;
-        }
+        // The published window supplies empty history; only the three live
+        // statements are admitted. No rows are selected. This test constrains
+        // records, not SQL bytes.
+        charge_owned_metadata(0, 3)?;
         charge_single_key_selector_clone(&request.capture.required_keys)?;
         charge_single_key_selector_clone(&request.capture.required_keys)?;
-        let manifests: usize = db.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_captures WHERE seed_id=(SELECT seed_id FROM agent_episode_continuity WHERE agent_id=?1)",
-            [&scope.agent_id], |row| row.get(0),
-        )?;
-        for _ in 0..manifests {
-            sql.charge(128, 0)?;
-        }
         // The final coverage moves into the resident; it is not cloned.
         // This fixture changes only an equal-length absent key, not its shape.
         sql.charge(serde_json::to_vec(prior.resident.coverage())?.len(), 1)?;
@@ -408,7 +390,7 @@ fn scheduling_loader_copies_share_context_remainder_and_rollback() -> Result<()>
     assert_eq!(ledger.report()?.observed_bytes, 0);
     let saved = || -> Result<(u64, String, usize)> {
         Ok(db.connection()?.query_row(
-            "SELECT revision,coverage_json,(SELECT COUNT(*) FROM scheduling_domain_records WHERE agent_id=?1) FROM scheduling_domain_current WHERE agent_id=?1",
+            "SELECT revision,coverage_json,(SELECT COUNT(*) FROM timers WHERE agent_id=?1 AND identity_incarnation IS NOT NULL) FROM scheduling_domain_current WHERE agent_id=?1",
             [&scope.agent_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)

@@ -211,6 +211,9 @@ pub const TASK_DOMAIN_SCHEMA: &str = include_str!("schema/task_snapshot.sql");
 
 pub const SCHEDULING_SCHEMA: &str = include_str!("schema/scheduling_snapshot.sql");
 
+pub const CANONICAL_SCHEDULING_OWNERSHIP_SCHEMA: &str =
+    include_str!("schema/canonical_scheduling_ownership.sql");
+
 pub const CURRENT_RUN_ABORT_SCHEMA: &str = include_str!("schema/current_run_abort.sql");
 pub const CURRENT_RUN_ABORT_HISTORY_INDEX_SCHEMA: &str =
     include_str!("schema/current_run_abort_history_index.sql");
