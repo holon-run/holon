@@ -19,7 +19,7 @@ fn stopped_pause_memory_freezes_original_seed_and_whole_ack_without_writes() -> 
         queue,
     )?;
     let original_digest = prepared.descriptor().command_digest().to_owned();
-    let memory = f.db.transaction(|tx| {
+    let memory = f.db().transaction(|tx| {
         let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         let ack = prepared.stopped_provider_pause_ack().context("typed ACK")?;
         let memory = load_stopped_provider_pause_memory_tx(tx, &ack, &scope(&f), &f.ledger)?;
@@ -38,13 +38,13 @@ fn stopped_pause_memory_freezes_original_seed_and_whole_ack_without_writes() -> 
         prepared.dispatch_memory_policy(&f.memory_binding()?),
         DispatchMemoryCommandPolicy::None
     );
-    let before: String = f.db.connection()?.query_row(
+    let before: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM dispatch_memory_checkpoints WHERE turn_id='pause-turn'",
         [],
         |row| row.get(0),
     )?;
     f.commit_ack(&prepared)?;
-    let after: String = f.db.connection()?.query_row(
+    let after: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM dispatch_memory_checkpoints WHERE turn_id='pause-turn'",
         [],
         |row| row.get(0),
@@ -67,13 +67,15 @@ fn stopped_pause_memory_rejects_missing_corrupt_or_unrelated_seed() -> Result<()
         let f = Fixture::new()?;
         f.stop()?;
         let prepared = PreparedInputTransition::queue(
-            scope(&f), "invalid-pause-seed".into(), f.source.created_at,
+            scope(&f),
+            "invalid-pause-seed".into(),
+            f.source.created_at,
             f.ack_transition(&f.stop_committed_queue()?, &f.ack_brief())?,
         )?;
         let ack = prepared.stopped_provider_pause_ack().context("typed ACK")?;
-        f.db.connection()?.execute(sql, [])?;
+        f.db().connection()?.execute(sql, [])?;
         let observed = f.ledger.report()?.observed_bytes;
-        f.db.transaction(|tx| {
+        f.db().transaction(|tx| {
             let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
             assert!(
                 load_stopped_provider_pause_memory_tx(tx, &ack, &scope(&f), &f.ledger).is_err(),
@@ -83,7 +85,11 @@ fn stopped_pause_memory_rejects_missing_corrupt_or_unrelated_seed() -> Result<()
             assert_eq!(before, after);
             Ok(())
         })?;
-        assert_eq!(f.ledger.report()?.observed_bytes, observed, "failed read releases guards");
+        assert_eq!(
+            f.ledger.report()?.observed_bytes,
+            observed,
+            "failed read releases guards"
+        );
     }
     let f = Fixture::new()?;
     f.stop()?;
@@ -94,17 +100,17 @@ fn stopped_pause_memory_rejects_missing_corrupt_or_unrelated_seed() -> Result<()
         f.ack_transition(&f.stop_committed_queue()?, &f.ack_brief())?,
     )?;
     let ack = prepared.stopped_provider_pause_ack().context("typed ACK")?;
-    f.db.connection()?.execute(
+    f.db().connection()?.execute(
         "DELETE FROM dispatch_memory_checkpoints WHERE turn_id='pause-turn'",
         [],
     )?;
-    f.db.connection()?.execute(
+    f.db().connection()?.execute(
         "INSERT INTO dispatch_memory_legacy_dispatches
          (agent_id,identity_incarnation,turn_id,source_message_id,turn_index)
          VALUES (?1,1,'pause-turn','unrelated-legacy-source',1)",
         [&f.source.agent_id],
     )?;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         assert!(
             load_stopped_provider_pause_memory_tx(tx, &ack, &scope(&f), &f.ledger).is_err(),
             "an unrelated legacy marker cannot exempt the missing original seed"
@@ -132,7 +138,7 @@ fn stopped_pause_memory_final_ack_requires_frozen_identity_and_shared_ledger() -
             f.ack_prepared("changed-pause-memory", queue)?
         };
         if !missing {
-            f.db.connection()?.execute(
+            f.db().connection()?.execute(
                 "DELETE FROM dispatch_memory_checkpoints WHERE turn_id='pause-turn'",
                 [],
             )?;
@@ -153,7 +159,8 @@ fn stopped_pause_memory_final_ack_requires_frozen_identity_and_shared_ledger() -
     )?;
     let before = f.evidence_counts()?;
     assert!(
-        f.db.transitions_in_scope(&scope(&f))
+        f.db()
+            .transitions_in_scope(&scope(&f))
             .commit_prepared_transition(&prepared)
             .is_err(),
         "a new ledger cannot replace the observed carrier's shared ledger"
@@ -176,7 +183,7 @@ fn stopped_pause_memory_claim_only_requires_canonical_no_turn_or_seed() -> Resul
         f.ack_transition(&f.stop_committed_queue()?, &f.ack_brief())?,
     )?;
     f.commit_ack(&prepared)?;
-    let turns: u64 = f.db.connection()?.query_row(
+    let turns: u64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM turn_records WHERE run_id='pause-run'",
         [],
         |row| row.get(0),
@@ -199,7 +206,7 @@ fn stopped_pause_memory_done_requires_original_d1_receipt() -> Result<()> {
     };
     let f = Fixture::new()?;
     let start = f.memory_start()?;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         let state = ContextDurableRead::new(tx, &f.source.agent_id)
             .scope_facts()?
             .into_owned_state()?
@@ -239,10 +246,12 @@ fn stopped_pause_memory_done_requires_original_d1_receipt() -> Result<()> {
     let value = serde_json::to_value(&frozen)?;
     assert!(value["memory"]["observed"]["Dispatch"]["binding"].is_null());
     assert!(!value["memory"]["observed"]["Dispatch"]["record_digest"].is_null());
-    f.db.transaction(|tx| acknowledge_frozen_stopped_provider_pause_tx(tx, &frozen))?;
-    f.db.connection()?
+    f.db()
+        .transaction(|tx| acknowledge_frozen_stopped_provider_pause_tx(tx, &frozen))?;
+    f.db()
+        .connection()?
         .execute("DELETE FROM episode_memory_results", [])?;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         assert!(acknowledge_frozen_stopped_provider_pause_tx(tx, &frozen).is_err());
         Ok(())
     })

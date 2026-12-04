@@ -20,6 +20,7 @@ use crate::{
             register_committed_input_evidence_tx, CanonicalInputEvidence as Fact,
         },
         repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
+        temp_fixture::TempRuntimeDb,
         transitions::{
             execution_protocol_repository, AgentStateMutation, InputMutationExecution,
             PreparedInputTransition, PreparedQueueTransition, QueueMutation, QueueOperation,
@@ -36,8 +37,7 @@ use crate::{
 };
 
 struct Fixture {
-    _home: tempfile::TempDir,
-    db: RuntimeDb,
+    runtime: TempRuntimeDb,
     source: MessageEnvelope,
     pause: ProviderDispatchPause,
     ledger: crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
@@ -52,11 +52,8 @@ impl Fixture {
     }
 
     fn with_dispatch(started: bool) -> Result<Self> {
-        let home = tempfile::tempdir()?;
-        let db = RuntimeDb::open_and_migrate(
-            home.path().join("runtime.sqlite"),
-            home.path().join("runtime.lock"),
-        )?;
+        let runtime = TempRuntimeDb::from_template()?;
+        let db = &runtime.db;
         let now: DateTime<Utc> = "2026-10-27T12:00:00Z".parse()?;
         let identity = AgentIdentityRecord::new(
             "pause-agent",
@@ -189,8 +186,7 @@ impl Fixture {
         };
         db.park_provider_queue(&pause.parking)?;
         let fixture = Self {
-            _home: home,
-            db,
+            runtime,
             source,
             pause,
             ledger: crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
@@ -203,6 +199,10 @@ impl Fixture {
         Ok(fixture)
     }
 
+    fn db(&self) -> &RuntimeDb {
+        &self.runtime.db
+    }
+
     fn install_start(&self) -> Result<()> {
         use crate::runtime_db::{
             context_inputs::ContextDurableRead, dispatch_memory::DispatchMemoryIntent,
@@ -212,7 +212,7 @@ impl Fixture {
             agent_id: self.source.agent_id.clone(),
             identity_incarnation: 1,
         };
-        let prepared = self.db.transaction(|tx| {
+        let prepared = self.db().transaction(|tx| {
             let read = ContextDurableRead::new(tx, &scope.agent_id);
             let state = read
                 .scope_facts()?
@@ -239,7 +239,7 @@ impl Fixture {
                 start: Box::new(self.memory_start()?),
             })
         })?;
-        self.db
+        self.db()
             .transitions_in_scope(&scope)
             .commit_prepared_transition(&prepared)?;
         Ok(())
@@ -262,14 +262,14 @@ impl Fixture {
         )?;
         let ack = prepared.stopped_provider_pause_ack().context("typed ACK")?;
         let memory = self
-            .db
+            .db()
             .transaction(|tx| load_stopped_provider_pause_memory_tx(tx, &ack, &scope, ledger))?;
         frozen.with_memory(memory)?;
         Ok(frozen)
     }
 
     fn frozen_material(&self, frozen: &FrozenStoppedProviderPause) -> Result<(usize, usize)> {
-        self.db.transaction(|tx| {
+        self.db().transaction(|tx| {
             let proof = stopped_provider_pause_material_tx(tx, &self.original())?;
             let memory = stopped_pause_memory::frozen_material_tx(tx, frozen)?;
             Ok((proof.0 + memory.0, proof.1 + memory.1))
@@ -295,7 +295,7 @@ impl Fixture {
             command_id: "stop-before-pause-settlement".into(),
         };
         let command = prepare_control(ControlPlanInput {
-            snapshot: self.db.load_control_snapshot(&key)?,
+            snapshot: self.db().load_control_snapshot(&key)?,
             key,
             invocation: ControlInvocation {
                 action: ControlAction::Stop,
@@ -321,7 +321,7 @@ impl Fixture {
             index_changes: Vec::new(),
         })?;
         assert!(matches!(
-            self.db.commit_control(&command)?,
+            self.db().commit_control(&command)?,
             ControlCommit::Applied { .. }
         ));
         Ok(())
@@ -330,7 +330,7 @@ impl Fixture {
     /// The frozen ACK must repeat the Stop-committed queue terminal verbatim;
     /// fabricating a second terminal value is exactly what it rejects.
     fn stop_committed_queue(&self) -> Result<QueueEntryRecord> {
-        let payload: String = self.db.connection()?.query_row(
+        let payload: String = self.db().connection()?.query_row(
             "SELECT payload_json FROM queue_entries WHERE message_id=?1",
             [&self.source.id],
             |row| row.get(0),
@@ -342,12 +342,12 @@ impl Fixture {
     }
 
     fn evidence_counts(&self) -> Result<(i64, i64)> {
-        let briefs: i64 = self.db.connection()?.query_row(
+        let briefs: i64 = self.db().connection()?.query_row(
             "SELECT COUNT(*) FROM briefs WHERE agent_id=?1",
             [&self.source.agent_id],
             |row| row.get(0),
         )?;
-        let audits: i64 = self.db.connection()?.query_row(
+        let audits: i64 = self.db().connection()?.query_row(
             "SELECT COUNT(*) FROM audit_events WHERE agent_id=?1",
             [&self.source.agent_id],
             |row| row.get(0),
@@ -414,7 +414,7 @@ impl Fixture {
         let Some(ack) = prepared.stopped_provider_pause_ack() else {
             return Ok(prepared);
         };
-        let memory = self.db.transaction(|tx| {
+        let memory = self.db().transaction(|tx| {
             load_stopped_provider_pause_memory_tx(
                 tx,
                 &ack,
@@ -432,7 +432,7 @@ impl Fixture {
         &self,
         prepared: &PreparedInputTransition,
     ) -> Result<InputMutationExecution<crate::runtime_db::transitions::TransitionCommit>> {
-        self.db
+        self.db()
             .transitions_in_scope(
                 &crate::runtime::resident_input_evidence::InputEvidenceScope {
                     agent_id: self.source.agent_id.clone(),
@@ -528,7 +528,7 @@ fn ordinary_settlement_after_stop_keeps_automatic_dispatch_memory() -> Result<()
 #[test]
 fn stopped_pause_acknowledgement_is_read_only_and_replayable() -> Result<()> {
     let f = Fixture::new()?;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         assert!(!acknowledge_stopped_provider_pause_tx(
             tx,
             &f.original(),
@@ -537,7 +537,7 @@ fn stopped_pause_acknowledgement_is_read_only_and_replayable() -> Result<()> {
         Ok(())
     })?;
     f.stop()?;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         let (bytes, records) = stopped_provider_pause_material_tx(tx, &f.original())?;
         assert!(bytes > 0 && records > 1);
@@ -561,7 +561,7 @@ fn stopped_pause_acknowledgement_is_read_only_and_replayable() -> Result<()> {
 fn stopped_pause_acknowledgement_rejects_changed_original_or_parking() -> Result<()> {
     let f = Fixture::new()?;
     f.stop()?;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         for original in [
             ControlStoppedRun {
                 owner_epoch: 2,
@@ -598,8 +598,9 @@ fn stopped_pause_acknowledgement_rejects_changed_original_or_parking() -> Result
         }
         Ok(())
     })?;
-    f.db.clear_provider_queue_parking(&f.source.agent_id, &f.source.id)?;
-    f.db.transaction(|tx| {
+    f.db()
+        .clear_provider_queue_parking(&f.source.agent_id, &f.source.id)?;
+    f.db().transaction(|tx| {
         assert!(acknowledge_stopped_provider_pause_tx(tx, &f.original(), &f.pause).is_err());
         Ok(())
     })
@@ -615,7 +616,7 @@ fn stopped_pause_acknowledgement_requires_original_stop_terminal_facts() -> Resu
     ] {
         let f = Fixture::new()?;
         f.stop()?;
-        f.db.transaction(|tx| {
+        f.db().transaction(|tx| {
             tx.execute(corrupt, [])?;
             assert!(acknowledge_stopped_provider_pause_tx(tx, &f.original(), &f.pause).is_err());
             Ok(())
@@ -688,7 +689,7 @@ fn frozen_stopped_provider_pause_final_queue_tx_charges_then_reverifies() -> Res
         record_limit: records,
     };
     let observed = ledger.report()?.observed_bytes;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         let state_before: String = tx.query_row(
             "SELECT payload_json FROM agent_states WHERE agent_id=?1",
@@ -749,7 +750,7 @@ fn frozen_stopped_provider_pause_ignores_size_hints_and_releases_guards() -> Res
             byte_limit,
             record_limit,
         };
-        f.db.transaction(|tx| {
+        f.db().transaction(|tx| {
             let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
             let material = charge_frozen_stopped_provider_pause_tx(
                 tx, &frozen, &scope, &request, &ledger, None,
@@ -770,7 +771,7 @@ fn frozen_stopped_provider_pause_ignores_size_hints_and_releases_guards() -> Res
 fn frozen_stopped_provider_pause_final_queue_tx_rejects_changed_parking_and_missing_stop(
 ) -> Result<()> {
     let f = Fixture::new()?;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         assert!(acknowledge_frozen_stopped_provider_pause_tx(
             tx,
             &FrozenStoppedProviderPause::freeze(&f.original(), &f.pause)?
@@ -780,7 +781,7 @@ fn frozen_stopped_provider_pause_final_queue_tx_rejects_changed_parking_and_miss
     })?;
     f.stop()?;
     let frozen = f.frozen_memory(&f.ledger)?;
-    f.db.transaction(|tx| {
+    f.db().transaction(|tx| {
         let mut changed = f.pause.clone();
         changed.parking.episode_key = "another-episode".into();
         let frozen_changed = FrozenStoppedProviderPause::freeze(&f.original(), &changed)?;
@@ -798,17 +799,17 @@ fn frozen_stopped_provider_pause_ack_commits_only_original_brief_and_audit() -> 
     let (briefs_before, audits_before) = f.evidence_counts()?;
     let brief = f.ack_brief();
     let prepared = f.ack_prepared("stopped-pause-ack", f.ack_transition(&record, &brief)?)?;
-    let queue_before: String = f.db.connection()?.query_row(
+    let queue_before: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM queue_entries WHERE message_id=?1",
         [&f.source.id],
         |row| row.get(0),
     )?;
-    let state_before: String = f.db.connection()?.query_row(
+    let state_before: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM agent_states WHERE agent_id=?1",
         [&f.source.agent_id],
         |row| row.get(0),
     )?;
-    let attempt_before: String = f.db.connection()?.query_row(
+    let attempt_before: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM execution_protocol_attempts WHERE attempt_id=?1",
         ["pause-attempt"],
         |row| row.get(0),
@@ -827,19 +828,19 @@ fn frozen_stopped_provider_pause_ack_commits_only_original_brief_and_audit() -> 
         !value.effects.task_material_budget_views.is_empty(),
         "frozen ACK keeps its charged material guard in the same transaction"
     );
-    let briefs: i64 = f.db.connection()?.query_row(
+    let briefs: i64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM briefs WHERE agent_id=?1",
         [&f.source.agent_id],
         |row| row.get(0),
     )?;
     assert_eq!(briefs, briefs_before + 1);
-    let audits: i64 = f.db.connection()?.query_row(
+    let audits: i64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM audit_events WHERE agent_id=?1",
         [&f.source.agent_id],
         |row| row.get(0),
     )?;
     assert_eq!(audits, audits_before + 3);
-    let queue_after: String = f.db.connection()?.query_row(
+    let queue_after: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM queue_entries WHERE message_id=?1",
         [&f.source.id],
         |row| row.get(0),
@@ -848,13 +849,13 @@ fn frozen_stopped_provider_pause_ack_commits_only_original_brief_and_audit() -> 
         queue_after, queue_before,
         "Stop-owned queue value untouched"
     );
-    let state_after: String = f.db.connection()?.query_row(
+    let state_after: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM agent_states WHERE agent_id=?1",
         [&f.source.agent_id],
         |row| row.get(0),
     )?;
     assert_eq!(state_after, state_before, "AgentState stays byte-identical");
-    let attempt_after: String = f.db.connection()?.query_row(
+    let attempt_after: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM execution_protocol_attempts WHERE attempt_id=?1",
         ["pause-attempt"],
         |row| row.get(0),
@@ -863,13 +864,13 @@ fn frozen_stopped_provider_pause_ack_commits_only_original_brief_and_audit() -> 
     // Exact receipt replay writes nothing new.
     let replay = f.commit_ack(&prepared)?;
     assert!(matches!(replay, InputMutationExecution::Replayed { .. }));
-    let briefs_again: i64 = f.db.connection()?.query_row(
+    let briefs_again: i64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM briefs WHERE agent_id=?1",
         [&f.source.agent_id],
         |row| row.get(0),
     )?;
     assert_eq!(briefs_again, briefs_before + 1);
-    let audits_again: i64 = f.db.connection()?.query_row(
+    let audits_again: i64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM audit_events WHERE agent_id=?1",
         [&f.source.agent_id],
         |row| row.get(0),
@@ -885,7 +886,7 @@ fn frozen_stopped_provider_pause_ack_rejects_every_non_original_surface() -> Res
     let record = f.stop_committed_queue()?;
     let (briefs_before, audits_before) = f.evidence_counts()?;
     let receipt_snapshot = || -> Result<Vec<String>> {
-        let connection = f.db.connection()?;
+        let connection = f.db().connection()?;
         let mut query = connection.prepare(
             "SELECT json_array(command_nonce, family, phase_version, command_digest,
                 scope_digest, scopes_json, prepared_at, prepared_json, outcome_json,
@@ -1023,20 +1024,20 @@ fn frozen_stopped_provider_pause_ack_rejects_every_non_original_surface() -> Res
             "{label} must leave every original receipt unchanged"
         );
     }
-    let receipts: i64 = f.db.connection()?.query_row(
+    let receipts: i64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM input_mutation_receipts
          WHERE command_nonce GLOB 'stopped-pause-ack-reject-*'",
         [],
         |row| row.get(0),
     )?;
     assert_eq!(receipts, 0, "every rejected ACK rolled back completely");
-    let briefs: i64 = f.db.connection()?.query_row(
+    let briefs: i64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM briefs WHERE agent_id=?1",
         [&f.source.agent_id],
         |row| row.get(0),
     )?;
     assert_eq!(briefs, briefs_before, "every rejected ACK stays brief-free");
-    let audits: i64 = f.db.connection()?.query_row(
+    let audits: i64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM audit_events WHERE agent_id=?1",
         [&f.source.agent_id],
         |row| row.get(0),
@@ -1045,7 +1046,7 @@ fn frozen_stopped_provider_pause_ack_rejects_every_non_original_surface() -> Res
         audits, audits_before,
         "every rejected ACK rolls back its audits"
     );
-    let queue_payload: String = f.db.connection()?.query_row(
+    let queue_payload: String = f.db().connection()?.query_row(
         "SELECT payload_json FROM queue_entries WHERE message_id=?1",
         [&f.source.id],
         |row| row.get(0),
