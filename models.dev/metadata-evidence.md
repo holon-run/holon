@@ -5,6 +5,44 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-05
+
+Pinned payload: SHA-256
+`f87bdb61077f48726f92d2cabc25ac4e8ad5659534a66493a5a21f3e52c6ad0c`,
+6,753,669 bytes, sampled December 4, 2026 20:44 UTC, against main
+`26c99bf34`. Pinned refresh (with `--supplement-path`): 12 drafted / 57
+retained / 2 removed / 139 deferred.
+
+**New model metadata — MiniMax-M4 (minimax@default/MiniMax-M4).** Mirrors
+the reviewed MiniMax family entries: context_window_tokens 1,000,000,
+effective_context_window_percent 95, auto_compact_token_limit 950,000,
+default_max_output_tokens and max_output_tokens_upper_limit 262,144 (pinned
+upstream sample value; the official MiniMax API docs page
+platform.minimax.io/docs/guides/text-generation, dateModified 2026-12-03, and
+the official research blog confirm the 2026-12-03 release of the
+natively multimodal M4 with a 1M context window), supports_reasoning true
+with low/medium/high/xhigh/max effort options, image_input true (natively
+multimodal, text+image input modalities). Field sources are `model_builtin`
+for reviewed fields and `derived` for budget fields, matching the sibling
+entries. Supplement ledger 59→60 models; coverage routes 585→586; docs tables
+gain one row (432→433). `metadata-review.json` gains the
+`minimax@default/MiniMax-M4` baseline entry; `coverage --check` passes
+against it.
+
+Declined / deferred metadata signals: the 10 repeat drafted candidates carry
+no new official capacity evidence; `dashscope/qwen4-35b-a3b` appears only in
+aggregator data with no official DashScope listing captured this cycle
+(deferred); the two MissingUpstream removals remain preserved per prior
+official-page listings; the Venice Deprecation Tracker entry for
+`qwen3-235b-a22b-thinking-2507` (Deprecated, removal date 2026-12-03,
+replacement `qwen3-235b-a22b-instruct-2507`) is recorded with a scheduled
+recheck — the route stays inside the 30-day listing window and the
+replacement holds no #092 admission trait; opencode-go listing growth
+(glm-5.4, qwen4-max, minimax-m4, longcat-2.5, beam-contributor) is
+runtime-derived per #4760 with no static metadata change; Tencent TokenHub
+`minimax-m4`/`step-5` additions and the MiniMax M4 propagation to
+minimax-cn/m-plan remain a recorded follow-up review, not adopted here.
+
 ## Incremental review: 2026-12-04
 
 Pinned payload: SHA-256

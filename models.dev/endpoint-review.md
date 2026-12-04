@@ -9,6 +9,81 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-05 incremental review
+
+The December 5 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `f87bdb61077f48726f92d2cabc25ac4e8ad5659534a66493a5a21f3e52c6ad0c`,
+6,753,669 bytes, sampled **December 4, 2026 20:44 UTC**) against main
+`26c99bf34`. The pinned refresh (with `--supplement-path`) reported 12 drafted,
+57 retained, 2 removed, 139 deferred. Ten drafted entries repeat previously
+declined candidates (3 macaron v1.1 variants, 4 openai healthcare variants,
+`stepfun/step-5`, `volcengine/glm-5-4-261123`, `volcengine/kimi-k3-1-pro-261024`);
+the 2 removals are the same MissingUpstream pair as prior cycles
+(`openai/gpt-realtime-2.1`, `xiaomi/mimo-v2.5-pro-ultraspeed`), both still
+listed by their official vendor pages in prior reviews, so both remain
+preserved.
+
+**Adopted this cycle: MiniMax-M4 on `minimax@default`.** MiniMax released M4
+on 2026-12-03: the official API docs page
+([platform.minimax.io/docs/guides/text-generation](https://platform.minimax.io/docs/guides/text-generation),
+dateModified 2026-12-03) and the official research blog
+([minimax.io/blog/m4](https://www.minimax.io/blog/m4)) describe a
+2.74T-parameter natively multimodal model with a 1M-token context window
+(direct page fetches from this network return the SPA shell; the official
+statements were captured via the official docs page fetch plus search-index
+snippets of the same official pages). The new supplement entry mirrors the
+reviewed MiniMax family entries: context 1,000,000 with 95% budget, output
+ceiling 262,144 per the pinned upstream sample, `supports_reasoning` true with
+low/medium/high/xhigh/max effort options, `image_input` true (natively
+multimodal, text+image input modalities). Corroborating official listings:
+Alibaba Model Studio catalog lists `MiniMax/MiniMax-M4` (text generation),
+the Tencent TokenHub model table lists `minimax-m4` (1M/1M/256k) with a
+2026-12-03 product-news announcement, and the official opencode Go bundle
+console table lists MiniMax M4 (New). Supplement ledger grows 59→60 models,
+routes 585→586; `docs/website/(zh-CN/)reference/models.md` gain one minimax
+row (432→433 header count).
+
+Declined / deferred this cycle: the 10 repeat drafted candidates above (no
+new official evidence); `dashscope/qwen4-35b-a3b` is a newly drafted candidate
+but appears on no official DashScope page captured this cycle (the Model
+Studio catalog capture lists qwen4-max, not qwen4-35b-a3b), so it is deferred
+pending official vendor evidence. The opencode Go bundle upstream sample grew
+to 47 members with new official console members (`glm-5.4`, `qwen4-max`,
+`minimax-m4`, `longcat-2.5`, `beam-contributor`); membership and capacities
+are runtime-derived from the live listing per #4760, so no static change is
+required, and `kimi-k2.7-code` remains on its adopted legacy trajectory
+(official deprecation date 2026-12-01 passed; still listed through the 30-day
+window). The Tencent TokenHub official table now also lists `minimax-m4` and
+`step-5` (2026-12-02 product news) alongside the checked-in preview IDs; the
+checked-in TokenHub set remains the 2026-11-27 reviewed snapshot and a
+dedicated propagation review is recorded as a follow-up rather than adopting
+aggregator-side additions in this cycle (per the 2026-12-03 precedent of
+adopting GLM-5.4 only on native vendor endpoints). Volcengine Coding Plan
+marks `kimi-k3` as retiring soon; no `volcengine@*/kimi-k3` route exists, and
+the kimi-k3 routes on moonshot, opencode-go, and tencent-tokenhub are
+unaffected by the Volcengine warning (no action).
+
+Venice: the official Deprecation Tracker
+([docs.venice.ai/overview/deprecations](https://docs.venice.ai/overview/deprecations),
+captured from the official `veniceai/api-docs` repository) lists
+`qwen3-235b-a22b-thinking-2507` as Deprecated with removal date
+2026-12-03 and recommended replacement `qwen3-235b-a22b-instruct-2507`; the
+same page states models remain listed for 30 days after their removal date.
+The routed `venice@default/qwen3-235b-a22b-thinking-2507` stays this cycle
+(still inside the 30-day listing window; the 2026-11-30 review found the
+official API serving it online with no deprecation field), with a scheduled
+recheck to remove the route once the listing/API removal is confirmed. The
+replacement `qwen3-235b-a22b-instruct-2507` (128K/16K) holds no #092 trait
+and is not admitted, consistent with the lightning-30b decision.
+
+Special endpoints (coding-plan / code-plan / token-plan / openai-codex
+families) show no other mapped-provider membership changes: the Alibaba
+Coding Plan official list is unchanged (qwen3.7/3.6/3.5-plus, kimi-k2.5,
+glm-5, MiniMax-M2.5; glm-4.7 and the qwen3-coder series remain absent per the
+established keep boundary), DashScope's qwen4-max formal page is unchanged,
+Tencent's Hy-MT2 and Hy-MT3 coexist, and the OpenAI public model index still
+lists GPT-Realtime-2.1.
+
 ## 2026-12-04 incremental review
 
 The December 4 Beijing cycle pinned the live `models.dev` payload
