@@ -1383,6 +1383,7 @@ fn project_updates(updates: &[SessionUpdate]) -> AcpTurnProjection {
                     "commands": available_commands,
                 }));
             }
+            SessionUpdate::ConfigOptionUpdate { .. } => {}
             SessionUpdate::Unknown => {
                 projection.evidence.push(json!({
                     "format": ACP_PROVIDER_DATA_FORMAT,
@@ -1967,8 +1968,9 @@ pub(crate) struct AcpResidentSession {
     /// them instead of trusting a launch decision the process no longer has.
     bound_disable_telemetry: bool,
     bound_dangerously_skip_permissions: bool,
-    /// Requested model at acquisition, distinct from the harness selection.
-    bound_model: Option<String>,
+    model_info: holon_acp::SessionInfo,
+    accepted_model: Option<String>,
+    model_attempt: Option<super::acp_model::ModelAttempt>,
     pub(crate) last_used: Instant,
 }
 
@@ -2197,12 +2199,15 @@ impl super::RuntimeHandle {
         self.update_agent_state(|state| {
             // Resuming the same logical session keeps its grants. A different
             // session id starts with none.
-            let session_grants = state
+            let existing = state
                 .acp_session_state
                 .as_ref()
-                .filter(|existing| existing.resume_session_id == session_id)
+                .filter(|existing| existing.resume_session_id == session_id);
+            let session_grants = existing
                 .map(|existing| existing.session_grants.clone())
                 .unwrap_or_default();
+            let current_model = current_model
+                .or_else(|| existing.and_then(|session| session.current_model.clone()));
             state.acp_session_state = Some(Box::new(crate::types::AcpSessionState {
                 acp_profile: profile,
                 resume_session_id: session_id,
@@ -2267,7 +2272,6 @@ impl super::RuntimeHandle {
                 && resident.bound_disable_telemetry == profile.disable_telemetry
                 && resident.bound_dangerously_skip_permissions
                     == profile.dangerously_skip_permissions
-                && resident.bound_model == profile.session_options.model
                 && acp_resident_is_alive(&resident).await
             {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2284,6 +2288,7 @@ impl super::RuntimeHandle {
             reap_process(&resident.process, resident.group.as_ref()).await;
         }
 
+        self.clear_live_acp_model();
         let state = self.agent_state().await?;
         let persisted = state.acp_session_state.clone();
         let persisted_matches = persisted.as_ref().is_some_and(|session| {
@@ -2509,21 +2514,7 @@ impl super::RuntimeHandle {
                 .map_err(|error| acp_session_error(profile, "ACP session/new failed", error))?
         };
 
-        let current_model = if let Some(requested) = &profile.session_options.model {
-            match client.select_session_model(&session, requested).await {
-                Ok(model) => Some(model),
-                Err(error) => {
-                    reap_process(&process, group.as_ref()).await;
-                    return Err(acp_session_error(
-                        profile,
-                        "ACP model selection failed",
-                        error,
-                    ));
-                }
-            }
-        } else {
-            session.current_model_id().map(str::to_owned)
-        };
+        let current_model = session.current_model_id().map(str::to_owned);
         if let Err(error) = self
             .persist_acp_session_state(
                 &binding.profile,
@@ -2564,7 +2555,7 @@ impl super::RuntimeHandle {
                 gate,
                 process,
                 group,
-                session_id: session.session_id,
+                session_id: session.session_id.clone(),
                 profile: binding.profile.clone(),
                 bound_execution_root,
                 bound_additional_dirs,
@@ -2573,7 +2564,9 @@ impl super::RuntimeHandle {
                 bound_interactive,
                 bound_disable_telemetry,
                 bound_dangerously_skip_permissions,
-                bound_model: profile.session_options.model.clone(),
+                model_info: session,
+                accepted_model: None,
+                model_attempt: None,
                 last_used: Instant::now(),
             },
             new_session,
@@ -2591,6 +2584,108 @@ impl super::RuntimeHandle {
         session.last_used = Instant::now();
         *self.inner.acp_session.lock().await = Some(Box::new(session));
         self.schedule_acp_idle_retirement(session_id);
+    }
+
+    fn publish_live_acp_model(&self, session: &AcpResidentSession) {
+        *self
+            .inner
+            .acp_model_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(super::acp_model::LiveAcpModel {
+            choices: session
+                .model_info
+                .model_choices()
+                .into_iter()
+                .map(|choice| holon_domain::AcpModelChoice {
+                    id: choice.id,
+                    name: choice.name,
+                })
+                .collect(),
+            current_model: session.model_info.current_model_id().map(str::to_owned),
+            attempt: session.model_attempt.clone(),
+        });
+    }
+
+    fn clear_live_acp_model(&self) {
+        *self
+            .inner
+            .acp_model_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn prepare_acp_model(
+        &self,
+        session: &mut AcpResidentSession,
+        request: super::acp_model::EffectiveModelRequest,
+        profile: &ResolvedProfile,
+    ) -> Result<()> {
+        use holon_acp::SessionModelSelection;
+        use holon_domain::AcpModelAttempt;
+        session
+            .client
+            .take_session_updates(&session.session_id, |update| {
+                if let SessionUpdate::ConfigOptionUpdate { config_options } = update {
+                    session.model_info.apply_config_options(config_options);
+                    session.accepted_model = None;
+                }
+            })
+            .await;
+        let Some(model) = request.model.as_deref() else {
+            session.model_attempt = None;
+            return self.record_live_acp_model(session).await;
+        };
+        let (attempt, failure) = if session.accepted_model.as_deref() == Some(model)
+            && session.model_info.current_model_id().is_none()
+        {
+            (AcpModelAttempt::Accepted, None)
+        } else {
+            session.accepted_model = None;
+            match session
+                .client
+                .select_session_model(&mut session.model_info, model)
+                .await
+            {
+                Ok(SessionModelSelection::Accepted) => {
+                    session.accepted_model = Some(model.to_owned());
+                    (AcpModelAttempt::Accepted, None)
+                }
+                Ok(SessionModelSelection::Confirmed) => (AcpModelAttempt::Confirmed, None),
+                Err(error) => (
+                    AcpModelAttempt::Failed,
+                    Some(acp_session_error(
+                        profile,
+                        "ACP model selection failed",
+                        error,
+                    )),
+                ),
+            }
+        };
+        session.model_attempt = Some((request, attempt, failure.as_ref().map(ToString::to_string)));
+        self.record_live_acp_model(session).await?;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn record_live_acp_model(&self, session: &AcpResidentSession) -> Result<()> {
+        self.publish_live_acp_model(session);
+        if let Some(model) = session.model_info.current_model_id().map(str::to_owned) {
+            let session_id = &session.session_id;
+            self.update_agent_state(|state| {
+                if let Some(current) = state
+                    .acp_session_state
+                    .as_mut()
+                    .filter(|s| &s.resume_session_id == session_id)
+                {
+                    current.current_model = Some(model);
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     fn schedule_acp_idle_retirement(&self, session_id: String) {
@@ -2613,6 +2708,7 @@ impl super::RuntimeHandle {
                     && session.last_used.elapsed() >= ACP_IDLE_RETIREMENT
             });
             if retire {
+                self.clear_live_acp_model();
                 slot.take()
             } else {
                 None
@@ -2624,7 +2720,11 @@ impl super::RuntimeHandle {
     }
 
     pub(crate) async fn retire_acp_session(&self, _reason: &str) {
-        let resident = self.inner.acp_session.lock().await.take();
+        let resident = {
+            let mut slot = self.inner.acp_session.lock().await;
+            self.clear_live_acp_model();
+            slot.take()
+        };
         if let Some(resident) = resident {
             reap_process(&resident.process, resident.group.as_ref()).await;
         }
@@ -2645,7 +2745,13 @@ impl super::RuntimeHandle {
     ) -> Result<AcpTurnResult> {
         let config = self.inner.config_snapshot.load().acp.clone();
         let acp_config = &config;
-        let profile = resolve_profile(acp_config, binding, execution)?;
+        let mut profile = resolve_profile(acp_config, binding, execution)?;
+        let request = self
+            .runtime_db()
+            .acp_model_request(agent_id, self.instance_incarnation())
+            .await?
+            .resolve(profile.session_options.model.take());
+        profile.session_options.model.clone_from(&request.model);
         self.record_acp_launch_decision(agent_id, binding, &profile, turn)
             .await?;
         let interaction: Option<Arc<dyn AcpInteractionChannel>> =
@@ -2671,6 +2777,13 @@ impl super::RuntimeHandle {
             prompt_role,
             ..
         } = acquired;
+        if let Err(error) = self
+            .prepare_acp_model(&mut session, request, &profile)
+            .await
+        {
+            self.store_acp_session(session).await;
+            return Err(error);
+        }
         let session_id = session.session_id.clone();
         let control = AcpSessionControl {
             cancel: session.client.cancel_handle(session_id.clone()),
@@ -2715,6 +2828,7 @@ impl super::RuntimeHandle {
             .persist_acp_session_grants(session_id.as_str(), session.gate.grants())
             .await
         {
+            self.clear_live_acp_model();
             if matches!(&outcome, Outcome::Settled(Ok(_))) {
                 control.cancel_and_reap().await;
             }
@@ -2724,6 +2838,7 @@ impl super::RuntimeHandle {
             .record_acp_projection_events(agent_id, session_id.as_str(), &projection)
             .await
         {
+            self.clear_live_acp_model();
             if matches!(&outcome, Outcome::Settled(Ok(_))) {
                 control.cancel_and_reap().await;
             }
@@ -2742,6 +2857,7 @@ impl super::RuntimeHandle {
         {
             Ok(entry_id) => entry_id,
             Err(error) => {
+                self.clear_live_acp_model();
                 if matches!(&outcome, Outcome::Settled(Ok(_))) {
                     control.cancel_and_reap().await;
                 }
@@ -2751,10 +2867,27 @@ impl super::RuntimeHandle {
 
         match outcome {
             Outcome::Settled(Ok(_)) => {
+                if let Some(config_options) =
+                    updates.into_iter().rev().find_map(|update| match update {
+                        SessionUpdate::ConfigOptionUpdate { config_options } => {
+                            Some(config_options)
+                        }
+                        _ => None,
+                    })
+                {
+                    session.model_info.apply_config_options(config_options);
+                    session.accepted_model = None;
+                    if let Err(error) = self.record_live_acp_model(&session).await {
+                        self.clear_live_acp_model();
+                        control.cancel_and_reap().await;
+                        return Err(error);
+                    }
+                }
                 session.last_used = Instant::now();
                 self.store_acp_session(session).await;
             }
             Outcome::Settled(Err(error)) => {
+                self.clear_live_acp_model();
                 return Err(acp_client_error(
                     &profile.spec.name,
                     "ACP session/prompt failed",
@@ -2762,6 +2895,7 @@ impl super::RuntimeHandle {
                 ));
             }
             Outcome::Cancelled => {
+                self.clear_live_acp_model();
                 return Err(anyhow!("ACP turn cancelled before the harness settled"));
             }
         }
@@ -3223,6 +3357,7 @@ mod acp_driver_tests {
         Unsupported,
         AcceptMeta,
         Legacy,
+        ModelTimeout,
         Modern,
     }
 
@@ -3231,7 +3366,7 @@ mod acp_driver_tests {
             let mut response = json!({ "sessionId": session_id });
             match self {
                 Self::Unsupported => {}
-                Self::AcceptMeta | Self::Legacy => {
+                Self::AcceptMeta | Self::Legacy | Self::ModelTimeout => {
                     let model = if matches!(self, Self::AcceptMeta) {
                         params
                             .as_ref()
@@ -3246,7 +3381,11 @@ mod acp_driver_tests {
                 Self::Modern => {
                     response["configOptions"] = json!([{
                         "category": "model", "type": "select", "id": "test-model-option",
-                        "currentValue": "harness-default"
+                        "currentValue": "harness-default",
+                        "options": [
+                            {"value": "harness-default", "name": "Harness default"},
+                            {"value": "selected-model", "name": "Selected model"}
+                        ]
                     }]);
                 }
             }
@@ -3272,6 +3411,8 @@ mod acp_driver_tests {
     #[derive(Default)]
     struct TestPeerLog {
         state: std::sync::Mutex<TestPeerLogState>,
+        model_attempt_started: tokio::sync::Notify,
+        release_model_attempt: tokio::sync::Notify,
     }
 
     impl TestPeerLog {
@@ -3409,7 +3550,14 @@ mod acp_driver_tests {
                     Arc::clone(&config),
                     Arc::clone(&factory_log),
                 ));
-                let client = Arc::new(AcpClient::new(client_io, handler));
+                let client = AcpClient::new(client_io, handler);
+                let client = if matches!(config.model_behavior, TestPeerModelBehavior::ModelTimeout)
+                {
+                    client.with_request_timeout(Duration::from_secs(1))
+                } else {
+                    client
+                };
+                let client = Arc::new(client);
                 let group = Arc::new(TestProcessGroup::default());
                 let spawn_index = spawns.fetch_add(1, Ordering::SeqCst);
                 let process: Arc<tokio::sync::Mutex<Box<dyn RunningProcess>>> =
@@ -3607,6 +3755,14 @@ mod acp_driver_tests {
                     assert!(!param_session_id(&params).is_empty());
                     let model = params.as_ref().and_then(|params| params.get("modelId"));
                     let response = match model.and_then(Value::as_str) {
+                        Some("paused-model") => {
+                            log.model_attempt_started.notify_one();
+                            log.release_model_attempt.notified().await;
+                            Frame::Response {
+                                id,
+                                result: json!({"currentModelId": "paused-model"}),
+                            }
+                        }
                         Some("selected-model" | "reloaded-model") => Frame::Response {
                             id,
                             result: json!({}),
@@ -3621,19 +3777,38 @@ mod acp_driver_tests {
                     };
                     write_peer_frame(&mut write_half, response).await;
                 }
+                "session/set_model"
+                    if matches!(config.model_behavior, TestPeerModelBehavior::ModelTimeout) =>
+                {
+                    // Keep the connection alive without replying to this request.
+                }
                 "session/set_config_option"
                     if matches!(config.model_behavior, TestPeerModelBehavior::Modern) =>
                 {
                     assert!(!param_session_id(&params).is_empty());
                     let params = params.unwrap();
                     assert_eq!(params["configId"], "test-model-option");
-                    assert_eq!(params["value"], "selected-model");
-                    write_peer_frame(&mut write_half, Frame::Response {
-                        id,
-                        result: json!({"configOptions": [{
-                            "type": "select", "id": "test-model-option", "currentValue": "selected-model"
-                        }]}),
-                    }).await;
+                    let mut option = json!({
+                        "type": "select", "id": "test-model-option",
+                        "options": [
+                            {"value": "harness-default", "name": "Harness default"},
+                            {"value": "selected-model", "name": "Selected model"}
+                        ]
+                    });
+                    match params["value"].as_str() {
+                        Some("selected-model") => option["currentValue"] = json!("selected-model"),
+                        Some("mismatch-model") => option["currentValue"] = json!("harness-default"),
+                        Some("no-echo-model") => {}
+                        other => panic!("unexpected model fixture: {other:?}"),
+                    }
+                    write_peer_frame(
+                        &mut write_half,
+                        Frame::Response {
+                            id,
+                            result: json!({"configOptions": [option]}),
+                        },
+                    )
+                    .await;
                 }
                 "session/prompt" => {
                     if let Some(error) = config.prompt_error.clone() {

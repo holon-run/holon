@@ -964,6 +964,7 @@ impl RuntimeHandle {
                     _queue_budget_view: Some(queue_budget_view),
                 }),
                 acp_session: Mutex::new(None),
+                acp_model_live: std::sync::Mutex::new(None),
                 acp_interactions: Mutex::new(std::collections::BTreeMap::new()),
                 acp_settled_interactions: Mutex::new(std::collections::BTreeMap::new()),
                 #[cfg(test)]

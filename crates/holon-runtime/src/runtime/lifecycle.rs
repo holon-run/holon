@@ -765,6 +765,7 @@ impl RuntimeHandle {
             Ok(read.state.as_ref().clone())
         })?;
         self.project_provider_cooldown_wait(&mut agent);
+        self.project_acp_model(&mut agent).await?;
         let posture_timer = attribution::POSTURE.start();
         let scheduling_posture = read.scheduling_posture.clone();
         drop(posture_timer);

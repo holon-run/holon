@@ -1,4 +1,5 @@
 mod acp;
+pub(crate) mod acp_model;
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 pub(crate) use acp::real_agy_smoke::Observation as AcpSmokeObservation;
 pub use acp::AcpInteractionOutcome;
@@ -865,6 +866,7 @@ struct RuntimeInner {
     // Boxed: the resident handle is carried across retirement awaits, and
     // inlining it would widen every frame that holds the taken session.
     acp_session: Mutex<Option<Box<acp::AcpResidentSession>>>,
+    acp_model_live: std::sync::Mutex<Option<acp_model::LiveAcpModel>>,
     /// Pending operator-facing ACP permission and elicitation requests.
     acp_interactions: Mutex<std::collections::BTreeMap<String, acp::PendingAcpInteraction>>,
     /// Recently settled interactions, retained briefly so a late operator

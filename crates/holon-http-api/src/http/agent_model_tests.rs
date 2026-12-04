@@ -47,6 +47,116 @@ async fn get(app: axum::routing::Router, uri: &str, token: bool) -> (StatusCode,
     (status, body)
 }
 
+#[tokio::test]
+async fn control_acp_model_records_requests_without_activating_agent() -> Result<()> {
+    let (_home, host) = super::tests::control_token_test_host();
+    let acp = "acp-model-http-fixture";
+    let sibling = "acp-model-http-sibling";
+    let native = "native-model-http-fixture";
+    for (id, acp_driver) in [(acp, true), (sibling, true), (native, false)] {
+        host.append_agent_identity(&named_identity(id))?;
+        let mut state = override_fixture_state(id);
+        if acp_driver {
+            state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+            state.execution_driver.harness_profile = Some("antigravity".into());
+        }
+        host.runtime_db()
+            .agent_states()
+            .upsert_for_fixture(&state)?;
+    }
+    let app = router(AppState::for_tcp(host.clone()));
+    let post = |id: &str, request: Value, token: bool| {
+        let app = app.clone();
+        let mut builder = Request::post(format!("/api/control/agents/{id}/acp-model"))
+            .header("content-type", "application/json");
+        if token {
+            builder = builder.header(AUTHORIZATION, "Bearer secret");
+        }
+        async move {
+            app.oneshot(builder.body(Body::from(request.to_string())).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let body = json!({"action": "set", "model_id": "native-harness-id"});
+    assert_eq!(
+        post(acp, body.clone(), false).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(native, body.clone(), true).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(post(acp, body, true).await, StatusCode::OK);
+    assert_eq!(
+        post(acp, json!({"action": "set", "model_id": " "}), true).await,
+        StatusCode::BAD_REQUEST
+    );
+    let read = |id: &str| {
+        let route = format!("/api/agents/{id}/state");
+        let app = app.clone();
+        async move {
+            let (status, body) = get(app, &route, true).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<Value>(&body).unwrap()["agent"]["agent"]["acp_model"].clone()
+        }
+    };
+    assert_eq!(
+        read(acp).await,
+        json!({
+            "requested_model": "native-harness-id", "source": "agent", "attempt": "pending",
+            "failure": null, "choices": [], "current_model": null, "last_confirmed_model": null
+        })
+    );
+    assert_eq!(read(sibling).await["source"], "harness");
+    host.runtime_db().transaction(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER reject_test_acp_model
+             BEFORE UPDATE ON acp_model_requests
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(
+        post(acp, json!({"action": "clear"}), true).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(read(acp).await["requested_model"], "native-harness-id");
+    host.runtime_db().transaction(|tx| {
+        tx.execute_batch("DROP TRIGGER reject_test_acp_model")?;
+        Ok(())
+    })?;
+    for _ in 0..2 {
+        assert_eq!(
+            post(acp, json!({"action": "clear"}), true).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(read(acp).await["source"], "harness");
+    assert_eq!(
+        post(
+            acp,
+            json!({"action": "set", "model_id": "old-incarnation"}),
+            true
+        )
+        .await,
+        StatusCode::OK
+    );
+    let mut recreated = named_identity(acp);
+    recreated.incarnation += 1;
+    host.append_agent_identity(&recreated)?;
+    let mut state = override_fixture_state(acp);
+    state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    state.execution_driver.harness_profile = Some("antigravity".into());
+    host.runtime_db()
+        .agent_states()
+        .upsert_for_fixture(&state)?;
+    assert_eq!(read(acp).await["source"], "harness");
+    assert!(host.try_get_loaded_runtime(acp).await.is_none());
+    Ok(())
+}
+
 /// Counts `holon::agent_summary` events, which every full or compact summary
 /// build emits. Zero events during a model read is deterministic evidence that
 /// no summary builder ran.

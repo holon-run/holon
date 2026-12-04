@@ -306,6 +306,7 @@ export function App() {
   const clearCodexDeviceLogin = useRuntimeStore((state) => state.clearCodexDeviceLogin);
   const sendOperatorPrompt = useRuntimeStore((state) => state.sendOperatorPrompt);
   const abortCurrentRun = useRuntimeStore((state) => state.abortCurrentRun);
+  const setAgentAcpModel = useRuntimeStore((state) => state.setAgentAcpModel);
   const setAgentModel = useRuntimeStore((state) => state.setAgentModel);
   const clearAgentModel = useRuntimeStore((state) => state.clearAgentModel);
   const controlAgent = useRuntimeStore((state) => state.controlAgent);
@@ -1178,6 +1179,7 @@ export function App() {
             conversationReady={conversationSession.conversationReady}
             navigationPending={agentNavigation?.agentId === activeAgent.id && conversationSession.location?.kind !== "ready"}
             onRefreshModels={refreshModelCatalog}
+            onSetAcpModel={(modelId) => setAgentAcpModel(activeAgent.id, modelId)}
             onSetModel={(model, reasoningEffort, serviceTier) => setAgentModel(activeAgent.id, model, reasoningEffort, serviceTier)}
             onClearModel={() => clearAgentModel(activeAgent.id)}
             onRetrySync={() => retryAgentSync(activeAgent.id)}

@@ -2362,6 +2362,28 @@
   },
   {
     "method": "post",
+    "path": "/api/control/agents/{agent_id}/acp-model",
+    "handler": "set_agent_acp_model",
+    "operation_id": "setAgentAcpModel",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "SetAgentAcpModelRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
     "path": "/api/control/agents/{agent_id}/control",
     "handler": "control",
     "operation_id": "controlAgent",

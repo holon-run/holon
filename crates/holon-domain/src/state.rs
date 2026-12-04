@@ -301,6 +301,9 @@ pub struct AgentState {
     /// `AgentState` copy that deep recovery chains hold across awaits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_state: Option<Box<AcpSessionState>>,
+    /// Live control-plane projection, never part of persisted agent state.
+    #[serde(skip)]
+    pub acp_model: Option<Box<crate::wire::AcpModelView>>,
     #[serde(default)]
     pub pending_wake_hint: Option<PendingWakeHint>,
     #[serde(default)]
@@ -576,6 +579,7 @@ impl AgentState {
             execution_profile: ExecutionProfile::default(),
             execution_driver: AgentExecutionDriver::default(),
             acp_session_state: None,
+            acp_model: None,
             pending_wake_hint: None,
             attached_workspaces: Vec::new(),
             active_workspace_entry: None,
