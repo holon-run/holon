@@ -5,6 +5,9 @@ import type { components } from "./generated/openapi";
 export type ProviderCooldownWait = NonNullable<
   components["schemas"]["AgentStateSnapshotDto"]["agent"]["agent"]["provider_cooldown_wait"]
 >;
+export type AcpModelView = NonNullable<
+  components["schemas"]["AgentStateSnapshotDto"]["agent"]["agent"]["acp_model"]
+>;
 
 export type DisplayLevel = "info" | "verbose" | "debug";
 
@@ -377,6 +380,7 @@ export interface AgentSummary {
   modelServiceTier?: string;
   modelServiceTierOverride?: string;
   /** Configuration-level execution driver; omitted keeps Holon's native provider turn. */
+  acpModel?: AcpModelView;
   executionDriver?: {
     kind: "native" | "acp";
     harnessProfile?: string | null;

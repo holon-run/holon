@@ -66,6 +66,8 @@ export interface ConversationTimelineBundle extends ConversationTimelineActions 
   onRetryLocation?: () => void;
 }
 
+import { AcpModelControls } from "./AcpModelControls";
+
 interface AgentPageProps {
   agent: AgentSummary;
   parentAgentId?: string;
@@ -89,6 +91,7 @@ interface AgentPageProps {
   conversationReady: boolean;
   navigationPending?: boolean;
   onRefreshModels: () => Promise<void>;
+  onSetAcpModel?: (modelId: string | null) => Promise<void>;
   onSetModel: (model: string, reasoningEffort?: string, serviceTier?: string) => Promise<void>;
   onClearModel: () => Promise<void>;
   onRetrySync: () => void;
@@ -212,6 +215,7 @@ export function AgentPage({
   conversationReady,
   navigationPending = false,
   onRefreshModels,
+  onSetAcpModel,
   onSetModel,
   onClearModel,
   onRetrySync,
@@ -1062,10 +1066,11 @@ export function AgentPage({
                 </Button>
                 <div className="model-picker" ref={modelPickerRef}>
                   {isAcpDriver ? (
-                    <span className="acp-driver-hint" role="status" title={t("modelUi.acpHarnessHint")}>
-                      <span className="model-button-label">{acpDriverLabel}</span>
+                    <div className="acp-driver-hint">
+                      <span className="model-button-label" title={t("modelUi.acpHarnessHint")}>{acpDriverLabel}</span>
                       <a className="acp-driver-link" href="https://github.com/holon-run/holon/issues/4873" target="_blank" rel="noreferrer">#4873</a>
-                    </span>
+                      <AcpModelControls key={activeAgent.id} model={activeAgent.acpModel} onSave={onSetAcpModel} />
+                    </div>
                   ) : (
                   <>
                   <Button

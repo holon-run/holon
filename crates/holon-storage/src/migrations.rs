@@ -4740,6 +4740,18 @@ CREATE TABLE IF NOT EXISTS provider_recovery_successors (
 ) WITHOUT ROWID;
 "#,
     },
+    Migration {
+        version: 127,
+        name: "acp_model_requests",
+        sql: r#"
+CREATE TABLE acp_model_requests (
+  agent_id TEXT PRIMARY KEY,
+  incarnation INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  model_id TEXT
+) WITHOUT ROWID;
+"#,
+    },
 ];
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {

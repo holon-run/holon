@@ -2380,6 +2380,46 @@ pub async fn clear_agent_timezone(
     ))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum SetAgentAcpModelRequest {
+    Set { model_id: String },
+    Clear,
+}
+
+pub(super) async fn set_agent_acp_model(
+    Path(agent_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<SetAgentAcpModelRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    authorize_control(&headers, &state).map_err(authentication_error_response)?;
+    let model_id = match request {
+        SetAgentAcpModelRequest::Set { model_id } => {
+            if model_id.is_empty()
+                || model_id.trim() != model_id
+                || model_id.chars().any(char::is_control)
+            {
+                return Err(bad_request("model_id must be a non-empty harness model ID"));
+            }
+            Some(model_id)
+        }
+        SetAgentAcpModelRequest::Clear => None,
+    };
+    if !state
+        .host
+        .set_operator_acp_model_request(&agent_id, model_id)
+        .await
+        .map_err(agent_access_error)?
+    {
+        return Err(bad_request(
+            "model requests are only supported for ACP agents",
+        ));
+    }
+    state.projection_gate.invalidate_agent(&agent_id);
+    Ok(Json(json!({"ok": true, "agent_id": agent_id})))
+}
+
 pub async fn set_agent_model(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,

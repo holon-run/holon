@@ -1653,6 +1653,14 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS },
       );
     },
+    async setAgentAcpModel(agentId: string, modelId: string | null): Promise<void> {
+      if (!baseUrl) throw new Error("Holon API base URL is not configured.");
+      const request: components["schemas"]["SetAgentAcpModelRequest"] = modelId === null
+        ? { action: "clear" }
+        : { action: "set", model_id: modelId };
+      await postJson<unknown>(fetchImpl, baseUrl, `/control/agents/${encodeURIComponent(agentId)}/acp-model`,
+        request, requestHeaders, { timeoutMs: CONTROL_MUTATION_TIMEOUT_MS });
+    },
     async setAgentModel(agentId: string, model: string, reasoningEffort?: string, serviceTier?: string): Promise<AgentModelStateDto | undefined> {
       if (!baseUrl) {
         throw new Error("Holon API base URL is not configured.");
@@ -2614,6 +2622,7 @@ function projectAgent(entry: AgentListEntryDto, state?: AgentStateDto, brief?: B
     modelServiceTier: serviceTierModel?.effective_service_tier ?? undefined,
     modelServiceTierOverride: serviceTierModel?.override_service_tier ?? undefined,
     executionDriver,
+    acpModel: state?.agent?.agent?.acp_model ?? undefined,
     footer: `${lifecycle} · ${posture}`,
     acceptsInput: lifecycleHint?.accepts_external_messages !== false,
     inputDisabledReason: typeof lifecycleHint?.operator_hint === "string" ? lifecycleHint.operator_hint : undefined,

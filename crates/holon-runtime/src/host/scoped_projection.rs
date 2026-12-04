@@ -26,9 +26,17 @@ impl RuntimeHost {
             .map_err(PublicAgentError::Runtime)?;
         if let Some(runtime) = runtime {
             crate::diagnostics::record_projection_state_source_loaded();
-            return runtime
+            let mut projection = runtime
                 .acquire_operator_state_read_projection_scoped(task_limit, timer_limit, db, handle)
-                .map_err(PublicAgentError::Runtime);
+                .map_err(PublicAgentError::Runtime)?;
+            let agent = &mut projection.agent.agent;
+            if !agent.execution_driver.is_native() {
+                let request = db
+                    .acp_model_request_scoped(agent_id, runtime.instance_incarnation())
+                    .map_err(PublicAgentError::Runtime)?;
+                runtime.project_acp_model_with_request(agent, request);
+            }
+            return Ok(projection);
         }
         let identity = self.active_agent_identity(agent_id)?;
         crate::diagnostics::record_projection_state_source_storage();
@@ -55,7 +63,18 @@ impl RuntimeHost {
             .block_on(self.acquire_cold_scheduling_query_in(&identity, timer_limit, db, true))
             .map_err(PublicAgentError::Runtime)?;
         let agent_started = std::time::Instant::now();
-        let agent_state = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
+        let mut agent_state = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
+        if !agent_state.execution_driver.is_native() {
+            let request = db
+                .acp_model_request_scoped(agent_id, identity.incarnation)
+                .map_err(PublicAgentError::Runtime)?;
+            crate::runtime::acp_model::project_model(
+                &mut agent_state,
+                &self.config().stored_config.runtime.acp,
+                request,
+                None,
+            );
+        }
         let (work_queue, scheduling_material) = acquisition
             .read(|| {
                 self.cold_state_work_queue_with_observed_scheduling(

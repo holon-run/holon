@@ -1201,6 +1201,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/agents/{agent_id}/acp-model": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Save an ACP model request
+         * @description Set or clear the ACP model request for the current agent incarnation, without starting an agent or contacting the harness. A successful response acknowledges storage only.
+         */
+        post: operations["setAgentAcpModel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/agents/{agent_id}/control": {
         parameters: {
             query?: never;
@@ -4293,6 +4313,20 @@ export interface components {
                 agent: {
                     /** @description Last confirmed ACP harness model, separate from Holon's provider routing. */
                     acp_current_model?: string | null;
+                    acp_model?: {
+                        /** @enum {string|null} */
+                        attempt?: "pending" | "accepted" | "confirmed" | "failed" | null;
+                        choices: {
+                            id: string;
+                            name: string;
+                        }[];
+                        current_model?: string | null;
+                        failure?: string | null;
+                        last_confirmed_model?: string | null;
+                        requested_model?: string | null;
+                        /** @enum {string} */
+                        source: "agent" | "profile" | "harness";
+                    } | null;
                     active_workspace_entry?: {
                         /** @enum {string} */
                         access_mode: "shared_read" | "exclusive_write";
@@ -9417,6 +9451,14 @@ export interface components {
             ok: boolean;
             user_id: string;
         };
+        SetAgentAcpModelRequest: {
+            /** @enum {string} */
+            action: "set";
+            model_id: string;
+        } | {
+            /** @enum {string} */
+            action: "clear";
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         SetAgentModelRequest: {
             [key: string]: unknown;
@@ -13074,6 +13116,51 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JsonValue"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setAgentAcpModel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetAgentAcpModelRequest"];
+            };
+        };
         responses: {
             /** @description Successful JSON response. Baseline schema is intentionally loose until per-route response DTO contracts are stabilized. */
             200: {

@@ -18,6 +18,40 @@ pub struct GetAgentResult {
     pub agent: SlimAgentDto,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AcpModelChoice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpModelSource {
+    Agent,
+    Profile,
+    Harness,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpModelAttempt {
+    Pending,
+    Accepted,
+    Confirmed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AcpModelView {
+    pub requested_model: Option<String>,
+    pub source: AcpModelSource,
+    pub attempt: Option<AcpModelAttempt>,
+    pub failure: Option<String>,
+    pub choices: Vec<AcpModelChoice>,
+    pub current_model: Option<String>,
+    pub last_confirmed_model: Option<String>,
+}
+
 /// Bounded, read-only lifecycle responsibility; never a deletion decision.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct SubagentCleanupCandidate {
@@ -89,6 +123,8 @@ pub struct SlimAgentRuntimeDto {
     /// Last confirmed ACP harness model, separate from Holon's provider routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_current_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<Box<AcpModelView>>,
     pub status: AgentStatus,
     pub sleeping_until: Option<DateTime<Utc>>,
     pub current_run_id: Option<String>,
@@ -216,6 +252,7 @@ impl From<&AgentState> for SlimAgentRuntimeDto {
                 .acp_session_state
                 .as_ref()
                 .and_then(|session| session.current_model.clone()),
+            acp_model: agent.acp_model.clone(),
             status: agent.status.clone(),
             sleeping_until: agent.sleeping_until,
             current_run_id: agent.current_run_id.clone(),
@@ -242,6 +279,7 @@ impl From<AgentState> for SlimAgentRuntimeDto {
             acp_current_model: agent
                 .acp_session_state
                 .and_then(|session| session.current_model),
+            acp_model: agent.acp_model,
             status: agent.status,
             sleeping_until: agent.sleeping_until,
             current_run_id: agent.current_run_id,

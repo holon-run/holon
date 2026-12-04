@@ -14,6 +14,97 @@ fn config(model: Option<&str>) -> crate::config::AcpConfigFile {
     config
 }
 
+#[tokio::test]
+async fn newer_request_stays_pending_when_the_snapshotted_turn_confirms() {
+    use holon_domain::AcpModelAttempt;
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    let peer = install_test_peer(&runtime, peer_config(TestPeerModelBehavior::Legacy)).await;
+    save_request(&runtime, Some("paused-model"));
+    let write = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            peer.model_attempt_started.notified(),
+        )
+        .await
+        .expect("first model RPC");
+        save_request(&runtime, Some("reloaded-model"));
+        peer.release_model_attempt.notify_one();
+    };
+    tokio::join!(turn(&runtime, &exec, "snapshotted turn"), write);
+    assert_eq!(peer.prompts().len(), 1);
+    assert_eq!(peer.method_count("session/set_model"), 1);
+    let view = model_view(&runtime).await;
+    assert_eq!(view.requested_model.as_deref(), Some("reloaded-model"));
+    assert_eq!(view.attempt, Some(AcpModelAttempt::Pending));
+    assert_eq!(view.current_model.as_deref(), Some("paused-model"));
+    turn(&runtime, &exec, "next turn").await;
+    assert_eq!(peer.method_count("session/set_model"), 2);
+    assert_eq!(peer.prompts()[0].0, peer.prompts()[1].0);
+    assert_eq!(
+        model_view(&runtime).await.attempt,
+        Some(AcpModelAttempt::Accepted)
+    );
+}
+
+fn save_request(runtime: &RuntimeHandle, model: Option<&str>) {
+    let incarnation = runtime.instance_incarnation();
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "INSERT INTO acp_model_requests VALUES ('default', ?1, 1, ?2)
+             ON CONFLICT(agent_id) DO UPDATE SET revision = revision + 1, model_id = excluded.model_id",
+            rusqlite::params![incarnation, model],
+        )?;
+        Ok(())
+    }).unwrap();
+}
+
+async fn model_view(runtime: &RuntimeHandle) -> holon_domain::AcpModelView {
+    let mut state = runtime.agent_state().await.unwrap();
+    state.execution_driver.kind = crate::types::AgentExecutionDriverKind::Acp;
+    state.execution_driver.harness_profile = Some("antigravity".into());
+    runtime.project_acp_model(&mut state).await.unwrap();
+    *state.acp_model.unwrap()
+}
+
+#[tokio::test]
+async fn explicit_request_wins_and_can_be_switched_or_cleared_in_place() {
+    let (_home, workspace, runtime) = acp_continuity_runtime();
+    let exec = execution(workspace.path(), true);
+    runtime.set_acp_config_for_test(config(Some("selected-model")));
+    let peer = install_test_peer(&runtime, peer_config(TestPeerModelBehavior::Legacy)).await;
+    save_request(&runtime, Some("reloaded-model"));
+    turn(&runtime, &exec, "explicit request").await;
+    assert_eq!(
+        peer.session_meta(),
+        vec![("session/new".into(), json!({"model": "reloaded-model"}))]
+    );
+    assert_eq!(peer.method_count("session/set_model"), 1);
+    turn(&runtime, &exec, "idempotent selection").await;
+    assert_eq!(peer.method_count("session/set_model"), 1);
+    let view = model_view(&runtime).await;
+    assert_eq!(view.attempt, Some(holon_domain::AcpModelAttempt::Accepted));
+    assert_eq!(view.current_model, None);
+    assert_eq!(
+        view.last_confirmed_model.as_deref(),
+        Some("harness-default")
+    );
+    save_request(&runtime, None);
+    assert_eq!(
+        peer.method_count("session/set_model"),
+        1,
+        "save is not selection"
+    );
+    turn(&runtime, &exec, "inherit profile").await;
+    assert_eq!(peer.method_count("session/set_model"), 2);
+    runtime.set_acp_config_for_test(config(None));
+    turn(&runtime, &exec, "no synthetic reset").await;
+    assert_eq!(peer.method_count("session/set_model"), 2);
+    assert_eq!(peer.method_count("session/new"), 1);
+    let prompts = peer.prompts();
+    assert!(prompts.iter().all(|(id, _)| id == &prompts[0].0));
+}
+
 #[test]
 fn profile_model_is_serialized_as_session_metadata() {
     let root = tempdir().unwrap();
@@ -87,7 +178,12 @@ async fn fake_harness_confirms_configured_and_default_models() {
                 usize::from(set_method == Some(method))
             );
         }
-        assert_public_model(&runtime, requested.unwrap_or("harness-default")).await;
+        let echoed = if matches!(behavior, TestPeerModelBehavior::Legacy) {
+            "harness-default"
+        } else {
+            requested.unwrap_or("harness-default")
+        };
+        assert_public_model(&runtime, echoed).await;
     }
 }
 
@@ -107,6 +203,7 @@ async fn changed_model_is_revalidated_on_resume_and_load() {
         .await;
         runtime.set_acp_config_for_test(config(Some("selected-model")));
         turn(&runtime, &exec, "first turn").await;
+        runtime.retire_acp_session("model fixture restart").await;
         runtime.set_acp_config_for_test(config(Some("reloaded-model")));
         turn(&runtime, &exec, "continue after reload").await;
         assert_eq!(
@@ -118,24 +215,41 @@ async fn changed_model_is_revalidated_on_resume_and_load() {
         );
         assert_eq!(peer.method_count("session/set_model"), 2);
         assert_eq!(peer.prompts()[0].0, peer.prompts()[1].0);
-        assert_public_model(&runtime, "reloaded-model").await;
+        assert_public_model(&runtime, "harness-default").await;
     }
 }
 
 #[tokio::test]
 async fn rejected_or_unsupported_model_never_prompts_the_harness() {
-    for (behavior, hint) in [
+    for (behavior, model, hint) in [
         (
             TestPeerModelBehavior::Legacy,
+            "unknown-model",
             "unknown model; run agy models",
         ),
         (
             TestPeerModelBehavior::Unsupported,
+            "unknown-model",
             "unsupported method session/set_model",
+        ),
+        (
+            TestPeerModelBehavior::Modern,
+            "mismatch-model",
+            "harness-default",
+        ),
+        (
+            TestPeerModelBehavior::Modern,
+            "no-echo-model",
+            "did not confirm",
+        ),
+        (
+            TestPeerModelBehavior::ModelTimeout,
+            "timeout-model",
+            "timed out",
         ),
     ] {
         let (_home, workspace, runtime) = acp_continuity_runtime();
-        runtime.set_acp_config_for_test(config(Some("unknown-model")));
+        runtime.set_acp_config_for_test(config(Some(model)));
         let peer = install_test_peer(&runtime, peer_config(behavior)).await;
         let metadata =
             AcpTurnMetadata::resolve(Some("turn-acp-test"), 0, None, None, None).unwrap();
@@ -152,15 +266,28 @@ async fn rejected_or_unsupported_model_never_prompts_the_harness() {
             .err()
             .expect("unestablished model must fail")
             .to_string();
-        assert!(error.contains("unknown-model"), "{error}");
+        assert!(error.contains(model), "{error}");
         assert!(error.contains("antigravity"), "{error}");
         assert!(error.contains(hint), "{error}");
         assert_eq!(peer.method_count("session/prompt"), 0);
-        assert!(runtime
+        assert_eq!(
+            model_view(&runtime).await.attempt,
+            Some(holon_domain::AcpModelAttempt::Failed),
+        );
+        let retained = runtime
             .agent_state()
             .await
             .unwrap()
             .acp_session_state
-            .is_none());
+            .expect("model selection failure is not session loss");
+        runtime.set_acp_config_for_test(config(None));
+        turn(
+            &runtime,
+            &execution(workspace.path(), true),
+            "clear and continue",
+        )
+        .await;
+        assert_eq!(peer.prompts()[0].0, retained.resume_session_id);
+        assert_eq!(peer.method_count("session/new"), 1);
     }
 }

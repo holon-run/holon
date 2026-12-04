@@ -374,7 +374,22 @@ pub struct SessionInfo {
     pub extra: Map<String, Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionModelChoice {
+    pub id: String,
+    pub name: String,
+}
+
 impl SessionInfo {
+    /// Apply a full replacement advertisement from this logical session.
+    pub fn apply_config_options(&mut self, options: Vec<Value>) {
+        self.extra
+            .insert("configOptions".into(), Value::Array(options));
+        // A superseded legacy advertisement is no longer evidence of a current
+        // model or available choices after a modern configuration update.
+        self.extra.remove("models");
+    }
+
     /// The harness's advertised selection, never an inference from request metadata.
     pub fn current_model_id(&self) -> Option<&str> {
         model_config_option(&self.extra)
@@ -385,6 +400,87 @@ impl SessionInfo {
 
     pub(crate) fn model_config_id(&self) -> Option<&str> {
         model_config_option(&self.extra)?.get("id")?.as_str()
+    }
+
+    pub fn model_choices(&self) -> Vec<SessionModelChoice> {
+        fn push(choices: &mut Vec<SessionModelChoice>, value: &Value, id_key: &str) {
+            let Some(id) = value
+                .get(id_key)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                return;
+            };
+            if !choices.iter().any(|choice| choice.id == id) {
+                choices.push(SessionModelChoice {
+                    id: id.to_owned(),
+                    name: value
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(id)
+                        .to_owned(),
+                });
+            }
+        }
+
+        let mut choices = Vec::new();
+        if let Some(config) = model_config_option(&self.extra) {
+            if let Some(options) = config.get("options").and_then(Value::as_array) {
+                for option in options {
+                    if let Some(group) = option.get("options").and_then(Value::as_array) {
+                        for item in group {
+                            push(&mut choices, item, "value");
+                        }
+                    } else {
+                        push(&mut choices, option, "value");
+                    }
+                }
+            }
+        } else if let Some(models) = self
+            .extra
+            .get("models")
+            .and_then(|state| state.get("availableModels"))
+            .and_then(Value::as_array)
+        {
+            for model in models {
+                push(&mut choices, model, "modelId");
+            }
+        }
+        choices
+    }
+
+    pub(crate) fn forget_current_model(&mut self) {
+        if let Some(options) = self
+            .extra
+            .get_mut("configOptions")
+            .and_then(Value::as_array_mut)
+        {
+            for option in options {
+                if option.get("category").and_then(Value::as_str) == Some("model") {
+                    if let Some(option) = option.as_object_mut() {
+                        option.remove("currentValue");
+                    }
+                }
+            }
+        }
+        if let Some(models) = self.extra.get_mut("models").and_then(Value::as_object_mut) {
+            models.remove("currentModelId");
+        }
+    }
+
+    pub(crate) fn apply_legacy_model_state(&mut self, value: &Value) {
+        let state = value.get("models").unwrap_or(value);
+        for field in ["currentModelId", "availableModels"] {
+            if let Some(value) = state.get(field) {
+                let models = self
+                    .extra
+                    .entry("models")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(models) = models.as_object_mut() {
+                    models.insert(field.into(), value.clone());
+                }
+            }
+        }
     }
 }
 
@@ -609,6 +705,8 @@ pub enum SessionUpdate {
         current_mode_id: String,
     },
     #[serde(rename_all = "camelCase")]
+    ConfigOptionUpdate { config_options: Vec<Value> },
+    #[serde(rename_all = "camelCase")]
     AvailableCommandsUpdate {
         #[serde(default)]
         available_commands: Vec<AvailableCommand>,
@@ -640,6 +738,7 @@ impl SessionUpdate {
             SessionUpdate::Plan { .. } => "plan",
             SessionUpdate::UsageUpdate { .. } => "usage_update",
             SessionUpdate::CurrentModeUpdate { .. } => "current_mode_update",
+            SessionUpdate::ConfigOptionUpdate { .. } => "config_option_update",
             SessionUpdate::AvailableCommandsUpdate { .. } => "available_commands_update",
             SessionUpdate::SubagentUpdate { .. } => "subagent_update",
             SessionUpdate::Unknown => "unknown",

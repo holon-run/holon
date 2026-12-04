@@ -158,7 +158,24 @@ const en = {
     "scopeHint": "Applies to this agent. Changes during execution take effect on the next run.",
     "acpHarnessModel": "Model: chosen by ACP harness ({{profile}})",
     "acpHarnessModelNoProfile": "Model: chosen by ACP harness",
-    "acpHarnessHint": "This agent's turns run in an external ACP harness, which decides the model for its sessions. Holon model, speed, and thinking selections do not apply. See #4873 for planned harness model selection."
+    "acpSelect": "Request an ACP model",
+    "acpSettings": "ACP model",
+    "acpClear": "Clear ACP model request",
+    "acpNoChoices": "The active ACP session has not advertised any models.",
+    "acpEcho": "Harness reports: {{model}}",
+    "acpHistorical": "Last reported model (historical): {{model}}",
+    "acpSource": {
+      "agent": "Requested: {{model}}",
+      "profile": "Inherited from profile: {{model}}",
+      "harness": "No request; selection left to the harness",
+    },
+    "acpAttempt": {
+      "pending": "Awaiting the next prompt",
+      "accepted": "Accepted (not independently confirmed)",
+      "confirmed": "Confirmed",
+      "failed": "Selection failed or was not confirmed",
+    },
+    "acpHarnessHint": "This agent runs in an external ACP harness. You can request a session model; the harness decides whether to accept it. Holon model, speed, and thinking settings do not apply."
 },
   badge: {
     ready: "Ready",

@@ -24,7 +24,9 @@ pub mod harness;
 pub mod jsonrpc;
 pub mod protocol;
 
-pub use client::{AcpClient, CancelHandle, Handshake, DEFAULT_CANCEL_SETTLE_TIMEOUT};
+pub use client::{
+    AcpClient, CancelHandle, Handshake, SessionModelSelection, DEFAULT_CANCEL_SETTLE_TIMEOUT,
+};
 pub use connection::AcpConnection;
 pub use error::{AcpError, RpcError, AUTHENTICATION_REQUIRED, SESSION_NOT_FOUND};
 pub use handler::{

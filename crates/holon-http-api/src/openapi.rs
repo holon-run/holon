@@ -847,6 +847,12 @@ fn component_schemas() -> Map<String, Value> {
     ] {
         schemas.insert(name.into(), request_schema.clone());
     }
+    schemas.insert("SetAgentAcpModelRequest".into(), json!({
+        "oneOf": [
+            {"type": "object", "properties": {"action": {"type": "string", "enum": ["set"]}, "model_id": {"type": "string", "minLength": 1}}, "required": ["action", "model_id"], "additionalProperties": false},
+            {"type": "object", "properties": {"action": {"type": "string", "enum": ["clear"]}}, "required": ["action"], "additionalProperties": false}
+        ]
+    }));
     schemas
 }
 

@@ -3485,6 +3485,31 @@ code {
   text-decoration: underline;
 }
 
+.acp-model-disclosure {
+  position: relative;
+  white-space: nowrap;
+}
+
+.acp-model-disclosure > summary {
+  cursor: pointer;
+}
+
+.acp-model-controls {
+  position: absolute;
+  z-index: 20;
+  bottom: calc(100% + 8px);
+  inset-inline-start: 0;
+  display: grid;
+  gap: 8px;
+  width: min(250px, 60vw);
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .model-button-badge {
   flex: 0 0 auto;
   border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);

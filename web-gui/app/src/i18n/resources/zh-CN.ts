@@ -161,7 +161,24 @@ const zh: Record<string, any> = {
     "scopeHint": "应用于当前智能体，执行期间的修改将在下一轮生效。",
     "acpHarnessModel": "模型由 ACP harness 决定（{{profile}}）",
     "acpHarnessModelNoProfile": "模型由 ACP harness 决定",
-    "acpHarnessHint": "该智能体的执行由外部 ACP harness 驱动，会话模型由 harness 决定，Holon 的模型/速度/思考选择不生效。harness 模型选择计划见 #4873。"
+    "acpSelect": "请求 ACP 模型",
+    "acpSettings": "ACP 模型",
+    "acpClear": "清除 ACP 模型请求",
+    "acpNoChoices": "当前 ACP 会话尚未通告可选模型。",
+    "acpEcho": "harness 回显：{{model}}",
+    "acpHistorical": "最近回显（历史）：{{model}}",
+    "acpSource": {
+      "agent": "显式请求：{{model}}",
+      "profile": "继承 profile：{{model}}",
+      "harness": "无请求，由 harness 选择",
+    },
+    "acpAttempt": {
+      "pending": "等待下一轮 prompt",
+      "accepted": "已接受（未独立确认）",
+      "confirmed": "已确认",
+      "failed": "选模失败或未确认",
+    },
+    "acpHarnessHint": "该智能体由外部 ACP harness 驱动。你可以请求会话模型，是否接受由 harness 决定。Holon 的模型、速度与思考设置不适用。"
 },
   badge: {
     ready: "就绪",

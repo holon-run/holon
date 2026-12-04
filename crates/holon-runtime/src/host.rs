@@ -5431,7 +5431,20 @@ impl RuntimeHost {
             .acquire_cold_scheduling_query(&identity, 0)
             .await
             .map_err(PublicAgentError::Runtime)?;
-        let agent = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
+        let mut agent = state.unwrap_or_else(|| stopped_unloaded_agent(agent_id));
+        if !agent.execution_driver.is_native() {
+            let request = self
+                .runtime_db()
+                .acp_model_request(agent_id, identity.incarnation)
+                .await
+                .map_err(PublicAgentError::Runtime)?;
+            crate::runtime::acp_model::project_model(
+                &mut agent,
+                &self.config().stored_config.runtime.acp,
+                request,
+                None,
+            );
+        }
         let (work_queue, scheduling_material) = self
             .cold_state_work_queue_with_observed_scheduling(
                 &identity,
@@ -5554,6 +5567,18 @@ impl RuntimeHost {
             .await
             .map_err(PublicAgentError::Runtime)?;
         Ok(runtime)
+    }
+
+    pub async fn set_operator_acp_model_request(
+        &self,
+        agent_id: &str,
+        model_id: Option<String>,
+    ) -> std::result::Result<bool, PublicAgentError> {
+        let identity = self.active_agent_identity(agent_id)?;
+        self.runtime_db()
+            .set_acp_model_request(identity, model_id)
+            .await
+            .map_err(PublicAgentError::Runtime)
     }
 
     /// Parent cleanup uses current supervision and never cancels accepted work.

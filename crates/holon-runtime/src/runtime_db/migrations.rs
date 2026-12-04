@@ -12,9 +12,29 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
     migrations::apply_migration(connection, migration, apply_runtime_backfill)
 }
 
-/// Remove v125's schema before a test rewinds a fully migrated fixture's ledger.
+#[cfg(test)]
+fn rewind_acp_model_requests_schema_for_test(connection: &Connection) -> Result<()> {
+    connection.execute_batch("DROP TABLE acp_model_requests;")?;
+    Ok(())
+}
+
+/// Rewind a fully migrated fixture to the schema and ledger before recovery budgets.
+#[cfg(test)]
+pub(crate) fn rewind_to_v125_for_test(connection: &Connection) -> Result<()> {
+    rewind_acp_model_requests_schema_for_test(connection)?;
+    connection.execute_batch(
+        "DROP TABLE provider_recovery_successors;
+         DROP TABLE provider_recovery_budget_baselines;
+         DELETE FROM schema_migrations WHERE version > 125;",
+    )?;
+    Ok(())
+}
+
+/// Remove canonical work ownership and ACP model request schema before the caller
+/// rewinds a fully migrated fixture's ledger to a version older than v125.
 #[cfg(test)]
 pub(crate) fn rewind_canonical_work_schema_for_test(connection: &Connection) -> Result<()> {
+    rewind_acp_model_requests_schema_for_test(connection)?;
     connection.execute_batch(
         "ALTER TABLE work_items DROP COLUMN work_publication_revision;
          ALTER TABLE work_items DROP COLUMN identity_incarnation;

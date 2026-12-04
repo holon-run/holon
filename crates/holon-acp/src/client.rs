@@ -17,6 +17,7 @@ use crate::protocol::{
 
 /// How long a cancelled turn may take to settle in-flight peer updates.
 pub const DEFAULT_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_MODEL_SELECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cached handshake result.
 #[derive(Clone, Debug, Default)]
@@ -227,25 +228,32 @@ impl AcpClient {
     }
 
     /// Confirm a requested model from the session advertisement, or select it
-    /// explicitly before sending the first prompt.
+    /// explicitly before sending a prompt. A legacy acknowledgement is not an echo.
     pub async fn select_session_model(
         &self,
-        session: &SessionInfo,
+        session: &mut SessionInfo,
         requested: &str,
-    ) -> Result<String, AcpError> {
+    ) -> Result<SessionModelSelection, AcpError> {
         if session.current_model_id() == Some(requested) {
-            return Ok(requested.to_owned());
+            return Ok(SessionModelSelection::Confirmed);
         }
         self.require_handshake().await?;
-        let session_id = &session.session_id;
-        if let Some(config_id) = session.model_config_id() {
+        let session_id = session.session_id.clone();
+        let config_id = session.model_config_id().map(str::to_owned);
+        let timeout = Some(
+            self.request_timeout
+                .unwrap_or(DEFAULT_MODEL_SELECTION_TIMEOUT),
+        );
+        // A timeout or missing echo is not evidence that the peer kept the old selection.
+        session.forget_current_model();
+        if let Some(config_id) = config_id {
             let result = self
                 .connection
                 .request_with_timeout(
                     "session/set_config_option",
                     serde_json::json!({"sessionId": session_id, "configId": config_id, "value": requested}),
-                    Some(session_id),
-                    self.request_timeout,
+                    Some(&session_id),
+                    timeout,
                 )
                 .await?;
             let current = result
@@ -253,10 +261,29 @@ impl AcpClient {
                 .and_then(serde_json::Value::as_array)
                 .and_then(|options| {
                     options.iter().find(|option| {
-                        option.get("id").and_then(serde_json::Value::as_str) == Some(config_id)
+                        option.get("id").and_then(serde_json::Value::as_str)
+                            == Some(config_id.as_str())
                     })
                 })
                 .and_then(|option| option.get("currentValue")?.as_str());
+            if let Some(options) = result
+                .get("configOptions")
+                .and_then(serde_json::Value::as_array)
+            {
+                let mut options = options.clone();
+                for option in &mut options {
+                    if let Some(fields) = option.as_object_mut() {
+                        if fields.get("id").and_then(serde_json::Value::as_str)
+                            == Some(config_id.as_str())
+                        {
+                            fields
+                                .entry("category")
+                                .or_insert_with(|| serde_json::Value::String("model".into()));
+                        }
+                    }
+                }
+                session.apply_config_options(options);
+            }
             return confirm_model(requested, current);
         }
 
@@ -267,13 +294,14 @@ impl AcpClient {
             .request_with_timeout(
                 "session/set_model",
                 serde_json::json!({"sessionId": session_id, "modelId": requested}),
-                Some(session_id),
-                self.request_timeout,
+                Some(&session_id),
+                timeout,
             )
             .await?;
         if result.is_null() || result.as_object().is_some_and(|object| object.is_empty()) {
-            return Ok(requested.to_owned());
+            return Ok(SessionModelSelection::Accepted);
         }
+        session.apply_legacy_model_state(&result);
         confirm_model(
             requested,
             result
@@ -287,10 +315,19 @@ impl AcpClient {
     /// Drain replayed `session/update` notifications produced by
     /// `session/load` before the next live prompt begins.
     pub async fn drain_session_updates(&self, session_id: &str) -> usize {
+        self.take_session_updates(session_id, |_| {}).await
+    }
+
+    pub async fn take_session_updates(
+        &self,
+        session_id: &str,
+        mut observe: impl FnMut(SessionUpdate),
+    ) -> usize {
         let mut updates = self.updates.lock().await;
         let mut drained = 0;
         while let Ok(notification) = updates.try_recv() {
             if notification.session_id == session_id {
+                observe(notification.update);
                 drained += 1;
             }
         }
@@ -415,9 +452,18 @@ impl CancelHandle {
     }
 }
 
-fn confirm_model(requested: &str, current: Option<&str>) -> Result<String, AcpError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionModelSelection {
+    Confirmed,
+    Accepted,
+}
+
+fn confirm_model(
+    requested: &str,
+    current: Option<&str>,
+) -> Result<SessionModelSelection, AcpError> {
     match current {
-        Some(current) if current == requested => Ok(current.to_owned()),
+        Some(current) if current == requested => Ok(SessionModelSelection::Confirmed),
         Some(current) => Err(AcpError::protocol(format!(
             "harness still reports model `{current}` after selection"
         ))),
