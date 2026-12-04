@@ -513,6 +513,16 @@ Updates the display name of a public self-owned agent. The canonical `agent_id` 
 
 Retries incomplete post-create bootstrap steps (template files, workspace binding, initial message) without recreating the agent identity.
 
+**`POST /api/control/agents/:id/quarantine/retry`** — Retry constructor-quarantined agent
+
+Re-runs normal constructor and bootstrap validation for an agent incarnation quarantined during construction because its current provider recovery evidence could not be verified. It does not repair or bypass evidence; if validation still fails, the agent remains quarantined. Requires trusted local control or authenticated operator control, and fails with `agent_not_constructor_quarantined` unless the current incarnation is in constructor quarantine.
+
+Response:
+
+```json
+{ "status": "recovered", "agent_id": "main", "incarnation": 1 }
+```
+
 **`DELETE /api/control/agents/:id`** — Permanently delete agent
 
 Schedules asynchronous deletion of an agent and its data. Pass `?cascade_private_children=true` to delete private subagents. Supplying `expected_incarnation` in the request body selects the generation-fenced safe cleanup path shared with the `DeleteAgent` tool and may return an advisory `caller_supervision_warning`. Returns a deletion job handle.
