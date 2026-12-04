@@ -104,6 +104,7 @@ holon config set runtime.disable_provider_fallback true
 
 ## 另见
 
+- [重启后自动回来](./run-at-boot-systemd-launchd.md) — 用 systemd 或 launchd 在开机时启动运行时，并在故障后自动重启。
 - [运行无须值守的长周期任务与恢复](./run-long-lived-task.md) — 完整的无人值守工作流与中断恢复。
 - [在离线与自托管环境运行私有 Agent](./run-offline-private-agent.md) — 将模型、网络与工具锁定为纯本地。
 - [安排周期性 Agent 工作与定时器](./schedule-agent-work.md) — 定时唤醒与日历调度。

@@ -38,6 +38,8 @@ Holon 不会替你做 NAT 穿透，但你不必在路由器上开放任何入站
 
    `--access tailnet` 是另一种选择：它让手机直接通过 tailnet 访问，但不提供 HTTPS。移动客户端优先使用 HTTPS，在使用未加密 HTTP 前会要求你明确确认。
 
+   配置在宿主机层面的 Serve 路径，只要端口不变就能跨 Holon 重启继续可用；但机器重启后，运行时本身需要有人把它启动起来。systemd 与 launchd 的写法见[重启后让常驻助手自己回来](./run-at-boot-systemd-launchd.md)。
+
 4. **用扫码配对，不要手输地址。** 不要在手机上填写 `localhost`、`127.0.0.1` 或 `192.168.1.10` 这类地址：在真实手机上，`localhost` 指向手机自己，局域网 IP 离开家里 Wi-Fi 后就会失效。在 Web GUI 中打开 **Settings** -> **Device Pairing**（或使用 macOS 状态菜单的 **Pair Device**），然后扫码：
    - [iOS 客户端](./connect-ios-client.md)：在引导页点击 **Scan connection QR code** 扫描。应用会兑换一次性票据，并把会话凭据存入 Keychain。
    - [Android 客户端](./connect-android-client.md)：点击 **Scan QR Code** 扫描。应用会兑换票据，并把凭据存入 Android Keystore。

@@ -48,6 +48,10 @@ Use [Reference](../reference/) for complete command syntax and schemas.
   Bridge a local model you already chat with into an assistant that keeps working after the chat window closes: durable WorkItems, scheduled wakeups, and results you verify from any device.
   <!-- mdorigin:index kind=article -->
 
+- [Keep your always-on agent coming back after a reboot with systemd or launchd](./run-at-boot-systemd-launchd.md)
+  Supervise holon serve with a systemd user unit or a launchd LaunchAgent, keep the same HOLON_HOME and token file, and verify supervisor state, phone pairing, and open work after a real reboot.
+  <!-- mdorigin:index kind=article -->
+
 - [Run a long-lived task](./run-long-lived-task.md)
   Keep an agent working after closing your terminal, wait for dependencies, and retrieve the same task result across sessions.
   <!-- mdorigin:index kind=article -->

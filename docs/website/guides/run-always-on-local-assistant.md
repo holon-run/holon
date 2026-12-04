@@ -165,6 +165,7 @@ When it does not pass, it is almost always one of three layers:
 
 ## See also
 
+- [Keep it running after a reboot](./run-at-boot-systemd-launchd.md) — systemd and launchd units that start the runtime at boot and restart it after a failure.
 - [Run long-lived tasks](./run-long-lived-task.md) — the full unattended workflow, including recovery after interruptions.
 - [Run private agents offline](./run-offline-private-agent.md) — locking models, network, and tools to local-only.
 - [Schedule recurring agent work](./schedule-agent-work.md) — timers and calendar wakeups.

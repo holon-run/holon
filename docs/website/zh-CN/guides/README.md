@@ -46,6 +46,10 @@ order: 30
   把已经在用的本地模型从一次性对话升级为常驻助手：WorkItem 让任务状态跨会话存续，定时唤醒让工作按计划推进，并从手机或其他设备验收结果。
   <!-- mdorigin:index kind=article -->
 
+- [重启后让常驻助手自己回来：systemd / launchd](./run-at-boot-systemd-launchd.md)
+  用 systemd 用户单元或 launchd LaunchAgent 守护 holon serve，保持同一个 HOLON_HOME 与 Token 文件，并在真实重启后验证守护状态、手机配对与未收尾的工作。
+  <!-- mdorigin:index kind=article -->
+
 - [运行长生命周期任务](./run-long-lived-task.md)
   在关闭终端后让 Agent 继续工作，等待外部依赖并在新会话中找回同一任务结果。
   <!-- mdorigin:index kind=article -->

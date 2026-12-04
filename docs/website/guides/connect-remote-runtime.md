@@ -66,6 +66,12 @@ involved.
    connectivity without HTTPS. Mobile clients prefer HTTPS and ask for explicit
    confirmation before using unencrypted HTTP.
 
+   A Serve path configured at the host level keeps working across a Holon
+   restart as long as the port stays the same, but the runtime only comes back
+   after a reboot if something starts it. See [Keep your always-on agent coming
+   back after a reboot](./run-at-boot-systemd-launchd.md) for systemd and
+   launchd units.
+
 4. **Pair by QR code, not by typing an address.** Do not enter `localhost`,
    `127.0.0.1`, or a LAN IP such as `192.168.1.10` on the phone: on a physical
    phone those either point at the phone itself or stop working away from home.
