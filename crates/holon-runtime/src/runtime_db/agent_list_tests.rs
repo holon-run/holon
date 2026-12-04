@@ -15,11 +15,8 @@ use crate::types::{
 #[test]
 fn explicit_history_filters_before_limits_and_active_work_keeps_all_completing() -> Result<()> {
     use crate::types::RecordListStatus;
-    let home = tempfile::tempdir()?;
-    let db = RuntimeDb::open_and_migrate(
-        home.path().join("runtime.sqlite"),
-        home.path().join("runtime.lock"),
-    )?;
+    let fixture = crate::runtime_db::temp_fixture::TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.agent_identities().upsert(&AgentIdentityRecord::new(
         "filtered-agent",
         AgentKind::Named,
