@@ -26,8 +26,7 @@ use crate::{
 
 use holon_memory_index::projection::{
     self, agent_memory_markdown_document, command_execution_record_document_count,
-    command_execution_record_documents_slice, command_output_document, command_receipt_document,
-    episode_document, generic_tool_execution_output_document_from_record, memory_get_result,
+    command_execution_record_documents_slice, episode_document, memory_get_result,
     message_document, message_document_body_with_limit, task_document, turn_document,
     work_item_document, workspace_profile_document,
 };
@@ -1310,38 +1309,12 @@ fn command_tool_execution_document(
     let Some(record) = record else {
         return Ok(None);
     };
-    match (record.tool_name.as_str(), batch_item_index, selector) {
-        ("ExecCommand", None, ToolExecutionRefSelector::Cmd) => Ok(record
-            .input
-            .get("cmd")
-            .and_then(Value::as_str)
-            .map(|cmd| command_receipt_document(&record, None, None, cmd, command_preview))),
-        ("ExecCommandBatch", Some(index), ToolExecutionRefSelector::Cmd) => Ok(record
-            .input
-            .get("items")
-            .and_then(Value::as_array)
-            .and_then(|items| items.get(index - 1))
-            .and_then(|item| {
-                item.get("cmd").and_then(Value::as_str).map(|cmd| {
-                    command_receipt_document(&record, Some(index), Some(item), cmd, command_preview)
-                })
-            })),
-        ("ExecCommand", None, ToolExecutionRefSelector::Output(stream)) => Ok(
-            command_output_document(&record, None, stream.as_ref_selector()),
-        ),
-        (
-            "ExecCommandBatch",
-            None,
-            ToolExecutionRefSelector::Output(ToolOutputSelector::Output),
-            // Batch-level refs expose only the aggregate output; stream refs remain per-item.
-        ) => Ok(Some(generic_tool_execution_output_document_from_record(
-            &record,
-        ))),
-        ("ExecCommandBatch", Some(index), ToolExecutionRefSelector::Output(stream)) => Ok(
-            command_output_document(&record, Some(index), stream.as_ref_selector()),
-        ),
-        _ => Ok(None),
-    }
+    Ok(projection::command_tool_execution_document(
+        &record,
+        batch_item_index,
+        selector,
+        command_preview,
+    ))
 }
 
 fn generic_tool_execution_output_document(
@@ -1358,15 +1331,7 @@ fn generic_tool_execution_output_document(
     let Some(record) = tool_execution_record(storage, tool_execution_id)? else {
         return Ok(None);
     };
-    if matches!(
-        record.tool_name.as_str(),
-        "ExecCommand" | "ExecCommandBatch"
-    ) {
-        return Ok(None);
-    }
-    Ok(Some(generic_tool_execution_output_document_from_record(
-        &record,
-    )))
+    Ok(projection::generic_tool_output_document(&record))
 }
 
 fn storage_agent_id(storage: &AppStorage) -> String {

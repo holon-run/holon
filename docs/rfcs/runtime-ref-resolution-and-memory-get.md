@@ -212,6 +212,10 @@ migrated, but fallback behavior must be explicit:
 - clear tests for namespaces that promise direct resolution;
 - no write path should treat the index as canonical state.
 
+The canonical reference syntax lives in `holon-domain`. The Memory Index
+projects command receipts and tool outputs from resolved records. Runtime
+resolves sources, enforces visibility, and supplies the command preview formatter.
+
 ## Visibility and Trust
 
 Every resolver must preserve the runtime boundary of the underlying object.
