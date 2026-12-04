@@ -31078,6 +31078,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Inbox subscription binding id.",
+            "in": "path",
+            "name": "binding_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -31130,6 +31139,15 @@
             "description": "Agent id.",
             "in": "path",
             "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inbox subscription binding id.",
+            "in": "path",
+            "name": "binding_id",
             "required": true,
             "schema": {
               "type": "string"
@@ -31512,6 +31530,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "MCP installation id.",
+            "in": "path",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -31566,6 +31593,15 @@
             "description": "Agent id.",
             "in": "path",
             "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "MCP installation id.",
+            "in": "path",
+            "name": "installation_id",
             "required": true,
             "schema": {
               "type": "string"

@@ -64,6 +64,11 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "binding_id",
+        "location": "path",
+        "required": true
       }
     ],
     "request_schema": null,
@@ -1421,6 +1426,11 @@
         "name": "agent_id",
         "location": "path",
         "required": true
+      },
+      {
+        "name": "installation_id",
+        "location": "path",
+        "required": true
       }
     ],
     "request_schema": null,
@@ -2748,6 +2758,11 @@
     "parameters": [
       {
         "name": "agent_id",
+        "location": "path",
+        "required": true
+      },
+      {
+        "name": "installation_id",
         "location": "path",
         "required": true
       }

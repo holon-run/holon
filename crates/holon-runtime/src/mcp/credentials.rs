@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use holon_config::{
     credential_store_path, load_credential_store_at, render_credential_template,
-    save_credential_store_at, CredentialProfileFile, McpInstallationConfigFile,
-    McpTransportConfigFile, OAuthCredentialState,
+    save_credential_store_at, CredentialProfileFile, CredentialStoreLock,
+    McpInstallationConfigFile, McpTransportConfigFile, OAuthCredentialState,
 };
 use serde::Deserialize;
 use std::{
@@ -23,6 +23,7 @@ use uxc_mcp::{
 };
 
 const OAUTH_REFRESH_SKEW_SECONDS: i64 = 60;
+const CREDENTIAL_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Host-owned `CredentialProvider` reading and persisting refreshed credentials
 /// strictly in `$HOLON_HOME/credentials.json`.
@@ -164,6 +165,16 @@ impl HolonMcpCredentialProvider {
         Ok(true)
     }
 
+    async fn acquire_store_lock(&self) -> Result<CredentialStoreLock, CredentialError> {
+        let path = self.store_path.clone();
+        tokio::task::spawn_blocking(move || {
+            CredentialStoreLock::acquire_blocking(&path, CREDENTIAL_STORE_LOCK_TIMEOUT)
+        })
+        .await
+        .map_err(|e| CredentialError::Message(format!("credential lock task failed: {e}")))?
+        .map_err(|_| CredentialError::Message("failed to lock Holon credential store".into()))
+    }
+
     async fn persist_profile(&self, updated: CredentialProfileFile) -> Result<(), CredentialError> {
         let path = self.store_path.clone();
         let profile_id = self.profile_id.clone();
@@ -178,6 +189,18 @@ impl HolonMcpCredentialProvider {
         .map_err(|_| {
             CredentialError::Message("failed to persist refreshed Holon credential".into())
         })
+    }
+
+    /// Load the profile from `$HOLON_HOME/credentials.json` under both in-process
+    /// and cross-process locks, refreshing OAuth tokens when required.
+    async fn load_and_refresh_profile(&self) -> Result<CredentialProfileFile, CredentialError> {
+        let _guard = self.lock.lock().await;
+        let _file_lock = self.acquire_store_lock().await?;
+        let mut profile = self.load_profile().await?;
+        if self.maybe_refresh_oauth(&mut profile).await? {
+            self.persist_profile(profile.clone()).await?;
+        }
+        Ok(profile)
     }
 }
 
@@ -229,16 +252,13 @@ fn managed_from_profile(
 #[async_trait]
 impl CredentialProvider for HolonMcpCredentialProvider {
     async fn credentials(&self) -> Result<ManagedCredentials, CredentialError> {
-        let _guard = self.lock.lock().await;
-        let mut profile = self.load_profile().await?;
-        if self.maybe_refresh_oauth(&mut profile).await? {
-            self.persist_profile(profile.clone()).await?;
-        }
+        let profile = self.load_and_refresh_profile().await?;
         managed_from_profile(&profile)
     }
 
     async fn on_refresh(&self, credentials: &ManagedCredentials) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().await;
+        let _file_lock = self.acquire_store_lock().await?;
         let mut profile = self.load_profile().await?;
         if let Some(token) = credentials
             .token
@@ -282,13 +302,10 @@ pub(crate) async fn build_connect_options(
                         profile_id.clone(),
                         credential_lock,
                     )?;
-                    // Trigger OAuth refresh if needed before materializing child env.
-                    let _ = provider
-                        .credentials()
-                        .await
-                        .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                    // Trigger OAuth refresh if needed before materializing child env;
+                    // do not require HTTP auth material because stdio plugins may use `fields`-only profiles.
                     let loaded = provider
-                        .load_profile()
+                        .load_and_refresh_profile()
                         .await
                         .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
                     Some(loaded)

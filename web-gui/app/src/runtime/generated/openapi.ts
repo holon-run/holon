@@ -14280,6 +14280,8 @@ export interface operations {
             path: {
                 /** @description Agent id. */
                 agent_id: string;
+                /** @description Inbox subscription binding id. */
+                binding_id: string;
             };
             cookie?: never;
         };
@@ -14321,6 +14323,8 @@ export interface operations {
             path: {
                 /** @description Agent id. */
                 agent_id: string;
+                /** @description Inbox subscription binding id. */
+                binding_id: string;
             };
             cookie?: never;
         };
@@ -14579,6 +14583,8 @@ export interface operations {
             path: {
                 /** @description Agent id. */
                 agent_id: string;
+                /** @description MCP installation id. */
+                installation_id: string;
             };
             cookie?: never;
         };
@@ -14620,6 +14626,8 @@ export interface operations {
             path: {
                 /** @description Agent id. */
                 agent_id: string;
+                /** @description MCP installation id. */
+                installation_id: string;
             };
             cookie?: never;
         };

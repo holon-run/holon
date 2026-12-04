@@ -134,7 +134,7 @@ pub(crate) async fn add_subscription(
         .await
         .map_err(McpHostError::Storage)?;
 
-    spawn_worker_if_needed(host, ensured.binding.clone());
+    ensure_worker_running(host, ensured.binding.clone()).await;
 
     Ok(McpSubscriptionAddResult {
         binding_id: ensured.binding.spec.binding_id,
@@ -247,7 +247,7 @@ pub(crate) fn spawn_persisted_subscriptions(host: &RuntimeHost) {
                 binding.spec.status,
                 BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
             ) {
-                spawn_worker_if_needed(&host, binding);
+                ensure_worker_running(&host, binding).await;
             }
         }
     });
@@ -294,7 +294,7 @@ async fn stop_worker(host: &RuntimeHost, binding_id: &str) {
     }
 }
 
-fn spawn_worker_if_needed(host: &RuntimeHost, binding: InboxBinding) {
+async fn ensure_worker_running(host: &RuntimeHost, binding: InboxBinding) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
@@ -304,30 +304,47 @@ fn spawn_worker_if_needed(host: &RuntimeHost, binding: InboxBinding) {
     let binding_id = binding.spec.binding_id.clone();
     let owner_agent_id = binding.spec.owner_agent_id.clone();
     let generation = binding.generation;
+    let config_snapshot = binding.spec.config.clone();
 
-    let mut workers = host.inner.mcp_host.workers.lock().unwrap();
-    if let Some(existing) = workers.get(&binding_id) {
-        if existing.generation == generation && !existing.handle.is_finished() {
-            return;
+    loop {
+        let existing_to_stop = {
+            let mut workers = host.inner.mcp_host.workers.lock().unwrap();
+            if let Some(existing) = workers.get(&binding_id) {
+                if existing.generation > generation {
+                    return;
+                }
+                if existing.generation == generation
+                    && existing.config_snapshot == config_snapshot
+                    && !existing.handle.is_finished()
+                {
+                    return;
+                }
+                workers.remove(&binding_id)
+            } else {
+                let cancel = host.inner.mcp_host.shutdown_token.child_token();
+                let worker_cancel = cancel.clone();
+                let worker_host = host.clone();
+                let handle = tokio::spawn(async move {
+                    run_subscription_worker(worker_host, binding, worker_cancel).await;
+                });
+                workers.insert(
+                    binding_id,
+                    ActiveWorker {
+                        owner_agent_id,
+                        generation,
+                        config_snapshot,
+                        cancel,
+                        handle,
+                    },
+                );
+                return;
+            }
+        };
+        if let Some(existing) = existing_to_stop {
+            existing.cancel.cancel();
+            let _ = existing.handle.await;
         }
-        existing.cancel.cancel();
     }
-
-    let cancel = host.inner.mcp_host.shutdown_token.child_token();
-    let worker_cancel = cancel.clone();
-    let worker_host = host.clone();
-    let handle = tokio::spawn(async move {
-        run_subscription_worker(worker_host, binding, worker_cancel).await;
-    });
-    workers.insert(
-        binding_id,
-        ActiveWorker {
-            owner_agent_id,
-            generation,
-            cancel,
-            handle,
-        },
-    );
 }
 
 async fn run_subscription_worker(

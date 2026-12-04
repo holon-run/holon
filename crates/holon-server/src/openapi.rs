@@ -815,6 +815,12 @@ fn path_parameters(path: &str) -> Vec<Value> {
     if path.contains("{agent_id}") {
         params.push(path_param("agent_id", "Agent id."));
     }
+    if path.contains("{binding_id}") {
+        params.push(path_param("binding_id", "Inbox subscription binding id."));
+    }
+    if path.contains("{installation_id}") {
+        params.push(path_param("installation_id", "MCP installation id."));
+    }
     if path.contains("{provider}") {
         params.push(path_param(
             "provider",

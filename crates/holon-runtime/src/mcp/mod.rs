@@ -233,6 +233,7 @@ fn default_true() -> bool {
 pub(crate) struct ActiveWorker {
     pub owner_agent_id: String,
     pub generation: u64,
+    pub config_snapshot: serde_json::Value,
     pub cancel: CancellationToken,
     pub handle: JoinHandle<()>,
 }
@@ -256,23 +257,15 @@ impl Default for McpHostState {
 
 /// Load the effective `McpConfigFile` for `host`.
 ///
-/// Prefers the persisted `$HOLON_HOME/config.toml` when it contains MCP
-/// configuration so operator edits take effect without rebuilding `AppConfig`,
-/// falling back to `host.config().stored_config.mcp` (used in unit tests).
+/// Treats an existing persisted `$HOLON_HOME/config.json` as authoritative so
+/// operator revocations or installation removals take effect immediately without
+/// falling back to stale startup grants/installations in `AppConfig`. Falls back
+/// to `host.config().stored_config.mcp` only when `config.json` does not exist
+/// (for example in in-memory unit tests).
 pub(crate) fn load_effective_mcp_config(host: &RuntimeHost) -> Result<McpConfigFile, McpHostError> {
-    let home_dir = &host.config().home_dir;
-    let persisted = load_persisted_mcp_config(home_dir)?;
-    if !persisted.is_empty() {
-        Ok(persisted)
-    } else {
-        Ok(host.config().stored_config.mcp.clone())
-    }
-}
-
-fn load_persisted_mcp_config(home_dir: &Path) -> Result<McpConfigFile, McpHostError> {
-    let path = persisted_config_path(home_dir);
+    let path = persisted_config_path(&host.config().home_dir);
     if !path.exists() {
-        return Ok(McpConfigFile::default());
+        return Ok(host.config().stored_config.mcp.clone());
     }
     let cfg = load_persisted_config_at(&path).map_err(McpHostError::Storage)?;
     Ok(cfg.mcp)

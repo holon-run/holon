@@ -41,7 +41,7 @@ impl InboxStore {
             tx.commit()?;
             return Ok(old);
         }
-        if binding.spec.status != BindingStatus::Active {
+        if binding.spec.status == BindingStatus::Revoked {
             return Err(InboxError::BindingInactive(binding.spec.status));
         }
         let (_, floor) = positions(&tx, scope.owner_agent_id)?;
@@ -63,8 +63,13 @@ impl InboxStore {
             .optional()?;
         let status = if matched.is_some() {
             WaitStatus::MatchedPending
-        } else {
+        } else if matches!(
+            binding.spec.status,
+            BindingStatus::Opening | BindingStatus::Active | BindingStatus::Degraded
+        ) {
             WaitStatus::Armed
+        } else {
+            return Err(InboxError::BindingInactive(binding.spec.status));
         };
         tx.execute(
             "INSERT INTO inbox_wait_claims (wait_id,wait_generation,owner_agent_id,work_item_id,

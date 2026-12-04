@@ -131,3 +131,105 @@ fn mcp_subscription_ensure_activate_retire_and_reactivate_lifecycle() {
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].spec.binding_id, bid);
 }
+
+#[test]
+fn wait_arm_matches_retained_entries_on_terminally_retired_binding_without_arming_empty() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).expect("open");
+    let t0 = Utc::now();
+
+    let bid =
+        mcp_subscription_binding_id("agent-1", "github-work", "github.ci.settled", r#"{"pr":1}"#);
+    let opts = McpSubscriptionOptions {
+        notify_policy: NotifyPolicy::Coalesced,
+        quiet_window_ms: 0,
+        max_hold_ms: 0,
+        config: json!({
+            "installation_id": "github-work",
+            "event_name": "github.ci.settled",
+            "arguments": { "pr": 1 },
+            "delivery_mode": "poll",
+            "retire_on_terminal": true
+        }),
+    };
+
+    let ensured = store
+        .ensure_mcp_subscription_binding("agent-1", &bid, opts, t0)
+        .expect("ensure");
+    let scope = BindingScope {
+        owner_agent_id: "agent-1",
+        binding_id: &bid,
+        generation: ensured.binding.generation,
+    };
+
+    let provenance =
+        json!({"authority_class": "integration_signal", "installation_id": "github-work"});
+    let _ = store
+        .activate_and_ingest_batch(
+            scope,
+            &[IncomingEvent {
+                external_event_id: Some("ci-1"),
+                source: "mcp:github-work",
+                event_name: "github.ci.settled",
+                subject: Some("ci-1"),
+                group_key: Some("ci-1"),
+                wake_class: WakeClass::Immediate,
+                summary: "CI checks settled",
+                provenance: &provenance,
+                occurred_at: t0 + TimeDelta::seconds(1),
+                payload: Some(IncomingPayload {
+                    content_type: "application/json",
+                    bytes: br#"{"conclusion":"success"}"#,
+                }),
+            }],
+            BatchProgress {
+                remote_checkpoint: Some("cursor-1"),
+                gap_detected: None,
+            },
+            t0 + TimeDelta::seconds(1),
+        )
+        .expect("activate and ingest");
+
+    store
+        .retire_mcp_subscription_binding(
+            scope,
+            "retired: terminal event",
+            t0 + TimeDelta::seconds(2),
+        )
+        .expect("retire");
+
+    // Retained unmatched entry still satisfies a wait after terminal retirement.
+    let matched = store
+        .arm_wait_claim(
+            ArmWait {
+                binding: scope,
+                wait_id: "wait-retired-match",
+                wait_generation: 1,
+                work_item_id: None,
+                after_position: 0,
+                subject: Some("ci-1"),
+            },
+            t0 + TimeDelta::seconds(3),
+        )
+        .expect("arm wait matches retained entry on paused binding");
+    assert_eq!(matched.admission_status, WaitStatus::MatchedPending);
+    assert_eq!(matched.matched.as_ref().map(|e| e.position), Some(1));
+
+    // When no retained entry matches, a paused binding cannot arm a new open wait.
+    let err = store
+        .arm_wait_claim(
+            ArmWait {
+                binding: scope,
+                wait_id: "wait-retired-empty",
+                wait_generation: 1,
+                work_item_id: None,
+                after_position: 1,
+                subject: None,
+            },
+            t0 + TimeDelta::seconds(4),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        InboxError::BindingInactive(BindingStatus::Paused)
+    ));
+}

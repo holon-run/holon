@@ -13,8 +13,9 @@ use axum::{
 };
 use futures_util::stream;
 use holon::config::{
-    credential_store_path, save_credential_store_at, CredentialKind, CredentialProfileFile,
-    CredentialStoreFile, McpAgentGrantConfigFile, McpConfigFile, McpEventGrantConfigFile,
+    credential_store_path, persisted_config_path, save_credential_store_at,
+    save_persisted_config_at, CredentialKind, CredentialProfileFile, CredentialStoreFile,
+    HolonConfigFile, McpAgentGrantConfigFile, McpConfigFile, McpEventGrantConfigFile,
     McpInstallationConfigFile, McpTransportConfigFile, OAuthCredentialState,
 };
 use reqwest::Client;
@@ -994,5 +995,360 @@ for line in sys.stdin:
 
     host.shutdown().await?;
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stdio_mcp_supports_fields_only_credential_profile() -> Result<()> {
+    let stdio_script = r#"
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "py-fields-mcp", "version": "1.0.0" }
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": False,
+                "content": [{ "type": "text", "text": "ok" }],
+                "structuredContent": {
+                    "app_id": os.environ.get("APP_ID", ""),
+                    "app_secret": os.environ.get("APP_SECRET", "")
+                }
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+
+    let mut mcp_cfg = McpConfigFile::default();
+    mcp_cfg.installations.insert(
+        "py-fields".into(),
+        McpInstallationConfigFile {
+            enabled: true,
+            transport: McpTransportConfigFile::Stdio {
+                program: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), stdio_script.into()],
+            },
+            credential_profile: Some("fields-only".into()),
+            env: BTreeMap::from([
+                ("APP_ID".into(), "{{app_id}}".into()),
+                ("APP_SECRET".into(), "{{app_secret}}".into()),
+            ]),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+        },
+    );
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "py-fields".into(),
+        events: vec![],
+        tools: vec!["check_fields".into()],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.mcp = mcp_cfg;
+
+    let cred_path = credential_store_path(&config.home_dir);
+    let mut store = CredentialStoreFile::default();
+    let mut profile = CredentialProfileFile::new(CredentialKind::ApiKey, String::new());
+    profile.fields.insert("app_id".into(), "cli-app-1".into());
+    profile
+        .fields
+        .insert("app_secret".into(), "cli-sec-2".into());
+    store.profiles.insert("fields-only".into(), profile);
+    save_credential_store_at(&cred_path, &store)?;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    let client = Client::new();
+
+    let called = expect_json(
+        client
+            .post(format!(
+                "{base}/api/control/agents/default/mcp/installations/py-fields/tools/call"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({ "tool_name": "check_fields" }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(called["structured_content"]["app_id"], "cli-app-1");
+    assert_eq!(called["structured_content"]["app_secret"], "cli-sec-2");
+
+    host.shutdown().await?;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
+    let state = MockMcpState::default();
+    let (mcp_base, mcp_server) = spawn_mock_mcp(state).await?;
+
+    let mut mcp_cfg = McpConfigFile::default();
+    mcp_cfg.installations.insert(
+        "github-work".into(),
+        McpInstallationConfigFile {
+            enabled: true,
+            transport: McpTransportConfigFile::StreamableHttp {
+                url: format!("{mcp_base}/mcp"),
+            },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+        },
+    );
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "github-work".into(),
+        events: vec![],
+        tools: vec!["list_issues".into()],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.mcp = mcp_cfg;
+    // Simulate removing all MCP grants/installations via persisted config.json while running.
+    save_persisted_config_at(
+        &persisted_config_path(&config.home_dir),
+        &HolonConfigFile::default(),
+    )?;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    let client = Client::new();
+
+    let installations = expect_json(
+        client
+            .get(format!(
+                "{base}/api/control/agents/default/mcp/installations"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(installations["items"].as_array().unwrap().len(), 0);
+
+    let denied = client
+        .post(format!(
+            "{base}/api/control/agents/default/mcp/installations/github-work/tools/call"
+        ))
+        .bearer_auth(CONTROL_TOKEN)
+        .json(&json!({ "tool_name": "list_issues" }))
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+
+    host.shutdown().await?;
+    server.abort();
+    mcp_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn readding_active_subscription_with_updated_options_restarts_worker() -> Result<()> {
+    let state = MockMcpState::default();
+    state.poll_pages.lock().unwrap().push_back(json!({
+        "events": [{
+            "eventId": "ev-initial",
+            "name": "github.pr.checks",
+            "timestamp": "2026-12-01T00:00:00Z",
+            "data": { "kind": "opened" },
+            "_meta": {
+                "io.holon.inbox": {
+                    "subject": "holon-run/holon#1",
+                    "lifecycle": { "terminal": false }
+                }
+            }
+        }],
+        "cursor": "c1",
+        "truncated": false,
+        "hasMore": false,
+        "nextPollMs": 50
+    }));
+
+    let (mcp_base, mcp_server) = spawn_mock_mcp(state.clone()).await?;
+    let mut mcp_cfg = McpConfigFile::default();
+    mcp_cfg.installations.insert(
+        "github-work".into(),
+        McpInstallationConfigFile {
+            enabled: true,
+            transport: McpTransportConfigFile::StreamableHttp {
+                url: format!("{mcp_base}/mcp"),
+            },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(50),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+        },
+    );
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "github-work".into(),
+        events: vec![McpEventGrantConfigFile {
+            event_name: "github.pr.checks".into(),
+            allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),
+            allowed_delivery: vec!["poll".into()],
+        }],
+        tools: vec![],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.mcp = mcp_cfg;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    let client = Client::new();
+
+    // Start subscription with retire_on_terminal=false.
+    let added = expect_json(
+        client
+            .post(format!(
+                "{base}/api/control/agents/default/inbox/subscriptions"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "installation_id": "github-work",
+                "event_name": "github.pr.checks",
+                "arguments": { "repo": "holon-run/holon" },
+                "retire_on_terminal": false
+            }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let binding_id = added["binding_id"].as_str().unwrap().to_string();
+
+    // Wait for initial event so the binding is active.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = expect_json(
+            client
+                .get(format!(
+                    "{base}/api/control/agents/default/inbox/subscriptions/{binding_id}"
+                ))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        if status["subscription"]["status"] == "active" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "binding did not activate: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Re-add the active subscription with retire_on_terminal=true and confirm generation is preserved.
+    let updated = expect_json(
+        client
+            .post(format!(
+                "{base}/api/control/agents/default/inbox/subscriptions"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "installation_id": "github-work",
+                "event_name": "github.pr.checks",
+                "arguments": { "repo": "holon-run/holon" },
+                "retire_on_terminal": true
+            }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(updated["created"], false);
+    assert_eq!(updated["generation"], 1);
+
+    // Enqueue a terminal event; the restarted worker must honor retire_on_terminal=true.
+    state.poll_pages.lock().unwrap().push_back(json!({
+        "events": [{
+            "eventId": "ev-terminal",
+            "name": "github.pr.checks",
+            "timestamp": "2026-12-01T00:00:05Z",
+            "data": { "kind": "merged" },
+            "_meta": {
+                "io.holon.inbox": {
+                    "subject": "holon-run/holon#1",
+                    "lifecycle": { "terminal": true }
+                }
+            }
+        }],
+        "cursor": "c2",
+        "truncated": false,
+        "hasMore": false,
+        "nextPollMs": 50
+    }));
+
+    let retire_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = expect_json(
+            client
+                .get(format!(
+                    "{base}/api/control/agents/default/inbox/subscriptions/{binding_id}"
+                ))
+                .bearer_auth(CONTROL_TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        let sub = &status["subscription"];
+        if sub["status"] == "paused" {
+            assert_eq!(sub["retire_on_terminal"], true);
+            assert!(sub["last_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("retired"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < retire_deadline,
+            "restarted worker did not retire on terminal event: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    host.shutdown().await?;
+    server.abort();
+    mcp_server.abort();
     Ok(())
 }

@@ -1,9 +1,11 @@
 use super::*;
 
 pub use holon_provider::config::{
-    load_credential_store_at, save_credential_store_at, CredentialProfileFile, CredentialStoreFile,
-    OAuthCredentialState,
+    credential_store_lock_path, load_credential_store_at, save_credential_store_at,
+    CredentialProfileFile, CredentialStoreFile, CredentialStoreLock, OAuthCredentialState,
 };
+
+const CREDENTIAL_STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CredentialProfileStatus {
@@ -27,6 +29,7 @@ pub fn set_credential_profile_at(
     if material.trim().is_empty() {
         return Err(anyhow!("credential material must not be empty"));
     }
+    let _lock = CredentialStoreLock::acquire_blocking(path, CREDENTIAL_STORE_LOCK_TIMEOUT)?;
     let mut store = load_credential_store_at(path)?;
     store
         .profiles
@@ -41,6 +44,7 @@ pub fn set_credential_profile_at(
 
 pub fn remove_credential_profile_at(path: &Path, profile: &str) -> Result<CredentialProfileStatus> {
     let profile = normalize_credential_profile_id(profile)?;
+    let _lock = CredentialStoreLock::acquire_blocking(path, CREDENTIAL_STORE_LOCK_TIMEOUT)?;
     let mut store = load_credential_store_at(path)?;
     let removed = store.profiles.remove(&profile);
     save_credential_store_at(path, &store)?;

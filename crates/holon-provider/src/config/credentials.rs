@@ -2,8 +2,9 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -218,6 +219,135 @@ fn ensure_owner_only_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Canonical marker lock path paired with a `$HOLON_HOME/credentials.json` file.
+pub fn credential_store_lock_path(store_path: &Path) -> PathBuf {
+    store_path.with_extension("json.lock")
+}
+
+/// Inter-process advisory lock guarding read-modify-write mutations to `credentials.json`.
+///
+/// Uses an owner-only `O_CREAT | O_EXCL` marker file (`credentials.json.lock`) compatible
+/// with provider OAuth refresh locks so CLI mutations, provider refreshes, and MCP host
+/// refreshes serialize safely across processes.
+pub struct CredentialStoreLock {
+    path: PathBuf,
+}
+
+impl CredentialStoreLock {
+    /// Attempt a single non-blocking acquire at an explicit lockfile path.
+    /// Returns `Ok(None)` when another active holder owns a non-stale lock.
+    pub fn try_acquire_lock_file(lock_path: &Path) -> Result<Option<Self>> {
+        const STALE_LOCK_AFTER: Duration = Duration::from_secs(10 * 60);
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        match Self::try_open_exclusive(lock_path) {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to create credential store lock {}",
+                        lock_path.display()
+                    )
+                });
+            }
+        }
+        if Self::is_stale(lock_path, STALE_LOCK_AFTER)? {
+            match fs::remove_file(lock_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to remove stale credential store lock {}",
+                            lock_path.display()
+                        )
+                    });
+                }
+            }
+            match Self::try_open_exclusive(lock_path) {
+                Ok(lock) => return Ok(Some(lock)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to create credential store lock {}",
+                            lock_path.display()
+                        )
+                    });
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Attempt a single non-blocking acquire for `store_path`.
+    pub fn try_acquire(store_path: &Path) -> Result<Option<Self>> {
+        Self::try_acquire_lock_file(&credential_store_lock_path(store_path))
+    }
+
+    /// Block briefly up to `timeout` until the lock for `store_path` is acquired.
+    pub fn acquire_blocking(store_path: &Path, timeout: Duration) -> Result<Self> {
+        let lock_path = credential_store_lock_path(store_path);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(lock) = Self::try_acquire_lock_file(&lock_path)? {
+                return Ok(lock);
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "timed out waiting for credential store lock {}",
+                    lock_path.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn try_open_exclusive(lock_path: &Path) -> std::io::Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(lock_path).map(|_| Self {
+            path: lock_path.to_path_buf(),
+        })
+    }
+
+    fn is_stale(lock_path: &Path, stale_after: Duration) -> Result<bool> {
+        match fs::OpenOptions::new()
+            .read(true)
+            .open(lock_path)
+            .and_then(|file| file.metadata())
+        {
+            Ok(metadata) => Ok(metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .map(|elapsed| elapsed >= stale_after)
+                .unwrap_or(false)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "failed to inspect credential store lock {}",
+                    lock_path.display()
+                )
+            }),
+        }
+    }
+}
+
+impl Drop for CredentialStoreLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +400,21 @@ mod tests {
         assert_eq!(loaded_profile.resolve_field("secret"), Some("tok-1"));
         assert_eq!(loaded_profile.resolve_field("app_id"), Some("cli_123"));
         assert_eq!(loaded_profile.resolve_field("refresh_token"), Some("ref-1"));
+    }
+
+    #[test]
+    fn credential_store_lock_excludes_concurrent_holders_until_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_path = dir.path().join("credentials.json");
+        let lock = CredentialStoreLock::try_acquire(&store_path)
+            .expect("try acquire")
+            .expect("first acquire");
+        assert!(CredentialStoreLock::try_acquire(&store_path)
+            .expect("contended acquire")
+            .is_none());
+        drop(lock);
+        assert!(CredentialStoreLock::try_acquire(&store_path)
+            .expect("reacquire after drop")
+            .is_some());
     }
 }
