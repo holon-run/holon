@@ -1030,6 +1030,8 @@ impl RuntimeHandle {
                 #[cfg(test)]
                 terminal_transition_faults: StdMutex::new(std::collections::VecDeque::new()),
                 #[cfg(test)]
+                terminal_settlement_trace: StdMutex::new(None),
+                #[cfg(test)]
                 claim_transition_faults: StdMutex::new(std::collections::VecDeque::new()),
                 #[cfg(test)]
                 completion_binding_replacement: StdMutex::new(None),

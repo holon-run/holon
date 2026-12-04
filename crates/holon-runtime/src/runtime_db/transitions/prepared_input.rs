@@ -3385,16 +3385,6 @@ impl RuntimeTransitionRepository<'_> {
         );
         let measure_defer = prepared.is_task_result_defer();
         let write_context = prepared.command.write_context();
-        let queue_phases = matches!(
-            prepared.command.as_ref(),
-            InputTransitionCommand::Queue(queue)
-                if matches!(
-                    queue.command.operation,
-                    QueueOperation::Admit | QueueOperation::Claim | QueueOperation::Settle
-                )
-        )
-        .then(WriteCallbackPhases::default);
-        let phases = queue_phases.as_ref();
         let queue = match prepared.command.as_ref() {
             InputTransitionCommand::Queue(queue)
                 if matches!(
@@ -3406,6 +3396,24 @@ impl RuntimeTransitionRepository<'_> {
             }
             _ => None,
         };
+        let queue_phases = queue.map(|_| WriteCallbackPhases::default());
+        let phases = queue_phases.as_ref();
+        let completed_queue_settlement = queue.is_some_and(|queue| {
+            let command = &queue.command;
+            command.operation == QueueOperation::Settle
+                && matches!(
+                    &command.mutation,
+                    QueueMutation::Upsert(record) | QueueMutation::CompareAndSet { record, .. }
+                        if record.status == QueueEntryStatus::Processed
+                )
+                && command
+                    .turn_record
+                    .as_ref()
+                    .and_then(|turn| turn.terminal.as_ref())
+                    .is_some_and(|terminal| {
+                        terminal.kind == crate::types::TurnTerminalKind::Completed
+                    })
+        });
         let _queue_span = queue.map(|queue| {
             let message_id = match &queue.command.mutation {
                 QueueMutation::Consume(record) | QueueMutation::Upsert(record) => {
@@ -4520,6 +4528,9 @@ impl RuntimeTransitionRepository<'_> {
             // The original producer owns the bounded OCC retry policy. Do not
             // invisibly consume extra attempts inside the generic write queue.
             self.db.transaction_once_with_context(write_context, commit)
+        } else if let Some(phases) = phases.filter(|_| completed_queue_settlement) {
+            self.db
+                .transaction_for_completed_queue_settlement(write_context, phases, commit)
         } else {
             // Queue admit/claim/settle callbacks start with a history-sensitive
             // read-only preflight. Run the attempt DEFERRED so those reads hold

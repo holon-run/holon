@@ -15750,6 +15750,185 @@ async fn terminal_settlement_materialization_failure_is_fenced_and_aborted() {
 
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test]
+async fn completed_terminal_settlement_busy_retries_and_protects_other_outcomes() {
+    use TerminalSettlementReadback::{Committed, NotCommitted};
+    use TerminalSettlementStep::{Backoff, Readback, Write};
+    use TransitionFaultPoint::{
+        BeforeCommit, BeforeCommitBusy, BeforeCommitIndeterminate, BeforeCommitStateConflict,
+        TerminalCommitAckLost,
+    };
+    use TurnTerminalKind::{Aborted, Completed};
+
+    let ms = std::time::Duration::from_millis;
+    for (faults, trace, expected_terminal) in [
+        (
+            vec![BeforeCommitBusy; 3],
+            vec![
+                Write(Completed),
+                Readback(NotCommitted),
+                Backoff(ms(50)),
+                Write(Completed),
+                Readback(NotCommitted),
+                Backoff(ms(100)),
+                Write(Completed),
+                Readback(NotCommitted),
+                Write(Aborted),
+            ],
+            Some(Aborted),
+        ),
+        (
+            vec![BeforeCommitIndeterminate],
+            vec![Write(Completed), Readback(NotCommitted)],
+            None,
+        ),
+        (
+            vec![BeforeCommitStateConflict],
+            vec![Write(Completed)],
+            None,
+        ),
+        (
+            vec![BeforeCommitBusy, TerminalCommitAckLost],
+            vec![
+                Write(Completed),
+                Readback(NotCommitted),
+                Backoff(ms(50)),
+                Write(Completed),
+                Readback(Committed),
+            ],
+            Some(Completed),
+        ),
+        (
+            vec![BeforeCommit],
+            vec![Write(Completed), Readback(NotCommitted), Write(Aborted)],
+            Some(Aborted),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(StubProvider::new("unused")),
+            "default".into(),
+            context_config(),
+        )
+        .unwrap();
+        let enqueued = runtime
+            .enqueue(trusted_operator_prompt(None, "terminal settlement fixture"))
+            .await
+            .unwrap();
+        let scheduler_executor::RunLoopPoll::Message(scheduled) =
+            scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+                .poll()
+                .await
+                .unwrap()
+        else {
+            panic!("operator prompt should be claimed");
+        };
+        assert_eq!(scheduled.message.id, enqueued.id);
+        let message = start_protocol_settlement_fixture(&runtime, &scheduled).await;
+        finish_claimed_test_run(&runtime).await;
+        let terminal = terminal_transition_from_started_turn(&runtime, &message);
+        let record = QueueEntryRecord {
+            message_id: message.id.clone(),
+            agent_id: message.agent_id.clone(),
+            priority: message.priority.clone(),
+            status: QueueEntryStatus::Processed,
+            created_at: message.created_at,
+            updated_at: Utc::now(),
+        };
+        runtime
+            .inner
+            .terminal_transition_faults
+            .lock()
+            .unwrap()
+            .extend(faults.iter().copied());
+        *runtime.inner.terminal_settlement_trace.lock().unwrap() = Some(Vec::new());
+        let result = runtime
+            .commit_queue_terminal_settlement_resilient(
+                record,
+                Vec::new(),
+                &terminal,
+                None,
+                Vec::new(),
+                Vec::new(),
+                1,
+            )
+            .await;
+        assert_eq!(
+            runtime
+                .inner
+                .terminal_settlement_trace
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap(),
+            trace,
+            "fault plan: {faults:?}, result: {result:?}"
+        );
+        match expected_terminal {
+            Some(Completed) => assert_eq!(result.unwrap(), TerminalSettlementDisposition::Intended),
+            Some(Aborted) => assert_eq!(
+                result.unwrap(),
+                TerminalSettlementDisposition::AbortedFallback
+            ),
+            None => assert!(result.is_err()),
+            Some(other) => panic!("unexpected expected kind {other:?}"),
+        }
+        let queue = runtime
+            .inner
+            .runtime_db
+            .queue_entries()
+            .latest(&message.id)
+            .unwrap()
+            .unwrap();
+        let turn = runtime
+            .storage()
+            .read_turn_by_id(&terminal.terminal.turn_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            turn.terminal.as_ref().map(|terminal| terminal.kind),
+            expected_terminal
+        );
+        if expected_terminal == Some(Aborted) {
+            assert_eq!(
+                turn.terminal.unwrap().reason.as_deref(),
+                Some("terminal_settlement_failed")
+            );
+        }
+        assert_eq!(
+            queue.status,
+            match expected_terminal {
+                Some(Completed) => QueueEntryStatus::Processed,
+                Some(Aborted) => QueueEntryStatus::Aborted,
+                _ => QueueEntryStatus::Dequeued,
+            }
+        );
+        let execution = runtime
+            .inner
+            .runtime_db
+            .transitions()
+            .load_execution_protocol_state_if_initialized(&message.agent_id)
+            .unwrap()
+            .unwrap();
+        let attempt =
+            &execution.attempts[&scheduler_executor::canonical_activation_id(&message.id)];
+        assert_eq!(
+            execution
+                .outcomes
+                .values()
+                .filter(|outcome| outcome.attempt_id == attempt.attempt_id)
+                .count(),
+            usize::from(expected_terminal.is_some()),
+        );
+    }
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
 async fn successful_turn_terminal_fault_is_fenced_and_aborted_without_losing_earlier_brief() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();

@@ -97,3 +97,44 @@ fn deferred_upgrade_plain_busy_retries_on_immediate_path_and_commits() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn completed_queue_settlement_keeps_deferred_snapshot_fallback_without_replaying_plain_busy(
+) -> Result<()> {
+    let fixture = Fixture::new()?;
+    for fallback_busy in [false, true] {
+        let mut attempts = 0;
+        let result = fixture.db.transaction_for_completed_queue_settlement(
+            RuntimeDbWriteContext::sync(
+                "runtime_db.prepared_input.queue_settle",
+                "runtime_metadata",
+            ),
+            &WriteCallbackPhases::default(),
+            |_| {
+                attempts += 1;
+                let code = match attempts {
+                    1 => rusqlite::ffi::SQLITE_BUSY_SNAPSHOT,
+                    2 if fallback_busy => rusqlite::ffi::SQLITE_BUSY,
+                    2 => return Ok(()),
+                    _ => anyhow::bail!("unexpected replay of plain BUSY by the writer"),
+                };
+                Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None).into())
+            },
+        );
+        assert_eq!(attempts, 2, "only the snapshot rejection gets a fallback");
+        if fallback_busy {
+            let error = result.unwrap_err();
+            assert_eq!(
+                persistence::sqlite_extended_code(&error),
+                Some(rusqlite::ffi::SQLITE_BUSY)
+            );
+            assert_eq!(
+                persistence_certainty(&error),
+                Some(PersistenceCertainty::DefinitelyNotCommitted)
+            );
+        } else {
+            result?;
+        }
+    }
+    Ok(())
+}
