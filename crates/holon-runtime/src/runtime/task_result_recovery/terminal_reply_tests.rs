@@ -1,5 +1,6 @@
 use super::*;
-use crate::runtime::{PrepareWaitForOutcome, WaitForRegistrationOutcome, WaitForWakeKind};
+use crate::runtime::{WaitForRegistrationOutcome, WaitForWakeKind};
+use crate::runtime_db::task_result_settlement::TaskResultSettlementDisposition as Disposition;
 use crate::types::AgentMessageDeliveryState;
 
 #[derive(Default)]
@@ -165,7 +166,10 @@ async fn unbound_old_parent_reply_joins_only_its_captured_live_owner() {
     }
 }
 
-async fn dropped_reply(harness: &LifecycleHarness) -> (WorkItemRecord, TaskRecord, String) {
+pub(super) async fn dropped_reply(
+    harness: &LifecycleHarness,
+    with_audit_event: bool,
+) -> (WorkItemRecord, TaskRecord, String) {
     let runtime = harness.runtime();
     let owner = runtime
         .create_work_item(
@@ -186,10 +190,9 @@ async fn dropped_reply(harness: &LifecycleHarness) -> (WorkItemRecord, TaskRecor
         .unwrap();
     entry.status = QueueEntryStatus::Dropped;
     entry.updated_at = runtime.now();
-    runtime
-        .commit_queue_settlement(
-            entry,
-            vec![AuditEvent::legacy(
+    let events = with_audit_event
+        .then(|| {
+            AuditEvent::legacy(
                 "scheduler_authority_input_rejected",
                 serde_json::json!({
                     "message_id": reply_id,
@@ -197,9 +200,12 @@ async fn dropped_reply(harness: &LifecycleHarness) -> (WorkItemRecord, TaskRecor
                     "reason": "canonical_internal_followup_work_item_not_runnable",
                     "queue_disposition": "dropped",
                 }),
-            )],
-            true,
-        )
+            )
+        })
+        .into_iter()
+        .collect();
+    runtime
+        .commit_queue_settlement(entry, events, true)
         .await
         .unwrap();
     assert_eq!(
@@ -416,148 +422,6 @@ async fn waiting_reply_allows_other_work_to_receive_an_idle_tick() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn scanner_suspends_dropped_reply_and_late_exact_wait_still_claims_it() {
-    let mut harness = LifecycleHarness::new();
-    let (_, task, reply_id) = dropped_reply(&harness).await;
-    let message_id = task.parent_message_id.as_deref().unwrap();
-    let before = latest(harness.runtime(), message_id);
-    let due = before.next_recheck_at.unwrap();
-    harness
-        .advance((due - harness.now()).to_std().unwrap() + std::time::Duration::from_secs(1))
-        .await;
-    let runtime = harness.runtime();
-    assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
-    let suspended = latest(runtime, message_id);
-    assert_eq!(suspended.state, TaskResultSettlementState::PersistedPending);
-    assert_eq!(
-        suspended.deferred_reason.as_deref(),
-        Some("awaiting_exact_waiter")
-    );
-    assert_eq!(suspended.next_recheck_at, None);
-    assert_eq!(suspended.recovery_attempts, 0);
-    harness.restart();
-    let runtime = harness.runtime();
-    assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
-    assert_eq!(latest(runtime, message_id), suspended);
-    let outcome = wait_for_reply(runtime, None, &task).await;
-    assert!(
-        matches!(outcome, WaitForRegistrationOutcome::TaskResultRecoveryQueued { recovery_message_id, .. } if recovery_message_id != reply_id)
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn late_dropped_agent_reply_uses_new_exact_recovery_once() {
-    let provider = Arc::new(FailureProvider::default());
-    let harness = LifecycleHarness::with_provider(provider.clone());
-    let runtime = harness.runtime();
-    let (owner, task, reply_id) = dropped_reply(&harness).await;
-    let original = runtime
-        .storage()
-        .read_message_by_id(&reply_id)
-        .unwrap()
-        .unwrap();
-    let queue = runtime
-        .runtime_db()
-        .queue_entries()
-        .latest(&reply_id)
-        .unwrap();
-    let delivery = runtime
-        .runtime_db()
-        .agent_message_deliveries()
-        .latest_for_message(&reply_id)
-        .unwrap();
-    let waiter = runtime
-        .create_work_item(
-            "exact reply consumer".into(),
-            Some(WorkItemPlanStatus::Ready),
-            None,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    let outcome = runtime
-        .register_wait_for_outcome(
-            "default",
-            Some(waiter.id.clone()),
-            WaitForWakeKind::TaskResult,
-            Some(task.id.clone()),
-            "receive the original reply".into(),
-            None,
-        )
-        .await
-        .unwrap();
-    let WaitForRegistrationOutcome::TaskResultRecoveryQueued {
-        recovery_message_id,
-        wait_condition_id,
-        ..
-    } = outcome
-    else {
-        panic!("terminal reply requires a distinct recovery identity: {outcome:?}");
-    };
-    assert_ne!(recovery_message_id, reply_id);
-    let repeated = wait_for_reply(runtime, Some(&waiter.id), &task).await;
-    assert!(
-        matches!(repeated, WaitForRegistrationOutcome::TaskResultRecoveryQueued {
-        recovery_message_id: repeated_id, wait_condition_id: repeated_wait, ..
-    } if repeated_id == recovery_message_id && repeated_wait == wait_condition_id)
-    );
-    let before_other = harness.snapshot();
-    assert!(matches!(
-        wait_for_reply(runtime, Some(&owner.id), &task).await,
-        WaitForRegistrationOutcome::TaskResultClaimedByOtherWaiter { .. }
-    ));
-    harness.assert_unchanged(&before_other);
-    seed_live_waiting_work_execution(
-        runtime,
-        &runtime.latest_work_item(&waiter.id).await.unwrap().unwrap(),
-        &wait_condition_id,
-    )
-    .await;
-    let scheduled = claim_model(runtime).await;
-    assert_eq!(scheduled.message.id, recovery_message_id);
-    process(runtime, scheduled).await;
-    let result_id = task.parent_message_id.as_deref().unwrap();
-    let record = latest(runtime, result_id);
-    assert_eq!(record.state, TaskResultSettlementState::Settled);
-    assert_eq!(
-        record.disposition,
-        Some(TaskResultSettlementDisposition::ModelDelivered)
-    );
-    assert_eq!(record.work_item_id.as_deref(), Some(owner.id.as_str()));
-    assert_eq!(record.recovery_attempts, 1);
-    assert_eq!(
-        runtime.storage().read_message_by_id(&reply_id).unwrap(),
-        Some(original)
-    );
-    assert_eq!(
-        runtime
-            .runtime_db()
-            .queue_entries()
-            .latest(&reply_id)
-            .unwrap(),
-        queue
-    );
-    assert_eq!(
-        runtime
-            .runtime_db()
-            .agent_message_deliveries()
-            .latest_for_message(&reply_id)
-            .unwrap(),
-        delivery
-    );
-    let requests = provider.requests.lock().await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].matches("repeated-reply-evidence").count(), 1);
-    drop(requests);
-    let consumed = harness.snapshot();
-    assert!(matches!(
-        wait_for_reply(runtime, Some(&waiter.id), &task).await,
-        WaitForRegistrationOutcome::TaskResultAlreadyConsumed { .. }
-    ));
-    harness.assert_unchanged(&consumed);
-}
-
 async fn wait_for_reply(
     runtime: &RuntimeHandle,
     owner: Option<&str>,
@@ -577,88 +441,283 @@ async fn wait_for_reply(
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_dropped_reply_exact_wait_survives_restart_for_work_and_agent_scope() {
-    for agent_scope in [false, true] {
-        let provider = Arc::new(FailureProvider::default());
-        let mut harness = LifecycleHarness::with_provider(provider.clone());
-        let (_, task, reply_id) = dropped_reply(&harness).await;
-        let waiter = if agent_scope {
-            None
-        } else {
-            Some(
-                harness
-                    .runtime()
-                    .create_work_item(
-                        "restart exact consumer".into(),
-                        Some(WorkItemPlanStatus::Ready),
-                        None,
-                        Vec::new(),
-                    )
-                    .await
-                    .unwrap(),
-            )
-        };
-        let outcome = wait_for_reply(
-            harness.runtime(),
-            waiter.as_ref().map(|item| item.id.as_str()),
-            &task,
-        )
-        .await;
-        let WaitForRegistrationOutcome::TaskResultRecoveryQueued {
-            recovery_message_id,
-            wait_condition_id,
-            ..
-        } = outcome
-        else {
-            panic!("expected exact recovery: {outcome:?}");
-        };
-        if let Some(waiter) = &waiter {
-            seed_live_waiting_work_execution(
-                harness.runtime(),
-                &harness
-                    .runtime()
-                    .latest_work_item(&waiter.id)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                &wait_condition_id,
-            )
+async fn scanner_settles_dropped_reply_once_by_owner_state() {
+    for with_audit_event in [false, true] {
+        for expected in [
+            Disposition::InvalidOrStale,
+            Disposition::OwnerClosed,
+            Disposition::OwnerMissing,
+        ] {
+            Box::pin(assert_scanner_settles_dropped_reply(
+                expected,
+                with_audit_event,
+            ))
             .await;
         }
-        let original_queue = harness
-            .runtime()
-            .runtime_db()
-            .queue_entries()
-            .latest(&reply_id)
-            .unwrap();
-        harness.restart();
-        let scheduled = Box::pin(claim_model(harness.runtime())).await;
-        assert_eq!(scheduled.message.id, recovery_message_id);
-        process(harness.runtime(), scheduled).await;
-        let result = latest(
-            harness.runtime(),
-            task.parent_message_id.as_deref().unwrap(),
-        );
-        assert_eq!(
-            result.disposition,
-            Some(TaskResultSettlementDisposition::ModelDelivered)
-        );
-        assert_eq!(result.recovery_attempts, 1);
-        assert_eq!(
-            harness
-                .runtime()
-                .runtime_db()
-                .queue_entries()
-                .latest(&reply_id)
-                .unwrap(),
-            original_queue
-        );
-        assert_eq!(provider.requests.lock().await.len(), 1);
     }
 }
 
+async fn assert_scanner_settles_dropped_reply(expected: Disposition, with_audit_event: bool) {
+    let provider = Arc::new(FailureProvider::default());
+    let mut harness = LifecycleHarness::with_provider(provider.clone());
+    let (owner, task, reply_id) = dropped_reply(&harness, with_audit_event).await;
+    let runtime = harness.runtime();
+    let message_id = task.parent_message_id.as_deref().unwrap();
+    let record = latest(runtime, message_id);
+    assert_eq!(record.state, TaskResultSettlementState::PersistedPending);
+    assert_eq!(record.work_item_id.as_deref(), Some(owner.id.as_str()));
+    let reply = runtime
+        .storage()
+        .read_message_by_id(&reply_id)
+        .unwrap()
+        .unwrap();
+    let queue = runtime
+        .runtime_db()
+        .queue_entries()
+        .latest(&reply_id)
+        .unwrap()
+        .unwrap();
+    let delivery = runtime
+        .runtime_db()
+        .agent_message_deliveries()
+        .latest_for_message(&reply_id)
+        .unwrap()
+        .unwrap();
+    match expected {
+        Disposition::InvalidOrStale => {
+            assert_dropped_wait_unavailable(runtime, Some(&owner.id), &task).await;
+            runtime
+                .register_wait_for_outcome(
+                    "default",
+                    Some(owner.id.clone()),
+                    WaitForWakeKind::OperatorInput,
+                    None,
+                    "unrelated wait".into(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        Disposition::OwnerClosed => {
+            runtime
+                .complete_work_item(owner.id.clone(), Vec::new())
+                .await
+                .unwrap();
+        }
+        Disposition::OwnerMissing => {
+            // Model a historical reference to an owner that no longer exists.
+            runtime
+                .runtime_db()
+                .transaction(|tx| {
+                    assert_eq!(
+                        tx.execute(
+                            "DELETE FROM work_items WHERE work_item_id = ?1",
+                            [&owner.id]
+                        )?,
+                        1,
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(
+        latest(runtime, message_id).state,
+        TaskResultSettlementState::PersistedPending,
+    );
+    advance_past_due(&mut harness, &record).await;
+    let runtime = harness.runtime();
+    assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
+    let settled = latest(runtime, message_id);
+    assert_eq!(settled.state, TaskResultSettlementState::Settled);
+    assert_eq!(settled.disposition, Some(expected));
+    assert_eq!(settled.next_recheck_at, None);
+    assert_eq!(settled.recovery_attempts, record.recovery_attempts);
+    assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
+    assert_eq!(latest(runtime, message_id), settled);
+    if expected == Disposition::InvalidOrStale {
+        assert!(matches!(
+            wait_for_reply(runtime, Some(&owner.id), &task).await,
+            WaitForRegistrationOutcome::TaskResultAlreadyConsumed {
+                settlement_disposition: Disposition::InvalidOrStale,
+                ..
+            }
+        ));
+    }
+    assert!(provider.requests.lock().await.is_empty());
+    assert_eq!(
+        runtime
+            .storage()
+            .read_message_by_id(&reply_id)
+            .unwrap()
+            .unwrap(),
+        reply
+    );
+    assert_eq!(
+        runtime
+            .runtime_db()
+            .queue_entries()
+            .latest(&reply_id)
+            .unwrap()
+            .unwrap(),
+        queue
+    );
+    assert_eq!(
+        runtime
+            .runtime_db()
+            .agent_message_deliveries()
+            .latest_for_message(&reply_id)
+            .unwrap()
+            .unwrap(),
+        delivery
+    );
+    let source_ref = format!("message:{reply_id}");
+    let memory = runtime
+        .get_memory(&source_ref, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(memory.source_ref, source_ref);
+    assert!(memory.content.contains("repeated-reply-evidence"));
+}
+
+async fn advance_past_due(harness: &mut LifecycleHarness, record: &TaskResultSettlementRecord) {
+    let due = record.next_recheck_at.unwrap();
+    harness
+        .advance((due - harness.now()).to_std().unwrap() + std::time::Duration::from_secs(1))
+        .await;
+}
+
+async fn assert_dropped_wait_unavailable(
+    runtime: &RuntimeHandle,
+    owner: Option<&str>,
+    task: &TaskRecord,
+) {
+    assert!(matches!(
+        wait_for_reply(runtime, owner, task).await,
+        WaitForRegistrationOutcome::TaskResultUnavailable {
+            task_id, result_message_id, reason,
+        } if task_id == task.id
+            && Some(result_message_id.as_str()) == task.parent_message_id.as_deref()
+            && reason == "terminal_reply_source_unavailable"
+    ));
+}
+
 #[tokio::test(start_paused = true)]
-async fn terminal_reply_without_canonical_drop_evidence_is_unavailable() {
+async fn historical_dropped_reply_stays_dormant_and_late_wait_is_unavailable() {
+    let mut harness = LifecycleHarness::new();
+    let (owner, task, _) = dropped_reply(&harness, true).await;
+    let message_id = task.parent_message_id.as_deref().unwrap();
+    let mut dormant = latest(harness.runtime(), message_id);
+    dormant.next_recheck_at = None;
+    dormant.deferred_reason = Some("awaiting_exact_waiter".into());
+    dormant.deferred_at = Some(harness.now());
+    let fixture = dormant.clone();
+    let identity = dormant.result_identity.clone();
+    crate::runtime::task_result_recovery::budget_tests::owned_task_fixture_write(
+        harness.runtime(),
+        std::collections::BTreeSet::from([crate::runtime::resident_task::TaskKey::new(
+            crate::runtime::resident_task::TaskFamily::ResultSettlement,
+            &identity,
+        )]),
+        move |tx| {
+            tx.execute(
+                "UPDATE task_result_settlements
+                 SET next_recheck_at = NULL, deferred_reason = ?2, deferred_at = ?3, payload_json = ?4
+                 WHERE result_identity = ?1",
+                rusqlite::params![
+                    fixture.result_identity,
+                    fixture.deferred_reason,
+                    fixture.deferred_at.map(|at| at.to_rfc3339()),
+                    serde_json::to_string(&fixture)?,
+                ],
+            )?;
+            Ok(())
+        },
+    )
+    .await;
+    harness.restart();
+    let runtime = harness.runtime();
+    assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
+    let before = harness.snapshot();
+    assert_dropped_wait_unavailable(runtime, Some(&owner.id), &task).await;
+    assert_dropped_wait_unavailable(runtime, None, &task).await;
+    harness.assert_unchanged(&before);
+    assert_eq!(latest(runtime, message_id), dormant);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_reply_does_not_settle_while_activation_is_open() {
+    let mut harness = LifecycleHarness::new();
+    let (_, task, _) = dropped_reply(&harness, false).await;
+    let message_id = task.parent_message_id.as_deref().unwrap();
+    let record = latest(harness.runtime(), message_id);
+    advance_past_due(&mut harness, &record).await;
+    let runtime = harness.runtime();
+    let turn_id = record.source.parent_turn_id().unwrap();
+    let attempt_fixture = serde_json::json!({
+        "attempt_id": "dropped-reply-open",
+        "agent_id": "default",
+        "turn_id": turn_id,
+        "source_message_id": message_id,
+        "source": {
+            "identity": {"kind": "queue_message", "message_id": message_id},
+            "generation": 1
+        },
+        "binding": {"kind": "agent_lifecycle", "agent_id": "default"},
+        "provenance": {"origin": "system", "trust": "runtime_instruction", "priority": "next"},
+        "admitted_fences": {"source_revision": 1, "agent_control_revision": 1, "host_registry_revision": 1},
+        "state": "open",
+        "admitted_at": harness.now().to_rfc3339(),
+    });
+    let attempt: crate::domain::execution_protocol::ExecutionAttempt =
+        serde_json::from_value(attempt_fixture).unwrap();
+    use crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence;
+    use crate::runtime_db::input_evidence_writes::acknowledge_input_evidence_tx;
+    let db = runtime.inner.runtime_db.clone();
+    runtime
+        .begin_mutation()
+        .await
+        .unwrap()
+        .commit_input_evidence(crate::ids::audit_event_id(), move |scope| {
+            db.transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO execution_protocol_attempts (
+                       agent_id, attempt_id, lifecycle_state, source_identity_json,
+                       source_generation, recovery_of_attempt_id, terminal_outcome_id, payload_json
+                     ) VALUES ('default', 'dropped-reply-open', 'open', ?1, 1, NULL, NULL, ?2)",
+                    rusqlite::params![
+                        serde_json::to_string(&attempt.source.identity)?,
+                        serde_json::to_string(&attempt)?,
+                    ],
+                )?;
+                acknowledge_input_evidence_tx(
+                    tx,
+                    scope,
+                    (),
+                    &[CanonicalInputEvidence::Attempt(attempt.clone())],
+                )
+            })
+        })
+        .await
+        .unwrap();
+    let due = harness.now();
+    assert!(!runtime
+        .runtime_db()
+        .task_result_settlements()
+        .recovery_can_converge(&record, due)
+        .unwrap());
+    assert!(!runtime.converge_task_result(&record, due).await.unwrap());
+    assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
+    let pending = latest(runtime, message_id);
+    assert_eq!(pending.state, TaskResultSettlementState::PersistedPending);
+    assert_eq!(pending.disposition, None);
+    assert_eq!(pending.recovery_attempts, record.recovery_attempts);
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_reply_without_recovery_authorization_is_unavailable() {
     for status in [
         QueueEntryStatus::Dropped,
         QueueEntryStatus::Aborted,
@@ -688,228 +747,5 @@ async fn terminal_reply_without_canonical_drop_evidence_is_unavailable() {
             WaitForRegistrationOutcome::TaskResultUnavailable { .. }
         ));
         harness.assert_unchanged(&before);
-    }
-}
-
-fn damage_source(runtime: &RuntimeHandle, reply_id: &str, damage: &str) {
-    runtime
-        .runtime_db()
-        .transaction(|tx| {
-            let sql = match damage {
-                "delivery" => {
-                    "UPDATE agent_message_deliveries
-                SET payload_json = json_set(payload_json, '$.retryable', json('true'))
-                WHERE message_id = ?1"
-                }
-                "queue" => {
-                    "UPDATE queue_entries
-                SET payload_json = json_set(payload_json, '$.updated_at', '2026-10-29T00:00:00Z')
-                WHERE message_id = ?1"
-                }
-                "message" => {
-                    "UPDATE messages
-                SET payload_json = json_set(payload_json, '$.metadata', json('{}'))
-                WHERE message_id = ?1"
-                }
-                "missing_message" => "DELETE FROM messages WHERE message_id = ?1",
-                "missing_queue" => "DELETE FROM queue_entries WHERE message_id = ?1",
-                "rejection" => {
-                    "DELETE FROM audit_events
-                WHERE kind = 'scheduler_authority_input_rejected'
-                  AND json_extract(data_json, '$.data.message_id') = ?1"
-                }
-                _ => unreachable!(),
-            };
-            assert!(tx.execute(sql, [reply_id])? > 0);
-            Ok(())
-        })
-        .unwrap();
-}
-
-// Pre-wait revocation is a committed writer change, unlike the raw corruption
-// deliberately used after preparation to verify the exact writer fence.
-async fn revoke_source(runtime: &RuntimeHandle, reply_id: &str, damage: &str) {
-    if damage == "missing_queue" {
-        let db = runtime.inner.runtime_db.clone();
-        let ledger = runtime.inner.input_evidence_budget.clone();
-        let id = reply_id.to_owned();
-        runtime
-            .commit_input_evidence(crate::ids::audit_event_id(), move |scope| {
-                crate::runtime_db::current_query::remove_qualified_terminal_queue_for_fixture(
-                    &db, scope, &ledger, &id,
-                )
-            })
-            .await
-            .unwrap();
-        return;
-    }
-    if !matches!(damage, "message" | "missing_message") {
-        damage_source(runtime, reply_id, damage);
-        return;
-    }
-    if damage == "message" {
-        let mut reply = runtime
-            .storage()
-            .read_message_by_id(reply_id)
-            .unwrap()
-            .unwrap();
-        reply.metadata = Some(serde_json::json!({}));
-        // Append preparation is idempotent for an existing Message ID. Revoke
-        // the canonical body and publish its qualified projection atomically.
-        let db = runtime.inner.runtime_db.clone();
-        runtime
-            .commit_input_evidence(crate::ids::audit_event_id(), move |scope| {
-                db.transaction(|tx| {
-                    crate::runtime_db::evidence::upsert_message_tx(tx, &reply)?;
-                    let committed = crate::runtime_db::evidence::committed_message_tx(
-                        tx,
-                        &reply.agent_id,
-                        &reply.id,
-                    )?;
-                    crate::runtime_db::input_evidence_writes::acknowledge_input_evidence_tx(
-                        tx,
-                        scope,
-                        (),
-                        &[crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence::Message(
-                            committed,
-                        )],
-                    )
-                })
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            runtime
-                .storage()
-                .read_message_by_id(reply_id)
-                .unwrap()
-                .unwrap()
-                .metadata,
-            Some(serde_json::json!({})),
-            "pre-wait fixture must actually revoke the persisted delivery reference"
-        );
-        return;
-    }
-    let db = runtime.inner.runtime_db.clone();
-    let id = reply_id.to_owned();
-    runtime.commit_input_evidence(crate::ids::audit_event_id(), move |scope| {
-        db.transaction(|tx| {
-            assert!(tx.execute("DELETE FROM messages WHERE message_id = ?1", [&id])? > 0);
-            let delta = crate::runtime_db::input_evidence_snapshot::register_pruned_input_evidence_tx(
-                tx,
-                scope,
-                &[crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                    id.clone(),
-                )],
-            )?;
-            let mut commit = crate::runtime_db::input_evidence_writes::acknowledge_input_evidence_tx(
-                tx, scope, (), &[],
-            )?;
-            commit.input_delta = delta;
-            Ok(commit)
-        })
-    }).await.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn dropped_reply_missing_or_revoked_source_evidence_is_unavailable() {
-    for damage in [
-        "delivery",
-        "message",
-        "missing_message",
-        "missing_queue",
-        "rejection",
-    ] {
-        let harness = LifecycleHarness::new();
-        let (_, task, reply_id) = dropped_reply(&harness).await;
-        revoke_source(harness.runtime(), &reply_id, damage).await;
-        let before = harness.snapshot();
-        assert!(
-            matches!(
-                wait_for_reply(harness.runtime(), None, &task).await,
-                WaitForRegistrationOutcome::TaskResultUnavailable { .. }
-            ),
-            "{damage}"
-        );
-        harness.assert_unchanged(&before);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn dropped_reply_prepared_source_changes_are_atomic_conflicts() {
-    for damage in [
-        "delivery",
-        "queue",
-        "message",
-        "missing_message",
-        "missing_queue",
-        "rejection",
-    ] {
-        let harness = LifecycleHarness::new();
-        let (_, task, reply_id) = dropped_reply(&harness).await;
-        let runtime = harness.runtime();
-        let prepared = runtime
-            .prepare_wait_for_outcome(
-                "default",
-                None,
-                WaitForWakeKind::TaskResult,
-                Some(task.id),
-                "prepare exact reply".into(),
-                None,
-            )
-            .await
-            .unwrap();
-        let PrepareWaitForOutcome::Prepared(prepared) = prepared else {
-            panic!("expected prepared dropped reply");
-        };
-        damage_source(runtime, &reply_id, damage);
-        let before = harness.snapshot();
-        let error = runtime
-            .runtime_db()
-            .transitions()
-            .commit_wait_with_execution_protocol_and_task_expectation(
-                &prepared.command,
-                &prepared.execution_protocol,
-                prepared.expected_task.as_ref(),
-            )
-            .unwrap_err();
-        assert_eq!(
-            error
-                .downcast_ref::<crate::runtime_db::RuntimeStateTransitionConflict>()
-                .unwrap()
-                .domain(),
-            "task_result_obligation",
-            "{damage}"
-        );
-        harness.assert_unchanged(&before);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn dropped_reply_wait_rolls_back_each_precommit_fault() {
-    for fault in crate::runtime::tests::support::PRE_COMMIT_FAULTS {
-        let harness = LifecycleHarness::new();
-        let (_, task, _) = dropped_reply(&harness).await;
-        let before = harness.snapshot();
-        harness.arm_fault(fault);
-        let error = harness
-            .runtime()
-            .register_wait_for_outcome(
-                "default",
-                None,
-                WaitForWakeKind::TaskResult,
-                Some(task.id.clone()),
-                "fault exact reply".into(),
-                None,
-            )
-            .await
-            .unwrap_err();
-        crate::runtime::tests::support::assert_injected_transition_fault(&error);
-        harness.assert_unchanged(&before);
-        assert!(matches!(
-            wait_for_reply(harness.runtime(), None, &task).await,
-            WaitForRegistrationOutcome::TaskResultRecoveryQueued { .. }
-        ));
     }
 }

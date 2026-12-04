@@ -1048,17 +1048,8 @@ impl PreparedTaskResultMutation<'_, '_> {
                 let mut changed = false;
                 if let Some(selected) = self.selected.into_iter().next() {
                     let mut record = selected.record;
-                    if let Some(action) = recovery_convergence_tx(tx, &record, now)? {
-                        match action {
-                            RecoveryConvergence::Settle(disposition) => {
-                                settle(&mut record, disposition, now)
-                            }
-                            RecoveryConvergence::AwaitExactWaiter => {
-                                record.deferred_reason = Some("awaiting_exact_waiter".into());
-                                record.deferred_at = Some(now);
-                                record.updated_at = now;
-                            }
-                        }
+                    if let Some(disposition) = recovery_convergence_tx(tx, &record, now)? {
+                        settle(&mut record, disposition, now);
                         record.next_recheck_at = None;
                         write_ack(tx, &record, false, &mut actual)?;
                         changed = true;

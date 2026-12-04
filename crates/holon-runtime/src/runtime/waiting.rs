@@ -1038,17 +1038,12 @@ impl RuntimeHandle {
                 &self.inner.input_evidence_budget,
                 &task_read.tasks.scope,
             )?;
-        let (existing_entry, dropped_reply_source, aborted_reply_recoverable) = self
-            .with_idle_read(Some(&state), &source_material, |read| {
+        let (dropped, existing_entry, aborted_reply_recoverable) =
+            self.with_idle_read(Some(&state), &source_material, |read| {
+                if read.queue_is_dropped(&result_message_id)? {
+                    return Ok((true, None, false));
+                }
                 let queue = read.queue(&result_message_id)?;
-                let dropped = if let Some(queue) = queue
-                    .as_ref()
-                    .filter(|queue| queue.status == QueueEntryStatus::Dropped)
-                {
-                    read.dropped_reply_source(&settlement_record, queue)?
-                } else {
-                    None
-                };
                 let aborted_recoverable = is_agent_reply
                     && queue
                         .as_ref()
@@ -1060,17 +1055,18 @@ impl RuntimeHandle {
                         Ok::<_, anyhow::Error>((*queue).clone())
                     })
                     .transpose()?;
-                Ok((queue, dropped, aborted_recoverable))
+                Ok((false, queue, aborted_recoverable))
             })?;
         let source_message_id = result_message_id.clone();
         let source_queue = existing_entry.clone();
-        let unavailable = match source_queue.as_ref().map(|entry| &entry.status) {
-            Some(QueueEntryStatus::Quarantined) => true,
-            Some(QueueEntryStatus::Dropped) => dropped_reply_source.is_none(),
-            Some(QueueEntryStatus::Aborted) => !aborted_reply_recoverable,
-            None => is_agent_reply,
-            _ => false,
-        };
+        let unavailable = dropped
+            || match source_queue.as_ref().map(|entry| &entry.status) {
+                Some(QueueEntryStatus::Quarantined) => true,
+                Some(QueueEntryStatus::Dropped) => true,
+                Some(QueueEntryStatus::Aborted) => !aborted_reply_recoverable,
+                None => is_agent_reply,
+                _ => false,
+            };
         if unavailable {
             return Ok(PrepareWaitForOutcome::Immediate(
                 WaitForRegistrationOutcome::TaskResultUnavailable {
@@ -1086,7 +1082,6 @@ impl RuntimeHandle {
                 QueueEntryStatus::Dequeued
                     | QueueEntryStatus::Interjected
                     | QueueEntryStatus::Processed
-                    | QueueEntryStatus::Dropped
                     | QueueEntryStatus::Aborted
             )
         });
@@ -1428,7 +1423,6 @@ impl RuntimeHandle {
                                 canonical_recovery,
                                 source_message_id,
                                 source_queue,
-                                dropped_reply_source,
                                 wait_witness,
                             },
                         },

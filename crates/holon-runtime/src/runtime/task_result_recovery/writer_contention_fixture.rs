@@ -825,21 +825,11 @@ async fn task_result_recheck_writer_contention() -> anyhow::Result<()> {
                             .latest_for_message(&record.message_id)?
                             .context("fixture settlement missing")?;
                         match *kind {
-                            "invalid" => {
+                            "invalid" | "dropped" => {
                                 assert_eq!(actual.state, TaskResultSettlementState::Settled);
                                 assert_eq!(
                                     actual.disposition,
                                     Some(TaskResultSettlementDisposition::InvalidOrStale)
-                                );
-                            }
-                            "dropped" => {
-                                assert_eq!(
-                                    actual.state,
-                                    TaskResultSettlementState::PersistedPending
-                                );
-                                assert_eq!(
-                                    actual.deferred_reason.as_deref(),
-                                    Some("awaiting_exact_waiter")
                                 );
                                 assert_eq!(actual.next_recheck_at, None);
                             }
