@@ -451,6 +451,16 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 
 重试创建后未完成的引导步骤（模板文件、工作区绑定、初始消息），无需重新创建 Agent 身份。
 
+**`POST /api/control/agents/:id/quarantine/retry`** — 重试构造阶段被隔离的 Agent
+
+对在构造阶段因 provider recovery 证据无法验证而被隔离的 Agent incarnation，重新执行正常的构造与引导校验。该请求不修复、也不绕过证据；如果校验仍然失败，Agent 会保持隔离。调用需要可信本地控制或经过认证的 operator 控制；仅当当前 incarnation 处于构造隔离状态时才允许重试，否则返回 `agent_not_constructor_quarantined`。
+
+响应：
+
+```json
+{ "status": "recovered", "agent_id": "main", "incarnation": 1 }
+```
+
 **`DELETE /api/control/agents/:id`** — 永久删除 Agent
 
 调度异步删除 Agent 及其关联数据。传入 `?cascade_private_children=true` 可级联删除私有子 Agent。在请求体中传入 `expected_incarnation` 时，会走与 `DeleteAgent` 工具统一的代际围栏安全清理路径，并可能返回提示性的 `caller_supervision_warning`。返回删除作业句柄。
