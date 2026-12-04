@@ -9,7 +9,10 @@ a newly added test binary can never be silently skipped.
 
 Library tests are split at compile time, before libtest enumeration. The two
 library jobs each run disjoint groups, keeping private APIs and shared
-fixtures in the library. The default selector builds the complete local suite.
+fixtures in the library. Independent crates are separate packages that root
+cargo metadata cannot enumerate, so the ``crates`` shard globs their manifests
+and runs every crate's lib unit tests except the runtime's (owned by the two
+library jobs). The default selector builds the complete local suite.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -80,6 +84,7 @@ SUITES = (
     "lib",
     "lib-a",
     "lib-b",
+    "crates",
     "concurrent",
     "control",
     "cli",
@@ -91,6 +96,16 @@ RUNTIME_MANIFEST = "crates/holon-runtime/Cargo.toml"
 RUNTIME_LIB = ["cargo", "test", "--manifest-path", RUNTIME_MANIFEST, "--locked", "--lib"]
 APPLICATION_UNIT_TESTS = ["cargo", "test", "--locked", "--lib", "--bins", "--no-fail-fast"]
 LIB_SHARDS = ("lib-a", "lib-b")
+# Independent crates are standalone packages (path dependencies of the root
+# package, not workspace members), so root-level cargo metadata cannot
+# enumerate them. The crates shard owns their lib unit tests by globbing
+# manifests; holon-runtime is the only exclusion because the lib-a/lib-b
+# compile groups already run its library tests.
+CRATE_LIB_SHARD = "crates"
+LIB_TEST_EXCLUDED_CRATES = frozenset({Path(RUNTIME_MANIFEST).parent.name})
+# Feature parity with ci_rust_selection.crate_command: error-sanitization is
+# part of holon-domain's tested surface.
+CRATE_LIB_FEATURES = {"holon-domain": ("--features", "error-sanitization")}
 LIB_COMPILE_GROUPS = {"lib-a": ("a", "c", "e"), "lib-b": ("b", "d")}
 LIB_GROUPS = tuple(sorted(group for groups in LIB_COMPILE_GROUPS.values() for group in groups))
 DB_TRANSACTION_TEST_MODULES = {
@@ -192,6 +207,60 @@ THREAD_DEFAULTS = {"lib": "2"}
 SERIAL_TEST_THREADS = "1"
 
 
+def crate_lib_manifests() -> list[tuple[str, Path]]:
+    """Manifests whose lib unit tests the crates shard owns, in stable order."""
+    return [
+        (manifest.parent.name, manifest)
+        for manifest in sorted(REPO_ROOT.glob("crates/*/Cargo.toml"))
+        if manifest.parent.name not in LIB_TEST_EXCLUDED_CRATES
+    ]
+
+
+def crate_lib_command(name: str, manifest: Path, test_threads: str | None) -> list[str]:
+    threads = test_threads or THREAD_DEFAULTS["lib"]
+    return [
+        "cargo",
+        "test",
+        "--manifest-path",
+        str(manifest.relative_to(REPO_ROOT)),
+        "--locked",
+        "--lib",
+        *CRATE_LIB_FEATURES.get(name, ()),
+        "--",
+        f"--test-threads={threads}",
+    ]
+
+
+def crate_lib_commands(test_threads: str | None) -> list[list[str]]:
+    """One cargo command per independent crate, running its lib unit tests."""
+    return [
+        crate_lib_command(name, manifest, test_threads)
+        for name, manifest in crate_lib_manifests()
+    ]
+
+
+def crate_lib_coverage_problems() -> list[str]:
+    """Fail loudly if a crate's lib tests could be silently skipped."""
+    problems: list[str] = []
+    runtime_owner = Path(RUNTIME_MANIFEST).parent.name
+    if set(LIB_TEST_EXCLUDED_CRATES) != {runtime_owner}:
+        problems.append(
+            "crates shard lib-test exclusions must stay exactly "
+            f"[{runtime_owner}] (its lib tests belong to the lib-a/lib-b "
+            f"shards); got {sorted(LIB_TEST_EXCLUDED_CRATES)}"
+        )
+    for name in sorted(LIB_TEST_EXCLUDED_CRATES):
+        if not (REPO_ROOT / "crates" / name / "Cargo.toml").is_file():
+            problems.append(f"crates shard excludes non-existent crate: {name}")
+    for name, manifest in crate_lib_manifests():
+        has_lib = (manifest.parent / "src" / "lib.rs").is_file() or bool(
+            re.search(r"(?m)^\[lib\]", manifest.read_text(encoding="utf-8"))
+        )
+        if not has_lib:
+            problems.append(f"crates shard cannot run lib tests for {name}: no lib target")
+    return problems
+
+
 def cargo_test_targets() -> list[str]:
     metadata = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
@@ -215,6 +284,8 @@ def suite_members(suite: str, all_targets: list[str]) -> list[str] | None:
     if suite == "lib":
         return None
     if suite in LIB_SHARDS:
+        return None
+    if suite == CRATE_LIB_SHARD:
         return None
     if suite == "concurrent":
         return sorted(CONCURRENT_TEST_TARGETS)
@@ -248,12 +319,15 @@ def validation_problems(all_targets: list[str]) -> list[str]:
     )
     if overlap:
         problems.append(f"test targets assigned to multiple shards: {', '.join(overlap)}")
+    problems.extend(crate_lib_coverage_problems())
     return problems
 
 
 def suite_command(suite: str, all_targets: list[str], test_threads: str | None) -> list[str]:
     if suite in LIB_SHARDS:
         raise ValueError("lib CI shards must use run_lib_shard, not a full libtest build")
+    if suite == CRATE_LIB_SHARD:
+        raise ValueError("crates shard must use crate_lib_commands, not one cargo invocation")
     members = suite_members(suite, all_targets)
     if suite == "cli" and os.environ.get("CI_CLI_ONLY") == "true":
         missing = set(APP_CLI_TARGETS) - set(all_targets)
@@ -337,6 +411,24 @@ def run_lib_shard(shard: str, test_threads: str | None = None) -> None:
         raise subprocess.CalledProcessError(failures[0].returncode, failures[0].args)
 
 
+def run_crate_lib_tests(test_threads: str | None = None) -> None:
+    """Run every independent crate's lib tests; later crates still run on failure."""
+    env = lib_environment()
+    env.pop("HOLON_LIB_TEST_SHARD", None)
+    failures = []
+    for name, manifest in crate_lib_manifests():
+        command = timed_lib_command(
+            crate_lib_command(name, manifest, test_threads),
+            f"crate lib tests {name}",
+        )
+        print(f"$ {' '.join(command)}", file=sys.stderr)
+        completed = subprocess.run(command, cwd=REPO_ROOT, env=env)
+        if completed.returncode:
+            failures.append(completed)
+    if failures:
+        raise subprocess.CalledProcessError(failures[0].returncode, failures[0].args)
+
+
 def command_task_fixtures(_: argparse.Namespace) -> None:
     """Run the focused fixture regressions without weakening full shard gates."""
     group = "e"
@@ -377,6 +469,8 @@ def suite_commands(
     suite: str, all_targets: list[str], test_threads: str | None
 ) -> list[list[str]]:
     """Return every cargo command a suite runs, in order."""
+    if suite == CRATE_LIB_SHARD:
+        return crate_lib_commands(test_threads)
     command = suite_command(suite, all_targets, test_threads)
     if suite == "lib":
         return [RUNTIME_LIB + command[-2:], command]
@@ -391,6 +485,10 @@ def command_list(args: argparse.Namespace) -> None:
             print(f"error: {problem}", file=sys.stderr)
         sys.exit(1)
     members = suite_members(args.suite, all_targets)
+    if args.suite == CRATE_LIB_SHARD:
+        for name, _ in crate_lib_manifests():
+            print(name)
+        return
     if members is None:
         print("(lib and binary unit tests; no --test targets)")
         return
@@ -433,6 +531,9 @@ def command_run(args: argparse.Namespace) -> None:
     if args.suite in LIB_SHARDS:
         run_lib_shard(args.suite, args.test_threads)
         return
+    if args.suite == CRATE_LIB_SHARD:
+        run_crate_lib_tests(args.test_threads)
+        return
     commands = suite_commands(args.suite, all_targets, args.test_threads)
     for command in commands:
         printable = " ".join(command)
@@ -456,7 +557,13 @@ def command_validate(_: argparse.Namespace) -> None:
         sys.exit(1)
     for suite in SUITES:
         members = suite_members(suite, all_targets)
-        if members is None:
+        if suite == CRATE_LIB_SHARD:
+            manifests = crate_lib_manifests()
+            print(
+                f"{suite}: {len(manifests)} independent crate lib manifests "
+                f"(excluded: {', '.join(sorted(LIB_TEST_EXCLUDED_CRATES))})"
+            )
+        elif members is None:
             if suite in LIB_SHARDS:
                 print(f"{suite}: lib compile groups {LIB_COMPILE_GROUPS[suite]}")
             else:
@@ -465,6 +572,10 @@ def command_validate(_: argparse.Namespace) -> None:
             print(f"{suite}: {len(members)} test targets")
     print(f"total cargo test targets: {len(all_targets)}")
     print("coverage: explicit shards + concurrent + misc = full target set")
+    print(
+        "crate lib coverage: every crates/*/Cargo.toml except "
+        f"{', '.join(sorted(LIB_TEST_EXCLUDED_CRATES))} runs in the crates shard"
+    )
     print(
         "lib ownership: source cfg and actual per-group lists are checked by "
         "the lib jobs; use verify-lib-lists for baseline union/overlap validation"

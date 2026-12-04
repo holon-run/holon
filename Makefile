@@ -172,7 +172,7 @@ test: ## Run serial integration-test targets (concurrent-proven binaries exclude
 test-crates: ## Run independent Rust crate tests (optional CRATES='crate-a crate-b')
 	$(PYTHON) scripts/ci_rust_selection.py run-local
 
-test-shard: ## Run one CI test shard (SHARD=lib-a|lib-b|control|cli|misc); lib shards use 2 test threads
+test-shard: ## Run one CI test shard (SHARD=lib-a|lib-b|crates|control|cli|misc); lib shards use 2 test threads
 	python3 scripts/ci_test_shards.py run $(SHARD)
 
 .PHONY: test-task-fixtures
