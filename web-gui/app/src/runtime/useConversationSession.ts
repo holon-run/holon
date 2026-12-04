@@ -53,9 +53,9 @@ export interface UseConversationSessionResult {
   briefState: (briefId: string) => ConversationBriefLoadState | null;
   detailState: (turnId: string) => ConversationDetailLoadState;
   /** Body-free impact scope for one turn content deletion. */
-  previewTurnDeletion: (turnId: string) => Promise<TurnContentDeletionPreview | null>;
+  previewTurnDeletion?: (turnId: string) => Promise<TurnContentDeletionPreview | null>;
   /** Delete one turn's content; triggers a conversation re-sync. */
-  deleteTurnContent: (turnId: string, expectedRevision: number) => Promise<TurnContentDeletion | null>;
+  deleteTurnContent?: (turnId: string, expectedRevision: number) => Promise<TurnContentDeletion | null>;
 }
 
 /**
@@ -387,7 +387,9 @@ export function useConversationSession(
     briefRecord,
     briefState,
     detailState,
-    previewTurnDeletion,
-    deleteTurnContent,
+    // Shells without a deletion client (preview-only) must not surface a
+    // clickable delete entry that can only report "unavailable".
+    previewTurnDeletion: deletionClient === null ? undefined : previewTurnDeletion,
+    deleteTurnContent: deletionClient === null ? undefined : deleteTurnContent,
   };
 }

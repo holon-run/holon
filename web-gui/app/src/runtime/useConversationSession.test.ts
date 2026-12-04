@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   acquire: vi.fn(),
   release: vi.fn(),
   peek: vi.fn(),
+  deletionPreview: vi.fn(),
+  deletionDelete: vi.fn(),
   state: {
     currentUser: { authMethod: "token", userId: "alice" },
     currentUserLoaded: true,
@@ -22,6 +24,13 @@ vi.mock("./runtime-store", () => ({
   refreshBriefReadStatesInView: vi.fn(),
   retryPendingReadMarker: vi.fn(),
   useRuntimeStore: (select: (state: typeof mocks.state) => unknown) => select(mocks.state),
+}));
+vi.mock("@holon/conversation-sdk", async (original) => ({
+  ...await original<typeof import("@holon/conversation-sdk")>(),
+  ConversationClient: class MockConversationClient {
+    turnDeletionPreview = mocks.deletionPreview;
+    deleteTurnContent = mocks.deletionDelete;
+  },
 }));
 vi.mock("./conversation-scope-store", async (original) => ({
   ...await original<typeof import("./conversation-scope-store")>(),
@@ -244,5 +253,72 @@ describe("conversation session identity binding", () => {
       incarnation: undefined,
       key: resolveConversationScopeKey("local", "child", mocks.state.currentUser),
     }));
+  });
+});
+
+describe("turn content deletion wiring", () => {
+  const deletionPreview = {
+    agent_id: "child", turn_id: "turn-1", turn_index: 3, revision: 7,
+    input_count: 2, brief_count: 1, tool_execution_count: 4, transcript_count: 5,
+    already_deleted: false, content_deleted_at: null, derived_handling: [],
+  } as const;
+  const deletionResult = {
+    agent_id: "child", turn_id: "turn-1", turn_index: 3,
+    content_deleted_at: "2026-12-04T03:00:00Z",
+  } as const;
+
+  function mountReadyScope() {
+    const controllerRetry = vi.fn();
+    const controller = {
+      retry: controllerRetry,
+      historyState: () => ({ kind: "idle" }),
+      briefState: () => null,
+      detailState: () => ({ kind: "idle" }),
+      view: () => ({ reset_reason: null }),
+      browseState: () => null,
+      restoreCachedBrief: vi.fn(),
+      loadOlderHistory: vi.fn(),
+      loadNewerHistory: vi.fn(),
+      loadDetail: vi.fn(),
+      loadOlderActivities: vi.fn(),
+      loadBrief: vi.fn(),
+      locateSource: vi.fn(),
+      returnToLatest: vi.fn(),
+    };
+    mocks.peek.mockReturnValue(controller);
+    const key = resolveConversationScopeKey("local", "child", mocks.state.currentUser, 1);
+    const view = { scope: {}, turns: [], pending_inputs: [], details: [], through_seq: 1,
+      next_before_cursor: null, has_more: false, checkpoint: null, reset_reason: null } as never;
+    useConversationScopeStore.setState({ scopes: { [key]: {
+      status: { kind: "ready" }, view, displayView: view, version: 1,
+    } } });
+    return { controllerRetry };
+  }
+
+  it("hides the delete wiring in preview-only shells instead of exposing a dead entry", async () => {
+    await render("child", 1, true, false);
+    expect(current.previewTurnDeletion).toBeUndefined();
+    expect(current.deleteTurnContent).toBeUndefined();
+    expect(mocks.deletionPreview).not.toHaveBeenCalled();
+    expect(mocks.deletionDelete).not.toHaveBeenCalled();
+  });
+
+  it("delegates the deletion preview to the conversation client for the active agent", async () => {
+    mountReadyScope();
+    mocks.deletionPreview.mockResolvedValue(deletionPreview);
+    await render("child", 1, false);
+    await act(async () => { await current.previewTurnDeletion?.("turn-1"); });
+    expect(mocks.deletionPreview).toHaveBeenCalledWith("child", "turn-1");
+  });
+
+  it("deletes through the client with the expected revision and re-syncs the conversation", async () => {
+    const { controllerRetry } = mountReadyScope();
+    mocks.deletionDelete.mockResolvedValue(deletionResult);
+    await render("child", 1, false);
+    let result: unknown;
+    await act(async () => { result = await current.deleteTurnContent?.("turn-1", 7); });
+    expect(mocks.deletionDelete).toHaveBeenCalledWith("child", "turn-1", 7);
+    expect(controllerRetry).toHaveBeenCalledTimes(1);
+    expect(result).toEqual(deletionResult);
   });
 });
