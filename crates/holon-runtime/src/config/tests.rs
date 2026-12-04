@@ -702,6 +702,9 @@ fn app_config_keeps_user_home_separate_from_holon_home() {
 
 #[test]
 fn app_config_rejects_legacy_scheduler_config() {
+    // HOLON_SCHEDULER outranks the stored selector; isolate it from parallel
+    // env-writing tests so their leaked value cannot shadow "legacy" here.
+    let _env = EnvVarGuard::unset("HOLON_SCHEDULER");
     let home = tempdir().unwrap();
     std::fs::write(
         home.path().join("config.json"),
@@ -712,7 +715,8 @@ fn app_config_rejects_legacy_scheduler_config() {
     )
     .unwrap();
     let error = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap_err();
-    assert!(error.to_string().contains("v0.31.1"));
+    let msg = error.to_string();
+    assert!(msg.contains("v0.31.1"), "unexpected error: {msg}");
 }
 
 #[test]
