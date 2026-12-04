@@ -83,6 +83,9 @@ pub struct SlimAgentDto {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct SlimAgentRuntimeDto {
     pub id: String,
+    /// Last confirmed ACP harness model, separate from Holon's provider routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_current_model: Option<String>,
     pub status: AgentStatus,
     pub sleeping_until: Option<DateTime<Utc>>,
     pub current_run_id: Option<String>,
@@ -205,6 +208,10 @@ impl From<&AgentState> for SlimAgentRuntimeDto {
     fn from(agent: &AgentState) -> Self {
         Self {
             id: agent.id.clone(),
+            acp_current_model: agent
+                .acp_session_state
+                .as_ref()
+                .and_then(|session| session.current_model.clone()),
             status: agent.status.clone(),
             sleeping_until: agent.sleeping_until,
             current_run_id: agent.current_run_id.clone(),
@@ -228,6 +235,9 @@ impl From<AgentState> for SlimAgentRuntimeDto {
     fn from(agent: AgentState) -> Self {
         Self {
             id: agent.id,
+            acp_current_model: agent
+                .acp_session_state
+                .and_then(|session| session.current_model),
             status: agent.status,
             sleeping_until: agent.sleeping_until,
             current_run_id: agent.current_run_id,

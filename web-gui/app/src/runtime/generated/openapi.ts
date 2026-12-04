@@ -4272,6 +4272,8 @@ export interface components {
                  */
                 active_task_count: number;
                 agent: {
+                    /** @description Last confirmed ACP harness model, separate from Holon's provider routing. */
+                    acp_current_model?: string | null;
                     active_workspace_entry?: {
                         /** @enum {string} */
                         access_mode: "shared_read" | "exclusive_write";

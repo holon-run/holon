@@ -374,6 +374,31 @@ pub struct SessionInfo {
     pub extra: Map<String, Value>,
 }
 
+impl SessionInfo {
+    /// The harness's advertised selection, never an inference from request metadata.
+    pub fn current_model_id(&self) -> Option<&str> {
+        model_config_option(&self.extra)
+            .and_then(|option| option.get("currentValue")?.as_str())
+            .or_else(|| self.extra.get("models")?.get("currentModelId")?.as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn model_config_id(&self) -> Option<&str> {
+        model_config_option(&self.extra)?.get("id")?.as_str()
+    }
+}
+
+pub(crate) fn model_config_option(extra: &Map<String, Value>) -> Option<&Value> {
+    extra
+        .get("configOptions")?
+        .as_array()?
+        .iter()
+        .find(|option| {
+            option.get("category").and_then(Value::as_str) == Some("model")
+                && option.get("type").and_then(Value::as_str) == Some("select")
+        })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {

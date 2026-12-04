@@ -243,6 +243,13 @@ Rules for rebuild and recovery:
   calls `session/new`, and supplies bounded task-level handoff summary content
   (never the internal context envelope). A failure of that rebuild attempt
   surfaces as a structured turn error.
+- When the profile specifies a model, Holon passes it in the lifecycle request
+  using the profile's metadata mapping. Before prompting, it verifies the peer's
+  reported selection or requests a switch through its model selector (or
+  `session/set_model` for legacy peers). A rejected or unconfirmed switch fails
+  the turn rather than running it on the default model. With no model configured,
+  Holon leaves selection to the harness. `GetAgent` exposes the last confirmed
+  ACP session model separately from provider routing.
 - Idle retirement follows
   [Subagent Residency And Reclamation](./subagent-residency-and-reclamation.md):
   the retired instance keeps identity, supervision, conversation, workspace, and

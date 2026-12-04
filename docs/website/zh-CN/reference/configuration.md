@@ -803,9 +803,12 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 | `runtime.acp.profiles.<name>.sandbox` | string | profile 默认值 | 沙箱模式覆盖项：`read_only`、`workspace_write` 或 `full_access` |
 | `runtime.acp.profiles.<name>.env` | object | `{}` | 与宿主白名单环境变量一同注入托管进程的额外环境变量 |
 | `runtime.acp.profiles.<name>.role` | string | 未设置 | 通过托管进程 persona 通道下发的角色文本 |
+| `runtime.acp.profiles.<name>.model` | string | 未设置（由 Harness 选择） | 新建、加载或恢复 ACP 会话时使用的 Harness 模型 ID |
 | `runtime.acp.profiles.<name>.permission_mode` | string | `"unattended"` | `unattended` 直接按静态工作区策略裁决；`interactive` 通过 [HTTP 控制平面](/zh-CN/reference/http-control-plane.md) 处理权限审批与表单输入 |
 | `runtime.acp.profiles.<name>.disable_telemetry` | boolean | `true` | 通过传入 profile 声明的遥测开关抑制 Harness 自身的上游遥测；设为 `false` 可恢复上游遥测。未声明该开关的 profile 行为不变 |
 | `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `unattended` 为 `true`，`interactive` 为 `false` | 传入 profile 声明的权限绕过开关（`antigravity` 为 `--dangerously-skip-permissions`）。`interactive` 默认关闭，因为该开关会让 Harness 自动批准所有权限请求、绕过人工审批；显式配置始终优先，设为 `false` 可恢复静态权限门禁。每次放开权限门的 turn 都会记录一条 `acp_permission_gate_disabled` 审计事件 |
+
+模型 ID 是否有效由 Harness 决定。设置 `model` 后，Holon 会把它作为会话元数据发送；若 Harness 未确认该模型，Holon 会在发送提示前尝试显式选择。如果 Harness 拒绝或无法启用所请求的模型，本轮会失败，错误会包含请求的模型 ID 和 Harness 的错误提示，不会静默回落到默认模型。未设置时，Holon 不下发模型覆盖，由 Harness 自行选择。若已知，`GetAgent` 会在 `agent.agent.acp_current_model` 中返回最近一次建立会话时 Harness 确认的模型，与 Holon 自身的 provider 路由无关。
 
 `holon config schema` 会列出规范键。`holon config get runtime.acp`、`holon config get runtime.acp.profiles.antigravity` 和对具体叶子键的读取都返回**持久化覆盖值**，而不是生效的默认值。未设置的叶子键返回 `null`。只有叶子键可写；`set` 会整体替换 `args` 或 `env` 的 JSON 值，`unset` 会清除覆盖项。例如：
 

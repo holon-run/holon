@@ -70,8 +70,8 @@ pub const AUTH_HELP: &str =
     "reuse the host's existing `agy acp --login` state, or provide GEMINI_API_KEY; \
      never copy or scrape private harness session files";
 
-/// Normalized `_meta` keys used by the Antigravity profile.
-pub const MODEL_META_KEY: &str = "_meta.model";
+/// Keys inside the ACP `_meta` object used by the Antigravity profile.
+pub const MODEL_META_KEY: &str = "model";
 pub const THINKING_LEVEL_META_KEY: &str = "_meta.thinkingLevel";
 pub const MODE_META_KEY: &str = "_meta.mode";
 

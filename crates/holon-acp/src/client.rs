@@ -201,7 +201,7 @@ impl AcpClient {
                 self.request_timeout,
             )
             .await?;
-        parse_session_info(result)
+        parse_continued_session_info(result, params.session_id)
     }
 
     /// Load an existing session. Preflights the peer's declared capability.
@@ -223,7 +223,65 @@ impl AcpClient {
                 self.request_timeout,
             )
             .await?;
-        parse_session_info(result)
+        parse_continued_session_info(result, params.session_id)
+    }
+
+    /// Confirm a requested model from the session advertisement, or select it
+    /// explicitly before sending the first prompt.
+    pub async fn select_session_model(
+        &self,
+        session: &SessionInfo,
+        requested: &str,
+    ) -> Result<String, AcpError> {
+        if session.current_model_id() == Some(requested) {
+            return Ok(requested.to_owned());
+        }
+        self.require_handshake().await?;
+        let session_id = &session.session_id;
+        if let Some(config_id) = session.model_config_id() {
+            let result = self
+                .connection
+                .request_with_timeout(
+                    "session/set_config_option",
+                    serde_json::json!({"sessionId": session_id, "configId": config_id, "value": requested}),
+                    Some(session_id),
+                    self.request_timeout,
+                )
+                .await?;
+            let current = result
+                .get("configOptions")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|options| {
+                    options.iter().find(|option| {
+                        option.get("id").and_then(serde_json::Value::as_str) == Some(config_id)
+                    })
+                })
+                .and_then(|option| option.get("currentValue")?.as_str());
+            return confirm_model(requested, current);
+        }
+
+        // Legacy peers (including agy) acknowledge `session/set_model` with an
+        // empty result. If they do echo state, require it to agree.
+        let result = self
+            .connection
+            .request_with_timeout(
+                "session/set_model",
+                serde_json::json!({"sessionId": session_id, "modelId": requested}),
+                Some(session_id),
+                self.request_timeout,
+            )
+            .await?;
+        if result.is_null() || result.as_object().is_some_and(|object| object.is_empty()) {
+            return Ok(requested.to_owned());
+        }
+        confirm_model(
+            requested,
+            result
+                .get("models")
+                .and_then(|models| models.get("currentModelId"))
+                .or_else(|| result.get("currentModelId"))
+                .and_then(serde_json::Value::as_str),
+        )
     }
 
     /// Drain replayed `session/update` notifications produced by
@@ -357,6 +415,18 @@ impl CancelHandle {
     }
 }
 
+fn confirm_model(requested: &str, current: Option<&str>) -> Result<String, AcpError> {
+    match current {
+        Some(current) if current == requested => Ok(current.to_owned()),
+        Some(current) => Err(AcpError::protocol(format!(
+            "harness still reports model `{current}` after selection"
+        ))),
+        None => Err(AcpError::protocol(
+            "harness did not confirm the selected model",
+        )),
+    }
+}
+
 fn parse_session_info(value: serde_json::Value) -> Result<SessionInfo, AcpError> {
     let session: SessionInfo = serde_json::from_value(value)
         .map_err(|error| AcpError::protocol(format!("invalid session result: {error}")))?;
@@ -364,6 +434,27 @@ fn parse_session_info(value: serde_json::Value) -> Result<SessionInfo, AcpError>
         return Err(AcpError::protocol("session result is missing sessionId"));
     }
     Ok(session)
+}
+
+fn parse_continued_session_info(
+    value: serde_json::Value,
+    session_id: String,
+) -> Result<SessionInfo, AcpError> {
+    // Load/resume already identify the session in the request. A peer can
+    // acknowledge with null or an object containing only session options.
+    match value {
+        serde_json::Value::Null => Ok(SessionInfo {
+            session_id,
+            ..Default::default()
+        }),
+        serde_json::Value::Object(mut object) => {
+            object
+                .entry("sessionId")
+                .or_insert(serde_json::Value::String(session_id));
+            parse_session_info(serde_json::Value::Object(object))
+        }
+        value => parse_session_info(value),
+    }
 }
 
 fn parse_prompt_result(value: serde_json::Value) -> Result<PromptResult, AcpError> {

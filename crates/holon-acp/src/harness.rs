@@ -104,7 +104,7 @@ pub struct SessionOptionKeys {
 impl Default for SessionOptionKeys {
     fn default() -> Self {
         Self {
-            model: "_meta.model".to_string(),
+            model: "model".to_string(),
             thinking_level: "_meta.thinkingLevel".to_string(),
             mode: "_meta.mode".to_string(),
         }
@@ -488,7 +488,7 @@ mod tests {
             mode: Some("plan".into()),
         };
         let meta = spec.session_meta(&options);
-        assert_eq!(meta["_meta.model"], serde_json::json!("gemini-pro"));
+        assert_eq!(meta["model"], serde_json::json!("gemini-pro"));
         assert_eq!(meta["_meta.thinkingLevel"], serde_json::json!("High"));
         assert_eq!(meta["_meta.mode"], serde_json::json!("plan"));
     }

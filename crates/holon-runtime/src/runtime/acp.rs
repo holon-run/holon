@@ -1465,6 +1465,7 @@ fn stop_reason_label(stop_reason: &StopReason) -> &'static str {
 struct ResolvedProfile {
     spec: AcpHarnessSpec,
     role: Option<String>,
+    session_options: holon_acp::harness::SessionOptions,
     env: BTreeMap<String, String>,
     sandbox: SandboxMode,
     permission_mode: AcpPermissionMode,
@@ -1528,6 +1529,18 @@ fn resolve_profile(
         .role
         .clone()
         .or_else(|| overrides.and_then(|profile| profile.role.clone()));
+    let session_options = holon_acp::harness::SessionOptions {
+        model: overrides.and_then(|profile| profile.model.clone()),
+        ..Default::default()
+    };
+    ensure!(
+        session_options
+            .model
+            .as_ref()
+            .is_none_or(|model| !model.trim().is_empty()),
+        "runtime.acp.profiles.{}.model requires a non-empty harness model ID",
+        binding.profile
+    );
 
     let sandbox = match overrides.and_then(|profile| profile.sandbox.clone()) {
         Some(value) => parse_sandbox_mode(&value)?,
@@ -1569,6 +1582,7 @@ fn resolve_profile(
     Ok(ResolvedProfile {
         spec,
         role,
+        session_options,
         env,
         sandbox,
         permission_mode,
@@ -1744,6 +1758,22 @@ fn acp_client_error(harness: &str, operation: &'static str, error: AcpError) -> 
     anyhow!(error).context(operation)
 }
 
+fn acp_session_error(
+    profile: &ResolvedProfile,
+    operation: &'static str,
+    error: AcpError,
+) -> anyhow::Error {
+    let hint = error.to_string();
+    let error = acp_client_error(&profile.spec.name, operation, error);
+    match &profile.session_options.model {
+        Some(model) => error.context(format!(
+            "{operation}: ACP harness `{}` could not establish model `{model}`: {hint}",
+            profile.spec.name
+        )),
+        None => error,
+    }
+}
+
 /// Structured `auth_error` for a harness that rejected Holon as unauthenticated.
 fn acp_authentication_error(
     harness: &str,
@@ -1786,9 +1816,7 @@ fn acp_authentication_error(
 
 /// Session metadata that never enters the model prompt.
 fn session_meta(profile: &ResolvedProfile) -> Map<String, Value> {
-    profile
-        .spec
-        .session_meta(&holon_acp::harness::SessionOptions::default())
+    profile.spec.session_meta(&profile.session_options)
 }
 
 /// Whether the peer declared the negotiated system-prompt channel.
@@ -1939,6 +1967,8 @@ pub(crate) struct AcpResidentSession {
     /// them instead of trusting a launch decision the process no longer has.
     bound_disable_telemetry: bool,
     bound_dangerously_skip_permissions: bool,
+    /// Requested model at acquisition, distinct from the harness selection.
+    bound_model: Option<String>,
     pub(crate) last_used: Instant,
 }
 
@@ -2158,6 +2188,7 @@ impl super::RuntimeHandle {
         session_id: &str,
         bound_execution_root: &str,
         bound_additional_dirs: &[String],
+        current_model: Option<String>,
     ) -> Result<()> {
         let profile = profile.to_string();
         let session_id = session_id.to_string();
@@ -2175,6 +2206,7 @@ impl super::RuntimeHandle {
             state.acp_session_state = Some(Box::new(crate::types::AcpSessionState {
                 acp_profile: profile,
                 resume_session_id: session_id,
+                current_model,
                 bound_execution_root,
                 bound_additional_dirs,
                 session_grants,
@@ -2235,6 +2267,7 @@ impl super::RuntimeHandle {
                 && resident.bound_disable_telemetry == profile.disable_telemetry
                 && resident.bound_dangerously_skip_permissions
                     == profile.dangerously_skip_permissions
+                && resident.bound_model == profile.session_options.model
                 && acp_resident_is_alive(&resident).await
             {
                 #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2246,10 +2279,8 @@ impl super::RuntimeHandle {
                     prompt_role: None,
                 });
             }
-            // The connection is dead, or the execution profile no longer grants
-            // the permission posture it was opened with. Either way the handler
-            // cannot be replaced, so drop the resident and rebuild it; the
-            // persisted session id still resumes below.
+            // The peer is dead or the execution binding/options changed.
+            // Rebuild it and try to continue the persisted logical session.
             reap_process(&resident.process, resident.group.as_ref()).await;
         }
 
@@ -2335,11 +2366,7 @@ impl super::RuntimeHandle {
                             .new_session(session_new_params(execution, profile, &handshake))
                             .await
                             .map_err(|error| {
-                                acp_client_error(
-                                    &profile.spec.name,
-                                    "ACP session/new failed",
-                                    error,
-                                )
+                                acp_session_error(profile, "ACP session/new failed", error)
                             })?
                     }
                     Err(AcpError::UnsupportedByPeer { .. }) if handshake.supports_load() => {
@@ -2379,19 +2406,15 @@ impl super::RuntimeHandle {
                                     .new_session(session_new_params(execution, profile, &handshake))
                                     .await
                                     .map_err(|error| {
-                                        acp_client_error(
-                                            &profile.spec.name,
-                                            "ACP session/new failed",
-                                            error,
-                                        )
+                                        acp_session_error(profile, "ACP session/new failed", error)
                                     })?
                             }
                             Err(error) => {
                                 #[cfg(all(test, holon_lib_test_shard = "a"))]
                                 observe_session_path(self, SessionPath::LoadFailed);
                                 reap_process(&process, group.as_ref()).await;
-                                return Err(acp_client_error(
-                                    &profile.spec.name,
+                                return Err(acp_session_error(
+                                    profile,
                                     "ACP session/load failed",
                                     error,
                                 ));
@@ -2402,8 +2425,8 @@ impl super::RuntimeHandle {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
                         observe_session_path(self, SessionPath::ResumeFailed);
                         reap_process(&process, group.as_ref()).await;
-                        return Err(acp_client_error(
-                            &profile.spec.name,
+                        return Err(acp_session_error(
+                            profile,
                             "ACP session/resume failed",
                             error,
                         ));
@@ -2444,22 +2467,14 @@ impl super::RuntimeHandle {
                             .new_session(session_new_params(execution, profile, &handshake))
                             .await
                             .map_err(|error| {
-                                acp_client_error(
-                                    &profile.spec.name,
-                                    "ACP session/new failed",
-                                    error,
-                                )
+                                acp_session_error(profile, "ACP session/new failed", error)
                             })?
                     }
                     Err(error) => {
                         #[cfg(all(test, holon_lib_test_shard = "a"))]
                         observe_session_path(self, SessionPath::LoadFailed);
                         reap_process(&process, group.as_ref()).await;
-                        return Err(acp_client_error(
-                            &profile.spec.name,
-                            "ACP session/load failed",
-                            error,
-                        ));
+                        return Err(acp_session_error(profile, "ACP session/load failed", error));
                     }
                 }
             } else {
@@ -2476,9 +2491,7 @@ impl super::RuntimeHandle {
                 client
                     .new_session(session_new_params(execution, profile, &handshake))
                     .await
-                    .map_err(|error| {
-                        acp_client_error(&profile.spec.name, "ACP session/new failed", error)
-                    })?
+                    .map_err(|error| acp_session_error(profile, "ACP session/new failed", error))?
             }
         } else {
             #[cfg(all(test, holon_lib_test_shard = "a"))]
@@ -2493,17 +2506,31 @@ impl super::RuntimeHandle {
             client
                 .new_session(session_new_params(execution, profile, &handshake))
                 .await
-                .map_err(|error| {
-                    acp_client_error(&profile.spec.name, "ACP session/new failed", error)
-                })?
+                .map_err(|error| acp_session_error(profile, "ACP session/new failed", error))?
         };
 
+        let current_model = if let Some(requested) = &profile.session_options.model {
+            match client.select_session_model(&session, requested).await {
+                Ok(model) => Some(model),
+                Err(error) => {
+                    reap_process(&process, group.as_ref()).await;
+                    return Err(acp_session_error(
+                        profile,
+                        "ACP model selection failed",
+                        error,
+                    ));
+                }
+            }
+        } else {
+            session.current_model_id().map(str::to_owned)
+        };
         if let Err(error) = self
             .persist_acp_session_state(
                 &binding.profile,
                 &session.session_id,
                 &bound_execution_root,
                 &bound_additional_dirs,
+                current_model,
             )
             .await
         {
@@ -2546,6 +2573,7 @@ impl super::RuntimeHandle {
                 bound_interactive,
                 bound_disable_telemetry,
                 bound_dangerously_skip_permissions,
+                bound_model: profile.session_options.model.clone(),
                 last_used: Instant::now(),
             },
             new_session,
@@ -3140,6 +3168,7 @@ mod acp_driver_tests {
         let state = crate::types::AcpSessionState {
             acp_profile: "antigravity".into(),
             resume_session_id: "sess-1".into(),
+            current_model: Some("example-model".into()),
             bound_execution_root: "/root".into(),
             bound_additional_dirs: vec!["/srv/shared".into()],
             session_grants: Vec::new(),
@@ -3158,15 +3187,18 @@ mod acp_driver_tests {
         let decoded_legacy: crate::types::AcpSessionState =
             serde_json::from_value(legacy).expect("decode legacy");
         assert!(decoded_legacy.bound_additional_dirs.is_empty());
+        assert_eq!(decoded_legacy.current_model, None);
     }
 
     // --- Continuity: hot reuse, idle retirement, and degraded rotation. ---
 
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use holon_acp::jsonrpc::{Frame, RpcId};
+    use holon_acp::jsonrpc::Frame;
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    mod model_tests;
 
     use crate::context::ContextConfig;
     use crate::provider::StubProvider;
@@ -3182,6 +3214,44 @@ mod acp_driver_tests {
         resume_missing: bool,
         /// Error response for `session/prompt`, used to exercise ACP failure paths.
         prompt_error: Option<holon_acp::RpcError>,
+        model_behavior: TestPeerModelBehavior,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum TestPeerModelBehavior {
+        #[default]
+        Unsupported,
+        AcceptMeta,
+        Legacy,
+        Modern,
+    }
+
+    impl TestPeerModelBehavior {
+        fn session_info(self, session_id: &str, params: &Option<Value>) -> Value {
+            let mut response = json!({ "sessionId": session_id });
+            match self {
+                Self::Unsupported => {}
+                Self::AcceptMeta | Self::Legacy => {
+                    let model = if matches!(self, Self::AcceptMeta) {
+                        params
+                            .as_ref()
+                            .and_then(|params| params.pointer("/_meta/model"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("harness-default")
+                    } else {
+                        "harness-default"
+                    };
+                    response["models"] = json!({"currentModelId": model});
+                }
+                Self::Modern => {
+                    response["configOptions"] = json!([{
+                        "category": "model", "type": "select", "id": "test-model-option",
+                        "currentValue": "harness-default"
+                    }]);
+                }
+            }
+            response
+        }
     }
 
     /// Session ids are unique per mock connection so a rotated session is
@@ -3195,6 +3265,7 @@ mod acp_driver_tests {
         prompts: Vec<(String, String)>,
         new_sessions: Vec<String>,
         resumed_sessions: Vec<String>,
+        session_meta: Vec<(String, Value)>,
     }
 
     /// What the mock peer observed across every connection it served.
@@ -3228,6 +3299,10 @@ mod acp_driver_tests {
 
         fn resumed_sessions(&self) -> Vec<String> {
             self.state.lock().unwrap().resumed_sessions.clone()
+        }
+
+        fn session_meta(&self) -> Vec<(String, Value)> {
+            self.state.lock().unwrap().session_meta.clone()
         }
     }
 
@@ -3399,7 +3474,21 @@ mod acp_driver_tests {
                 continue;
             };
             {
-                log.state.lock().unwrap().methods.push(method.clone());
+                let mut state = log.state.lock().unwrap();
+                state.methods.push(method.clone());
+                if matches!(
+                    method.as_str(),
+                    "session/new" | "session/load" | "session/resume"
+                ) {
+                    state.session_meta.push((
+                        method.clone(),
+                        params
+                            .as_ref()
+                            .and_then(|value| value.get("_meta"))
+                            .cloned()
+                            .unwrap_or_default(),
+                    ));
+                }
             }
             match method.as_str() {
                 "initialize" => {
@@ -3437,7 +3526,7 @@ mod acp_driver_tests {
                         &mut write_half,
                         Frame::Response {
                             id,
-                            result: json!({ "sessionId": session_id }),
+                            result: config.model_behavior.session_info(&session_id, &params),
                         },
                     )
                     .await;
@@ -3461,7 +3550,14 @@ mod acp_driver_tests {
                     } else {
                         Frame::Response {
                             id,
-                            result: json!({ "sessionId": requested }),
+                            result: if matches!(
+                                config.model_behavior,
+                                TestPeerModelBehavior::Legacy
+                            ) {
+                                json!({})
+                            } else {
+                                config.model_behavior.session_info(&requested, &params)
+                            },
                         }
                     };
                     write_peer_frame(&mut write_half, reply).await;
@@ -3493,10 +3589,51 @@ mod acp_driver_tests {
                         &mut write_half,
                         Frame::Response {
                             id,
-                            result: json!({ "sessionId": requested }),
+                            result: if matches!(
+                                config.model_behavior,
+                                TestPeerModelBehavior::Legacy
+                            ) {
+                                Value::Null
+                            } else {
+                                config.model_behavior.session_info(&requested, &params)
+                            },
                         },
                     )
                     .await;
+                }
+                "session/set_model"
+                    if matches!(config.model_behavior, TestPeerModelBehavior::Legacy) =>
+                {
+                    assert!(!param_session_id(&params).is_empty());
+                    let model = params.as_ref().and_then(|params| params.get("modelId"));
+                    let response = match model.and_then(Value::as_str) {
+                        Some("selected-model" | "reloaded-model") => Frame::Response {
+                            id,
+                            result: json!({}),
+                        },
+                        _ => Frame::Error {
+                            id,
+                            error: holon_acp::RpcError::new(
+                                -32602,
+                                "unknown model; run agy models",
+                            ),
+                        },
+                    };
+                    write_peer_frame(&mut write_half, response).await;
+                }
+                "session/set_config_option"
+                    if matches!(config.model_behavior, TestPeerModelBehavior::Modern) =>
+                {
+                    assert!(!param_session_id(&params).is_empty());
+                    let params = params.unwrap();
+                    assert_eq!(params["configId"], "test-model-option");
+                    assert_eq!(params["value"], "selected-model");
+                    write_peer_frame(&mut write_half, Frame::Response {
+                        id,
+                        result: json!({"configOptions": [{
+                            "type": "select", "id": "test-model-option", "currentValue": "selected-model"
+                        }]}),
+                    }).await;
                 }
                 "session/prompt" => {
                     if let Some(error) = config.prompt_error.clone() {
@@ -3540,7 +3677,7 @@ mod acp_driver_tests {
                     write_peer_frame(
                         &mut write_half,
                         Frame::Error {
-                            id: RpcId::Number(0),
+                            id,
                             error: holon_acp::RpcError {
                                 code: -32601,
                                 message: format!("unsupported method {other}"),
@@ -3830,6 +3967,7 @@ mod acp_driver_tests {
                 supports_load: false,
                 resume_missing: false,
                 prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
             },
         )
         .await;
@@ -3867,6 +4005,7 @@ mod acp_driver_tests {
                 supports_load: false,
                 resume_missing: false,
                 prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
             },
         )
         .await;
@@ -3908,6 +4047,7 @@ mod acp_driver_tests {
                 supports_load: false,
                 resume_missing: false,
                 prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
             },
         )
         .await;
@@ -3947,6 +4087,7 @@ mod acp_driver_tests {
                 supports_load: false,
                 resume_missing: true,
                 prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
             },
         )
         .await;
@@ -4000,6 +4141,7 @@ mod acp_driver_tests {
                 supports_load: false,
                 resume_missing: false,
                 prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
             },
         )
         .await;
@@ -4040,6 +4182,7 @@ mod acp_driver_tests {
                 supports_load: false,
                 resume_missing: false,
                 prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
             },
         )
         .await;
@@ -4079,6 +4222,7 @@ mod acp_driver_tests {
                 supports_load: false,
                 resume_missing: false,
                 prompt_error: None,
+                model_behavior: TestPeerModelBehavior::Unsupported,
             },
             1,
         )
@@ -4403,7 +4547,7 @@ mod acp_driver_tests {
             trust_domain: "/root".into(),
         };
         runtime
-            .persist_acp_session_state("antigravity", "sess-1", "/root", &[])
+            .persist_acp_session_state("antigravity", "sess-1", "/root", &[], None)
             .await
             .expect("seed session state");
         runtime
@@ -4421,7 +4565,7 @@ mod acp_driver_tests {
 
         // Resuming the same logical session keeps its grants.
         runtime
-            .persist_acp_session_state("antigravity", "sess-1", "/root", &[])
+            .persist_acp_session_state("antigravity", "sess-1", "/root", &[], None)
             .await
             .unwrap();
         let resumed = runtime
@@ -4435,7 +4579,7 @@ mod acp_driver_tests {
 
         // A different session id starts empty and rejects stale writes.
         runtime
-            .persist_acp_session_state("antigravity", "sess-2", "/root", &[])
+            .persist_acp_session_state("antigravity", "sess-2", "/root", &[], None)
             .await
             .unwrap();
         runtime

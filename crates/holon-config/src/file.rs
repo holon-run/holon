@@ -780,6 +780,9 @@ pub struct AcpHarnessProfileConfigFile {
     /// Role text delivered through the negotiated persona channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Harness-owned model identifier for new and continued ACP sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// `unattended` (default) never waits for an operator. `interactive`
     /// surfaces permission and elicitation prompts through the control plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -801,6 +804,7 @@ impl AcpHarnessProfileConfigFile {
             && self.sandbox.is_none()
             && self.env.is_none()
             && self.role.is_none()
+            && self.model.is_none()
             && self.permission_mode.is_none()
             && self.disable_telemetry.is_none()
             && self.dangerously_skip_permissions.is_none()

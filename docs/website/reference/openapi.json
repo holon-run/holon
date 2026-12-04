@@ -3197,6 +3197,13 @@
               },
               "agent": {
                 "properties": {
+                  "acp_current_model": {
+                    "description": "Last confirmed ACP harness model, separate from Holon's provider routing.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "active_workspace_entry": {
                     "properties": {
                       "access_mode": {
