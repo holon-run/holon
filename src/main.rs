@@ -7261,7 +7261,7 @@ fn daemon_command_path(command: &DaemonCommands) -> &'static str {
         DaemonCommands::Stop => "daemon.stop",
         DaemonCommands::PrepareUpdate => "daemon.prepare-update",
         DaemonCommands::Status => "daemon.status",
-        DaemonCommands::Quarantine => "daemon.quarantine",
+        DaemonCommands::Quarantine { .. } => "daemon.quarantine",
         DaemonCommands::ValidateStartup { .. } => "daemon.validate-startup",
         DaemonCommands::Restart { .. } => "daemon.restart",
         DaemonCommands::Logs { .. } => "daemon.logs",
@@ -7304,9 +7304,22 @@ async fn run_daemon_command(
                 None => DaemonCommandPayload::Data(serde_json::to_value(&view)?),
             }
         }
-        DaemonCommands::Quarantine => DaemonCommandPayload::Data(serde_json::to_value(
-            holon::daemon::read_quarantine_report(&config),
-        )?),
+        DaemonCommands::Quarantine { retry: None } => DaemonCommandPayload::Data(
+            serde_json::to_value(holon::daemon::read_quarantine_report(&config))?,
+        ),
+        DaemonCommands::Quarantine {
+            retry: Some(agent_id),
+        } => {
+            anyhow::ensure!(
+                cli_invocation_context()?.is_none(),
+                "quarantine retry is an operator-only operation"
+            );
+            DaemonCommandPayload::Data(
+                LocalClient::new(config.clone())?
+                    .retry_constructor_quarantine(&agent_id)
+                    .await?,
+            )
+        }
         DaemonCommands::ValidateStartup { migrate } => {
             use holon::startup_validation::{ReportStatus, StartupValidationMode};
             let mode = if migrate {

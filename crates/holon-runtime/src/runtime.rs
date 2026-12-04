@@ -229,7 +229,8 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use bootstrap::ConfigSnapshot;
 pub(crate) use bootstrap::{
     append_unloaded_audit_event, AgentConstructorQuarantine, AgentLocalMissingStart,
-    AgentStartupQuarantine, ViewImageCandidateFailureStatus, VIEW_IMAGE_PROTOCOL_FAILURE_THRESHOLD,
+    AgentRecoveryConstructorQuarantine, AgentStartupQuarantine, ViewImageCandidateFailureStatus,
+    VIEW_IMAGE_PROTOCOL_FAILURE_THRESHOLD,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;

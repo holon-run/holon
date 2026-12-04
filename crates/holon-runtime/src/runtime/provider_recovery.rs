@@ -14,6 +14,13 @@ use crate::{
     },
 };
 
+pub(crate) fn is_recoverable_terminal(kind: TurnTerminalKind) -> bool {
+    matches!(
+        kind,
+        TurnTerminalKind::DeferredToFallback | TurnTerminalKind::ProviderFailedNeedsRecovery
+    )
+}
+
 /// Typed, provenance-checked raw source IDs; callers resolve records coherently.
 pub(crate) fn continuity_sources(
     message: &MessageEnvelope,
@@ -27,10 +34,7 @@ pub(crate) fn continuity_sources(
         .ok_or_else(|| anyhow!("provider recovery directive missing"))?;
     if directive.source_turn_id.is_empty()
         || directive.source_message_id.is_empty()
-        || !matches!(
-            directive.source_terminal_kind,
-            TurnTerminalKind::DeferredToFallback | TurnTerminalKind::ProviderFailedNeedsRecovery
-        )
+        || !is_recoverable_terminal(directive.source_terminal_kind)
         || message.source_refs.get("source_turn_id") != Some(&directive.source_turn_id)
         || message.source_refs.get("source_message_id") != Some(&directive.source_message_id)
         || message.causation_id.as_deref() != Some(directive.source_message_id.as_str())
@@ -42,6 +46,24 @@ pub(crate) fn continuity_sources(
         directive.source_message_id,
         directive.source_terminal_kind,
     )))
+}
+
+pub(crate) fn successor_budget_root(message: &MessageEnvelope) -> Result<String> {
+    let selection = super::turn::TurnModelSelection::from_message(message)?;
+    selection
+        .recovery
+        .as_ref()
+        .and_then(super::turn::ProviderRecoveryDirective::budget_root)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("provider recovery successor missing budget root"))
+}
+
+pub(crate) fn explicit_successor_budget_root(message: &MessageEnvelope) -> Result<Option<String>> {
+    let selection = super::turn::TurnModelSelection::from_message(message)?;
+    Ok(selection
+        .recovery
+        .map(|directive| directive.root_message_id)
+        .filter(|root| !root.is_empty()))
 }
 
 /// Recheck an earlier authority rejection against the newly captured owner
@@ -352,11 +374,7 @@ fn resolve_with_source_relation<'a>(
             .ok_or_else(|| anyhow!("provider recovery directive missing"))?;
         if state.agent_id() != message.agent_id
             || cursor.agent_id != message.agent_id
-            || !matches!(
-                directive.source_terminal_kind,
-                TurnTerminalKind::DeferredToFallback
-                    | TurnTerminalKind::ProviderFailedNeedsRecovery
-            )
+            || !is_recoverable_terminal(directive.source_terminal_kind)
             || cursor.source_refs.get("source_turn_id") != Some(&directive.source_turn_id)
             || cursor.source_refs.get("source_message_id") != Some(&directive.source_message_id)
             || cursor.causation_id.as_deref() != Some(directive.source_message_id.as_str())
@@ -375,12 +393,21 @@ fn resolve_with_source_relation<'a>(
                 .as_ref()
                 .and_then(|trigger| trigger.message_id.as_deref())
                 != Some(source_message.id.as_str())
-            || source_turn.terminal.as_ref().map(|terminal| terminal.kind)
-                != Some(directive.source_terminal_kind)
         {
             bail!("provider recovery source turn mismatch");
         }
-        let ingress_turn = match read_source_ingress(&source_message, &source_turn)? {
+        let ingress = read_source_ingress(&source_message, &source_turn)?;
+        let expected = directive.source_terminal_kind;
+        let actual = source_turn.terminal.as_ref().map(|terminal| terminal.kind);
+        if actual != Some(expected) && matches!(ingress, SourceIngressTurn::LegacyHint) {
+            bail!("provider recovery source turn mismatch");
+        }
+        if !actual.is_some_and(is_recoverable_terminal) {
+            bail!(
+                "provider recovery source terminal does not permit recovery: expected={expected:?}, actual={actual:?}"
+            );
+        }
+        let ingress_turn = match ingress {
             SourceIngressTurn::LegacyHint => source_message.turn_id.as_deref(),
             SourceIngressTurn::AssignedTurn => Some(source_turn.turn_id.as_str()),
             SourceIngressTurn::AssignedReplaySource => source_turn

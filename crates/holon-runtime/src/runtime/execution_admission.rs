@@ -156,6 +156,11 @@ impl super::RuntimeHandle {
     pub fn instance_incarnation(&self) -> u64 {
         self.inner.identity_incarnation
     }
+
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub(crate) fn close_execution_admission(&self) {
         self.close_mutation_admission();
         self.inner.execution_admission.force_close();

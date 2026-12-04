@@ -992,6 +992,12 @@ impl LocalClient {
         .await
     }
 
+    pub async fn retry_constructor_quarantine(&self, agent_id: &str) -> Result<Value> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        self.post_control_json(&format!("/control/agents/{agent_id}/quarantine/retry"), &())
+            .await
+    }
+
     pub async fn create_agent(&self, agent_id: &str) -> Result<Value> {
         self.create_agent_with_template(agent_id, None).await
     }

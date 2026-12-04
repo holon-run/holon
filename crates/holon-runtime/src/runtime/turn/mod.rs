@@ -129,6 +129,15 @@ pub(super) struct ProviderRecoveryDirective {
     pub(super) source_round: usize,
 }
 
+impl ProviderRecoveryDirective {
+    pub(in crate::runtime) fn budget_root(&self) -> Option<&str> {
+        [&self.root_message_id, &self.source_message_id]
+            .into_iter()
+            .find(|id| !id.is_empty())
+            .map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TurnModelSelection {
     pub(super) recovery: Option<ProviderRecoveryDirective>,

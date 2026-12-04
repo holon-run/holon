@@ -851,8 +851,23 @@ fn human_detail_lines(command: &str, data: &Value) -> Vec<String> {
             push_scalar(&mut lines, data, "message");
         }
         "daemon.quarantine" => {
-            push_scalar(&mut lines, data, "status");
-            push_scalar(&mut lines, data, "reason");
+            for key in ["status", "reason", "agent_id", "incarnation"] {
+                push_scalar(&mut lines, data, key);
+            }
+            if let Some(current) = data.pointer("/summary/current") {
+                push_scalar(&mut lines, current, "omitted_entries");
+                if let Some(entries) = current.get("entries").and_then(Value::as_array) {
+                    for entry in entries {
+                        if let (Some(agent), Some(stage), Some(reason)) = (
+                            entry.get("agent_id").and_then(Value::as_str),
+                            entry.get("stage").and_then(Value::as_str),
+                            entry.get("reason").and_then(Value::as_str),
+                        ) {
+                            lines.push(format!("  {agent}: {stage} / {reason}"));
+                        }
+                    }
+                }
+            }
         }
         "daemon.logs" => {
             push_scalar(&mut lines, data, "log_path");

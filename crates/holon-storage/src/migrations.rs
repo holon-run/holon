@@ -4718,6 +4718,28 @@ CREATE INDEX IF NOT EXISTS idx_usage_attempts_model_day ON usage_attempts(model_
         name: "canonical_work_ownership",
         sql: schema::CANONICAL_WORK_OWNERSHIP_SCHEMA,
     },
+    Migration {
+        version: 126,
+        name: "provider_recovery_successors",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS provider_recovery_budget_baselines (
+  agent_id TEXT NOT NULL,
+  root_message_id TEXT NOT NULL,
+  legacy_used INTEGER NOT NULL CHECK (legacy_used BETWEEN 0 AND 64),
+  stop_reason TEXT,
+  PRIMARY KEY (agent_id, root_message_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS provider_recovery_successors (
+  agent_id TEXT NOT NULL,
+  root_message_id TEXT NOT NULL,
+  source_turn_id TEXT NOT NULL,
+  successor_message_id TEXT NOT NULL,
+  PRIMARY KEY (agent_id, root_message_id, source_turn_id),
+  UNIQUE (agent_id, source_turn_id)
+) WITHOUT ROWID;
+"#,
+    },
 ];
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {

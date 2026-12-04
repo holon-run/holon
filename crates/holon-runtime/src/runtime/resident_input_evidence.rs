@@ -425,7 +425,19 @@ pub(crate) struct RecoverySourceAbsence {
     pub source_turn_id: String,
     pub terminal_kind: crate::types::TurnTerminalKind,
     pub absent: BTreeSet<InputEvidenceKey>,
+    // A branch decision never declares its target absent globally. An
+    // independent strict path may still have to qualify that same record.
+    pub stop: Option<RecoveryBranchStop>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum RecoveryBranchStop {
+    ReferenceDepth(usize),
+    ProviderLineageDepth(usize),
+    UnprovenSource,
+    TerminalDoesNotPermitRecovery(crate::types::TurnTerminalKind),
+}
+
 impl RecoverySourceAbsence {
     fn matches(&self, record: &QualifiedInputEvidence) -> bool {
         let PreparedInputEvidence::Message(message) = &record.record else {
@@ -440,7 +452,7 @@ impl RecoverySourceAbsence {
             && self.source_message_id == source
             && self.source_turn_id == turn
             && self.terminal_kind == terminal
-            && !self.absent.is_empty()
+            && (self.stop.is_some() || !self.absent.is_empty())
             && self.absent.iter().all(|key| {
                 key == &InputEvidenceKey::new(InputEvidenceFamily::Message, &source)
                     || key == &InputEvidenceKey::new(InputEvidenceFamily::Turn, &turn)
@@ -708,6 +720,9 @@ impl CapturedInputEvidence {
                 && matches!(&record.record, PreparedInputEvidence::Message(stored) if stored == message),
             "recovery source absence differs from its qualified message version"
         );
+        if let Some(stop) = proof.stop {
+            anyhow::bail!("provider recovery branch not followed: {stop:?}");
+        }
         // Any non-absent asserted source was independently prepared and must
         // still be present; a prune/missing preparation is not invalid authority.
         for key in [
@@ -2038,33 +2053,34 @@ impl ResidentInputEvidence {
     fn references(&self, record: &QualifiedInputEvidence) -> Result<BTreeSet<InputEvidenceKey>> {
         let mut refs = replay_references(record, &self.coverage.replay_source_absences)?;
         if let PreparedInputEvidence::Message(message) = &record.record {
-            if let Some((turn, source, _)) = self
+            let observation = self
+                .coverage
+                .recovery_source_absences
+                .get(&message.id)
+                .filter(|proof| proof.matches(record));
+            if let Some((turn, source, _)) = (self
                 .coverage
                 .recovery_lineage_messages
                 .contains(&message.id)
-                .then(|| {
-                    super::provider_recovery::continuity_sources(message)
-                        .ok()
-                        .flatten()
-                })
-                .flatten()
+                && observation.is_none_or(|proof| proof.stop.is_none()))
+            .then(|| {
+                super::provider_recovery::continuity_sources(message)
+                    .ok()
+                    .flatten()
+            })
+            .flatten()
             {
-                let absent = self
-                    .coverage
-                    .recovery_source_absences
-                    .get(&message.id)
-                    .filter(|proof| proof.matches(record));
                 let source_key = InputEvidenceKey::new(InputEvidenceFamily::Message, &source);
                 let lineage_roots = BTreeSet::from([
                     source_key.clone(),
                     InputEvidenceKey::new(InputEvidenceFamily::Turn, turn),
                 ]);
                 for key in &lineage_roots {
-                    if absent.is_none_or(|proof| !proof.absent.contains(key)) {
+                    if observation.is_none_or(|proof| !proof.absent.contains(key)) {
                         refs.insert(key.clone());
                     }
                 }
-                if absent.is_none() {
+                if observation.is_none() {
                     // Every observed hop needs its complete candidate bodies,
                     // including after a request slices the prepared domain.
                     self.coverage.execution.source(&source)?;

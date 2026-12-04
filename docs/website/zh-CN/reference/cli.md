@@ -371,6 +371,10 @@ daemon，即使 daemon 已离线也能查看被隔离的 Agent 启动故障。
 holon daemon quarantine
 ```
 
+如果某个 Agent 因当前 provider recovery 证据无法验证而在构造阶段被隔离，
+operator 可运行 `holon daemon quarantine --retry AGENT`，让运行中的 daemon
+重新执行正常构造和启动校验。该命令不修复证据；如果校验仍失败，Agent 会继续处于隔离状态。
+
 `holon daemon validate-startup` 在不启动 daemon 的前提下，检查当前二进制是否
 可以基于现有运行时目录启动。默认以只读方式运行（只读打开数据库，遇到需要迁移
 时以退出码 `22` 报告 `migration_required`）；当 daemon 已停止时，传入 `--migrate`

@@ -101,7 +101,11 @@ async fn listen_first_recovery_quarantines_bootstrap_that_exceeds_per_agent_budg
     seed_observed_startup_owner(&host, stuck).await;
     let incarnation = host.active_agent_identity(stuck).unwrap().incarnation;
     let host = restart_fixture_host(host).await;
-    set_startup_recovery_agent_timeout_override(Some(std::time::Duration::from_millis(250)));
+    *host
+        .inner
+        .startup_recovery_agent_timeout_override
+        .lock()
+        .unwrap() = Some(std::time::Duration::from_millis(250));
     let tracker =
         RuntimeStartupProgressTracker::starting_at(crate::daemon::RuntimeStartupPhase::Reconciling);
     host.install_startup_progress_tracker(tracker.clone());
@@ -113,7 +117,6 @@ async fn listen_first_recovery_quarantines_bootstrap_that_exceeds_per_agent_budg
         );
     host.begin_quarantine_report(&observation).await;
     let result = host.recover_startup_observed(&observation).await;
-    set_startup_recovery_agent_timeout_override(None);
     // A per-agent budget overrun is a local isolation, never a startup abort.
     result.expect("template overrun must quarantine locally instead of aborting startup");
     assert!(host.agent_is_quarantined(stuck, incarnation).await);

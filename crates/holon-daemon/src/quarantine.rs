@@ -32,6 +32,7 @@ pub enum QuarantineStage {
 pub enum QuarantineReason {
     ProjectionChanged,
     DispatchMemoryMissingStart,
+    CurrentProviderRecoveryEvidenceUnproven,
     /// Startup recovery exceeded its per-agent bootstrap wait budget. The
     /// agent is left booting in the background instead of blocking the
     /// listen-first startup surface (#4713).

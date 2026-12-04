@@ -519,6 +519,8 @@ pub(crate) struct HostInner {
     >,
     #[cfg(test)]
     clock_recovery_dispatch_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
+    #[cfg(test)]
+    startup_recovery_agent_timeout_override: Mutex<Option<std::time::Duration>>,
     #[cfg(any(all(test, holon_lib_test_shard = "d"), feature = "http-test-support"))]
     test_constructor_outcomes: Mutex<BTreeMap<String, anyhow::Error>>,
     bootstrap_provider_active: AtomicBool,
@@ -618,6 +620,7 @@ struct AgentEntry {
     task: JoinHandle<()>,
     phase: watch::Receiver<AgentRuntimePhase>,
     generation: u64,
+    quarantine_retry_pending: bool,
     idle_observation: Option<IdleRuntimeObservation>,
 }
 
@@ -642,7 +645,13 @@ enum AgentRuntimePhase {
 
 impl AgentEntry {
     fn accepts_host_access(&self) -> bool {
-        !self.task.is_finished()
+        self.accepts_activation(RuntimeActivationReason::OperatorControl)
+    }
+
+    fn accepts_activation(&self, reason: RuntimeActivationReason) -> bool {
+        (!self.quarantine_retry_pending
+            || reason == RuntimeActivationReason::OperatorQuarantineRetry)
+            && !self.task.is_finished()
             && self.runtime.accepts_execution_admission()
             && matches!(
                 *self.phase.borrow(),
@@ -713,6 +722,7 @@ struct RuntimeRecoveryNotice {
 pub(crate) enum RuntimeActivationReason {
     SchedulerDispatch,
     OperatorControl,
+    OperatorQuarantineRetry,
     ExternalIngress,
     Wake,
     StartupRecovery,
@@ -725,6 +735,7 @@ impl RuntimeActivationReason {
         match self {
             Self::SchedulerDispatch => "scheduler_dispatch",
             Self::OperatorControl => "operator_control",
+            Self::OperatorQuarantineRetry => "operator_quarantine_retry",
             Self::ExternalIngress => "external_ingress",
             Self::Wake => "wake",
             Self::StartupRecovery => "startup_recovery",
@@ -1258,32 +1269,6 @@ const STARTUP_RECOVERY_CONCURRENCY: usize = 4;
 /// this boot window and left booting in the background (#4713).
 const STARTUP_RECOVERY_AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[cfg(test)]
-static STARTUP_RECOVERY_AGENT_TIMEOUT_OVERRIDE: std::sync::Mutex<Option<std::time::Duration>> =
-    std::sync::Mutex::new(None);
-
-/// Test-only override of the per-agent startup recovery bootstrap timeout.
-#[cfg(test)]
-pub(crate) fn set_startup_recovery_agent_timeout_override(duration: Option<std::time::Duration>) {
-    *STARTUP_RECOVERY_AGENT_TIMEOUT_OVERRIDE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = duration;
-}
-
-fn startup_recovery_agent_timeout() -> std::time::Duration {
-    #[cfg(test)]
-    {
-        (*STARTUP_RECOVERY_AGENT_TIMEOUT_OVERRIDE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()))
-        .unwrap_or(STARTUP_RECOVERY_AGENT_TIMEOUT)
-    }
-    #[cfg(not(test))]
-    {
-        STARTUP_RECOVERY_AGENT_TIMEOUT
-    }
-}
-
 /// Per-candidate outcome of obligated startup recovery (#4713).
 enum StartupCandidateOutcome {
     /// Bootstrap completed.
@@ -1488,6 +1473,8 @@ impl RuntimeHost {
                 runtime_constructor_gate: Mutex::new(None),
                 #[cfg(test)]
                 clock_recovery_dispatch_gates: Mutex::new(BTreeMap::new()),
+                #[cfg(test)]
+                startup_recovery_agent_timeout_override: Mutex::new(None),
                 #[cfg(any(all(test, holon_lib_test_shard = "d"), feature = "http-test-support"))]
                 test_constructor_outcomes: Mutex::new(BTreeMap::new()),
                 bootstrap_provider_active: AtomicBool::new(bootstrap_provider_active),
@@ -4527,12 +4514,21 @@ impl RuntimeHost {
         // quarantined locally and its runtime keeps booting in the
         // background; certified failures still isolate through
         // `await_bootstrap_isolating_local_failure`.
+        let timeout = STARTUP_RECOVERY_AGENT_TIMEOUT;
+        // A short deadline in one fixture must not affect other hosts.
+        #[cfg(test)]
+        let timeout = self
+            .inner
+            .startup_recovery_agent_timeout_override
+            .lock()
+            .unwrap()
+            .unwrap_or(timeout);
         let outcome = agent_observation
             .observe(
                 "bootstrap_wait",
                 async {
                     match tokio::time::timeout(
-                        startup_recovery_agent_timeout(),
+                        timeout,
                         self.await_bootstrap_isolating_local_failure(
                             &runtime, agent_id, incarnation,
                         ),
@@ -4545,7 +4541,7 @@ impl RuntimeHost {
                                 startup_id = %observation.startup_id,
                                 agent_id,
                                 incarnation,
-                                timeout_secs = startup_recovery_agent_timeout().as_secs(),
+                                timeout_secs = timeout.as_secs(),
                                 "startup recovery candidate bootstrap wait timed out; quarantined for this boot window"
                             );
                             Err(anyhow::Error::new(
@@ -7960,6 +7956,7 @@ impl RuntimeHost {
                     | RuntimeActivationReason::SchedulerDispatch
                     | RuntimeActivationReason::Wake
                     | RuntimeActivationReason::ExternalIngress
+                    | RuntimeActivationReason::OperatorQuarantineRetry
                     | RuntimeActivationReason::ChildSupervision => {
                         return Err(anyhow!(
                             "default agent {} has not been created yet",
@@ -7986,7 +7983,7 @@ impl RuntimeHost {
                     return Err(anyhow::Error::new(RuntimeAdmissionClosed));
                 }
                 if let Some(entry) = registry.agents.get(agent_id) {
-                    if entry.accepts_host_access() {
+                    if entry.accepts_activation(reason) {
                         if expected_incarnation.is_some_and(|expected| {
                             expected != entry.runtime.instance_incarnation()
                         }) {
@@ -8074,7 +8071,7 @@ impl RuntimeHost {
                     return Err(anyhow::Error::new(RuntimeAdmissionClosed));
                 }
                 if let Some(entry) = registry.agents.get(agent_id) {
-                    if entry.accepts_host_access() {
+                    if entry.accepts_activation(reason) {
                         if expected_incarnation.is_some_and(|expected| {
                             expected != entry.runtime.instance_incarnation()
                         }) {
@@ -8134,7 +8131,7 @@ impl RuntimeHost {
                 .into());
             }
             if let Some(entry) = registry.agents.get(agent_id) {
-                if entry.accepts_host_access() {
+                if entry.accepts_activation(reason) {
                     if expected_incarnation
                         .is_some_and(|expected| expected != entry.runtime.instance_incarnation())
                     {
@@ -8220,31 +8217,44 @@ impl RuntimeHost {
                     continue;
                 }
                 Err(error) => {
+                    let local_reason = error
+                        .downcast_ref::<crate::runtime::AgentRecoveryConstructorQuarantine>()
+                        .filter(|failure| {
+                            failure.agent_id == agent_id
+                                && failure.incarnation == identity.incarnation
+                        })
+                        .map(|_| {
+                            crate::daemon::QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
+                        });
                     #[cfg(any(
                         all(test, holon_lib_test_shard = "d"),
                         feature = "http-test-support"
                     ))]
-                    if error
-                        .downcast_ref::<crate::runtime::AgentConstructorQuarantine>()
-                        .is_some_and(|failure| {
-                            failure.agent_id == agent_id
-                                && failure.incarnation == identity.incarnation
-                        })
-                    {
+                    let local_reason = local_reason.or_else(|| {
+                        error
+                            .downcast_ref::<crate::runtime::AgentConstructorQuarantine>()
+                            .filter(|failure| {
+                                failure.agent_id == agent_id
+                                    && failure.incarnation == identity.incarnation
+                            })
+                            .map(|_| crate::daemon::QuarantineReason::ProjectionChanged)
+                    });
+                    if let Some(local_reason) = local_reason {
                         registry.next_generation = registry.next_generation.saturating_add(1);
                         let failure = registry.quarantines.record(
                             agent_id,
                             identity.incarnation,
                             generation,
                             crate::daemon::QuarantineStage::StorageConstructor,
-                            crate::daemon::QuarantineReason::ProjectionChanged,
+                            local_reason,
                             tokio::time::Instant::now(),
                         );
                         tracing::warn!(
                             agent_id,
                             incarnation = failure.incarnation,
                             generation,
-                            "isolated agent during runtime construction (test hook)"
+                            reason = ?local_reason,
+                            "isolated agent during runtime construction"
                         );
                         registry.quarantines.persist(self).await;
                         return Err(failure.into());
@@ -8270,6 +8280,8 @@ impl RuntimeHost {
                     task: runtime_task,
                     phase,
                     generation,
+                    quarantine_retry_pending: reason
+                        == RuntimeActivationReason::OperatorQuarantineRetry,
                     idle_observation: None,
                 },
             );

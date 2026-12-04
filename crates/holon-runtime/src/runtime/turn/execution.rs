@@ -756,14 +756,7 @@ impl RuntimeHandle {
         };
         let error_text = error.to_string();
         let recovery_seed = recovery
-            .and_then(|directive| {
-                (!directive.root_message_id.is_empty())
-                    .then_some(directive.root_message_id.as_str())
-                    .or_else(|| {
-                        (!directive.source_message_id.is_empty())
-                            .then_some(directive.source_message_id.as_str())
-                    })
-            })
+            .and_then(ProviderRecoveryDirective::budget_root)
             .unwrap_or(agent_id);
         let recovery_route_ref = fallback_ref
             .or_else(|| {
@@ -1021,8 +1014,7 @@ impl RuntimeHandle {
                 .unwrap_or_else(|| terminal.turn_id.clone())
         };
         let root_message_id = recovery
-            .map(|directive| directive.root_message_id.as_str())
-            .filter(|root| !root.is_empty())
+            .and_then(ProviderRecoveryDirective::budget_root)
             .unwrap_or(&source_message_id)
             .to_string();
         message.causation_id = Some(source_message_id.clone());
@@ -1035,7 +1027,7 @@ impl RuntimeHandle {
         message.metadata = Some(serde_json::json!({
             "provider_recovery": ProviderRecoveryDirective {
                 fallback_model_ref: fallback_model,
-                fallback_attempt: fallback_attempt + 1,
+                fallback_attempt: fallback_attempt.saturating_add(1),
                 root_message_id,
                 source_turn_id: terminal.turn_id.clone(),
                 source_message_id,

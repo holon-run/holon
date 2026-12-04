@@ -2435,15 +2435,14 @@ impl AgentProvider for RecoveringContextLengthProvider {
     }
 }
 
-#[async_trait]
-impl AgentProvider for DeferredFallbackProvider {
-    async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        Err(provider_turn_error(
-            "current provider failed for this turn: openai/gpt-5.4: retryable exhausted",
+impl DeferredFallbackProvider {
+    pub(crate) fn failure(model: &str, fallback: &str) -> anyhow::Error {
+        provider_turn_error(
+            format!("current provider failed for this turn: {model}: retryable exhausted"),
             ProviderAttemptTimeline {
                 attempts: vec![ProviderAttemptRecord {
-                    provider: "openai".into(),
-                    model_ref: "openai/gpt-5.4".into(),
+                    provider: model.split_once('/').unwrap().0.into(),
+                    model_ref: model.into(),
                     attempt: 3,
                     max_attempts: 3,
                     started_at: None,
@@ -2467,15 +2466,25 @@ impl AgentProvider for DeferredFallbackProvider {
                     served_service_tier: None,
                 }],
                 aggregated_token_usage: None,
-                requested_model_ref: "openai/gpt-5.4".into(),
+                requested_model_ref: model.into(),
                 active_model_ref: None,
                 winning_model_ref: None,
-                pending_fallback_model_ref: Some("anthropic/claude-sonnet-4-6".into()),
+                pending_fallback_model_ref: Some(fallback.into()),
                 pending_fallback_disposition: Some(
                     crate::provider::ProviderFallbackDisposition::Immediate,
                 ),
             },
             anyhow!("server unavailable"),
+        )
+    }
+}
+
+#[async_trait]
+impl AgentProvider for DeferredFallbackProvider {
+    async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        Err(Self::failure(
+            "openai/gpt-5.4",
+            "anthropic/claude-sonnet-4-6",
         ))
     }
 }

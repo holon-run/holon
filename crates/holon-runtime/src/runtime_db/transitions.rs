@@ -4397,6 +4397,50 @@ impl RuntimeTransitionRepository<'_> {
                 )?,
             }
         };
+        let suppressed_recovery;
+        let command = if let QueueMutation::SettleWithProviderRecovery { record, recovery } =
+            &command.mutation
+        {
+            let turn = command
+                .turn_record
+                .as_ref()
+                .context("provider recovery requires source Turn settlement")?;
+            if !mutation_applied
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turn_records
+                     WHERE turn_id = ?1 AND terminal_kind IS NOT NULL)",
+                    [&turn.turn_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                // Queue status alone is not a settlement receipt: exact task
+                // result continuations can start from an already processed row.
+                // Only a committed terminal for this Turn fences the retry.
+                return Ok(TransitionCommit::default());
+            }
+            if let Some(exhausted) =
+                charge_provider_recovery_successor_tx(tx, recovery, turn, &record.message_id)?
+            {
+                let mut settled = command.clone();
+                settled.mutation = QueueMutation::Upsert(record.clone());
+                settled
+                    .message_evidence
+                    .retain(|message| message.id != recovery.id);
+                settled
+                    .audit_events
+                    .retain(|event| event.kind != "recovery_enqueued");
+                settled.audit_events.push(exhausted);
+                if let Some(state) = settled.agent_state.as_mut() {
+                    state.record.pending = state.record.pending.saturating_sub(1);
+                }
+                suppressed_recovery = settled;
+                &suppressed_recovery
+            } else {
+                command
+            }
+        } else {
+            command
+        };
         if !matches!(
             &command.mutation,
             QueueMutation::Upsert(_) | QueueMutation::SettleWithProviderRecovery { .. }
@@ -6834,6 +6878,144 @@ fn validate_delivery_queue_admission(
     Ok(())
 }
 
+/// The indexed, append-only charges survive restarts and message pruning.
+/// Only invoked for a newly applied source settlement, in the same write
+/// transaction as successor admission. A rollback does not spend a slot.
+fn charge_provider_recovery_successor_tx(
+    tx: &Transaction<'_>,
+    recovery: &MessageEnvelope,
+    turn: &TurnRecord,
+    source_message_id: &str,
+) -> Result<Option<AuditEvent>> {
+    const LIMIT: u32 = 8;
+    let root = crate::runtime::provider_recovery::successor_budget_root(recovery)?;
+    let baseline: Option<u32> = tx
+        .query_row(
+            "SELECT legacy_used FROM provider_recovery_budget_baselines
+             WHERE agent_id = ?1 AND root_message_id = ?2",
+            params![recovery.agent_id, root],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let baseline = match baseline {
+        Some(used) => used,
+        None => {
+            let (used, stop_reason) = legacy_provider_recovery_baseline_tx(
+                tx,
+                &recovery.agent_id,
+                &root,
+                source_message_id,
+            )?;
+            tx.execute(
+                "INSERT INTO provider_recovery_budget_baselines (
+                    agent_id, root_message_id, legacy_used, stop_reason
+                 ) VALUES (?1, ?2, ?3, ?4)",
+                params![recovery.agent_id, root, used, stop_reason],
+            )?;
+            used
+        }
+    };
+    let charged: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM provider_recovery_successors
+         WHERE agent_id = ?1 AND root_message_id = ?2",
+        params![recovery.agent_id, root],
+        |row| row.get(0),
+    )?;
+    let used = baseline + charged;
+    if used >= LIMIT {
+        return Ok(Some(AuditEvent::legacy(
+            "provider_recovery_budget_exhausted",
+            serde_json::json!({
+                "agent_id": recovery.agent_id,
+                "root_message_id": root,
+                "source_turn_id": turn.turn_id,
+                "used": used,
+                "limit": LIMIT,
+            }),
+        )));
+    }
+    tx.execute(
+        "INSERT INTO provider_recovery_successors (
+             agent_id, root_message_id, source_turn_id, successor_message_id
+         ) VALUES (?1, ?2, ?3, ?4)",
+        params![recovery.agent_id, root, turn.turn_id, recovery.id],
+    )?;
+    Ok(None)
+}
+
+/// Follow indexed predecessors reachable from the settlement input, not a
+/// scan of older messages. Persist only a proven lower bound; a gap does not
+/// authorize adopting history or treating a storage error as missing proof.
+fn legacy_provider_recovery_baseline_tx(
+    tx: &Transaction<'_>,
+    agent: &str,
+    root: &str,
+    source: &str,
+) -> Result<(u32, Option<&'static str>)> {
+    use crate::runtime::provider_recovery::{continuity_sources, explicit_successor_budget_root};
+    const MAX_HOPS: u32 = 64;
+    const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+    let mut remaining_bytes = MAX_PAYLOAD_BYTES;
+    let mut visited = BTreeSet::new();
+    let mut cursor = source.to_owned();
+    for used in 0..MAX_HOPS {
+        if cursor == root {
+            return Ok((used, None));
+        }
+        visited.insert(cursor.clone());
+        let payload = tx
+            .query_row(
+                "SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= ?3 THEN payload_json END
+                 FROM messages WHERE agent_id = ?1 AND evidence_id = ?2",
+                params![agent, cursor, remaining_bytes],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        let payload = match payload {
+            Some(Some(payload)) => payload,
+            Some(None) => return Ok((used, Some("payload_bytes"))),
+            None => return Ok((used, Some("missing_message"))),
+        };
+        remaining_bytes -= payload.len();
+        let Ok(message) = serde_json::from_str::<MessageEnvelope>(&payload) else {
+            return Ok((used, Some("invalid_message")));
+        };
+        if message.agent_id != agent || message.id != cursor {
+            return Ok((used, Some("message_identity")));
+        }
+        if !matches!(explicit_successor_budget_root(&message), Ok(Some(id)) if id == root) {
+            return Ok((used, Some("missing_or_different_explicit_root")));
+        }
+        let Ok(Some((turn, predecessor, terminal))) = continuity_sources(&message) else {
+            return Ok((used, Some("unproven_continuity")));
+        };
+        if visited.contains(&predecessor) {
+            return Ok((used, Some("cycle")));
+        }
+        let terminal = serde_json::to_value(terminal)?;
+        let terminal = terminal
+            .as_str()
+            .context("expected textual Turn terminal kind")?;
+        let proved = tx.query_row(
+            "SELECT EXISTS (
+               SELECT 1 FROM conversation_input_assignments a
+               JOIN turn_records t ON t.turn_id = a.turn_id AND t.agent_id = a.agent_id
+               JOIN messages m ON m.evidence_id = a.message_id AND m.agent_id = a.agent_id
+               WHERE a.message_id = ?1 AND a.agent_id = ?2
+                 AND a.turn_id = ?3 AND t.terminal_kind = ?4
+                 AND t.trigger_message_id = a.message_id
+             )",
+            params![predecessor, agent, turn, terminal],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !proved {
+            return Ok((used, Some("unproven_source_assignment_or_terminal")));
+        }
+        cursor = predecessor;
+    }
+    Ok((MAX_HOPS, (cursor != root).then_some("depth_limit")))
+}
+
 fn validate_queue_operation(command: &QueueTransitionCommand) -> Result<()> {
     if let QueueMutation::SettleWithProviderRecovery { record, recovery } = &command.mutation {
         let turn = command
@@ -7231,6 +7413,261 @@ mod tests {
         );
         message.id = id.into();
         message
+    }
+
+    fn provider_recovery_budget_commands(
+        source: &MessageEnvelope,
+        root: &str,
+        index: u64,
+    ) -> (QueueTransitionCommand, QueueTransitionCommand) {
+        use crate::types::{
+            AdmissionContext, MessageBody, MessageDeliverySurface, MessageKind, MessageOrigin,
+            TurnTerminalKind, TurnTerminalSummary,
+        };
+
+        let now = source.created_at;
+        let mut queue = QueueEntryRecord {
+            message_id: source.id.clone(),
+            agent_id: source.agent_id.clone(),
+            priority: source.priority.clone(),
+            status: QueueEntryStatus::Queued,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut command = QueueTransitionCommand {
+            agent_id: source.agent_id.clone(),
+            operation: QueueOperation::Admit,
+            mutation: QueueMutation::Upsert(queue.clone()),
+            scheduler_claim_work_item: None,
+            agent_state: None,
+            message_evidence: vec![source.clone()],
+            transcript_entries: Vec::new(),
+            turn_record: None,
+            audit_events: Vec::new(),
+            notify_scheduler: false,
+            fault: None,
+            brief_evidence: Vec::new(),
+        };
+        let admission = command.clone();
+        queue.status = QueueEntryStatus::Processed;
+        queue.updated_at += chrono::Duration::seconds(1);
+        let mut turn = active_turn(
+            &source.agent_id,
+            &format!("turn-{index}"),
+            index,
+            Some(&source.id),
+            now,
+        );
+        turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(source));
+        turn.input_message_ids = vec![source.id.clone()];
+        turn.terminal = Some(TurnTerminalSummary {
+            kind: TurnTerminalKind::DeferredToFallback,
+            reason: None,
+            no_brief_reason: None,
+            completed_at: queue.updated_at,
+            duration_ms: 1000,
+        });
+        let mut recovery = MessageEnvelope::new(
+            &source.agent_id,
+            MessageKind::InternalFollowup,
+            MessageOrigin::System {
+                subsystem: "model_lineage_recovery".into(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Next,
+            MessageBody::Text {
+                text: "recover".into(),
+            },
+        )
+        .with_admission(
+            MessageDeliverySurface::RuntimeSystem,
+            AdmissionContext::RuntimeOwned,
+        );
+        recovery.causation_id = Some(source.id.clone());
+        recovery
+            .source_refs
+            .insert("source_message_id".into(), source.id.clone());
+        recovery
+            .source_refs
+            .insert("source_turn_id".into(), turn.turn_id.clone());
+        recovery.metadata = Some(serde_json::json!({"provider_recovery": {
+            "fallback_model_ref": "anthropic/claude-sonnet-4-6",
+            "fallback_attempt": 1,
+            "root_message_id": root,
+            "source_turn_id": turn.turn_id,
+            "source_message_id": queue.message_id,
+            "source_terminal_kind": "deferred_to_fallback",
+            "source_round": 1
+        }}));
+        command.operation = QueueOperation::Settle;
+        command.mutation = QueueMutation::SettleWithProviderRecovery {
+            record: queue,
+            recovery: Box::new(recovery.clone()),
+        };
+        command.message_evidence = vec![recovery];
+        command.turn_record = Some(turn);
+        (admission, command)
+    }
+
+    #[test]
+    fn provider_recovery_successor_budget_survives_restart_and_settlement_retry() -> Result<()> {
+        fn settle(
+            db: &RuntimeDb,
+            root: &str,
+            index: u64,
+        ) -> Result<(QueueTransitionCommand, TransitionCommit)> {
+            let source = message(&format!("source-{index}"));
+            let (admission, command) = provider_recovery_budget_commands(&source, root, index);
+            assert!(db.transitions().commit_queue(&admission)?.applied);
+            let committed = db.transitions().commit_queue(&command)?;
+            assert!(committed.applied);
+            Ok((command, committed))
+        }
+
+        let (dir, db) = runtime_db()?;
+        for index in 1..=7 {
+            let (command, commit) = settle(&db, "stable-root", index)?;
+            assert_eq!(commit.effects.queued_messages.len(), 1);
+            assert!(!db.transitions().commit_queue(&command)?.applied);
+        }
+        drop(db);
+        let db = RuntimeDb::open_and_migrate(
+            dir.path().join("state/runtime.sqlite"),
+            dir.path().join("state/runtime.lock"),
+        )?;
+        let (_, eighth) = settle(&db, "stable-root", 8)?;
+        assert_eq!(eighth.effects.queued_messages.len(), 1);
+        let (ninth, exhausted) = settle(&db, "stable-root", 9)?;
+        assert!(exhausted.effects.queued_messages.is_empty());
+        let event = exhausted
+            .effects
+            .audit_events
+            .iter()
+            .find(|event| event.kind == "provider_recovery_budget_exhausted")
+            .context("missing budget diagnostic from committed settlement")?;
+        assert_eq!(event.data["agent_id"], "agent-a");
+        assert_eq!(event.data["root_message_id"], "stable-root");
+        assert_eq!(event.data["used"], 8);
+        assert_eq!(event.data["limit"], 8);
+        assert!(db
+            .messages()
+            .by_id(Some("agent-a"), &ninth.message_evidence[0].id)?
+            .is_none());
+        assert_eq!(
+            db.queue_entries().latest("source-9")?.unwrap().status,
+            QueueEntryStatus::Processed,
+        );
+        assert!(!db.transitions().commit_queue(&ninth)?.applied);
+        let (_, independent) = settle(&db, "independent-root", 10)?;
+        assert_eq!(independent.effects.queued_messages.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn provider_recovery_budget_counts_v125_history_on_first_settlement() -> Result<()> {
+        let (dir, db) = runtime_db()?;
+        drop(db);
+        let path = dir.path().join("state/runtime.sqlite");
+        let lock = dir.path().join("state/runtime.lock");
+        let mut seed = rusqlite::Connection::open(&path)?;
+        seed.execute_batch(
+            "DROP TABLE provider_recovery_successors;
+             DROP TABLE provider_recovery_budget_baselines;
+             DELETE FROM schema_migrations WHERE version=126;",
+        )?;
+        let mut legacy = message("legacy-root");
+        // Use the canonical v125 writes without the v126 budget seam. The
+        // last historical successor remains queued until the first settlement.
+        let tx = seed.transaction()?;
+        append_message_tx(&tx, &legacy)?;
+        for index in 1..=8 {
+            let (_, command) = provider_recovery_budget_commands(&legacy, "legacy-root", index);
+            let QueueMutation::SettleWithProviderRecovery { record, recovery } = command.mutation
+            else {
+                unreachable!()
+            };
+            crate::runtime_db::repositories::upsert_queue_entry_tx(&tx, &record)?;
+            crate::runtime_db::repositories::upsert_turn_record_tx(
+                &tx,
+                command.turn_record.as_ref().unwrap(),
+            )?;
+            legacy = append_message_tx(&tx, &recovery)?.0;
+        }
+        let (admission, denied) = provider_recovery_budget_commands(&legacy, "legacy-root", 9);
+        let QueueMutation::Upsert(queued) = admission.mutation else {
+            unreachable!()
+        };
+        crate::runtime_db::repositories::upsert_queue_entry_tx(&tx, &queued)?;
+        tx.execute_batch("SAVEPOINT baseline_gap")?;
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM conversation_input_assignments WHERE message_id='legacy-root'",
+                [],
+            )?,
+            1,
+        );
+        assert_eq!(
+            legacy_provider_recovery_baseline_tx(&tx, "agent-a", "legacy-root", &legacy.id)?,
+            (7, Some("unproven_source_assignment_or_terminal")),
+        );
+        tx.execute_batch("ROLLBACK TO baseline_gap; RELEASE baseline_gap;")?;
+        tx.commit()?;
+        drop(seed);
+
+        let db = RuntimeDb::open_and_migrate(&path, &lock)?;
+        let baseline =
+            |db: &RuntimeDb| {
+                db.transaction(|tx| {
+                    Ok(tx.query_row(
+                    "SELECT legacy_used, stop_reason FROM provider_recovery_budget_baselines
+                     WHERE agent_id='agent-a' AND root_message_id='legacy-root'",
+                    [],
+                    |row| Ok((row.get::<_, u32>(0)?, row.get::<_, Option<String>>(1)?)),
+                ).optional()?)
+                })
+            };
+        assert_eq!(baseline(&db)?, None);
+        let commit = db.transitions().commit_queue(&denied)?;
+        assert!(commit.applied);
+        assert!(commit.effects.queued_messages.is_empty());
+        assert_eq!(baseline(&db)?, Some((8, None)));
+        assert_eq!(
+            db.queue_entries().latest(&legacy.id)?.unwrap().status,
+            QueueEntryStatus::Processed,
+        );
+        assert!(db
+            .messages()
+            .by_id(Some("agent-a"), &denied.message_evidence[0].id)?
+            .is_none());
+        let exhausted = |commit: &TransitionCommit, root: &str| {
+            assert!(commit.effects.audit_events.iter().any(|event| {
+                event.kind == "provider_recovery_budget_exhausted"
+                    && event.data["root_message_id"] == root
+                    && event.data["used"] == 8
+                    && event.data["limit"] == 8
+            }));
+        };
+        exhausted(&commit, "legacy-root");
+
+        let mut fresh = message("fresh-root");
+        let (admission, _) = provider_recovery_budget_commands(&fresh, "fresh-root", 20);
+        assert!(db.transitions().commit_queue(&admission)?.applied);
+        for index in 20..28 {
+            let (_, command) = provider_recovery_budget_commands(&fresh, "fresh-root", index);
+            let commit = db.transitions().commit_queue(&command)?;
+            assert_eq!(commit.effects.queued_messages.len(), 1);
+            fresh = command.message_evidence[0].clone();
+        }
+        drop(db);
+        let db = RuntimeDb::open_and_migrate(&path, &lock)?;
+        assert_eq!(baseline(&db)?, Some((8, None)));
+        assert!(!db.transitions().commit_queue(&denied)?.applied);
+        let (_, fresh_ninth) = provider_recovery_budget_commands(&fresh, "fresh-root", 28);
+        let commit = db.transitions().commit_queue(&fresh_ninth)?;
+        assert!(commit.applied);
+        assert!(commit.effects.queued_messages.is_empty());
+        exhausted(&commit, "fresh-root");
+        Ok(())
     }
 
     #[test]

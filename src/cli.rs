@@ -614,8 +614,12 @@ pub enum DaemonCommands {
     #[command(hide = true)]
     PrepareUpdate,
     Status,
-    /// Read the last recorded startup quarantine report without contacting the daemon.
-    Quarantine,
+    /// Read the last startup quarantine report, or explicitly retry one quarantined agent.
+    Quarantine {
+        /// Contact the running daemon to retry this agent's normal constructor.
+        #[arg(long, value_name = "AGENT")]
+        retry: Option<String>,
+    },
     /// Validate that this binary can start against the existing runtime library.
     ///
     /// Read-only by default: it parses configuration, resolves effective paths,

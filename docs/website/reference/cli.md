@@ -56,7 +56,7 @@ holon (v0.61.0)
 │   ├── prepare-update Stop the daemon without altering desired auto-start state
 │   ├── stop     Stop the daemon
 │   ├── status   Check daemon status
-│   ├── quarantine Read the last recorded startup quarantine report without contacting the daemon
+│   ├── quarantine Read the last startup quarantine report, or explicitly retry one quarantined agent
 │   ├── validate-startup Validate startup compatibility offline
 │   ├── restart  Restart the daemon
 │   └── logs     View daemon logs
@@ -391,6 +391,12 @@ isolated agent startup faults even when the daemon is offline.
 ```bash
 holon daemon quarantine
 ```
+
+For an agent quarantined during construction because current provider recovery
+evidence could not be verified, an operator can retry against the running
+daemon with `holon daemon quarantine --retry AGENT`. The retry uses the normal
+constructor and bootstrap validation; it does not repair evidence. The agent
+stays quarantined if validation still fails.
 
 `holon daemon validate-startup` checks whether the current binary can start
 against the existing runtime library without starting the daemon. It is
