@@ -36,6 +36,30 @@ STAGES = {
     "preflight", "setup", "first_turn", "first_turn_assertions",
     "retire_first_peer", "second_turn", "resume_assertions", "cleanup",
 }
+STDERR_SAMPLE_BYTES = 4096
+MAX_REPORTED_ARGS = 16
+# Never copy stderr into the report, even after masking known environment values.
+# A command can print credentials the script does not know about.
+STDERR_CAUSES = (
+    (b"a password is required", "sudo_password_required"),
+    (b"a terminal is required", "sudo_terminal_required"),
+    (b"not in the sudoers", "sudo_not_authorized"),
+    (b"not allowed to execute", "sudo_not_authorized"),
+    (b"file exists", "file_exists"),
+    (b"permission denied", "permission_denied"),
+    (b"operation not permitted", "operation_not_permitted"),
+    (b"read-only file system", "read_only_filesystem"),
+    (b"no such file or directory", "file_not_found"),
+    (b"command not found", "command_not_found"),
+    (b"not a directory", "not_a_directory"),
+    (b"no space left on device", "no_space_left"),
+    (b"could not resolve", "name_resolution_failed"),
+    (b"failed to connect", "connection_failed"),
+    (b"operation timed out", "operation_timed_out"),
+    (b"ssl certificate problem", "tls_certificate_error"),
+    (b"the requested url returned error", "http_error"),
+    (b"could not compile", "compilation_failed"),
+)
 
 
 def version(value):
@@ -47,7 +71,7 @@ def report(sha, stage, verdict="FAIL", **fields):
         "sha": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None,
         "agy_expected": PIN, "agy_actual": None, "stage": stage,
         "verdict": verdict, "resume_ok": None, "cleanup_ok": None,
-        "elapsed_ms": None, "model_calls": None, **fields,
+        "elapsed_ms": None, "model_calls": None, "failure": None, **fields,
     }
 
 
@@ -89,22 +113,90 @@ def integrity_failure(sha, path, digest):
     return None if verify_digest(path, digest) else report(sha, "sha512", model_calls=0)
 
 
+class CheckFailure(subprocess.SubprocessError):
+    def __init__(self, diagnostic):
+        super().__init__(diagnostic["kind"])
+        self.diagnostic = diagnostic
+
+
+def public_argv(command):
+    # Keep fixed command words and public paths; redact dynamic paths and values.
+    public = {
+        "sudo", "-n", "mkdir", "chmod", "install", "mv", "-o", "-g", "-m",
+        "root", "0755", "0555", "curl", "--disable", "--fail", "--silent",
+        "--show-error", "--proto", "=https", "--max-time", "--output", "8", "120",
+        MANIFEST, PACKAGE, *NO_PRIVS, "--version", "rustup", "update", "stable",
+        "--no-self-update", "cargo", "test", "--locked", "--manifest-path",
+        "--lib", "--no-run", "--message-format=json", "--list", "--exact", TEST,
+        str(INSTALL), str(INSTALL / "agy"), str(INSTALL / "acp_nightly_agy.sh"),
+    }
+    relative = {
+        str(ROOT / "scripts/acp_nightly_agy.sh"): "scripts/acp_nightly_agy.sh",
+        str(CRATE / "Cargo.toml"): "crates/holon-runtime/Cargo.toml",
+    }
+    return [arg if arg in public else relative.get(arg, "[redacted]")
+            for arg in map(os.fspath, command[:MAX_REPORTED_ARGS])]
+
+
 def check(command, **kwargs):
-    return subprocess.run(command, check=True, stderr=subprocess.DEVNULL, **kwargs)
+    # Spool to a private, automatically closed file so a noisy child cannot
+    # fill a pipe or make us load its whole stderr into memory.
+    with tempfile.TemporaryFile() as errors:
+        try:
+            return subprocess.run(command, check=True, stderr=errors, **kwargs)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            size = errors.seek(0, os.SEEK_END)
+            errors.seek(0)
+            truncated = size > STDERR_SAMPLE_BYTES
+            if truncated:
+                # Command setup errors tend to be first; build errors tend to be last.
+                half = STDERR_SAMPLE_BYTES // 2
+                first = errors.read(half)
+                errors.seek(size - half)
+                chunks = (first.lower(), errors.read(half).lower())
+            else:
+                chunks = (errors.read(STDERR_SAMPLE_BYTES).lower(),)
+            diagnostic = {
+                "argv": public_argv(command),
+                "stderr_summary": next(
+                    (cause for pattern, cause in STDERR_CAUSES if any(pattern in chunk for chunk in chunks)),
+                    "unrecognized_redacted" if size else None,
+                ),
+                "stderr_truncated": truncated,
+            }
+            if isinstance(exc, subprocess.CalledProcessError):
+                diagnostic.update(kind="command_exit", returncode=exc.returncode)
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                diagnostic.update(kind="command_timeout")
+            else:
+                diagnostic.update(kind="command_start", errno=exc.errno)
+            raise CheckFailure(diagnostic) from None
 
 
 def curl(url, dest, timeout):
-    check(["curl", "--disable", "--fail", "--silent", "--proto", "=https",
+    check(["curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
            "--max-time", str(timeout), "--output", str(dest), url], stdout=subprocess.DEVNULL)
 
 
-def installed():
+def isolation_paths():
+    return (INSTALL, *INSTALL.parents, INSTALL / "agy", INSTALL / "antigravity")
+
+
+def isolation_problem():
     # The unprivileged probe cannot replace the entry point, its target or
     # their parents. no_new_privs also prevents regaining runner sudo access.
-    return os.getuid() != 0 and all(
-        p.stat().st_uid == 0 and not os.access(p, os.W_OK)
-        for p in (INSTALL, *INSTALL.parents, INSTALL / "agy", INSTALL / "antigravity")
-    )
+    if os.getuid() == 0:
+        return "running_as_root", None
+    for path in isolation_paths():
+        if path.stat().st_uid != 0:
+            return "not_root_owned", str(path)
+        if os.access(path, os.W_OK):
+            return "writable_by_runner", str(path)
+    return None
+
+
+def installed():
+    return isolation_problem() is None
 
 
 def clean_env(home):
@@ -155,39 +247,51 @@ def compiled_test():
     return binary
 
 
-def prepare(sha, state):
+def prepare_report(sha, state):
     stage, actual = "platform", None
+
+    def fail(kind, **fields):
+        return report(sha, stage, agy_actual=actual, model_calls=0,
+                      failure={"kind": kind, **fields})
+
     try:
         if (platform.system(), platform.machine(), platform.libc_ver()[0]) != ("Linux", "x86_64", "glibc"):
-            return finish(report(sha, stage, model_calls=0))
+            return fail("unsupported_platform")
         with tempfile.TemporaryDirectory(dir=state.parent) as temp:
             scratch = Path(temp)
-            # The live manifest cannot affect the lock or the gate.
+            # Keep advisory messages off FAIL stdout so it stays single-line JSON.
+            manifest_notice = None
             try:
                 manifest = scratch / "manifest.json"
                 curl(MANIFEST, manifest, 8)
                 latest = version(json.loads(manifest.read_text()).get("version"))
                 if latest and latest != PIN:
-                    print(f"Official manifest reports {latest}; keeping locked {PIN}.")
+                    manifest_notice = f"Official manifest reports {latest}; keeping locked {PIN}."
             except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-                print("Official manifest unavailable; keeping locked agy.")
+                manifest_notice = "Official manifest unavailable; keeping locked agy."
             stage = "download"
             package = scratch / "agy.tar.gz"
             curl(PACKAGE, package, 120)
             stage = "sha512"
-            if summary := integrity_failure(sha, package, SHA512):
-                return finish(summary)
+            if integrity_failure(sha, package, SHA512):
+                return fail("checksum_mismatch")
             stage = "update_isolation"
             stage_install(package, scratch)
-            if not installed():
-                return finish(report(sha, stage, model_calls=0))
+            try:
+                problem = isolation_problem()
+            except OSError as exc:
+                path = next((str(p) for p in isolation_paths() if str(p) == exc.filename), None)
+                return fail("isolation_assertion", reason="path_check_failed", path=path, errno=exc.errno)
+            if problem is not None:
+                reason, path = problem
+                return fail("isolation_assertion", reason=reason, path=path)
             stage = "version"
             env = clean_env(scratch)
             logged = check([*NO_PRIVS, str(INSTALL / "agy"), "--version"],
                            env=env, stdout=subprocess.PIPE, timeout=15).stdout
             actual = version(logged.decode().strip().removeprefix("agy "))
             if actual != PIN:
-                return finish(report(sha, stage, agy_actual=actual, model_calls=0))
+                return fail("unexpected_version")
             stage = "rust_toolchain"
             check(["rustup", "update", "stable", "--no-self-update"],
                   stdout=subprocess.DEVNULL, timeout=120)
@@ -197,12 +301,23 @@ def prepare(sha, state):
             found = check([*NO_PRIVS, binary, "--list", "--exact", TEST],
                           cwd=CRATE, env=env, stdout=subprocess.PIPE, timeout=15).stdout
             if found.splitlines().count(f"{TEST}: test".encode()) != 1:
-                return finish(report(sha, stage, agy_actual=actual, model_calls=0))
+                return fail("test_count_mismatch")
             state.write_text(str(binary), encoding="utf-8")
         output("ready", "true")
-        return 0
-    except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, subprocess.SubprocessError):
-        return finish(report(sha, stage, agy_actual=actual, model_calls=0))
+        if manifest_notice:
+            print(manifest_notice)
+        return None
+    except CheckFailure as exc:
+        return fail(**exc.diagnostic)
+    except OSError as exc:
+        return fail("prepare_error", errno=exc.errno)
+    except (ValueError, TypeError, KeyError, tarfile.TarError, subprocess.SubprocessError):
+        return fail("prepare_error")
+
+
+def prepare(sha, state):
+    summary = prepare_report(sha, state)
+    return finish(summary) if summary is not None else 0
 
 
 def probe_summary(sha, log, status):
