@@ -90,6 +90,8 @@ function renderTimeline(
     onLoadBrief?: (briefId: string) => void;
     details?: ConversationStateView["details"];
     historyOnly?: boolean;
+    onPreviewTurnDeletion?: () => Promise<never>;
+    onDeleteTurnContent?: () => Promise<never>;
   } = {},
 ): string {
   const model = buildConversationSessionModel({
@@ -112,6 +114,8 @@ function renderTimeline(
     <ConversationTimeline
       historyOnly={options.historyOnly}
       model={withPending}
+      onPreviewTurnDeletion={options.onPreviewTurnDeletion}
+      onDeleteTurnContent={options.onDeleteTurnContent}
       onLoadBrief={options.onLoadBrief ?? (() => { })}
       onLoadDetail={() => { }}
       onLoadOlderActivities={() => { }}
@@ -909,4 +913,50 @@ it("keeps a command failure cause visible without repeating its output path", ()
 
 it("shows command output with its line breaks and keeps the host path in source details", () => {
   expect(taskResultPreview("command task completed: Check\noutput_path: /host/output\nexit_status: 0\noutput_summary:\nfirst\nsecond")).toBe("first\nsecond");
+});
+
+describe("turn content deletion entry", () => {
+  const settledTurn = turnSummary("turn-1", 1, {
+    execution: { kind: "terminal", outcome: "completed" },
+    settled: true,
+    result: { kind: "none", reason: { kind: "aborted" } },
+  });
+  const noop = () => Promise.resolve(null as never);
+
+  it("renders the delete entry on settled terminal turns when deletion actions are wired", () => {
+    const html = renderTimeline([settledTurn], {
+      onPreviewTurnDeletion: noop,
+      onDeleteTurnContent: noop,
+    });
+    expect(html).toContain("conversation-turn-delete");
+    expect(html).toContain('aria-label="Delete turn content"');
+  });
+
+  it("hides the delete entry when deletion actions are not wired", () => {
+    const html = renderTimeline([settledTurn]);
+    expect(html).not.toContain("conversation-turn-delete");
+  });
+
+  it("hides the delete entry on active and unsettled turns", () => {
+    const html = renderTimeline([
+      turnSummary("active-turn", 1),
+      turnSummary("unsettled-turn", 2, {
+        execution: { kind: "terminal", outcome: "completed" },
+        settled: false,
+        result: { kind: "none", reason: { kind: "aborted" } },
+      }),
+    ], { onPreviewTurnDeletion: noop, onDeleteTurnContent: noop });
+    expect(html).not.toContain("conversation-turn-delete");
+  });
+
+  it("hides the delete entry on turns whose content is already deleted", () => {
+    const html = renderTimeline([turnSummary("deleted-turn", 1, {
+      content_deleted: true,
+      execution: { kind: "terminal", outcome: "completed" },
+      settled: true,
+      result: { kind: "deleted" },
+    })], { onPreviewTurnDeletion: noop, onDeleteTurnContent: noop });
+    expect(html).toContain("conversation content was deleted.");
+    expect(html).not.toContain("conversation-turn-delete");
+  });
 });
