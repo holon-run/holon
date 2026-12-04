@@ -373,11 +373,9 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
     let config = host.config().as_ref().clone();
     host.shutdown().await?;
     drop(host);
-    rusqlite::Connection::open(config.runtime_db_path())?.execute_batch(
-        "DROP TABLE provider_recovery_successors;
-         DROP TABLE provider_recovery_budget_baselines;
-         DELETE FROM schema_migrations WHERE version=126;",
-    )?;
+    crate::runtime_db::migrations::rewind_to_v125_for_test(&rusqlite::Connection::open(
+        config.runtime_db_path(),
+    )?)?;
     let mut host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let output = Arc::new(Mutex::new(Vec::new()));
     let writer = output.clone();

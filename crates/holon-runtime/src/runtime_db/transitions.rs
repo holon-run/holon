@@ -7570,11 +7570,7 @@ mod tests {
         let path = dir.path().join("state/runtime.sqlite");
         let lock = dir.path().join("state/runtime.lock");
         let mut seed = rusqlite::Connection::open(&path)?;
-        seed.execute_batch(
-            "DROP TABLE provider_recovery_successors;
-             DROP TABLE provider_recovery_budget_baselines;
-             DELETE FROM schema_migrations WHERE version=126;",
-        )?;
+        crate::runtime_db::migrations::rewind_to_v125_for_test(&seed)?;
         let mut legacy = message("legacy-root");
         // Use the canonical v125 writes without the v126 budget seam. The
         // last historical successor remains queued until the first settlement.
