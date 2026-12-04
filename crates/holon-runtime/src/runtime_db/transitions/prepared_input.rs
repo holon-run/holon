@@ -4520,38 +4520,18 @@ impl RuntimeTransitionRepository<'_> {
             // The original producer owns the bounded OCC retry policy. Do not
             // invisibly consume extra attempts inside the generic write queue.
             self.db.transaction_once_with_context(write_context, commit)
-        } else if let Some(phases) = phases {
+        } else {
             // Queue admit/claim/settle callbacks start with a history-sensitive
             // read-only preflight. Run the attempt DEFERRED so those reads hold
             // no SQLite write lock and the first write statement upgrades it.
-            // A concurrent writer that invalidated the read snapshot rolls the
-            // attempt back definitely-not-committed; retry once on the
+            // A competing writer can reject that upgrade with plain
+            // SQLITE_BUSY (5) or SQLITE_BUSY_SNAPSHOT (517); the attempt is
+            // rolled back definitely-not-committed and retried on the
             // immediate path, which owns the bounded busy retry policy.
-            let deferred = self.db.transaction_deferred_once_with_callback_phases(
-                write_context.clone(),
-                phases,
-                |tx| commit(tx),
-            );
-            match deferred {
-                Ok(value) => Ok(value),
-                Err(error)
-                    if crate::runtime_db::persistence_certainty(&error)
-                        == Some(
-                            crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
-                        )
-                        && crate::runtime_db::is_sqlite_busy_snapshot(&error) =>
-                {
-                    tracing::debug!(
-                        operation = write_context.operation(),
-                        "queue deferred write raced a concurrent writer; retrying on the immediate path"
-                    );
-                    self.db
-                        .transaction_with_callback_phases(write_context, phases, |tx| commit(tx))
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            self.db.transaction_with_context(write_context, commit)
+            self.db
+                .transaction_deferred_first_with_callback_phases(write_context, phases, |tx| {
+                    commit(tx)
+                })
         }
     }
 }

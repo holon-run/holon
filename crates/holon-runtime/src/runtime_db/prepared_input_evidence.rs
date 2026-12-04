@@ -1145,32 +1145,10 @@ impl EvidenceRepository<'_> {
                 insert_input_mutation_receipt_tx(tx, &prepared.descriptor, &outcome, Utc::now())?;
             Ok(InputMutationExecution::Committed { value, receipt })
         };
-        if let Some(phases) = phase_recorder {
-            let deferred = self.db.transaction_deferred_once_with_callback_phases(
-                context.clone(),
-                phases,
-                |tx| commit(tx),
-            );
-            match deferred {
-                Ok(value) => Ok(value),
-                Err(error)
-                    if crate::runtime_db::persistence_certainty(&error)
-                        == Some(
-                            crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted,
-                        )
-                        && crate::runtime_db::is_sqlite_busy_snapshot(&error) =>
-                {
-                    tracing::debug!(
-                        operation = context.operation(),
-                        "tool evidence deferred write raced a concurrent writer; retrying on the immediate path"
-                    );
-                    self.db.transaction_with_context(context, |tx| commit(tx))
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            self.db.transaction_with_context(context, |tx| commit(tx))
-        }
+        self.db
+            .transaction_deferred_first_with_callback_phases(context, phase_recorder, |tx| {
+                commit(tx)
+            })
     }
 }
 

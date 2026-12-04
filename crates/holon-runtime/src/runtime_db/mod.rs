@@ -49,6 +49,8 @@ pub(crate) mod notifications;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 mod upgrade_backup_tests;
 pub use notifications::{InboxNotificationList, NotificationRecipient};
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+mod deferred_write_retry_tests;
 pub mod persistence;
 pub(crate) mod prepared_input_evidence;
 pub mod provider_admission;
@@ -1176,6 +1178,41 @@ impl RuntimeDb {
             .append_wait_deferred_once_with_callback_phases(context, Some(phases), f)
     }
 
+    /// Run a DEFERRED attempt first when phase attribution is requested, then
+    /// fall back to the immediate path if the attempt rolled back on SQLite
+    /// lock contention.
+    ///
+    /// A DEFERRED transaction whose read prefix loses the read-to-write
+    /// upgrade race fails with `SQLITE_BUSY` (5) or `SQLITE_BUSY_SNAPSHOT`
+    /// (517). SQLite does not invoke the busy handler for that upgrade, so the
+    /// deferred attempt cannot wait for the competing writer. The immediate
+    /// path owns that wait and its bounded retry policy; the callback is safe
+    /// to replay because the rejected attempt is definitely not committed.
+    #[track_caller]
+    pub(crate) fn transaction_deferred_first_with_callback_phases<T>(
+        &self,
+        context: RuntimeDbWriteContext,
+        phases: Option<&WriteCallbackPhases>,
+        mut f: impl FnMut(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(phases) = phases else {
+            return self.transaction_with_context(context, f);
+        };
+        match self
+            .transaction_deferred_once_with_callback_phases(context.clone(), phases, |tx| f(tx))
+        {
+            Ok(value) => Ok(value),
+            Err(error) if deferred_write_should_retry_immediate(&error) => {
+                tracing::debug!(
+                    operation = context.operation(),
+                    "deferred write raced a concurrent writer; retrying on the immediate path"
+                );
+                self.transaction_with_callback_phases(context, phases, f)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     #[track_caller]
     #[cfg(test)]
     pub(crate) fn recovery_transaction_once<T>(
@@ -1698,20 +1735,34 @@ impl RuntimeDb {
     }
 }
 
-/// `SQLITE_BUSY_SNAPSHOT` (517): a DEFERRED transaction's first write could
-/// not upgrade to the write lock because another writer committed after the
-/// read snapshot began. The attempt is rolled back definitely-not-committed;
-/// callers own the bounded retry decision.
-pub(crate) fn is_sqlite_busy_snapshot(error: &anyhow::Error) -> bool {
+/// SQLite `SQLITE_BUSY` families: plain `SQLITE_BUSY` (5),
+/// `SQLITE_BUSY_SNAPSHOT` (517), and the other extended busy codes. A DEFERRED
+/// transaction's first write returns plain `SQLITE_BUSY` immediately when
+/// another connection already holds the write lock, and
+/// `SQLITE_BUSY_SNAPSHOT` when the read snapshot is stale. Neither invokes the
+/// busy handler; the attempt is rolled back and callers own the bounded retry
+/// decision.
+///
+/// `SQLITE_LOCKED` (6) is deliberately excluded: it reports a conflicting
+/// table lock, usually within the same connection, that waiting cannot clear.
+pub(crate) fn is_sqlite_busy(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
         source
             .downcast_ref::<rusqlite::Error>()
             .is_some_and(|failure| {
-                failure.sqlite_error().is_some_and(|sqlite| {
-                    sqlite.extended_code == rusqlite::ffi::SQLITE_BUSY_SNAPSHOT
-                })
+                failure
+                    .sqlite_error()
+                    .is_some_and(|sqlite| sqlite.code == rusqlite::ffi::ErrorCode::DatabaseBusy)
             })
     })
+}
+
+/// A DEFERRED attempt that rolled back on SQLite lock contention can be
+/// replayed on the immediate path. A retryable, definitely-not-committed
+/// storage rejection must not become a terminal turn failure.
+pub(crate) fn deferred_write_should_retry_immediate(error: &anyhow::Error) -> bool {
+    persistence_certainty(error) == Some(PersistenceCertainty::DefinitelyNotCommitted)
+        && is_sqlite_busy(error)
 }
 
 fn ensure_runtime_identity_metadata(connection: &Connection) -> Result<()> {
