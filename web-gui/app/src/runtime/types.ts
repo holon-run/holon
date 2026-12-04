@@ -376,6 +376,12 @@ export interface AgentSummary {
   modelReasoningEffort?: string;
   modelServiceTier?: string;
   modelServiceTierOverride?: string;
+  /** Configuration-level execution driver; omitted keeps Holon's native provider turn. */
+  executionDriver?: {
+    kind: "native" | "acp";
+    harnessProfile?: string | null;
+    role?: string | null;
+  };
   footer: string;
   subtitle: string;
   lastBrief: string;

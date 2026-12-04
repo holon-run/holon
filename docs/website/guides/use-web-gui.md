@@ -276,7 +276,10 @@ Web Search, Decision), and **Advanced** (execution limits and diagnostics):
   star favorite models, or click a model to set it as the global default.
 - **Language Models** — set the global default model and reorder fallback models
   with arrows or drag-and-drop. You can also override per-agent models and
-  thinking effort directly from the agent conversation view. See
+  thinking effort directly from the agent conversation view; this applies to
+  agents driven by Holon's native runtime. Agents driven by an external ACP
+  harness show a read-only label instead — the harness decides the model for
+  their sessions, and Holon model/speed/thinking selections do not apply. See
   [Configure models](configure-models.md) for route details.
 - **Local provider discovery** — credential-free and anonymous-access local
   servers (such as Ollama, vLLM, and Magpie) are not probed automatically at

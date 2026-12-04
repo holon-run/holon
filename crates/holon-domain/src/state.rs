@@ -607,7 +607,7 @@ impl AgentState {
 ///
 /// `native` keeps Holon's own provider turn. `acp` hands the inner loop to an
 /// external ACP harness process that the runtime supervises.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentExecutionDriverKind {
     #[default]
@@ -636,7 +636,7 @@ impl AgentExecutionDriverKind {
 ///
 /// Driver selection is configuration, not protocol: callers never address a
 /// harness session or process directly.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AgentExecutionDriver {
     #[serde(default)]
     pub kind: AgentExecutionDriverKind,

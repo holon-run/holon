@@ -3461,6 +3461,30 @@ code {
   white-space: nowrap;
 }
 
+.acp-driver-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  max-width: 260px;
+  padding-inline: 10px;
+}
+
+.acp-driver-hint .model-button-label {
+  flex: 1 1 auto;
+}
+
+.acp-driver-link {
+  flex: 0 0 auto;
+  font-size: 0.85em;
+  text-decoration: none;
+}
+
+.acp-driver-link:hover,
+.acp-driver-link:focus-visible {
+  text-decoration: underline;
+}
+
 .model-button-badge {
   flex: 0 0 auto;
   border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
