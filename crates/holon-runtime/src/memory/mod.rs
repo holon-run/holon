@@ -1,7 +1,7 @@
 pub mod episode;
 pub(crate) use holon_domain::episode_memory as episode_transition;
 pub mod index;
-pub(crate) mod refs;
+pub(crate) use holon_domain::runtime_ref as refs;
 pub mod working;
 
 pub use episode::refresh_episode_memory;

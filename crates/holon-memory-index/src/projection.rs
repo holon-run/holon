@@ -7,10 +7,11 @@ use std::{collections::BTreeMap, path::Path};
 
 use chrono::{DateTime, Utc};
 use holon_domain::{
-    command_digest, command_output_source_ref, command_receipt_source_ref, BriefRecord,
-    CommandTaskStatusSnapshot, ContextEpisodeRecord, MessageBody, MessageEnvelope, TaskRecord,
-    TaskStatus, TodoItemState, ToolExecutionRecord, TurnRecord, WorkItemPlanStatus, WorkItemRecord,
-    WorkspaceEntry,
+    command_digest, command_output_source_ref, command_receipt_source_ref,
+    runtime_ref::{ToolExecutionRefSelector, ToolOutputSelector},
+    BriefRecord, CommandTaskStatusSnapshot, ContextEpisodeRecord, MessageBody, MessageEnvelope,
+    TaskRecord, TaskStatus, TodoItemState, ToolExecutionRecord, TurnRecord, WorkItemPlanStatus,
+    WorkItemRecord, WorkspaceEntry,
 };
 use serde_json::{json, Value};
 
@@ -761,6 +762,60 @@ pub fn command_execution_record_documents_slice(
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Project the selected command evidence from a resolved tool record.
+pub fn command_tool_execution_document(
+    record: &ToolExecutionRecord,
+    batch_item_index: Option<usize>,
+    selector: ToolExecutionRefSelector,
+    command_preview: fn(&str) -> String,
+) -> Option<MemoryDocument> {
+    match (record.tool_name.as_str(), batch_item_index, selector) {
+        ("ExecCommand", None, ToolExecutionRefSelector::Cmd) => record
+            .input
+            .get("cmd")
+            .and_then(Value::as_str)
+            .map(|cmd| command_receipt_document(record, None, None, cmd, command_preview)),
+        ("ExecCommandBatch", Some(index), ToolExecutionRefSelector::Cmd) => {
+            let item = record
+                .input
+                .get("items")?
+                .as_array()?
+                .get(index.checked_sub(1)?)?;
+            let cmd = item.get("cmd")?.as_str()?;
+            Some(command_receipt_document(
+                record,
+                Some(index),
+                Some(item),
+                cmd,
+                command_preview,
+            ))
+        }
+        ("ExecCommand", None, ToolExecutionRefSelector::Output(stream)) => {
+            command_output_document(record, None, stream.as_ref_selector())
+        }
+        (
+            "ExecCommandBatch",
+            None,
+            ToolExecutionRefSelector::Output(ToolOutputSelector::Output),
+        ) => Some(generic_tool_execution_output_document_from_record(record)),
+        ("ExecCommandBatch", Some(index), ToolExecutionRefSelector::Output(stream)) => {
+            command_output_document(record, Some(index), stream.as_ref_selector())
+        }
+        _ => None,
+    }
+}
+
+/// Project the top-level output of a tool with no command-specific selectors.
+pub fn generic_tool_output_document(record: &ToolExecutionRecord) -> Option<MemoryDocument> {
+    if matches!(
+        record.tool_name.as_str(),
+        "ExecCommand" | "ExecCommandBatch"
+    ) {
+        return None;
+    }
+    Some(generic_tool_execution_output_document_from_record(record))
 }
 
 pub fn generic_tool_execution_output_document_from_record(
