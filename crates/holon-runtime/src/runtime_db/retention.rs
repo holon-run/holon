@@ -653,6 +653,7 @@ fn delete_audit_prefix(
         .checked_add(1)
         .context("audit retention watermark exceeds SQLite integer range")?;
     let deleted = if let Some(agent_id) = agent_id {
+        super::current_read_writes::record_event_prefix_pruning(tx, agent_id, deleted_through)?;
         tx.execute(
             "DELETE FROM audit_events
              WHERE agent_id = ?1 AND event_seq <= ?2",
@@ -1421,11 +1422,15 @@ mod tests {
         let now = Utc::now();
         let old = timestamp(now - Duration::days(60));
         db.transaction(|tx| {
+            tx.execute_batch(
+                "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+            )?;
             for sequence in 1..=515_i64 {
                 tx.execute(
                     "INSERT INTO audit_events (
-                       audit_event_id, event_seq, agent_id, kind, created_at, data_json
-                     ) VALUES (?1, ?2, 'agent-a', 'test', ?3, '{}')",
+                       audit_event_id, event_seq, agent_id, kind, created_at, data_json,
+                       identity_incarnation, current_read_revision
+                     ) VALUES (?1, ?2, 'agent-a', 'test', ?3, '{}', 1, ?2)",
                     params![format!("audit-{sequence}"), sequence, old],
                 )?;
             }
@@ -1464,6 +1469,34 @@ mod tests {
         let window = db.agent_event_recovery_window(Some("agent-a"))?;
         assert_eq!(window.event_head_seq, 515);
         assert_eq!(window.oldest_retained_seq, 4);
+        let scope = InputEvidenceScope {
+            agent_id: "agent-a".into(),
+            identity_incarnation: 1,
+        };
+        db.transaction(|tx| {
+            assert_eq!(
+                super::super::current_read_writes::current_revision(tx, &scope)?,
+                516
+            );
+            assert_eq!(
+                tx.query_row(
+                    "SELECT COUNT(*) FROM current_read_prune_tombstones
+                     WHERE agent_id='agent-a' AND identity_incarnation=1
+                       AND family='event' AND prune_revision=516",
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )?,
+                3
+            );
+            let mut replay = crate::types::AuditEvent::legacy("test", serde_json::json!({}));
+            replay.id = "audit-1".into();
+            let error = super::super::evidence::append_audit_event_tx(tx, Some("agent-a"), &replay)
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("Current Event address was pruned"));
+            Ok(())
+        })?;
         Ok(())
     }
 

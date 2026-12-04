@@ -12,11 +12,21 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
     migrations::apply_migration(connection, migration, apply_runtime_backfill)
 }
 
-/// Undo the Scheduling ownership and ACP model request schema in legacy fixtures.
+/// Undo the CurrentRead, Scheduling ownership and ACP request schema in legacy fixtures.
 #[cfg(test)]
 pub(crate) fn rewind_post_v126_schema_for_test(connection: &Connection) -> Result<()> {
     connection.execute_batch(
-        "ALTER TABLE timers DROP COLUMN scheduling_publication_revision;
+        "DROP INDEX idx_queue_entries_current_scope_status;
+         DROP INDEX idx_queue_entries_current_scope_revision;
+         DROP INDEX idx_audit_events_current_scope_seq;
+         DROP INDEX idx_audit_events_current_scope_canonical_kind_seq;
+         DROP INDEX idx_audit_events_current_scope_revision;
+         ALTER TABLE queue_entries DROP COLUMN current_read_revision;
+         ALTER TABLE queue_entries DROP COLUMN identity_incarnation;
+         ALTER TABLE audit_events DROP COLUMN current_read_revision;
+         ALTER TABLE audit_events DROP COLUMN identity_incarnation;
+         DROP TABLE current_read_prune_tombstones;
+         ALTER TABLE timers DROP COLUMN scheduling_publication_revision;
          ALTER TABLE timers DROP COLUMN identity_incarnation;
          ALTER TABLE timer_wakes DROP COLUMN scheduling_publication_revision;
          ALTER TABLE timer_wakes DROP COLUMN identity_incarnation;
@@ -107,8 +117,8 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         RuntimeBackfill::CanonicalSchedulingOwnership => {
             super::scheduling_snapshot::backfill_canonical_scheduling_ownership_tx(transaction)?;
         }
-        RuntimeBackfill::CurrentRead => {
-            super::episode_snapshot::current_upgrade::capture_tx(transaction)?;
+        RuntimeBackfill::CanonicalCurrentReadOwnership => {
+            super::episode_snapshot::current_upgrade::backfill_tx(transaction)?;
         }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;

@@ -167,7 +167,9 @@ async fn startup_dispatch_preserves_registered_null_seed_and_leaves_orphan_queue
     let detached_writes: bool = sql.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id = ?1)
            OR EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id = ?1)
-           OR EXISTS(SELECT 1 FROM current_read_qualification WHERE agent_id = ?1)
+           OR EXISTS(SELECT 1 FROM queue_entries WHERE agent_id = ?1 AND identity_incarnation IS NOT NULL)
+           OR EXISTS(SELECT 1 FROM audit_events WHERE agent_id = ?1 AND identity_incarnation IS NOT NULL)
+           OR EXISTS(SELECT 1 FROM current_read_prune_tombstones WHERE agent_id = ?1)
            OR EXISTS(SELECT 1 FROM dispatch_memory_checkpoints WHERE agent_id = ?1)
            OR EXISTS(SELECT 1 FROM input_mutation_receipts WHERE EXISTS (
                SELECT 1 FROM json_each(scopes_json) WHERE json_extract(value, '$.agent_id') = ?1

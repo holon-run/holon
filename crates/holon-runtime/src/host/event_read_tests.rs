@@ -28,8 +28,11 @@ impl serde::Serialize for BorrowedEvents<'_> {
 async fn finite_history_cold_read_matches_original_page_without_activation_or_live_publication(
 ) -> Result<()> {
     let (_home, host) = fixture().await?;
+    host.runtime_db().connection()?.execute_batch(
+        "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+    )?;
     let storage = host.agent_storage_read_only("default")?;
-    // A committed startup observation has no live Current qualification.
+    // An ordinary canonical append, not a live Current publication.
     let event = AuditEvent::legacy(
         "startup_external_side_effect_indeterminate",
         serde_json::json!({"index": 4}),
@@ -38,8 +41,8 @@ async fn finite_history_cold_read_matches_original_page_without_activation_or_li
         .audit_events()
         .append(Some("default"), &event)?;
     let revision: u64 = host.runtime_db().connection()?.query_row(
-        "SELECT revision FROM current_read_revisions WHERE agent_id='default'",
-        [],
+        "SELECT current_read_revision FROM audit_events WHERE audit_event_id=?1",
+        [&event.id],
         |row| row.get(0),
     )?;
     for order in [EventLogPageOrder::Asc, EventLogPageOrder::Desc] {
@@ -65,20 +68,30 @@ async fn finite_history_cold_read_matches_original_page_without_activation_or_li
     }
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     let after: u64 = host.runtime_db().connection()?.query_row(
-        "SELECT revision FROM current_read_revisions WHERE agent_id='default'",
-        [],
+        "SELECT current_read_revision FROM audit_events WHERE audit_event_id=?1",
+        [&event.id],
         |row| row.get(0),
     )?;
     assert_eq!(
         after, revision,
         "reads must not create Current publications"
     );
-    let qualifications: usize = host.runtime_db().connection()?.query_row(
-        "SELECT COUNT(*) FROM current_read_qualification WHERE record_id=?1",
+    // A copy restored after pruning can still have a valid canonical body
+    // and version. Neither makes it visible over the address tombstone.
+    host.runtime_db().connection()?.execute(
+        "INSERT INTO current_read_prune_tombstones
+         SELECT agent_id,identity_incarnation,'event',audit_event_id,current_read_revision+1
+         FROM audit_events WHERE audit_event_id=?1",
         [&event.id],
-        |row| row.get(0),
     )?;
-    assert_eq!(qualifications, 0);
+    let restored_id = event.id.as_str();
+    let page = host
+        .operator_event_page("default", None, Some(0), 5, EventLogPageOrder::Asc, |_| {
+            Ok(|candidate: &AuditEvent| candidate.id == restored_id)
+        })
+        .await?;
+    assert_eq!(page.events().len(), 0);
+    drop(page);
     host.shutdown().await?;
     Ok(())
 }

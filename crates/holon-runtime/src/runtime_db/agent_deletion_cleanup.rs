@@ -94,6 +94,7 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     // Domain projections are private content, not retained identity fences.
     ("current_read_qualification", "agent_id"),
     ("current_read_revisions", "agent_id"),
+    ("current_read_prune_tombstones", "agent_id"),
     ("input_query_birth_members", "agent_id"),
     ("input_query_birth_cursors", "agent_id"),
     ("input_evidence_execution_current_sources", "agent_id"),
@@ -2452,6 +2453,23 @@ mod tests {
                      VALUES ('agent',?1,'test',?1,1,'old','new','test','test','now')",
                     [agent],
                 )?;
+                tx.execute(
+                    "INSERT INTO current_read_revisions (agent_id,identity_incarnation,revision)
+                     VALUES (?1,1,7)",
+                    [agent],
+                )?;
+                tx.execute(
+                    "INSERT INTO current_read_qualification
+                     (agent_id,identity_incarnation,family,record_id,revision,qualification_state,content_digest)
+                     VALUES (?1,1,'queue',?2,7,'absent',NULL)",
+                    params![agent, format!("legacy-absent-{agent}")],
+                )?;
+                tx.execute(
+                    "INSERT INTO current_read_prune_tombstones
+                     (agent_id,identity_incarnation,family,record_id,prune_revision)
+                     VALUES (?1,1,'event',?2,8)",
+                    params![agent, format!("pruned-event-{agent}")],
+                )?;
                 Ok(())
             })?;
         }
@@ -2484,6 +2502,17 @@ mod tests {
         }
         for &(table, _) in DEPENDENT_TABLES {
             assert_eq!(exported[table].as_array().unwrap().len(), 1, "{table}");
+        }
+        assert_eq!(
+            exported["current_read_prune_tombstones"],
+            serde_json::json!([{
+                "agent_id": "a", "identity_incarnation": 1, "family": "event",
+                "record_id": "pruned-event-a", "prune_revision": 8
+            }])
+        );
+        for table in ["current_read_qualification", "current_read_revisions"] {
+            assert_eq!(exported[table].as_array().unwrap().len(), 1, "{table}");
+            assert_eq!(exported[table][0]["agent_id"], "a");
         }
         for &table in RETAINED_TABLES {
             assert!(!exported.contains_key(table), "{table}");
@@ -2522,6 +2551,18 @@ mod tests {
         }
         assert_eq!(db.external_triggers().latest_all()?, retained_triggers);
         db.transaction(|tx| {
+            for table in [
+                "current_read_prune_tombstones",
+                "current_read_qualification",
+                "current_read_revisions",
+            ] {
+                let owners: String = tx.query_row(
+                    &format!("SELECT group_concat(agent_id) FROM {table}"),
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(owners, "b", "{table}");
+            }
             for (table, value) in [("messages", "payload_json"), ("audit_events", "data_json")] {
                 let payload: String = tx.query_row(
                     &format!("SELECT {value} FROM {table} WHERE agent_id = 'b'"),

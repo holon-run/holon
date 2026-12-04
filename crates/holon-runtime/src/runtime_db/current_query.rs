@@ -5,8 +5,8 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::current_read_writes::{
-    digest, CommittedEventRead, CurrentAddressFact, CurrentFamily, CurrentRecord,
-    OwnedCurrentRecord,
+    address_was_pruned, current_revision, CommittedEventRead, CurrentAddressFact, CurrentFamily,
+    CurrentRecord, OwnedCurrentRecord,
 };
 use super::input_evidence_snapshot::read_material::InputReadMaterial;
 use crate::runtime::{
@@ -25,6 +25,12 @@ pub(crate) use event_page::prepare_event_page_with_scan;
 pub use event_page::{EventPageScan, PreparedEventPage};
 #[cfg(test)]
 pub(crate) use source_fixture::remove_qualified_terminal_queue_for_fixture;
+
+// Place the scope first so both finite history and live intervals can scan the
+// same generation's sequence index; a restored copy of a pruned ID stays hidden.
+const CURRENT_EVENT_SCOPE: &str = "agent_id=?1 AND identity_incarnation=?2
+     AND NOT EXISTS(SELECT 1 FROM current_read_prune_tombstones p
+                    WHERE p.family='event' AND p.record_id=audit_events.audit_event_id)";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CurrentSelection {
@@ -305,12 +311,12 @@ impl CurrentQuerySource {
                 && scheduler_metadata(tx, scope)? == self.baseline.scheduler,
             "Current writer query baseline needs preparation"
         );
-        // No body decode or new authority. Detect raw additions, removals and
-        // changes to the exact accepted selection before business SQL.
+        // No body decode or new authority. Revalidate the exact selection and
+        // the canonical revisions that backed its accepted bodies.
         if let Some(after) = self.selection.events_after {
             let count: usize = tx.query_row(
-                "SELECT COUNT(*) FROM audit_events WHERE agent_id=?1 AND event_seq>?2 AND event_seq<=?3",
-                params![scope.agent_id, after, self.baseline.event_cursor], |row| row.get(0),
+                &format!("SELECT COUNT(*) FROM audit_events WHERE {CURRENT_EVENT_SCOPE} AND event_seq>?3 AND event_seq<=?4"),
+                params![scope.agent_id, scope.identity_incarnation, after, self.baseline.event_cursor], |row| row.get(0),
             )?;
             ensure!(
                 count
@@ -335,14 +341,18 @@ impl CurrentQuerySource {
                 .context("Current Queue source needs preparation")?
             {
                 Some(body) => validate_body(tx, scope, CurrentFamily::Queue, body)?,
-                None => ensure!(
-                    !tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM queue_entries WHERE message_id=?1)",
-                        [id],
-                        |row| row.get::<_, bool>(0)
-                    )?,
-                    "Current absent Queue address changed"
-                ),
+                None => {
+                    if !address_was_pruned(tx, CurrentFamily::Queue, id)? {
+                        ensure!(
+                            !tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM queue_entries WHERE message_id=?1)",
+                                [id],
+                                |row| row.get::<_, bool>(0)
+                            )?,
+                            "Current absent Queue address changed"
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -478,7 +488,9 @@ fn validate_body(
     let row = rows.next()?.context("Current accepted body was removed")?;
     ensure!(
         row.get_ref(0)?.as_str()? == scope.agent_id
-            && digest(row.get_ref(1)?.as_str()?) == body.content_digest,
+            && row.get::<_, Option<u64>>(2)? == Some(scope.identity_incarnation)
+            && row.get::<_, Option<i64>>(3)? == Some(body.revision)
+            && !address_was_pruned(tx, family, id)?,
         "Current accepted body changed outside its original writer"
     );
     Ok(())
@@ -486,8 +498,8 @@ fn validate_body(
 
 pub(crate) fn event_cursor(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<u64> {
     Ok(tx.query_row(
-        "SELECT COALESCE(MAX(event_seq),0) FROM audit_events WHERE agent_id=?1",
-        [&scope.agent_id],
+        &format!("SELECT COALESCE(MAX(event_seq),0) FROM audit_events WHERE {CURRENT_EVENT_SCOPE}"),
+        params![scope.agent_id, scope.identity_incarnation],
         |row| row.get(0),
     )?)
 }
@@ -561,14 +573,11 @@ fn prepare_inner(
         selection.events_after.is_none_or(|after| after <= cursor),
         "Current query frontier is not prepared"
     );
-    let revision = tx.query_row(
-        "SELECT revision FROM current_read_revisions WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation], |row| row.get::<_, u64>(0),
-    ).optional()?.unwrap_or(0);
+    let revision = u64::try_from(current_revision(tx, scope)?)?;
     let (count, raw): (usize, usize) = match selection.events_after {
         Some(after) => tx.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(length(CAST(audit_event_id AS BLOB))),0) FROM audit_events WHERE agent_id=?1 AND event_seq>?2 AND event_seq<=?3",
-            params![scope.agent_id, after, cursor], |row| Ok((row.get(0)?,row.get(1)?)),
+            &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(audit_event_id AS BLOB))),0) FROM audit_events WHERE {CURRENT_EVENT_SCOPE} AND event_seq>?3 AND event_seq<=?4"),
+            params![scope.agent_id, scope.identity_incarnation, after, cursor], |row| Ok((row.get(0)?,row.get(1)?)),
         )?,
         None => (0, 0),
     };
@@ -595,10 +604,15 @@ fn prepare_inner(
     }
     let mut events = BTreeMap::new();
     if let Some(after) = selection.events_after {
-        let mut statement = tx.prepare(
-            "SELECT audit_event_id,event_seq FROM audit_events WHERE agent_id=?1 AND event_seq>?2 AND event_seq<=?3 ORDER BY event_seq",
-        )?;
-        let mut rows = statement.query(params![scope.agent_id, after, cursor])?;
+        let mut statement = tx.prepare(&format!(
+            "SELECT audit_event_id,event_seq FROM audit_events WHERE {CURRENT_EVENT_SCOPE} AND event_seq>?3 AND event_seq<=?4 ORDER BY event_seq",
+        ))?;
+        let mut rows = statement.query(params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            after,
+            cursor
+        ])?;
         while let Some(row) = rows.next()? {
             ensure!(events.len() < count, "Current source interval changed");
             let id = row.get_ref(0)?.as_str()?;
@@ -667,18 +681,12 @@ fn load_body(
     id: &str,
     material: &mut InputReadMaterial<'_>,
 ) -> Result<Option<Arc<OwnedCurrentRecord>>> {
+    if address_was_pruned(tx, family, id)? {
+        return Ok(None);
+    }
     let mut statement = tx.prepare_cached(family.sql())?;
     let mut rows = statement.query([id])?;
     let Some(row) = rows.next()? else {
-        let state = tx.query_row(
-            "SELECT qualification_state FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-            params![scope.agent_id, scope.identity_incarnation, family.name(), id],
-            |row| row.get::<_, String>(0),
-        ).optional()?;
-        ensure!(
-            matches!(state.as_deref(), Some("unborn" | "absent")),
-            "Current absent address needs preparation"
-        );
         return Ok(None);
     };
     let payload = row.get_ref(1)?.as_str()?;
@@ -686,14 +694,15 @@ fn load_body(
         row.get_ref(0)?.as_str()? == scope.agent_id,
         "Current body owner differs"
     );
-    let hash = digest(payload);
-    let qualified = tx.query_row(
-        "SELECT qualification_state='qualified' AND content_digest=?5 FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-        params![scope.agent_id, scope.identity_incarnation, family.name(), id, hash],
-        |row| row.get::<_, bool>(0),
-    ).optional()?.unwrap_or(false);
-    ensure!(qualified, "Current body needs original writer preparation");
-    decode_body(tx, scope, family, id, payload, hash, material, None).map(Some)
+    let revision = row
+        .get::<_, Option<i64>>(3)?
+        .filter(|&revision| revision > 0)
+        .context("Current body needs original writer preparation")?;
+    ensure!(
+        row.get::<_, Option<u64>>(2)? == Some(scope.identity_incarnation),
+        "Current body generation differs"
+    );
+    decode_body(tx, scope, family, id, payload, revision, material, None).map(Some)
 }
 
 // Shared decoding and accounting, not read authority. Live callers validate
@@ -704,7 +713,7 @@ fn decode_body(
     family: CurrentFamily,
     id: &str,
     payload: &str,
-    content_digest: String,
+    revision: i64,
     material: &mut InputReadMaterial<'_>,
     mut costs: Option<&mut event_page::EventPageCosts>,
 ) -> Result<Arc<OwnedCurrentRecord>> {
@@ -770,7 +779,7 @@ fn decode_body(
     };
     Ok(Arc::new(OwnedCurrentRecord {
         record,
-        content_digest,
+        revision,
         _address_material: address_material,
         _material: guard,
     }))

@@ -27330,9 +27330,9 @@ mod tests {
         host.runtime_db()
             .transaction(|tx| {
                 let qualified: usize = tx.query_row(
-                    "SELECT COUNT(*) FROM current_read_qualification
-                     WHERE agent_id=?1 AND family='event' AND record_id=?2
-                       AND qualification_state='qualified'",
+                    "SELECT COUNT(*) FROM audit_events
+                     WHERE agent_id=?1 AND audit_event_id=?2
+                       AND identity_incarnation>0 AND current_read_revision>0",
                     rusqlite::params![agent_id, recovered.id],
                     |row| row.get(0),
                 )?;
@@ -27373,6 +27373,13 @@ mod tests {
         if cold_restart {
             runtime.wait_for_bootstrap().await.unwrap();
             host.shutdown_runtime_recovery_coordinator().await;
+            host.runtime_db()
+                .connection()
+                .unwrap()
+                .execute_batch(
+                    "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+                )
+                .unwrap();
         }
         runtime.inject_operator_dispatch_reader_failure(after_provider);
         let message = runtime

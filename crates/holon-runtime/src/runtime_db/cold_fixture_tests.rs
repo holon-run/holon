@@ -294,7 +294,13 @@ fn full_cold_combination_preserves_qualification_birth_queue_and_result_head() -
     )?;
     assert_eq!(qualified, 6);
     assert_eq!(count(&db, "input_query_birth_members")?, 6);
-    assert_eq!(count(&db, "current_read_qualification")?, 1);
+    let qualified_queue: usize = connection.query_row(
+        "SELECT COUNT(*) FROM queue_entries WHERE agent_id='cold-fixture'
+         AND identity_incarnation=1 AND current_read_revision>0",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(qualified_queue, 1);
     let head = result_head(&db)?;
     assert_eq!(head["brief_id"], brief.id);
     assert_eq!(head["transcript_entry_id"], transcript.id);

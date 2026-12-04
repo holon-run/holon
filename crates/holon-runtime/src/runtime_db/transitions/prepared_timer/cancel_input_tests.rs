@@ -200,7 +200,9 @@ fn saved(f: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
         "input_query_birth_members",
         "scheduling_domain_current",
         "scheduling_domain_records",
-        "current_read_qualification",
+        "queue_entries",
+        "audit_events",
+        "current_read_prune_tombstones",
     ] {
         let mut statement = connection.prepare(&format!("SELECT * FROM {table}"))?;
         let columns = statement.column_count();

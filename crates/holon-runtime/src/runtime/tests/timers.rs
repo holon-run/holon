@@ -3626,7 +3626,6 @@ async fn terminal_timer_retirement_rolls_back_with_queue_transition() {
 #[tokio::test(start_paused = true)]
 async fn timer_fire_with_persisted_working_memory_keeps_exact_wait_and_acks() {
     use crate::types::{ActiveEpisodeBuilder, WorkItemPlanStatus, WorkingMemorySnapshot};
-    use sha2::{Digest, Sha256};
 
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
@@ -3870,19 +3869,19 @@ async fn timer_fire_with_persisted_working_memory_keeps_exact_wait_and_acks() {
         db.agent_states().latest("default").unwrap().unwrap(),
         "installed State ACK must equal the committed original writer result"
     );
-    let (qualification, digest, payload): (String, String, String) = connection
+    let (revision, payload): (u64, String) = connection
         .query_row(
-            "SELECT q.qualification_state,q.content_digest,c.payload_json
-         FROM current_read_qualification q JOIN queue_entries c
-           ON c.message_id=q.record_id AND c.agent_id=q.agent_id
-         WHERE q.agent_id='default' AND q.identity_incarnation=?1
-           AND q.family='queue' AND q.record_id=?2",
+            "SELECT current_read_revision,payload_json FROM queue_entries
+             WHERE agent_id='default' AND identity_incarnation=?1 AND message_id=?2",
             rusqlite::params![runtime.inner.identity_incarnation, wake.message_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(qualification, "qualified");
-    assert_eq!(digest, format!("{:x}", Sha256::digest(payload.as_bytes())));
+    assert!(revision > 0);
+    assert_eq!(
+        serde_json::from_str::<QueueEntryRecord>(&payload).unwrap(),
+        queue
+    );
     use crate::runtime::resident_scheduling::{
         SchedulingAvailability, SchedulingCoverage, SchedulingFamily, SchedulingKey,
     };

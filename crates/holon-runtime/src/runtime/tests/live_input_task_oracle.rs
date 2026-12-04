@@ -4,7 +4,6 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::{
     runtime::{
@@ -196,14 +195,15 @@ fn current_facts(db: &RuntimeDb, run: &LiveCommandRun, event_kind: &str) -> Resu
             result.push((address, format!("{fact:?}"), None));
             continue;
         };
-        let CurrentAddressFact::Qualified(ref digest) = fact else {
+        let CurrentAddressFact::Qualified(revision) = fact else {
             anyhow::bail!("Current body lacks exact qualification");
         };
         let (sql, body) = match record.record() {
             CurrentRecord::Queue(queue) => {
                 assert_eq!(key.0, CurrentFamily::Queue);
                 (
-                    "SELECT payload_json FROM queue_entries WHERE message_id=?1",
+                    "SELECT payload_json, identity_incarnation, current_read_revision
+                     FROM queue_entries WHERE message_id=?1",
                     serde_json::to_value(queue)?,
                 )
             }
@@ -215,13 +215,18 @@ fn current_facts(db: &RuntimeDb, run: &LiveCommandRun, event_kind: &str) -> Resu
                 assert_eq!(event.data["result_identities"], serde_json::json!([]));
                 events += 1;
                 (
-                    "SELECT data_json FROM audit_events WHERE audit_event_id=?1",
+                    "SELECT data_json, identity_incarnation, current_read_revision
+                     FROM audit_events WHERE audit_event_id=?1",
                     serde_json::to_value(event)?,
                 )
             }
         };
-        let payload: String = connection.query_row(sql, [&key.1], |row| row.get(0))?;
-        assert_eq!(digest, &format!("{:x}", Sha256::digest(payload.as_bytes())));
+        let (payload, incarnation, persisted_revision): (String, u64, i64) =
+            connection.query_row(sql, [&key.1], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        assert_eq!(incarnation, ack.scope.identity_incarnation);
+        assert_eq!(revision, persisted_revision);
         assert_eq!(body, serde_json::from_str::<Value>(&payload)?);
         result.push((address, format!("{fact:?}"), Some(body)));
     }

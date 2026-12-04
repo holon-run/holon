@@ -727,6 +727,14 @@ The target model should therefore rename or document `events.jsonl` as
 `audit_events`. It may reference state rows and evidence rows, but it must not
 be promoted into the state-recovery source of truth.
 
+Agent-scoped Current reads use the generation and revision on the canonical
+`queue_entries` and `audit_events` rows. Both columns are positive integers or
+both are `NULL`; an unbound row cannot authorize a Current read. The live
+reader and cold Event pagination do not recompute historical payload digests.
+Retention records the address and prune revision before removing an owned
+row, so reinserting the same old body cannot make it visible again. These
+tombstones carry no body and are removed with the agent's private data.
+
 ### Canonical current-state tables
 
 Holon-owned lifecycle state should be represented by normal database tables with

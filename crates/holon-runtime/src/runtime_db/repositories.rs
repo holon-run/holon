@@ -1020,6 +1020,11 @@ fn reject_unowned_agent_records_on(connection: &Connection, agent_id: &str) -> R
         "SELECT EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM current_read_qualification WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM current_read_revisions WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM queue_entries
+                       WHERE agent_id = ?1 AND identity_incarnation > 0)
+             OR EXISTS(SELECT 1 FROM audit_events
+                       WHERE agent_id = ?1 AND identity_incarnation > 0)
+             OR EXISTS(SELECT 1 FROM current_read_prune_tombstones WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM dispatch_memory_checkpoints WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM dispatch_memory_legacy_dispatches WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM control_cancellation_obligations WHERE agent_id = ?1)
@@ -1041,6 +1046,8 @@ fn reject_unowned_agent_records_on(connection: &Connection, agent_id: &str) -> R
              OR EXISTS(SELECT 1 FROM briefs WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM messages WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM queue_entries WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM audit_events WHERE agent_id = ?1)
+             OR EXISTS(SELECT 1 FROM work_item_continuations WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM turn_records WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM execution_protocol_partitions WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM execution_protocol_work_items WHERE agent_id = ?1)

@@ -8,8 +8,6 @@ use crate::{
     runtime_db::context_inputs::ContextScopeFacts,
     types::{AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility},
 };
-use sha2::{Digest, Sha256};
-
 struct Fixture {
     _home: tempfile::TempDir,
     setup: RuntimeStorageSetup,
@@ -109,13 +107,13 @@ fn unloaded_audit_closes_metadata_phase_and_releases_original_owner() -> Result<
             )?;
             assert!(reservation.recovery()?.is_none());
             f.setup.runtime_db.transaction(|tx| {
-                let qualification: String = tx.query_row(
-                    "SELECT qualification_state FROM current_read_qualification
-                     WHERE agent_id=?1 AND identity_incarnation=?2 AND family='event' AND record_id=?3",
+                let revision: u64 = tx.query_row(
+                    "SELECT current_read_revision FROM audit_events
+                     WHERE agent_id=?1 AND identity_incarnation=?2 AND audit_event_id=?3",
                     rusqlite::params![f.scope.agent_id, f.scope.identity_incarnation, event.id],
                     |row| row.get(0),
                 )?;
-                assert_eq!(qualification, "qualified");
+                assert!(revision > 0);
                 Ok(())
             })?;
         }
@@ -218,16 +216,17 @@ fn bootstrap_audit_original_body_and_receipt_do_not_write_state() -> Result<()> 
         let events = f.setup.storage.read_recent_events(8)?;
         let actual = events.iter().find(|actual| actual.id == event.id).unwrap();
         assert!(actual.event_seq > 0);
-        let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(actual)?));
+        assert_eq!(actual.data, event.data);
         f.setup.runtime_db.transaction(|tx| {
-            let qualified: (String, String) = tx.query_row(
-                "SELECT qualification_state,content_digest FROM current_read_qualification
-                 WHERE agent_id=?1 AND identity_incarnation=?2 AND family='event' AND record_id=?3",
+            let (revision, body): (u64, String) = tx.query_row(
+                "SELECT current_read_revision,data_json FROM audit_events
+                 WHERE agent_id=?1 AND identity_incarnation=?2 AND audit_event_id=?3",
                 rusqlite::params![f.scope.agent_id, f.scope.identity_incarnation, event.id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(qualified.0, "qualified");
-            assert_eq!(qualified.1, hash);
+            assert!(revision > 0);
+            let stored: AuditEvent = serde_json::from_str(&body)?;
+            assert_eq!(serde_json::to_value(stored)?, serde_json::to_value(actual)?);
             let receipt: usize = tx.query_row(
                 "SELECT COUNT(*) FROM input_mutation_receipts WHERE command_nonce=?1 AND family='audit'",
                 [&event.id], |row| row.get(0),
@@ -244,8 +243,7 @@ fn bootstrap_audit_original_body_and_receipt_do_not_write_state() -> Result<()> 
 }
 
 #[test]
-fn bootstrap_audit_failure_keeps_prior_metadata_known_and_rolls_back_its_qualification(
-) -> Result<()> {
+fn bootstrap_audit_failure_keeps_prior_metadata_known_and_rolls_back_ownership() -> Result<()> {
     let f = Fixture::new(true)?;
     let owner = MutationOwner::standalone(&f.scope.agent_id, f.scope.identity_incarnation);
     let mut reservation = owner.try_reserve()?;
@@ -275,7 +273,7 @@ fn bootstrap_audit_failure_keeps_prior_metadata_known_and_rolls_back_its_qualifi
         .has_event_by_id(&event.id)?);
     f.setup.runtime_db.transaction(|tx| {
         let addresses: usize = tx.query_row(
-            "SELECT COUNT(*) FROM current_read_qualification WHERE record_id=?1",
+            "SELECT COUNT(*) FROM current_read_prune_tombstones WHERE family='event' AND record_id=?1",
             [&event.id],
             |row| row.get(0),
         )?;
@@ -289,16 +287,27 @@ fn bootstrap_audit_failure_keeps_prior_metadata_known_and_rolls_back_its_qualifi
 fn bootstrap_audit_raw_address_is_not_adopted() -> Result<()> {
     let f = Fixture::new(true)?;
     let event = AuditEvent::legacy("raw_bootstrap_audit", serde_json::json!({}));
-    f.setup.storage.append_event(&event)?;
+    let mut raw = event.clone();
+    raw.event_seq = 100;
+    raw.event_log_epoch = f.setup.runtime_db.event_log_epoch()?;
+    f.setup.runtime_db.transaction(|tx| {
+        holon_storage::evidence::insert_audit_event_with_sequence_tx(
+            tx,
+            Some(&f.scope.agent_id),
+            &raw,
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+    })?;
     f.append(None, event.clone())?;
     f.setup.runtime_db.transaction(|tx| {
-        let status: String = tx.query_row(
-            "SELECT qualification_state FROM current_read_qualification
-             WHERE agent_id=?1 AND identity_incarnation=?2 AND family='event' AND record_id=?3",
-            rusqlite::params![f.scope.agent_id, f.scope.identity_incarnation, event.id],
-            |row| row.get(0),
+        let ownership: (Option<u64>, Option<u64>) = tx.query_row(
+            "SELECT identity_incarnation,current_read_revision FROM audit_events
+             WHERE agent_id=?1 AND audit_event_id=?2",
+            rusqlite::params![f.scope.agent_id, event.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        assert_eq!(status, "unprepared");
+        assert_eq!(ownership, (None, None));
         Ok(())
     })?;
     Ok(())
@@ -388,7 +397,7 @@ fn bootstrap_audit_rejects_foreign_prior_and_owner_before_settling_metadata() ->
             f.setup.runtime_db.transaction(|tx| {
                 let (receipts, addresses): (usize, usize) = tx.query_row(
                     "SELECT (SELECT COUNT(*) FROM input_mutation_receipts),
-                            (SELECT COUNT(*) FROM current_read_qualification)",
+                            (SELECT COUNT(*) FROM audit_events WHERE identity_incarnation>0)",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;

@@ -63,6 +63,23 @@ fn attempt(
     })
 }
 
+fn insert_unowned_event(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    event: &AuditEvent,
+    seq: u64,
+) -> Result<()> {
+    let mut event = event.clone();
+    event.event_seq = seq;
+    holon_storage::evidence::insert_audit_event_with_sequence_tx(
+        tx,
+        Some(agent_id),
+        &event,
+        |_| Ok(()),
+        |_| Ok(()),
+    )
+}
+
 #[test]
 fn cached_current_statements_rebind_addresses_and_observe_commits_not_old_results() -> Result<()> {
     use crate::runtime_db::current_query::{prepare, CurrentSelection};
@@ -116,12 +133,12 @@ fn cached_current_statements_rebind_addresses_and_observe_commits_not_old_result
     assert_eq!(next[&a.id], serde_json::json!({"version": 3}));
     assert_eq!(next[&b.id], b.data);
     assert_eq!(first[&a.id], a.data);
-    // A cached SQL program must still reject an unqualified body mutation.
+    // The row is authoritative even when a valid body changes at the same revision.
     f.db.connection()?.execute(
         "UPDATE audit_events SET data_json=json_set(data_json,'$.data.version',4) WHERE audit_event_id=?1",
         [&a.id],
     )?;
-    assert!(read().is_err());
+    assert_eq!(read()?[&a.id], serde_json::json!({"version": 4}));
     Ok(())
 }
 
@@ -225,11 +242,11 @@ fn current_canonical_event_ack_is_checked_before_its_single_owning_clone() -> Re
         if tamper {
             assert!(format!("{:#}", result.unwrap_err())
                 .contains("Current canonical ACK differs from SQL payload"));
-            let counts: (usize, usize, usize) = f.db.connection()?.query_row(
-                "SELECT (SELECT COUNT(*) FROM audit_events),(SELECT COUNT(*) FROM current_read_revisions),(SELECT COUNT(*) FROM current_read_qualification)",
-                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            let counts: (usize, usize) = f.db.connection()?.query_row(
+                "SELECT (SELECT COUNT(*) FROM audit_events),(SELECT COUNT(*) FROM current_read_prune_tombstones)",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(counts, (0, 0, 0));
+            assert_eq!(counts, (0, 0));
         } else {
             let ack = result?;
             ack.validate_binding(&f.scope, &ledger)?;
@@ -394,7 +411,7 @@ fn current_canonical_queue_ack_matches_sql_before_clone_and_rolls_back_tampering
             assert!(format!("{:#}", result.unwrap_err())
                 .contains("Current canonical ACK differs from SQL payload"));
             let counts: (usize, usize) = f.db.connection()?.query_row(
-                "SELECT (SELECT COUNT(*) FROM queue_entries),(SELECT COUNT(*) FROM current_read_qualification)",
+                "SELECT (SELECT COUNT(*) FROM queue_entries),(SELECT COUNT(*) FROM current_read_prune_tombstones)",
                 [], |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             assert_eq!(counts, (0, 0));
@@ -484,7 +501,7 @@ fn current_install_rejects_an_old_body_even_at_the_same_qualified_address() -> R
 }
 
 #[test]
-fn current_body_above_legacy_hint_commits_original_write_and_qualification() -> Result<()> {
+fn current_body_above_legacy_hint_commits_original_write_and_ownership() -> Result<()> {
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let event = AuditEvent::legacy(
@@ -566,7 +583,7 @@ fn current_generated_addresses_cover_original_and_command_waits_not_late_or_raw(
         );
         let mut raw = AuditEvent::legacy("raw", serde_json::json!({}));
         raw.id = ids[1].clone();
-        append_audit_event_tx(tx, Some(&f.scope.agent_id), &raw)?;
+        insert_unowned_event(tx, &f.scope.agent_id, &raw, 100)?;
         let mut native = NativeInputWriteProof::prepare_tx(
             tx,
             &f.scope,
@@ -638,13 +655,10 @@ fn current_generated_addresses_ignore_legacy_hint_without_publishing_during_prep
         })?;
         Ok(())
     })?;
-    // First preparation may initialize the original scope at revision zero;
-    // preparing generated addresses must not publish a new revision or facts.
-    let revision: u64 = f.db.connection()?.query_row(
-        "SELECT revision FROM current_read_revisions WHERE agent_id=?1 AND identity_incarnation=?2",
-        rusqlite::params![f.scope.agent_id, f.scope.identity_incarnation],
-        |row| row.get(0),
-    )?;
+    // Preparing generated addresses must not publish a revision or store facts.
+    let revision = f
+        .db
+        .transaction(|tx| crate::runtime_db::current_read_writes::current_revision(tx, &f.scope))?;
     assert_eq!(revision, 0);
     assert_eq!(qualified_count(&f)?, qualified_before);
     assert_eq!(ledger.report()?.observed_bytes, 0);
@@ -690,56 +704,51 @@ fn current_finish_rejects_a_different_material_ledger_before_commit() -> Result<
         })
         .unwrap_err();
     assert!(format!("{error:#}").contains("owned material ledger differs"));
-    let counts: (usize, usize, usize) = f.db.connection()?.query_row(
-        "SELECT (SELECT COUNT(*) FROM audit_events),(SELECT COUNT(*) FROM current_read_revisions),(SELECT COUNT(*) FROM current_read_qualification)",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    let counts: (usize, usize) = f.db.connection()?.query_row(
+        "SELECT (SELECT COUNT(*) FROM audit_events),(SELECT COUNT(*) FROM current_read_prune_tombstones)",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    assert_eq!(counts, (0, 0, 0));
+    assert_eq!(counts, (0, 0));
     Ok(())
 }
 
 #[test]
 fn current_installed_missing_schema_is_not_legacy_absence() -> Result<()> {
-    for tables in [
-        "DROP TABLE current_read_qualification;",
-        "DROP TABLE current_read_revisions;",
-        "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
-    ] {
-        let f = Fixture::new()?;
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        f.db.connection()?.execute_batch(tables)?;
-        let error = attempt(&f, &ledger, &[], &[], |_| Ok(())).unwrap_err();
-        assert!(format!("{error:#}").contains("installed Current source is incomplete"));
-        // Only a genuinely uninstalled source may return None.
-        f.db.connection()?.execute_batch(
-            "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
-        )?;
+    let f = Fixture::new()?;
+    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
+    f.db.connection()?
+        .execute_batch("DROP TABLE current_read_prune_tombstones;")?;
+    let error = attempt(&f, &ledger, &[], &[], |_| Ok(())).unwrap_err();
+    assert!(format!("{error:#}").contains("installed Current source is incomplete"));
+    // Only a genuinely uninstalled source may return None.
+    assert_eq!(
         f.db.connection()?.execute(
-            "DELETE FROM schema_migrations WHERE version>=?1",
-            [crate::runtime_db::current_read_writes::VERSION],
-        )?;
-        f.db.transaction(|tx| {
-            let mut native = NativeInputWriteProof::prepare_tx(
-                tx,
-                &f.scope,
-                &ledger,
-                (4 * 1024 * 1024, 4096),
-                None,
-                |_| Ok(()),
-            )?
-            .context("original Native source")?;
-            let current = native.with_input_phase(tx, &ledger, None, |material| {
-                OriginalCurrentWrites::prepare(tx, &f.scope, material, |_| Ok(()))
-            })?;
-            assert!(current.is_none());
-            Ok(())
+            "DELETE FROM schema_migrations WHERE name='canonical_current_read_ownership'",
+            [],
+        )?,
+        1
+    );
+    f.db.transaction(|tx| {
+        let mut native = NativeInputWriteProof::prepare_tx(
+            tx,
+            &f.scope,
+            &ledger,
+            (4 * 1024 * 1024, 4096),
+            None,
+            |_| Ok(()),
+        )?
+        .context("original Native source")?;
+        let current = native.with_input_phase(tx, &ledger, None, |material| {
+            OriginalCurrentWrites::prepare(tx, &f.scope, material, |_| Ok(()))
         })?;
-    }
+        assert!(current.is_none());
+        Ok(())
+    })?;
     Ok(())
 }
 
 #[test]
-fn current_deleting_scope_keeps_original_qualification_but_cannot_birth() -> Result<()> {
+fn current_deleting_scope_can_update_owned_rows_but_cannot_ack_new_addresses() -> Result<()> {
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let known = AuditEvent::legacy("before-deleting", serde_json::json!({}));
@@ -772,16 +781,26 @@ fn current_deleting_scope_keeps_original_qualification_but_cannot_birth() -> Res
         fact,
         crate::runtime_db::current_read_writes::CurrentAddressFact::Unprepared
     )));
+    // A deleting scope can still record diagnostics, but cannot own new Current addresses.
     assert_eq!(qualified_count(&f)?, 1);
+    let owner = f.db.connection()?.query_row(
+        "SELECT identity_incarnation FROM audit_events WHERE audit_event_id=?1",
+        [&new.id],
+        |row| row.get::<_, Option<i64>>(0),
+    )?;
+    assert_eq!(owner, None);
     assert_eq!(denied.base_revision, next.revision);
-    assert_eq!(denied.revision, next.revision + 1);
+    assert_eq!(denied.revision, next.revision);
     Ok(())
 }
 
 fn qualified_count(f: &Fixture) -> Result<usize> {
     Ok(f.db.connection()?.query_row(
-        "SELECT COUNT(*) FROM current_read_qualification WHERE qualification_state='qualified'",
-        [],
+        "SELECT (SELECT COUNT(*) FROM queue_entries
+                 WHERE agent_id=?1 AND identity_incarnation=?2 AND current_read_revision>0)
+              + (SELECT COUNT(*) FROM audit_events
+                 WHERE agent_id=?1 AND identity_incarnation=?2 AND current_read_revision>0)",
+        params![f.scope.agent_id, f.scope.identity_incarnation],
         |row| row.get(0),
     )?)
 }
@@ -817,10 +836,7 @@ fn current_unborn_observation_does_not_qualify_an_earlier_raw_insertion() -> Res
     let keys = [(CurrentFamily::Event, event.id.as_str())];
     let unborn = attempt(&f, &ledger, &keys, &keys, |_| Ok(()))?;
     assert_eq!(unborn.facts().get(&key), Some(&CurrentAddressFact::Unborn));
-    f.db.transaction(|tx| {
-        append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
-        Ok(())
-    })?;
+    f.db.transaction(|tx| insert_unowned_event(tx, &f.scope.agent_id, &event, 1))?;
     let denied = attempt(&f, &ledger, &keys, &keys, |_| Ok(()))?;
     assert!(!denied.is_complete());
     assert_eq!(
@@ -845,8 +861,7 @@ fn current_unborn_observation_cannot_birth_in_deleting_scope() -> Result<()> {
         [&f.scope.agent_id],
     )?;
     let denied = attempt(&f, &ledger, &keys, &keys, |tx| {
-        append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
-        Ok(())
+        insert_unowned_event(tx, &f.scope.agent_id, &event, 1)
     })?;
     assert!(!denied.is_complete());
     assert_eq!(
@@ -864,10 +879,30 @@ fn current_original_delete_keeps_absence_fence_and_cannot_rebirth() -> Result<()
     let event = AuditEvent::legacy("current-delete", serde_json::json!({}));
     let key = (CurrentFamily::Event, event.id.clone());
     let keys = [(CurrentFamily::Event, event.id.as_str())];
+    let read = || {
+        f.db.transaction(|tx| {
+            crate::runtime_db::current_query::prepare_event_page(
+                tx,
+                &f.scope,
+                &ledger,
+                None,
+                Some(0),
+                10,
+                crate::storage::EventLogPageOrder::Asc,
+                |_| true,
+            )
+        })
+    };
     let born = attempt(&f, &ledger, &keys, &keys, |tx| {
         append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
         Ok(())
     })?;
+    let original_page = read()?;
+    let original = original_page
+        .events()
+        .next()
+        .context("event before pruning")?;
+    assert_eq!(original.id, event.id);
     let removed = attempt(&f, &ledger, &keys, &keys, |tx| {
         tx.execute(
             "DELETE FROM audit_events WHERE audit_event_id=?1",
@@ -883,9 +918,26 @@ fn current_original_delete_keeps_absence_fence_and_cannot_rebirth() -> Result<()
     let absent = attempt(&f, &ledger, &keys, &keys, |_| Ok(()))?;
     assert!(absent.is_complete());
     assert_eq!(absent.facts(), removed.facts());
-    // This is a negative address fact, never new body-birth authority.
+    let prune_revision: u64 = f.db.connection()?.query_row(
+        "SELECT prune_revision FROM current_read_prune_tombstones
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND family='event' AND record_id=?3",
+        params![f.scope.agent_id, f.scope.identity_incarnation, event.id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(prune_revision, removed.revision);
+    assert!(f
+        .db
+        .audit_events()
+        .append(Some(&f.scope.agent_id), &event)
+        .is_err());
+    // Even a raw reinsertion with canonical ownership cannot revive this address.
     let reborn = attempt(&f, &ledger, &keys, &keys, |tx| {
-        append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
+        insert_unowned_event(tx, &f.scope.agent_id, original, original.event_seq)?;
+        tx.execute(
+            "UPDATE audit_events SET identity_incarnation=?2,current_read_revision=?3
+             WHERE audit_event_id=?1",
+            params![event.id, f.scope.identity_incarnation, prune_revision],
+        )?;
         Ok(())
     })?;
     assert!(!reborn.is_complete());
@@ -893,7 +945,7 @@ fn current_original_delete_keeps_absence_fence_and_cannot_rebirth() -> Result<()
         reborn.facts().get(&key),
         Some(&CurrentAddressFact::Unprepared)
     );
-    assert_eq!(qualified_count(&f)?, 0);
+    assert_eq!(read()?.events().len(), 0);
     assert!(born.qualifies(&key));
     assert_eq!(removed.facts().get(&key), Some(&CurrentAddressFact::Absent));
     Ok(())
@@ -908,7 +960,11 @@ fn current_raw_and_late_deletions_do_not_become_known_absence() -> Result<()> {
         let key = (CurrentFamily::Event, event.id.clone());
         let keys = [(CurrentFamily::Event, event.id.as_str())];
         f.db.transaction(|tx| {
-            append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
+            if late {
+                append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
+            } else {
+                insert_unowned_event(tx, &f.scope.agent_id, &event, 100)?;
+            }
             Ok(())
         })?;
         let removed = attempt(&f, &ledger, if late { &[] } else { &keys }, &keys, |tx| {
@@ -923,44 +979,48 @@ fn current_raw_and_late_deletions_do_not_become_known_absence() -> Result<()> {
             removed.facts().get(&key),
             Some(&CurrentAddressFact::Unprepared)
         );
-        // Clearing canonical storage cannot launder the raw/late address.
-        let absent = attempt(&f, &ledger, &keys, &keys, |_| Ok(()))?;
-        assert!(!absent.is_complete());
-        assert_eq!(absent.facts(), removed.facts());
-        let retry = attempt(&f, &ledger, &keys, &keys, |tx| {
-            append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
-            Ok(())
-        })?;
-        assert!(!retry.is_complete());
-        assert_eq!(retry.facts(), removed.facts());
+        // Only a deletion that observed an owned address may persist absence.
+        let next = attempt(&f, &ledger, &keys, &keys, |_| Ok(()))?;
+        assert_eq!(next.facts().get(&key), Some(&CurrentAddressFact::Unborn));
     }
     assert_eq!(qualified_count(&f)?, 0);
     Ok(())
 }
 
 #[test]
-fn current_absence_does_not_cross_incarnation() -> Result<()> {
+fn current_old_incarnation_tombstone_does_not_advance_the_new_scope() -> Result<()> {
     let mut f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let event = AuditEvent::legacy("incarnation-absence", serde_json::json!({}));
     let keys = [(CurrentFamily::Event, event.id.as_str())];
-    let absent = attempt(&f, &ledger, &keys, &keys, |_| Ok(()))?;
+    attempt(&f, &ledger, &keys, &keys, |tx| {
+        append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
+        Ok(())
+    })?;
+    let absent = attempt(&f, &ledger, &keys, &keys, |tx| {
+        tx.execute(
+            "DELETE FROM audit_events WHERE audit_event_id=?1",
+            [&event.id],
+        )?;
+        Ok(())
+    })?;
     assert!(absent.is_complete());
+    assert_eq!(absent.revision, 2);
     f.scope.identity_incarnation += 1;
     f.db.connection()?.execute(
         "UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',?2) WHERE agent_id=?1",
         params![f.scope.agent_id, f.scope.identity_incarnation],
     )?;
-    let reborn = attempt(&f, &ledger, &keys, &keys, |tx| {
-        append_audit_event_tx(tx, Some(&f.scope.agent_id), &event)?;
+    let replacement = AuditEvent::legacy("new-scope", serde_json::json!({}));
+    let new_keys = [(CurrentFamily::Event, replacement.id.as_str())];
+    let born = attempt(&f, &ledger, &new_keys, &new_keys, |tx| {
+        append_audit_event_tx(tx, Some(&f.scope.agent_id), &replacement)?;
         Ok(())
     })?;
-    assert!(!reborn.is_complete());
-    assert!(reborn
-        .facts()
-        .values()
-        .all(|fact| *fact == CurrentAddressFact::Unprepared));
-    assert_eq!(qualified_count(&f)?, 0);
+    assert!(born.is_complete());
+    assert_eq!(born.base_revision, 0);
+    assert_eq!(born.revision, 1);
+    assert_eq!(qualified_count(&f)?, 1);
     Ok(())
 }
 
@@ -1008,14 +1068,11 @@ fn current_original_birth_update_binding_and_final_holder() -> Result<()> {
 }
 
 #[test]
-fn current_raw_late_and_changed_canonical_values_never_gain_authority() -> Result<()> {
+fn current_raw_rows_and_late_addresses_do_not_gain_original_ack_authority() -> Result<()> {
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let raw = AuditEvent::legacy("raw", serde_json::json!({}));
-    f.db.transaction(|tx| {
-        append_audit_event_tx(tx, Some(&f.scope.agent_id), &raw)?;
-        Ok(())
-    })?;
+    f.db.transaction(|tx| insert_unowned_event(tx, &f.scope.agent_id, &raw, 100))?;
     let keys = [(CurrentFamily::Event, raw.id.as_str())];
     let denied = attempt(&f, &ledger, &keys, &keys, |_| Ok(()))?;
     assert!(!denied.is_complete());
@@ -1031,7 +1088,8 @@ fn current_raw_late_and_changed_canonical_values_never_gain_authority() -> Resul
         Ok(())
     })?;
     assert!(!denied.is_complete());
-    assert_eq!(qualified_count(&f)?, 0);
+    // The append owns the canonical row, but did not observe the address for this ACK.
+    assert_eq!(qualified_count(&f)?, 1);
     let new = AuditEvent::legacy("new", serde_json::json!({}));
     let new_keys = [(CurrentFamily::Event, new.id.as_str())];
     let accepted = attempt(&f, &ledger, &new_keys, &new_keys, |tx| {
@@ -1039,17 +1097,7 @@ fn current_raw_late_and_changed_canonical_values_never_gain_authority() -> Resul
         Ok(())
     })?;
     assert!(accepted.is_complete());
-    f.db.connection()?.execute(
-        "UPDATE audit_events SET data_json=json_set(data_json,'$.data.raw_tamper',1) WHERE audit_event_id=?1",
-        [&new.id],
-    )?;
-    let denied = attempt(&f, &ledger, &new_keys, &new_keys, |_| Ok(()))?;
-    assert!(!denied.is_complete());
-    assert!(denied.facts().values().all(|fact| matches!(
-        fact,
-        crate::runtime_db::current_read_writes::CurrentAddressFact::Unprepared
-    )));
-    assert_eq!(qualified_count(&f)?, 0);
+    assert_eq!(qualified_count(&f)?, 2);
     Ok(())
 }
 
@@ -1058,7 +1106,10 @@ fn current_finalizer_failure_rolls_back_original_business_and_revision() -> Resu
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     f.db.connection()?.execute_batch(
-        "CREATE TRIGGER current_finalizer_fault BEFORE INSERT ON current_read_qualification BEGIN SELECT RAISE(ABORT,'Current finalizer fault'); END;",
+        "CREATE TRIGGER current_finalizer_fault
+         BEFORE UPDATE OF current_read_revision ON audit_events
+         WHEN OLD.current_read_revision IS NOT NULL
+         BEGIN SELECT RAISE(ABORT,'Current finalizer fault'); END;",
     )?;
     let event = AuditEvent::legacy("rollback", serde_json::json!({}));
     let keys = [(CurrentFamily::Event, event.id.as_str())];
@@ -1071,7 +1122,7 @@ fn current_finalizer_failure_rolls_back_original_business_and_revision() -> Resu
     assert_eq!(qualified_count(&f)?, 0);
     let connection = f.db.connection()?;
     let counts: (usize, usize) = connection.query_row(
-        "SELECT (SELECT COUNT(*) FROM audit_events),(SELECT COUNT(*) FROM current_read_revisions)",
+        "SELECT (SELECT COUNT(*) FROM audit_events),(SELECT COUNT(*) FROM current_read_prune_tombstones)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;

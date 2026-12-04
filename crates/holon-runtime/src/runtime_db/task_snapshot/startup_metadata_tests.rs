@@ -648,7 +648,7 @@ fn exclusive_startup_queue_readback_cannot_qualify_a_raw_preimage() -> Result<()
     let (old, _) = seed(&db, &ledger)?;
     drop(old);
     db.connection()?.execute(
-        "UPDATE queue_entries SET priority='background', payload_json=json_set(payload_json,'$.priority','background') WHERE message_id='startup-task-source'",
+        "UPDATE queue_entries SET identity_incarnation=NULL,current_read_revision=NULL WHERE message_id='startup-task-source'",
         [],
     )?;
     assert!(current_queue(&db, &ledger).is_err());
@@ -660,11 +660,12 @@ fn exclusive_startup_queue_readback_cannot_qualify_a_raw_preimage() -> Result<()
     assert!(current_queue(&db, &ledger).is_err());
     assert_eq!(
         db.connection()?.query_row(
-            "SELECT qualification_state FROM current_read_qualification WHERE agent_id='task-agent' AND family='queue' AND record_id='startup-task-source'",
+            "SELECT identity_incarnation,current_read_revision FROM queue_entries
+             WHERE agent_id='task-agent' AND message_id='startup-task-source'",
             [],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
         )?,
-        "unprepared"
+        (None, None)
     );
     assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())

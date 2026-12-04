@@ -530,76 +530,75 @@ async fn current_event_role_exit_trims_query_and_last_holder_releases_body() -> 
 }
 
 #[tokio::test]
-async fn current_original_source_rejects_raw_or_changed_body_before_business_sql() -> Result<()> {
-    for raw_insert in [false, true] {
-        let harness = LifecycleHarness::new();
-        let runtime = harness.runtime();
-        runtime.await_initial_resources().await;
-        let _refresh = runtime.hold_resource_refresh_for_test().await?;
-        let (_, session) = runtime.begin_task_birth_session().await?;
-        let first = AuditEvent::legacy("accepted", serde_json::json!({}));
-        runtime.append_original_audit_event(first.clone()).await?;
-        let before = runtime.inner.mutation_owner.capture()?.unwrap();
-        if raw_insert {
-            runtime
-                .storage()
-                .append_event(&AuditEvent::legacy("raw", serde_json::json!({})))?;
-        } else {
-            runtime.runtime_db().transaction(|tx| {
-                tx.execute("UPDATE audit_events SET data_json=json_set(data_json,'$.kind','tampered') WHERE audit_event_id=?1", [&first.id])?;
-                Ok(())
-            })?;
-        }
-        let next = AuditEvent::legacy("must-not-commit", serde_json::json!({}));
-        let error = runtime
-            .append_original_audit_event(next.clone())
-            .await
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("Current"), "{error:#}");
-        assert!(!runtime
-            .runtime_db()
-            .audit_events()
-            .has_event_by_id(&next.id)?);
+async fn current_original_source_rejects_revision_drift_before_business_sql() -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    runtime.await_initial_resources().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let (_, session) = runtime.begin_task_birth_session().await?;
+    let first = AuditEvent::legacy("accepted", serde_json::json!({}));
+    runtime.append_original_audit_event(first.clone()).await?;
+    let tail = AuditEvent::legacy("tail", serde_json::json!({}));
+    runtime.append_original_audit_event(tail.clone()).await?;
+    let before = runtime.inner.mutation_owner.capture()?.unwrap();
+    runtime.runtime_db().transaction(|tx| {
+        // Change the selected row's revision without changing the scope watermark.
         assert_eq!(
-            runtime.inner.mutation_owner.capture()?.unwrap().state,
-            before.state
+            tx.execute(
+                "UPDATE audit_events SET current_read_revision=(
+                    SELECT current_read_revision FROM audit_events WHERE audit_event_id=?2
+                 ) WHERE audit_event_id=?1 AND current_read_revision>0",
+                [&first.id, &tail.id],
+            )?,
+            1
         );
-        assert_eq!(
-            runtime
-                .capture_run_once(&session)?
-                .events()
-                .next()
-                .unwrap()
-                .kind,
-            "accepted"
-        );
-        let original = runtime.inner.mutation_owner.capture()?.unwrap();
-        let mut mutation = runtime.begin_mutation().await?;
-        let error = mutation
-            .prepare_owner_inputs(Default::default(), Default::default())
-            .await
-            .err()
-            .context("Input preparation accepted unqualified Current history")?;
-        assert!(format!("{error:#}").contains("Current"), "{error:#}");
-        assert!(
-            Arc::ptr_eq(&original, &runtime.inner.mutation_owner.capture()?.unwrap()),
-            "failed preparation published a partial Root"
-        );
-    }
+        Ok(())
+    })?;
+    let next = AuditEvent::legacy("must-not-commit", serde_json::json!({}));
+    let error = runtime
+        .append_original_audit_event(next.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Current accepted body changed outside its original writer"),
+        "{error:#}"
+    );
+    assert!(!runtime
+        .runtime_db()
+        .audit_events()
+        .has_event_by_id(&next.id)?);
+    assert!(
+        Arc::ptr_eq(&before, &runtime.inner.mutation_owner.capture()?.unwrap()),
+        "failed append published a new Root"
+    );
+    assert_eq!(
+        runtime
+            .capture_run_once(&session)?
+            .events()
+            .next()
+            .unwrap()
+            .kind,
+        "accepted"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn current_explicit_interval_source_checks_every_body_and_foreign_ledger() -> Result<()> {
+async fn current_interval_excludes_unowned_events_and_rejects_foreign_ledger() -> Result<()> {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (_, session) = runtime.begin_task_birth_session().await?;
     let frontier = runtime.capture_run_once(&session)?.current.event_cursor;
-    runtime
-        .append_original_audit_event(AuditEvent::legacy("qualified", serde_json::json!({})))
-        .await?;
+    let unowned = AuditEvent::legacy("unowned", serde_json::json!({}));
+    for event in [
+        AuditEvent::legacy("first", serde_json::json!({})),
+        unowned.clone(),
+        AuditEvent::legacy("last", serde_json::json!({})),
+    ] {
+        runtime.append_original_audit_event(event).await?;
+    }
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
     let query = root.current.as_ref().unwrap().query.as_ref().unwrap();
     let scope = query.scope.clone();
@@ -609,6 +608,17 @@ async fn current_explicit_interval_source_checks_every_body_and_foreign_ledger()
     };
     let ledger = &runtime.inner.input_evidence_budget;
     let material = crate::diagnostics::resource_io::ResourceReadMaterial::new(ledger, &scope)?;
+    runtime.runtime_db().transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE audit_events SET identity_incarnation=NULL,current_read_revision=NULL
+                 WHERE audit_event_id=?1",
+                [&unowned.id],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
     let prepared = material.read(|| {
         runtime.runtime_db().transaction(|tx| {
             crate::runtime_db::current_query::prepare(
@@ -626,25 +636,10 @@ async fn current_explicit_interval_source_checks_every_body_and_foreign_ledger()
             .events()
             .map(|event| event.kind.as_str())
             .collect::<Vec<_>>(),
-        ["qualified"]
+        ["first", "last"]
     );
     let foreign = super::input_evidence_budget::InputEvidenceBudgetLedger::new(Default::default())?;
     assert!(prepared.capture(&selection, &foreign).is_err());
-    runtime
-        .storage()
-        .append_event(&AuditEvent::legacy("raw", serde_json::json!({})))?;
-    let rejected = material.read(|| {
-        runtime.runtime_db().transaction(|tx| {
-            crate::runtime_db::current_query::prepare(
-                tx,
-                &scope,
-                Some(&selection),
-                ledger,
-                (16 * 1024 * 1024, 65_536),
-            )
-        })
-    });
-    assert!(format!("{:#}", rejected.unwrap_err()).contains("original writer preparation"));
     drop(session);
     Ok(())
 }

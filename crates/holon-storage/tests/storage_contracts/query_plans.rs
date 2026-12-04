@@ -18,6 +18,102 @@ fn migrated_connection() -> Result<Connection> {
 }
 
 #[test]
+fn current_read_queries_use_scoped_indexes() -> Result<()> {
+    let connection = migrated_connection()?;
+    let bounds = "agent_id=?1 AND identity_incarnation=?2 AND event_seq>?3 AND event_seq<=?4
+        AND NOT EXISTS(SELECT 1 FROM current_read_prune_tombstones t
+          WHERE t.agent_id=audit_events.agent_id AND t.identity_incarnation=audit_events.identity_incarnation
+            AND t.family='event' AND t.record_id=audit_events.audit_event_id)";
+    let columns = "audit_event_id,event_seq,data_json,kind,created_at,current_read_revision";
+    let key = holon_storage::schema::EVENT_PAGE_KIND_KEY;
+    for (sql, index, scans) in [
+        (
+            format!(
+                "SELECT {columns} FROM audit_events WHERE {bounds} ORDER BY event_seq,created_at"
+            ),
+            "idx_audit_events_current_scope_seq",
+            1,
+        ),
+        (
+            format!(
+                "SELECT {columns} FROM audit_events WHERE {bounds} AND ({key})=?5
+                 UNION ALL
+                 SELECT {columns} FROM audit_events WHERE {bounds} AND ({key}) IS NULL
+                 ORDER BY event_seq,created_at"
+            ),
+            "idx_audit_events_current_scope_canonical_kind_seq",
+            2,
+        ),
+    ] {
+        let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let bindings = params![AGENT_ID, 1, 0, 100, "test-event"];
+        let bindings = &bindings[..statement.parameter_count()];
+        let details = statement
+            .query_map(bindings, |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            details
+                .iter()
+                .filter(|detail| detail.contains(index)
+                    && detail.contains("identity_incarnation=?")
+                    && detail.contains("event_seq>? AND event_seq<?"))
+                .count(),
+            scans,
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .all(|detail| !detail.contains("USE TEMP B-TREE")),
+            "{details:?}"
+        );
+    }
+
+    let plan = connection.query_row(
+        "EXPLAIN QUERY PLAN SELECT message_id FROM queue_entries
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND status IN ('queued','interrupted')",
+        params![AGENT_ID, 1],
+        |row| row.get::<_, String>(3),
+    )?;
+    assert!(
+        plan.contains("idx_queue_entries_current_scope_status"),
+        "{plan}"
+    );
+    Ok(())
+}
+
+#[test]
+fn current_read_scope_watermark_uses_revision_order() -> Result<()> {
+    let connection = migrated_connection()?;
+    let mut statement = connection.prepare(
+        "EXPLAIN QUERY PLAN SELECT MAX(
+           COALESCE((SELECT MAX(current_read_revision) FROM queue_entries
+                     WHERE agent_id=?1 AND identity_incarnation=?2),0),
+           COALESCE((SELECT MAX(current_read_revision) FROM audit_events
+                     WHERE agent_id=?1 AND identity_incarnation=?2),0),
+           COALESCE((SELECT MAX(prune_revision) FROM current_read_prune_tombstones
+                     WHERE agent_id=?1 AND identity_incarnation=?2),0)
+         )",
+    )?;
+    let details = statement
+        .query_map(params![AGENT_ID, 1], |row| row.get::<_, String>(3))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for index in [
+        "idx_queue_entries_current_scope_revision",
+        "idx_audit_events_current_scope_revision",
+        "idx_current_read_prune_tombstones_scope_revision",
+    ] {
+        assert!(
+            details.iter().any(|detail| detail.contains(&format!(
+                "USING COVERING INDEX {index} (agent_id=? AND identity_incarnation=?)"
+            ))),
+            "{details:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn migration_replay_scan_query_plan_has_no_correlated_turn_scan() -> Result<()> {
     let connection = migrated_connection()?;
     let mut statement = connection.prepare(&format!(

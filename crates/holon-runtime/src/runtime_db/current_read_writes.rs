@@ -3,14 +3,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
-use sha2::{Digest, Sha256};
 
 use super::input_evidence_snapshot::read_material::InputReadMaterial;
 use crate::runtime::{
     input_evidence_budget::BudgetViewGuard, resident_input_evidence::InputEvidenceScope,
 };
-
-pub(super) use holon_storage::schema::CURRENT_READ_WRITES_VERSION as VERSION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CurrentFamily {
@@ -18,10 +15,113 @@ pub(crate) enum CurrentFamily {
     Event,
 }
 
-/// Unborn preserves first-birth eligibility; deletion and refusal fence an ID.
+fn canonical_current_schema_installed(tx: &Transaction<'_>) -> Result<bool> {
+    let installed = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='current_read_prune_tombstones')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    if installed {
+        return Ok(true);
+    }
+    let ledger = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    let migrated = ledger && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name='canonical_current_read_ownership')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    ensure!(!migrated, "installed Current source is incomplete");
+    Ok(false)
+}
+
+/// The real Event append is also used by repair/diagnostic paths that don't
+/// publish a Current ACK. Attribute its new row without attributing raw SQL
+/// imports, and without inferring an owner when no exact identity exists.
+pub(super) fn stamp_appended_event(tx: &Transaction<'_>, agent_id: &str, id: &str) -> Result<()> {
+    if !canonical_current_schema_installed(tx)? {
+        return Ok(());
+    }
+    let incarnation: Option<u64> = tx
+        .query_row(
+            "SELECT CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1
+                     WHEN json_type(payload_json,'$.incarnation')='integer'
+                     THEN json_extract(payload_json,'$.incarnation') END
+         FROM agent_identities
+         WHERE agent_id=?1 AND status='active'
+           AND json_extract(payload_json,'$.agent_id')=?1
+           AND json_extract(payload_json,'$.status')=status",
+            [agent_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(identity_incarnation) = incarnation.filter(|&generation| generation > 0) else {
+        return Ok(());
+    };
+    let scope = InputEvidenceScope {
+        agent_id: agent_id.to_owned(),
+        identity_incarnation,
+    };
+    let revision = current_revision(tx, &scope)?
+        .checked_add(1)
+        .context("Current revision overflow")?;
+    ensure!(
+        tx.execute(
+            CurrentFamily::Event.stamp_sql(),
+            params![id, identity_incarnation, revision, agent_id, None::<u64>]
+        )? == 1,
+        "Current Event append did not own its new row"
+    );
+    Ok(())
+}
+
+pub(super) fn reject_pruned_event_append(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    if canonical_current_schema_installed(tx)? {
+        ensure!(
+            !address_was_pruned(tx, CurrentFamily::Event, id)?,
+            "Current Event address was pruned"
+        );
+    }
+    Ok(())
+}
+
+/// Retention runs without a Current publication proof. Preserve each affected
+/// generation's high water and address fences before deleting its prefix.
+pub(super) fn record_event_prefix_pruning(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    through: i64,
+) -> Result<()> {
+    let mut statement = tx.prepare(
+        "SELECT DISTINCT identity_incarnation FROM audit_events
+         WHERE agent_id=?1 AND event_seq<=?2 AND identity_incarnation IS NOT NULL",
+    )?;
+    let mut rows = statement.query(params![agent_id, through])?;
+    while let Some(row) = rows.next()? {
+        let scope = InputEvidenceScope {
+            agent_id: agent_id.to_owned(),
+            identity_incarnation: row.get(0)?,
+        };
+        let revision = current_revision(tx, &scope)?
+            .checked_add(1)
+            .context("Current prune revision overflow")?;
+        tx.execute(
+            "INSERT INTO current_read_prune_tombstones
+             SELECT agent_id,identity_incarnation,'event',audit_event_id,?4 FROM audit_events
+             WHERE agent_id=?1 AND identity_incarnation=?2 AND event_seq<=?3
+             ON CONFLICT(agent_id,identity_incarnation,family,record_id)
+             DO UPDATE SET prune_revision=MAX(prune_revision,excluded.prune_revision)",
+            params![agent_id, scope.identity_incarnation, through, revision],
+        )?;
+    }
+    Ok(())
+}
+
+/// An original transaction's outcome at a Queue/Event address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CurrentAddressFact {
-    Qualified(String),
+    Qualified(i64),
     Unborn,
     Absent,
     Unprepared,
@@ -37,7 +137,7 @@ pub(crate) enum CurrentRecord {
 #[derive(Debug)]
 pub(crate) struct OwnedCurrentRecord {
     pub(super) record: CurrentRecord,
-    pub(super) content_digest: String,
+    pub(super) revision: i64,
     pub(super) _material: Arc<BudgetViewGuard>,
     pub(super) _address_material: Arc<BudgetViewGuard>,
 }
@@ -133,10 +233,44 @@ impl CurrentFamily {
     }
     pub(super) fn sql(self) -> &'static str {
         match self {
-            Self::Queue => "SELECT agent_id,payload_json FROM queue_entries WHERE message_id=?1",
-            Self::Event => "SELECT agent_id,data_json FROM audit_events WHERE audit_event_id=?1",
+            Self::Queue => "SELECT agent_id,payload_json,identity_incarnation,current_read_revision FROM queue_entries WHERE message_id=?1",
+            Self::Event => "SELECT agent_id,data_json,identity_incarnation,current_read_revision FROM audit_events WHERE audit_event_id=?1",
         }
     }
+
+    fn stamp_sql(self) -> &'static str {
+        match self {
+            Self::Queue => "UPDATE queue_entries SET identity_incarnation=?2,current_read_revision=?3 WHERE message_id=?1 AND agent_id=?4 AND identity_incarnation IS ?5",
+            Self::Event => "UPDATE audit_events SET identity_incarnation=?2,current_read_revision=?3 WHERE audit_event_id=?1 AND agent_id=?4 AND identity_incarnation IS ?5",
+        }
+    }
+}
+
+pub(super) fn current_revision(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<i64> {
+    Ok(tx.query_row(
+        "SELECT MAX(
+           COALESCE((SELECT MAX(current_read_revision) FROM queue_entries
+                     WHERE agent_id=?1 AND identity_incarnation=?2),0),
+           COALESCE((SELECT MAX(current_read_revision) FROM audit_events
+                     WHERE agent_id=?1 AND identity_incarnation=?2),0),
+           COALESCE((SELECT MAX(prune_revision) FROM current_read_prune_tombstones
+                     WHERE agent_id=?1 AND identity_incarnation=?2),0)
+         )",
+        params![scope.agent_id, scope.identity_incarnation],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn address_was_pruned(
+    tx: &Transaction<'_>,
+    family: CurrentFamily,
+    id: &str,
+) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM current_read_prune_tombstones WHERE family=?1 AND record_id=?2)",
+        params![family.name(), id],
+        |row| row.get(0),
+    )?)
 }
 
 /// Accounting and original-address authority are separate. This proof is not
@@ -201,25 +335,9 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         mut visit: impl FnMut(&mut dyn FnMut(CurrentFamily, &str) -> Result<()>) -> Result<()>,
     ) -> Result<Option<Self>> {
         material.validate_binding(scope)?;
-        let tables: usize = tx.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('current_read_revisions','current_read_qualification')",
-            [], |row| row.get(0),
-        )?;
-        if tables == 0 {
-            let migrations: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
-                [], |row| row.get(0),
-            )?;
-            let installed = migrations
-                && tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version>=?1)",
-                    [VERSION],
-                    |row| row.get::<_, bool>(0),
-                )?;
-            ensure!(!installed, "installed Current source is incomplete");
+        if !canonical_current_schema_installed(tx)? {
             return Ok(None);
         }
-        ensure!(tables == 2, "installed Current source is incomplete");
         // Scope and address map share one owner and one material reservation.
         let mut bytes = scope
             .agent_id
@@ -242,14 +360,7 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
             "SELECT status='active' FROM agent_identities WHERE agent_id=?1 AND status IN ('active','deleting') AND json_extract(payload_json,'$.agent_id')=?1 AND CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1 WHEN json_type(payload_json,'$.incarnation')='integer' THEN json_extract(payload_json,'$.incarnation') END=?2 AND json_extract(payload_json,'$.status')=status",
             params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
         ).optional()?.ok_or(super::input_evidence_snapshot::InputEvidenceSnapshotError::RetiredScope)?;
-        tx.execute(
-            "INSERT INTO current_read_revisions VALUES(?1,?2,0) ON CONFLICT DO NOTHING",
-            params![scope.agent_id, scope.identity_incarnation],
-        )?;
-        let base_revision = tx.query_row(
-            "SELECT revision FROM current_read_revisions WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
-        )?;
+        let base_revision = current_revision(tx, scope)?;
         let mut proof = Self {
             tx,
             scope: scope.clone(),
@@ -292,39 +403,23 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         let scope = &self.scope;
         let mut statement = tx.prepare_cached(family.sql())?;
         let mut rows = statement.query([&id])?;
+        let pruned = address_was_pruned(tx, family, &id)?;
         let original = if let Some(row) = rows.next()? {
-            let owner = row.get_ref(0)?;
-            let payload = row.get_ref(1)?.as_str()?;
-            let qualified = owner.as_str().ok() == Some(scope.agent_id.as_str()) &&
-                    tx.query_row(
-                        "SELECT qualification_state,content_digest FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-                        params![scope.agent_id, scope.identity_incarnation, family.name(), id],
-                        |row| Ok(row.get_ref(0)?.as_str()? == "qualified"
-                            && row.get_ref(1)?.as_str()? == digest(payload)),
-                    ).optional()?.unwrap_or(false);
+            let qualified = !pruned
+                && row.get_ref(0)?.as_str().ok() == Some(scope.agent_id.as_str())
+                && row.get::<_, Option<u64>>(2)? == Some(scope.identity_incarnation)
+                && row
+                    .get::<_, Option<i64>>(3)?
+                    .is_some_and(|revision| revision > 0);
             if qualified {
                 OriginalAddress::MayWrite
             } else {
                 OriginalAddress::Unprepared
             }
+        } else if self.active && !pruned {
+            OriginalAddress::MayBirth
         } else {
-            let state = tx.query_row(
-                    "SELECT qualification_state FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-                    params![scope.agent_id, scope.identity_incarnation, family.name(), id],
-                    |row| row.get::<_, String>(0),
-                ).optional()?;
-            if self.active && state.as_deref() == Some("unborn") {
-                    OriginalAddress::MayBirth
-                } else if matches!(state.as_deref(), Some("unborn" | "absent")) {
-                    OriginalAddress::AbsentOnly
-                } else if self.active && !tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM current_read_qualification WHERE family=?1 AND record_id=?2)",
-                    params![family.name(), id], |row| row.get::<_, bool>(0),
-                )? {
-                    OriginalAddress::MayBirth
-                } else {
-                    OriginalAddress::Unprepared
-                }
+            OriginalAddress::AbsentOnly
         };
         self.observed
             .entry((family, id))
@@ -575,15 +670,19 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         for guard in &self.guards {
             material.validate_guard_binding(guard)?;
         }
-        let revision = self
+        let next_revision = self
             .base_revision
             .checked_add(1)
             .context("Current revision overflow")?;
-        let mut touched = false;
+        // A transaction can append more than one canonical Event, including
+        // helpers without an ACK slot. Coalesce acknowledged rows at its
+        // final waterline instead of trying to rewind past those inserts.
+        let observed_revision = current_revision(self.tx, &self.scope)?;
+        let revision = next_revision.max(observed_revision);
+        let mut advanced = false;
         let mut queue_touched = false;
         let mut event_touched = false;
         visit(&mut |family, id| {
-            touched = true;
             queue_touched |= family == CurrentFamily::Queue;
             event_touched |= family == CurrentFamily::Event;
             // Prepared keys/tree slots already cover this in-place outcome.
@@ -617,14 +716,40 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                 .find(|((f, key), _)| *f == family && key == id)
                 .map(|(_, slot)| slot)
                 .expect("Current actual address slot");
+            // One business write can appear in both the queued-message
+            // effects and the explicit Queue write IDs. Publish it once.
+            if slot.fact.is_some() {
+                return Ok(());
+            }
             let mut statement = self.tx.prepare_cached(family.sql())?;
             let mut rows = statement.query([id])?;
             let mut body = None;
+            let mut original_owner = None;
             let fact = match (slot.original, rows.next()?) {
                 (OriginalAddress::MayWrite | OriginalAddress::MayBirth, Some(row)) => {
                     ensure!(
                         row.get_ref(0)?.as_str()? == self.scope.agent_id,
                         "Current actual owner differs"
+                    );
+                    original_owner = row.get::<_, Option<u64>>(2)?;
+                    ensure!(
+                        match slot.original {
+                            OriginalAddress::MayWrite =>
+                                original_owner == Some(self.scope.identity_incarnation),
+                            OriginalAddress::MayBirth =>
+                                original_owner.is_none()
+                                    || (family == CurrentFamily::Event
+                                        && original_owner == Some(self.scope.identity_incarnation)
+                                        && row.get::<_, Option<i64>>(3)?.is_some_and(|rev| rev
+                                            > self.base_revision
+                                            && rev <= revision)),
+                            _ => false,
+                        },
+                        "Current {family:?} preimage ownership diverged ({:?}, owner generation {original_owner:?}, expected {}, row revision {:?}, scope waterline {}..={revision})",
+                        slot.original,
+                        self.scope.identity_incarnation,
+                        row.get::<_, Option<i64>>(3)?,
+                        self.base_revision,
                     );
                     let payload = row.get_ref(1)?.as_str()?;
                     let canonical_event = (family == CurrentFamily::Event)
@@ -696,7 +821,7 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                     };
                     body = Some(Arc::new(OwnedCurrentRecord {
                         record,
-                        content_digest: digest(payload),
+                        revision,
                         _material: guard,
                         _address_material: self
                             .guards
@@ -704,7 +829,7 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                             .context("Current address material missing")?
                             .clone(),
                     }));
-                    CurrentAddressFact::Qualified(digest(payload))
+                    CurrentAddressFact::Qualified(revision)
                 }
                 (OriginalAddress::MayBirth, None) => CurrentAddressFact::Unborn,
                 (OriginalAddress::MayWrite | OriginalAddress::AbsentOnly, None) => {
@@ -712,29 +837,52 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                 }
                 _ => CurrentAddressFact::Unprepared,
             };
-            let (state, hash) = match &fact {
-                CurrentAddressFact::Qualified(hash) => ("qualified", Some(hash.as_str())),
-                CurrentAddressFact::Unborn => ("unborn", None),
-                CurrentAddressFact::Absent => ("absent", None),
-                CurrentAddressFact::Unprepared => ("unprepared", None),
-            };
-            self.tx.execute(
-                "INSERT INTO current_read_qualification VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO UPDATE SET revision=excluded.revision,qualification_state=excluded.qualification_state,content_digest=excluded.content_digest",
-                params![self.scope.agent_id, self.scope.identity_incarnation, family.name(), id, revision, state, hash],
-            )?;
+            drop(rows);
+            match fact {
+                CurrentAddressFact::Qualified(_) => {
+                    ensure!(
+                        self.tx.execute(
+                            family.stamp_sql(),
+                            params![
+                                id,
+                                self.scope.identity_incarnation,
+                                revision,
+                                self.scope.agent_id,
+                                original_owner
+                            ],
+                        )? == 1,
+                        "Current {family:?} stamp lost its original ownership"
+                    );
+                    advanced = true;
+                }
+                CurrentAddressFact::Absent
+                    if matches!(slot.original, OriginalAddress::MayWrite) =>
+                {
+                    self.tx.execute(
+                        "INSERT INTO current_read_prune_tombstones VALUES(?1,?2,?3,?4,?5)
+                         ON CONFLICT(agent_id,identity_incarnation,family,record_id)
+                         DO UPDATE SET prune_revision=MAX(prune_revision,excluded.prune_revision)",
+                        params![
+                            self.scope.agent_id,
+                            self.scope.identity_incarnation,
+                            family.name(),
+                            id,
+                            revision
+                        ],
+                    )?;
+                    advanced = true;
+                }
+                _ => {}
+            }
             slot.fact = Some(fact);
             slot.record = body;
             Ok(())
         })?;
         self.observed.retain(|_, slot| slot.fact.is_some());
-        let revision = if touched {
-            ensure!(self.tx.execute(
-                "UPDATE current_read_revisions SET revision=?3 WHERE agent_id=?1 AND identity_incarnation=?2 AND revision=?4",
-                params![self.scope.agent_id, self.scope.identity_incarnation, revision, self.base_revision],
-            )? == 1, "Current original revision changed");
+        let revision = if advanced {
             revision
         } else {
-            self.base_revision
+            observed_revision
         };
         let query_source = self.query_source.take();
         let queue_posture = queue_touched
@@ -761,10 +909,6 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         }
         Ok(writes)
     }
-}
-
-pub(super) fn digest(payload: &str) -> String {
-    format!("{:x}", Sha256::digest(payload.as_bytes()))
 }
 
 fn validate_canonical_payload(value: &impl serde::Serialize, payload: &str) -> Result<()> {
@@ -926,9 +1070,7 @@ impl CommittedCurrentWrites {
         ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<()> {
         ensure!(
-            self.scope == *scope
-                && (self.revision == self.base_revision
-                    || self.base_revision.checked_add(1) == Some(self.revision)),
+            self.scope == *scope && self.revision >= self.base_revision,
             "Current ACK differs from original scope/revision"
         );
         for guard in &self._material {
@@ -963,8 +1105,9 @@ impl CommittedCurrentWrites {
                 ._material
                 .validate_owned_material_binding(scope, ledger, 0)?;
             ensure!(
-                matches!(fact, CurrentAddressFact::Qualified(hash)
-                    if hash == &record.content_digest)
+                matches!(fact, CurrentAddressFact::Qualified(revision)
+                    if *revision > 0 && *revision == record.revision
+                         && u64::try_from(*revision).ok() == Some(self.revision))
                     && match record.record() {
                         CurrentRecord::Queue(value) =>
                             *family == CurrentFamily::Queue
@@ -976,19 +1119,6 @@ impl CommittedCurrentWrites {
                 "Current owning body differs from its ACK"
             );
         }
-        ensure!(
-            self.addresses.values().all(|slot| match &slot.fact {
-                Some(CurrentAddressFact::Qualified(hash)) =>
-                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                Some(
-                    CurrentAddressFact::Unborn
-                    | CurrentAddressFact::Absent
-                    | CurrentAddressFact::Unprepared,
-                ) => true,
-                None => false,
-            }),
-            "Current ACK omitted a qualified digest"
-        );
         // This flag is deliberately not a complete-domain attestation.
         if !self.is_complete() {
             tracing::debug!(agent_id=%scope.agent_id, "Current writer has unprepared addresses");

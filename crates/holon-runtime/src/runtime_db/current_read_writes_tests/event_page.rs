@@ -98,7 +98,7 @@ fn finite_event_page_cost_evidence() -> Result<()> {
 }
 
 #[test]
-fn unqualified_history_page_preserves_sparse_order_filter_lookahead_and_one_cut_metadata(
+fn canonical_history_page_preserves_sparse_order_filter_lookahead_and_one_cut_metadata(
 ) -> Result<()> {
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
@@ -142,7 +142,8 @@ fn finite_event_history_reads_committed_changes_but_rejects_foreign_incarnation_
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     append(&f, 0)?;
     let raw = AuditEvent::legacy("unqualified", serde_json::json!({}));
-    f.db.audit_events().append(Some(&f.scope.agent_id), &raw)?;
+    f.db.transaction(|tx| insert_unowned_event(tx, &f.scope.agent_id, &raw, 100))?;
+    append(&f, 1)?;
     let foreign_event = AuditEvent::legacy("another-agent", serde_json::json!({}));
     f.db.audit_events()
         .append(Some("another-agent"), &foreign_event)?;
@@ -161,7 +162,10 @@ fn finite_event_history_reads_committed_changes_but_rejects_foreign_incarnation_
         })
     };
     let page = read(None, Some(1), &f.scope)?;
-    assert_eq!(page.events().next().context("raw event")?.id, raw.id);
+    assert_eq!(
+        page.events().next().context("next owned event")?.id,
+        "finite-event-1"
+    );
     assert_eq!(page.events().len(), 1);
     assert!(!page.has_newer);
     drop(page);
@@ -192,8 +196,8 @@ fn finite_event_history_reads_committed_changes_but_rejects_foreign_incarnation_
 }
 
 #[test]
-fn finite_event_history_reads_startup_observations_without_live_promotion_or_writes() -> Result<()>
-{
+fn finite_event_history_reads_canonical_startup_observations_without_additional_writes(
+) -> Result<()> {
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let event = AuditEvent::legacy(
@@ -204,8 +208,8 @@ fn finite_event_history_reads_startup_observations_without_live_promotion_or_wri
         .append(Some(&f.scope.agent_id), &event)?;
     f.db.transaction(|tx| {
         let before: (i64, i64) = tx.query_row(
-            "SELECT total_changes(),(SELECT COUNT(*) FROM current_read_qualification)",
-            [],
+            "SELECT total_changes(),(SELECT current_read_revision FROM audit_events WHERE audit_event_id=?1)",
+            [&event.id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let page = prepare_event_page(
@@ -220,18 +224,23 @@ fn finite_event_history_reads_startup_observations_without_live_promotion_or_wri
         )?;
         assert_eq!(page.events().next().context("startup event")?.id, event.id);
         drop(page);
-        // Historical visibility never qualifies this event for live Current.
+        // The original append owns the event for both readers; neither read stamps it.
         let live = CurrentSelection {
             events_after: Some(0),
             ..Default::default()
         };
-        assert!(prepare(tx, &f.scope, Some(&live), &ledger, (1024 * 1024, 1024)).is_err());
+        let query = prepare(tx, &f.scope, Some(&live), &ledger, (1024 * 1024, 1024))?;
+        assert_eq!(
+            query.capture(&live, &ledger)?.events().next().context("live startup event")?.id,
+            event.id,
+        );
         let after = tx.query_row(
-            "SELECT total_changes(),(SELECT COUNT(*) FROM current_read_qualification)",
-            [],
+            "SELECT total_changes(),(SELECT current_read_revision FROM audit_events WHERE audit_event_id=?1)",
+            [&event.id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         assert_eq!(before, after);
+        assert!(after.1 > 0);
         Ok(())
     })?;
     assert_eq!(ledger.report()?.observed_bytes, 0);
