@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # Root Rust jobs check local-onnx through its feature and run the runtime
 # tests through the memory-bounded library shards.
 SKIP_STANDALONE = {"decision-local-onnx", "holon-runtime"}
-RUST_TEST_SHARDS = ("lib-a", "lib-b", "control", "cli", "misc")
+RUST_TEST_SHARDS = ("lib-a", "lib-b", "crates", "control", "cli", "misc")
 
 
 def crate_manifests():

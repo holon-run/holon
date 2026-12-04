@@ -1032,7 +1032,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.changes.outputs.rust_test_shards || '["lib-a","lib-b","control","cli","misc"]') }}
+        shard: ${{ fromJSON(needs.changes.outputs.rust_test_shards || '["lib-a","lib-b","crates","control","cli","misc"]') }}
     env:
       CI_CLI_ONLY: ${{ needs.changes.outputs.cli_only }}
       CI_RUNTIME_TESTS_ONLY: ${{ needs.changes.outputs.runtime_tests_only }}

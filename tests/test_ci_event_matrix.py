@@ -192,7 +192,7 @@ class CiEventMatrixTests(unittest.TestCase):
         )
         self.assertIn(
             'shard: ${{ fromJSON(needs.changes.outputs.rust_test_shards || '
-            '\'["lib-a","lib-b","control","cli","misc"]\') }}',
+            '\'["lib-a","lib-b","crates","control","cli","misc"]\') }}',
             JOBS["rust-test"],
         )
 
@@ -202,6 +202,7 @@ class CiEventMatrixTests(unittest.TestCase):
         self.assertIn("c", plan["runtime_test_groups"])
         self.assertIn("c", LIB_COMPILE_GROUPS["lib-a"])
         self.assertIn("cli", plan["rust_test_shards"])
+        self.assertIn("crates", plan["rust_test_shards"])
 
         makefile = (ROOT / "Makefile").read_text()
         snapshot_recipe = makefile.split("\nsnapshots-check:", 1)[1].split("\n\n", 1)[0]

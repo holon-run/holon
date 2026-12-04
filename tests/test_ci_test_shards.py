@@ -1,5 +1,6 @@
 import io
 import re
+import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -203,6 +204,153 @@ class CiTestShardsTests(unittest.TestCase):
         for job in ci_test_shards.LIB_SHARDS:
             with self.assertRaises(ValueError):
                 ci_test_shards.suite_command(job, FAKE_TARGETS, None)
+
+    def test_crates_suite_globs_every_manifest_except_the_runtime(self):
+        # Independent crates are not workspace members, so the glob is what
+        # makes the shard coverage-complete: a new crate cannot be skipped.
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(ci_test_shards, "REPO_ROOT", Path(directory)):
+            for name in (
+                "decision-core",
+                "holon-config",
+                "holon-new-crate",
+                "holon-runtime",
+            ):
+                manifest = Path(directory, "crates", name, "Cargo.toml")
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text("[package]\n")
+            manifests = ci_test_shards.crate_lib_manifests()
+        self.assertEqual(
+            [name for name, _ in manifests],
+            ["decision-core", "holon-config", "holon-new-crate"],
+        )
+
+    def test_crates_commands_run_lib_tests_per_manifest(self):
+        root = ci_test_shards.REPO_ROOT
+        manifests = [
+            ("holon-config", root / "crates/holon-config/Cargo.toml"),
+            ("holon-domain", root / "crates/holon-domain/Cargo.toml"),
+        ]
+        with mock.patch.object(
+            ci_test_shards, "crate_lib_manifests", return_value=manifests
+        ):
+            commands = ci_test_shards.crate_lib_commands(None)
+            wired = ci_test_shards.suite_commands("crates", FAKE_TARGETS, None)
+        self.assertEqual(
+            commands,
+            [
+                [
+                    "cargo",
+                    "test",
+                    "--manifest-path",
+                    "crates/holon-config/Cargo.toml",
+                    "--locked",
+                    "--lib",
+                    "--",
+                    "--test-threads=2",
+                ],
+                [
+                    "cargo",
+                    "test",
+                    "--manifest-path",
+                    "crates/holon-domain/Cargo.toml",
+                    "--locked",
+                    "--lib",
+                    "--features",
+                    "error-sanitization",
+                    "--",
+                    "--test-threads=2",
+                ],
+            ],
+        )
+        self.assertEqual(wired, commands)
+
+    def test_crates_suite_never_requests_one_full_libtest_invocation(self):
+        with self.assertRaises(ValueError):
+            ci_test_shards.suite_command("crates", FAKE_TARGETS, None)
+
+    def test_crates_runner_runs_each_manifest_with_the_shared_target_dir(self):
+        root = ci_test_shards.REPO_ROOT
+        manifests = [
+            ("holon-config", root / "crates/holon-config/Cargo.toml"),
+            ("holon-storage", root / "crates/holon-storage/Cargo.toml"),
+        ]
+        with mock.patch.object(
+            ci_test_shards, "crate_lib_manifests", return_value=manifests
+        ), mock.patch.object(ci_test_shards.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            ci_test_shards.run_crate_lib_tests()
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(
+            run.call_args.args[0],
+            [
+                "cargo",
+                "test",
+                "--manifest-path",
+                "crates/holon-storage/Cargo.toml",
+                "--locked",
+                "--lib",
+                "--",
+                "--test-threads=2",
+            ],
+        )
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env.get("CARGO_TARGET_DIR"), str(root / "target"))
+        self.assertNotIn("HOLON_LIB_TEST_SHARD", env)
+
+    def test_crates_runner_reports_failure_after_every_manifest_ran(self):
+        root = ci_test_shards.REPO_ROOT
+        manifests = [
+            ("holon-config", root / "crates/holon-config/Cargo.toml"),
+            ("holon-storage", root / "crates/holon-storage/Cargo.toml"),
+        ]
+        with mock.patch.object(
+            ci_test_shards, "crate_lib_manifests", return_value=manifests
+        ), mock.patch.object(ci_test_shards.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            with self.assertRaises(ci_test_shards.subprocess.CalledProcessError):
+                ci_test_shards.run_crate_lib_tests()
+        self.assertEqual(run.call_count, 2)
+
+    def test_validation_pins_crate_lib_exclusions_to_the_runtime(self):
+        with mock.patch.object(
+            ci_test_shards, "LIB_TEST_EXCLUDED_CRATES", frozenset()
+        ):
+            problems = ci_test_shards.validation_problems(FAKE_TARGETS)
+        self.assertTrue(
+            any("lib-a/lib-b" in problem for problem in problems), problems
+        )
+
+    def test_validation_rejects_unknown_crate_lib_exclusions(self):
+        with mock.patch.object(
+            ci_test_shards,
+            "LIB_TEST_EXCLUDED_CRATES",
+            frozenset({"holon-runtime", "holon-ghost"}),
+        ):
+            problems = ci_test_shards.validation_problems(FAKE_TARGETS)
+        self.assertTrue(
+            any("holon-ghost" in problem for problem in problems), problems
+        )
+
+    def test_validation_rejects_crates_without_a_lib_target(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(ci_test_shards, "REPO_ROOT", Path(directory)), \
+             mock.patch.object(
+                 ci_test_shards,
+                 "LIB_TEST_EXCLUDED_CRATES",
+                 frozenset({"holon-runtime"}),
+             ):
+            bin_only = Path(directory, "crates", "holon-bin-only")
+            (bin_only / "src").mkdir(parents=True)
+            (bin_only / "src" / "main.rs").touch()
+            (bin_only / "Cargo.toml").write_text("[package]\n[[bin]]\n")
+            runtime = Path(directory, "crates", "holon-runtime")
+            runtime.mkdir(parents=True)
+            (runtime / "Cargo.toml").write_text("[package]\n")
+            problems = ci_test_shards.validation_problems([])
+        self.assertTrue(
+            any("holon-bin-only" in problem for problem in problems), problems
+        )
 
     def test_runner_executes_compile_groups_serially_and_application_once(self):
         import json
