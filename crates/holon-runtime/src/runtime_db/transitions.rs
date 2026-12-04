@@ -118,6 +118,14 @@ pub(crate) enum TransitionFaultPoint {
     BeforeSchedulerNotification,
     #[cfg(test)]
     ToolResultCommitAckLost,
+    #[cfg(test)]
+    BeforeCommitBusy,
+    #[cfg(test)]
+    BeforeCommitIndeterminate,
+    #[cfg(test)]
+    BeforeCommitStateConflict,
+    #[cfg(test)]
+    TerminalCommitAckLost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7228,6 +7236,38 @@ pub(super) fn inject_fault(
     configured: Option<TransitionFaultPoint>,
     current: TransitionFaultPoint,
 ) -> Result<()> {
+    #[cfg(test)]
+    if current == TransitionFaultPoint::BeforeCommit {
+        use super::persistence::{
+            mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase,
+        };
+        let busy = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            )
+            .into()
+        };
+        match configured {
+            Some(TransitionFaultPoint::BeforeCommitBusy) => return Err(busy()),
+            Some(TransitionFaultPoint::BeforeCommitIndeterminate) => {
+                return Err(mark_persistence_failure(
+                    busy(),
+                    PersistenceCertainty::Indeterminate,
+                    PersistenceFailurePhase::Rollback,
+                    Some("injected rollback outcome unknown".into()),
+                ));
+            }
+            Some(TransitionFaultPoint::BeforeCommitStateConflict) => {
+                return Err(super::RuntimeStateTransitionConflict::concurrent_mutation(
+                    "turn_terminal",
+                    "injected-conflict",
+                )
+                .into());
+            }
+            _ => {}
+        }
+    }
     if configured == Some(current) {
         return Err(anyhow!("injected runtime transition fault at {current:?}"));
     }

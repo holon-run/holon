@@ -17602,6 +17602,166 @@ mod tests {
     }
 
     #[cfg(holon_lib_test_shard = "d")]
+    #[tokio::test]
+    async fn canonical_new_subagent_completes_after_terminal_transition_busy() {
+        use crate::domain::execution_protocol::{
+            ExecutionAttemptState, ExecutionOutcome, TurnOutcome, TurnSettlement,
+        };
+        use crate::provider::{ConversationMessage, ModelBlock, ModelToolCallKind};
+        use crate::runtime_db::transitions::TransitionFaultPoint;
+
+        const CHILD_PROMPT: &str = "4858-child-terminal-retry";
+        const TOOL_ID: &str = "4858-get-agent";
+        const FINAL_REPLY: &str = "child finished after terminal retry";
+
+        #[derive(Clone, Default)]
+        struct GatedProvider {
+            child_calls: Arc<AtomicU64>,
+            final_ready: Arc<Notify>,
+            release_final: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for GatedProvider {
+            fn select_model_lineage(
+                &self,
+                _: &crate::config::ModelRouteRef,
+            ) -> Option<Arc<dyn AgentProvider>> {
+                Some(Arc::new(self.clone()))
+            }
+
+            async fn complete_turn(
+                &self,
+                request: ProviderTurnRequest,
+            ) -> Result<ProviderTurnResponse> {
+                if !request
+                    .prompt_frame
+                    .cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.agent_id.starts_with(TEMP_CHILD_AGENT_PREFIX))
+                {
+                    return StubProvider::new("other turn").complete_turn(request).await;
+                }
+                match self.child_calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let mut response =
+                            StubProvider::new("unused").complete_turn(request).await?;
+                        response.blocks = vec![ModelBlock::ToolUse {
+                            id: TOOL_ID.into(),
+                            name: "GetAgent".into(),
+                            input: json!({}),
+                            kind: ModelToolCallKind::Function,
+                            provider_data: None,
+                        }];
+                        Ok(response)
+                    }
+                    1 => {
+                        assert_eq!(
+                            request
+                                .conversation
+                                .iter()
+                                .filter_map(|message| match message {
+                                    ConversationMessage::UserToolResults(results) => Some(results),
+                                    _ => None,
+                                })
+                                .flatten()
+                                .filter(|result| result.tool_use_id == TOOL_ID && !result.is_error)
+                                .count(),
+                            1
+                        );
+                        self.final_ready.notify_one();
+                        self.release_final.notified().await;
+                        StubProvider::new(FINAL_REPLY).complete_turn(request).await
+                    }
+                    stage => panic!("unexpected child provider stage {stage}"),
+                }
+            }
+        }
+
+        let provider = Arc::new(GatedProvider::default());
+        let (_home, host) = test_host_with_provider(provider.clone());
+        let parent = host.default_runtime().await.unwrap();
+        let invocation = parent
+            .agent_invocation_service()
+            .invoke(InvokeAgentRequest {
+                target: InvokeAgentTarget::NewSubagent {
+                    template: None,
+                    workspace_mode: ChildAgentWorkspaceMode::Inherit,
+                    model_resolution: Some(inherited_model_resolution("openai", "gpt-5.4")),
+                },
+                message: CHILD_PROMPT.into(),
+                authority_class: AuthorityClass::OperatorInstruction,
+            })
+            .await
+            .unwrap();
+        assert!(invocation.created);
+        tokio::time::timeout(Duration::from_secs(10), provider.final_ready.notified())
+            .await
+            .expect("child must reach the final provider round after GetAgent");
+        let child = host
+            .get_or_create_agent(&invocation.agent_id)
+            .await
+            .unwrap();
+        child.inject_next_terminal_transition_fault(TransitionFaultPoint::BeforeCommitBusy);
+        provider.release_final.notify_one();
+
+        let task = wait_for_terminal_task(&parent, &invocation.task_handle.task_id).await;
+        assert_eq!(task.kind, TaskKind::ActorInvocation);
+        assert_eq!(task.status, TaskStatus::Completed);
+        let turns = child.storage().read_recent_turns(10).unwrap();
+        assert_eq!(turns.len(), 1, "the turn must not abort or replay");
+        let turn = &turns[0];
+        assert_eq!(
+            turn.terminal.as_ref().unwrap().kind,
+            TurnTerminalKind::Completed
+        );
+        assert_eq!(turn.tool_execution_ids.len(), 1);
+        let execution = child
+            .runtime_db()
+            .transitions()
+            .load_execution_protocol_state_if_initialized(&invocation.agent_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(execution.attempts.len(), 1);
+        assert_eq!(execution.outcomes.len(), 1);
+        let attempt = execution.attempts.values().next().unwrap();
+        assert_eq!(attempt.turn_id.as_deref(), Some(turn.turn_id.as_str()));
+        assert_eq!(attempt.state, ExecutionAttemptState::Settled);
+        let outcome = &execution.outcomes[attempt.terminal_outcome_id.as_ref().unwrap()];
+        assert_eq!(outcome.attempt_id, attempt.attempt_id);
+        assert!(matches!(
+            &outcome.outcome,
+            ExecutionOutcome::Turn(TurnSettlement {
+                outcome: TurnOutcome::Completed,
+                ..
+            })
+        ));
+        let queue = host.runtime_db().queue_entries();
+        let source = attempt.source_message_id.as_deref().unwrap();
+        assert_eq!(
+            queue.latest(source).unwrap().unwrap().status,
+            QueueEntryStatus::Processed
+        );
+
+        let results: Vec<_> = parent
+            .storage()
+            .read_recent_messages(30)
+            .unwrap()
+            .into_iter()
+            .filter(|message| {
+                message.kind == MessageKind::TaskResult
+                    && matches!(&message.origin, MessageOrigin::Task { task_id } if task_id == &task.id)
+            })
+            .collect();
+        assert_eq!(results.len(), 1, "deliver exactly one invocation result");
+        assert_eq!(
+            task.parent_message_id.as_deref(),
+            Some(results[0].id.as_str())
+        );
+        assert_eq!(provider.child_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(holon_lib_test_shard = "d")]
     #[test]
     fn supervised_invocation_settles_after_same_turn_command_consumption() {
         run_supervised_command_consumption(false, false, false);

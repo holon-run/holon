@@ -934,6 +934,8 @@ struct RuntimeInner {
     #[cfg(test)]
     terminal_transition_faults: StdMutex<std::collections::VecDeque<TransitionFaultPoint>>,
     #[cfg(test)]
+    terminal_settlement_trace: StdMutex<Option<Vec<TerminalSettlementStep>>>,
+    #[cfg(test)]
     claim_transition_faults: StdMutex<std::collections::VecDeque<TransitionFaultPoint>>,
     #[cfg(test)]
     completion_binding_replacement: StdMutex<Option<WorkItemExecutionBinding>>,
@@ -1692,6 +1694,14 @@ enum TerminalSettlementReadback {
     Committed,
     NotCommitted,
     Ambiguous,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalSettlementStep {
+    Write(TurnTerminalKind),
+    Readback(TerminalSettlementReadback),
+    Backoff(std::time::Duration),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3433,6 +3443,19 @@ impl RuntimeHandle {
             "a terminal transition fault is already armed"
         );
         faults.push_back(fault);
+    }
+
+    #[cfg(test)]
+    fn trace_terminal_settlement(&self, step: TerminalSettlementStep) {
+        if let Some(trace) = self
+            .inner
+            .terminal_settlement_trace
+            .lock()
+            .expect("terminal settlement trace lock poisoned")
+            .as_mut()
+        {
+            trace.push(step);
+        }
     }
 
     #[cfg(test)]
@@ -6521,6 +6544,12 @@ impl RuntimeHandle {
                     )?;
                 }
             }
+            #[cfg(test)]
+            if let Some(transition) = terminal_transition {
+                self.trace_terminal_settlement(TerminalSettlementStep::Write(
+                    transition.terminal.kind,
+                ));
+            }
             command.fault = self.take_terminal_transition_fault();
             let completion = prepared_completion
                 .map(|prepared| {
@@ -6608,7 +6637,12 @@ impl RuntimeHandle {
             drop(mutation);
             match commit {
                 Ok(commit) => {
-                    return Ok(self.apply_transition_commit(commit).await.applied);
+                    let applied = self.apply_transition_commit(commit).await.applied;
+                    #[cfg(test)]
+                    if command.fault == Some(TransitionFaultPoint::TerminalCommitAckLost) {
+                        return Err(anyhow!("terminal commit acknowledgement lost"));
+                    }
+                    return Ok(applied);
                 }
                 Err(error) => {
                     let wait_conflict = prepared_wait.is_some()
@@ -6845,26 +6879,32 @@ impl RuntimeHandle {
             )
         })
         .await;
-        let (error, execution_witness, materialization_failed) = match materialized_witness {
+        use crate::runtime_db::persistence::{
+            persistence_certainty, sqlite_extended_code, PersistenceCertainty, PersistenceFailure,
+            PersistenceFailurePhase,
+        };
+        use crate::runtime_error::StorageBusyRetry;
+
+        let commit_intended = || {
+            self.commit_queue_terminal_settlement_with_evidence(
+                record.clone(),
+                audit_events.clone(),
+                true,
+                Some(terminal_transition),
+                agent_update.clone(),
+                transcript_entries.clone(),
+                brief_evidence.clone(),
+                None,
+            )
+        };
+        let (mut error, execution_witness, materialization_failed) = match materialized_witness {
             Ok(materialized_witness) => {
                 let execution_witness = materialized_witness.or_else(|| {
                     open_attempt_id
                         .clone()
                         .map(TerminalExecutionSettlementWitness::unmaterialized)
                 });
-                let first_commit = self
-                    .commit_queue_terminal_settlement_with_evidence(
-                        record.clone(),
-                        audit_events.clone(),
-                        true,
-                        Some(terminal_transition),
-                        agent_update.clone(),
-                        transcript_entries.clone(),
-                        brief_evidence.clone(),
-                        None,
-                    )
-                    .await;
-                let Err(error) = first_commit else {
+                let Err(error) = commit_intended().await else {
                     return Ok(TerminalSettlementDisposition::Intended);
                 };
                 (error, execution_witness, false)
@@ -6875,36 +6915,117 @@ impl RuntimeHandle {
                 true,
             ),
         };
-        if !materialization_failed && execution_settlement_conflict(&error) {
-            return Err(error);
-        }
-        match crate::runtime_db::retry_reader_checkout(|| async {
-            self.terminal_settlement_readback(
-                &record,
-                terminal_transition,
-                execution_witness.as_ref(),
-            )
-        })
-        .await?
-        {
-            TerminalSettlementReadback::Committed => {
+        let completed_write = !materialization_failed
+            && record.status == QueueEntryStatus::Processed
+            && terminal_transition.terminal.kind == TurnTerminalKind::Completed;
+        let mut busy_retry = StorageBusyRetry::new();
+        loop {
+            let failure = error.downcast_ref::<PersistenceFailure>();
+            let sqlite_code = sqlite_extended_code(&error);
+            let phase = failure.map(|failure| failure.phase().as_str());
+            let attempts = busy_retry.attempts() + 1;
+            let diagnose = |disposition: &'static str| {
                 tracing::warn!(
                     message_id = %record.message_id,
                     turn_id = %terminal_transition.terminal.turn_id,
-                    error = %error,
-                    "terminal settlement reported an error after durable commit"
+                    sqlite_extended_code = sqlite_code,
+                    phase,
+                    attempts,
+                    disposition,
+                    "terminal settlement write recovery"
                 );
-                return Ok(TerminalSettlementDisposition::Intended);
+            };
+            if !materialization_failed && execution_settlement_conflict(&error)
+                || completed_write
+                    && error.is::<crate::runtime_db::RuntimeStateTransitionConflict>()
+            {
+                diagnose("state_conflict");
+                return Err(error);
             }
-            TerminalSettlementReadback::Ambiguous => {
-                return Err(error.context(
-                    "terminal settlement outcome is ambiguous; fenced abort was not attempted",
-                ));
+            let readback = crate::runtime_db::retry_reader_checkout(|| async {
+                self.terminal_settlement_readback(
+                    &record,
+                    terminal_transition,
+                    execution_witness.as_ref(),
+                )
+            })
+            .await
+            .inspect_err(|_| diagnose("readback_failed"))?;
+            #[cfg(test)]
+            self.trace_terminal_settlement(TerminalSettlementStep::Readback(readback));
+            match readback {
+                TerminalSettlementReadback::Committed => {
+                    diagnose("already_committed");
+                    return Ok(TerminalSettlementDisposition::Intended);
+                }
+                TerminalSettlementReadback::Ambiguous => {
+                    diagnose("ambiguous");
+                    return Err(error.context(
+                        "terminal settlement outcome is ambiguous; fenced abort was not attempted",
+                    ));
+                }
+                TerminalSettlementReadback::NotCommitted => {}
             }
-            TerminalSettlementReadback::NotCommitted => {}
+            if !completed_write {
+                break;
+            }
+            if persistence_certainty(&error) == Some(PersistenceCertainty::Indeterminate) {
+                diagnose("indeterminate");
+                return Err(error.context("terminal settlement persistence was indeterminate"));
+            }
+            if sqlite_code != Some(rusqlite::ffi::SQLITE_BUSY) {
+                break;
+            }
+            // Neither a failed BEGIN nor a busy error outside the settlement transaction
+            // proves that this write reached the callback and then rolled back.
+            if !failure.is_some_and(|failure| {
+                failure.certainty() == PersistenceCertainty::DefinitelyNotCommitted
+                    && failure.phase() == PersistenceFailurePhase::Callback
+                    && failure.operation() == Some("runtime_db.prepared_input.queue_settle")
+            }) {
+                diagnose("rollback_unconfirmed");
+                return Err(error.context("terminal settlement BUSY rollback was not confirmed"));
+            }
+            let canceled = crate::runtime_db::retry_reader_checkout(|| async {
+                self.inner
+                    .runtime_db
+                    .operator_aborted_input(&record.agent_id, &record.message_id)
+            })
+            .await
+            .inspect_err(|_| diagnose("abort_fence_read_failed"))?;
+            if canceled {
+                diagnose("operator_abort_fenced");
+                return Err(error.context("operator-aborted input fenced terminal settlement"));
+            }
+            if !busy_retry.record_attempt_and_should_retry(&error) {
+                diagnose("busy_exhausted");
+                break;
+            }
+
+            diagnose("retrying");
+            // The failed mutation and readback are both out of scope before backoff.
+            let delay = busy_retry.next_backoff();
+            #[cfg(test)]
+            self.trace_terminal_settlement(TerminalSettlementStep::Backoff(delay));
+            tokio::time::sleep(delay).await;
+            match commit_intended().await {
+                Ok(_) => {
+                    tracing::warn!(
+                        message_id = %record.message_id,
+                        turn_id = %terminal_transition.terminal.turn_id,
+                        sqlite_extended_code = sqlite_code,
+                        phase,
+                        attempts = attempts + 1,
+                        disposition = "recovered",
+                        "terminal settlement write recovery"
+                    );
+                    return Ok(TerminalSettlementDisposition::Intended);
+                }
+                Err(next_error) => error = next_error,
+            }
         }
 
-        if crate::runtime_db::is_reader_checkout_pressure(&error)
+        if (busy_retry.attempts() == 0 && crate::runtime_db::is_reader_checkout_pressure(&error))
             || (!materialization_failed
                 && terminal_transition.terminal.kind != TurnTerminalKind::Completed)
         {

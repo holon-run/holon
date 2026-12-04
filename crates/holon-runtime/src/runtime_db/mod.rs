@@ -1213,6 +1213,29 @@ impl RuntimeDb {
         }
     }
 
+    /// Completed queue settlement must read back and fence plain BUSY before
+    /// replaying. Keep the existing snapshot-to-immediate fallback, but do
+    /// not let that fallback replay the callback itself on ordinary BUSY.
+    #[track_caller]
+    pub(crate) fn transaction_for_completed_queue_settlement<T>(
+        &self,
+        context: RuntimeDbWriteContext,
+        phases: &WriteCallbackPhases,
+        mut f: impl FnMut(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        match self.transaction_deferred_once_with_callback_phases(context.clone(), phases, &mut f) {
+            Err(error)
+                if persistence::sqlite_extended_code(&error)
+                    != Some(rusqlite::ffi::SQLITE_BUSY)
+                    && deferred_write_should_retry_immediate(&error) =>
+            {
+                self.writer
+                    .append_wait_once_with_callback_phases(context, Some(phases), f)
+            }
+            result => result,
+        }
+    }
+
     #[track_caller]
     #[cfg(test)]
     pub(crate) fn recovery_transaction_once<T>(
