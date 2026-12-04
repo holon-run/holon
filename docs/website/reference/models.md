@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **39 provider accounts**
-across **53 endpoints** and **432 models**.
+across **53 endpoints** and **433 models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -252,6 +252,7 @@ and capabilities.
 | `minimax` | `MiniMax-M3` | `minimax/MiniMax-M3` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax` | `MiniMax-M3.1-Flash` | `minimax/MiniMax-M3.1-Flash` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax` | `MiniMax-M3.1-Flash-Preview` | `minimax/MiniMax-M3.1-Flash-Preview` | 1000000 | — | ✅ | ✅ |
+| `minimax` | `MiniMax-M4` | `minimax/MiniMax-M4` | 1000000 | 262144 | ✅ | ✅ |
 | `minimax-cn` | `MiniMax-M3` | `minimax-cn/MiniMax-M3` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax-cn` | `MiniMax-M3.1-Flash` | `minimax-cn/MiniMax-M3.1-Flash` | 1000000 | 131072 | ✅ | ✅ |
 | `minimax-cn` | `MiniMax-M3.1-Flash-Preview` | `minimax-cn/MiniMax-M3.1-Flash-Preview` | 1000000 | — | ✅ | ✅ |
