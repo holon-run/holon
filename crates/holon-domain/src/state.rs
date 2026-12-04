@@ -231,6 +231,9 @@ pub struct WorkItemExecutionBinding {
 pub struct AcpSessionState {
     pub acp_profile: String,
     pub resume_session_id: String,
+    /// Last model advertised or acknowledged by the harness for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
     pub bound_execution_root: String,
     #[serde(default)]
     pub bound_additional_dirs: Vec<String>,

@@ -54,9 +54,34 @@ profile_fields! {
     sandbox => ("string", "Harness sandbox mode override.", SANDBOX_MODES),
     env => ("json_object", "Replace the environment overrides with an object of string values.", []),
     role => ("string", "Harness session role override.", []),
+    model => ("string", "Harness model ID for new and continued ACP sessions.", []),
     permission_mode => ("string", "How the driver handles permission and elicitation prompts.", PERMISSION_MODES),
     disable_telemetry => ("boolean", "Suppress upstream harness telemetry.", []),
     dangerously_skip_permissions => ("boolean", "Override the harness permission bypass flag.", []),
+}
+
+#[cfg(test)]
+#[test]
+fn profile_model_is_an_optional_schema_leaf() {
+    let leaf = "runtime.acp.profiles.antigravity.model";
+    let schema = super::config_schema();
+    let entry = schema
+        .iter()
+        .find(|entry| entry.key == "runtime.acp.profiles.<name>.model")
+        .unwrap();
+    assert_eq!(entry.kind, "string");
+    assert!(entry.default.is_null());
+
+    let mut config = HolonConfigFile::default();
+    assert_eq!(super::get_config_key(&config, leaf).unwrap(), Value::Null);
+    super::set_config_key(&mut config, leaf, "selected-model").unwrap();
+    assert_eq!(
+        super::get_config_key(&config, leaf).unwrap(),
+        "selected-model"
+    );
+    assert!(super::set_config_key(&mut config, leaf, " ").is_err());
+    super::unset_config_key(&mut config, leaf).unwrap();
+    assert_eq!(super::get_config_key(&config, leaf).unwrap(), Value::Null);
 }
 
 pub(super) fn schema_entries() -> impl Iterator<Item = ConfigSchemaEntry> {
@@ -227,6 +252,13 @@ impl Key<'_> {
                             Some(structured(value, key, "a JSON object of string values")?);
                     }
                     ProfileField::role => candidate.role = Some(string(value, key)?),
+                    ProfileField::model => {
+                        let value = string(value, key)?;
+                        if value.trim().is_empty() {
+                            bail!("{key} requires a non-empty harness model ID");
+                        }
+                        candidate.model = Some(value);
+                    }
                     ProfileField::permission_mode => {
                         candidate.permission_mode =
                             Some(enum_string(value, key, PERMISSION_MODES)?);
