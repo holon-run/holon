@@ -964,61 +964,55 @@ async fn store_qualified_turn(runtime: &RuntimeHandle, turn: &TurnRecord) {
         .unwrap();
 }
 
-// Import malformed persisted replay evidence for this negative fixture only.
-// Normal Turn writes still reject the immutable identity change; the fixture
-// publishes the exact corrupted body and its qualification in one transaction.
-async fn store_qualified_replay_defect(runtime: &RuntimeHandle, turn: &TurnRecord) {
+// Model corruption after registration: keep the original incarnation and
+// revision, but bypass the writer that validates immutable replay provenance.
+async fn corrupt_canonical_replay_source(runtime: &RuntimeHandle, turn: &TurnRecord) {
     use crate::runtime::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey};
-    use crate::runtime_db::input_evidence_snapshot::{
-        validate_existing_input_evidence_tx, CanonicalInputEvidence,
-    };
-    use crate::runtime_db::input_evidence_writes::{
-        acknowledge_input_evidence_tx, validate_input_evidence_scope_tx,
-    };
+    use crate::runtime_db::input_evidence_snapshot::validate_existing_input_evidence_tx;
     use crate::runtime_db::repositories::{
         committed_turn_record_tx, validate_turn_record_identity,
     };
 
-    let mut mutation = runtime.begin_mutation().await.unwrap();
-    mutation
-        .commit_input_evidence(crate::ids::audit_event_id(), |scope| {
-            runtime.inner.runtime_db.transaction(|tx| {
-                validate_input_evidence_scope_tx(tx, scope, &turn.agent_id)?;
-                validate_existing_input_evidence_tx(
-                    tx,
-                    scope,
-                    &InputEvidenceKey::new(InputEvidenceFamily::Turn, &turn.turn_id),
-                )?;
-                let original = committed_turn_record_tx(tx, &turn.agent_id, &turn.turn_id)?;
-                let mut restored = turn.clone();
-                restored.replay = original.record.replay.clone();
-                anyhow::ensure!(
-                    restored == original.record
-                        && validate_turn_record_identity(&original.record, turn).is_err(),
-                    "negative fixture must change only immutable replay provenance"
-                );
-                anyhow::ensure!(
-                    tx.execute(
-                        "UPDATE turn_records
-                         SET replay_source_turn_id = ?1, payload_json = ?2
-                         WHERE agent_id = ?3 AND turn_id = ?4",
-                        rusqlite::params![
-                            turn.replay
-                                .as_ref()
-                                .map(|replay| replay.source_turn_id.as_str()),
-                            serde_json::to_string(turn)?,
-                            turn.agent_id,
-                            turn.turn_id,
-                        ],
-                    )? == 1,
-                    "negative fixture Turn disappeared"
-                );
-                let actual = committed_turn_record_tx(tx, &turn.agent_id, &turn.turn_id)?;
-                let facts = [CanonicalInputEvidence::Turn(actual.record.clone())];
-                acknowledge_input_evidence_tx(tx, scope, actual, &facts)
-            })
+    let mutation = runtime.begin_mutation().await.unwrap();
+    let scope = mutation.input_evidence_scope();
+    runtime
+        .inner
+        .runtime_db
+        .transaction(|tx| {
+            validate_existing_input_evidence_tx(
+                tx,
+                &scope,
+                &InputEvidenceKey::new(InputEvidenceFamily::Turn, &turn.turn_id),
+            )?;
+            let original = committed_turn_record_tx(tx, &turn.agent_id, &turn.turn_id)?;
+            let mut restored = turn.clone();
+            restored.replay = original.record.replay.clone();
+            assert!(
+                restored == original.record
+                    && validate_turn_record_identity(&original.record, turn).is_err(),
+                "negative fixture must change only immutable replay provenance"
+            );
+            assert_eq!(
+                tx.execute(
+                    "UPDATE turn_records
+                     SET replay_source_turn_id = ?1, payload_json = ?2
+                     WHERE agent_id = ?3 AND turn_id = ?4 AND identity_incarnation = ?5
+                       AND input_evidence_revision IS NOT NULL",
+                    rusqlite::params![
+                        turn.replay
+                            .as_ref()
+                            .map(|replay| replay.source_turn_id.as_str()),
+                        serde_json::to_string(turn)?,
+                        turn.agent_id,
+                        turn.turn_id,
+                        scope.identity_incarnation,
+                    ],
+                )?,
+                1,
+                "negative fixture Turn disappeared"
+            );
+            Ok(())
         })
-        .await
         .unwrap();
 }
 
@@ -1253,9 +1247,17 @@ async fn assert_batchless_ancestor_restart(defect: Option<&str>) {
                     }
                     _ => unreachable!(),
                 }
-                store_qualified_replay_defect(&runtime, &invalid).await;
+                corrupt_canonical_replay_source(&runtime, &invalid).await;
             }
         }
+        let before_rejected_replay = (index == 2 && defect.is_some()).then(|| {
+            let turns = runtime
+                .storage()
+                .read_recent_turns(predecessors.len() + 2)
+                .unwrap();
+            assert_eq!(turns.len(), predecessors.len());
+            turns
+        });
         let source = scheduled.message.clone();
         let mut processing = Box::pin(runtime.process_message_with_plan_deferred(
             scheduled.message,
@@ -1271,11 +1273,19 @@ async fn assert_batchless_ancestor_restart(defect: Option<&str>) {
                     std::time::Duration::from_secs(10), provider.interrupted.notified(),
                 ) => ready.unwrap(),
             }
-        } else if defect.is_some() {
+        } else if let Some(before) = before_rejected_replay {
             let error = processing.as_mut().await.unwrap_err();
+            // Either Turn registration or live input attachment can be the
+            // first predecessor check to observe the corrupted replay source.
             assert!(
-                error.to_string().contains("live input recovery"),
-                "{error:#}"
+                error.chain().any(|cause| {
+                    matches!(
+                        cause.to_string().as_str(),
+                        "canonical replay Turn does not match its exact interrupted predecessor"
+                            | "live input recovery does not match canonical predecessor evidence"
+                    )
+                }),
+                "{defect:?}: {error:#}"
             );
             let result_id = &provider.sources.lock().await[0];
             assert_eq!(
@@ -1287,15 +1297,31 @@ async fn assert_batchless_ancestor_restart(defect: Option<&str>) {
                     .unwrap(),
                 original_settlement,
             );
-            assert!(latest_turn(&runtime).live_input_batches.is_empty());
-            assert_eq!(
-                latest_turn(&runtime)
-                    .replay
-                    .as_ref()
-                    .unwrap()
-                    .source_turn_id,
-                predecessors.last().unwrap().turn_id,
-            );
+            // Registration can fail before the new Turn is persisted. Check
+            // the delta instead of assuming the newest Turn is the retry.
+            let after = runtime
+                .storage()
+                .read_recent_turns(before.len() + 2)
+                .unwrap();
+            for existing in &before {
+                let unchanged = after
+                    .iter()
+                    .find(|turn| turn.turn_id == existing.turn_id)
+                    .expect("preexisting Turn must not disappear");
+                assert_eq!(unchanged.live_input_batches, existing.live_input_batches);
+            }
+            assert!(after.len() <= before.len() + 1);
+            for retry in after.iter().filter(|turn| {
+                !before
+                    .iter()
+                    .any(|existing| existing.turn_id == turn.turn_id)
+            }) {
+                assert!(retry.live_input_batches.is_empty());
+                assert_eq!(
+                    retry.replay.as_ref().unwrap().source_turn_id,
+                    predecessors.last().unwrap().turn_id,
+                );
+            }
             assert_eq!(provider.requests.lock().await.len(), 4);
             return;
         } else {
@@ -1754,25 +1780,17 @@ async fn assert_mixed_operator_live_restart_with_evidence(
     ));
     if defect.is_some() {
         let error = processing.await.unwrap_err();
-        if qualified_tamper && defect == Some("missing_transcript") {
-            use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
-            let expected = InputEvidenceSnapshotError::NeedsPreparation(format!(
-                "transcript:{transcript_id} unavailable without tombstone"
-            ));
-            assert_eq!(
-                error.downcast_ref::<InputEvidenceSnapshotError>(),
-                Some(&expected),
-                "{error:#}"
-            );
-        } else {
-            assert_eq!(
-                error.to_string(),
-                "live input recovery does not match canonical predecessor evidence",
-                "{defect:?}: {error:#}"
-            );
-            assert!(!error
-                .is::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>());
-        }
+        // A raw Transcript deletion leaves no canonical Turn-to-Transcript
+        // relation to enumerate. Recovery still requires positive admission
+        // evidence, whether the row was missing before or after cutover.
+        assert_eq!(
+            error.to_string(),
+            "live input recovery does not match canonical predecessor evidence",
+            "{defect:?}, qualified tamper: {qualified_tamper}: {error:#}"
+        );
+        assert!(
+            !error.is::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>()
+        );
         let unchanged = runtime
             .inner
             .runtime_db

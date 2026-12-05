@@ -801,7 +801,6 @@ impl RuntimeDb {
             let mut input_facts=BTreeMap::<String,Vec<super::input_evidence_snapshot::CanonicalInputEvidence>>::new();
             let mut input_deltas = Vec::new();
             let mut input_commands=BTreeMap::<String,Vec<crate::domain::execution_protocol::ExecutionProtocolCommand>>::new();
-            let mut prepared_legacy = BTreeMap::new();
             let mut current_members=BTreeMap::<String,BTreeSet<crate::runtime::resident_input_evidence::InputEvidenceKey>>::new();
             let mut deleting_proofs=BTreeMap::<String,super::input_evidence_snapshot::ExistingAdmissionInputProof>::new();
             // Every sweep uses the validated inventory before decoding or
@@ -822,8 +821,10 @@ impl RuntimeDb {
                             current_members.insert(agent.into(),members);
                         }
                         StartupInputRecoveryScope::Unbound(scope)=>{
-                            let keys=startup_input_recovery_targets_tx(tx,agent,None,false)?;
-                            prepared_legacy.insert(agent.to_owned(),super::input_evidence_snapshot::legacy_recovery::prepare_unbound_seed_recovery_tx(tx,scope,&keys)?);
+                            // Task and Scheduling may retain their own fixed seed authority.
+                            // The business sweep does not qualify any unbound InputEvidence.
+                            let actual=super::input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx(tx,agent)?;
+                            anyhow::ensure!(&actual==scope,"startup recovery seed changed or became bound");
                         }
                         StartupInputRecoveryScope::Retired{identity_incarnation,status,..}=>{
                             anyhow::ensure!(*identity_incarnation>0 && *status!=crate::types::AgentRegistryStatus::Active,"invalid retired startup scope");
@@ -1352,11 +1353,7 @@ impl RuntimeDb {
                             let delta=super::input_evidence_snapshot::register_committed_input_evidence_tx(tx,scope,&facts)?;
                             input_deltas.push((scope.clone(),delta));
                         }
-                        StartupInputRecoveryScope::Unbound(_)=>{
-                            let prepared=prepared_legacy.get(&agent).context("missing prepared legacy startup footprint")?;
-                            let commands=input_commands.remove(&agent).unwrap_or_default();
-                            super::input_evidence_snapshot::legacy_recovery::register_unbound_seed_recovery_tx(tx,prepared,&facts,&commands)?;
-                        }
+                        StartupInputRecoveryScope::Unbound(_)=>{}
                         // This is the original exclusive historical cleanup
                         // authority, not evidence qualification for a successor.
                         StartupInputRecoveryScope::Retired{identity_incarnation,status:crate::types::AgentRegistryStatus::Deleting,..}=>{
@@ -9866,9 +9863,9 @@ mod tests {
             },
             &admission,
         )?;
-        // Give the settling Attempt an actual assigned Turn, not an unproved
-        // turn_id hint or an unstarted Attempt behind a still-queued source.
-        db.transitions().commit_queue(&QueueTransitionCommand {
+        // The settling Attempt requires an assigned Turn qualified in this
+        // incarnation; an unscoped fixture write leaves only the Turn body.
+        let source_claim = QueueTransitionCommand {
             agent_id: "agent-a".into(),
             operation: QueueOperation::Claim,
             mutation: QueueMutation::Consume(QueueEntryRecord {
@@ -9888,7 +9885,15 @@ mod tests {
             notify_scheduler: false,
             fault: None,
             brief_evidence: Vec::new(),
-        })?;
+        };
+        let source_claim = PreparedInputTransition::queue(
+            scope.clone(),
+            "claim-source-claim-wait".into(),
+            now,
+            PreparedQueueTransition::new(source_claim),
+        )?;
+        db.transitions_in_scope(&scope)
+            .commit_prepared_transition(&source_claim)?;
         let mut wait = wait_condition("wait-claim-wait", "work-claim-wait", "task-claim-wait");
         wait.updated_at = now;
         let register_wait = PreparedInputTransition::wait(
@@ -11240,7 +11245,7 @@ mod tests {
             }
             validate_existing_input_evidence_tx(tx, &scope, &Key::new(Family::Attempt, "attempt-execution"))?;
             let state: String = tx.query_row(
-                "SELECT json_extract(a.value,'$.state') FROM input_evidence_execution_current_sources c,json_each(c.metadata_json,'$.attempts') a WHERE c.agent_id='agent-a' AND c.identity_incarnation=1 AND c.source_message_id='message-execution' AND a.key='attempt-execution'",
+                "SELECT lifecycle_state FROM execution_protocol_attempts WHERE agent_id='agent-a' AND identity_incarnation=1 AND attempt_id='attempt-execution'",
                 [], |row| row.get(0),
             )?;
             assert_eq!(state, "settled");

@@ -4,10 +4,7 @@ use crate::runtime_db::{
     migrations::{apply_migration, ensure_migration_table, MIGRATIONS},
     repositories::{committed_turn_record_tx, upsert_turn_record_tx},
 };
-use crate::types::{
-    AgentKind, AgentOwnership, AgentProfilePreset, AgentState, AgentVisibility, TurnNoBriefReason,
-    TurnTerminalKind, TurnTerminalSummary,
-};
+use crate::types::{AgentKind, AgentOwnership, AgentProfilePreset, AgentState, AgentVisibility};
 use rusqlite::Connection;
 fn time() -> DateTime<Utc> {
     "2026-10-12T00:00:00Z".parse().unwrap()
@@ -34,62 +31,34 @@ fn legacy() -> Result<(tempfile::TempDir, RuntimeDb)> {
     }
     drop(conn);
     let db = RuntimeDb::open_and_migrate(&path, dir.path().join("runtime.lock"))?;
-    db.transaction(|tx| {
-        tx.execute_batch(INPUT_EVIDENCE_SCHEMA)?;
-        capture_input_evidence_upgrade_tx(tx, time())
-    })?;
     Ok((dir, db))
 }
-fn interrupt_turn(tx: &Transaction<'_>) -> Result<CanonicalInputEvidence> {
-    let mut turn = committed_turn_record_tx(tx, "legacy-a", "turn-a")?.record;
-    turn.terminal = Some(TurnTerminalSummary {
-        kind: TurnTerminalKind::Interrupted,
-        reason: Some("startup_recovery/daemon_restart".into()),
-        no_brief_reason: Some(TurnNoBriefReason::Interrupted),
-        completed_at: time() + chrono::Duration::seconds(1),
-        duration_ms: 1000,
-    });
-    upsert_turn_record_tx(tx, &turn)?;
-    Ok(CanonicalInputEvidence::Turn(
-        committed_turn_record_tx(tx, "legacy-a", "turn-a")?.record,
-    ))
-}
 #[test]
-fn fixed_unbound_member_recovery_survives_later_explicit_identity_binding() -> Result<()> {
+fn startup_seed_scope_uses_only_episode_namespace_facts() -> Result<()> {
     let (_dir, db) = legacy()?;
-    let frozen:String=db.connection()?.query_row("SELECT fingerprint_json FROM input_evidence_eligibility WHERE family='turn' AND record_id='turn-a' LIMIT 1",[],|r|r.get(0))?;
+    db.transaction(|tx| {
+        tx.execute_batch("DROP TABLE IF EXISTS input_evidence_captures")?;
+        let scope = legacy_seed_recovery_scope_tx(tx, "legacy-a")?;
+        assert_eq!(scope.agent_id, "legacy-a");
+        assert_eq!(scope.source_kind, "upgrade_unbound");
+        assert!(!scope.seed_id.is_empty());
+        assert_eq!(scope, legacy_seed_recovery_scope_tx(tx, "legacy-a")?);
+        assert!(legacy_seed_recovery_scope_tx(tx, "agent-without-seed")
+            .unwrap_err()
+            .is::<NeedsLegacyRecoveryPreparation>());
+        Ok(())
+    })
+}
+
+#[test]
+fn startup_seed_scope_rejects_later_binding_and_changed_boundary() -> Result<()> {
+    let (_dir, db) = legacy()?;
     db.transaction(|tx| {
         let scope = legacy_seed_recovery_scope_tx(tx, "legacy-a")?;
-        let prepared =
-            prepare_unbound_seed_recovery_tx(tx, &scope, &[Key::new(Family::Turn, "turn-a")])?;
-        let actual = interrupt_turn(tx)?;
-        register_unbound_seed_recovery_tx(tx, &prepared, &[actual], &[])
-    })?;
-    let after:String=db.connection()?.query_row("SELECT fingerprint_json FROM input_evidence_eligibility WHERE family='turn' AND record_id='turn-a' LIMIT 1",[],|r|r.get(0))?;
-    // #4675: the interrupting terminalization re-freezes the frozen proof in
-    // the same transaction, so the byte-verified proof fields advance to the
-    // finished body while the surrounding fingerprint metadata stays put.
-    let payload: String = db.connection()?.query_row(
-        "SELECT payload_json FROM turn_records WHERE turn_id='turn-a'",
-        [],
-        |r| r.get(0),
-    )?;
-    let mut frozen_json: serde_json::Value = serde_json::from_str(&frozen)?;
-    let mut after_json: serde_json::Value = serde_json::from_str(&after)?;
-    let frozen_digest = frozen_json["frozen_payload_digest"].take();
-    let frozen_bytes = frozen_json["payload_bytes"].take();
-    let after_digest = after_json["frozen_payload_digest"].take();
-    let after_bytes = after_json["payload_bytes"].take();
-    assert_eq!(frozen_json, after_json);
-    assert_ne!(frozen_bytes, after_bytes);
-    assert_ne!(frozen_digest, after_digest);
-    assert_eq!(
-        after_digest,
-        serde_json::json!(bytes_digest(payload.as_bytes()))
-    );
-    assert_eq!(after_bytes, serde_json::json!(payload.len()));
-    db.transaction(|tx| {
-        let identity = crate::types::AgentIdentityRecord::new(
+        tx.execute("UPDATE runtime_metadata SET value='other-boundary' WHERE key='episode_continuity/v1/upgrade_boundary'", [])?;
+        assert!(legacy_seed_recovery_scope_tx(tx, "legacy-a").is_err());
+        tx.execute("UPDATE runtime_metadata SET value=?1 WHERE key='episode_continuity/v1/upgrade_boundary'", [&scope.boundary_id])?;
+        let identity = AgentIdentityRecord::new(
             "legacy-a",
             AgentKind::Named,
             AgentVisibility::Public,
@@ -98,113 +67,79 @@ fn fixed_unbound_member_recovery_survives_later_explicit_identity_binding() -> R
             None,
             None,
         );
-        assert!(
-            crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(
-                tx,
-                &identity,
-                time()
-            )?
-        );
-        upsert_agent_identity_tx(tx, &identity)?;
-        let scope = InputEvidenceScope {
-            agent_id: "legacy-a".into(),
-            identity_incarnation: identity.incarnation,
-        };
-        let request = InputEvidenceLoadRequest {
-            query: None,
-            selected_completion_brief_ids: Default::default(),
-            interrupted_sources: Default::default(),
-            windows: vec![InputWindowRequest {
-                selector: InputWindowSelector::GlobalTurns,
-                limit: 1,
-            }],
-            mandatory_roots: BTreeSet::new(),
-            record_limit: 512,
-            byte_limit: 1024 * 1024,
-        };
-        assert!(matches!(
-            prepare_input_evidence_snapshot_tx(tx, &scope, &request)?,
-            InputEvidenceBootstrapSnapshot::Current(_)
-        ));
-        Ok(())
-    })?;
-    Ok(())
-}
-#[test]
-fn unbound_startup_never_adopts_late_unrelated_turn() -> Result<()> {
-    let (_dir, db) = legacy()?;
-    db.turn_records()
-        .upsert(&TurnRecord::new("legacy-a", "late-unqualified", 2))?;
-    db.transaction(|tx| {
-        let scope = legacy_seed_recovery_scope_tx(tx, "legacy-a")?;
-        assert!(prepare_unbound_seed_recovery_tx(
-            tx,
-            &scope,
-            &[Key::new(Family::Turn, "late-unqualified")]
-        )
-        .is_err());
-        Ok(())
-    })?;
-    assert_eq!(
-        db.connection()?.query_row(
-            "SELECT COUNT(*) FROM input_evidence_seed_recovery_current",
-            [],
-            |r| r.get::<_, i64>(0)
-        )?,
-        0
-    );
-    Ok(())
-}
-#[test]
-fn unbound_startup_wrong_checkpoint_or_new_identity_rejects() -> Result<()> {
-    let (_dir, db) = legacy()?;
-    db.transaction(|tx| {
-        let mut scope = legacy_seed_recovery_scope_tx(tx, "legacy-a")?;
-        scope.capture_checkpoint_digest = "wrong".into();
-        assert!(prepare_unbound_seed_recovery_tx(tx, &scope, &[]).is_err());
-        Ok(())
-    })?;
-    db.transaction(|tx| {
-        let identity = crate::types::AgentIdentityRecord::new(
-            "legacy-a",
-            AgentKind::Named,
-            AgentVisibility::Public,
-            AgentOwnership::SelfOwned,
-            AgentProfilePreset::PublicNamed,
-            None,
-            None,
-        );
+        assert!(crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(tx, &identity, time())?);
         upsert_agent_identity_tx(tx, &identity)?;
         assert!(legacy_seed_recovery_scope_tx(tx, "legacy-a").is_err());
+        assert_eq!(canonical_input::revision_on(tx, &InputEvidenceScope {
+            agent_id: "legacy-a".into(),
+            identity_incarnation: identity.incarnation,
+        }, &Key::new(Family::Turn, "turn-a"))?, None);
+        Ok(())
+    })
+}
+
+#[test]
+fn startup_recovers_owned_turn_without_qualifying_unbound_turns() -> Result<()> {
+    let (dir, db) = legacy()?;
+    let current = InputEvidenceScope {
+        agent_id: "current-agent".into(),
+        identity_incarnation: 1,
+    };
+    let current_key = Key::new(Family::Turn, "current-turn");
+    db.transaction(|tx| {
+        let identity = AgentIdentityRecord::new(
+            &current.agent_id,
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        upsert_agent_identity_tx(tx, &identity)?;
+        upsert_agent_state_tx(tx, &AgentState::new(&current.agent_id))?;
+        upsert_turn_record_tx(tx, &TurnRecord::new(&current.agent_id, &current_key.id, 1))?;
+        let turn = committed_turn_record_tx(tx, &current.agent_id, &current_key.id)?.record;
+        register_committed_input_evidence_tx(tx, &current, &[CanonicalInputEvidence::Turn(turn)])?;
+        // This turn arrived after seed capture. It must not block recovery of
+        // the other agent or acquire a generation.
+        upsert_turn_record_tx(tx, &TurnRecord::new("legacy-a", "late-turn", 2))?;
+        tx.execute_batch(
+            "DROP VIEW IF EXISTS input_evidence_seed_membership;
+             DROP TABLE IF EXISTS input_evidence_current;
+             DROP TABLE IF EXISTS input_evidence_captures;
+             DROP TABLE IF EXISTS input_evidence_seed_recovery_current;",
+        )?;
         Ok(())
     })?;
-    Ok(())
-}
-#[test]
-fn canonical_recovery_and_seed_revision_rollback_together() -> Result<()> {
-    let (_dir, db) = legacy()?;
-    let result: Result<()> = db.transaction(|tx| {
-        let scope = legacy_seed_recovery_scope_tx(tx, "legacy-a")?;
-        let prepared =
-            prepare_unbound_seed_recovery_tx(tx, &scope, &[Key::new(Family::Turn, "turn-a")])?;
-        let actual = interrupt_turn(tx)?;
-        register_unbound_seed_recovery_tx(tx, &prepared, &[actual], &[])?;
-        anyhow::bail!("fixture after qualification")
-    });
-    assert!(result.is_err());
-    assert!(db
-        .turn_records()
-        .by_id(Some("legacy-a"), "turn-a")?
-        .unwrap()
-        .terminal
-        .is_none());
-    assert_eq!(
-        db.connection()?.query_row(
-            "SELECT COUNT(*) FROM input_evidence_seed_recovery_current",
-            [],
-            |r| r.get::<_, i64>(0)
-        )?,
-        0
-    );
-    Ok(())
+    let scopes =
+        db.startup_input_recovery_scopes(&["legacy-a".into(), current.agent_id.clone()])?;
+    let lease_path = dir.path().join("startup-maintenance.lock");
+    let lease = RuntimeDbLock::try_lock(&lease_path)?;
+    let handoff = tokio::sync::Mutex::new(());
+    let guard = handoff.try_lock()?;
+    let admission =
+        ExclusiveStartupInputRecovery::for_pre_activation_host(&db, &lease, &lease_path, &guard)?;
+    let recovered =
+        db.recover_interrupted_runtime_state_at_startup_in_scopes(&scopes, &admission)?;
+    assert!(recovered
+        .input_deltas
+        .iter()
+        .any(|(scope, delta)| scope == &current
+            && delta.records.iter().any(|record| {
+                record.locator.key == current_key && record.locator.revision == 2
+            })));
+    db.transaction(|tx| {
+        for id in ["turn-a", "late-turn"] {
+            let turn = committed_turn_record_tx(tx, "legacy-a", id)?.record;
+            assert!(turn.terminal.is_some());
+            let generation: Option<u64> = tx.query_row(
+                "SELECT identity_incarnation FROM turn_records WHERE turn_id=?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(generation, None);
+        }
+        Ok(())
+    })
 }

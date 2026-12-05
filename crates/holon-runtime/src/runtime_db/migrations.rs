@@ -4,6 +4,9 @@ use chrono::Utc;
 use holon_storage::migrations::{self, RuntimeBackfill};
 use rusqlite::{Connection, Transaction};
 
+#[path = "input_evidence_ownership_upgrade.rs"]
+mod input_evidence_ownership_upgrade;
+
 pub use migrations::Migration;
 pub(crate) use migrations::*;
 
@@ -12,9 +15,40 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
     migrations::apply_migration(connection, migration, apply_runtime_backfill)
 }
 
-/// Undo the CurrentRead, Scheduling ownership and ACP request schema in legacy fixtures.
+#[cfg(test)]
+pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
+    connection: &Connection,
+) -> Result<()> {
+    // Some callers prepare the old cut directly rather than starting from the
+    // latest released fixture.
+    let installed: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_evidence_prune_tombstones')",
+        [],
+        |r| r.get(0),
+    )?;
+    if installed {
+        connection.execute_batch(
+            "DROP INDEX idx_tool_executions_input_evidence_recent;
+             DROP INDEX idx_transcript_entries_input_evidence_recent;
+             DROP INDEX idx_transcript_entries_input_evidence_turn;",
+        )?;
+        connection.execute("DROP TABLE input_evidence_prune_tombstones", [])?;
+        for (_, table, _) in input_evidence_ownership_upgrade::TABLES {
+            connection.execute_batch(&format!(
+                "DROP INDEX idx_{table}_input_evidence_scope;
+                 ALTER TABLE {table} DROP COLUMN input_evidence_birth_seq;
+                 ALTER TABLE {table} DROP COLUMN input_evidence_revision;
+                 ALTER TABLE {table} DROP COLUMN identity_incarnation;",
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Undo the InputEvidence, CurrentRead, Scheduling and ACP request schema in legacy fixtures.
 #[cfg(test)]
 pub(crate) fn rewind_post_v126_schema_for_test(connection: &Connection) -> Result<()> {
+    rewind_canonical_input_evidence_schema_for_test(connection)?;
     connection.execute_batch(
         "DROP INDEX idx_queue_entries_current_scope_status;
          DROP INDEX idx_queue_entries_current_scope_revision;
@@ -119,6 +153,9 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         }
         RuntimeBackfill::CanonicalCurrentReadOwnership => {
             super::episode_snapshot::current_upgrade::backfill_tx(transaction)?;
+        }
+        RuntimeBackfill::CanonicalInputEvidenceOwnership => {
+            input_evidence_ownership_upgrade::backfill_tx(transaction)?;
         }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;

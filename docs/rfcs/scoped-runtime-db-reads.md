@@ -7,6 +7,24 @@ list, state, roster-snapshot and projection-snapshot routes to `run_owned`,
 scoped blocking reads and an explicit service owner. This integration is under
 verification; gate-only tests do not establish end-to-end shutdown correctness.
 
+## InputEvidence qualification
+
+The eight canonical InputEvidence tables carry identity incarnation and integer
+revision. Online windows and recovery look up rows in the requested incarnation;
+historical rows without proven ownership are not adopted by a read or by
+registering a new incarnation. A cold query scans surviving canonical rows by
+immutable birth sequence through the scope's allocation cursor. Deleted rows
+leave gaps in that scan; each subsequent writer advance still accounts for
+every new sequence. A prune tombstone records only the scoped address and removal
+revision; it is not a source of body or relationship data.
+
+The retired InputEvidence tables are migration inputs and privacy-cleanup
+compatibility objects only. A fixed historical record whose capture cannot be
+verified stays unowned; independently proven writer rows can still be migrated.
+Hashes needed to check an already accepted body are computed from the canonical
+payload, not copied into a second record. This does not change the separate Task
+domain's qualification.
+
 ## Contract
 
 `RuntimeDb::with_read_scope` derives a facade sharing the existing pool and

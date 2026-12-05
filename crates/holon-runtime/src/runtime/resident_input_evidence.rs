@@ -2523,12 +2523,14 @@ mod tests {
     #[test]
     fn captured_query_shares_only_immutable_metadata_until_last_holder() -> Result<()> {
         let mut original = resident(true);
-        original.query = Some(Arc::new(InputQueryCoverage {
-            required_keys: original.records.keys().cloned().collect(),
-            birth_after: None,
-            birth_cursor: 0,
-            born: BTreeMap::new(),
-        }));
+        original.query = Some(Arc::new(InputQueryCoverage::from_canonical_scan(
+            &InputQuerySelection {
+                required_keys: original.records.keys().cloned().collect(),
+                birth_after: None,
+            },
+            0,
+            BTreeMap::new(),
+        )?));
         let query = original.query.as_ref().unwrap();
         let weak = Arc::downgrade(query);
         let captured = original.capture()?;
@@ -3912,12 +3914,11 @@ mod tests {
         let mut original = resident(true).with_budget(ledger.clone())?;
         let header_bytes = (scope().agent_id.len() as u64 + 256) * 8;
         let source = ResourceReadMaterial::with_test_limits(&ledger, &scope(), header_bytes, 64)?;
-        original.query = Some(Arc::new(InputQueryCoverage {
-            required_keys: Default::default(),
-            birth_after: None,
-            birth_cursor: 0,
-            born: Default::default(),
-        }));
+        original.query = Some(Arc::new(InputQueryCoverage::from_canonical_scan(
+            &Default::default(),
+            0,
+            Default::default(),
+        )?));
         original.query_material = vec![source.guard()?];
         original.query_acquisition = Some(source.clone());
         let mut request = InputEvidenceLoadRequest {

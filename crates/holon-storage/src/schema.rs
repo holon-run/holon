@@ -135,6 +135,114 @@ CREATE VIEW IF NOT EXISTS input_evidence_seed_membership AS
  FROM input_evidence_seed_recovery_current r;
 "#;
 
+pub const CANONICAL_INPUT_EVIDENCE_OWNERSHIP_SCHEMA: &str = r#"
+ALTER TABLE messages ADD COLUMN identity_incarnation INTEGER
+ CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE messages ADD COLUMN input_evidence_revision INTEGER
+ CHECK ((identity_incarnation IS NULL AND input_evidence_revision IS NULL)
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_revision) = 'integer' AND input_evidence_revision > 0));
+ALTER TABLE messages ADD COLUMN input_evidence_birth_seq INTEGER
+ CHECK (input_evidence_birth_seq IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_birth_seq) = 'integer' AND input_evidence_birth_seq > 0));
+CREATE INDEX idx_messages_input_evidence_scope
+ ON messages(agent_id, identity_incarnation, input_evidence_birth_seq) WHERE identity_incarnation IS NOT NULL;
+
+ALTER TABLE turn_records ADD COLUMN identity_incarnation INTEGER
+ CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE turn_records ADD COLUMN input_evidence_revision INTEGER
+ CHECK ((identity_incarnation IS NULL AND input_evidence_revision IS NULL)
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_revision) = 'integer' AND input_evidence_revision > 0));
+ALTER TABLE turn_records ADD COLUMN input_evidence_birth_seq INTEGER
+ CHECK (input_evidence_birth_seq IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_birth_seq) = 'integer' AND input_evidence_birth_seq > 0));
+CREATE INDEX idx_turn_records_input_evidence_scope
+ ON turn_records(agent_id, identity_incarnation, input_evidence_birth_seq) WHERE identity_incarnation IS NOT NULL;
+
+ALTER TABLE tool_executions ADD COLUMN identity_incarnation INTEGER
+ CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE tool_executions ADD COLUMN input_evidence_revision INTEGER
+ CHECK ((identity_incarnation IS NULL AND input_evidence_revision IS NULL)
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_revision) = 'integer' AND input_evidence_revision > 0));
+ALTER TABLE tool_executions ADD COLUMN input_evidence_birth_seq INTEGER
+ CHECK (input_evidence_birth_seq IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_birth_seq) = 'integer' AND input_evidence_birth_seq > 0));
+CREATE INDEX idx_tool_executions_input_evidence_scope
+ ON tool_executions(agent_id, identity_incarnation, input_evidence_birth_seq) WHERE identity_incarnation IS NOT NULL;
+CREATE INDEX idx_tool_executions_input_evidence_recent
+ ON tool_executions(agent_id, identity_incarnation, created_at DESC, evidence_id DESC) WHERE identity_incarnation IS NOT NULL;
+
+ALTER TABLE briefs ADD COLUMN identity_incarnation INTEGER
+ CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE briefs ADD COLUMN input_evidence_revision INTEGER
+ CHECK ((identity_incarnation IS NULL AND input_evidence_revision IS NULL)
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_revision) = 'integer' AND input_evidence_revision > 0));
+ALTER TABLE briefs ADD COLUMN input_evidence_birth_seq INTEGER
+ CHECK (input_evidence_birth_seq IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_birth_seq) = 'integer' AND input_evidence_birth_seq > 0));
+CREATE INDEX idx_briefs_input_evidence_scope
+ ON briefs(agent_id, identity_incarnation, input_evidence_birth_seq) WHERE identity_incarnation IS NOT NULL;
+
+ALTER TABLE transcript_entries ADD COLUMN identity_incarnation INTEGER
+ CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE transcript_entries ADD COLUMN input_evidence_revision INTEGER
+ CHECK ((identity_incarnation IS NULL AND input_evidence_revision IS NULL)
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_revision) = 'integer' AND input_evidence_revision > 0));
+ALTER TABLE transcript_entries ADD COLUMN input_evidence_birth_seq INTEGER
+ CHECK (input_evidence_birth_seq IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_birth_seq) = 'integer' AND input_evidence_birth_seq > 0));
+CREATE INDEX idx_transcript_entries_input_evidence_scope
+ ON transcript_entries(agent_id, identity_incarnation, input_evidence_birth_seq) WHERE identity_incarnation IS NOT NULL;
+CREATE INDEX idx_transcript_entries_input_evidence_recent
+ ON transcript_entries(agent_id, identity_incarnation,
+                       COALESCE(transcript_seq,9223372036854775807) DESC, created_at DESC, evidence_id ASC)
+ WHERE identity_incarnation IS NOT NULL;
+CREATE INDEX idx_transcript_entries_input_evidence_turn
+ ON transcript_entries(agent_id, identity_incarnation, turn_id, evidence_id) WHERE identity_incarnation IS NOT NULL;
+
+ALTER TABLE execution_protocol_attempts ADD COLUMN identity_incarnation INTEGER
+ CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE execution_protocol_attempts ADD COLUMN input_evidence_revision INTEGER
+ CHECK ((identity_incarnation IS NULL AND input_evidence_revision IS NULL)
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_revision) = 'integer' AND input_evidence_revision > 0));
+ALTER TABLE execution_protocol_attempts ADD COLUMN input_evidence_birth_seq INTEGER
+ CHECK (input_evidence_birth_seq IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_birth_seq) = 'integer' AND input_evidence_birth_seq > 0));
+CREATE INDEX idx_execution_protocol_attempts_input_evidence_scope
+ ON execution_protocol_attempts(agent_id, identity_incarnation, input_evidence_birth_seq) WHERE identity_incarnation IS NOT NULL;
+
+ALTER TABLE execution_protocol_outcomes ADD COLUMN identity_incarnation INTEGER
+ CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE execution_protocol_outcomes ADD COLUMN input_evidence_revision INTEGER
+ CHECK ((identity_incarnation IS NULL AND input_evidence_revision IS NULL)
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_revision) = 'integer' AND input_evidence_revision > 0));
+ALTER TABLE execution_protocol_outcomes ADD COLUMN input_evidence_birth_seq INTEGER
+ CHECK (input_evidence_birth_seq IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_birth_seq) = 'integer' AND input_evidence_birth_seq > 0));
+CREATE INDEX idx_execution_protocol_outcomes_input_evidence_scope
+ ON execution_protocol_outcomes(agent_id, identity_incarnation, input_evidence_birth_seq) WHERE identity_incarnation IS NOT NULL;
+
+ALTER TABLE execution_protocol_work_items ADD COLUMN identity_incarnation INTEGER
+ CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE execution_protocol_work_items ADD COLUMN input_evidence_revision INTEGER
+ CHECK ((identity_incarnation IS NULL AND input_evidence_revision IS NULL)
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_revision) = 'integer' AND input_evidence_revision > 0));
+ALTER TABLE execution_protocol_work_items ADD COLUMN input_evidence_birth_seq INTEGER
+ CHECK (input_evidence_birth_seq IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(input_evidence_birth_seq) = 'integer' AND input_evidence_birth_seq > 0));
+CREATE INDEX idx_execution_protocol_work_items_input_evidence_scope
+ ON execution_protocol_work_items(agent_id, identity_incarnation, input_evidence_birth_seq) WHERE identity_incarnation IS NOT NULL;
+
+CREATE TABLE input_evidence_prune_tombstones (
+ agent_id TEXT NOT NULL,
+ identity_incarnation INTEGER NOT NULL CHECK (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0),
+ family TEXT NOT NULL CHECK (family IN ('message','turn','tool_execution','brief','transcript','attempt','outcome','work_execution')),
+ record_id TEXT NOT NULL,
+ prune_revision INTEGER NOT NULL CHECK (typeof(prune_revision) = 'integer' AND prune_revision > 0),
+ PRIMARY KEY (agent_id, identity_incarnation, family, record_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_input_evidence_prune_address ON input_evidence_prune_tombstones(family, record_id);
+"#;
+
 pub const INPUT_MUTATION_RECEIPT_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS input_mutation_receipts (
   command_nonce TEXT PRIMARY KEY CHECK(length(command_nonce) > 0),

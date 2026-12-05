@@ -280,9 +280,15 @@ fn running_selector_does_not_revisit_inactive_fixed_history() -> Result<()> {
                 running_sources::POOL
             ))?;
             let ids = statement
-                .query_map(params!["running-cost", seed, scope().agent_id], |row| {
-                    row.get::<_, String>(0)
-                })?
+                .query_map(
+                    params![
+                        "running-cost",
+                        seed,
+                        scope().agent_id,
+                        scope().identity_incarnation
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(ids, [SOURCE]);
             steps.push(statement.get_status(StatementStatus::VmStep));

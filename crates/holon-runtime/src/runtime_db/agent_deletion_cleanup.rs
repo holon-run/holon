@@ -95,6 +95,7 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("current_read_qualification", "agent_id"),
     ("current_read_revisions", "agent_id"),
     ("current_read_prune_tombstones", "agent_id"),
+    ("input_evidence_prune_tombstones", "agent_id"),
     ("input_query_birth_members", "agent_id"),
     ("input_query_birth_cursors", "agent_id"),
     ("input_evidence_execution_current_sources", "agent_id"),
@@ -210,6 +211,10 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
 // Resolve ownerless projections through source rows, never their payload.
 // Export and purge must use exactly the same selectors.
 const DEPENDENT_TABLES: &[(&str, &str)] = &[
+    (
+        "runtime_sequences",
+        "domain = 'input_evidence_birth' AND substr(scope_key, instr(scope_key, ':') + 1) = ?1",
+    ),
     (
         "memory_documents_fts",
         "document_key IN (SELECT document_key FROM memory_documents WHERE agent_id = ?1)",
@@ -2470,6 +2475,17 @@ mod tests {
                      VALUES (?1,1,'event',?2,8)",
                     params![agent, format!("pruned-event-{agent}")],
                 )?;
+                tx.execute(
+                    "INSERT INTO input_evidence_prune_tombstones
+                     (agent_id,identity_incarnation,family,record_id,prune_revision)
+                     VALUES (?1,1,'transcript',?2,3)",
+                    params![agent, format!("pruned-transcript-{agent}")],
+                )?;
+                tx.execute(
+                    "INSERT INTO runtime_sequences (domain,scope_key,last_value)
+                     VALUES ('input_evidence_birth',?1,5)",
+                    [format!("1:{agent}")],
+                )?;
                 Ok(())
             })?;
         }
@@ -2510,6 +2526,14 @@ mod tests {
                 "record_id": "pruned-event-a", "prune_revision": 8
             }])
         );
+        assert_eq!(
+            exported["input_evidence_prune_tombstones"],
+            serde_json::json!([{
+                "agent_id": "a", "identity_incarnation": 1, "family": "transcript",
+                "record_id": "pruned-transcript-a", "prune_revision": 3
+            }])
+        );
+        assert_eq!(exported["runtime_sequences"][0]["scope_key"], "1:a");
         for table in ["current_read_qualification", "current_read_revisions"] {
             assert_eq!(exported[table].as_array().unwrap().len(), 1, "{table}");
             assert_eq!(exported[table][0]["agent_id"], "a");
@@ -2555,6 +2579,7 @@ mod tests {
                 "current_read_prune_tombstones",
                 "current_read_qualification",
                 "current_read_revisions",
+                "input_evidence_prune_tombstones",
             ] {
                 let owners: String = tx.query_row(
                     &format!("SELECT group_concat(agent_id) FROM {table}"),

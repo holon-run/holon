@@ -5,7 +5,12 @@ use crate::runtime::input_evidence_budget::{
 };
 use crate::runtime::resident_input_evidence::{InputQueryCoverage, OriginalInputQuerySource};
 
-pub(in crate::runtime_db) use holon_storage::schema::INPUT_NATIVE_BIRTH_VERSION as VERSION;
+const BIRTH_SEQUENCE: &str = "input_evidence_birth";
+
+fn sequence_scope(scope: &InputEvidenceScope) -> String {
+    format!("{}:{}", scope.identity_incarnation, scope.agent_id)
+}
+
 /// Native material uses the original Input policy, not another domain's selector.
 pub(in crate::runtime_db) fn original_material_limits(
     ledger: &InputEvidenceBudgetLedger,
@@ -22,38 +27,39 @@ pub(in crate::runtime_db) fn original_material_limits(
 }
 
 pub(super) fn installed(tx: &Transaction<'_>) -> Result<bool> {
-    let (cursors, members, migrations): (bool, bool, bool) = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_query_birth_cursors'),EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_query_birth_members'),EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    let (ownership, migrations): (bool, bool) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_evidence_prune_tombstones'),
+                EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if cursors && members {
+    if ownership {
         return Ok(true);
     }
     let required = migrations
         && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version>=?1)",
-            [VERSION],
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=130)",
+            [],
             |row| row.get::<_, bool>(0),
         )?;
     ensure!(
-        !required && !cursors && !members,
-        "installed Input birth source is incomplete"
+        !required,
+        "installed InputEvidence ownership schema is incomplete"
     );
     Ok(false)
 }
 
 fn original_absent(tx: &Transaction<'_>, family: Family, id: &str) -> Result<bool> {
-    let (table, column) = super::table(family);
-    let address = if family == Family::Message {
-        "(evidence_id=?2 OR message_id=?2)".to_owned()
-    } else {
-        format!("{column}=?2")
-    };
-    let known: bool = tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {address}) OR EXISTS(SELECT 1 FROM input_evidence_current WHERE family=?1 AND record_id=?2) OR EXISTS(SELECT 1 FROM input_evidence_eligibility WHERE family=?1 AND record_id=?2) OR EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current WHERE family=?1 AND record_id=?2) OR EXISTS(SELECT 1 FROM input_query_birth_members WHERE family=?1 AND record_id=?2)"),
-        params![family.as_str(), id], |row| row.get(0),
-    )?;
-    Ok(!known)
+    if family == Family::Message
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE message_id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
+    Ok(!canonical_input::known_on(tx, &Key::new(family, id))?)
 }
 
 /// Non-Clone and concrete-TX bound; only an actual final D3 ACK consumes it.
@@ -264,10 +270,8 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         // Validate the original phase even when no allocation remains. The
         // pre-admitted slots become the ACK; no second map/locator is built.
         self.with_input_phase(tx, ledger, memory.as_deref_mut(), |_| Ok(()))?;
-        let original_cursor = cursor_tx(tx, &self.scope)?;
-        let mut cursor_exists = original_cursor.is_some();
         ensure!(
-            original_cursor.unwrap_or(0) == self.base_cursor,
+            cursor_tx(tx, &self.scope)?.unwrap_or(0) == self.base_cursor,
             "Input birth cursor changed within original transaction"
         );
         for record in &delta.records {
@@ -276,60 +280,45 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
                 locator.scope == self.scope,
                 "Input birth actual ACK crossed scope"
             );
-            let exact: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4 AND revision=?5 AND content_digest=?6 AND availability='present' AND qualification='committed_writer')",
-                params![self.scope.agent_id, self.scope.identity_incarnation,
-                    locator.key.family.as_str(), locator.key.id, locator.revision, locator.content_digest],
-                |row| row.get(0),
-            )?;
             ensure!(
-                exact,
+                canonical_input::revision_on(tx, &self.scope, &locator.key)?
+                    == Some(locator.revision),
                 "Input birth lacks exact actual D3 writer ACK: {:?} revision {}",
                 locator.key,
                 locator.revision
             );
-            let existing: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4)",
-                params![self.scope.agent_id, self.scope.identity_incarnation, locator.key.family.as_str(), locator.key.id],
-                |row| row.get(0),
-            )?;
-            if existing {
+            let Some(slot) = self.first.get_mut(&locator.key) else {
                 continue;
-            }
-            if !cursor_exists {
-                // The first member needs its foreign-key parent even at sequence zero.
-                tx.execute(
-                    "INSERT INTO input_query_birth_cursors(agent_id,identity_incarnation,high_water) VALUES(?1,?2,0)",
-                    params![self.scope.agent_id, self.scope.identity_incarnation],
-                )?;
-                cursor_exists = true;
-            }
-            let seq: u64 = if self.first.contains_key(&locator.key) {
-                tx.query_row(
-                    "UPDATE input_query_birth_cursors SET high_water=high_water+1 WHERE agent_id=?1 AND identity_incarnation=?2 AND high_water<9223372036854775807 RETURNING high_water",
-                    params![self.scope.agent_id, self.scope.identity_incarnation], |row| row.get(0),
-                )?
-            } else {
-                0
             };
-            tx.execute(
-                "INSERT INTO input_query_birth_members(agent_id,identity_incarnation,family,record_id,birth_seq) VALUES(?1,?2,?3,?4,?5)",
-                params![self.scope.agent_id, self.scope.identity_incarnation, locator.key.family.as_str(), locator.key.id, seq],
+            let seq = holon_storage::sequences::allocate_runtime_sequence_tx(
+                tx,
+                BIRTH_SEQUENCE,
+                &sequence_scope(&self.scope),
             )?;
-            if seq > 0 {
-                *self
-                    .first
-                    .get_mut(&locator.key)
-                    .expect("original birth slot") = Some(NativeInputBirth {
-                    seq,
-                    revision: locator.revision,
-                    content_digest: locator
-                        .content_digest
-                        .as_bytes()
-                        .try_into()
-                        .context("Input birth ACK digest is not SHA-256")?,
-                });
-            }
+            let (table, id) = super::table(locator.key.family);
+            let updated = tx.execute(
+                &format!(
+                    "UPDATE {table} SET input_evidence_birth_seq=?4
+                     WHERE agent_id=?1 AND identity_incarnation=?2 AND {id}=?3
+                       AND input_evidence_birth_seq IS NULL"
+                ),
+                params![
+                    self.scope.agent_id,
+                    self.scope.identity_incarnation,
+                    locator.key.id,
+                    seq
+                ],
+            )?;
+            ensure!(updated == 1, "Input birth was already assigned or lost");
+            *slot = Some(NativeInputBirth {
+                seq,
+                revision: locator.revision,
+                content_digest: locator
+                    .content_digest
+                    .as_bytes()
+                    .try_into()
+                    .context("Input birth ACK digest is not SHA-256")?,
+            });
         }
         self.first.retain(|_, birth| birth.is_some());
         let born = std::mem::take(&mut self.first);
@@ -522,11 +511,14 @@ fn address_bytes(scope: &InputEvidenceScope, id: &str) -> Result<usize> {
         .context("Input birth address overflow")
 }
 
-fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<u64>> {
-    Ok(tx.query_row(
-        "SELECT high_water FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
-    ).optional()?)
+pub(super) fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<u64>> {
+    Ok(tx
+        .query_row(
+            "SELECT last_value FROM runtime_sequences WHERE domain=?1 AND scope_key=?2",
+            params![BIRTH_SEQUENCE, sequence_scope(scope)],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 pub(in crate::runtime_db) fn visit_execution_commands(

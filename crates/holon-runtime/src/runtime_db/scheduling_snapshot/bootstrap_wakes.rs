@@ -158,31 +158,6 @@ fn prepare_pending_terminal_sources_tx(
             "bootstrap terminal Message evidence ID differs"
         );
         message_source_material(tx, scope, message_id, 0, material)?;
-        // Input qualification decodes these finite fingerprint/proof nodes.
-        // Their encoded bytes were charged by message_source_material above.
-        let nodes: usize = tx.query_row(
-            "SELECT
-               (SELECT COUNT(*) FROM input_evidence_current c, json_tree(c.fingerprint_json)
-                WHERE c.agent_id=?1 AND c.identity_incarnation=?2
-                  AND c.family='message' AND c.record_id=?3)
-               + (SELECT COUNT(*) FROM input_evidence_current c,
-                    json_tree(COALESCE(c.attempt_turn_proof_json,'null'))
-                  WHERE c.agent_id=?1 AND c.identity_incarnation=?2
-                    AND c.family='message' AND c.record_id=?3)
-               + (SELECT COUNT(*) FROM input_evidence_seed_membership m
-                  JOIN agent_episode_continuity b ON b.seed_id=m.seed_id,
-                    json_tree(m.fingerprint_json)
-                  WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.policy_version=1
-                    AND m.family='message' AND m.record_id=?3)",
-            params![scope.agent_id, scope.identity_incarnation, message_id],
-            |r| r.get(0),
-        )?;
-        material.charge(
-            nodes
-                .checked_mul(std::mem::size_of::<serde_json::Value>())
-                .context("bootstrap terminal proof node bytes overflow")?,
-            0,
-        )?;
         validate_existing_input_evidence_tx(
             tx,
             scope,
@@ -225,23 +200,22 @@ fn message_source_material(
     decoded_bytes: usize,
     material: &mut Material<'_, '_>,
 ) -> Result<()> {
-    // Same finite D3 Message/alias/fixed-fingerprint tuple used by Task writers.
-    let (bytes,count):(usize,usize)=tx.query_row("SELECT COALESCE((SELECT SUM(length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)+length(CAST(created_at AS BLOB))) FROM messages WHERE evidence_id=?1 OR message_id=?1),0)+COALESCE((SELECT length(CAST(turn_id AS BLOB)) FROM conversation_input_assignments WHERE agent_id=?2 AND message_id=?1),0)+COALESCE((SELECT SUM(length(CAST(fingerprint_json AS BLOB))+COALESCE(length(CAST(content_digest AS BLOB)),0)+COALESCE(length(CAST(attempt_turn_proof_json AS BLOB)),0)) FROM input_evidence_current WHERE agent_id=?2 AND identity_incarnation=?3 AND family='message' AND record_id=?1),0)+COALESCE((SELECT SUM(length(CAST(m.fingerprint_json AS BLOB))) FROM input_evidence_seed_membership m JOIN agent_episode_continuity b ON b.seed_id=m.seed_id WHERE b.agent_id=?2 AND b.identity_incarnation=?3 AND b.policy_version=1 AND m.family='message' AND m.record_id=?1),0),1+(SELECT COUNT(*) FROM messages WHERE evidence_id=?1 OR message_id=?1)+(SELECT COUNT(*) FROM conversation_input_assignments WHERE agent_id=?2 AND message_id=?1)+(SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?2 AND identity_incarnation=?3 AND family='message' AND record_id=?1)+(SELECT COUNT(*) FROM input_evidence_seed_membership m JOIN agent_episode_continuity b ON b.seed_id=m.seed_id WHERE b.agent_id=?2 AND b.identity_incarnation=?3 AND b.policy_version=1 AND m.family='message' AND m.record_id=?1)",params![message_id,scope.agent_id,scope.identity_incarnation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (bytes, count): (usize, usize) = tx.query_row(
+        "SELECT COALESCE((SELECT SUM(length(CAST(payload_json AS BLOB))
+                    +length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)
+                    +length(CAST(created_at AS BLOB))+24)
+                  FROM messages WHERE evidence_id=?1 OR message_id=?1),0)
+               +COALESCE((SELECT length(CAST(turn_id AS BLOB)) FROM conversation_input_assignments
+                  WHERE agent_id=?2 AND message_id=?1),0),
+                1+(SELECT COUNT(*) FROM messages WHERE evidence_id=?1 OR message_id=?1)
+                 +(SELECT COUNT(*) FROM conversation_input_assignments WHERE agent_id=?2 AND message_id=?1)",
+        params![message_id, scope.agent_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     material.charge(
         bytes
             .checked_add(decoded_bytes)
             .context("bootstrap source bytes overflow")?,
         count,
-    )?;
-    let (overlay_count,overlay_bytes):(usize,usize)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(o.origin_kind AS BLOB))+COALESCE(length(CAST(o.origin_attempt_id AS BLOB)),0)+COALESCE(length(CAST(o.command_kind AS BLOB)),0)+COALESCE(length(CAST(o.command_identity AS BLOB)),0)+COALESCE(length(CAST(o.command_hash AS BLOB)),0)+COALESCE(length(CAST(o.maintenance_proof_json AS BLOB)),0)+length(CAST(s.agent_id AS BLOB))+length(CAST(s.boundary_id AS BLOB))+length(CAST(s.source_kind AS BLOB))+128),0) FROM agent_episode_continuity b JOIN episode_continuity_seeds s ON s.seed_id=b.seed_id JOIN input_evidence_seed_recovery_current o ON o.seed_id=s.seed_id WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.policy_version=1 AND o.family='message' AND o.record_id=?3",params![scope.agent_id,scope.identity_incarnation,message_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    material.charge(overlay_bytes, overlay_count)?;
-    // A damaged fallback origin is still bounded before its typed decoder.
-    let nodes:usize=tx.query_row("SELECT COUNT(*) FROM agent_episode_continuity b JOIN input_evidence_seed_recovery_current o ON o.seed_id=b.seed_id,json_tree(CASE WHEN o.origin_kind='maintenance_created' THEN o.maintenance_proof_json ELSE 'null' END) WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.policy_version=1 AND o.family='message' AND o.record_id=?3",params![scope.agent_id,scope.identity_incarnation,message_id],|r|r.get(0))?;
-    material.charge(
-        nodes
-            .checked_mul(std::mem::size_of::<serde_json::Value>())
-            .context("bootstrap source native nodes overflow")?,
-        nodes,
     )
 }
 fn validate_source(

@@ -191,7 +191,7 @@ fn scoped_timer_work_finalization_failure_rolls_back_wait_message_and_timer() ->
         f.db.agent_states().latest(&f.scope.agent_id)?,
         Some(command.agent_state.0.clone())
     );
-    assert_eq!(f.aliases()?, 0);
+    assert_eq!(f.qualified_rows(f.scope.identity_incarnation)?, 0);
     let fresh = f.db.transaction(|tx| {
         Ok(
             prepare_work_domain_snapshot_tx(tx, &f.scope, &work_request())?

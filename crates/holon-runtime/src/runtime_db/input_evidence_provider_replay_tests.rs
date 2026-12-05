@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     domain::execution_protocol::*,
-    types::{AgentStatus, TurnReplayProvenance, TurnTerminalKind, TurnTerminalSummary},
+    types::{
+        AgentStatus, IdleInputBatchItem, IdleInputBatchRecord, TurnReplayProvenance,
+        TurnTerminalKind, TurnTerminalSummary,
+    },
 };
 
 fn fixture() -> Result<(tempfile::TempDir, RuntimeDb, MessageEnvelope)> {
@@ -17,6 +20,20 @@ fn fixture() -> Result<(tempfile::TempDir, RuntimeDb, MessageEnvelope)> {
         });
         turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&source));
         turn.input_message_ids = vec![source.id.clone()];
+        turn.idle_input_batch = Some(IdleInputBatchRecord {
+            anchor_message_id: source.id.clone(),
+            activation_id: Some(first.attempt_id.clone()),
+            sender_agent_id: source.agent_id.clone(),
+            cutoff: time(),
+            max_items: 1,
+            max_bytes: 64,
+            rendered_bytes: 5,
+            items: vec![IdleInputBatchItem {
+                message_id: source.id.clone(),
+                source_ref: format!("message:{}", source.id),
+                rendered: "input".into(),
+            }],
+        });
         turn.terminal = Some(TurnTerminalSummary {
             kind: TurnTerminalKind::Interrupted,
             reason: None,
@@ -37,6 +54,8 @@ fn fixture() -> Result<(tempfile::TempDir, RuntimeDb, MessageEnvelope)> {
         let mut replay_turn = original.clone();
         replay_turn.turn_id = "claim-replayed-turn".into();
         replay_turn.turn_index = 2;
+        replay_turn.idle_input_batch.as_mut().unwrap().activation_id =
+            Some("claim-replayed-attempt".into());
         replay_turn.terminal.as_mut().unwrap().kind = TurnTerminalKind::DeferredToFallback;
         replay_turn.replay = Some(TurnReplayProvenance {
             source_message_id: "claim-source".into(),
@@ -84,8 +103,7 @@ fn fixture() -> Result<(tempfile::TempDir, RuntimeDb, MessageEnvelope)> {
                 CanonicalInputEvidence::Outcome(outcome),
             ],
         )?;
-        // The terminal writer retained the observed activation→Turn proof.
-        // No live binding is available to reconstruct it on the cold read.
+        // The cold path must use the persisted Turn's activation, not State.
         state.current_execution_binding = None;
         state.status = AgentStatus::Stopped;
         upsert_agent_state_tx(tx, &state)?;
@@ -139,6 +157,45 @@ fn provider_lineage_accepts_exact_interrupted_replay_without_reassigning_input()
 }
 
 #[test]
+fn provider_lineage_accepts_pre_admission_replay_only_with_an_exact_turn_edge() -> Result<()> {
+    let (_directory, db, incoming) = fixture()?;
+    let snapshot = current(db.transaction(|tx| {
+        prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&incoming))
+    })?);
+    let captured = snapshot.resident.capture()?;
+    let mut records = captured
+        .records
+        .iter()
+        .map(|record| (record.locator.key.clone(), record.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let turn_key = Key::new(Family::Turn, "claim-replayed-turn");
+    let PreparedInputEvidence::Turn(turn) =
+        &mut Arc::make_mut(records.get_mut(&turn_key).unwrap()).record
+    else {
+        unreachable!()
+    };
+    turn.idle_input_batch = None;
+    let validate = |records: &BTreeMap<_, _>| {
+        provider_replay::validate(
+            records,
+            &captured.execution,
+            "claim-source",
+            "claim-replayed-turn",
+            "claim-turn",
+        )
+    };
+    validate(&records)?;
+    let attempt = Key::new(Family::Attempt, "claim-replayed-attempt");
+    assert!(Arc::make_mut(records.get_mut(&attempt).unwrap())
+        .attempt_turn_keys
+        .as_mut()
+        .unwrap()
+        .remove(&turn_key));
+    assert!(validate(&records).is_err());
+    Ok(())
+}
+
+#[test]
 fn provider_lineage_replay_rejects_incomplete_canonical_proofs() -> Result<()> {
     let (_directory, db, incoming) = fixture()?;
     let snapshot = current(db.transaction(|tx| {
@@ -164,6 +221,7 @@ fn provider_lineage_replay_rejects_incomplete_canonical_proofs() -> Result<()> {
         "binding",
         "provenance",
         "activation_turn",
+        "sibling_activation",
         "second_replay",
         "outcome",
         "missing_body",
@@ -257,6 +315,15 @@ fn provider_lineage_replay_rejects_incomplete_canonical_proofs() -> Result<()> {
             .as_mut()
             .unwrap()
             .remove(&Key::new(Family::Turn, "claim-replayed-turn"));
+        }
+        if change == "sibling_activation" {
+            let key = Key::new(Family::Turn, "claim-replayed-turn");
+            let PreparedInputEvidence::Turn(turn) =
+                &mut Arc::make_mut(records.get_mut(&key).unwrap()).record
+            else {
+                unreachable!()
+            };
+            turn.idle_input_batch.as_mut().unwrap().activation_id = Some("sibling".into());
         }
         if change == "outcome" {
             let PreparedInputEvidence::Outcome(outcome) = &mut Arc::make_mut(

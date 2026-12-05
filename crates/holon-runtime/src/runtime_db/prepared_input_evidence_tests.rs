@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     runtime_db::{
         evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
-        input_evidence_snapshot::register_pruned_input_evidence_tx,
+        input_evidence_snapshot::prune_input_evidence_for_test_tx,
     },
     types::{
         brief_created_event_for, AgentIdentityRecord, AgentKind, AgentOwnership,
@@ -240,7 +240,8 @@ fn native_query_prepares_complete_interval_and_capture_survives_writer_invalidat
 }
 
 #[test]
-fn native_query_rejects_gaps_future_frontiers_and_unqualified_body_addresses() -> Result<()> {
+fn native_query_rejects_duplicate_births_future_frontiers_and_unqualified_body_addresses(
+) -> Result<()> {
     use super::super::input_evidence_snapshot::prepare_input_evidence_snapshot_tx;
     use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
     let f = Fixture::new()?;
@@ -280,14 +281,19 @@ fn native_query_rejects_gaps_future_frontiers_and_unqualified_body_addresses() -
         )?;
         f.db.evidence().commit_prepared_input_evidence(&prepared)?;
     }
-    f.db.connection()?.execute(
-        "DELETE FROM input_query_birth_members WHERE birth_seq=1",
-        [],
-    )?;
+    assert_eq!(
+        f.db.connection()?.execute(
+            "UPDATE transcript_entries SET input_evidence_birth_seq=1
+             WHERE agent_id=?1 AND identity_incarnation=?2 AND input_evidence_birth_seq=2",
+            params![f.scope.agent_id, f.scope.identity_incarnation],
+        )?,
+        1,
+        "create an ambiguous birth address without moving the frontier"
+    );
     let request = native_query_request(&ledger, Some(0));
     let error =
         f.db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &f.scope, &request))
-            .expect_err("count the complete interval, never LIMIT it");
+            .expect_err("duplicate sequence numbers cannot identify a canonical birth");
     assert!(matches!(
         error.downcast_ref::<crate::runtime::resident_input_evidence::InputQueryError>(),
         Some(crate::runtime::resident_input_evidence::InputQueryError::Incomplete)
@@ -354,13 +360,7 @@ fn native_input_birth_uses_actual_ack_and_does_not_repeat_on_replay_or_noop() ->
         .validate_delta(&foreign, &value.input_delta.records)
         .is_err());
     let weak = advance.weak_guard_for_fixture();
-    let high_water = || -> Result<u64> {
-        Ok(f.db.connection()?.query_row(
-            "SELECT high_water FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![f.scope.agent_id, f.scope.identity_incarnation], |row| row.get(0),
-        )?)
-    };
-    assert_eq!(high_water()?, 1);
+    assert_eq!(f.birth_cursor()?, Some(1));
     let InputMutationExecution::Replayed {
         receipt: replay, ..
     } = f.db.evidence().commit_prepared_input_evidence(&prepared)?
@@ -378,13 +378,13 @@ fn native_input_birth_uses_actual_ack_and_does_not_repeat_on_replay_or_noop() ->
         panic!("new descriptor must preserve original successful no-op");
     };
     assert!(!receipt.outcome.applied);
-    assert_eq!(high_water()?, 1);
+    assert_eq!(f.birth_cursor()?, Some(1));
     noop.input_delta
         .query_advance
         .as_ref()
         .expect("no-op actual cut")
         .validate_delta(&f.scope, &noop.input_delta.records)?;
-    assert_eq!(f.count("input_query_birth_members")?, 1);
+    assert_eq!(f.transcript_birth_count()?, 1);
     drop(value);
     assert!(
         body.upgrade().is_none(),
@@ -425,14 +425,16 @@ fn native_input_birth_does_not_adopt_an_existing_unqualified_body() -> Result<()
         f.db.transaction(|tx| committed_transcript_tx(tx, &f.scope.agent_id, &record.id))?;
     assert_eq!(serde_json::to_value(after)?, serde_json::to_value(before)?);
     assert_eq!(f.count("transcript_entries")?, 1);
-    for table in [
-        "input_evidence_current",
-        "input_query_birth_members",
-        "input_query_birth_cursors",
-        "input_mutation_receipts",
-    ] {
-        assert_eq!(f.count(table)?, 0, "{table}");
-    }
+    let qualification: (Option<u64>, Option<u64>) = f.db.connection()?.query_row(
+        "SELECT identity_incarnation,input_evidence_revision FROM transcript_entries
+         WHERE evidence_id=?1",
+        [&record.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(qualification, (None, None));
+    assert_eq!(f.transcript_birth_count()?, 0);
+    assert_eq!(f.birth_cursor()?, None);
+    assert_eq!(f.count("input_mutation_receipts")?, 0);
     Ok(())
 }
 
@@ -488,14 +490,11 @@ fn native_input_ignores_legacy_hints_and_receipt_failure_rolls_back_birth() -> R
                     None,
                 )?;
         drop(ack);
-        for table in [
-            "transcript_entries",
-            "input_query_birth_members",
-            "input_query_birth_cursors",
-            "input_mutation_receipts",
-        ] {
+        for table in ["transcript_entries", "input_mutation_receipts"] {
             assert_eq!(f.count(table)?, 1, "{table}");
         }
+        assert_eq!(f.transcript_birth_count()?, 1);
+        assert_eq!(f.birth_cursor()?, Some(1));
         assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     f.db.connection()?.execute_batch(
@@ -509,15 +508,11 @@ fn native_input_ignores_legacy_hints_and_receipt_failure_rolls_back_birth() -> R
         format!("{error:#}").contains("original receipt fault"),
         "{error:#}"
     );
-    for table in [
-        "transcript_entries",
-        "input_evidence_current",
-        "input_query_birth_members",
-        "input_query_birth_cursors",
-        "input_mutation_receipts",
-    ] {
+    for table in ["transcript_entries", "input_mutation_receipts"] {
         assert_eq!(f.count(table)?, 0, "{table}");
     }
+    assert_eq!(f.transcript_birth_count()?, 0);
+    assert_eq!(f.birth_cursor()?, None);
     Ok(())
 }
 
@@ -636,6 +631,32 @@ impl Fixture {
             .connection()?
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
     }
+
+    fn birth_cursor(&self) -> Result<Option<u64>> {
+        use rusqlite::OptionalExtension as _;
+        let scope_key = format!(
+            "{}:{}",
+            self.scope.identity_incarnation, self.scope.agent_id
+        );
+        Ok(self
+            .db
+            .connection()?
+            .query_row(
+                "SELECT last_value FROM runtime_sequences
+                 WHERE domain='input_evidence_birth' AND scope_key=?1",
+                [scope_key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    fn transcript_birth_count(&self) -> Result<i64> {
+        Ok(self.db.connection()?.query_row(
+            "SELECT COUNT(*) FROM transcript_entries WHERE input_evidence_birth_seq IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?)
+    }
 }
 fn add_scope(db: &RuntimeDb, scope: &InputEvidenceScope) -> Result<()> {
     db.transaction(|tx| {
@@ -676,11 +697,7 @@ fn transcript_original_sequence_replays_after_prune_without_recreating_body() ->
         _ => panic!("first append must commit"),
     };
     f.db.transaction(|tx| {
-        tx.execute(
-            "DELETE FROM transcript_entries WHERE evidence_id=?1",
-            [&record.id],
-        )?;
-        register_pruned_input_evidence_tx(
+        prune_input_evidence_for_test_tx(
             tx,
             &f.scope,
             &[InputEvidenceKey::new(Family::Transcript, &record.id)],

@@ -3,6 +3,38 @@ use crate::domain::execution_protocol::{WorkItemExecutionRecord, WorkItemExecuti
 
 const LEGACY: &str =
     r#"{"source_revision":7,"state":{"state":"needs_repair","generation":3,"repair_id":"repair"}}"#;
+const PAUSED: &str =
+    r#"{"source_revision":7,"state":{"state":"paused","generation":3,"reason":"repair"}}"#;
+const PROVEN: [&str; 4] = ["alias", "fixed", "overlay", "retired-marker"];
+const UNPROVEN: [&str; 3] = ["retired-wrong-bytes", "wrong-bytes", "wrong-incarnation"];
+
+/// Seed a committed writer proof on a historical schema, before canonical
+/// rows carried ownership and revisions.
+pub(super) fn insert_historical_writer_proof(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &Key,
+    fingerprint: &Fingerprint,
+    digest: &str,
+    seed_id: Option<&str>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO input_evidence_current
+         (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+          fingerprint_json,availability,qualification,seed_id)
+         VALUES (?1,?2,?3,?4,1,?5,?6,'present','committed_writer',?7)",
+        params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            key.family.as_str(),
+            key.id,
+            digest,
+            serde_json::to_string(fingerprint)?,
+            seed_id,
+        ],
+    )?;
+    Ok(())
+}
 
 #[test]
 fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Result<()> {
@@ -25,6 +57,12 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
            source_kind,roots_json,candidate_payloads_json,import_required,captured_at
          ) VALUES ('seed-a','agent-a',1,'fixture',1,'upgrade_identity','{}','[]',0,'2026-10-12');",
     )?;
+    tx.execute(
+        "INSERT INTO runtime_metadata(key,value,created_at,updated_at)
+         VALUES(?1,'fixture','2026-10-12','2026-10-12')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+        [holon_storage::episode_continuity::UPGRADE_BOUNDARY_KEY],
+    )?;
     // Identity upsert installs a Fresh binding; this fixture represents an upgraded identity.
     assert_eq!(
         tx.execute(
@@ -36,41 +74,45 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
         )?,
         1
     );
-    let digest = bytes_digest(LEGACY.as_bytes());
-    for id in [
-        "alias",
-        "fixed",
-        "overlay",
-        "wrong-bytes",
-        "wrong-incarnation",
-    ] {
+    let digest = bytes_digest(PAUSED.as_bytes());
+    for id in PROVEN.into_iter().chain(UNPROVEN) {
         let key = Key::new(Family::WorkExecution, id);
+        // v113 changes the marker, and v125 repairs it only for byte-proven rows.
+        let (lifecycle, payload) = if id.starts_with("retired-") {
+            ("needs_repair", LEGACY)
+        } else {
+            ("paused", PAUSED)
+        };
         tx.execute(
-            "INSERT INTO execution_protocol_work_items VALUES('agent-a',?1,7,3,'needs_repair',?2)",
-            params![id, LEGACY],
+            "INSERT INTO execution_protocol_work_items VALUES('agent-a',?1,7,3,?2,?3)",
+            params![id, lifecycle, payload],
         )?;
         let mut before = fingerprint_on(&tx, "agent-a", &key)?.unwrap();
-        assert_eq!(before.revision_marker, "7:3:needs_repair");
-        if matches!(id, "alias" | "wrong-bytes" | "wrong-incarnation") {
+        assert_eq!(before.revision_marker, format!("7:3:{lifecycle}"));
+        if matches!(
+            id,
+            "alias"
+                | "retired-marker"
+                | "retired-wrong-bytes"
+                | "wrong-bytes"
+                | "wrong-incarnation"
+        ) {
             let writer = InputEvidenceScope {
                 identity_incarnation: if id == "wrong-incarnation" { 2 } else { 1 },
                 ..scope.clone()
             };
-            let proof_digest = if id == "wrong-bytes" {
-                "wrong digest"
+            let proof_digest = bytes_digest(if id.ends_with("wrong-bytes") {
+                b"wrong bytes"
             } else {
-                &digest
-            };
-            upsert_alias_tx(
+                payload.as_bytes()
+            });
+            insert_historical_writer_proof(
                 &tx,
                 &writer,
                 &key,
                 &before,
-                Some(proof_digest),
-                true,
-                None,
-                "committed_writer",
-                None,
+                &proof_digest,
+                Some("seed-a"),
             )?;
         } else {
             before.frozen_payload_digest = Some(digest.clone());
@@ -83,10 +125,11 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                 tx.execute(
                     "INSERT INTO input_evidence_seed_recovery_current
                      (seed_id,family,record_id,revision,fingerprint_json,origin_kind)
-                     VALUES('seed-a','work_execution',?1,1,?2,'fixed_member')",
+                     VALUES('seed-a','work_execution',?1,2,?2,'fixed_member')",
                     params![id, proof],
                 )?;
-                // Only the overlay may validate this selected row.
+                // The fixed phase still witnesses membership, but only the
+                // recovery overlay can prove the row's fingerprint.
                 tx.execute(
                     "UPDATE input_evidence_eligibility SET fingerprint_json='{}' WHERE record_id='overlay'",
                     [],
@@ -95,6 +138,35 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
         }
     }
     tx.commit()?;
+    // Let the released migrations repair the historical Work proofs. The
+    // fixture's fixed members model a capture of that repaired v129 state;
+    // the independently witnessed writer rows still exercise v113/v125.
+    for migration in MIGRATIONS
+        .iter()
+        .filter(|m| (113..=129).contains(&m.version))
+    {
+        apply_migration(&mut connection, migration)?;
+    }
+    let manifest = {
+        let mut statement = connection.prepare(
+            "SELECT record_id,fingerprint_json FROM input_evidence_eligibility
+             WHERE seed_id='seed-a' AND capture_phase='upgrade' ORDER BY record_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                Key::new(Family::WorkExecution, row.get::<_, String>(0)?),
+                row.get::<_, String>(1)?,
+                None::<String>,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let empty = bytes_digest(b"[]");
+    let seal = bytes_digest(&serde_json::to_vec(&(manifest, &empty, &empty))?);
+    connection.execute(
+        "INSERT INTO input_evidence_captures VALUES('seed-a','upgrade',1,1,?1)",
+        [seal],
+    )?;
     drop(connection);
 
     let expected = WorkItemExecutionRecord {
@@ -104,20 +176,20 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
             reason: "repair".into(),
         },
     };
-    // First open runs both v113 and v125; second opens the already-migrated DB.
+    // First open runs v130; second opens the already-migrated DB.
     for reopened in [false, true] {
         let db = RuntimeDb::open_and_migrate(&path, &lock)?;
         let records = db.transitions().observer_live_work_execution("agent-a")?;
         db.transaction(|tx| {
             let binding = binding_on(tx, &scope)?;
-            for id in ["alias", "fixed", "overlay"] {
+            for id in PROVEN {
                 let key = Key::new(Family::WorkExecution, id);
                 let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
                 assert_eq!(fingerprint.revision_marker, "7:3:paused");
                 assert_eq!(records[id], expected);
                 validate_existing_input_evidence_inner_tx(tx, &scope, &key)?;
                 let observed =
-                    observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
+                    observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint)?;
                 match observed.canonical.unwrap() {
                     CanonicalInputEvidence::WorkExecution {
                         work_item_id,
@@ -128,44 +200,44 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
                     }
                     _ => panic!("expected WorkExecution"),
                 }
-                assert_eq!(observed.digest, digest);
-                assert_eq!(payload_on(tx, "agent-a", &key)?.as_deref(), Some(LEGACY));
-                if id == "alias" {
-                    assert!(!observed.needs_qualification);
-                    let alias = alias_on(tx, &scope, &key)?.unwrap();
-                    assert_eq!(alias.fingerprint.revision_marker, "7:3:paused");
-                    assert_eq!(alias.revision, 1);
-                    let other = InputEvidenceScope {
-                        identity_incarnation: 2,
-                        ..scope.clone()
-                    };
-                    assert!(alias_on(tx, &other, &key)?.is_none());
-                }
-            }
-            let fixed_marker: String = tx.query_row(
-                "SELECT json_extract(fingerprint_json,'$.revision_marker')
-                 FROM input_evidence_eligibility WHERE record_id='fixed'",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(fixed_marker, "7:3:paused");
-            for (id, incarnation) in [("wrong-bytes", 1), ("wrong-incarnation", 2)] {
-                let writer = InputEvidenceScope {
-                    identity_incarnation: incarnation,
-                    ..scope.clone()
+                let expected_payload = if id == "retired-marker" {
+                    LEGACY
+                } else {
+                    PAUSED
                 };
+                assert_eq!(observed.digest, bytes_digest(expected_payload.as_bytes()));
+                assert_eq!(
+                    payload_on(tx, "agent-a", &key)?.as_deref(),
+                    Some(expected_payload)
+                );
+                assert_eq!(observed.revision, if id == "overlay" { 2 } else { 1 });
+            }
+
+            let other = InputEvidenceScope {
+                identity_incarnation: 2,
+                ..scope.clone()
+            };
+            for id in PROVEN.into_iter().chain(UNPROVEN) {
                 let key = Key::new(Family::WorkExecution, id);
-                let alias = alias_on(tx, &writer, &key)?.unwrap();
-                let actual = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-                assert_eq!(alias.fingerprint.revision_marker, "7:3:needs_repair");
-                assert!(validate_alias_body(tx, "agent-a", &key, &actual, &alias).is_err());
+                assert_eq!(
+                    canonical_input::revision_on(tx, &other, &key)?,
+                    None,
+                    "{id} in the wrong incarnation"
+                );
+                if UNPROVEN.contains(&id) {
+                    assert_eq!(
+                        canonical_input::revision_on(tx, &scope, &key)?,
+                        None,
+                        "{id} without proof in the bound incarnation"
+                    );
+                }
             }
             if reopened {
                 let mut request = request(InputWindowSelector::RecentBriefs, 0);
                 request.windows.clear();
-                request.mandatory_roots.extend(
-                    ["alias", "fixed", "overlay"].map(|id| Key::new(Family::WorkExecution, id)),
-                );
+                request
+                    .mandatory_roots
+                    .extend(PROVEN.map(|id| Key::new(Family::WorkExecution, id)));
                 let input = current(prepare_input_evidence_snapshot_tx(tx, &scope, &request)?)
                     .resident
                     .capture()?;
@@ -191,68 +263,17 @@ fn v113_work_execution_keeps_scoped_proofs_and_the_pause_across_reopen() -> Resu
     let integrity: String = backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     assert_eq!(integrity, "ok");
     let lifecycle: String = backup.query_row(
-        "SELECT lifecycle_state FROM execution_protocol_work_items WHERE work_item_id='alias'",
+        "SELECT lifecycle_state FROM execution_protocol_work_items WHERE work_item_id='retired-marker'",
         [],
         |row| row.get(0),
     )?;
-    assert_eq!(
-        lifecycle, "needs_repair",
-        "backup must predate both upgrades"
-    );
+    assert_eq!(lifecycle, "paused", "v113 already repaired the lifecycle");
+    let columns: i64 = backup.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('execution_protocol_work_items')
+         WHERE name='identity_incarnation'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(columns, 0, "backup must predate canonical ownership");
     Ok(())
-}
-
-#[test]
-fn v113_work_execution_trusts_canonical_over_stale_proofs_and_rejects_bad_payload_bytes(
-) -> Result<()> {
-    let (_directory, db) = fresh()?;
-    db.transaction(|tx| {
-        let scope = scope();
-        let key = Key::new(Family::WorkExecution, "work");
-        let binding = Binding { seed_id: None };
-        let current_body = LEGACY.replace("needs_repair", "paused").replace("repair_id", "reason");
-        for (body, marker, bad_digest) in [
-            (current_body.as_str(), "7:3:needs_repair", false),
-            (LEGACY, "8:3:needs_repair", false),
-            (LEGACY, "7:2:needs_repair", false),
-            (LEGACY, "7:3:runnable", false),
-            (LEGACY, "7:3:needs_repair", true),
-        ] {
-            tx.execute(
-                "INSERT INTO execution_protocol_work_items VALUES('agent-a','work',7,3,'paused',?1)
-                 ON CONFLICT(agent_id,work_item_id) DO UPDATE SET payload_json=excluded.payload_json",
-                [body],
-            )?;
-            let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-            let mut frozen = fingerprint.clone();
-            frozen.revision_marker = marker.into();
-            let digest = bytes_digest(if bad_digest { b"changed" } else { body.as_bytes() });
-            upsert_alias_tx(
-                tx, &scope, &key, &frozen, Some(&digest), true, None, "committed_writer", None,
-            )?;
-            let observed =
-                observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint.clone(), false)?;
-            assert_eq!(observed.digest, bytes_digest(body.as_bytes()));
-            assert!(validate_alias_body(
-                tx,
-                &scope.agent_id,
-                &key,
-                &fingerprint,
-                &alias_on(tx, &scope, &key)?.unwrap()
-            ).is_err());
-        }
-        tx.execute(
-            "UPDATE execution_protocol_work_items SET payload_json=?1 WHERE work_item_id='work'",
-            [&current_body],
-        )?;
-        let mut fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        let digest = bytes_digest(current_body.as_bytes());
-        upsert_alias_tx(
-            tx, &scope, &key, &fingerprint, Some(&digest), true, None, "committed_writer", None,
-        )?;
-        observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint.clone(), false)?;
-        fingerprint.payload_bytes += 1;
-        assert!(observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, false).is_err());
-        Ok(())
-    })
 }

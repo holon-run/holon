@@ -132,10 +132,11 @@ fn task_result_route_rejects_raw_late_foreign_pruned_and_missing_fixed_parent() 
                     tx.execute("UPDATE turn_records SET payload_json='malformed foreign body' WHERE turn_id=?1",[PARENT])?;
                 }
             } else {
-                tx.execute("DELETE FROM turn_records WHERE turn_id=?1",[PARENT])?;
                 if mode=="pruned" {
-                    crate::runtime_db::input_evidence_snapshot::register_pruned_input_evidence_tx(tx,&scope(),&[
+                    crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(tx,&scope(),&[
                         crate::runtime::resident_input_evidence::InputEvidenceKey::new(crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,PARENT)])?;
+                } else {
+                    tx.execute("DELETE FROM turn_records WHERE turn_id=?1",[PARENT])?;
                 }
             }
             Ok(())

@@ -1112,7 +1112,7 @@ fn actual_message_ack_registers_non_task_order_headers_and_raw_updates_do_not_re
 #[test]
 fn historical_source_unavailability_does_not_promote_other_and_does_not_block_task_writer(
 ) -> Result<()> {
-    for mode in ["actual_prune", "changed_version", "missing_alias"] {
+    for mode in ["actual_prune", "changed_version", "missing_ownership"] {
         let (_dir, db) = fresh()?;
         let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let before = db.transaction(|tx| {
@@ -1169,18 +1169,17 @@ fn historical_source_unavailability_does_not_promote_other_and_does_not_block_ta
         let (delta,guards) = db.transaction(|tx| {
             let input = match mode {
                 "actual_prune" => {
-                    tx.execute("DELETE FROM messages WHERE evidence_id='history-result'",[])?;
-                    let removed = crate::runtime_db::input_evidence_snapshot::register_pruned_input_evidence_tx(tx,&scope(),&[InputEvidenceKey::new(InputEvidenceFamily::Message,"history-result")])?;
+                    let removed = crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(tx,&scope(),&[InputEvidenceKey::new(InputEvidenceFamily::Message,"history-result")])?;
                     assert_eq!(removed.removals.len(),1,"use actual original qualified D3 prune ACK");
                     removed
                 }
-                "changed_version" | "missing_alias" => {
+                "changed_version" | "missing_ownership" => {
                     // Negative override injection: keep accepted Source metadata
-                    // but corrupt/remove its current Input version, not its body.
+                    // but corrupt/remove its canonical Input ownership, not its body.
                     if mode == "changed_version" {
-                        tx.execute("UPDATE input_evidence_current SET revision=revision+1 WHERE agent_id=?1 AND family='message' AND record_id='history-result'",[&scope().agent_id])?;
+                        tx.execute("UPDATE messages SET input_evidence_revision=input_evidence_revision+1 WHERE agent_id=?1 AND evidence_id='history-result'",[&scope().agent_id])?;
                     } else {
-                        tx.execute("DELETE FROM input_evidence_current WHERE agent_id=?1 AND family='message' AND record_id='history-result'",[&scope().agent_id])?;
+                        tx.execute("UPDATE messages SET identity_incarnation=NULL,input_evidence_revision=NULL,input_evidence_birth_seq=NULL WHERE agent_id=?1 AND evidence_id='history-result'",[&scope().agent_id])?;
                     }
                     message(tx,"actual-window-invalidation",MessageKind::SystemTick,MessageOrigin::System{subsystem:"actual-ack".into()},None,None)?;
                     actual_message_delta(tx,"actual-window-invalidation")?
@@ -1288,10 +1287,20 @@ fn fixed_source_initialization_preserves_historical_tombstone_and_overridden_ver
         db.transaction(|tx| {
             // Inject a stronger negative/current-version fence before first
             // materialization; this cannot grant a Source body or a new alias.
-            let seed:String=tx.query_row("SELECT seed_id FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2",params![scope().agent_id,scope().identity_incarnation],|row|row.get(0))?;
-            let inventory=crate::runtime_db::episode_snapshot::task_checkpoint::load(tx,&seed,"upgrade")?.query_inventory.context("fixed inventory missing")?;
-            tx.execute("INSERT INTO input_evidence_current(agent_id,identity_incarnation,family,record_id,revision,content_digest,fingerprint_json,availability,qualification,seed_id) SELECT ?1,?2,'message',f.evidence_id,2,?3,f.fingerprint_json,?4,'legacy_prepared',?6 FROM task_query_fixed_messages f WHERE f.inventory_id=?5 AND f.evidence_id='fixed-unavailable-001'",params![scope().agent_id,scope().identity_incarnation,"0".repeat(64),if mode=="pruned" {"pruned"} else {"present"},inventory.id,seed])?;
-            let injected:u64=tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND record_id='fixed-unavailable-001'",params![scope().agent_id,scope().identity_incarnation],|row|row.get(0))?;
+            let injected = if mode == "pruned" {
+                tx.execute(
+                    "INSERT INTO input_evidence_prune_tombstones
+                     (agent_id,identity_incarnation,family,record_id,prune_revision)
+                     VALUES(?1,?2,'message','fixed-unavailable-001',2)",
+                    params![scope().agent_id,scope().identity_incarnation],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE messages SET identity_incarnation=?2,input_evidence_revision=2
+                     WHERE agent_id=?1 AND evidence_id='fixed-unavailable-001'",
+                    params![scope().agent_id,scope().identity_incarnation],
+                )?
+            };
             assert_eq!(injected,1,"negative override must exist before initialization");
             let loaded=super::super::loader::prepare_task_output_snapshot_with_budget_tx(tx,&scope(),&request(),&ledger)?.require_current()?.resident;
             let capture=loaded.capture(&request().capture)?;
@@ -1300,7 +1309,7 @@ fn fixed_source_initialization_preserves_historical_tombstone_and_overridden_ver
             assert_eq!(head.availability,if mode=="pruned" {TaskOutputSourceAvailability::Pruned} else {TaskOutputSourceAvailability::MissingVersion});
             assert!(capture.output_source("output-task").is_err(),"cannot promote historical Other or expose unavailable Result");
             let count:u64=tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2",params![scope().agent_id,scope().identity_incarnation],|row|row.get(0))?;
-            assert_eq!(count,1,"metadata initialization cannot manufacture any Source body grant");
+            assert_eq!(count,0,"metadata initialization cannot manufacture any Source body grant");
             Ok(())
         })?;
     }

@@ -918,7 +918,7 @@ fn check_storage_domains(
         "runtime_metadata",
         "agent_identities",
         "storage_domains",
-        "input_evidence_current",
+        "input_evidence_prune_tombstones",
     ];
     let mut missing = Vec::new();
     for table in REQUIRED_TABLES {
@@ -1086,48 +1086,45 @@ fn inspect_quarantine(
     Ok(())
 }
 
-fn count_rows(connection: &Connection, table: &str) -> Result<u64> {
-    connection
-        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map(|count| count.max(0) as u64)
-        .with_context(|| format!("counting rows in {table}"))
-}
+const CANONICAL_INPUT_COUNTS: &str = "WITH counts(agent_id,n) AS (
+    SELECT agent_id,COUNT(*) FROM messages WHERE identity_incarnation IS NOT NULL GROUP BY agent_id
+    UNION ALL SELECT agent_id,COUNT(*) FROM turn_records WHERE identity_incarnation IS NOT NULL GROUP BY agent_id
+    UNION ALL SELECT agent_id,COUNT(*) FROM tool_executions WHERE identity_incarnation IS NOT NULL GROUP BY agent_id
+    UNION ALL SELECT agent_id,COUNT(*) FROM briefs WHERE identity_incarnation IS NOT NULL GROUP BY agent_id
+    UNION ALL SELECT agent_id,COUNT(*) FROM transcript_entries WHERE identity_incarnation IS NOT NULL GROUP BY agent_id
+    UNION ALL SELECT agent_id,COUNT(*) FROM execution_protocol_attempts WHERE identity_incarnation IS NOT NULL GROUP BY agent_id
+    UNION ALL SELECT agent_id,COUNT(*) FROM execution_protocol_outcomes WHERE identity_incarnation IS NOT NULL GROUP BY agent_id
+    UNION ALL SELECT agent_id,COUNT(*) FROM execution_protocol_work_items WHERE identity_incarnation IS NOT NULL GROUP BY agent_id
+    UNION ALL SELECT agent_id,COUNT(*) FROM input_evidence_prune_tombstones GROUP BY agent_id
+)";
 
 fn inspect_eligibility(
     connection: &Connection,
     mode: StartupValidationMode,
     eligibility: &mut Option<EligibilitySummary>,
 ) -> std::result::Result<(), ValidationFailure> {
-    let read = |table: &str| {
-        count_rows(connection, table).map_err(|_| {
+    let current_records: u64 = connection
+        .query_row(
+            &format!("{CANONICAL_INPUT_COUNTS} SELECT COALESCE(SUM(n),0) FROM counts"),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
             failure(
                 FailureCode::DbNotReadable,
                 PhaseName::Eligibility,
-                "the persisted input-evidence snapshot metadata could not be read",
+                "the canonical input-evidence attribution could not be read",
             )
-        })
-    };
-    let captures = read("input_evidence_captures")?;
-    let current_records = read("input_evidence_current")?;
-    let eligibility_records = read("input_evidence_eligibility")?;
-    let snapshot = if captures == 0 {
-        if current_records == 0 {
-            "snapshot_missing"
-        } else {
-            // Records without capture metadata mean the persisted snapshot and
-            // its capture bookkeeping disagree; report it without recomputing
-            // eligibility.
-            "stale"
-        }
+        })?;
+    let snapshot = if current_records == 0 {
+        "snapshot_missing"
     } else {
         "snapshot_present"
     };
     let agents = if mode == StartupValidationMode::Migrate && current_records > 0 {
         let mut statement = connection
             .prepare(
-                "SELECT agent_id, COUNT(*) FROM input_evidence_current GROUP BY agent_id ORDER BY agent_id LIMIT ?1",
+                &format!("{CANONICAL_INPUT_COUNTS} SELECT agent_id,SUM(n) FROM counts GROUP BY agent_id ORDER BY agent_id LIMIT ?1"),
             )
             .map_err(|_| {
                 failure(
@@ -1162,9 +1159,10 @@ fn inspect_eligibility(
     };
     *eligibility = Some(EligibilitySummary {
         snapshot: snapshot.to_string(),
-        captures,
+        // Retired bookkeeping; keep the public report fields.
+        captures: 0,
         current_records,
-        eligibility_records,
+        eligibility_records: 0,
         agents,
     });
     Ok(())

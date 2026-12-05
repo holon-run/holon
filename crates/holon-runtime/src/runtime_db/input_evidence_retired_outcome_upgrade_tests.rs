@@ -1,4 +1,5 @@
-use super::*;
+use super::{v113_work_execution_tests::insert_historical_writer_proof, *};
+use crate::domain::execution_protocol::*;
 
 const OUTCOME: &str = "lineage-outcome-0";
 
@@ -25,10 +26,107 @@ fn bootstrap(directory: &tempfile::TempDir) -> Result<crate::runtime::RuntimeHan
     )
 }
 
-type StoredAliases = Vec<(i64, i64, String, String)>;
 const RETIRE_OUTCOME_VERSION: i64 = 115;
 
-fn fixture(old_v115: bool) -> Result<(tempfile::TempDir, InputEvidenceLoadRequest, StoredAliases)> {
+fn install_historical_provider_lineage(tx: &Transaction<'_>) -> Result<MessageEnvelope> {
+    let (source, _) = append_message_tx(tx, &message("lineage-original"))?;
+    let turn_id = "lineage-turn-0";
+    let run_id = "lineage-run-0";
+    let mut turn = TurnRecord::new("agent-a", turn_id, 1);
+    turn.run_id = Some(run_id.into());
+    turn.owner = Some(TurnOwner::AgentLifecycle {
+        agent_id: "agent-a".into(),
+    });
+    turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&source));
+    turn.input_message_ids = vec![source.id.clone()];
+    turn.terminal = Some(crate::types::TurnTerminalSummary {
+        kind: crate::types::TurnTerminalKind::DeferredToFallback,
+        reason: None,
+        no_brief_reason: None,
+        completed_at: time(),
+        duration_ms: 1,
+    });
+    upsert_turn_record_tx(tx, &turn)?;
+    let (recovery, _) = append_message_tx(
+        tx,
+        &provider_lineage_recovery("lineage-recovery-1", &source.id, turn_id),
+    )?;
+    let generation = source.message_seq.context("historical source sequence")?;
+    let attempt = ExecutionAttempt {
+        input_projection: None,
+        attempt_id: "lineage-attempt-0".into(),
+        agent_id: "agent-a".into(),
+        source_message_id: Some(source.id.clone()),
+        source: ExecutionSource {
+            identity: ExecutionSourceIdentity::QueueMessage {
+                message_id: source.id.clone(),
+            },
+            generation,
+        },
+        binding: ExecutionBinding::AgentLifecycle {
+            agent_id: "agent-a".into(),
+        },
+        provenance: ExecutionProvenance {
+            origin: ExecutionOrigin::Operator,
+            trust: ExecutionTrust::OperatorInstruction,
+            priority: ExecutionPriority::Normal,
+            correlation_id: None,
+            causation_id: source.causation_id.clone(),
+        },
+        admitted_fences: AdmittedFences {
+            source_revision: generation,
+            work_item_source_revision: None,
+            work_item_generation: None,
+            rejoin: None,
+            agent_control_revision: 1,
+            host_registry_revision: 1,
+        },
+        state: ExecutionAttemptState::Interrupted,
+        run_id: Some(run_id.into()),
+        turn_id: Some(turn_id.into()),
+        recovery_of_attempt_id: None,
+        terminal_outcome_id: Some(OUTCOME.into()),
+        admitted_at: time().to_rfc3339(),
+        terminal_at: Some(time().to_rfc3339()),
+    };
+    store_attempt(tx, &attempt)?;
+    let mut outcome = serde_json::to_value(ExecutionOutcomeRecord {
+        outcome_id: OUTCOME.into(),
+        attempt_id: attempt.attempt_id.clone(),
+        outcome: ExecutionOutcome::WorkItem(WorkItemOutcome::Interrupted {
+            reason: "provider failed".into(),
+        }),
+        created_at: time().to_rfc3339(),
+    })?;
+    outcome["outcome"]["outcome"] =
+        serde_json::json!({"kind":"needs_repair","repair_id":"provider failed"});
+    tx.execute(
+        "INSERT INTO execution_protocol_outcomes(agent_id,outcome_id,attempt_id,payload_json)
+         VALUES('agent-a',?1,?2,?3)",
+        params![OUTCOME, attempt.attempt_id, outcome.to_string()],
+    )?;
+    for key in [
+        Key::new(Family::Message, &source.id),
+        Key::new(Family::Message, &recovery.id),
+        Key::new(Family::Turn, turn_id),
+        Key::new(Family::Attempt, &attempt.attempt_id),
+        Key::new(Family::Outcome, OUTCOME),
+    ] {
+        let fingerprint = fingerprint_on(tx, "agent-a", &key)?.context("fixture fingerprint")?;
+        let payload = payload_on(tx, "agent-a", &key)?.context("fixture payload")?;
+        insert_historical_writer_proof(
+            tx,
+            &scope(),
+            &key,
+            &fingerprint,
+            &bytes_digest(payload.as_bytes()),
+            None,
+        )?;
+    }
+    Ok(recovery)
+}
+
+fn fixture(old_v115: bool) -> Result<(tempfile::TempDir, InputEvidenceLoadRequest)> {
     let directory = tempfile::tempdir()?;
     let mut connection = crate::runtime_db::connection::open_connection(
         &state_dir(&directory).join("runtime.sqlite"),
@@ -41,7 +139,7 @@ fn fixture(old_v115: bool) -> Result<(tempfile::TempDir, InputEvidenceLoadReques
     {
         apply_migration(&mut connection, migration)?;
     }
-    let (request, before) = {
+    let request = {
         let tx = connection.transaction()?;
         tx.execute_batch(INPUT_EVIDENCE_SCHEMA)?;
         capture_input_evidence_upgrade_tx(&tx, time())?;
@@ -49,7 +147,7 @@ fn fixture(old_v115: bool) -> Result<(tempfile::TempDir, InputEvidenceLoadReques
         let mut state = AgentState::new("agent-a");
         state.pending = 1;
         upsert_agent_state_tx(&tx, &state)?;
-        let source = install_provider_lineage_with_legacy_outcome(&tx, true)?;
+        let source = install_historical_provider_lineage(&tx)?;
         crate::runtime_db::repositories::upsert_queue_entry_tx(
             &tx,
             &crate::types::QueueEntryRecord {
@@ -61,17 +159,6 @@ fn fixture(old_v115: bool) -> Result<(tempfile::TempDir, InputEvidenceLoadReques
                 updated_at: source.created_at,
             },
         )?;
-        let key = Key::new(Family::Outcome, OUTCOME);
-        let alias = alias_on(&tx, &scope(), &key)?.context("writer did not qualify Outcome")?;
-        assert_eq!(
-            alias.fingerprint,
-            fingerprint_on(&tx, "agent-a", &key)?.unwrap()
-        );
-        assert_eq!(
-            alias.digest.as_deref(),
-            Some(bytes_digest(payload_on(&tx, "agent-a", &key)?.unwrap().as_bytes()).as_str())
-        );
-        assert!(alias.fingerprint.frozen_payload_digest.is_none());
         tx.execute(
             "INSERT INTO input_evidence_current
              SELECT agent_id, 2, family, record_id, revision, content_digest,
@@ -80,9 +167,8 @@ fn fixture(old_v115: bool) -> Result<(tempfile::TempDir, InputEvidenceLoadReques
              WHERE agent_id='agent-a' AND identity_incarnation=1 AND family='outcome'",
             [],
         )?;
-        let before = outcome_aliases_on(&tx, "lineage-outcome-1")?;
         tx.commit()?;
-        (provider_lineage_request(&source), before)
+        provider_lineage_request(&source)
     };
     if old_v115 {
         let migration = MIGRATIONS
@@ -98,89 +184,46 @@ fn fixture(old_v115: bool) -> Result<(tempfile::TempDir, InputEvidenceLoadReques
             [OUTCOME],
         )?;
     }
-    Ok((directory, request, before))
-}
-
-fn outcome_aliases(db: &RuntimeDb, id: &str) -> Result<StoredAliases> {
-    db.transaction(|tx| outcome_aliases_on(tx, id))
-}
-
-fn outcome_aliases_on(connection: &Connection, id: &str) -> Result<StoredAliases> {
-    let mut statement = connection.prepare(
-        "SELECT identity_incarnation, revision, content_digest, fingerprint_json
-             FROM input_evidence_current WHERE agent_id='agent-a' AND family='outcome'
-               AND record_id=?1 ORDER BY identity_incarnation",
-    )?;
-    let rows = statement.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    Ok((directory, request))
 }
 
 #[tokio::test]
 async fn retired_outcome_upgrade_preserves_current_bootstrap_and_is_idempotent() -> Result<()> {
+    let key = Key::new(Family::Outcome, OUTCOME);
+    let scope = scope();
+    let other = InputEvidenceScope {
+        identity_incarnation: 2,
+        ..scope.clone()
+    };
     for already_recorded in [false, true] {
-        let (directory, request, unaffected) = fixture(already_recorded)?;
+        let (directory, request) = fixture(already_recorded)?;
         let db = open(&directory)?;
-        let repaired = outcome_aliases(&db, OUTCOME)?;
-        assert_eq!(repaired.len(), 2);
-        assert_eq!(outcome_aliases(&db, "lineage-outcome-1")?, unaffected);
         db.transaction(|tx| {
-            let key = Key::new(Family::Outcome, OUTCOME);
-            let expected = fingerprint_on(tx, "agent-a", &key)?.context("canonical fingerprint")?;
+            assert_eq!(canonical_input::revision_on(tx, &scope, &key)?, Some(1));
+            assert_eq!(canonical_input::revision_on(tx, &other, &key)?, None);
             let payload = payload_on(tx, "agent-a", &key)?.context("migrated Outcome")?;
             assert!(payload.contains("\"kind\":\"interrupted\""));
-            for (index, (incarnation, revision, digest, fingerprint)) in repaired.iter().enumerate()
-            {
-                assert_eq!(*incarnation, index as i64 + 1);
-                assert_eq!(*revision, 1);
-                assert_eq!(digest, &bytes_digest(payload.as_bytes()));
-                assert_eq!(serde_json::from_str::<Fingerprint>(fingerprint)?, expected);
-            }
-            // Same Current Input preparation invoked by the runtime storage
-            // constructor, with the terminal Outcome reached from a pending source.
-            let captured = current(prepare_input_evidence_snapshot_tx(tx, &scope(), &request)?)
+            let captured = current(prepare_input_evidence_snapshot_tx(tx, &scope, &request)?)
                 .resident
                 .capture()?;
-            assert!(captured
-                .records
-                .iter()
-                .any(|record| record.locator.key == key));
+            assert_eq!(
+                captured
+                    .lookup(&key)?
+                    .context("missing Outcome")?
+                    .locator
+                    .revision,
+                1
+            );
             Ok(())
         })?;
         drop(db);
         let runtime = bootstrap(&directory)?;
         assert_eq!(runtime.agent_state().await?.pending, 1);
         drop(runtime);
-        assert_eq!(outcome_aliases(&open(&directory)?, OUTCOME)?, repaired);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn retired_outcome_upgrade_trusts_canonical_over_drifted_shadow_proofs() -> Result<()> {
-    for damage in [
-        "UPDATE execution_protocol_outcomes SET payload_json=replace(payload_json,'provider failed','provider FAILED') WHERE outcome_id=?1",
-        "UPDATE input_evidence_current SET content_digest='wrong' WHERE record_id=?1 AND identity_incarnation=1",
-        "UPDATE input_evidence_current SET fingerprint_json=json_set(fingerprint_json,'$.revision_marker','wrong') WHERE record_id=?1 AND identity_incarnation=1",
-        "UPDATE input_evidence_current SET fingerprint_json=json_set(fingerprint_json,'$.payload_bytes',1) WHERE record_id=?1 AND identity_incarnation=1",
-    ] {
-        let (directory, request, _) = fixture(true)?;
-        let connection = Connection::open(state_dir(&directory).join("runtime.sqlite"))?;
-        connection.execute(damage, [OUTCOME])?;
-        drop(connection);
-        let db = open(&directory)?;
-        db.transaction(|tx| {
-            let captured = current(prepare_input_evidence_snapshot_tx(tx, &scope(), &request)?)
-                .resident
-                .capture()?;
-            assert!(captured
-                .records
-                .iter()
-                .any(|record| record.locator.key == Key::new(Family::Outcome, OUTCOME)));
+        open(&directory)?.transaction(|tx| {
+            assert_eq!(canonical_input::revision_on(tx, &scope, &key)?, Some(1));
             Ok(())
         })?;
-        drop(db);
-        let runtime = bootstrap(&directory)?;
-        assert_eq!(runtime.agent_state().await?.pending, 1);
     }
     Ok(())
 }

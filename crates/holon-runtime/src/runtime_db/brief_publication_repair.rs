@@ -1361,17 +1361,21 @@ mod tests {
                 "SELECT payload_json,COALESCE((SELECT CAST(summary_revision AS TEXT)||':'||CAST(detail_revision AS TEXT)||':'||CAST(result_settled AS TEXT) FROM conversation_turn_revisions v WHERE v.agent_id=r.agent_id AND v.turn_id=r.turn_id),'legacy') FROM turn_records r WHERE turn_id='turn-qualified'", [],
                 |r| Ok((r.get(0)?,r.get(1)?)),
             )?;
-            let aliases: Vec<(String, i64, String)> = tx.prepare(
-                "SELECT family,revision,fingerprint_json FROM input_evidence_current WHERE agent_id='agent-a' ORDER BY family,record_id",
-            )?.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            let qualification: (u64, u64, u64, u64) = tx.query_row(
+                "SELECT b.identity_incarnation,b.input_evidence_revision,
+                        t.identity_incarnation,t.input_evidence_revision
+                 FROM briefs b JOIN turn_records t ON b.agent_id=t.agent_id
+                 WHERE b.evidence_id='brief-qualified' AND t.turn_id='turn-qualified'",
+                [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+            )?;
             let events: i64 = tx.query_row("SELECT count(*) FROM audit_events WHERE agent_id='agent-a'", [], |r| r.get(0))?;
-            Ok((brief,turn,aliases,events))
+            Ok((brief,turn,qualification,events))
         })
         };
         let original = read_original()?;
         if rollback {
             db.transaction(|tx| {
-                tx.execute_batch("CREATE TRIGGER fail_qualified_brief_repair BEFORE INSERT ON input_evidence_current WHEN NEW.agent_id='agent-a' AND NEW.family='brief' BEGIN SELECT RAISE(ABORT,'fail after canonical Brief repair'); END")?;
+                tx.execute_batch("CREATE TRIGGER fail_qualified_brief_repair BEFORE UPDATE OF input_evidence_revision ON briefs WHEN NEW.evidence_id='brief-qualified' BEGIN SELECT RAISE(ABORT,'fail after canonical Brief repair'); END")?;
                 Ok(())
             })?;
         }
@@ -1389,14 +1393,23 @@ mod tests {
             &authority,
         );
         if rollback {
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("fail after canonical Brief repair"));
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains("fail after canonical Brief repair"));
             assert_eq!(read_original()?, original);
             return Ok(());
         }
         assert_eq!(result?.repaired_briefs, 1);
+        let (_, _, qualification, _) = read_original()?;
+        let (brief_owner, brief_revision, turn_owner, turn_revision) = original.2;
+        assert_eq!(
+            qualification,
+            (
+                brief_owner,
+                brief_revision + 1,
+                turn_owner,
+                turn_revision + 1
+            )
+        );
         db.transaction(|tx| {
             ExistingAdmissionInputProof::prepare_tx(
                 tx,
@@ -1431,7 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_brief_repair_rolls_back_body_event_and_aliases_on_qualification_failure(
+    fn deleting_brief_repair_rolls_back_body_event_and_revisions_on_qualification_failure(
     ) -> Result<()> {
         assert_qualified_brief_repair(true, true)
     }

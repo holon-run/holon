@@ -72,6 +72,30 @@ fn count(db: &RuntimeDb, table: &str) -> Result<usize> {
         })?)
 }
 
+fn count_input_evidence(connection: &rusqlite::Connection, predicate: &str) -> Result<usize> {
+    let mut total = 0;
+    for table in [
+        "messages",
+        "turn_records",
+        "tool_executions",
+        "briefs",
+        "transcript_entries",
+        "execution_protocol_attempts",
+        "execution_protocol_outcomes",
+        "execution_protocol_work_items",
+    ] {
+        total += connection.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM {table}
+                      WHERE agent_id='cold-fixture' AND identity_incarnation=1 AND {predicate}"
+            ),
+            [],
+            |row| row.get::<_, usize>(0),
+        )?;
+    }
+    Ok(total)
+}
+
 #[cfg(target_os = "linux")]
 fn wal_descriptor_count(wal: &std::path::Path) -> Result<usize> {
     Ok(std::fs::read_dir("/proc/self/fd")?
@@ -287,13 +311,14 @@ fn full_cold_combination_preserves_qualification_birth_queue_and_result_head() -
     writer.finish_state(&state)?;
 
     let connection = db.connection()?;
-    let qualified: usize = connection.query_row(
-        "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='cold-fixture'
-         AND identity_incarnation=1 AND qualification='committed_writer' AND availability='present'",
-        [], |row| row.get(0),
-    )?;
-    assert_eq!(qualified, 6);
-    assert_eq!(count(&db, "input_query_birth_members")?, 6);
+    assert_eq!(
+        count_input_evidence(&connection, "input_evidence_revision>0")?,
+        6
+    );
+    assert_eq!(
+        count_input_evidence(&connection, "input_evidence_birth_seq>0")?,
+        6
+    );
     let qualified_queue: usize = connection.query_row(
         "SELECT COUNT(*) FROM queue_entries WHERE agent_id='cold-fixture'
          AND identity_incarnation=1 AND current_read_revision>0",
@@ -330,9 +355,6 @@ fn bulk_rows_are_identical_to_canonical_original_inserts_across_batch_boundary()
         "messages",
         "conversation_source_revisions",
         "runtime_sequences",
-        "input_evidence_current",
-        "input_query_birth_members",
-        "input_query_birth_cursors",
     ] {
         fn rows(db: &RuntimeDb, table: &str) -> Result<Vec<Vec<rusqlite::types::Value>>> {
             let connection = db.connection()?;
@@ -348,14 +370,7 @@ fn bulk_rows_are_identical_to_canonical_original_inserts_across_batch_boundary()
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         }
-        // Qualification timestamps/revisions are writer observations, not fixture bodies.
-        if table == "input_evidence_current" {
-            let qualified = count(&bulk, table)?;
-            assert_eq!(qualified, count(&canonical, table)?);
-            assert_eq!(qualified, messages.len());
-        } else {
-            assert_eq!(rows(&canonical, table)?, rows(&bulk, table)?, "{table}");
-        }
+        assert_eq!(rows(&canonical, table)?, rows(&bulk, table)?, "{table}");
     }
     assert_eq!(bulk.messages().max_message_seq(Some("cold-fixture"))?, 129);
     assert_eq!(bulk.messages().count(Some("cold-fixture"))?, 129);
@@ -363,16 +378,13 @@ fn bulk_rows_are_identical_to_canonical_original_inserts_across_batch_boundary()
 }
 
 #[test]
-fn failed_original_batch_rolls_back_rows_sources_sequences_aliases_and_births() -> Result<()> {
+fn failed_original_batch_rolls_back_rows_sources_sequences_and_births() -> Result<()> {
     let (_dir, db) = fixture()?;
     let writer = ColdFixtureWriter::new(&db, "cold-fixture")?;
     let before = [
         "messages",
         "conversation_source_revisions",
         "runtime_sequences",
-        "input_evidence_current",
-        "input_query_birth_members",
-        "input_query_birth_cursors",
     ];
     let counts = before
         .iter()
@@ -387,6 +399,13 @@ fn failed_original_batch_rolls_back_rows_sources_sequences_aliases_and_births() 
     );
     for (table, expected) in before.iter().zip(counts) {
         assert_eq!(count(&db, table)?, expected, "{table}");
+    }
+    {
+        let connection = db.connection()?;
+        assert_eq!(
+            count_input_evidence(&connection, "input_evidence_birth_seq>0")?,
+            0
+        );
     }
     writer.insert_unassigned_messages(&[message(1), message(2)])?;
     assert_eq!(count(&db, "messages")?, 2);
@@ -404,8 +423,16 @@ fn cold_writer_rejects_raw_late_rows_foreign_live_and_retired_scopes() -> Result
         .unwrap_err()
         .to_string()
         .contains("cannot adopt existing"));
-    assert_eq!(count(&db, "input_evidence_current")?, 0);
-    assert_eq!(count(&db, "input_query_birth_members")?, 0);
+    let connection = db.connection()?;
+    assert_eq!(
+        count_input_evidence(&connection, "input_evidence_revision>0")?,
+        0
+    );
+    assert_eq!(
+        count_input_evidence(&connection, "input_evidence_birth_seq>0")?,
+        0
+    );
+    drop(connection);
     let mut foreign = message(2);
     foreign.agent_id = "other-agent".into();
     assert!(writer

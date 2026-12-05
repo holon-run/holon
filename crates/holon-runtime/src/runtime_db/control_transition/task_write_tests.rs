@@ -156,8 +156,13 @@ fn control_task_result_joins_one_final_task_revision_and_original_receipt() -> R
         delta.result_messages[0].id.clone(),
     )));
     let birth: u64 = f.db.connection()?.query_row(
-        "SELECT birth_seq FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3",
-        params![scope(&f).agent_id, scope(&f).identity_incarnation, delta.result_messages[0].id],
+        "SELECT input_evidence_birth_seq FROM messages
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3",
+        params![
+            scope(&f).agent_id,
+            scope(&f).identity_incarnation,
+            delta.result_messages[0].id
+        ],
         |row| row.get(0),
     )?;
     assert_eq!(birth, 1);

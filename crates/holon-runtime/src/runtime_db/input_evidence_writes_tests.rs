@@ -68,12 +68,43 @@ impl Fixture {
         m.id = id.into();
         m
     }
-    fn aliases(&self) -> Result<i64> {
-        Ok(self.db.connection()?.query_row(
-            "SELECT COUNT(*) FROM input_evidence_current",
-            [],
-            |r| r.get(0),
-        )?)
+    fn qualified_rows(&self, incarnation: u64) -> Result<i64> {
+        let connection = self.db.connection()?;
+        [
+            "messages",
+            "turn_records",
+            "tool_executions",
+            "briefs",
+            "transcript_entries",
+        ]
+        .into_iter()
+        .try_fold(0, |count, table| {
+            let rows: i64 = connection.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {table}
+                     WHERE agent_id=?1 AND identity_incarnation=?2 AND input_evidence_revision>0"
+                ),
+                rusqlite::params![self.scope.agent_id, incarnation],
+                |row| row.get(0),
+            )?;
+            Ok(count + rows)
+        })
+    }
+
+    fn revision(&self, key: &Key) -> Result<Option<u64>> {
+        super::super::input_evidence_snapshot::canonical_input::revision_on(
+            &self.db.connection()?,
+            &self.scope,
+            key,
+        )
+    }
+
+    fn prune_revision(&self, key: &Key) -> Result<Option<u64>> {
+        super::super::input_evidence_snapshot::canonical_input::prune_revision_on(
+            &self.db.connection()?,
+            &self.scope,
+            key,
+        )
     }
 }
 
@@ -340,7 +371,7 @@ fn scoped_message_ack_uses_actual_sequence_and_replay_row() -> Result<()> {
         first.input_delta.records[0].locator,
         second.input_delta.records[0].locator
     );
-    assert_eq!(f.aliases()?, 1);
+    assert_eq!(f.qualified_rows(1)?, 1);
     Ok(())
 }
 #[cfg(holon_lib_test_shard = "b")]
@@ -359,27 +390,31 @@ fn wrong_original_incarnation_rejects_before_any_evidence_write() -> Result<()> 
         .messages()
         .by_id(Some("agent-a"), "message-a")?
         .is_none());
-    assert_eq!(f.aliases()?, 0);
+    assert_eq!(f.qualified_rows(1)?, 0);
     Ok(())
 }
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
-fn qualification_failure_rolls_back_canonical_sequence_and_alias() -> Result<()> {
+fn qualification_failure_rolls_back_canonical_sequence_and_row() -> Result<()> {
     let f = Fixture::new()?;
-    f.db.connection()?.execute_batch("CREATE TRIGGER reject_alias BEFORE INSERT ON input_evidence_current BEGIN SELECT RAISE(ABORT,'fixture alias failure'); END;")?;
-    assert!(f
-        .db
-        .messages()
-        .append_with_index_changes_in_scope(&f.scope, &f.message("message-a"), &[])
-        .is_err());
+    f.db.connection()?.execute_batch(
+        "CREATE TRIGGER reject_qualification BEFORE UPDATE OF input_evidence_revision ON messages
+         WHEN NEW.evidence_id='message-a'
+         BEGIN SELECT RAISE(ABORT,'fixture qualification failure'); END;",
+    )?;
+    let error =
+        f.db.messages()
+            .append_with_index_changes_in_scope(&f.scope, &f.message("message-a"), &[])
+            .expect_err("canonical qualification must roll back the Message");
+    assert!(format!("{error:#}").contains("fixture qualification failure"));
     assert!(f
         .db
         .messages()
         .by_id(Some("agent-a"), "message-a")?
         .is_none());
-    assert_eq!(f.aliases()?, 0);
+    assert_eq!(f.qualified_rows(1)?, 0);
     f.db.connection()?
-        .execute_batch("DROP TRIGGER reject_alias")?;
+        .execute_batch("DROP TRIGGER reject_qualification")?;
     let ack = f.db.messages().append_with_index_changes_in_scope(
         &f.scope,
         &f.message("message-b"),
@@ -436,21 +471,28 @@ fn seed_retention(f: &Fixture) -> Result<()> {
 }
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
-fn retention_same_tx_prunes_only_actual_deleted_current_alias() -> Result<()> {
+fn retention_same_tx_prunes_only_actual_deleted_current_evidence() -> Result<()> {
     let f = Fixture::new()?;
     seed_retention(&f)?;
+    let old = Key::new(Family::Transcript, "old");
+    let new = Key::new(Family::Transcript, "new");
+    let old_revision = f.revision(&old)?.unwrap();
+    let new_revision = f.revision(&new)?.unwrap();
     let scopes =
         f.db.retention_input_scopes(retention_policy(), Utc::now())?;
     let ack =
         f.db.commit_retention_pass_in_scopes(retention_policy(), Utc::now(), &scopes)?;
     assert_eq!(ack.committed.removed_transcript_entries.len(), 1);
     assert_eq!(ack.input_deltas.len(), 1);
-    assert_eq!(
-        ack.input_deltas[0].1.removals[0].key,
-        Key::new(Family::Transcript, "old")
-    );
-    let availability:String=f.db.connection()?.query_row("SELECT availability FROM input_evidence_current WHERE family='transcript' AND record_id='old'",[],|r|r.get(0))?;
-    assert_eq!(availability, "pruned");
+    let (scope, delta) = &ack.input_deltas[0];
+    assert_eq!(scope, &f.scope);
+    assert_eq!(delta.removals.len(), 1);
+    assert_eq!(delta.removals[0].key, old);
+    assert_eq!(delta.removals[0].revision, old_revision + 1);
+    assert_eq!(f.revision(&old)?, None);
+    assert_eq!(f.prune_revision(&old)?, Some(old_revision + 1));
+    assert_eq!(f.revision(&new)?, Some(new_revision));
+    assert_eq!(f.prune_revision(&new)?, None);
     Ok(())
 }
 #[cfg(holon_lib_test_shard = "b")]
@@ -473,6 +515,8 @@ fn retention_missing_reservation_rolls_back_all_deletes() -> Result<()> {
 fn retention_ignored_delete_does_not_publish_pruned_delta() -> Result<()> {
     let f = Fixture::new()?;
     seed_retention(&f)?;
+    let old = Key::new(Family::Transcript, "old");
+    let revision = f.revision(&old)?.unwrap();
     f.db.connection()?.execute_batch("CREATE TRIGGER keep_old BEFORE DELETE ON transcript_entries WHEN OLD.evidence_id='old' BEGIN SELECT RAISE(IGNORE); END;")?;
     let ack = f.db.commit_retention_pass_in_scopes(
         retention_policy(),
@@ -482,8 +526,8 @@ fn retention_ignored_delete_does_not_publish_pruned_delta() -> Result<()> {
     )?;
     assert!(ack.committed.removed_transcript_entries.is_empty());
     assert!(ack.input_deltas.is_empty());
-    let present:String=f.db.connection()?.query_row("SELECT availability FROM input_evidence_current WHERE family='transcript' AND record_id='old'",[],|r|r.get(0))?;
-    assert_eq!(present, "present");
+    assert_eq!(f.revision(&old)?, Some(revision));
+    assert_eq!(f.prune_revision(&old)?, None);
     Ok(())
 }
 
@@ -536,8 +580,12 @@ fn retention_protects_deleting_evidence_without_granting_or_pruning_qualificatio
     legacy.id = "legacy-unqualified".into();
     legacy.created_at = now - Duration::days(3);
     f.db.transcript_entries().upsert(&legacy)?;
-    let aliases = f.aliases()?;
-    assert_eq!(aliases, 4);
+    let old = Key::new(Family::Transcript, "old");
+    let old_tool = Key::new(Family::ToolExecution, "old-tool");
+    let legacy_key = Key::new(Family::Transcript, &legacy.id);
+    let old_revision = f.revision(&old)?.unwrap();
+    let tool_revision = f.revision(&old_tool)?.unwrap();
+    assert_eq!(f.qualified_rows(1)?, 4);
     retention_identity_status(&f, AgentRegistryStatus::Deleting)?;
     let policy = RuntimeDbRetentionPolicy {
         tool_executions_days: 1,
@@ -579,13 +627,13 @@ fn retention_protects_deleting_evidence_without_granting_or_pruning_qualificatio
     let unscoped = f.db.commit_retention_pass(policy.clone(), now)?;
     assert!(unscoped.removed_transcript_entries.is_empty());
     assert!(unscoped.removed_tool_executions.is_empty());
-    assert_eq!(f.aliases()?, aliases);
-    let present: i64 = f.db.connection()?.query_row(
-        "SELECT COUNT(*) FROM input_evidence_current WHERE availability='present'",
-        [],
-        |r| r.get(0),
-    )?;
-    assert_eq!(present, aliases);
+    assert_eq!(f.qualified_rows(1)?, 4);
+    assert_eq!(f.revision(&old)?, Some(old_revision));
+    assert_eq!(f.revision(&old_tool)?, Some(tool_revision));
+    for key in [&old, &old_tool, &legacy_key] {
+        assert_eq!(f.prune_revision(key)?, None);
+    }
+    assert_eq!(f.revision(&legacy_key)?, None);
     assert!(f.db.transcript_entries().by_id(None, &legacy.id)?.is_some());
 
     // Retirement completion restores the original historical retention policy.
@@ -595,12 +643,15 @@ fn retention_protects_deleting_evidence_without_granting_or_pruning_qualificatio
     assert_eq!(retired.committed.removed_tool_executions.len(), 1);
     assert!(
         retired.input_deltas.is_empty(),
-        "retired aliases are never installed as current facts"
+        "retired evidence is never installed as a current fact"
     );
     assert!(f.db.transcript_entries().by_id(None, "old")?.is_none());
     assert!(f.db.transcript_entries().by_id(None, &legacy.id)?.is_none());
     assert!(f.db.transcript_entries().by_id(None, "new")?.is_some());
-    assert_eq!(f.aliases()?, aliases);
+    assert_eq!(f.qualified_rows(1)?, 2);
+    assert_eq!(f.prune_revision(&old)?, Some(old_revision + 1));
+    assert_eq!(f.prune_revision(&old_tool)?, Some(tool_revision + 1));
+    assert_eq!(f.prune_revision(&legacy_key)?, None);
     Ok(())
 }
 
@@ -629,7 +680,7 @@ fn retention_revalidates_identity_projection_and_original_incarnation_before_del
             .to_string()
             .contains("retention identity projection mismatch"));
         assert!(f.db.transcript_entries().by_id(None, "old")?.is_some());
-        assert_eq!(f.aliases()?, 2);
+        assert_eq!(f.qualified_rows(1)?, 2);
     }
 
     let f = Fixture::new()?;
@@ -645,7 +696,7 @@ fn retention_revalidates_identity_projection_and_original_incarnation_before_del
         .to_string()
         .contains("retention reservation inventory changed before SQL"));
     assert!(f.db.transcript_entries().by_id(None, "old")?.is_some());
-    assert_eq!(f.aliases()?, 2);
+    assert_eq!(f.qualified_rows(1)?, 2);
 
     let f = Fixture::new()?;
     seed_retention(&f)?;
@@ -658,7 +709,7 @@ fn retention_revalidates_identity_projection_and_original_incarnation_before_del
         .to_string()
         .contains("retention reservation inventory changed before SQL"));
     assert!(f.db.transcript_entries().by_id(None, "old")?.is_some());
-    assert_eq!(f.aliases()?, 2);
+    assert_eq!(f.qualified_rows(1)?, 2);
     Ok(())
 }
 
@@ -712,7 +763,7 @@ fn fresh_scope_cannot_qualify_old_append_or_equal_upsert_replays() -> Result<()>
         .turn_records()
         .upsert_in_scope(&f.scope, &turn)
         .is_err());
-    assert_eq!(f.aliases()?, 0);
+    assert_eq!(f.qualified_rows(1)?, 0);
     Ok(())
 }
 
@@ -739,7 +790,7 @@ fn scoped_transcript_append_retry_keeps_original_qualification() -> Result<()> {
         first.input_delta.records[0].locator,
         replay.input_delta.records[0].locator
     );
-    assert_eq!(f.aliases()?, 1);
+    assert_eq!(f.qualified_rows(1)?, 1);
     Ok(())
 }
 
@@ -763,12 +814,7 @@ fn reincarnated_scope_cannot_reuse_original_scope_message_ack() -> Result<()> {
         .messages()
         .append_with_index_changes_in_scope(&next, &original.record, &[])
         .is_err());
-    let n: i64 = f.db.connection()?.query_row(
-        "SELECT COUNT(*) FROM input_evidence_current WHERE identity_incarnation=2",
-        [],
-        |r| r.get(0),
-    )?;
-    assert_eq!(n, 0);
+    assert_eq!(f.qualified_rows(2)?, 0);
     assert_eq!(
         f.db.messages().by_id(Some("agent-a"), "same-id")?,
         Some(original.record)
@@ -830,7 +876,7 @@ fn fresh_scope_cannot_requalify_equal_tool_or_brief() -> Result<()> {
             &[]
         )
         .is_err());
-    assert_eq!(f.aliases()?, 0);
+    assert_eq!(f.qualified_rows(1)?, 0);
     Ok(())
 }
 
@@ -1005,7 +1051,7 @@ fn scoped_timer_fire_returns_qualified_actual_wake_and_rolls_back_the_whole_tran
         f.db.agent_states().latest(&f.scope.agent_id)?,
         Some(command.agent_state.0.clone())
     );
-    assert_eq!(f.aliases()?, 0);
+    assert_eq!(f.qualified_rows(1)?, 0);
     let acknowledgement = f.db.timers().fire_with_wait_in_scope(
         &f.scope,
         &command,
@@ -1061,7 +1107,11 @@ fn scoped_timer_fire_returns_qualified_actual_wake_and_rolls_back_the_whole_tran
     )?;
     assert!(!replay.record.advanced && !replay.record.wake_created);
     assert!(replay.input_delta.records.is_empty());
-    assert_eq!(f.aliases()?, 1);
+    assert_eq!(f.qualified_rows(1)?, 1);
+    assert_eq!(
+        f.revision(&Key::new(Family::Message, &actual.id))?,
+        Some(acknowledgement.input_delta.records[0].locator.revision)
+    );
     assert_eq!(
         f.db.timers()
             .latest(&command.expected.id)?
@@ -1107,7 +1157,7 @@ fn scoped_timer_fire_does_not_adopt_an_unqualified_same_name_message() -> Result
         f.db.agent_states().latest(&f.scope.agent_id)?,
         Some(command.agent_state.0)
     );
-    assert_eq!(f.aliases()?, 0);
+    assert_eq!(f.qualified_rows(1)?, 0);
     Ok(())
 }
 

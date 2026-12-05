@@ -914,7 +914,7 @@ mod tests {
         assert!(owners.iter().all(|owner| owner.capture().is_ok()));
         for (scope, old_id) in scopes.iter().zip(&old_ids) {
             let unavailable: bool = host.runtime_db().connection().unwrap().query_row(
-                "SELECT availability='pruned' FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='transcript' AND record_id=?3",
+                "SELECT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones WHERE agent_id=?1 AND identity_incarnation=?2 AND family='transcript' AND record_id=?3)",
                 rusqlite::params![scope.agent_id, scope.identity_incarnation, old_id], |row| row.get(0)).unwrap();
             assert!(unavailable);
         }
@@ -1004,11 +1004,11 @@ mod tests {
             .by_id(None, &old_id)
             .unwrap()
             .is_some());
-        let availability: String = host.runtime_db().connection().unwrap().query_row(
-            "SELECT availability FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='transcript' AND record_id=?3",
+        let revision: u64 = host.runtime_db().connection().unwrap().query_row(
+            "SELECT input_evidence_revision FROM transcript_entries WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3",
             rusqlite::params![agent_id, identity.incarnation, old_id], |row| row.get(0),
         ).unwrap();
-        assert_eq!(availability, "present");
+        assert!(revision > 0);
         assert!(
             matches!(owner.capture(), Err(MutationOwnerError::NeedsReconcile(pending)) if pending == key)
         );

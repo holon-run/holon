@@ -393,9 +393,22 @@ async fn deleting_service_shutdown_preserves_original_admission(fault: bool) {
         "original admitted cleanup must create and qualify its first Outcome"
     );
     let outcome_id = settled.terminal_outcome_id.as_ref().unwrap();
-    assert!(runtime.runtime_db().connection().unwrap().query_row(
-        "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='outcome' AND record_id=?3 AND availability='present')",
-        rusqlite::params![agent_id, runtime.inner.identity_incarnation, outcome_id], |row| row.get::<_, bool>(0)).unwrap());
+    let outcome_rows: (usize, usize) = runtime
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*), COUNT(CASE WHEN identity_incarnation=?3 THEN 1 END)
+             FROM execution_protocol_outcomes WHERE agent_id=?1 AND outcome_id=?2",
+            rusqlite::params![agent_id, outcome_id, runtime.inner.identity_incarnation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome_rows,
+        (1, 1),
+        "the terminal Outcome must exist once and belong to the original incarnation"
+    );
     assert!(runtime
         .storage()
         .read_recent_turns(16)

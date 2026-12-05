@@ -3,10 +3,13 @@ use crate::{
     domain::execution_protocol::{WorkItemExecutionRecord, WorkItemExecutionState},
     runtime::{
         resident_input_evidence::{
-            InputEvidenceFamily as Family, InputEvidenceKey as Key, PreparedInputEvidence,
-            QualifiedInputEvidence,
+            InputEvidenceFamily as Family, InputEvidenceKey as Key, InputEvidenceScope,
+            PreparedInputEvidence, QualifiedInputEvidence,
         },
         tests::support::{context_config, seed_live_waiting_work_execution},
+    },
+    runtime_db::input_evidence_snapshot::{
+        load_input_evidence_snapshot_tx, InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest,
     },
     types::{AuthorityClass, MessageBody, MessageKind, MessageOrigin, Priority},
 };
@@ -93,23 +96,32 @@ pub(super) fn assert_qualified_canonical(
     else {
         panic!("expected observed WorkExecution");
     };
-    assert_eq!(record, &canonical_execution(runtime, work_item_id)?);
-    let alias: (u64, String, String) = runtime.runtime_db().transaction(|tx| {
+    assert_eq!(
+        observed.locator.key,
+        Key::new(Family::WorkExecution, work_item_id)
+    );
+    let (revision, payload): (u64, String) = runtime.runtime_db().transaction(|tx| {
         Ok(tx.query_row(
-            "SELECT revision, content_digest, availability FROM input_evidence_current
+            "SELECT input_evidence_revision, payload_json FROM execution_protocol_work_items
              WHERE agent_id=?1 AND identity_incarnation=?2
-               AND family='work_execution' AND record_id=?3",
+               AND work_item_id=?3",
             rusqlite::params![
                 observed.locator.scope.agent_id,
                 observed.locator.scope.identity_incarnation,
                 work_item_id,
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     })?;
-    assert_eq!(alias.0, observed.locator.revision);
-    assert_eq!(alias.1, observed.locator.content_digest);
-    assert_eq!(alias.2, "present");
+    assert_eq!(
+        record,
+        &serde_json::from_str::<WorkItemExecutionRecord>(&payload)?
+    );
+    assert_eq!(revision, observed.locator.revision);
+    assert_eq!(
+        holon_storage::episode_continuity::bytes_digest(payload.as_bytes()),
+        observed.locator.content_digest
+    );
     Ok(())
 }
 
@@ -172,21 +184,91 @@ fn assert_cancelled_timer_hold(runtime: &RuntimeHandle, work: &WorkItemRecord) -
     Ok(())
 }
 
-pub(super) fn execution_qualifications(
+fn execution_qualifications(
     runtime: &RuntimeHandle,
-) -> Result<Vec<(String, u64, String, String)>> {
+    scope: &InputEvidenceScope,
+) -> Result<Vec<(String, u64, Option<u64>)>> {
     runtime.runtime_db().transaction(|tx| {
         let mut statement = tx.prepare(
-            "SELECT record_id, revision, content_digest, qualification
-             FROM input_evidence_current
-             WHERE agent_id='default' AND family='work_execution'
-             ORDER BY identity_incarnation, record_id",
+            "SELECT work_item_id, input_evidence_revision, input_evidence_birth_seq
+             FROM execution_protocol_work_items
+             WHERE agent_id=?1 AND identity_incarnation=?2
+             ORDER BY work_item_id",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
+        let rows = statement.query_map(
+            rusqlite::params![scope.agent_id, scope.identity_incarnation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })
+}
+
+pub(super) fn assert_cold_execution_read_observes_raw_change(
+    runtime: &RuntimeHandle,
+    observed: &QualifiedInputEvidence,
+) -> Result<()> {
+    let PreparedInputEvidence::WorkExecution {
+        work_item_id,
+        record,
+    } = &observed.record
+    else {
+        panic!("expected WorkExecution");
+    };
+    let scope = &observed.locator.scope;
+    let key = &observed.locator.key;
+    let qualifications = execution_qualifications(runtime, scope)?;
+    runtime.runtime_db().transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE execution_protocol_work_items
+                 SET payload_json=json_set(payload_json, '$.source_revision', ?1)
+                 WHERE agent_id=?2 AND identity_incarnation=?3 AND work_item_id=?4",
+                rusqlite::params![
+                    record.source_revision + 1,
+                    scope.agent_id,
+                    scope.identity_incarnation,
+                    work_item_id,
+                ],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    let request = InputEvidenceLoadRequest {
+        query: None,
+        windows: Vec::new(),
+        mandatory_roots: [key.clone()].into_iter().collect(),
+        interrupted_sources: Default::default(),
+        selected_completion_brief_ids: Default::default(),
+        record_limit: 512,
+        byte_limit: 1024 * 1024,
+    };
+    // A cold read observes canonical bytes without advancing the scoped revision
+    // or replacing the already-published resident snapshot.
+    let loaded = runtime
+        .runtime_db()
+        .transaction(|tx| load_input_evidence_snapshot_tx(tx, scope, &request))?;
+    let InputEvidenceBootstrapSnapshot::Current(current) = loaded else {
+        panic!("expected a current input snapshot");
+    };
+    let captured = current.resident.capture()?;
+    let fresh = captured.lookup(key)?.expect("scoped WorkExecution");
+    assert_qualified_canonical(runtime, fresh)?;
+    assert_eq!(fresh.locator.scope, *scope);
+    assert_eq!(fresh.locator.revision, observed.locator.revision);
+    assert_ne!(
+        fresh.locator.content_digest,
+        observed.locator.content_digest
+    );
+    let PreparedInputEvidence::WorkExecution {
+        record: refreshed, ..
+    } = &fresh.record
+    else {
+        panic!("expected refreshed WorkExecution");
+    };
+    assert_eq!(refreshed.source_revision, record.source_revision + 1);
+    assert_eq!(execution_qualifications(runtime, scope)?, qualifications);
+    Ok(())
 }
 
 #[tokio::test]
@@ -265,21 +347,25 @@ async fn timer_cancel_input_unobserved_execution_does_not_create_authority() -> 
     let (work, _) = waiting_work(&runtime, &timer).await?;
     let before_protocol = protocol_counts(&runtime)?;
     assert_eq!(before_protocol.1, 0);
-    let before_qualifications = execution_qualifications(&runtime)?;
+    let scope = InputEvidenceScope {
+        agent_id: "default".into(),
+        identity_incarnation: runtime.inner.identity_incarnation,
+    };
+    let before_qualifications = execution_qualifications(&runtime, &scope)?;
     let before_pending = runtime.agent_state().await?.pending;
 
     runtime.cancel_timer(&timer.id).await?;
 
     assert_eq!(protocol_counts(&runtime)?, before_protocol);
-    let after_qualifications = execution_qualifications(&runtime)?;
+    let after_qualifications = execution_qualifications(&runtime, &scope)?;
     assert_eq!(
         after_qualifications
             .iter()
-            .map(|row| row.0.as_str())
+            .map(|(id, _, birth)| (id, birth))
             .collect::<Vec<_>>(),
         before_qualifications
             .iter()
-            .map(|row| row.0.as_str())
+            .map(|(id, _, birth)| (id, birth))
             .collect::<Vec<_>>()
     );
     // Cancellation may advance the existing source revision, but must not mint
@@ -347,13 +433,14 @@ async fn timer_cancel_input_only_updates_exact_wait_and_repeat_is_idempotent() -
     );
     assert_eq!(protocol_counts(&runtime)?, before_protocol);
     let execution = canonical_execution(&runtime, &work.id)?;
-    let qualifications = execution_qualifications(&runtime)?;
+    let scope = &before.locator.scope;
+    let qualifications = execution_qualifications(&runtime, scope)?;
     let events = runtime.storage().read_recent_events(100)?;
 
     assert_eq!(runtime.cancel_timer(&timer.id).await?, cancelled);
 
     assert_eq!(canonical_execution(&runtime, &work.id)?, execution);
-    assert_eq!(execution_qualifications(&runtime)?, qualifications);
+    assert_eq!(execution_qualifications(&runtime, scope)?, qualifications);
     assert_eq!(runtime.storage().read_recent_events(100)?, events);
     assert_eq!(protocol_counts(&runtime)?, before_protocol);
     let repeated = runtime.inner.mutation_owner.capture()?.unwrap();
@@ -392,14 +479,19 @@ async fn timer_cancel_input_without_work_preserves_empty_authority_and_repeat() 
         } else {
             None
         };
-        let qualifications = execution_qualifications(&runtime)?;
+        let scope = InputEvidenceScope {
+            agent_id: "default".into(),
+            identity_incarnation: runtime.inner.identity_incarnation,
+        };
+        let qualifications = execution_qualifications(&runtime, &scope)?;
+        assert!(qualifications.is_empty());
         let protocol = protocol_counts(&runtime)?;
         let pending = runtime.agent_state().await?.pending;
 
         let cancelled = runtime.cancel_timer(&timer.id).await?;
 
         assert_eq!(protocol_counts(&runtime)?, protocol);
-        assert_eq!(execution_qualifications(&runtime)?, qualifications);
+        assert_eq!(execution_qualifications(&runtime, &scope)?, qualifications);
         assert_eq!(runtime.agent_state().await?.pending, pending);
         let waits = runtime
             .runtime_db()
@@ -422,7 +514,7 @@ async fn timer_cancel_input_without_work_preserves_empty_authority_and_repeat() 
         assert_eq!(runtime.cancel_timer(&timer.id).await?, cancelled);
 
         assert_eq!(protocol_counts(&runtime)?, protocol);
-        assert_eq!(execution_qualifications(&runtime)?, qualifications);
+        assert_eq!(execution_qualifications(&runtime, &scope)?, qualifications);
         assert_eq!(runtime.storage().read_recent_events(100)?, events);
     }
     Ok(())
@@ -430,51 +522,13 @@ async fn timer_cancel_input_without_work_preserves_empty_authority_and_repeat() 
 
 #[tokio::test]
 async fn timer_cancel_input_raw_canonical_change_still_fails_closed() -> Result<()> {
-    use crate::runtime_db::input_evidence_snapshot::{
-        load_input_evidence_snapshot_tx, InputEvidenceLoadRequest, InputEvidenceSnapshotError,
-    };
-
     let (_home, _workspace, runtime, timer) = fixture().await?;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (work, wait) = waiting_work(&runtime, &timer).await?;
     seed_live_waiting_work_execution(&runtime, &work, &wait.id).await;
     let before = observe_execution(&runtime, &work.id).await?;
-    let qualifications = execution_qualifications(&runtime)?;
     let original_token = runtime.inner.mutation_owner.capture()?.unwrap().token;
-    runtime.runtime_db().transaction(|tx| {
-        assert_eq!(
-            tx.execute(
-                "UPDATE execution_protocol_work_items
-                 SET payload_json=json_set(payload_json, '$.source_revision', ?1)
-                 WHERE agent_id='default' AND work_item_id=?2",
-                rusqlite::params![work.revision + 1, work.id],
-            )?,
-            1
-        );
-        Ok(())
-    })?;
-
-    let request = InputEvidenceLoadRequest {
-        query: None,
-        windows: Vec::new(),
-        mandatory_roots: [Key::new(Family::WorkExecution, &work.id)]
-            .into_iter()
-            .collect(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit: 512,
-        byte_limit: 1024 * 1024,
-    };
-    // Under #4707, fresh SQL loads observe canonical WorkExecution without
-    // mutating qualification rows or replacing the already-published resident snapshot.
-    let loaded = runtime
-        .runtime_db()
-        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &before.locator.scope, &request))?;
-    assert!(matches!(
-        loaded,
-        crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(_)
-    ));
-    assert_eq!(execution_qualifications(&runtime)?, qualifications);
+    assert_cold_execution_read_observes_raw_change(&runtime, &before)?;
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(published.token, original_token);
     assert_eq!(
@@ -483,7 +537,7 @@ async fn timer_cancel_input_raw_canonical_change_still_fails_closed() -> Result<
             .as_ref()
             .unwrap()
             .capture()?
-            .lookup(&Key::new(Family::WorkExecution, &work.id))?
+            .lookup(&before.locator.key)?
             .unwrap()
             .as_ref(),
         before.as_ref()
@@ -605,9 +659,10 @@ async fn timer_cancel_input_observed_legacy_work_execution_remains_qualified() -
     })?;
     assert_eq!(mode, "legacy_adopted");
     let before = observe_execution(&runtime, &work.id).await?;
-    assert!(execution_qualifications(&runtime)?
-        .iter()
-        .any(|row| row.0 == work.id && row.3 == "legacy_prepared"));
+    assert_eq!(
+        before.locator.scope.identity_incarnation,
+        runtime.inner.identity_incarnation
+    );
     let original = runtime.inner.mutation_owner.capture()?.unwrap();
     let before_protocol = protocol_counts(&runtime)?;
     let before_pending = runtime.agent_state().await?.pending;
@@ -626,11 +681,9 @@ async fn timer_cancel_input_observed_legacy_work_execution_remains_qualified() -
         .begin_interactive_turn_with_provenance(Some(&message), None, None, None)
         .await?;
     assert_qualified_canonical(&runtime, after)?;
+    assert_eq!(after.locator.scope, before.locator.scope);
     assert_eq!(after.locator.revision, before.locator.revision + 1);
     assert_ne!(after.locator.content_digest, before.locator.content_digest);
-    assert!(execution_qualifications(&runtime)?
-        .iter()
-        .any(|row| row.0 == work.id && row.3 == "committed_writer"));
     assert_eq!(
         original
             .input_evidence

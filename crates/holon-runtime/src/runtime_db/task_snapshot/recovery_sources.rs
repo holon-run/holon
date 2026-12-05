@@ -244,11 +244,12 @@ pub(super) fn observe_tx(
         // Only a fixed/original ACK header can name a source in this incarnation.
         const SOURCE: &str = "FROM messages m JOIN task_message_order_headers h
           ON h.agent_id=m.agent_id AND h.evidence_id=m.evidence_id AND h.message_id=m.message_id
-          WHERE m.agent_id=?1 AND h.identity_incarnation=?2 AND m.message_id=?3
-          AND NOT EXISTS(SELECT 1 FROM input_evidence_current a
-            WHERE a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family='message'
-              AND a.record_id=m.evidence_id
-              AND a.availability!='present')";
+          WHERE m.agent_id=?1 AND m.identity_incarnation=?2 AND m.message_id=?3
+            AND h.identity_incarnation=m.identity_incarnation
+            AND h.revision=m.input_evidence_revision
+            AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
+              WHERE p.agent_id=m.agent_id AND p.identity_incarnation=m.identity_incarnation
+                AND p.family='message' AND p.record_id=m.evidence_id)";
         let bytes: Option<usize> = tx.query_row(
             &format!("SELECT length(CAST(m.payload_json AS BLOB))+length(CAST(h.content_digest AS BLOB)) {SOURCE}"),
             params![scope.agent_id,scope.identity_incarnation,source_id],

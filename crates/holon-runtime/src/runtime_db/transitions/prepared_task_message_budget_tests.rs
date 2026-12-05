@@ -91,31 +91,61 @@ fn task_message_actual_assignment_length_is_reserved_before_projection_read() ->
         f.db.transitions_in_scope(&f.scope)
             .commit_prepared_transition(&admitted)?,
     );
-    let large_turn = "x".repeat(256 * 1024);
-    f.db.connection()?.execute(
-        "INSERT INTO conversation_input_assignments(message_id,agent_id,turn_id,revision,assigned_at) VALUES(?1,?2,?3,1,?4)",
-        params![source.id, f.scope.agent_id, large_turn, crate::runtime_db::repositories::timestamp(f.at)],
-    )?;
+    // The assignment is separate from the canonical Message author's envelope.
+    assert!(source.turn_id.is_none());
+    let large_turn = "界".repeat(96 * 1024);
+    assert_eq!(
+        f.db.connection()?.execute(
+            "INSERT INTO conversation_input_assignments(message_id,agent_id,turn_id,revision,assigned_at)
+             SELECT evidence_id,agent_id,?4,1,?5 FROM messages
+             WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3",
+            params![
+                f.scope.agent_id,
+                f.scope.identity_incarnation,
+                source.id,
+                large_turn,
+                crate::runtime_db::repositories::timestamp(f.at),
+            ],
+        )?,
+        1
+    );
     let mut next = command(&f, "task:assignment-material", TaskStatus::Running);
     next.message_evidence.push(source);
     let original = freeze(&f, "task:assignment-material", next)?;
     let mut request = load_request();
     request.byte_limit = 1024 * 1024;
-    let error = execute(&f, &original, &request, &ledger).unwrap_err();
+    let InputMutationExecution::Committed { value, .. } =
+        execute(&f, &original, &request, &ledger)?
+    else {
+        panic!("initial Task must commit");
+    };
+    // The Task lookup cap is not a writer cap. Its original Message preflight
+    // must retain a guard for all eight copies of the actual assignment bytes.
+    let assignment_bytes = u64::try_from(large_turn.len())?;
     assert!(
-        !matches!(
-            error.downcast_ref::<tasks::TaskSnapshotError>(),
-            Some(tasks::TaskSnapshotError::ResourceExhausted(
-                "original writer material"
-            ))
-        ),
-        "{error:#}"
+        value
+            .effects
+            .task_material_budget_views
+            .iter()
+            .any(|guard| guard
+                .validate_owned_material_binding(&f.scope, &ledger, 8 * assignment_bytes)
+                .is_ok()),
+        "original Task did not reserve the canonical assignment's byte length"
     );
-    assert!(f.db.tasks().latest("task:assignment-material")?.is_none());
-    assert_eq!(f.receipt_count()?, 1);
+    assert!(value.effects.task_delta.is_some());
+    assert!(f.db.tasks().latest("task:assignment-material")?.is_some());
+    assert_eq!(f.receipt_count()?, 2);
+    drop(value);
     assert_eq!(ledger.report()?.observed_bytes, 0);
-    assert_eq!(f.db.connection()?.query_row(
-        "SELECT length(CAST(turn_id AS BLOB)) FROM conversation_input_assignments WHERE message_id='message:prepared-input'",[],|r|r.get::<_,usize>(0))?,large_turn.len());
+    assert_eq!(
+        f.db.connection()?.query_row(
+            "SELECT length(CAST(turn_id AS BLOB)) FROM conversation_input_assignments
+             WHERE agent_id=?1 AND message_id=?2",
+            params![f.scope.agent_id, original_message_id()],
+            |r| r.get::<_, u64>(0),
+        )?,
+        assignment_bytes
+    );
     Ok(())
 }
 

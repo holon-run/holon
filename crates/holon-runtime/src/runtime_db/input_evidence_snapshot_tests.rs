@@ -28,9 +28,6 @@ mod turn_transcript_tests;
 #[path = "input_evidence_v113_work_execution_tests.rs"]
 mod v113_work_execution_tests;
 
-#[path = "input_evidence_refreeze_repair_tests.rs"]
-mod refreeze_repair_tests;
-
 #[path = "input_evidence_turn_terminalization_tests.rs"]
 mod turn_terminalization_tests;
 
@@ -51,66 +48,419 @@ fn scope() -> InputEvidenceScope {
 }
 
 #[test]
-fn recent_transcript_upgrade_preserves_qualification_and_bounds_window_work() -> Result<()> {
+fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() -> Result<()> {
+    use crate::{
+        domain::execution_protocol::{ConversationOutcome, ExecutionOutcome},
+        runtime::{
+            input_evidence_budget::InputEvidenceBudgetLedger,
+            resident_input_evidence::{InputQueryRead, InputQuerySelection},
+        },
+        runtime_db::{
+            repositories::upsert_queue_entry_tx,
+            transitions::{QueueMutation, QueueOperation, QueueTransitionCommand},
+        },
+        types::{
+            QueueEntryRecord, QueueEntryStatus, TurnTerminalKind, TurnTerminalSummary,
+            TurnTriggerSummary,
+        },
+    };
+
+    fn write_tool(
+        db: &RuntimeDb,
+        ledger: &InputEvidenceBudgetLedger,
+        record: &ToolExecutionRecord,
+    ) -> Result<()> {
+        db.transaction(|tx| {
+            let proof = native_birth::NativeInputWriteProof::prepare_tx(
+                tx,
+                &scope(),
+                ledger,
+                native_birth::original_material_limits(ledger)?,
+                None,
+                |visit| visit(Family::ToolExecution, &record.id),
+            )?
+            .context("missing native birth proof")?;
+            insert_tool_evidence_tx(tx, record)?;
+            let mut delta = register_committed_input_evidence_tx(
+                tx,
+                &scope(),
+                &[CanonicalInputEvidence::ToolExecution(record.clone())],
+            )?;
+            proof.finish_delta_tx(tx, &mut delta, ledger, None)
+        })
+    }
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("runtime.sqlite");
+    let lock = directory.path().join("runtime.lock");
+    let (historical_message, historical_turn, historical_attempt, historical_outcome) = {
+        let mut connection = Connection::open(&path)?;
+        // Write the original records before the migrations that freeze legacy
+        // membership. Do not populate either ownership projection by hand.
+        seed_schema_through(&mut connection, 89)?;
+        let historical = {
+            let tx = connection.transaction()?;
+            upsert_agent_identity_tx(&tx, &identity())?;
+            upsert_agent_state_tx(&tx, &AgentState::new("agent-a"))?;
+            let mut source = message("historical-inbox");
+            let mut turn = TurnRecord::new("agent-a", "historical-turn", 1);
+            source.created_at = time() - chrono::Duration::seconds(1);
+            source.turn_id = Some(turn.turn_id.clone());
+            let (source, _) = append_message_tx(&tx, &source)?;
+            turn.created_at = source.created_at;
+            turn.input_message_ids.push(source.id.clone());
+            turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+            turn.terminal = Some(TurnTerminalSummary {
+                kind: TurnTerminalKind::Interrupted,
+                reason: Some("historical interruption".into()),
+                no_brief_reason: None,
+                completed_at: source.created_at,
+                duration_ms: 0,
+            });
+            upsert_turn_record_tx(&tx, &turn)?;
+            upsert_queue_entry_tx(
+                &tx,
+                &QueueEntryRecord {
+                    message_id: source.id.clone(),
+                    agent_id: source.agent_id.clone(),
+                    priority: source.priority.clone(),
+                    status: QueueEntryStatus::Interrupted,
+                    created_at: source.created_at,
+                    updated_at: source.created_at,
+                },
+            )?;
+            let mut attempt =
+                legacy_interrupted_attempt(&source, "historical-attempt", &turn.turn_id);
+            let outcome = ExecutionOutcomeRecord {
+                outcome_id: "historical-outcome".into(),
+                attempt_id: attempt.attempt_id.clone(),
+                outcome: ExecutionOutcome::Conversation(ConversationOutcome::Interrupted {
+                    reason: "historical interruption".into(),
+                }),
+                created_at: source.created_at.to_rfc3339(),
+            };
+            attempt.terminal_outcome_id = Some(outcome.outcome_id.clone());
+            attempt.terminal_at = Some(outcome.created_at.clone());
+            store_attempt(&tx, &attempt)?;
+            tx.execute(
+                "INSERT INTO execution_protocol_outcomes(agent_id,outcome_id,attempt_id,payload_json)
+                 VALUES(?1,?2,?3,?4)",
+                params![
+                    attempt.agent_id,
+                    outcome.outcome_id,
+                    outcome.attempt_id,
+                    serde_json::to_string(&outcome)?,
+                ],
+            )?;
+            tx.commit()?;
+            (source, turn, attempt, outcome)
+        };
+        for migration in MIGRATIONS
+            .iter()
+            .filter(|m| (90..=129).contains(&m.version))
+        {
+            apply_migration(&mut connection, migration)?;
+        }
+        for (family, id) in [
+            ("message", &historical.0.id),
+            ("turn", &historical.1.turn_id),
+            ("attempt", &historical.2.attempt_id),
+            ("outcome", &historical.3.outcome_id),
+        ] {
+            assert!(
+                connection.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM input_evidence_seed_membership m
+                        JOIN agent_episode_continuity b ON b.seed_id=m.seed_id
+                        WHERE b.agent_id='agent-a' AND b.identity_incarnation=1
+                          AND m.capture_phase='upgrade' AND m.family=?1 AND m.record_id=?2
+                    )",
+                    params![family, id],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "missing v129 fixed member {family}:{id}"
+            );
+        }
+        historical
+    };
+    let db = RuntimeDb::open_and_migrate(&path, &lock)?;
+    // Drop only on this disposable, fully migrated fixture.
+    db.transaction(|tx| {
+        tx.execute_batch(
+            "DROP VIEW input_evidence_seed_membership;
+             DROP TABLE input_evidence_current;
+             DROP TABLE input_evidence_seed_recovery_current;
+             DROP TABLE input_evidence_eligibility;
+             DROP TABLE input_evidence_captures;
+             DROP TABLE input_evidence_execution_seed_source_recovery;
+             DROP TABLE input_evidence_execution_current_sources;
+             DROP TABLE input_evidence_execution_seed_sources;
+             DROP TABLE input_evidence_execution_current_work;
+             DROP TABLE input_evidence_execution_seed_work;
+             DROP TABLE input_evidence_seed_attempt_turns;
+             DROP TABLE input_query_birth_members;
+             DROP TABLE input_query_birth_cursors;",
+        )?;
+        Ok(())
+    })?;
+    let operator = message("canonical-inbox");
+    let mut turn = TurnRecord::new("agent-a", "canonical-turn", 2);
+    turn.created_at = time();
+    let mut tool = tool();
+    tool.output = serde_json::json!({});
+    let mut transcript = TranscriptEntry::new(
+        "agent-a",
+        TranscriptEntryKind::IncomingMessage,
+        None,
+        None,
+        serde_json::json!({"body":"transcript"}),
+    );
+    transcript.created_at = time();
+    let mut brief = BriefRecord::new("agent-a", crate::types::BriefKind::Ack, "ack", None, None);
+    brief.turn_id = Some(turn.turn_id.clone());
+    db.transitions_in_scope(&scope())
+        .commit_queue(&QueueTransitionCommand {
+            agent_id: scope().agent_id,
+            operation: QueueOperation::Admit,
+            mutation: QueueMutation::Upsert(QueueEntryRecord {
+                message_id: operator.id.clone(),
+                agent_id: operator.agent_id.clone(),
+                priority: operator.priority.clone(),
+                status: QueueEntryStatus::Queued,
+                created_at: operator.created_at,
+                updated_at: operator.created_at,
+            }),
+            scheduler_claim_work_item: None,
+            agent_state: None,
+            message_evidence: vec![operator.clone()],
+            transcript_entries: vec![transcript.clone()],
+            turn_record: Some(turn.clone()),
+            audit_events: vec![crate::types::brief_created_event_for(&brief)?],
+            notify_scheduler: false,
+            fault: None,
+            brief_evidence: vec![brief.clone()],
+        })?;
+    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
+    write_tool(&db, &ledger, &tool)?;
+    let cases = [
+        (
+            InputWindowSelector::TrustedOperator,
+            Key::new(Family::Message, &operator.id),
+        ),
+        (
+            InputWindowSelector::GlobalTurns,
+            Key::new(Family::Turn, &turn.turn_id),
+        ),
+        (
+            InputWindowSelector::RecentTools,
+            Key::new(Family::ToolExecution, &tool.id),
+        ),
+        (
+            InputWindowSelector::RecentBriefs,
+            Key::new(Family::Brief, &brief.id),
+        ),
+        (
+            InputWindowSelector::RecentTranscript,
+            Key::new(Family::Transcript, &transcript.id),
+        ),
+    ];
+    drop(db);
+    let reopened = RuntimeDb::open_and_migrate(path, lock)?;
+    let recovery = reopened.recover_interrupted_runtime_state_at_startup()?;
+    assert_eq!(recovery.daemon_restart_turns, 1);
+    let historical_key = Key::new(Family::Message, &historical_message.id);
+    let history = current(reopened.transaction(|tx| {
+        load_input_evidence_snapshot_tx(
+            tx,
+            &scope(),
+            &request(InputWindowSelector::TrustedOperator, 2),
+        )
+    })?)
+    .resident
+    .capture()?;
+    let historical_record = history
+        .lookup(&historical_key)?
+        .context("missing historical operator input after DROP and reopen")?;
+    let PreparedInputEvidence::Message(source) = &historical_record.record else {
+        panic!("historical operator input has the wrong family");
+    };
+    assert_eq!(source.body, historical_message.body);
+
+    let mut recovery_policy = request(InputWindowSelector::TrustedOperator, 0);
+    recovery_policy.windows.clear();
+    recovery_policy.mandatory_roots.insert(historical_key);
+    recovery_policy
+        .interrupted_sources
+        .insert(historical_message.id.clone());
+    let historical_recovery = current(
+        reopened
+            .transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &recovery_policy))?,
+    )
+    .resident
+    .capture_for_request(&recovery_policy)?;
+    assert_eq!(
+        historical_recovery.execution_predecessor_candidates(source, &historical_turn.turn_id)?,
+        vec![&historical_attempt],
+    );
+    assert_eq!(
+        historical_recovery
+            .lookup(&Key::new(Family::Outcome, &historical_outcome.outcome_id))?
+            .context("missing historical interruption outcome after DROP and reopen")?
+            .record,
+        PreparedInputEvidence::Outcome(historical_outcome),
+    );
+    for (selector, key) in cases {
+        let policy = request(selector, 1);
+        let snapshot = current(
+            reopened.transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))?,
+        );
+        let resident = snapshot.resident.capture()?;
+        assert!(resident.lookup(&key)?.is_some(), "{key:?}");
+        reopened.transaction(|tx| {
+            let successor = InputEvidenceScope {
+                identity_incarnation: 2,
+                ..scope()
+            };
+            assert!(canonical_input::revision_on(tx, &successor, &key)?.is_none());
+            Ok(())
+        })?;
+    }
+
+    let now = time() + chrono::Duration::days(60);
+    let deletion = crate::runtime_db::turn_content_deletion::delete_turn_content(
+        &reopened,
+        "agent-a",
+        &turn.turn_id,
+        None,
+        now,
+    )?
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert!(deletion.removed_evidence >= 1);
+    reopened.transaction(|tx| {
+        let brief = Key::new(Family::Brief, &brief.id);
+        assert!(canonical_input::revision_on(tx, &scope(), &brief)?.is_none());
+        assert!(canonical_input::prune_revision_on(tx, &scope(), &brief)?.is_some());
+        Ok(())
+    })?;
+
+    let keep = ToolExecutionRecord {
+        id: "tool-retention-floor".into(),
+        created_at: now,
+        ..tool.clone()
+    };
+    reopened.transaction(|tx| {
+        insert_tool_evidence_tx(tx, &keep)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope(),
+            &[CanonicalInputEvidence::ToolExecution(keep.clone())],
+        )?;
+        Ok(())
+    })?;
+    let policy = crate::runtime_db::retention::RuntimeDbRetentionPolicy {
+        enabled: true,
+        tool_executions_days: 1,
+        tool_executions_min_rows: 1,
+        transcript_entries_days: 1,
+        transcript_entries_min_rows: 1,
+        ..Default::default()
+    };
+    let scopes = reopened.retention_input_scopes(policy.clone(), now)?;
+    let committed = reopened.commit_retention_pass_in_scopes(policy, now, &scopes)?;
+    let key = Key::new(Family::ToolExecution, &tool.id);
+    assert!(committed.input_deltas.iter().any(|(owner, delta)| {
+        owner == &scope() && delta.removals.iter().any(|removal| removal.key == key)
+    }));
+    reopened.transaction(|tx| {
+        assert!(canonical_input::revision_on(tx, &scope(), &key)?.is_none());
+        assert_eq!(
+            canonical_input::prune_revision_on(tx, &scope(), &key)?,
+            Some(2)
+        );
+        Ok(())
+    })?;
+    assert!(reopened
+        .transaction(|tx| {
+            insert_tool_evidence_tx(tx, &tool)?;
+            register_committed_input_evidence_tx(
+                tx,
+                &scope(),
+                &[CanonicalInputEvidence::ToolExecution(tool.clone())],
+            )
+        })
+        .is_err());
+    let cold_read = || {
+        let mut policy = request(InputWindowSelector::RecentTools, 1);
+        policy.query = Some(InputQueryRead {
+            selection: InputQuerySelection {
+                birth_after: Some(0),
+                ..Default::default()
+            },
+            ledger: ledger.clone(),
+        });
+        reopened.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))
+    };
+    let after_prune = current(cold_read()?);
+    let coverage = after_prune.resident.query_coverage()?;
+    assert_eq!(coverage.birth_cursor, 1);
+    assert!(coverage.born.is_empty());
+    let mut incomplete = coverage.clone();
+    incomplete.birth_cursor += 1;
+    assert!(incomplete.validate().is_err(), "a live advance cannot skip");
+    drop(after_prune);
+
+    let successor = ToolExecutionRecord {
+        id: "tool-after-prune".into(),
+        created_at: now,
+        ..tool
+    };
+    write_tool(&reopened, &ledger, &successor)?;
+    let after_write = current(cold_read()?);
+    let coverage = after_write.resident.query_coverage()?;
+    assert_eq!(coverage.birth_cursor, 2);
+    assert_eq!(
+        coverage.born,
+        [(2, Key::new(Family::ToolExecution, &successor.id))].into()
+    );
+    Ok(())
+}
+
+#[test]
+fn recent_transcript_canonical_window_excludes_other_generations_and_bounds_work() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut connection = Connection::open_in_memory()?;
     ensure_migration_table(&connection)?;
-    let migration = MIGRATIONS
-        .iter()
-        .find(|migration| migration.name == "index_recent_transcript_window")
-        .context("missing recent transcript index migration")?;
-    for predecessor in MIGRATIONS
-        .iter()
-        .take_while(|m| m.version < migration.version)
-    {
-        apply_migration(&mut connection, predecessor)?;
+    for migration in MIGRATIONS {
+        apply_migration(&mut connection, migration)?;
     }
     let tx = connection.transaction()?;
     tx.execute_batch(
-        "INSERT INTO episode_continuity_seeds(
-           seed_id,agent_id,policy_version,boundary_id,identity_incarnation,
-           source_kind,roots_json,candidate_payloads_json,import_required,captured_at
-         ) VALUES
-           ('seed-a','agent-a',1,'fixture',1,'upgrade_identity','{}','[]',0,'2026-10-01'),
-           ('seed-b','agent-b',1,'fixture',1,'upgrade_identity','{}','[]',0,'2026-10-01');
-         WITH RECURSIVE history(seq) AS (
+        "WITH RECURSIVE history(seq) AS (
            VALUES(1) UNION ALL SELECT seq+1 FROM history WHERE seq<50000
          )
          INSERT INTO transcript_entries(evidence_id,agent_id,transcript_seq,created_at,kind,payload_json)
-         SELECT printf('old-%05d',seq),'agent-a',seq,'2026-10-01','text','{}' FROM history;
-         INSERT INTO transcript_entries(evidence_id,agent_id,transcript_seq,created_at,kind,payload_json)
-         VALUES
-           ('legacy-a','agent-a',NULL,'2026-10-12','text','{}'),
-           ('legacy-b','agent-a',NULL,'2026-10-12','text','{}'),
-           ('legacy-z','agent-a',NULL,'2026-10-11','text','{}'),
-           ('current-head','agent-a',60000,'2026-10-13','text','{}'),
-           ('tombstone','agent-a',NULL,'2026-10-13','text','{}'),
-           ('other-incarnation','agent-a',NULL,'2026-10-13','text','{}'),
-           ('wrong-seed','agent-a',NULL,'2026-10-13','text','{}'),
-           ('foreign-agent','agent-b',NULL,'2026-10-13','text','{}');
-         INSERT INTO input_evidence_eligibility(
-           seed_id,capture_phase,family,record_id,fingerprint_json,mandatory
+         SELECT printf('unqualified-%05d',seq),'agent-a',60000+seq,'2026-10-14','text','{}' FROM history;
+         WITH RECURSIVE history(seq) AS (
+           VALUES(1) UNION ALL SELECT seq+1 FROM history WHERE seq<50000
          )
-         SELECT 'seed-a','upgrade','transcript',evidence_id,'{}',0
-           FROM transcript_entries WHERE transcript_seq<=50000
-              OR evidence_id IN ('legacy-a','legacy-z','tombstone');
-         INSERT INTO input_evidence_eligibility(seed_id,capture_phase,family,record_id,fingerprint_json,mandatory) VALUES
-           ('seed-b','upgrade','transcript','wrong-seed','{}',0);
-         INSERT INTO input_evidence_seed_recovery_current(
-           seed_id,family,record_id,revision,fingerprint_json,origin_kind
-         ) VALUES
-           ('seed-a','transcript','legacy-b',1,'{}','fixed_member'),
-           ('seed-a','transcript','legacy-z',1,'{}','fixed_member'),
-           ('seed-a','transcript','tombstone',1,'{}','fixed_member');
-         INSERT INTO input_evidence_current(
-           agent_id,identity_incarnation,family,record_id,revision,
-           fingerprint_json,availability,qualification
-         ) VALUES
-           ('agent-a',1,'transcript','current-head',1,'{}','present','committed_writer'),
-           ('agent-a',1,'transcript','tombstone',1,'{}','pruned','committed_writer'),
-           ('agent-a',2,'transcript','other-incarnation',1,'{}','present','committed_writer'),
-           ('agent-b',1,'transcript','foreign-agent',1,'{}','present','committed_writer');",
+         INSERT INTO transcript_entries(evidence_id,agent_id,transcript_seq,created_at,kind,payload_json,
+                                        identity_incarnation,input_evidence_revision)
+         SELECT printf('old-%05d',seq),'agent-a',seq,'2026-10-01','text','{}',1,1 FROM history;
+         INSERT INTO transcript_entries(evidence_id,agent_id,transcript_seq,created_at,kind,payload_json,
+                                        identity_incarnation,input_evidence_revision)
+         VALUES
+           ('legacy-a','agent-a',NULL,'2026-10-12','text','{}',1,1),
+           ('legacy-b','agent-a',NULL,'2026-10-12','text','{}',1,1),
+           ('legacy-z','agent-a',NULL,'2026-10-11','text','{}',1,1),
+           ('current-head','agent-a',60000,'2026-10-13','text','{}',1,1),
+           ('tombstone','agent-a',NULL,'2026-10-13','text','{}',1,1),
+           ('other-incarnation','agent-a',NULL,'2026-10-13','text','{}',2,1),
+           ('unqualified-head','agent-a',NULL,'2026-10-13','text','{}',NULL,NULL),
+           ('foreign-agent','agent-b',NULL,'2026-10-13','text','{}',1,1);
+         INSERT INTO input_evidence_prune_tombstones
+           (agent_id,identity_incarnation,family,record_id,prune_revision)
+         VALUES ('agent-a',1,'transcript','tombstone',2);",
     )?;
     tx.commit()?;
 
@@ -137,15 +487,8 @@ fn recent_transcript_upgrade_preserves_qualification_and_bounds_window_work() ->
         "old-50000",
         "old-49999",
     ];
-    assert_eq!(select(&mut connection, Some("seed-a"))?, expected);
-    apply_migration(&mut connection, migration)?;
-    assert_eq!(
-        crate::runtime_db::migrations::current_schema_version(&connection)?,
-        migration.version
-    );
-
-    // Count VM work instead of wall time. A large legacy tail must not be
-    // sorted or materialized just to choose six qualified records.
+    // Neither a large unqualified head nor a large qualified tail should be
+    // scanned or sorted to choose six records.
     let ticks = Arc::new(AtomicUsize::new(0));
     connection.progress_handler(
         1_000,
@@ -166,7 +509,7 @@ fn recent_transcript_upgrade_preserves_qualification_and_bounds_window_work() ->
         "recent window used at least {} VM steps",
         ticks * 1_000
     );
-    assert_eq!(select(&mut connection, None)?, ["current-head"]);
+    assert_eq!(select(&mut connection, None)?, expected);
     Ok(())
 }
 
@@ -466,7 +809,7 @@ fn current(snapshot: InputEvidenceBootstrapSnapshot) -> InputEvidenceCurrentSnap
 }
 
 #[test]
-fn alias_statement_reuse_preserves_scope_keys_and_transaction_visibility() -> Result<()> {
+fn canonical_revision_is_scoped_and_published_with_prune() -> Result<()> {
     let (_home, db) = fresh()?;
     let left = Key::new(Family::Message, "left");
     let right = Key::new(Family::Message, "right");
@@ -475,8 +818,7 @@ fn alias_statement_reuse_preserves_scope_keys_and_transaction_visibility() -> Re
         ..scope()
     };
     db.transaction(|tx| {
-        assert!(alias_on(tx, &scope(), &left)?.is_none());
-        assert!(alias_on(tx, &scope(), &right)?.is_none());
+        assert_eq!(canonical_input::revision_on(tx, &scope(), &left)?, None);
         let left_message = append_message_tx(tx, &message("left"))?.0;
         let right_message = append_message_tx(tx, &message("right"))?.0;
         register_committed_input_evidence_tx(
@@ -487,38 +829,23 @@ fn alias_statement_reuse_preserves_scope_keys_and_transaction_visibility() -> Re
                 CanonicalInputEvidence::Message(right_message),
             ],
         )?;
-        let before = alias_on(tx, &scope(), &left)?.context("left alias")?;
-        let other = alias_on(tx, &scope(), &right)?.context("right alias")?;
-        assert_ne!(before.digest, other.digest);
-        assert!(alias_on(tx, &foreign, &left)?.is_none());
-        assert!(alias_on(tx, &scope(), &Key::new(Family::Turn, "left"))?.is_none());
-        assert!(alias_on(tx, &scope(), &Key::new(Family::Message, "missing"))?.is_none());
-        assert_eq!(
-            tx.execute("DELETE FROM messages WHERE evidence_id=?1", [&left.id])?,
-            1
-        );
-        register_pruned_input_evidence_tx(tx, &scope(), std::slice::from_ref(&left))?;
-        let after = alias_on(tx, &scope(), &left)?.context("pruned left alias")?;
-        assert!(!after.present);
-        assert_eq!(after.revision, before.revision + 1);
-        let unchanged = alias_on(tx, &scope(), &right)?.context("unchanged right alias")?;
-        assert!(unchanged.present);
-        assert_eq!(unchanged.revision, other.revision);
-        assert_eq!(unchanged.digest, other.digest);
+        assert_eq!(canonical_input::revision_on(tx, &scope(), &left)?, Some(1));
+        assert_eq!(canonical_input::revision_on(tx, &scope(), &right)?, Some(1));
+        assert_eq!(canonical_input::revision_on(tx, &foreign, &left)?, None);
+        prune_input_evidence_for_test_tx(tx, &scope(), std::slice::from_ref(&left))?;
         Ok(())
     })?;
     db.transaction(|tx| {
-        assert!(
-            !alias_on(tx, &scope(), &left)?
-                .context("committed prune")?
-                .present
+        assert_eq!(canonical_input::revision_on(tx, &scope(), &left)?, None);
+        assert_eq!(
+            canonical_input::prune_revision_on(tx, &scope(), &left)?,
+            Some(2)
         );
-        assert!(
-            alias_on(tx, &scope(), &right)?
-                .context("committed right")?
-                .present
+        assert_eq!(
+            canonical_input::prune_revision_on(tx, &foreign, &left)?,
+            None
         );
-        assert!(alias_on(tx, &foreign, &right)?.is_none());
+        assert_eq!(canonical_input::revision_on(tx, &scope(), &right)?, Some(1));
         Ok(())
     })
 }
@@ -800,7 +1127,7 @@ fn fresh_namespace_does_not_inherit_same_named_history_but_original_writer_quali
     Ok(())
 }
 #[test]
-fn unchanged_writer_ack_promotes_legacy_preparation_without_new_content_revision() -> Result<()> {
+fn legacy_message_remains_owned_and_versioned_across_writer_ack() -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         append_message_tx(tx, &message("legacy-writer"))?;
         Ok(())
@@ -820,13 +1147,8 @@ fn unchanged_writer_ack_promotes_legacy_preparation_without_new_content_revision
         .context("legacy Message was not prepared")?
         .locator
         .clone();
-    let qualification = || -> Result<String> {
-        Ok(db.connection()?.query_row(
-            "SELECT qualification FROM input_evidence_current WHERE family='message' AND record_id='legacy-writer'",
-            [], |row| row.get(0),
-        )?)
-    };
-    assert_eq!(qualification()?, "legacy_prepared");
+    let revision = || db.transaction(|tx| canonical_input::revision_on(tx, &scope(), &key));
+    assert_eq!(revision()?, Some(original.revision));
     let rolled_back: Result<()> = db.transaction(|tx| {
         let actual = append_message_tx(tx, &message("legacy-writer"))?.0;
         register_committed_input_evidence_tx(
@@ -837,7 +1159,7 @@ fn unchanged_writer_ack_promotes_legacy_preparation_without_new_content_revision
         anyhow::bail!("rollback writer proof")
     });
     assert!(rolled_back.is_err());
-    assert_eq!(qualification()?, "legacy_prepared");
+    assert_eq!(revision()?, Some(original.revision));
     let delta = db.transaction(|tx| {
         let actual = append_message_tx(tx, &message("legacy-writer"))?.0;
         let mut wrong = actual.clone();
@@ -856,10 +1178,13 @@ fn unchanged_writer_ack_promotes_legacy_preparation_without_new_content_revision
             &[CanonicalInputEvidence::Message(actual)],
         )
     })?;
-    assert_eq!(delta.records[0].locator, original);
-    assert_eq!(qualification()?, "committed_writer");
+    let updated = &delta.records[0].locator;
+    assert_eq!(updated.key, original.key);
+    assert_eq!(updated.scope, original.scope);
+    assert_eq!(updated.content_digest, original.content_digest);
+    assert_eq!(revision()?, Some(updated.revision));
     db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted))?;
-    assert_eq!(qualification()?, "committed_writer");
+    assert_eq!(revision()?, Some(updated.revision));
     Ok(())
 }
 
@@ -970,8 +1295,7 @@ fn prune_keeps_old_snapshot_bytes_and_refuses_missing_mandatory_capture() -> Res
         .resident
         .capture()?;
     let removal = db.transaction(|tx| {
-        tx.execute("DELETE FROM messages WHERE evidence_id=?1", [&input.id])?;
-        register_pruned_input_evidence_tx(tx, &scope(), &[Key::new(Family::Message, &input.id)])
+        prune_input_evidence_for_test_tx(tx, &scope(), &[Key::new(Family::Message, &input.id)])
     })?;
     assert_eq!(removal.removals.len(), 1);
     assert!(db
@@ -990,7 +1314,11 @@ fn prune_keeps_old_snapshot_bytes_and_refuses_missing_mandatory_capture() -> Res
                 &scope(),
                 &[CanonicalInputEvidence::Message(actual)],
             )?;
-            register_pruned_input_evidence_tx(tx, &scope(), &[Key::new(Family::Message, "present")])
+            prune_input_evidence_for_test_tx(
+                tx,
+                &scope(),
+                &[Key::new(Family::Message, "never-owned")],
+            )
         })
         .is_err());
     Ok(())
@@ -1118,19 +1446,20 @@ fn selected_turn_and_message_closure_materialize_frozen_full_transcript() -> Res
     assert_eq!(read.resident.capture()?.records, captured.records);
     let old = captured;
     let delta = db.transaction(|tx| {
-        tx.execute(
-            "DELETE FROM transcript_entries WHERE evidence_id='trace-1'",
-            [],
-        )?;
-        register_pruned_input_evidence_tx(tx, &scope(), &[Key::new(Family::Transcript, "trace-1")])
+        prune_input_evidence_for_test_tx(tx, &scope(), &[Key::new(Family::Transcript, "trace-1")])
     })?;
     assert!(prepared
         .resident
         .with_committed(&delta, policy.mandatory_roots.clone())?
         .is_none());
-    assert!(db
-        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))
-        .is_err());
+    let cold_after_prune =
+        current(db.transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))?);
+    assert!(!cold_after_prune
+        .resident
+        .capture()?
+        .records
+        .iter()
+        .any(|x| x.locator.key.id == "trace-1"));
     assert!(old.records.iter().any(|x| x.locator.key.id == "trace-1"));
     Ok(())
 }
@@ -1397,12 +1726,11 @@ fn qualified_related_projection_refresh_uses_original_transaction() -> Result<()
             &[CanonicalInputEvidence::Transcript(actual)],
         )
     })?;
-    // The new child expands the Turn's closure. Its unchanged canonical body
-    // keeps the same qualification version despite a display revision bump.
-    assert!(delta
+    // The new child expands the closure without publishing another Turn revision.
+    assert!(!delta
         .records
         .iter()
-        .any(|r| r.locator.key.family == Family::Turn && r.locator.revision == 1));
+        .any(|r| r.locator.key.family == Family::Turn));
     let after = before
         .resident
         .with_committed(&delta, BTreeSet::new())?
@@ -1520,8 +1848,8 @@ fn trigger_only_turn_closes_over_its_canonical_message() -> Result<()> {
 }
 
 #[test]
-fn actual_related_writer_refreshes_fixed_unmaterialized_member_but_not_fresh_history() -> Result<()>
-{
+fn transcript_writer_append_does_not_refresh_owning_turn_but_related_refresh_keeps_adopted_member(
+) -> Result<()> {
     let owner = crate::types::TurnOwner::WorkItem {
         work_item_id: "owned-work".into(),
     };
@@ -1555,13 +1883,12 @@ fn actual_related_writer_refreshes_fixed_unmaterialized_member_but_not_fresh_his
                 &[CanonicalInputEvidence::Transcript(actual)],
             )
         })?;
-        assert_eq!(
-            delta
-                .records
-                .iter()
-                .any(|r| r.locator.key == Key::new(Family::Turn, "old-turn")),
-            adopted
-        );
+        // The transcript append is the committed child; it never republishes
+        // the owning Turn or its revision, adopted or not.
+        assert!(!delta
+            .records
+            .iter()
+            .any(|r| r.locator.key == Key::new(Family::Turn, "old-turn")));
         let captured = current(db.transaction(|tx| {
             prepare_input_evidence_snapshot_tx(
                 tx,
@@ -1984,8 +2311,9 @@ fn fixed_closed_claim_is_history_only_and_cannot_reopen_or_adopt_a_late_turn() -
             assert_eq!(serde_json::from_str::<serde_json::Value>(&json)?["closed_claim"]["state"],serde_json::to_value(closed_state)?);
             let proof: AttemptTurnProof = serde_json::from_str(&json)?;
             assert!(proof.turn_keys.is_empty());
-            // A normal reader cannot mint this legacy observation for itself.
-            assert!(attempt_turn::observe(tx,Some(&scope()),&attempt,None).is_err());
+            // After v130 the same closed relation is derived from the owned
+            // Attempt and Outcome, without acquiring any resumable Turn edge.
+            assert_eq!(attempt_turn::observe(tx,Some(&scope()),&attempt,None)?, proof);
             attempt_turn::observe(tx,Some(&scope()),&attempt,Some(&proof))?;
             let mut reopened = attempt.clone(); reopened.state = ExecutionAttemptState::Open;
             assert!(attempt_turn::observe(tx,Some(&scope()),&reopened,Some(&proof)).is_err());
@@ -2003,12 +2331,13 @@ fn fixed_closed_claim_is_history_only_and_cannot_reopen_or_adopt_a_late_turn() -
             let original_outcome: String = tx.query_row("SELECT payload_json FROM execution_protocol_outcomes WHERE outcome_id='closed-outcome'",[],|row|row.get(0))?;
             tx.execute("DELETE FROM execution_protocol_outcomes WHERE outcome_id='closed-outcome'",[])?;
             assert!(attempt_turn::observe(tx,None,&attempt,None).is_err());
-            tx.execute("INSERT INTO execution_protocol_outcomes(agent_id,outcome_id,attempt_id,payload_json) VALUES('agent-a','closed-outcome','closed-claim',?1)",[original_outcome])?;
+            tx.execute("INSERT INTO execution_protocol_outcomes(agent_id,outcome_id,attempt_id,payload_json,identity_incarnation,input_evidence_revision) VALUES('agent-a','closed-outcome','closed-claim',?1,?2,1)",params![original_outcome,scope().identity_incarnation])?;
             let mut turn = TurnRecord::new("agent-a","never-installed",1);
             turn.current_work_item_id = Some("closed-work".into());
             turn.owner = Some(crate::types::TurnOwner::WorkItem { work_item_id:"closed-work".into() });
             upsert_turn_record_tx(tx,&turn)?;
-            assert!(attempt_turn::observe(tx,Some(&scope()),&attempt,Some(&proof)).is_err());
+            canonical_input::write_tx(tx, &scope(), &Key::new(Family::Turn, &turn.turn_id))?;
+            assert!(attempt_turn::observe(tx,Some(&scope()),&attempt,None).is_err());
             Ok(())
         })?;
         }
@@ -2353,7 +2682,9 @@ fn install_provider_lineage_chain(
         .collect::<Vec<_>>();
     for (index, source) in messages.iter().take(hops).enumerate() {
         let turn_id = format!("lineage-turn-{index}");
+        let run_id = format!("lineage-run-{index}");
         let mut turn = TurnRecord::new("agent-a", &turn_id, index as u64 + 1);
+        turn.run_id = Some(run_id.clone());
         turn.owner = Some(TurnOwner::AgentLifecycle {
             agent_id: "agent-a".into(),
         });
@@ -2413,7 +2744,7 @@ fn install_provider_lineage_chain(
                 host_registry_revision: 1,
             },
             state: ExecutionAttemptState::Interrupted,
-            run_id: None,
+            run_id: Some(run_id),
             turn_id: Some(turn_id),
             recovery_of_attempt_id: (index == 1).then(|| "lineage-attempt-0".into()),
             terminal_outcome_id: Some(outcome_id.clone()),
@@ -2725,10 +3056,12 @@ fn cold_multihop_provider_lineage_prepares_complete_sources_without_history_wind
 #[test]
 fn historical_interrupted_attempts_do_not_own_input_bootstrap() -> Result<()> {
     let (_directory, db, latest) = provider_lineage_fixture()?;
-    // Fixed legacy history can qualify a body without a complete source index.
-    // Its old interrupted Attempts must not promote that history into recovery.
+    // Interrupted historical Attempts without an owning generation cannot
+    // promote an otherwise qualified Turn into bootstrap/recovery evidence.
     db.connection()?.execute(
-        "DELETE FROM input_evidence_execution_current_sources WHERE source_message_id IN ('lineage-original','lineage-recovery-1')",
+        "UPDATE execution_protocol_attempts
+            SET identity_incarnation=NULL,input_evidence_revision=NULL,input_evidence_birth_seq=NULL
+          WHERE json_extract(payload_json,'$.source_message_id') IN ('lineage-original','lineage-recovery-1')",
         [],
     )?;
     let policy = request(InputWindowSelector::GlobalTurns, 1);
@@ -2751,11 +3084,14 @@ fn historical_interrupted_attempts_do_not_own_input_bootstrap() -> Result<()> {
             PreparedInputEvidence::Attempt(_) | PreparedInputEvidence::Outcome(_)
         )));
     }
-    // An actual recovery request still requires complete, qualified metadata.
+    // An explicitly selected predecessor still requires scoped metadata;
+    // ordinary history windows did not acquire or qualify this Attempt.
+    let mut recovery = provider_lineage_request(&latest);
+    recovery
+        .mandatory_roots
+        .insert(Key::new(Family::Attempt, "lineage-attempt-0"));
     assert!(db
-        .transaction(|tx| {
-            prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&latest))
-        })
+        .transaction(|tx| { prepare_input_evidence_snapshot_tx(tx, &scope(), &recovery) })
         .is_err());
     Ok(())
 }
@@ -2824,7 +3160,11 @@ fn multihop_provider_lineage_requires_actual_assignment_and_does_not_adopt_old_b
     );
     assert!(!captured.execution.sources.contains_key("lineage-original"));
     let (_directory, db, latest) = provider_lineage_fixture()?;
-    db.connection()?.execute("DELETE FROM input_evidence_current WHERE family='message' AND record_id='lineage-original'", [])?;
+    db.connection()?.execute(
+        "UPDATE messages SET identity_incarnation=NULL,input_evidence_revision=NULL,
+         input_evidence_birth_seq=NULL WHERE agent_id='agent-a' AND evidence_id='lineage-original'",
+        [],
+    )?;
     // The independently selected Attempt has a strict reference to the
     // predecessor Attempt and its source; stopping the recovery edge does
     // not waive that requirement or qualify the historical body.
@@ -2838,7 +3178,12 @@ fn multihop_provider_lineage_requires_actual_assignment_and_does_not_adopt_old_b
         error.downcast_ref::<InputEvidenceSnapshotError>(),
         Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == "lineage-original"
     ));
-    let adopted: bool = db.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family='message' AND record_id='lineage-original')", [], |row| row.get(0))?;
+    let adopted = canonical_input::revision_on(
+        &db.connection()?,
+        &scope(),
+        &Key::new(Family::Message, "lineage-original"),
+    )?
+    .is_some();
     assert!(!adopted);
     Ok(())
 }
@@ -2988,21 +3333,30 @@ fn qualified_replay_absence_cannot_hide_missing_attested_turn() -> Result<()> {
         upsert_turn_record_tx(tx, &replay)
     })?;
     db.transaction(|tx| {
-        tx.execute(
-            "DELETE FROM turn_records WHERE turn_id='turn-never-started'",
-            [],
-        )?;
-        Ok(())
+        prune_input_evidence_for_test_tx(
+            tx,
+            &scope(),
+            &[Key::new(Family::Turn, "turn-never-started")],
+        )
     })?;
+    let captured = current(db.transaction(|tx| {
+        prepare_input_evidence_snapshot_tx(
+            tx,
+            &scope(),
+            &request(InputWindowSelector::GlobalTurns, 1),
+        )
+    })?)
+    .resident
+    .capture()?;
+    let replay = captured
+        .lookup(&Key::new(Family::Turn, "turn-actual-replay"))?
+        .context("qualified replay Turn")?;
     assert!(db
-        .transaction(|tx| {
-            prepare_input_evidence_snapshot_tx(
-                tx,
-                &scope(),
-                &request(InputWindowSelector::GlobalTurns, 1),
-            )
-        })
-        .is_err());
+        .transaction(|tx| replay_source_absence_tx(tx, &scope(), replay))?
+        .is_none());
+    let source = Key::new(Family::Turn, "turn-never-started");
+    assert!(replay_references(replay, &BTreeMap::new())?.contains(&source));
+    assert!(captured.lookup(&source)?.is_none());
     Ok(())
 }
 
@@ -3351,8 +3705,7 @@ fn queue_observer_revisions_do_not_invalidate_qualified_input_bodies() -> Result
 }
 
 #[test]
-fn fixed_unprepared_turn_and_message_trust_canonical_body_on_prepare_while_writer_guard_rejects(
-) -> Result<()> {
+fn upgraded_turn_and_message_use_canonical_body_and_owner() -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         let mut turn = TurnRecord::new("agent-a", "unprepared-turn", 1);
         turn.created_at = time();
@@ -3388,8 +3741,8 @@ fn fixed_unprepared_turn_and_message_trust_canonical_body_on_prepare_while_write
             "UPDATE messages SET payload_json=?1 WHERE evidence_id=?2",
             params![msg_after, msg_key.id],
         )?;
-        assert!(validate_existing_input_evidence_tx(tx, &scope(), &turn_key).is_err());
-        assert!(validate_existing_input_evidence_tx(tx, &scope(), &msg_key).is_err());
+        validate_existing_input_evidence_tx(tx, &scope(), &turn_key)?;
+        validate_existing_input_evidence_tx(tx, &scope(), &msg_key)?;
         Ok(())
     })?;
     let turn_snapshot = current(db.transaction(|tx| {
@@ -3468,7 +3821,10 @@ fn nullable_hash_fixed_messages_validate_original_pretty_bytes_before_first_alia
         captured.records[0].locator.content_digest,
         bytes_digest(original_good.as_bytes())
     );
-    assert!(db.transaction(|tx| alias_on(tx, &scope(), &bad))?.is_none());
+    assert_eq!(
+        db.transaction(|tx| canonical_input::revision_on(tx, &scope(), &bad))?,
+        Some(1)
+    );
     assert_eq!(
         db.transaction(|tx| payload_on(tx, "agent-a", &good))?
             .as_deref(),
@@ -3630,11 +3986,7 @@ fn asserted_existing_unqualified_or_pruned_provider_source_is_not_negative_autho
                     &scope(),
                     &[CanonicalInputEvidence::Message(actual)],
                 )?;
-                tx.execute(
-                    "DELETE FROM messages WHERE evidence_id='asserted-source'",
-                    [],
-                )?;
-                register_pruned_input_evidence_tx(
+                prune_input_evidence_for_test_tx(
                     tx,
                     &scope(),
                     &[Key::new(Family::Message, "asserted-source")],
@@ -3653,11 +4005,7 @@ fn asserted_existing_unqualified_or_pruned_provider_source_is_not_negative_autho
                     &foreign_scope,
                     &[CanonicalInputEvidence::Message(actual)],
                 )?;
-                tx.execute(
-                    "DELETE FROM messages WHERE evidence_id='asserted-source'",
-                    [],
-                )?;
-                register_pruned_input_evidence_tx(
+                prune_input_evidence_for_test_tx(
                     tx,
                     &foreign_scope,
                     &[Key::new(Family::Message, "asserted-source")],
@@ -3743,9 +4091,10 @@ fn history_selected_recovery_message_does_not_acquire_unrequested_authority_clos
 }
 
 #[test]
-fn fixed_upgrade_missing_table_freezes_absence_without_late_input_adoption() -> Result<()> {
+fn canonical_input_does_not_adopt_unowned_turn_after_upgrade() -> Result<()> {
     let mut turn_schema = String::new();
-    let (_directory, db) = legacy(|tx| {
+    let (_directory, db) = legacy(|_| Ok(()))?;
+    db.transaction(|tx| {
         turn_schema = tx.query_row(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_records'",
             [],
@@ -3764,9 +4113,12 @@ fn fixed_upgrade_missing_table_freezes_absence_without_late_input_adoption() -> 
         tx.execute_batch(&turn_schema)?;
         let turn = TurnRecord::new("agent-a", "post-cutover-turn", 1);
         upsert_turn_record_tx(tx, &turn)?;
-        capture_input_evidence_upgrade_tx(tx, time())?;
-        let eligible: i64 = tx.query_row("SELECT COUNT(*) FROM input_evidence_seed_membership WHERE family='turn' AND record_id='post-cutover-turn'", [], |row| row.get(0))?;
-        assert_eq!(eligible, 0);
+        assert!(canonical_input::revision_on(
+            tx,
+            &scope(),
+            &Key::new(Family::Turn, &turn.turn_id),
+        )?
+        .is_none());
         Ok(())
     })?;
     let loaded =
@@ -3786,21 +4138,6 @@ fn fixed_upgrade_missing_table_freezes_absence_without_late_input_adoption() -> 
             Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == "post-cutover-turn"),
         "{error:#}"
     );
-    db.transaction(|tx| {
-        let eligible: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM input_evidence_seed_membership WHERE family='turn' AND record_id='post-cutover-turn'",
-            [],
-            |row| row.get(0),
-        )?;
-        let aliases: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM input_evidence_current WHERE family='turn' AND record_id='post-cutover-turn'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(eligible, 0);
-        assert_eq!(aliases, 0);
-        Ok(())
-    })?;
     Ok(())
 }
 
@@ -3871,8 +4208,7 @@ fn dispatch_briefs_follow_current_digest_and_pruning_and_never_successor_history
             "UPDATE briefs SET payload_json=?2 WHERE evidence_id=?1",
             params![value.id, serde_json::to_string(&value)?],
         )?;
-        tx.execute("DELETE FROM briefs WHERE evidence_id=?1", [&value.id])?;
-        register_pruned_input_evidence_tx(tx, &scope(), &[Key::new(Family::Brief, &value.id)])?;
+        prune_input_evidence_for_test_tx(tx, &scope(), &[Key::new(Family::Brief, &value.id)])?;
         assert!(qualified_dispatch_briefs_tx(tx, &scope(), 64, 1024 * 1024)?.is_empty());
         let mut retained = value.clone();
         retained.id = "retained-prior-inc-success".into();
@@ -3971,8 +4307,8 @@ fn fixed_brief_linkage_backfill_uses_exact_prelink_hash_without_repairing_histor
 }
 
 #[test]
-fn fixed_brief_guard_rejects_only_linkage_drift_while_dispatch_reads_canonical() -> Result<()> {
-    for (change, guard_rejects) in [("body", false), ("linkage", true), ("event", false)] {
+fn brief_guard_and_dispatch_follow_canonical_ownership_after_upgrade() -> Result<()> {
+    for change in ["body", "linkage", "event"] {
         let mut fixed = None;
         let (_directory, db) = legacy(|tx| {
             fixed = Some(legacy_linked_brief(tx, "fixed-linked")?);
@@ -3986,11 +4322,8 @@ fn fixed_brief_guard_rejects_only_linkage_drift_while_dispatch_reads_canonical()
                 _ => { tx.execute("DELETE FROM audit_events WHERE agent_id='agent-a' AND event_seq=?1", [i64::try_from(fixed.created_event_seq.unwrap())?])?; }
             }
             let key = Key::new(Family::Brief,&fixed.id);
-            // Retired re-proof: body edits and creation-event aging (retention)
-            // are persisted-row state; only the linkage revision marker still
-            // drifts against the frozen membership fingerprint.
-            let guarded = validate_existing_input_evidence_tx(tx,&scope(),&key);
-            assert_eq!(guarded.is_err(), guard_rejects, "change={change}");
+            // Linkage or body edits do not change the durable owner.
+            validate_existing_input_evidence_tx(tx,&scope(),&key)?;
             assert_eq!(qualified_dispatch_briefs_tx(tx,&scope(),64,1024*1024)?, vec![fixed.clone()]);
             Ok(())
         })?;
@@ -4200,11 +4533,18 @@ fn read_only_input_preparation_loads_fixed_members_without_writer_backfill() -> 
     db.transaction(|tx| {
         for key in &wanted.mandatory_roots {
             assert!(
-                alias_on(tx, &scope, key)?.is_none(),
-                "read-only preparation must not write input_evidence_current"
+                canonical_input::revision_on(tx, &scope, key)? == Some(1),
+                "read-only preparation must not advance canonical revisions"
             );
         }
-        assert!(alias_on(tx, &scope, &Key::new(Family::Transcript, "outside-request"))?.is_none());
+        assert_eq!(
+            canonical_input::revision_on(
+                tx,
+                &scope,
+                &Key::new(Family::Transcript, "outside-request")
+            )?,
+            Some(1)
+        );
         Ok(())
     })?;
     Ok(())
@@ -4398,7 +4738,7 @@ fn qualified_input_evidence_upgrade_finishes_over_deep_metadata_closure() -> Res
     Ok(())
 }
 
-fn upgrade_hole_attempt(
+fn legacy_interrupted_attempt(
     source: &MessageEnvelope,
     attempt_id: &str,
     turn_id: &str,
@@ -4433,9 +4773,6 @@ fn upgrade_hole_attempt(
             agent_control_revision: 1,
             host_registry_revision: 1,
         },
-        // The #4694 incident shape: an interrupted historical Attempt whose
-        // turn hint never got a canonical `turn_records` row and whose claim
-        // never closed, so no Turn proof can be established.
         state: ExecutionAttemptState::Interrupted,
         run_id: None,
         turn_id: Some(turn_id.into()),
@@ -4489,9 +4826,9 @@ fn qualified_input_evidence_upgrade_degrades_unprovable_seed_and_finishes() -> R
         let (hole, _) = append_message_tx(&tx, &message("msg-hole"))?;
         store_attempt(
             &tx,
-            &upgrade_hole_attempt(&good, "attempt-good", "turn-good"),
+            &legacy_interrupted_attempt(&good, "attempt-good", "turn-good"),
         )?;
-        let hole_attempt = upgrade_hole_attempt(&hole, "attempt-hole", "turn-hole");
+        let hole_attempt = legacy_interrupted_attempt(&hole, "attempt-hole", "turn-hole");
         // S1: the unprovable failure carries the full attribution.
         let error = attempt_turn::observe(&tx, None, &hole_attempt, None).unwrap_err();
         let attributed = format!("{error:#}");
@@ -4617,7 +4954,7 @@ fn qualified_input_evidence_upgrade_still_aborts_on_turn_integrity_error() -> Re
         )?;
         store_attempt(
             &tx,
-            &upgrade_hole_attempt(&hole, "attempt-hole", "turn-hole"),
+            &legacy_interrupted_attempt(&hole, "attempt-hole", "turn-hole"),
         )?;
         insert_upgrade_seed(&tx, "seed-hole", "agent-a", "msg-hole")?;
         tx.commit()?;

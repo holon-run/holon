@@ -1,5 +1,5 @@
-//! Fixed source ordering metadata and exact writer updates. This is a child of
-//! input_evidence_snapshot and uses the same transaction and qualification scope.
+//! Execution coverage derived from scoped canonical rows.
+//! The fixed-seed capture helpers are only used by historical migrations.
 use super::*;
 use crate::domain::execution_protocol::{ExecutionAttemptState, WorkItemExecutionState};
 use crate::runtime::resident_input_evidence::{
@@ -9,12 +9,6 @@ use crate::runtime::resident_input_evidence::{
 const MAX_ID_BYTES: usize = 4096;
 const MAX_ORDER_BYTES: usize = 512;
 
-fn source_error(source: &str) -> anyhow::Error {
-    InputEvidenceSnapshotError::NeedsPreparation(format!(
-        "complete execution source metadata:{source}"
-    ))
-    .into()
-}
 fn allocation_ordinal(source: &str, id: &str) -> Option<u64> {
     let base = format!("activation:message:{source}");
     if id == base {
@@ -322,162 +316,148 @@ fn fixed_seed_source_on(
     let (json,digest):(String,String)=tx.query_row("SELECT metadata_json,content_digest FROM input_evidence_execution_seed_sources WHERE seed_id=?1 AND source_message_id=?2",params![seed,source],|r|Ok((r.get(0)?,r.get(1)?)))?;
     decode_source(source, json, digest, 0, limit, bytes).map(Some)
 }
-fn seed_source_on(
-    tx: &Transaction<'_>,
-    seed: Option<&str>,
-    source: &str,
-    limit: usize,
-    bytes: usize,
-) -> Result<Option<ExecutionSourceCoverage>> {
-    let Some(seed_id) = seed else { return Ok(None) };
-    let header:Option<(i64,i64,i64)>=tx.query_row("SELECT revision,length(CAST(metadata_json AS BLOB)),(SELECT count(*) FROM json_each(metadata_json,'$.attempts')) FROM input_evidence_execution_seed_source_recovery WHERE seed_id=?1 AND source_message_id=?2",params![seed_id,source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((revision, size, count)) = header else {
-        return fixed_seed_source_on(tx, seed, source, limit, bytes);
-    };
-    observe_metadata(
-        1 + usize::try_from(count)?,
-        usize::try_from(size)?,
-        limit,
-        bytes,
-    )?;
-
-    let (json,digest):(String,String)=tx.query_row("SELECT metadata_json,content_digest FROM input_evidence_execution_seed_source_recovery WHERE seed_id=?1 AND source_message_id=?2",params![seed_id,source],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let record = decode_source(source, json, digest, u64::try_from(revision)?, limit, bytes)?;
-    let fixed = match fixed_seed_source_on(tx, seed, source, limit, bytes)? {
-        Some(fixed) => fixed,
-        None => {
-            // This source was an actual new fallback Message in the original
-            // exclusive transaction, not a late inference about old history.
-            legacy_recovery::validate_seed_overlay_on(
-                tx,
-                seed_id,
-                &Key::new(Family::Message, source),
-            )?;
-            let origin: String = tx.query_row("SELECT origin_kind FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family='message' AND record_id=?2", params![seed_id, source], |r| r.get(0))?;
-            ensure!(
-                origin == "maintenance_created"
-                    && record.allocation_highwater == 0
-                    && record.attempts.is_empty(),
-                "execution recovery has no fixed or actual-created empty source origin"
-            );
-            return Ok(Some(record));
-        }
-    };
-    ensure!(
-        record.allocation_highwater == fixed.allocation_highwater
-            && record.attempts.len() == fixed.attempts.len(),
-        "legacy recovery expanded fixed execution source"
-    );
-    for (id, observed) in &record.attempts {
-        let original = fixed
-            .attempts
-            .get(id)
-            .context("legacy recovery added an attempt ordinal")?;
-        ensure!(
-            observed.allocation_ordinal == original.allocation_ordinal
-                && observed.admitted_at == original.admitted_at,
-            "legacy recovery changed attempt ordering identity"
-        );
-        if observed != original {
-            let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_eligibility WHERE seed_id=?1 AND family='attempt' AND record_id=?2) AND EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family='attempt' AND record_id=?2 AND origin_kind='fixed_member')",params![seed_id,id],|r|r.get(0))?;
-            ensure!(
-                eligible,
-                "execution source recovery changed an unqualified member"
-            );
-            legacy_recovery::validate_seed_overlay_on(tx, seed_id, &Key::new(Family::Attempt, id))?;
-        }
-    }
-    Ok(Some(record))
-}
-fn current_source_on(
+fn canonical_source_on(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     source: &str,
-    limit: usize,
-    bytes: usize,
 ) -> Result<Option<ExecutionSourceCoverage>> {
-    let header:Option<(i64,i64,i64)>=tx.query_row("SELECT revision,length(CAST(metadata_json AS BLOB)),(SELECT count(*) FROM json_each(metadata_json,'$.attempts')) FROM input_evidence_execution_current_sources WHERE agent_id=?1 AND identity_incarnation=?2 AND source_message_id=?3",params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let Some((revision, size, count)) = header else {
+    ensure!(
+        source.len() <= MAX_ID_BYTES,
+        "execution source ID exceeds metadata bound"
+    );
+    let key = Key::new(Family::Message, source);
+    let revision = canonical_input::revision_on(tx, scope, &key)?;
+    let pruned = canonical_input::prune_revision_on(tx, scope, &key)?;
+    let Some(mut revision) = pruned.or(revision) else {
         return Ok(None);
     };
-    observe_metadata(
-        1 + usize::try_from(count)?,
-        usize::try_from(size)?,
-        limit,
-        bytes,
+    let mut statement = tx.prepare(
+        "SELECT attempt_id,json_extract(payload_json,'$.admitted_at'),lifecycle_state,
+                json_extract(payload_json,'$.turn_id'),terminal_outcome_id,input_evidence_revision
+           FROM execution_protocol_attempts
+          WHERE agent_id=?1 AND identity_incarnation=?2 AND input_evidence_revision IS NOT NULL
+            AND json_extract(payload_json,'$.source_message_id')=?3
+          ORDER BY json_extract(payload_json,'$.admitted_at'),attempt_id",
     )?;
-
-    let (json,digest):(String,String)=tx.query_row("SELECT metadata_json,content_digest FROM input_evidence_execution_current_sources WHERE agent_id=?1 AND identity_incarnation=?2 AND source_message_id=?3",params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,source],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    decode_source(source, json, digest, u64::try_from(revision)?, limit, bytes).map(Some)
-}
-fn save_current_source_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    source: &ExecutionSourceCoverage,
-) -> Result<()> {
-    source.validate()?;
-    let json = serde_json::to_string(source)?;
-    tx.execute("INSERT INTO input_evidence_execution_current_sources(agent_id,identity_incarnation,source_message_id,revision,metadata_json,content_digest) VALUES(?1,?2,?3,?4,?5,?6)
-        ON CONFLICT(agent_id,identity_incarnation,source_message_id) DO UPDATE SET revision=excluded.revision,metadata_json=excluded.metadata_json,content_digest=excluded.content_digest",
-        params![scope.agent_id,i64::try_from(scope.identity_incarnation)?,source.source_message_id,i64::try_from(source.revision)?,json,metadata_digest(source)?])?;
-    let actual = current_source_on(
-        tx,
-        scope,
-        &source.source_message_id,
-        MAX_RECORDS,
-        MAX_METADATA_BYTES,
-    )?
-    .context("saved execution source missing")?;
-    ensure!(
-        &actual == source,
-        "execution source exact SQL readback mismatch"
-    );
-    Ok(())
-}
-fn source_on(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    seed: Option<&str>,
-    source: &str,
-    limit: usize,
-    bytes: usize,
-) -> Result<Option<ExecutionSourceCoverage>> {
-    match current_source_on(tx, scope, source, limit, bytes)? {
-        Some(value) => Ok(Some(value)),
-        None => seed_source_on(tx, seed, source, limit, bytes),
-    }
-}
-fn assert_actual_source(
-    tx: &Transaction<'_>,
-    agent: &str,
-    source: &ExecutionSourceCoverage,
-    limit: usize,
-) -> Result<()> {
-    let raw = source_raw_metadata(tx, agent, &source.source_message_id, limit)?;
-    let available = source.attempts.values().filter(|x| !x.pruned).count();
-    ensure!(
-        raw.len() == available,
-        "execution source changed without qualified writer"
-    );
-    for (id, record) in raw {
-        let observed = source
-            .attempts
-            .get(&id)
-            .ok_or_else(|| source_error(&source.source_message_id))?;
+    let mut rows = statement.query(params![scope.agent_id, scope.identity_incarnation, source])?;
+    let mut attempts = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let attempt_id: String = row.get(0)?;
+        let admitted_at: String = row.get(1)?;
+        let turn_id_hint: Option<String> = row.get(3)?;
+        let terminal_outcome_id: Option<String> = row.get(4)?;
         ensure!(
-            !observed.pruned
-                && observed.admitted_at == record.admitted_at
-                && observed.state == record.state
-                && observed.turn_id_hint == record.turn_id_hint
-                && observed.terminal_outcome_id == record.terminal_outcome_id,
-            "execution source projection changed without qualified writer"
+            attempt_id.len() <= MAX_ID_BYTES
+                && admitted_at.len() <= MAX_ORDER_BYTES
+                && turn_id_hint
+                    .as_ref()
+                    .is_none_or(|id| id.len() <= MAX_ID_BYTES)
+                && terminal_outcome_id
+                    .as_ref()
+                    .is_none_or(|id| id.len() <= MAX_ID_BYTES),
+            "execution source scalar metadata exceeds preparation bounds"
+        );
+        let state = match row.get_ref(2)?.as_str()? {
+            "open" => ExecutionAttemptState::Open,
+            "settled" => ExecutionAttemptState::Settled,
+            "interrupted" => ExecutionAttemptState::Interrupted,
+            "protocol_violation" => ExecutionAttemptState::ProtocolViolation,
+            _ => anyhow::bail!("invalid normalized execution attempt lifecycle"),
+        };
+        revision = revision
+            .checked_add(row.get(5)?)
+            .context("execution source revision overflow")?;
+        attempts.insert(
+            attempt_id.clone(),
+            SourceAttemptObservation {
+                attempt_id,
+                allocation_ordinal: 0,
+                admitted_at,
+                state,
+                turn_id_hint,
+                terminal_outcome_id,
+                pruned: false,
+            },
         );
     }
-    Ok(())
+    // Native attempt IDs encode their source and allocation ordinal. Recover
+    // these reservations from scoped prune markers without retaining payloads.
+    let base = format!("activation:message:{source}");
+    let lower = format!("{base}:attempt:");
+    let upper = format!("{base}:attempt;");
+    let mut statement = tx.prepare(
+        "SELECT record_id,prune_revision FROM input_evidence_prune_tombstones
+          WHERE agent_id=?1 AND identity_incarnation=?2 AND family='attempt'
+            AND (record_id=?3 OR (record_id>=?4 AND record_id<?5))",
+    )?;
+    let mut rows = statement.query(params![
+        scope.agent_id,
+        scope.identity_incarnation,
+        base,
+        lower,
+        upper
+    ])?;
+    while let Some(row) = rows.next()? {
+        let attempt_id: String = row.get(0)?;
+        if allocation_ordinal(source, &attempt_id).is_none() {
+            continue;
+        }
+        ensure!(
+            !attempts.contains_key(&attempt_id),
+            "pruned Attempt still has a canonical row"
+        );
+        revision = revision
+            .checked_add(row.get(1)?)
+            .context("execution source revision overflow")?;
+        attempts.insert(
+            attempt_id.clone(),
+            SourceAttemptObservation {
+                attempt_id,
+                allocation_ordinal: 0,
+                admitted_at: String::new(),
+                state: ExecutionAttemptState::Settled,
+                turn_id_hint: None,
+                terminal_outcome_id: None,
+                pruned: true,
+            },
+        );
+    }
+    let allocation_highwater = canonical_ordinals(source, &mut attempts)?;
+    Ok(Some(ExecutionSourceCoverage {
+        source_message_id: source.into(),
+        revision,
+        allocation_highwater,
+        attempts,
+    }))
 }
-/// Bootstrap/preparation reads only frozen source indexes plus actual aliases.
-/// Comparing scalar canonical metadata detects uncoordinated writers; it does
-/// not add late rows to either metadata or body qualification.
+
+fn canonical_ordinals(
+    source: &str,
+    attempts: &mut BTreeMap<String, SourceAttemptObservation>,
+) -> Result<u64> {
+    let mut used = BTreeSet::new();
+    let mut legacy = Vec::new();
+    for observation in attempts.values_mut() {
+        if let Some(ordinal) = allocation_ordinal(source, &observation.attempt_id) {
+            ensure!(used.insert(ordinal), "duplicate Attempt allocation ordinal");
+            observation.allocation_ordinal = ordinal;
+        } else {
+            legacy.push(observation);
+        }
+    }
+    // Legacy IDs lack an explicit ordinal. Fill gaps in their original order;
+    // future native allocations above the highwater cannot shift them.
+    legacy.sort_by(|a, b| (&a.admitted_at, &a.attempt_id).cmp(&(&b.admitted_at, &b.attempt_id)));
+    let mut next = 1u64;
+    for observation in legacy {
+        while !used.insert(next) {
+            next = next.checked_add(1).context("execution ordinal overflow")?;
+        }
+        observation.allocation_ordinal = next;
+    }
+    Ok(used.last().copied().unwrap_or(0))
+}
+
 pub(super) fn load_coverage_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -495,35 +475,15 @@ pub(super) fn load_coverage_tx(
         initialized,
         ..Default::default()
     };
-    let mut count = 0usize;
-    let mut metadata_bytes_used = 0usize;
     for source in sources {
-        let Some(record) = source_on(
-            tx,
-            scope,
-            binding.seed_id.as_deref(),
-            source,
-            limit.saturating_sub(count),
-            bytes.saturating_sub(metadata_bytes_used),
-        )?
-        else {
-            // An optional history Message need not have source coverage. A
-            // planner lookup of that source remains typed NeedsPreparation.
-            continue;
-        };
-        assert_actual_source(tx, &scope.agent_id, &record, limit)?;
-        count = count.saturating_add(1 + record.attempts.len());
-        metadata_bytes_used = metadata_bytes_used.saturating_add(metadata_bytes(&record)?);
-        observe_metadata(count, metadata_bytes_used, limit, bytes)?;
-        result.sources.insert(source.clone(), record);
+        if let Some(record) = canonical_source_on(tx, scope, source)? {
+            result.sources.insert(source.clone(), record);
+        }
     }
     for key in qualified_live_protocol_keys(tx, scope, binding, limit)? {
         match key.family {
             Family::Attempt => {
-                let open:bool=tx.query_row("SELECT lifecycle_state='open' FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2",params![scope.agent_id,key.id],|r|r.get(0))?;
-                if open {
-                    result.open_attempt_ids.insert(key.id);
-                }
+                result.open_attempt_ids.insert(key.id);
             }
             Family::WorkExecution => {
                 result.nonterminal_work_item_ids.insert(key.id);
@@ -543,33 +503,33 @@ pub(super) fn load_coverage_tx(
     );
     Ok(result)
 }
-/// Called only for the original transaction's actual canonical write set. A
-/// newly written Message may establish empty source coverage by SQL absence;
-/// existing untracked source history is never adopted by this writer helper.
+
+/// Canonical scope/revision registration must happen for the entire write set
+/// before deriving these ephemeral replacements from the same transaction.
 pub(super) fn register_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    binding: &Binding,
+    _binding: &Binding,
     records: &[CanonicalInputEvidence],
 ) -> Result<ExecutionInputDelta> {
     let mut delta = ExecutionInputDelta {
-        work_items: execution_work::register_tx(tx, scope, binding, records)?,
+        work_items: execution_work::register_tx(tx, scope, records)?,
         ..Default::default()
     };
-    let mut messages = BTreeSet::new();
-    let mut attempts = BTreeMap::<String, Vec<&ExecutionAttempt>>::new();
+    let mut sources = BTreeSet::new();
     for record in records {
         match record {
-            CanonicalInputEvidence::Message(x) => {
-                messages.insert(x.id.clone());
+            CanonicalInputEvidence::Message(message) => {
+                sources.insert(message.id.as_str());
             }
-            CanonicalInputEvidence::Attempt(x) => {
+            CanonicalInputEvidence::Attempt(attempt) => {
                 delta.initialized = Some(true);
-                delta
-                    .open_attempts
-                    .insert(x.attempt_id.clone(), x.state == ExecutionAttemptState::Open);
-                if let Some(source) = &x.source_message_id {
-                    attempts.entry(source.clone()).or_default().push(x);
+                delta.open_attempts.insert(
+                    attempt.attempt_id.clone(),
+                    attempt.state == ExecutionAttemptState::Open,
+                );
+                if let Some(source) = &attempt.source_message_id {
+                    sources.insert(source);
                 }
             }
             CanonicalInputEvidence::Outcome(_) => delta.initialized = Some(true),
@@ -586,92 +546,10 @@ pub(super) fn register_tx(
             _ => {}
         }
     }
-    for source in messages
-        .into_iter()
-        .chain(attempts.keys().cloned())
-        .collect::<BTreeSet<_>>()
-    {
-        let previous = source_on(
-            tx,
-            scope,
-            binding.seed_id.as_deref(),
-            &source,
-            MAX_RECORDS,
-            MAX_METADATA_BYTES,
-        )?;
-        let supplied = attempts.get(&source).cloned().unwrap_or_default();
-        let mut next = previous.clone().unwrap_or(ExecutionSourceCoverage {
-            source_message_id: source.clone(),
-            revision: 0,
-            allocation_highwater: 0,
-            attempts: BTreeMap::new(),
-        });
-        if previous.is_none() {
-            let raw = source_raw_metadata(tx, &scope.agent_id, &source, MAX_RECORDS)?;
-            let supplied_ids = supplied
-                .iter()
-                .map(|x| x.attempt_id.as_str())
-                .collect::<BTreeSet<_>>();
-            if raw.keys().any(|id| !supplied_ids.contains(id.as_str())) {
-                if supplied.is_empty() {
-                    continue;
-                } // untracked historical Message
-                return Err(source_error(&source));
-            }
+    for source in sources {
+        if let Some(coverage) = canonical_source_on(tx, scope, source)? {
+            delta.sources.insert(source.to_owned(), coverage);
         }
-        for attempt in supplied {
-            ensure!(
-                attempt.agent_id == scope.agent_id,
-                "execution metadata writer agent mismatch"
-            );
-            if let Some(old) = next.attempts.get(&attempt.attempt_id) {
-                ensure!(!old.pruned, "cannot resurrect pruned execution attempt ID");
-                next.attempts.insert(
-                    attempt.attempt_id.clone(),
-                    SourceAttemptObservation::from_attempt(attempt, old.allocation_ordinal),
-                );
-            } else {
-                ensure!(
-                    allocation_ordinal(&source, &attempt.attempt_id)
-                        .is_none_or(|n| n > next.allocation_highwater),
-                    "execution attempt ID reuses a reserved allocation ordinal"
-                );
-                let ordinal = allocation_ordinal(&source, &attempt.attempt_id)
-                    .filter(|x| *x > next.allocation_highwater)
-                    .unwrap_or(
-                        next.allocation_highwater
-                            .checked_add(1)
-                            .context("execution ordinal overflow")?,
-                    );
-                ensure!(
-                    !next
-                        .attempts
-                        .values()
-                        .any(|x| x.allocation_ordinal == ordinal),
-                    "execution ordinal reused"
-                );
-                next.allocation_highwater = ordinal;
-                next.attempts.insert(
-                    attempt.attempt_id.clone(),
-                    SourceAttemptObservation::from_attempt(attempt, ordinal),
-                );
-            }
-        }
-        observe_metadata(
-            1 + next.attempts.len(),
-            metadata_bytes(&next)?,
-            MAX_RECORDS,
-            MAX_METADATA_BYTES,
-        )?;
-        assert_actual_source(tx, &scope.agent_id, &next, MAX_RECORDS)?;
-        if previous.as_ref() != Some(&next) || next.revision == 0 {
-            next.revision = next
-                .revision
-                .checked_add(1)
-                .context("execution source revision overflow")?;
-            save_current_source_tx(tx, scope, &next)?;
-        }
-        delta.sources.insert(source, next);
     }
     if delta.initialized == Some(true) {
         let initialized: bool = tx.query_row(
@@ -683,201 +561,45 @@ pub(super) fn register_tx(
     }
     Ok(delta)
 }
+
 pub(super) fn prune_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    binding: &Binding,
+    _binding: &Binding,
     keys: &[Key],
 ) -> Result<ExecutionInputDelta> {
     let mut delta = ExecutionInputDelta {
-        work_items: execution_work::prune_tx(tx, scope, binding, keys)?,
+        work_items: execution_work::prune_tx(tx, scope, keys)?,
         ..Default::default()
     };
-    let targets = keys
-        .iter()
-        .filter(|x| x.family == Family::Attempt)
-        .map(|x| x.id.as_str())
-        .collect::<BTreeSet<_>>();
-    for key in keys {
-        if key.family == Family::Attempt {
-            delta.open_attempts.insert(key.id.clone(), false);
-        }
-        if key.family == Family::WorkExecution {
-            delta.nonterminal_work_items.insert(key.id.clone(), false);
-        }
-    }
-    if targets.is_empty() {
-        return Ok(delta);
-    }
-    // Complete finite metadata, not all canonical history. Tombstones remain in
-    // each source so count/ordinal cannot decrease after pruning a body.
     let mut sources = BTreeSet::new();
-    for id in &targets {
-        let mut stmt=tx.prepare("SELECT c.source_message_id FROM input_evidence_execution_current_sources c, json_each(c.metadata_json,'$.attempts') a
-            WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND a.key=?4
-            UNION SELECT s.source_message_id FROM input_evidence_execution_seed_sources s, json_each(s.metadata_json,'$.attempts') a
-            WHERE s.seed_id=?3 AND a.key=?4 AND NOT EXISTS(SELECT 1 FROM input_evidence_execution_current_sources c
-              WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.source_message_id=s.source_message_id)
-            ORDER BY source_message_id LIMIT 2")?;
-        let rows = stmt.query_map(
-            params![
-                scope.agent_id,
-                i64::try_from(scope.identity_incarnation)?,
-                binding.seed_id,
-                id
-            ],
-            |r| r.get::<_, String>(0),
-        )?;
-        let found = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(
-            found.len() <= 1,
-            "execution attempt metadata belongs to multiple sources"
-        );
-        sources.extend(found);
-    }
-    let mut count = 0usize;
-    let mut bytes = 0usize;
-    for source in sources {
-        let mut record = source_on(
-            tx,
-            scope,
-            binding.seed_id.as_deref(),
-            &source,
-            MAX_RECORDS.saturating_sub(count),
-            MAX_METADATA_BYTES.saturating_sub(bytes),
-        )?
-        .context("execution prune source disappeared")?;
-        count = count.saturating_add(1 + record.attempts.len());
-        bytes = bytes.saturating_add(metadata_bytes(&record)?);
-        observe_metadata(count, bytes, MAX_RECORDS, MAX_METADATA_BYTES)?;
-        let mut changed = false;
-        for id in &targets {
-            if let Some(observed) = record.attempts.get_mut(*id) {
-                let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2)",params![scope.agent_id,id],|r|r.get(0))?;
-                ensure!(!exists, "execution ordinal prune still has canonical row");
-                changed |= !observed.pruned;
-                observed.pruned = true;
+    for key in keys {
+        match key.family {
+            Family::Attempt => {
+                delta.open_attempts.insert(key.id.clone(), false);
+                if let Some(base) = key.id.strip_prefix("activation:message:") {
+                    let source = base
+                        .rsplit_once(":attempt:")
+                        .filter(|(source, _)| allocation_ordinal(source, &key.id).is_some())
+                        .map_or(base, |(source, _)| source);
+                    sources.insert(source);
+                }
             }
+            Family::WorkExecution => {
+                delta.nonterminal_work_items.insert(key.id.clone(), false);
+            }
+            Family::Message => {
+                sources.insert(&key.id);
+            }
+            _ => {}
         }
-        if changed {
-            record.revision = record
-                .revision
-                .checked_add(1)
-                .context("execution source revision overflow")?;
-            save_current_source_tx(tx, scope, &record)?;
-            delta.sources.insert(source, record);
+    }
+    for source in sources {
+        if let Some(coverage) = canonical_source_on(tx, scope, source)? {
+            delta.sources.insert(source.to_owned(), coverage);
         }
     }
     Ok(delta)
-}
-
-/// Only the fallback's actual inserted Message and validated immutable origin
-/// can establish a new empty unbound source. Existing sources never use this.
-pub(super) fn register_maintenance_created_source_tx(
-    tx: &Transaction<'_>,
-    seed: &str,
-    agent: &str,
-    source: &str,
-) -> Result<()> {
-    maintenance::fallback::validate_origin_tx(tx, seed, &Key::new(Family::Message, source))?;
-    let original_agent: String = tx.query_row(
-        "SELECT agent_id FROM episode_continuity_seeds WHERE seed_id=?1",
-        [seed],
-        |r| r.get(0),
-    )?;
-    ensure!(
-        original_agent == agent,
-        "fallback source differs from its fixed seed namespace"
-    );
-    ensure!(
-        source_raw_metadata(tx, agent, source, MAX_RECORDS)?.is_empty(),
-        "new fallback source already has canonical execution attempts"
-    );
-    ensure!(
-        fixed_seed_source_on(tx, Some(seed), source, MAX_RECORDS, MAX_METADATA_BYTES)?.is_none(),
-        "new fallback source already has fixed metadata"
-    );
-    let record = ExecutionSourceCoverage {
-        source_message_id: source.into(),
-        revision: 1,
-        allocation_highwater: 0,
-        attempts: BTreeMap::new(),
-    };
-    let json = serde_json::to_string(&record)?;
-    let inserted=tx.execute("INSERT INTO input_evidence_execution_seed_source_recovery(seed_id,source_message_id,revision,metadata_json,content_digest) VALUES(?1,?2,1,?3,?4)",params![seed,source,json,metadata_digest(&record)?])?;
-    ensure!(
-        inserted == 1
-            && seed_source_on(tx, Some(seed), source, MAX_RECORDS, MAX_METADATA_BYTES)?.as_ref()
-                == Some(&record),
-        "new fallback empty source exact readback differs"
-    );
-    Ok(())
-}
-
-pub(super) fn register_seed_recovery_tx(
-    tx: &Transaction<'_>,
-    seed: &str,
-    agent: &str,
-    records: &[CanonicalInputEvidence],
-) -> Result<()> {
-    let mut grouped = BTreeMap::<String, Vec<&ExecutionAttempt>>::new();
-    for record in records {
-        if let CanonicalInputEvidence::Attempt(attempt) = record {
-            ensure!(
-                attempt.agent_id == agent,
-                "unbound execution metadata agent mismatch"
-            );
-            if let Some(source) = &attempt.source_message_id {
-                grouped.entry(source.clone()).or_default().push(attempt);
-            }
-        }
-    }
-    for (source, attempts) in grouped {
-        let mut coverage =
-            seed_source_on(tx, Some(seed), &source, MAX_RECORDS, MAX_METADATA_BYTES)?
-                .ok_or_else(|| source_error(&source))?;
-        let previous = coverage.clone();
-        for attempt in attempts {
-            let observed = coverage
-                .attempts
-                .get_mut(&attempt.attempt_id)
-                .context("unbound execution recovery attempt was not frozen")?;
-            ensure!(
-                !observed.pruned && observed.admitted_at == attempt.admitted_at,
-                "unbound recovery changed attempt identity"
-            );
-            let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_eligibility WHERE seed_id=?1 AND family='attempt' AND record_id=?2) AND EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family='attempt' AND record_id=?2 AND origin_kind='fixed_member')",params![seed,attempt.attempt_id],|r|r.get(0))?;
-            ensure!(
-                eligible,
-                "unbound source update has no exact fixed recovery member"
-            );
-            *observed =
-                SourceAttemptObservation::from_attempt(attempt, observed.allocation_ordinal);
-            legacy_recovery::validate_seed_overlay_on(
-                tx,
-                seed,
-                &Key::new(Family::Attempt, &attempt.attempt_id),
-            )?;
-        }
-        if coverage == previous {
-            continue;
-        }
-        coverage.revision = coverage
-            .revision
-            .checked_add(1)
-            .context("unbound execution source revision overflow")?;
-        let json = serde_json::to_string(&coverage)?;
-        tx.execute("INSERT INTO input_evidence_execution_seed_source_recovery(seed_id,source_message_id,revision,metadata_json,content_digest) VALUES(?1,?2,?3,?4,?5)
-          ON CONFLICT(seed_id,source_message_id) DO UPDATE SET revision=excluded.revision,metadata_json=excluded.metadata_json,content_digest=excluded.content_digest",
-          params![seed,source,i64::try_from(coverage.revision)?,json,metadata_digest(&coverage)?])?;
-        assert_actual_source(tx, agent, &coverage, MAX_RECORDS)?;
-        ensure!(
-            seed_source_on(tx, Some(seed), &source, MAX_RECORDS, MAX_METADATA_BYTES)?.as_ref()
-                == Some(&coverage),
-            "unbound execution source exact SQL readback mismatch"
-        );
-    }
-    Ok(())
 }
 
 #[cfg(holon_lib_test_shard = "b")]

@@ -128,6 +128,7 @@ fn current_fixture(qualified: bool) -> Result<(tempfile::TempDir, RuntimeDb, Mes
                 ],
             )?;
         }
+        tx.execute_batch("DROP TABLE IF EXISTS input_evidence_current")?;
         Ok(message)
     })?;
     Ok((directory, db, message))
@@ -227,7 +228,7 @@ fn fresh_fallback_grants_only_its_actual_new_message_not_old_history() -> Result
     Ok(())
 }
 #[test]
-fn fallback_alias_failure_rolls_back_protocol_queue_new_message_and_audit() -> Result<()> {
+fn fallback_ownership_failure_rolls_back_protocol_queue_new_message_and_audit() -> Result<()> {
     let (directory, db, _) = current_fixture(true)?;
     let before = db.retired_scheduler_cleanup_inventory()?;
     let counts = || {
@@ -243,11 +244,11 @@ fn fallback_alias_failure_rolls_back_protocol_queue_new_message_and_audit() -> R
         })
     };
     let originals = counts()?;
-    db.transaction(|tx| {tx.execute_batch("CREATE TRIGGER fail_fallback_alias BEFORE INSERT ON input_evidence_current WHEN NEW.family='outcome' BEGIN SELECT RAISE(ABORT,'fallback alias fault'); END")?;Ok(())})?;
+    db.transaction(|tx| {tx.execute_batch("CREATE TRIGGER fail_fallback_owner BEFORE UPDATE OF identity_incarnation ON execution_protocol_outcomes WHEN NEW.identity_incarnation IS NOT NULL BEGIN SELECT RAISE(ABORT,'fallback ownership fault'); END")?;Ok(())})?;
     assert!(apply(&db, directory.path())
         .unwrap_err()
         .to_string()
-        .contains("fallback alias fault"));
+        .contains("fallback ownership fault"));
     assert_eq!(db.retired_scheduler_cleanup_inventory()?, before);
     assert_eq!(counts()?, originals);
     db.transaction(|tx| {
@@ -275,23 +276,30 @@ fn unbound_fixture() -> Result<(tempfile::TempDir, RuntimeDb)> {
     Ok((directory, db))
 }
 #[test]
-fn fixed_unbound_fallback_preserves_seed_and_qualifies_exact_derived_records_after_binding(
-) -> Result<()> {
+fn unbound_fallback_cleans_up_without_granting_evidence_even_after_binding() -> Result<()> {
     let (directory, db) = unbound_fixture()?;
-    let frozen = || {
-        db.transaction(|tx| {let mut statement=tx.prepare("SELECT seed_id,family,record_id,fingerprint_json FROM input_evidence_eligibility ORDER BY seed_id,family,record_id,capture_phase")?;let rows=statement.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)})
-    };
-    let before = frozen()?;
+    db.connection()?.execute_batch(
+        "DROP VIEW IF EXISTS input_evidence_seed_membership;
+         DROP TABLE IF EXISTS input_evidence_current;
+         DROP TABLE IF EXISTS input_evidence_seed_recovery_current;",
+    )?;
     let result = apply(&db, directory.path())?;
-    let recovery = result.recovery_message_id.unwrap();
-    assert_eq!(frozen()?, before);
+    let recovery_id = result.recovery_message_id.unwrap();
     db.transaction(|tx| {
-        let seed = legacy_recovery::legacy_seed_recovery_scope_tx(tx, "agent-a")?;
-        for key in [
+        let keys = [
+            Key::new(Family::Attempt, "attempt-a"),
+            Key::new(Family::Message, &recovery_id),
             Key::new(Family::Outcome, "retired-scheduler-cleanup:attempt-a"),
-            Key::new(Family::Message, &recovery),
-        ] {
-            validate_origin_tx(tx, &seed.seed_id, &key)?;
+        ];
+        for key in &keys {
+            assert!(payload_on(tx, "agent-a", key)?.is_some());
+            let (table, id) = table(key.family);
+            let generation: Option<u64> = tx.query_row(
+                &format!("SELECT identity_incarnation FROM {table} WHERE {id}=?1"),
+                [&key.id],
+                |r| r.get(0),
+            )?;
+            assert_eq!(generation, None);
         }
         let identity = identity();
         assert!(
@@ -302,48 +310,11 @@ fn fixed_unbound_fallback_preserves_seed_and_qualifies_exact_derived_records_aft
             )?
         );
         upsert_agent_identity_tx(tx, &identity)?;
-        let request = InputEvidenceLoadRequest {
-            query: None,
-            selected_completion_brief_ids: Default::default(),
-            interrupted_sources: Default::default(),
-            windows: vec![],
-            mandatory_roots: [
-                Key::new(Family::Attempt, "attempt-a"),
-                Key::new(Family::Message, &recovery),
-                Key::new(Family::Outcome, "retired-scheduler-cleanup:attempt-a"),
-            ]
-            .into_iter()
-            .collect(),
-            record_limit: 512,
-            byte_limit: 1024 * 1024,
-        };
-        let InputEvidenceBootstrapSnapshot::Current(snapshot) =
-            prepare_input_evidence_snapshot_tx(tx, &scope(), &request)?
-        else {
-            panic!("bound fallback scope is not Current")
-        };
-        let captured = snapshot.resident.capture()?;
-        let source = captured.execution.source(&recovery)?;
-        assert!(source.attempts.is_empty());
-        assert_eq!(source.allocation_highwater, 0);
+        for key in &keys {
+            assert!(!existing_input_evidence_member_tx(tx, &scope(), key)?);
+        }
         Ok(())
-    })?;
-    Ok(())
-}
-#[test]
-fn forged_unbound_fallback_origin_cannot_name_unrelated_legacy_roots() -> Result<()> {
-    let (directory, db) = unbound_fixture()?;
-    let recovery = apply(&db, directory.path())?.recovery_message_id.unwrap();
-    db.transaction(|tx| {
-        let seed=legacy_recovery::legacy_seed_recovery_scope_tx(tx,"agent-a")?;
-        let key=Key::new(Family::Message,&recovery);
-        let json:String=tx.query_row("SELECT maintenance_proof_json FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family='message' AND record_id=?2",params![seed.seed_id,recovery],|r|r.get(0))?;
-        let mut origin:FallbackOrigin=serde_json::from_str(&json)?;origin.fixed_roots.insert(Key::new(Family::Message,"unrelated-late"));
-        tx.execute("UPDATE input_evidence_seed_recovery_current SET maintenance_proof_json=?1 WHERE seed_id=?2 AND family='message' AND record_id=?3",params![serde_json::to_string(&origin)?,seed.seed_id,recovery])?;
-        assert!(legacy_recovery::validate_seed_overlay_on(tx,&seed.seed_id,&key).is_err());
-        Ok(())
-    })?;
-    Ok(())
+    })
 }
 
 #[test]

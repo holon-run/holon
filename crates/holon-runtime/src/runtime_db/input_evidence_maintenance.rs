@@ -43,12 +43,41 @@ pub(crate) struct PreparedOfflineInputRepair {
     agent: String,
     role: RepairRole,
     allowed: BTreeSet<Key>,
-    commands: Vec<ExecutionProtocolCommand>,
 }
 enum RepairRole {
     Current(InputEvidenceScope, ExistingAdmissionInputProof),
-    Unbound(legacy_recovery::PreparedLegacySeedRecovery),
     Unqualified,
+}
+
+/// An identity or same-name historical row is not a binding. The offline
+/// business repair can still run, but cannot publish InputEvidence for it.
+fn bound_repair_identity_tx(
+    tx: &Transaction<'_>,
+    agent: &str,
+) -> Result<Option<AgentIdentityRecord>> {
+    // The retired scheduler command must be able to clear v46/v47 blockers
+    // before installing the later migrations. That repair cannot publish
+    // canonical InputEvidence on a database that has not installed v130.
+    if !native_birth::installed(tx)? {
+        return Ok(None);
+    }
+    let Some(identity) = ContextDurableRead::new(tx, agent).identity_fact()? else {
+        return Ok(None);
+    };
+    ensure!(
+        identity.agent_id == agent && identity.incarnation > 0,
+        "offline input identity differs from canonical namespace"
+    );
+    if identity.status == AgentRegistryStatus::Deleted {
+        return Ok(None);
+    }
+    let bound: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_episode_continuity
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1)",
+        params![agent, identity.incarnation],
+        |r| r.get(0),
+    )?;
+    Ok(bound.then_some(identity))
 }
 
 /// Called before canonical writes, using only the original finite writer keys.
@@ -79,132 +108,63 @@ fn prepare_offline_input_repair_with_retired_work_tx(
     if let Some(authority) = authority {
         authority.validate_database(db)?;
     }
-    let mut selected = BTreeSet::new();
-    let mut bytes = 0;
-    extend_metadata_selection(&mut selected, &mut bytes, keys.iter().cloned())?;
     let absent = || PreparedOfflineInputRepair {
         agent: agent.into(),
         role: RepairRole::Unqualified,
         allowed: BTreeSet::new(),
-        commands: Vec::new(),
     };
-    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_evidence_current')", [], |r| r.get(0))?;
-    if !exists {
+    let Some(identity) = bound_repair_identity_tx(tx, agent)? else {
         return Ok(absent());
+    };
+    let scope = InputEvidenceScope {
+        agent_id: agent.into(),
+        identity_incarnation: identity.incarnation,
+    };
+    // Include same-incarnation Deleting, but never a predecessor's rows.
+    require_original_input_recovery_scope(tx, &scope)?;
+    let binding = binding_on(tx, &scope)?;
+    let mut selected = BTreeSet::new();
+    let mut bytes = 0;
+    extend_metadata_selection(&mut selected, &mut bytes, keys.iter().cloned())?;
+    let mut existing_records = Vec::new();
+    for key in &selected {
+        // Inspect before-images only for relationship discovery. An unowned
+        // target can affect an owned alias but cannot itself become a root.
+        if let Some(record) = retired_work
+            .filter(|_| key.family == Family::WorkExecution)
+            .and_then(|work| work.get(&key.id))
+        {
+            existing_records.push(CanonicalInputEvidence::WorkExecution {
+                work_item_id: key.id.clone(),
+                record: record.clone(),
+            });
+        } else if let Some(payload) = payload_on(tx, agent, key)? {
+            existing_records.push(decode_canonical_on(tx, agent, key, &payload)?);
+        }
     }
-    let existing_records = selected
-        .iter()
-        .filter_map(|key| {
-            // The retired fallback has already loaded the WorkExecution before-image
-            // in this transaction. Use that projection only for relationship discovery;
-            // qualification below still verifies the raw stored evidence.
-            if let Some(record) = retired_work
-                .filter(|_| key.family == Family::WorkExecution)
-                .and_then(|work| work.get(&key.id))
-            {
-                return Some(Ok(CanonicalInputEvidence::WorkExecution {
-                    work_item_id: key.id.clone(),
-                    record: record.clone(),
-                }));
-            }
-            match payload_on(tx, agent, key) {
-                Ok(Some(payload)) => Some(decode_canonical_on(tx, agent, key, &payload)),
-                Ok(None) => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
     let related = affected_projection_keys_for_agent_tx(tx, agent, &existing_records)?;
     extend_metadata_selection(&mut selected, &mut bytes, related)?;
-    let commands = commands
-        .iter()
-        .filter(|command| {
-            matches!(
-                command,
-                ExecutionProtocolCommand::Interrupt(_)
-                    | ExecutionProtocolCommand::RecoverInterruptedTaskResultClaim(_)
-                    | ExecutionProtocolCommand::RecoverUnadvancedTaskResultClaim(_)
-            )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let identity: Option<String> = tx
-        .query_row(
-            "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
-            [agent],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let (role, mut allowed) = if let Some(payload) = identity {
-        let identity: AgentIdentityRecord = serde_json::from_str(&payload)?;
-        ensure!(
-            identity.agent_id == agent && identity.incarnation > 0,
-            "offline input identity differs from canonical namespace"
-        );
-        if identity.status == AgentRegistryStatus::Deleted {
-            return Ok(absent());
+    let mut roots = BTreeSet::new();
+    for key in &selected {
+        if is_existing_member_on(tx, &scope, &binding, key)? {
+            roots.insert(key.clone());
         }
-        let scope = InputEvidenceScope {
-            agent_id: agent.into(),
-            identity_incarnation: identity.incarnation,
-        };
-        // This is the original finite cleanup scope, including same-incarnation
-        // Deleting. Ordinary writers still require an Active identity.
-        require_original_input_recovery_scope(tx, &scope)?;
-        let binding = binding_on(tx, &scope)?;
-        let mut roots = BTreeSet::new();
-        for key in &selected {
-            if is_existing_member_on(tx, &scope, &binding, key)? {
-                validate_existing_input_evidence_inner_tx(tx, &scope, key)?;
-                roots.insert(key.clone());
-            }
-        }
-        if roots.is_empty() {
-            return Ok(absent());
-        }
-        if authority.is_none() {
-            return Err(NeedsOfflineInputMaintenance(agent.into()).into());
-        }
-        let derived = derived_outcomes(&commands, &roots);
-        let proof =
-            ExistingAdmissionInputProof::prepare_tx(tx, &scope, roots.clone(), derived.clone())?;
-        let allowed: BTreeSet<Key> = roots.union(&derived).cloned().collect();
-        (RepairRole::Current(scope, proof), allowed)
-    } else {
-        let seed: Option<String> = tx.query_row("SELECT seed_id FROM episode_continuity_seeds WHERE agent_id=?1 AND identity_incarnation IS NULL AND policy_version=1", [agent], |r| r.get(0)).optional()?;
-        let Some(seed) = seed else {
-            return Ok(absent());
-        };
-        let mut roots = BTreeSet::new();
-        for key in &selected {
-            let member: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_seed_membership WHERE seed_id=?1 AND family=?2 AND record_id=?3)", params![seed, key.family.as_str(), key.id], |r| r.get(0))?;
-            if member {
-                roots.insert(key.clone());
-            }
-        }
-        if roots.is_empty() {
-            return Ok(absent());
-        }
-        if authority.is_none() {
-            return Err(NeedsOfflineInputMaintenance(agent.into()).into());
-        }
-        let scope = legacy_recovery::legacy_seed_recovery_scope_tx(tx, agent)?;
-        let prepared = legacy_recovery::prepare_unbound_seed_recovery_tx(
-            tx,
-            &scope,
-            &roots.iter().cloned().collect::<Vec<_>>(),
-        )?;
-        let derived = derived_outcomes(&commands, &roots);
-        let allowed: BTreeSet<Key> = roots.union(&derived).cloned().collect();
-        (RepairRole::Unbound(prepared), allowed)
-    };
+    }
+    if roots.is_empty() {
+        return Ok(absent());
+    }
+    if authority.is_none() {
+        return Err(NeedsOfflineInputMaintenance(agent.into()).into());
+    }
+    let derived = derived_outcomes(commands, &roots);
+    let mut allowed: BTreeSet<Key> = roots.union(&derived).cloned().collect();
     // The caller cannot smuggle an unrelated derived ID into the exact readback.
     allowed.retain(|key| selected.contains(key));
+    let proof = ExistingAdmissionInputProof::prepare_tx(tx, &scope, roots, derived)?;
     Ok(PreparedOfflineInputRepair {
         agent: agent.into(),
-        role,
+        role: RepairRole::Current(scope, proof),
         allowed,
-        commands,
     })
 }
 fn derived_outcomes(commands: &[ExecutionProtocolCommand], roots: &BTreeSet<Key>) -> BTreeSet<Key> {
@@ -242,15 +202,6 @@ impl PreparedOfflineInputRepair {
         match self.role {
             RepairRole::Current(scope, proof) => {
                 register_committed_cleanup_input_evidence_tx(tx, &scope, &records, &proof)
-            }
-            RepairRole::Unbound(prepared) => {
-                legacy_recovery::register_unbound_seed_recovery_tx(
-                    tx,
-                    &prepared,
-                    &records,
-                    &self.commands,
-                )?;
-                Ok(Default::default())
             }
             RepairRole::Unqualified => Ok(Default::default()),
         }

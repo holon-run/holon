@@ -9388,9 +9388,11 @@ impl MessageRepository<'_> {
                 insert_runtime_index_changes_tx(tx, changes)?;
             }
             let actual = committed_message_tx(tx, &stored.agent_id, &stored.id)?;
-            let facts =
-                [super::input_evidence_snapshot::CanonicalInputEvidence::Message(actual.clone())];
-            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
+            let fact =
+                super::input_evidence_snapshot::CanonicalInputEvidence::Message(actual.clone());
+            super::input_evidence_writes::acknowledge_input_append_tx(
+                tx, scope, actual, fact, inserted,
+            )
         })
     }
 }
@@ -9442,12 +9444,13 @@ impl TranscriptRepository<'_> {
                     &record.id,
                 ),
             )?;
-            append_transcript_entry_tx(tx, record)?;
+            let (_, inserted) = append_transcript_entry_tx(tx, record)?;
             let actual = committed_transcript_tx(tx, &record.agent_id, &record.id)?;
-            let facts = [
-                super::input_evidence_snapshot::CanonicalInputEvidence::Transcript(actual.clone()),
-            ];
-            super::input_evidence_writes::acknowledge_input_evidence_tx(tx, scope, actual, &facts)
+            let fact =
+                super::input_evidence_snapshot::CanonicalInputEvidence::Transcript(actual.clone());
+            super::input_evidence_writes::acknowledge_input_append_tx(
+                tx, scope, actual, fact, inserted,
+            )
         })
     }
 }
@@ -9600,33 +9603,6 @@ impl EvidenceRepository<'_> {
     }
 }
 
-fn turn_record_lacks_terminal_tx(tx: &Transaction<'_>, turn_id: &str) -> Result<bool> {
-    use rusqlite::OptionalExtension;
-    let lacks: Option<bool> = tx
-        .query_row(
-            "SELECT terminal_kind IS NULL FROM turn_records WHERE turn_id = ?1",
-            [turn_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(lacks.unwrap_or(true))
-}
-
 pub(crate) fn upsert_turn_record_tx(tx: &Transaction<'_>, record: &TurnRecord) -> Result<()> {
-    // #4675: terminalization rewrites the turn body in place; refresh the
-    // frozen input-evidence proofs in the same transaction so read-time
-    // qualification does not fail closed on the finished turn. The refreeze
-    // only runs on the terminal-absent-to-present edge and byte-verifies the
-    // pre-terminalization shape, so replays and other rewrites stay as-is.
-    let terminalizing =
-        record.terminal.is_some() && turn_record_lacks_terminal_tx(tx, &record.turn_id)?;
-    holon_storage::turn::upsert_turn_record_tx(tx, record, &super::conversation::REVISION_WRITES)?;
-    if terminalizing {
-        super::input_evidence_snapshot::refreeze::refreeze_turn_terminalization_tx(
-            tx,
-            &record.agent_id,
-            &record.turn_id,
-        )?;
-    }
-    Ok(())
+    holon_storage::turn::upsert_turn_record_tx(tx, record, &super::conversation::REVISION_WRITES)
 }

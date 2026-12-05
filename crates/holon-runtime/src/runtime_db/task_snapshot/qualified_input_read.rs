@@ -72,6 +72,10 @@ pub(super) fn prepare_task_input_read_base_tx<'a, 'tx, 'conn>(
         .rev()
         .find_map(|checkpoint| checkpoint.query_inventory.as_ref());
     if let Some(fixed) = fixed {
+        ensure!(
+            fixed.agent_id == scope.agent_id,
+            "fixed Task/Input inventory crossed agent"
+        );
         super::super::episode_snapshot::task_checkpoint::queries::validate(tx, fixed)?;
     }
     let mut read = TaskInputReadAuthorization {

@@ -196,8 +196,7 @@ fn saved(f: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
         "execution_protocol_attempts",
         "execution_protocol_outcomes",
         "execution_protocol_command_results",
-        "input_query_birth_cursors",
-        "input_query_birth_members",
+        "input_evidence_prune_tombstones",
         "scheduling_domain_current",
         "scheduling_domain_records",
         "queue_entries",
@@ -268,7 +267,8 @@ fn timer_cancel_original_receipt_replays_lost_ack_without_rewriting_input() -> R
 #[test]
 fn timer_cancel_input_or_receipt_failure_rolls_back_the_whole_original_transaction() -> Result<()> {
     for target in [
-        "UPDATE ON input_evidence_current WHEN NEW.family='work_execution'",
+        "UPDATE OF input_evidence_revision ON execution_protocol_work_items
+         WHEN NEW.input_evidence_revision IS NOT OLD.input_evidence_revision",
         "INSERT ON input_mutation_receipts",
     ] {
         let (f, prepared, work_id) = fixture()?;

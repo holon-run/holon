@@ -4,7 +4,7 @@ use crate::runtime::resident_input_evidence::{
     InputEvidenceFamily as Family, InputEvidenceKey as Key,
 };
 use crate::runtime_db::input_evidence_snapshot::{
-    register_pruned_input_evidence_tx, CanonicalInputEvidence,
+    prune_input_evidence_for_test_tx, CanonicalInputEvidence,
 };
 use crate::runtime_db::prepared_input_evidence::PreparedInputEvidence;
 
@@ -393,8 +393,7 @@ fn derived_task_input_rejects_pruned_and_foreign_existing_message_ids() -> Resul
                     &f.scope,
                     &[CanonicalInputEvidence::Message(actual)],
                 )?;
-                tx.execute("DELETE FROM messages WHERE evidence_id=?1", [&stored.id])?;
-                register_pruned_input_evidence_tx(
+                prune_input_evidence_for_test_tx(
                     tx,
                     &f.scope,
                     &[Key::new(Family::Message, &stored.id)],
@@ -437,7 +436,7 @@ fn derived_task_input_rejects_pruned_and_foreign_existing_message_ids() -> Resul
 }
 
 #[test]
-fn derived_task_message_field_tamper_and_alias_fault_roll_back_whole_business() -> Result<()> {
+fn derived_task_message_field_tamper_and_ownership_fault_roll_back_whole_business() -> Result<()> {
     for tamper in [true, false] {
         let f = initialized_task_fixture()?;
         let ledger = ledger()?;
@@ -445,7 +444,12 @@ fn derived_task_message_field_tamper_and_alias_fault_roll_back_whole_business() 
         if tamper {
             f.db.connection()?.execute_batch("CREATE TRIGGER tamper_derived_message AFTER INSERT ON messages BEGIN UPDATE messages SET payload_json=json_set(payload_json,'$.body.text','tampered actual body') WHERE evidence_id=NEW.evidence_id; END;")?;
         } else {
-            f.db.connection()?.execute_batch("CREATE TRIGGER fail_derived_message_alias BEFORE INSERT ON input_evidence_current WHEN NEW.family='message' BEGIN SELECT RAISE(ABORT,'derived Message alias fault'); END;")?;
+            f.db.connection()?.execute_batch(
+                "CREATE TRIGGER fail_derived_message_ownership
+                 BEFORE UPDATE OF input_evidence_revision ON messages
+                 WHEN NEW.input_evidence_revision IS NOT OLD.input_evidence_revision
+                 BEGIN SELECT RAISE(ABORT,'derived Message ownership fault'); END;",
+            )?;
         }
         let before = rows(&f)?;
         let p = freeze(&f, &format!("rollback:{tamper}"), command)?;
@@ -454,7 +458,7 @@ fn derived_task_message_field_tamper_and_alias_fault_roll_back_whole_business() 
             format!("{error:#}").contains(if tamper {
                 "original frozen fields"
             } else {
-                "derived Message alias fault"
+                "derived Message ownership fault"
             }),
             "{error:#}"
         );

@@ -619,11 +619,7 @@ fn qualified_result_head_uses_original_sort_and_optional_sources_are_edge_bound(
             &InputEvidenceKey::new(InputEvidenceFamily::Brief, &z.id)
         )?
         .is_empty());
-        tx.execute(
-            "DELETE FROM transcript_entries WHERE evidence_id=?1",
-            [&unqualified.id],
-        )?;
-        crate::runtime_db::input_evidence_snapshot::register_pruned_input_evidence_tx(
+        crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(
             tx,
             &scope(),
             &[InputEvidenceKey::new(

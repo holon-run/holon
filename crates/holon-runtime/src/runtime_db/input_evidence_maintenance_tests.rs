@@ -51,6 +51,7 @@ fn fixture(qualify: bool) -> Result<(tempfile::TempDir, RuntimeDb, MessageEnvelo
                 &[CanonicalInputEvidence::Message(message.clone())],
             )?;
         }
+        tx.execute_batch("DROP TABLE IF EXISTS input_evidence_current")?;
         Ok(message)
     })?;
     Ok((directory, db, message))
@@ -147,14 +148,14 @@ fn maintenance_never_qualifies_fresh_same_name_historical_row() -> Result<()> {
     Ok(())
 }
 #[test]
-fn failure_after_qualification_rolls_back_canonical_body_and_alias_revision() -> Result<()> {
+fn failure_after_qualification_rolls_back_canonical_body_and_revision() -> Result<()> {
     let (directory, db, original) = fixture(true)?;
     let lock_path = directory.path().join("runtime-maintenance.lock");
     let lease = RuntimeDbLock::try_lock(&lock_path)?;
     let authority = OfflineInputMaintenance::for_database(&db, &lease, &lock_path)?;
-    let before = db
-        .transaction(|tx| alias_on(tx, &scope(), &message_key(&original)))?
-        .unwrap();
+    let revision =
+        || db.transaction(|tx| canonical_input::revision_on(tx, &scope(), &message_key(&original)));
+    let before = revision()?.unwrap();
     let result: Result<()> = db.transaction(|tx| {
         let prepared = prepare_offline_input_repair_tx(
             tx,
@@ -169,11 +170,7 @@ fn failure_after_qualification_rolls_back_canonical_body_and_alias_revision() ->
         anyhow::bail!("rollback after qualification")
     });
     assert!(result.is_err());
-    let after = db
-        .transaction(|tx| alias_on(tx, &scope(), &message_key(&original)))?
-        .unwrap();
-    assert_eq!(before.revision, after.revision);
-    assert_eq!(before.fingerprint, after.fingerprint);
+    assert_eq!(revision()?, Some(before));
     assert_eq!(stored_message(&db, &original.id)?, original);
     Ok(())
 }
@@ -204,7 +201,7 @@ fn maintenance_capability_rejects_wrong_lock_path_and_database() -> Result<()> {
 }
 
 #[test]
-fn maintenance_advances_only_fixed_unbound_seed_without_inventing_identity() -> Result<()> {
+fn maintenance_does_not_grant_input_evidence_to_unbound_history() -> Result<()> {
     use crate::runtime_db::migrations::{apply_migration, ensure_migration_table, MIGRATIONS};
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("runtime.sqlite");
@@ -236,12 +233,11 @@ fn maintenance_advances_only_fixed_unbound_seed_without_inventing_identity() -> 
     };
     drop(connection);
     let db = RuntimeDb::open_and_migrate(&path, directory.path().join("runtime.lock"))?;
-    let seed =
-        db.transaction(|tx| legacy_recovery::legacy_seed_recovery_scope_tx(tx, "agent-a"))?;
-    let original_fingerprint: String = db.connection()?.query_row("SELECT fingerprint_json FROM input_evidence_eligibility WHERE seed_id=?1 AND family='message' AND record_id=?2", params![seed.seed_id, original.id], |r| r.get(0))?;
-    let lock_path = directory.path().join("runtime-maintenance.lock");
-    let lease = RuntimeDbLock::try_lock(&lock_path)?;
-    let authority = OfflineInputMaintenance::for_database(&db, &lease, &lock_path)?;
+    db.connection()?.execute_batch(
+        "DROP VIEW IF EXISTS input_evidence_seed_membership;
+         DROP TABLE IF EXISTS input_evidence_current;
+         DROP TABLE IF EXISTS input_evidence_seed_recovery_current;",
+    )?;
     db.transaction(|tx| {
         let prepared = prepare_offline_input_repair_tx(
             tx,
@@ -249,23 +245,19 @@ fn maintenance_advances_only_fixed_unbound_seed_without_inventing_identity() -> 
             "agent-a",
             &[message_key(&original)],
             &[],
-            Some(&authority),
+            None,
         )?;
         upsert_message_tx(tx, &changed(&original))?;
-        prepared.finish_tx(tx)?;
-        let current = fingerprint_on(tx, "agent-a", &message_key(&original))?.unwrap();
-        require_eligible(
-            tx,
-            &Binding {
-                seed_id: Some(seed.seed_id.clone()),
-            },
-            &message_key(&original),
-            &current,
+        assert!(prepared.finish_tx(tx)?.records.is_empty());
+        let incarnation: Option<u64> = tx.query_row(
+            "SELECT identity_incarnation FROM messages WHERE evidence_id=?1",
+            [&original.id],
+            |r| r.get(0),
         )?;
+        assert_eq!(incarnation, None);
         Ok(())
     })?;
-    let unchanged: String = db.connection()?.query_row("SELECT fingerprint_json FROM input_evidence_eligibility WHERE seed_id=?1 AND family='message' AND record_id=?2", params![seed.seed_id, original.id], |r| r.get(0))?;
-    assert_eq!(original_fingerprint, unchanged);
+    assert_eq!(stored_message(&db, &original.id)?, changed(&original));
     let identity_count: i64 = db.connection()?.query_row(
         "SELECT COUNT(*) FROM agent_identities WHERE agent_id='agent-a'",
         [],

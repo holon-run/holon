@@ -240,11 +240,13 @@ fn prove_empty_summary_domains(tx: &Transaction<'_>, scope: &InputEvidenceScope)
         ("briefs", "agent_id"),
         ("turn_records", "agent_id"),
         ("tool_executions", "agent_id"),
+        ("transcript_entries", "agent_id"),
         ("execution_protocol_attempts", "agent_id"),
+        ("execution_protocol_outcomes", "agent_id"),
         ("execution_protocol_work_items", "agent_id"),
         ("work_prune_tombstones", "agent_id"),
         ("task_domain_records", "agent_id"),
-        ("input_evidence_current", "agent_id"),
+        ("input_evidence_prune_tombstones", "agent_id"),
         ("task_domain_import_inventory", "agent_id"),
     ] {
         let nonempty: bool = tx.query_row(
@@ -268,9 +270,7 @@ fn prove_empty_summary_domains(tx: &Transaction<'_>, scope: &InputEvidenceScope)
               AND (json_type(i.roots_json,'$.work_domain_checkpoint.record_digests') IS NOT 'object'
                    OR EXISTS(SELECT 1 FROM json_each(i.roots_json,'$.work_domain_checkpoint.record_digests'))))
           AND EXISTS(SELECT 1 FROM task_domain_captures t WHERE t.seed_id=c.seed_id)
-          AND EXISTS(SELECT 1 FROM input_evidence_captures i WHERE i.seed_id=c.seed_id)
           AND NOT EXISTS(SELECT 1 FROM task_domain_eligibility t WHERE t.seed_id=c.seed_id)
-          AND NOT EXISTS(SELECT 1 FROM input_evidence_eligibility i WHERE i.seed_id=c.seed_id)
           AND NOT EXISTS(SELECT 1 FROM episode_continuity_members e WHERE e.seed_id=c.seed_id))))",
         params![scope.agent_id, scope.identity_incarnation],
         |row| row.get(0),

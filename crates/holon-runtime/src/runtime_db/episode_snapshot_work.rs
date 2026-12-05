@@ -376,27 +376,14 @@ fn absent_source(
     family: &str,
     id: &str,
 ) -> Result<CompletionSourceAvailability> {
-    for table in [
-        "input_evidence_current",
-        "input_evidence_eligibility",
-        "input_evidence_seed_recovery_current",
-    ] {
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [table],
+    if root_table_available(tables, "input_evidence_prune_tombstones") {
+        let pruned: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones
+                           WHERE family=?1 AND record_id=?2)",
+            params![family, id],
             |row| row.get(0),
         )?;
-        if exists {
-            let known: bool = connection.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE family=?1 AND record_id=?2)"),
-                params![family, id],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                !known,
-                "Work completion source is qualified or pruned but unavailable"
-            );
-        }
+        ensure!(!pruned, "Work completion source is pruned");
     }
     Ok(if root_table_available(tables, canonical_table) {
         CompletionSourceAvailability::GlobalAbsent

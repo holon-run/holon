@@ -189,53 +189,31 @@ fn qualified_payload(
         InputEvidenceFamily::Message => ("messages", "evidence_id"),
         _ => anyhow::bail!("invalid completion source family"),
     };
-    let alias: Option<(u64, Option<String>, String)> = tx
-        .query_row(
-            "SELECT revision,content_digest,availability FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
-            params![scope.agent_id, scope.identity_incarnation, key.family.as_str(), key.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let (revision, expected) = if let Some((revision, expected, status)) = alias {
-        ensure!(
-            status == "present" && revision > 0,
-            "completion source is pruned or unprepared"
-        );
-        (revision, expected)
-    } else {
-        ensure!(
-            super::super::input_evidence_snapshot::existing_cleanup_input_evidence_member_tx(
-                tx, scope, key,
-            )?,
-            "completion owner was not qualified before observing its edge"
-        );
-        (0, None)
-    };
-    let (agent, bytes): (String, usize) = tx.query_row(
-        &format!("SELECT agent_id,length(CAST(payload_json AS BLOB)) FROM {table} WHERE {id}=?1"),
-        [&key.id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    use super::super::input_evidence_snapshot::canonical_input;
+    let revision = canonical_input::revision_on(tx, scope, key)?
+        .context("completion source has no scoped ownership")?;
     ensure!(
-        agent == scope.agent_id,
-        "completion source belongs to another agent"
+        canonical_input::prune_revision_on(tx, scope, key)?.is_none(),
+        "completion source is pruned"
     );
+    let bytes: usize = tx.query_row(
+        &format!(
+            "SELECT length(CAST(payload_json AS BLOB)) FROM {table}
+                  WHERE agent_id=?1 AND identity_incarnation=?2 AND {id}=?3"
+        ),
+        params![scope.agent_id, scope.identity_incarnation, key.id],
+        |row| row.get(0),
+    )?;
     observe_metadata(1, bytes)?;
     let (payload, hash): (String, Option<String>) = tx.query_row(
-        &format!("SELECT payload_json,content_hash FROM {table} WHERE {id}=?1"),
-        [&key.id],
+        &format!(
+            "SELECT payload_json,content_hash FROM {table}
+                  WHERE agent_id=?1 AND identity_incarnation=?2 AND {id}=?3"
+        ),
+        params![scope.agent_id, scope.identity_incarnation, key.id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let actual_digest = digest(payload.as_bytes());
-    if expected
-        .as_deref()
-        .is_some_and(|expected| expected != actual_digest)
-    {
-        tracing::debug!(
-            record_id = %key.id,
-            "completion source shadow digest drifted from canonical payload; trusting canonical row"
-        );
-    }
     if super::super::input_evidence_snapshot::validate_completion_payload_hash_tx(
         key,
         &payload,
@@ -287,7 +265,7 @@ fn source_absence_with_scope(
         let _ = proven_payload_with_scope(tx, scope, key, read)?;
         return Ok(None);
     }
-    let known:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family=?1 AND record_id=?2 UNION ALL SELECT 1 FROM input_evidence_eligibility WHERE family=?1 AND record_id=?2 UNION ALL SELECT 1 FROM input_evidence_seed_recovery_current WHERE family=?1 AND record_id=?2)",params![key.family.as_str(),key.id],|row|row.get(0))?;
+    let known = super::super::input_evidence_snapshot::canonical_input::known_on(tx, key)?;
     ensure!(
         !known,
         "completion source is unavailable or pruned, not globally absent"

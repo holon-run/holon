@@ -1,5 +1,6 @@
 use super::timer_cancel_input_tests::{
-    assert_qualified_canonical, execution_qualifications, fixture, observe_execution, waiting_work,
+    assert_cold_execution_read_observes_raw_change, assert_qualified_canonical, fixture,
+    observe_execution, waiting_work,
 };
 use super::*;
 use crate::runtime::resident_input_evidence::{
@@ -7,9 +8,6 @@ use crate::runtime::resident_input_evidence::{
     QualifiedInputEvidence,
 };
 use crate::runtime::tests::support::seed_live_waiting_work_execution;
-use crate::runtime_db::input_evidence_snapshot::{
-    load_input_evidence_snapshot_tx, InputEvidenceLoadRequest, InputEvidenceSnapshotError,
-};
 use crate::runtime_db::transitions::{PreparedInputTransition, PreparedTimerTransition};
 
 fn boundary_rows(runtime: &RuntimeHandle, queries: &[&str]) -> Result<Vec<Vec<String>>> {
@@ -38,7 +36,7 @@ const EXECUTION_QUERIES: &[&str] = &[
     "SELECT * FROM execution_protocol_work_items",
     "SELECT * FROM execution_protocol_attempts",
     "SELECT * FROM execution_protocol_outcomes",
-    "SELECT * FROM input_evidence_current WHERE family='work_execution'",
+    "SELECT * FROM input_evidence_prune_tombstones WHERE family='work_execution'",
 ];
 
 async fn assert_boundary_execution_unchanged(
@@ -61,58 +59,6 @@ async fn assert_boundary_execution_unchanged(
             .as_ref(),
         observed
     );
-    Ok(())
-}
-
-fn assert_boundary_raw_change_fails_closed(
-    runtime: &RuntimeHandle,
-    observed: &QualifiedInputEvidence,
-) -> Result<()> {
-    let PreparedInputEvidence::WorkExecution {
-        work_item_id,
-        record,
-    } = &observed.record
-    else {
-        panic!("expected WorkExecution");
-    };
-    let qualifications = execution_qualifications(runtime)?;
-    runtime.runtime_db().transaction(|tx| {
-        assert_eq!(
-            tx.execute(
-                "UPDATE execution_protocol_work_items
-                 SET payload_json=json_set(payload_json, '$.source_revision', ?1)
-                 WHERE agent_id=?2 AND work_item_id=?3",
-                rusqlite::params![
-                    record.source_revision + 1,
-                    observed.locator.scope.agent_id,
-                    work_item_id,
-                ],
-            )?,
-            1
-        );
-        Ok(())
-    })?;
-    let request = InputEvidenceLoadRequest {
-        query: None,
-        windows: Vec::new(),
-        mandatory_roots: [Key::new(Family::WorkExecution, work_item_id)]
-            .into_iter()
-            .collect(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit: 512,
-        byte_limit: 1024 * 1024,
-    };
-    // Under #4707, read-only snapshot loads observe canonical WorkExecution
-    // without mutating qualification rows.
-    let loaded = runtime
-        .runtime_db()
-        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &observed.locator.scope, &request))?;
-    assert!(matches!(
-        loaded,
-        crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(_)
-    ));
-    assert_eq!(execution_qualifications(runtime)?, qualifications);
     Ok(())
 }
 
@@ -196,7 +142,7 @@ async fn timer_cancel_input_boundary_admitted_trigger_is_not_retracted() -> Resu
     assert_eq!(runtime.agent_state().await?.pending, pending);
     assert_eq!(boundary_rows(&runtime, EXECUTION_QUERIES)?, before);
     assert_boundary_execution_unchanged(&runtime, &observed).await?;
-    assert_boundary_raw_change_fails_closed(&runtime, &observed)?;
+    assert_cold_execution_read_observes_raw_change(&runtime, &observed)?;
     Ok(())
 }
 
@@ -269,7 +215,7 @@ async fn cancel_excluding_changed_work(completed: bool) -> Result<()> {
     } else {
         assert_boundary_execution_unchanged(&runtime, &observed).await?;
     }
-    assert_boundary_raw_change_fails_closed(&runtime, &observed)?;
+    assert_cold_execution_read_observes_raw_change(&runtime, &observed)?;
     Ok(())
 }
 
@@ -349,9 +295,13 @@ async fn timer_cancel_input_boundary_original_command_rejects_foreign_and_stale_
             "SELECT * FROM execution_protocol_work_items",
             "SELECT * FROM execution_protocol_attempts",
             "SELECT * FROM execution_protocol_outcomes",
-            "SELECT * FROM input_evidence_current",
-            "SELECT * FROM input_query_birth_cursors",
-            "SELECT * FROM input_query_birth_members",
+            "SELECT * FROM messages",
+            "SELECT * FROM turn_records",
+            "SELECT * FROM tool_executions",
+            "SELECT * FROM briefs",
+            "SELECT * FROM transcript_entries",
+            "SELECT * FROM input_evidence_prune_tombstones",
+            "SELECT * FROM runtime_sequences WHERE domain='input_evidence_birth'",
             "SELECT * FROM input_mutation_receipts",
         ];
         let before = boundary_rows(&runtime, &queries)?;

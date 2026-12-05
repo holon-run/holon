@@ -96,8 +96,13 @@ fn clear_binding(tx: &Transaction<'_>) -> Result<()> {
 
 #[test]
 fn claim_only_successor_assignment_stays_exact_after_cold_read() -> Result<()> {
-    let (_dir, db, first, next) = fixture()?;
+    let (_dir, db, first, mut next) = fixture()?;
     let incoming = db.transaction(|tx| {
+        // Once the live activation binding is gone, the successor must
+        // retain its own canonical started-Turn relation.
+        next.run_id = Some("successor-run".into());
+        next.turn_id = Some("successor-turn".into());
+        store_attempt(tx, &next)?;
         clear_binding(tx)?;
         let (incoming, _) = append_message_tx(
             tx,
@@ -155,19 +160,19 @@ fn claim_only_successor_exclusion_requires_exact_canonical_evidence() -> Result<
         "agent",
         "binding",
         "provenance",
-        "proof",
         "activation",
         "namespace",
         "retired-namespace",
-        "missing-turn",
-        "turn-agent",
+        "turn-namespace",
         "fork",
         "prior-source",
-        "prior-fence",
     ] {
         let (_dir, db, mut first, mut next) = fixture()?;
         db.transaction(|tx| {
             if change != "activation" {
+                next.run_id = Some("successor-run".into());
+                next.turn_id = Some("successor-turn".into());
+                store_attempt(tx, &next)?;
                 clear_binding(tx)?;
             }
             match change {
@@ -176,15 +181,6 @@ fn claim_only_successor_exclusion_requires_exact_canonical_evidence() -> Result<
                 "agent" => next.agent_id = "other-agent".into(),
                 "binding" => next.binding = ExecutionBinding::AgentLifecycle { agent_id: "agent-a".into() },
                 "provenance" => next.provenance.correlation_id = Some("unrelated".into()),
-                "proof" => {
-                    let mut proof: serde_json::Value = serde_json::from_str(&tx.query_row(
-                        "SELECT attempt_turn_proof_json FROM input_evidence_current WHERE record_id=?1",
-                        [&next.attempt_id], |r| r.get::<_, String>(0),
-                    )?)?;
-                    proof["fences"]["host_registry_revision"] = serde_json::json!(900);
-                    tx.execute("UPDATE input_evidence_current SET attempt_turn_proof_json=?1 WHERE record_id=?2",
-                        params![serde_json::to_string(&proof)?, next.attempt_id])?;
-                }
                 "activation" => {
                     let mut state = AgentState::new("agent-a");
                     let mut binding = successor_binding("unrelated");
@@ -193,7 +189,7 @@ fn claim_only_successor_exclusion_requires_exact_canonical_evidence() -> Result<
                     upsert_agent_state_tx(tx, &state)?;
                 }
                 "namespace" => {
-                    tx.execute("UPDATE input_evidence_current SET identity_incarnation=2 WHERE record_id=?1",
+                    tx.execute("UPDATE execution_protocol_attempts SET identity_incarnation=2 WHERE attempt_id=?1",
                         [&next.attempt_id])?;
                 }
                 "retired-namespace" => {
@@ -201,18 +197,18 @@ fn claim_only_successor_exclusion_requires_exact_canonical_evidence() -> Result<
                     identity.incarnation = 2;
                     upsert_agent_identity_tx(tx, &identity)?;
                 }
-                "missing-turn" => { tx.execute("DELETE FROM turn_records WHERE turn_id='successor-turn'", [])?; }
-                "turn-agent" => {
-                    let payload: String = tx.query_row("SELECT payload_json FROM turn_records WHERE turn_id='successor-turn'", [], |r| r.get(0))?;
-                    let mut turn: TurnRecord = serde_json::from_str(&payload)?;
-                    turn.agent_id = "other-agent".into();
-                    tx.execute("UPDATE turn_records SET payload_json=?1 WHERE turn_id='successor-turn'", [serde_json::to_string(&turn)?])?;
+                "turn-namespace" => {
+                    tx.execute("UPDATE turn_records SET identity_incarnation=2 WHERE turn_id='successor-turn'", [])?;
+                    assert!(attempt_turn::for_current(tx, &scope(), &binding_on(tx, &scope())?, &next).is_err());
+                    next.run_id = None;
+                    store_attempt(tx, &next)?;
                 }
                 "fork" => {
                     let mut fork = next.clone();
                     fork.attempt_id = "fork".into();
                     fork.terminal_outcome_id = Some("fork-outcome".into());
                     store_attempt(tx, &fork)?;
+                    canonical_input::write_tx(tx, &scope(), &Key::new(Family::Attempt, &fork.attempt_id))?;
                     let outcome = ExecutionOutcomeRecord {
                         outcome_id: "fork-outcome".into(),
                         attempt_id: fork.attempt_id.clone(),
@@ -227,26 +223,21 @@ fn claim_only_successor_exclusion_requires_exact_canonical_evidence() -> Result<
                     )?;
                 }
                 "prior-source" => first.source.generation += 1,
-                "prior-fence" => first.admitted_fences.host_registry_revision += 1,
                 _ => unreachable!(),
             }
             if matches!(change, "parent" | "source" | "agent" | "binding" | "provenance") {
                 tx.execute("UPDATE execution_protocol_attempts SET payload_json=?1 WHERE attempt_id=?2",
                     params![serde_json::to_string(&next)?, next.attempt_id])?;
             }
-            let aliases: i64 = tx.query_row("SELECT COUNT(*) FROM input_evidence_current", [], |r| r.get(0))?;
+            let first_key = Key::new(Family::Attempt, &first.attempt_id);
+            let revision = canonical_input::revision_on(tx, &scope(), &first_key)?;
             let result = attempt_turn::for_current(tx, &scope(), &binding_on(tx, &scope())?, &first);
-            match result {
-                Ok(proof) => {
-                    assert!(!matches!(change, "proof" | "retired-namespace" | "missing-turn" | "turn-agent" | "prior-source" | "prior-fence"));
-                    assert!(proof.turn_keys.contains(&Key::new(Family::Turn, "successor-turn")), "{change}");
-                }
-                Err(error) => assert!(
-                    matches!(change, "agent" | "proof" | "retired-namespace" | "missing-turn" | "turn-agent" | "prior-source" | "prior-fence"),
-                    "{change}: {error:#}"
-                ),
+            if matches!(change, "agent" | "retired-namespace" | "turn-namespace") {
+                assert!(result.is_err(), "{change}");
+            } else {
+                assert!(result?.turn_keys.contains(&Key::new(Family::Turn, "successor-turn")), "{change}");
             }
-            assert_eq!(aliases, tx.query_row("SELECT COUNT(*) FROM input_evidence_current", [], |r| r.get::<_, i64>(0))?);
+            assert_eq!(revision, canonical_input::revision_on(tx, &scope(), &first_key)?);
             Ok(())
         })?;
     }
@@ -254,14 +245,11 @@ fn claim_only_successor_exclusion_requires_exact_canonical_evidence() -> Result<
 }
 
 #[test]
-fn claim_only_successor_never_erases_started_or_first_capture_evidence() -> Result<()> {
+fn claim_only_successor_never_erases_started_evidence_or_requires_a_prior_capture() -> Result<()> {
     for change in ["run", "hint", "binding", "nonempty-prior", "first-capture"] {
         let (_dir, db, mut first, _next) = fixture()?;
         db.transaction(|tx| {
-            let mut prior = alias_on(tx, &scope(), &Key::new(Family::Attempt, &first.attempt_id))?
-                .unwrap()
-                .attempt_turn_proof
-                .unwrap();
+            let mut prior = AttemptTurnProof::for_output(&first, BTreeSet::new());
             match change {
                 "run" => first.run_id = Some("started-run".into()),
                 "hint" => first.turn_id = Some("successor-turn".into()),
@@ -284,14 +272,35 @@ fn claim_only_successor_never_erases_started_or_first_capture_evidence() -> Resu
                 &first,
                 (change != "first-capture").then_some(&prior),
             )?;
-            assert!(
+            assert_eq!(
                 proof
                     .turn_keys
                     .contains(&Key::new(Family::Turn, "successor-turn")),
+                change != "first-capture",
                 "{change}"
             );
             Ok(())
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn closed_claim_cannot_adopt_a_late_qualified_hint() -> Result<()> {
+    let (_dir, db) = fresh()?;
+    let mut claim = claim_only_attempt(&db)?;
+    interrupt_claim(&db, claim.clone())?;
+    claim.state = ExecutionAttemptState::Interrupted;
+    claim.terminal_outcome_id = Some("claim-interruption".into());
+    claim.terminal_at = Some(time().to_rfc3339());
+    db.transaction(|tx| {
+        assert!(attempt_turn::observe(tx, Some(&scope()), &claim, None)?
+            .turn_keys
+            .is_empty());
+        let turn = TurnRecord::new("agent-a", "claim-turn", 1);
+        upsert_turn_record_tx(tx, &turn)?;
+        canonical_input::write_tx(tx, &scope(), &Key::new(Family::Turn, &turn.turn_id))?;
+        assert!(attempt_turn::observe(tx, Some(&scope()), &claim, None).is_err());
+        Ok(())
+    })
 }

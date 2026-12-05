@@ -4,7 +4,7 @@
 //! byte-verified predicates, a closed-set candidate scan, and per-family
 //! `runtime_metadata` counters. Drift matching neither predicate stays
 //! untouched in SQL while `#4707` reads trust canonical rows without quarantining.
-use super::*;
+use super::{v113_work_execution_tests::insert_historical_writer_proof, *};
 use crate::domain::execution_protocol::{
     self, ExecutionProtocolState, WorkItemExecutionRecord, WorkItemExecutionState,
 };
@@ -66,17 +66,7 @@ fn freeze_turn_evidence(db: &RuntimeDb, turn_id: &str) -> Result<String> {
         let mut fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
         let payload = payload_on(tx, "agent-a", &key)?.unwrap();
         let digest = bytes_digest(payload.as_bytes());
-        upsert_alias_tx(
-            tx,
-            &scope,
-            &key,
-            &fingerprint,
-            Some(&digest),
-            true,
-            None,
-            "committed_writer",
-            None,
-        )?;
+        insert_historical_writer_proof(tx, &scope, &key, &fingerprint, &digest, Some("seed-a"))?;
         fingerprint.frozen_payload_digest = Some(digest.clone());
         let proof = serde_json::to_string(&fingerprint)?;
         tx.execute(
@@ -151,18 +141,6 @@ fn current_payload_digest(db: &RuntimeDb, turn_id: &str) -> Result<String> {
     })
 }
 
-fn observe_turn_digest(db: &RuntimeDb, turn_id: &str) -> Result<String> {
-    let scope = scope();
-    let key = Key::new(Family::Turn, turn_id);
-    db.transaction(|tx| {
-        let binding = binding_on(tx, &scope)?;
-        let fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
-        let observed =
-            observe_input_qualification_tx(tx, &scope, &binding, &key, fingerprint, true)?;
-        Ok(observed.digest)
-    })
-}
-
 /// Register a waiting work execution record (source_revision 1, generation
 /// 1) for the repair-tool drift fixtures.
 fn waiting_work_item(db: &RuntimeDb, work_item_id: &str) -> Result<()> {
@@ -192,17 +170,7 @@ fn freeze_work_execution_evidence(db: &RuntimeDb, work_item_id: &str) -> Result<
         let mut fingerprint = fingerprint_on(tx, "agent-a", &key)?.unwrap();
         let payload = payload_on(tx, "agent-a", &key)?.unwrap();
         let digest = bytes_digest(payload.as_bytes());
-        upsert_alias_tx(
-            tx,
-            &scope,
-            &key,
-            &fingerprint,
-            Some(&digest),
-            true,
-            None,
-            "committed_writer",
-            None,
-        )?;
+        insert_historical_writer_proof(tx, &scope, &key, &fingerprint, &digest, Some("seed-a"))?;
         fingerprint.frozen_payload_digest = Some(digest.clone());
         tx.execute(
             "INSERT INTO input_evidence_eligibility
@@ -322,7 +290,6 @@ fn v124_repairs_terminal_turn_and_repair_tool_work_execution_drift() -> Result<(
     let path = directory.path().join("state/runtime.sqlite");
     let lock = directory.path().join("state/runtime.lock");
     let db = RuntimeDb::open_and_migrate(&path, &lock)?;
-    let scope = scope();
     bind_agent_a(&db)?;
 
     // Terminalization drift: the pre-#4675 write advanced the turn body
@@ -334,14 +301,11 @@ fn v124_repairs_terminal_turn_and_repair_tool_work_execution_drift() -> Result<(
     legacy_terminalize(&db, &record)?;
     let finished_digest = current_payload_digest(&db, turn_id)?;
     assert_ne!(in_flight_digest, finished_digest);
-    // Pre-migration canonical read already succeeds under #4707 while SQL proofs are still pre-migration.
-    assert_eq!(observe_turn_digest(&db, turn_id)?, finished_digest);
 
     // Repair-tool drift: the pre-#4699 rewrite substituted
     // `$.source_revision` 1->2 without re-freezing. The byte length is
     // unchanged; only the frozen revision_marker exposes the drift.
     let work_item_id = "work-v124-tool-rewrite";
-    let work_key = Key::new(Family::WorkExecution, work_item_id);
     waiting_work_item(&db, work_item_id)?;
     let pre_repair_digest = freeze_work_execution_evidence(&db, work_item_id)?;
     legacy_repair_tool_rewrite(&db, work_item_id, 2, true)?;
@@ -355,14 +319,6 @@ fn v124_repairs_terminal_turn_and_repair_tool_work_execution_drift() -> Result<(
         Ok(bytes_digest(payload.as_bytes()))
     })?;
     assert_ne!(pre_repair_digest, post_repair_digest);
-    db.transaction(|tx| {
-        let binding = binding_on(tx, &scope)?;
-        let fingerprint = fingerprint_on(tx, "agent-a", &work_key)?.unwrap();
-        let observed =
-            observe_input_qualification_tx(tx, &scope, &binding, &work_key, fingerprint, true)?;
-        assert_eq!(observed.digest, post_repair_digest);
-        Ok(())
-    })?;
 
     // Re-run the real v124 repair migration against the drifted rows.
     rerun_migration(
@@ -371,9 +327,8 @@ fn v124_repairs_terminal_turn_and_repair_tool_work_execution_drift() -> Result<(
         124,
     )?;
 
-    // The finished turn qualifies again and every membership proof advanced:
+    // Every historical Turn membership proof advanced:
     // row completeness across both capture phases, byte-identical digests.
-    assert_eq!(observe_turn_digest(&db, turn_id)?, finished_digest);
     let finished_bytes: usize = db.with_read(|connection| {
         let len = connection.query_row(
             "SELECT length(CAST(payload_json AS BLOB)) FROM turn_records WHERE turn_id=?1",
@@ -416,29 +371,12 @@ fn v124_repairs_terminal_turn_and_repair_tool_work_execution_drift() -> Result<(
         Ok(())
     })?;
 
-    // The repaired work item qualifies on the post-rewrite body.
-    db.transaction(|tx| {
-        let binding = binding_on(tx, &scope)?;
-        let fingerprint = fingerprint_on(tx, "agent-a", &work_key)?.unwrap();
-        assert_eq!(fingerprint.revision_marker, "2:1:waiting");
-        let observed =
-            observe_input_qualification_tx(tx, &scope, &binding, &work_key, fingerprint, true)?;
-        assert_eq!(observed.digest, post_repair_digest);
-        let CanonicalInputEvidence::WorkExecution {
-            work_item_id: observed_id,
-            record,
-        } = observed.canonical.unwrap()
-        else {
-            panic!("expected WorkExecution canonical evidence");
-        };
-        assert_eq!(observed_id, work_item_id);
-        assert_eq!(record.source_revision, 2);
-        assert!(matches!(
-            record.state,
-            WorkItemExecutionState::Waiting { generation: 1, .. }
-        ));
-        Ok(())
-    })?;
+    let work_proofs = work_proofs_snapshot(&db, work_item_id)?;
+    assert_eq!(work_proofs.len(), 2);
+    for proof in &work_proofs {
+        assert!(proof.contains(&post_repair_digest));
+        assert!(proof.contains("2:1:waiting"));
+    }
 
     // Counters: family-separated, per-table, closed set with nothing left.
     let report = v124_report(&db)?;
@@ -478,7 +416,6 @@ fn v124_leaves_non_matching_drift_untouched_in_sql() -> Result<()> {
     let path = directory.path().join("state/runtime.sqlite");
     let lock = directory.path().join("state/runtime.lock");
     let db = RuntimeDb::open_and_migrate(&path, &lock)?;
-    let scope = scope();
     bind_agent_a(&db)?;
 
     // (a) A non-terminal payload rewrite: neither family predicate applies.
@@ -520,7 +457,6 @@ fn v124_leaves_non_matching_drift_untouched_in_sql() -> Result<()> {
     // (c) Repair-tool drift without the reconciliation audit record: the
     // byte-verified reconstruction has no durable basis.
     let orphan_id = "work-v124-no-audit";
-    let orphan_key = Key::new(Family::WorkExecution, orphan_id);
     waiting_work_item(&db, orphan_id)?;
     freeze_work_execution_evidence(&db, orphan_id)?;
     legacy_repair_tool_rewrite(&db, orphan_id, 2, false)?;
@@ -532,12 +468,8 @@ fn v124_leaves_non_matching_drift_untouched_in_sql() -> Result<()> {
         124,
     )?;
 
-    // (a) Nothing advanced in SQL; canonical read returns the current Turn digest.
+    // (a) The non-terminal rewrite does not advance any historical proof.
     assert_eq!(turn_proofs_snapshot(&db, smuggled_id)?, smuggled_before);
-    assert_eq!(
-        observe_turn_digest(&db, smuggled_id)?,
-        current_payload_digest(&db, smuggled_id)?
-    );
     // (b) The Current alias advanced (it byte-verifies); the tampered seed
     // proofs stayed untouched in SQL.
     let tampered_after = turn_proofs_snapshot(&db, tampered_id)?;
@@ -557,30 +489,8 @@ fn v124_leaves_non_matching_drift_untouched_in_sql() -> Result<()> {
             .map_or(true, |v| v.is_null()));
         Ok(())
     })?;
-    assert_eq!(observe_turn_digest(&db, tampered_id)?, tampered_finished);
-    // Drop the resident alias so qualification replays from the fixed seed
-    // membership and verifies canonical Turn read still succeeds.
-    db.transaction(|tx| {
-        let deleted = tx.execute(
-            "DELETE FROM input_evidence_current
-             WHERE agent_id='agent-a' AND family='turn' AND record_id=?1",
-            params![tampered_id],
-        )?;
-        assert_eq!(deleted, 1);
-        Ok(())
-    })?;
-    assert_eq!(observe_turn_digest(&db, tampered_id)?, tampered_finished);
-    // (c) Nothing advanced in SQL; canonical read returns current WorkExecution digest.
+    // (c) The unprovable WorkExecution proof remains untouched.
     assert_eq!(work_proofs_snapshot(&db, orphan_id)?, orphan_before);
-    db.transaction(|tx| {
-        let binding = binding_on(tx, &scope)?;
-        let fingerprint = fingerprint_on(tx, "agent-a", &orphan_key)?.unwrap();
-        let payload = payload_on(tx, "agent-a", &orphan_key)?.unwrap();
-        let observed =
-            observe_input_qualification_tx(tx, &scope, &binding, &orphan_key, fingerprint, true)?;
-        assert_eq!(observed.digest, bytes_digest(payload.as_bytes()));
-        Ok(())
-    })?;
 
     // Closed-set counters: only what byte-verifies repaired, the rest
     // counted and left for diagnosis.
@@ -655,10 +565,6 @@ fn v121_fence_retirement_still_repairs_through_v123_then_v124() -> Result<()> {
         Ok(())
     })?;
     let pre_v123_proofs = turn_proofs_snapshot(&db, turn_id)?;
-    assert_eq!(
-        observe_turn_digest(&db, turn_id)?,
-        current_payload_digest(&db, turn_id)?
-    );
 
     // Re-run the chain in order: v123 repairs the fence-retirement shape,
     // v124 runs after it on healthy rows.
@@ -675,10 +581,6 @@ fn v121_fence_retirement_still_repairs_through_v123_then_v124() -> Result<()> {
     )?;
 
     // The v121 shape still heals and v124 reports a clean closed set.
-    assert_eq!(
-        observe_turn_digest(&db, turn_id)?,
-        current_payload_digest(&db, turn_id)?
-    );
     let report = v124_report(&db)?;
     assert_eq!(
         report["repaired_terminal_turn"],

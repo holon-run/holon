@@ -1528,6 +1528,7 @@ async fn continuation_dispatch_scenario(
             assert_wait_generation(failed_generation.unwrap() + 2);
             assert_recovery_source_accepts_only_exact_interrupted_replay(&runtime);
         }
+        let mut batchless_replay = None;
         if matches!(
             fault,
             ContinuationDispatchFault::HttpFailureInterruptedReplay
@@ -1712,6 +1713,7 @@ async fn continuation_dispatch_scenario(
                 .admitted_fences
                 .work_item_generation
                 .unwrap();
+            let replay_attempt_id = admission.attempt.attempt_id.clone();
             let result = Box::pin(runtime.process_message_with_plan_deferred(
                 replay.message.clone(),
                 replay.dispatch_plan,
@@ -1723,6 +1725,7 @@ async fn continuation_dispatch_scenario(
                 terminal.turn_record.replay.as_ref().unwrap().source_turn_id,
                 interrupted.turn_id
             );
+            let replay_turn_id = terminal.turn_record.turn_id.clone();
             assert_eq!(server.calls.load(Ordering::SeqCst), 2);
             runtime
                 .finish_scheduled_message_processing(
@@ -1733,6 +1736,9 @@ async fn continuation_dispatch_scenario(
                 )
                 .await
                 .unwrap();
+            if matches!(kind, ContinuationDispatch::TimerWait) {
+                batchless_replay = Some((replay_attempt_id, replay_turn_id));
+            }
             assert_wait_generation(replay_generation + 1);
             let after = runtime.latest_work_item(&waiter.id).await.unwrap().unwrap();
             assert_eq!(after.blocked_by, blocked.blocked_by);
@@ -1874,6 +1880,13 @@ async fn continuation_dispatch_scenario(
                         | ContinuationDispatchFault::HttpFailureInterruptedReplay
                 )) + usize::from(should_recover)
             );
+            if let Some((replay_attempt_id, replay_turn_id)) = batchless_replay {
+                // Check after the next Turn has settled, outside any transient
+                // execution binding that could independently prove the replay.
+                assert_batchless_replay_cold_edge(&runtime, &replay_attempt_id, &replay_turn_id)
+                    .await
+                    .unwrap();
+            }
         }
     }
     let after = runtime.latest_work_item(&waiter.id).await.unwrap().unwrap();
@@ -1956,6 +1969,93 @@ async fn continuation_dispatch_scenario(
         );
         assert_eq!(server.calls.load(Ordering::SeqCst), 0);
     }
+}
+
+async fn assert_batchless_replay_cold_edge(
+    runtime: &RuntimeHandle,
+    replay_attempt_id: &str,
+    replay_turn_id: &str,
+) -> Result<()> {
+    use crate::runtime::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey};
+    use crate::runtime_db::input_evidence_snapshot::{
+        load_input_evidence_snapshot_tx, InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest,
+    };
+    use rusqlite::params;
+
+    let scope = runtime.begin_mutation().await?.input_evidence_scope();
+    runtime.runtime_db().transaction(|tx| {
+        let successor: String = tx.query_row(
+            "SELECT successor_message_id FROM provider_recovery_successors
+              WHERE agent_id=?1 AND source_turn_id=?2",
+            params![scope.agent_id, replay_turn_id],
+            |row| row.get(0),
+        )?;
+        let turn: crate::types::TurnRecord = serde_json::from_str(&tx.query_row::<String, _, _>(
+            "SELECT payload_json FROM turn_records WHERE agent_id=?1 AND turn_id=?2",
+            params![scope.agent_id, replay_turn_id],
+            |row| row.get(0),
+        )?)?;
+        assert!(turn.idle_input_batch.is_none() && turn.live_input_batches.is_empty());
+        let bound_turn: Option<String> = tx.query_row(
+            "SELECT json_extract(payload_json,'$.current_execution_binding.turn_id')
+               FROM agent_states WHERE agent_id=?1",
+            [&scope.agent_id],
+            |row| row.get(0),
+        )?;
+        assert_ne!(bound_turn.as_deref(), Some(replay_turn_id));
+        let attempt_key = InputEvidenceKey::new(InputEvidenceFamily::Attempt, replay_attempt_id);
+        let turn_key = InputEvidenceKey::new(InputEvidenceFamily::Turn, replay_turn_id);
+        let request = InputEvidenceLoadRequest {
+            query: None,
+            windows: Vec::new(),
+            mandatory_roots: [attempt_key.clone()].into(),
+            interrupted_sources: Default::default(),
+            selected_completion_brief_ids: Default::default(),
+            record_limit: 64,
+            byte_limit: 1024 * 1024,
+        };
+        let exact_edge = || -> Result<bool> {
+            let InputEvidenceBootstrapSnapshot::Current(snapshot) =
+                load_input_evidence_snapshot_tx(tx, &scope, &request)?
+            else {
+                anyhow::bail!("expected a current evidence snapshot");
+            };
+            let captured = snapshot.resident.capture()?;
+            let record = captured
+                .records
+                .iter()
+                .find(|record| record.locator.key == attempt_key)
+                .expect("mandatory replay Attempt");
+            Ok(record
+                .attempt_turn_keys
+                .as_ref()
+                .expect("Attempt Turn observations")
+                .contains(&turn_key))
+        };
+        assert!(exact_edge()?, "processed settlement proves the replay Turn");
+
+        for (sql, failure) in [
+            (
+                "DELETE FROM provider_recovery_successors
+                  WHERE agent_id=?1 AND successor_message_id=?2",
+                "missing durable successor edge",
+            ),
+            (
+                "UPDATE messages SET identity_incarnation=identity_incarnation+1
+                  WHERE agent_id=?1 AND evidence_id=?2",
+                "foreign successor evidence",
+            ),
+        ] {
+            tx.execute_batch("SAVEPOINT replay_cold_edge_fixture")?;
+            assert_eq!(tx.execute(sql, params![scope.agent_id, successor])?, 1);
+            let result = exact_edge();
+            tx.execute_batch(
+                "ROLLBACK TO replay_cold_edge_fixture; RELEASE replay_cold_edge_fixture",
+            )?;
+            assert!(!result?, "{failure} qualified replay");
+        }
+        Ok(())
+    })
 }
 
 fn assert_recovery_source_accepts_only_exact_interrupted_replay(runtime: &RuntimeHandle) {

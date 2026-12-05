@@ -9,7 +9,32 @@ use crate::{
 
 // Both the fixed and current paths use received order metadata. A raw
 // canonical update cannot move another accepted Source into the global window.
-const SOURCE_AVAILABILITY: &str = "SELECT         EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3 AND availability='pruned') OR (NOT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3) AND EXISTS(SELECT 1 FROM task_message_source_inventory i JOIN task_output_fixed_input_prunes p ON p.inventory_id=i.query_inventory_id AND p.family='message' JOIN task_query_fixed_messages f ON f.inventory_id=p.inventory_id AND f.evidence_id=p.record_id AND f.content_digest=p.content_digest WHERE i.agent_id=?1 AND i.identity_incarnation=?2 AND p.record_id=?3)),        EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3 AND availability='present' AND revision=?4 AND content_digest=?5),        EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3),        EXISTS(SELECT 1 FROM task_message_source_inventory i JOIN task_query_fixed_messages f ON f.inventory_id=i.query_inventory_id WHERE i.agent_id=?1 AND i.identity_incarnation=?2 AND f.evidence_id=?3 AND f.content_digest=?5), EXISTS(SELECT 1 FROM task_message_order_headers h WHERE h.agent_id=?1 AND h.identity_incarnation=?2 AND h.evidence_id=?3 AND h.revision=?4 AND h.content_digest=?5) ";
+// Task-only fixed members may lack InputEvidence ownership; only their exact
+// original locator can report availability, and recall rechecks the body.
+const SOURCE_AVAILABILITY: &str = "
+    WITH stored AS (
+        SELECT identity_incarnation,input_evidence_revision FROM messages
+        WHERE agent_id=?1 AND evidence_id=?3
+    )
+    SELECT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones
+                  WHERE agent_id=?1 AND identity_incarnation=?2
+                    AND family='message' AND record_id=?3)
+           OR (?4=1 AND NOT EXISTS(SELECT 1 FROM stored WHERE identity_incarnation=?2) AND EXISTS(
+               SELECT 1 FROM task_message_source_inventory i
+               JOIN task_output_fixed_input_prunes p
+                 ON p.inventory_id=i.query_inventory_id AND p.family='message'
+               WHERE i.agent_id=?1 AND i.identity_incarnation=?2 AND p.record_id=?3)),
+           EXISTS(SELECT 1 FROM stored WHERE identity_incarnation=?2 AND input_evidence_revision=?4)
+           OR (?4=1 AND EXISTS(SELECT 1 FROM stored WHERE identity_incarnation IS NULL)
+               AND EXISTS(SELECT 1 FROM task_message_source_inventory i
+                 JOIN task_query_fixed_manifests m
+                   ON m.inventory_id=i.query_inventory_id AND m.agent_id=i.agent_id AND m.sealed=1
+                 JOIN task_query_fixed_messages f ON f.inventory_id=i.query_inventory_id
+                 WHERE i.agent_id=?1 AND i.identity_incarnation=?2
+                   AND f.evidence_id=?3 AND f.content_digest=?5)),
+           EXISTS(SELECT 1 FROM task_message_order_headers h
+                  WHERE h.agent_id=?1 AND h.identity_incarnation=?2
+                    AND h.evidence_id=?3 AND h.revision=?4 AND h.content_digest=?5)";
 
 const RECENT_HEADERS: &str = "
     SELECT h.evidence_id, s.task_id, s.is_result
@@ -34,10 +59,7 @@ const SOURCE_HEAD: &str = "
     SELECT s.source_id,s.source_locator_json,s.message_status,
            length(CAST(s.source_locator_json AS BLOB))+length(CAST(s.message_status AS BLOB))
            +length(CAST(s.source_id AS BLOB))+length(CAST(s.task_id AS BLOB))
-           +COALESCE((SELECT length(CAST(a.content_digest AS BLOB))+length(CAST(a.availability AS BLOB))
-                      FROM input_evidence_current a
-                      WHERE a.agent_id=?1 AND a.identity_incarnation=?2
-                        AND a.family='message' AND a.record_id=s.source_id),0)+128
+           +128
     FROM task_message_sources s
     WHERE s.agent_id=?1 AND s.identity_incarnation=?2";
 
@@ -50,7 +72,13 @@ pub(super) fn initialize_fresh_source_inventory_tx(
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM task_message_source_inventory WHERE agent_id=?1 AND identity_incarnation=?2)",params![scope.agent_id,scope.identity_incarnation],|r|r.get::<_,bool>(0))? {
         return Ok(());
     }
-    let fresh:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1 AND mode='fresh_empty' AND seed_id IS NULL) AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.agent_id=?1 AND NOT EXISTS(SELECT 1 FROM input_evidence_current a WHERE a.agent_id=m.agent_id AND a.identity_incarnation=?2 AND a.family='message' AND a.record_id=m.evidence_id AND a.availability='present'))",params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
+    let fresh:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1 AND mode='fresh_empty' AND seed_id IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.agent_id=?1 AND (
+            m.identity_incarnation IS NOT ?2 OR m.input_evidence_revision IS NULL
+            OR EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
+              WHERE p.agent_id=m.agent_id AND p.identity_incarnation=?2
+                AND p.family='message' AND p.record_id=m.evidence_id)))",
+        params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
     if fresh {
         tx.execute("INSERT INTO task_message_source_inventory(agent_id,identity_incarnation,origin,seed_id) VALUES(?1,?2,'fresh_empty',NULL)",params![scope.agent_id,scope.identity_incarnation])?;
     }
@@ -83,8 +111,10 @@ pub(super) fn initialize_source_inventory_tx(
         if initialized == 0 {
             return Ok(());
         }
-        tx.execute("INSERT INTO task_message_order_headers(agent_id,identity_incarnation,evidence_id,message_id,message_seq,created_at,revision,content_digest) SELECT ?1,?2,f.evidence_id,f.message_id,f.message_seq,f.created_at,CASE WHEN a.availability='present' AND a.content_digest=f.content_digest THEN a.revision ELSE 1 END,f.content_digest FROM task_query_fixed_messages f LEFT JOIN input_evidence_current a ON a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family='message' AND a.record_id=f.evidence_id WHERE f.inventory_id=?3 ON CONFLICT(agent_id,identity_incarnation,evidence_id) DO NOTHING",params![scope.agent_id,scope.identity_incarnation,inventory.id])?;
-        tx.execute("INSERT INTO task_message_sources(agent_id,identity_incarnation,source_id,task_id,is_result,message_status,source_locator_json) SELECT ?1,?2,f.evidence_id,f.source_task_id,f.is_result,f.message_status,json_object('scope',json_object('agent_id',?1,'identity_incarnation',?2),'key',json_object('family','message','id',f.evidence_id),'revision',CASE WHEN a.availability='present' AND a.content_digest=f.content_digest THEN a.revision ELSE 1 END,'content_digest',f.content_digest) FROM task_query_fixed_messages f LEFT JOIN input_evidence_current a ON a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family='message' AND a.record_id=f.evidence_id WHERE f.inventory_id=?3 AND f.source_task_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM task_message_order_headers h WHERE h.agent_id=?1 AND h.identity_incarnation=?2 AND h.evidence_id=f.evidence_id AND h.content_digest<>f.content_digest) ON CONFLICT(agent_id,identity_incarnation,source_id) DO NOTHING",params![scope.agent_id,scope.identity_incarnation,inventory.id])?;
+        // A fixed Message denotes its original version. A later legitimate
+        // write owns its own Task header; it cannot rebind the fixed version.
+        tx.execute("INSERT INTO task_message_order_headers(agent_id,identity_incarnation,evidence_id,message_id,message_seq,created_at,revision,content_digest) SELECT ?1,?2,f.evidence_id,f.message_id,f.message_seq,f.created_at,1,f.content_digest FROM task_query_fixed_messages f WHERE f.inventory_id=?3 ON CONFLICT(agent_id,identity_incarnation,evidence_id) DO NOTHING",params![scope.agent_id,scope.identity_incarnation,inventory.id])?;
+        tx.execute("INSERT INTO task_message_sources(agent_id,identity_incarnation,source_id,task_id,is_result,message_status,source_locator_json) SELECT ?1,?2,f.evidence_id,f.source_task_id,f.is_result,f.message_status,json_object('scope',json_object('agent_id',?1,'identity_incarnation',?2),'key',json_object('family','message','id',f.evidence_id),'revision',h.revision,'content_digest',f.content_digest) FROM task_query_fixed_messages f JOIN task_message_order_headers h ON h.agent_id=?1 AND h.identity_incarnation=?2 AND h.evidence_id=f.evidence_id AND h.content_digest=f.content_digest WHERE f.inventory_id=?3 AND f.source_task_id IS NOT NULL ON CONFLICT(agent_id,identity_incarnation,source_id) DO NOTHING",params![scope.agent_id,scope.identity_incarnation,inventory.id])?;
     } else {
         initialize_fresh_source_inventory_tx(tx, scope)?;
     }
@@ -114,7 +144,7 @@ pub(super) fn source_inventory_complete_tx(
     ).map_err(Into::into)
 }
 
-/// Called after actual readback and D3 alias mint in its original transaction.
+/// Called after actual canonical Input readback in its original transaction.
 /// This metadata never authorizes reading a source body: joint capture checks
 /// the selected Message's exact qualified locator independently.
 pub(in crate::runtime_db) fn register_message_source_tx(
@@ -129,7 +159,13 @@ pub(in crate::runtime_db) fn register_message_source_tx(
             && record.locator.scope.agent_id == message.agent_id,
         "Task source differs from original Message ACK"
     );
-    let received=tx.execute("INSERT INTO task_message_order_headers(agent_id,identity_incarnation,evidence_id,message_id,message_seq,created_at,revision,content_digest) SELECT ?1,?2,m.evidence_id,m.message_id,m.message_seq,m.created_at,?4,?5 FROM messages m JOIN input_evidence_current a ON a.agent_id=m.agent_id AND a.record_id=m.evidence_id AND a.identity_incarnation=?2 AND a.family='message' WHERE m.agent_id=?1 AND m.evidence_id=?3 AND a.availability='present' AND a.revision=?4 AND a.content_digest=?5 ON CONFLICT(agent_id,identity_incarnation,evidence_id) DO UPDATE SET message_id=excluded.message_id,message_seq=excluded.message_seq,created_at=excluded.created_at,revision=excluded.revision,content_digest=excluded.content_digest",params![record.locator.scope.agent_id,record.locator.scope.identity_incarnation,message.id,record.locator.revision,record.locator.content_digest])?;
+    let received=tx.execute("INSERT INTO task_message_order_headers(agent_id,identity_incarnation,evidence_id,message_id,message_seq,created_at,revision,content_digest)
+        SELECT ?1,?2,m.evidence_id,m.message_id,m.message_seq,m.created_at,?4,?5 FROM messages m
+        WHERE m.agent_id=?1 AND m.identity_incarnation=?2 AND m.evidence_id=?3 AND m.input_evidence_revision=?4
+          AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
+            WHERE p.agent_id=m.agent_id AND p.identity_incarnation=m.identity_incarnation
+              AND p.family='message' AND p.record_id=m.evidence_id)
+        ON CONFLICT(agent_id,identity_incarnation,evidence_id) DO UPDATE SET message_id=excluded.message_id,message_seq=excluded.message_seq,created_at=excluded.created_at,revision=excluded.revision,content_digest=excluded.content_digest",params![record.locator.scope.agent_id,record.locator.scope.identity_incarnation,message.id,record.locator.revision,record.locator.content_digest])?;
     ensure!(
         received == 1,
         "Task order requires the actual qualified Message ACK"
@@ -140,11 +176,6 @@ pub(in crate::runtime_db) fn register_message_source_tx(
         tx.execute("DELETE FROM task_message_sources WHERE agent_id=?1 AND identity_incarnation=?2 AND source_id=?3",params![record.locator.scope.agent_id,record.locator.scope.identity_incarnation,message.id])?;
         return Ok(());
     };
-    let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current a JOIN messages m ON m.evidence_id=a.record_id AND m.agent_id=a.agent_id WHERE a.agent_id=?1 AND a.identity_incarnation=?2 AND a.family='message' AND a.record_id=?3 AND a.availability='present' AND a.revision=?4 AND a.content_digest=?5)",params![record.locator.scope.agent_id,record.locator.scope.identity_incarnation,message.id,record.locator.revision,record.locator.content_digest],|r|r.get(0))?;
-    ensure!(
-        exact,
-        "Task source index requires original qualified Message ACK"
-    );
     let status = crate::runtime::resident_task::task_output_status_from_message(
         message,
         message
@@ -346,28 +377,19 @@ fn source_availability_tx(
     scope: &InputEvidenceScope,
     message: &EvidenceLocator,
 ) -> Result<TaskOutputSourceAvailability> {
-    let (pruned, present, overridden, fixed, header): (bool, bool, bool, bool, bool) = statement
-        .query_row(
-            params![
-                scope.agent_id,
-                scope.identity_incarnation,
-                message.key.id,
-                message.revision,
-                message.content_digest
-            ],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?;
+    let (pruned, present, header): (bool, bool, bool) = statement.query_row(
+        params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            message.key.id,
+            message.revision,
+            message.content_digest
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
     Ok(if pruned {
         TaskOutputSourceAvailability::Pruned
-    } else if header && (present || (!overridden && fixed)) {
+    } else if header && present {
         TaskOutputSourceAvailability::Present
     } else {
         TaskOutputSourceAvailability::MissingVersion

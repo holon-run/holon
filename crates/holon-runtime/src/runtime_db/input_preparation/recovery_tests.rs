@@ -96,6 +96,19 @@ fn original_input_recovery_does_not_promote_historical_work_sources() -> Result<
 #[test]
 fn original_input_recovery_keeps_requested_provider_sources_strict() -> Result<()> {
     let (_directory, db) = legacy_completed_work_fixture(1)?;
+    // Keep the body and its Turn assignment, but remove the source's
+    // ownership. Explicit recovery must not adopt this unowned source.
+    db.transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE messages SET identity_incarnation=NULL,input_evidence_revision=NULL,
+                     input_evidence_birth_seq=NULL WHERE agent_id=?1 AND evidence_id=?2",
+                rusqlite::params![scope().agent_id, SOURCE_ID],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let material = ResourceReadMaterial::new(&ledger, &scope())?;
     material.read(|| {
@@ -108,7 +121,7 @@ fn original_input_recovery_keeps_requested_provider_sources_strict() -> Result<(
             let works = WorkCaptureRequest::current();
             let tasks = TaskCaptureRequest::current();
             for with_queries in [false, true] {
-                let error = if with_queries {
+                let prepared = if with_queries {
                     prepare_original_input_recovery_with_queries_tx(
                         tx,
                         &scope(),
@@ -131,12 +144,25 @@ fn original_input_recovery_keeps_requested_provider_sources_strict() -> Result<(
                         &works,
                         &tasks,
                     )
-                }
-                .err()
-                .context("an explicitly required recovery cannot discard its provider source")?;
-                assert!(matches!(error.downcast_ref::<InputEvidenceReadError>(),
-                Some(InputEvidenceReadError::NeedsPreparation(key))
-                if key == &InputEvidenceKey::new(Family::Message, SOURCE_ID)));
+                }?;
+                let captured = prepared.inputs.capture()?;
+                let recovery = captured
+                    .lookup(&InputEvidenceKey::new(Family::Message, RECOVERY_ID))?
+                    .context("explicitly requested recovery Message")?;
+                let crate::runtime::resident_input_evidence::PreparedInputEvidence::Message(
+                    recovery,
+                ) = &recovery.record
+                else {
+                    anyhow::bail!("unexpected recovery evidence family");
+                };
+                assert!(captured
+                    .reject_proven_missing_recovery_source(recovery)
+                    .is_err());
+                assert!(matches!(
+                    captured.lookup(&InputEvidenceKey::new(Family::Message, SOURCE_ID)),
+                    Err(InputEvidenceReadError::NeedsPreparation(key))
+                    if key == InputEvidenceKey::new(Family::Message, SOURCE_ID)
+                ));
             }
             Ok(())
         })

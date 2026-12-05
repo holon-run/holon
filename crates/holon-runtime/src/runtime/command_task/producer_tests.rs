@@ -415,8 +415,8 @@ fn set_original_command_deleting(
 }
 
 #[tokio::test]
-async fn original_command_operator_deleting_preserves_creation_source_and_result_once(
-) -> Result<()> {
+async fn original_command_operator_deleting_preserves_creation_source_and_result_once() -> Result<()>
+{
     let (_home, _workspace, runtime, task, process, lease, source) =
         accepted_original_producer_fixture().await?;
     set_original_command_deleting(&runtime, &task, crate::types::AgentDeletionMode::Delete)?;
@@ -434,11 +434,35 @@ async fn original_command_operator_deleting_preserves_creation_source_and_result
     let CommandTaskTerminalResult::Delivered { message_id } = &ack.result else {
         panic!("accepted terminal Message was lost")
     };
+    let scope = &source.address().scope;
     runtime.inner.runtime_db.transaction(|tx| {
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM messages WHERE evidence_id=?1",[message_id],|r|r.get::<_,usize>(0))?,1);
-        assert_eq!(tx.query_row("SELECT status FROM queue_entries WHERE message_id=?1",[message_id],|r|r.get::<_,String>(0))?,"queued");
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_result_settlements WHERE task_id=?1 AND command_creation_id=?1",[&task.id],|r|r.get::<_,usize>(0))?,1);
-        assert!(tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3)",rusqlite::params![task.agent_id,source.address().scope.identity_incarnation,message_id],|r|r.get::<_,bool>(0))?);
+        let message_rows: (usize, usize) = tx.query_row(
+            "SELECT COUNT(*), COUNT(CASE WHEN agent_id=?2 AND identity_incarnation=?3 THEN 1 END)
+             FROM messages WHERE evidence_id=?1",
+            rusqlite::params![message_id, scope.agent_id, scope.identity_incarnation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(
+            message_rows,
+            (1, 1),
+            "the terminal Message must exist once and belong to the original incarnation"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT status FROM queue_entries WHERE message_id=?1",
+                [message_id],
+                |row| row.get::<_, String>(0),
+            )?,
+            "queued"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT COUNT(*) FROM task_result_settlements WHERE task_id=?1 AND command_creation_id=?1",
+                [&task.id],
+                |row| row.get::<_, usize>(0),
+            )?,
+            1
+        );
         Ok(())
     })?;
     runtime
