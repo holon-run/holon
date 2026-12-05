@@ -937,16 +937,26 @@ describe("turn content deletion entry", () => {
     expect(html).not.toContain("conversation-turn-delete");
   });
 
-  it("hides the delete entry on active and unsettled turns", () => {
-    const html = renderTimeline([
-      turnSummary("active-turn", 1),
-      turnSummary("unsettled-turn", 2, {
-        execution: { kind: "terminal", outcome: "completed" },
-        settled: false,
-        result: { kind: "none", reason: { kind: "aborted" } },
-      }),
-    ], { onPreviewTurnDeletion: noop, onDeleteTurnContent: noop });
+  it("hides the delete entry on turns whose execution is still running", () => {
+    const html = renderTimeline([turnSummary("active-turn", 1)], {
+      onPreviewTurnDeletion: noop,
+      onDeleteTurnContent: noop,
+    });
     expect(html).not.toContain("conversation-turn-delete");
+  });
+
+  // settled is the result-settlement bit, not a deletion gate: terminal turns
+  // with an unsettled but readable result brief still offer the entry, and the
+  // server-side DELETE transaction rejects turn-active/revision conflicts.
+  it("renders the delete entry on terminal turns with an unsettled result brief", () => {
+    const html = renderTimeline([turnSummary("unsettled-turn", 1, {
+      execution: { kind: "terminal", outcome: "completed" },
+      settled: false,
+      result: { kind: "available" },
+      brief_ids: ["brief-1"],
+    })], { onPreviewTurnDeletion: noop, onDeleteTurnContent: noop });
+    expect(html).toContain("conversation-turn-delete");
+    expect(html).toContain('aria-label="Delete turn content"');
   });
 
   it("hides the delete entry on turns whose content is already deleted", () => {

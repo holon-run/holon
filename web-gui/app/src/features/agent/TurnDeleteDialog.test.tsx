@@ -62,6 +62,13 @@ function confirmButton(): HTMLButtonElement {
   return button;
 }
 
+function cancelButton(): HTMLButtonElement {
+  const buttons = Array.from(container.querySelectorAll("button"));
+  const button = buttons.find((b) => b.textContent?.includes("Cancel"));
+  if (button === undefined) throw new Error("cancel button not found");
+  return button;
+}
+
 async function mount(
   preview: () => Promise<TurnContentDeletionPreview | null>,
   deleteFn: (turnId: string, expectedRevision: number) => Promise<TurnContentDeletion | null>,
@@ -136,6 +143,37 @@ describe("TurnDeleteDialog", () => {
     await act(async () => { confirmButton().click(); });
     expect(onDelete).toHaveBeenCalledWith("turn-1", 7);
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels without firing the deletion", async () => {
+    await mount(() => Promise.resolve(previewFixture()), () => Promise.resolve(deletionFixture()));
+    await act(async () => { cancelButton().click(); });
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the turn content when the server rejects an active turn with 409 turn_active", async () => {
+    await mount(
+      () => Promise.resolve(previewFixture()),
+      () => Promise.reject(new Error("409 turn_active: turn still has an open execution attempt")),
+    );
+    await act(async () => { confirmButton().click(); });
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("409 turn_active");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the turn content when the server rejects a stale preview revision with 409 turn_revision_conflict", async () => {
+    await mount(
+      () => Promise.resolve(previewFixture()),
+      () => Promise.reject(new Error("409 turn_revision_conflict: turn revision changed since the preview")),
+    );
+    await act(async () => { confirmButton().click(); });
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("409 turn_revision_conflict");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onDelete).toHaveBeenCalledWith("turn-1", 7);
   });
 
   it("surfaces a rejected deletion as an alert and keeps the dialog open for retry", async () => {

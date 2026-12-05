@@ -388,13 +388,15 @@ const ConversationTurnCard = memo(function ConversationTurnCard({
   const wasActive = useRef(turn.execution.kind === "active");
   const presentation = turnResultPresentation(turn);
   const execution = turnExecutionPresentation(turn);
-  // Deletion only targets settled, terminal turns with no live execution:
-  // the runtime rejects anything unsettled or claimed, so hide the entry
-  // instead of offering a click that can only conflict.
+  // The entry means "this turn's content can be previewed for deletion",
+  // not "the server will surely accept the DELETE": `settled` is the
+  // result-settlement bit, not a deletion gate, so terminal turns with an
+  // unsettled but readable result brief still show it. Preview happens on
+  // click, and the DELETE transaction enforces turn-active and revision
+  // conflicts, rejecting without partial deletion.
   const turnDeletionAvailable = actions.onPreviewTurnDeletion !== undefined
     && actions.onDeleteTurnContent !== undefined
     && turn.execution.kind === "terminal"
-    && turn.settled
     && turn.contentDeleted !== true
     && presentation.kind !== "deleted";
   const detailState = actions.detailLoadState(turn.turnId);
