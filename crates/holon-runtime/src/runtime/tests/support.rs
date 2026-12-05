@@ -1814,12 +1814,7 @@ impl AgentProvider for WaitForFinalReportProvider {
                 input: if progress_round {
                     serde_json::json!({})
                 } else {
-                    serde_json::json!({
-                        "reason": "wait without publishing progress as a brief",
-                        "wake": "external",
-                        "delivery": "silent",
-                        "resource": "github:holon-run/holon#wait-silent"
-                    })
+                    serde_json::json!({"delivery": "silent"})
                 },
                 kind: crate::provider::ModelToolCallKind::Function,
                 provider_data: None,
@@ -1841,16 +1836,20 @@ impl AgentProvider for WaitForFinalReportProvider {
                     vec![ModelBlock::ToolUse {
                         id: id.into(),
                         name: "WaitFor".into(),
-                        input: serde_json::json!({
-                            "reason": "waiting for final verification",
-                            "wake": if self.scenario == WaitForFinalReportScenario::SettlementErrorRecovery {
-                                "timer"
-                            } else {
-                                "external"
-                            },
-                            "delivery": "final",
-                            "resource": resource
-                        }),
+                        input: if self.scenario == WaitForFinalReportScenario::Direct {
+                            serde_json::json!({"delivery": "final"})
+                        } else {
+                            serde_json::json!({
+                                "reason": "waiting for final verification",
+                                "wake": if self.scenario == WaitForFinalReportScenario::SettlementErrorRecovery {
+                                    "timer"
+                                } else {
+                                    "external"
+                                },
+                                "delivery": "final",
+                                "resource": resource
+                            })
+                        },
                         kind: crate::provider::ModelToolCallKind::Function,
                         provider_data: None,
                     }]

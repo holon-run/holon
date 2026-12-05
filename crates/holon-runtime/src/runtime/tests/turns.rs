@@ -2648,6 +2648,24 @@ async fn run_wait_for_final_report_test_with_compaction(
         return;
     }
 
+    if scenario == WaitForFinalReportScenario::Direct || silent_progress.is_some() {
+        let waits = runtime
+            .storage()
+            .active_wait_conditions_for_agent("default")
+            .unwrap();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].kind, WaitConditionKind::External);
+        assert_eq!(waits[0].waiting_for, "waiting for external signal");
+        let tools = runtime.storage().read_recent_tool_executions(10).unwrap();
+        let tool = tools
+            .iter()
+            .find(|tool| tool.tool_name == "WaitFor")
+            .unwrap();
+        let result = &tool.output["envelope"]["result"];
+        assert_eq!(result["wake_resolution"], "default_external");
+        assert_eq!(result["reason_resolution"], "generated");
+    }
+
     if let Some(original) = work_item {
         let updated = runtime
             .storage()

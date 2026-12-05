@@ -2,7 +2,6 @@ use super::work_item_query::WorkItemView;
 use super::BuiltinToolDefinition;
 use crate::tool::helpers::invalid_tool_input;
 use crate::tool::helpers::parse_tool_args;
-use crate::tool::helpers::validate_non_empty;
 use crate::tool::spec::typed_spec;
 use crate::types::ToolCapabilityFamily;
 use crate::types::WaitConditionSummary;
@@ -39,8 +38,10 @@ pub enum WaitForDeliveryArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitForArgs {
-    pub reason: String,
-    pub wake: WaitForWakeArg,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub wake: Option<WaitForWakeArg>,
     pub delivery: WaitForDeliveryArg,
     #[serde(default)]
     pub work_item_id: Option<String>,
@@ -57,13 +58,30 @@ pub enum WaitForOwner {
     AgentLifecycle { agent_id: String },
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitForWakeResolution {
+    Explicit,
+    InferredFromResource,
+    DefaultExternal,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitForReasonResolution {
+    Explicit,
+    Generated,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WaitForResult {
     pub continuation: WaitForContinuation,
     pub scope: WaitForScope,
     pub owner: WaitForOwner,
     pub reason: String,
+    pub reason_resolution: WaitForReasonResolution,
     pub wake: WaitForWakeArg,
+    pub wake_resolution: WaitForWakeResolution,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,9 +146,11 @@ pub fn optional_resource(resource: Option<String>) -> Option<String> {
 }
 
 pub fn validate_wait_for_args(args: &WaitForArgs) -> Result<()> {
-    validate_non_empty(args.reason.clone(), NAME, "reason")?;
-    let resource = optional_resource(args.resource.clone());
-    validate_resource_for_wake(args.wake, resource.as_deref())
+    if let Some(wake) = args.wake {
+        let resource = optional_resource(args.resource.clone());
+        validate_resource_for_wake(wake, resource.as_deref())?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

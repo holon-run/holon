@@ -55,7 +55,7 @@
       "stability": "experimental"
     },
     {
-      "description": "Pause on an explicit wake condition or consume an already-available task result. Set `wake` (`task_result` with `resource=<task_id>`, `timer` with `resource=<timer_id>` from `CreateTimer`/`ListTimers`, `system`, `external` with optional external locator, or `operator_input`), a concrete `reason`, `delivery` (`final` when yielding requires a non-empty operator brief; `silent` otherwise), and optional `recheck_after_ms`.\n\nWaiter ownership resolves from the execution-bound WorkItem first (ignoring a conflicting explicit `work_item_id` with receipt disclosure), then an explicit owned open `work_item_id`, turn-bound WorkItem, current focus, or agent lifecycle; any WorkItem of this agent may hold a `task_result` wait without migrating task ownership. Follow `result.continuation` (`continue_turn`, `yield_and_wait`, or `yield_and_reenter`), and if `awaiting_final_report` is returned, follow the deferred receipt's continuation instructions. Cancelling a timer terminates dependent unadmitted waits (`timer_cancelled`) without resuming execution.\n",
+      "description": "Pause until a wake or consume an already-available task result. Set `delivery` (`final` when yielding requires a non-empty operator brief; `silent` otherwise). `reason` is optional; when omitted or blank, the runtime generates a description from the resolved wake.\n\nSet `wake` explicitly to `task_result`, `timer`, `external`, `operator_input`, or `system`, or omit it to infer the wake from an exact, owned `resource` ID (task, timer, or external trigger). Explicit `task_result` and `timer` still require the matching ID. Without `wake`, unknown `task_`, `timer_`, or `trigger_` IDs are errors, not external locators. An ordinary locator or no `resource` defaults to `external`. Use subscriptions to filter external events, not WaitFor arguments. Successful receipts disclose `wake_resolution` and `reason_resolution`. `recheck_after_ms` remains optional.\n\nWaiter ownership resolves from the execution-bound WorkItem first (ignoring a conflicting explicit `work_item_id` with receipt disclosure), then an explicit owned open `work_item_id`, turn-bound WorkItem, current focus, or agent lifecycle; any WorkItem of this agent may hold a `task_result` wait without migrating task ownership. Follow `result.continuation` (`continue_turn`, `yield_and_wait`, or `yield_and_reenter`), and if `awaiting_final_report` is returned, follow the deferred receipt's continuation instructions. Cancelling a timer terminates dependent unadmitted waits (`timer_cancelled`) without resuming execution.\n",
       "family": "core_agent",
       "freeform_grammar": null,
       "input_schema": {
@@ -69,7 +69,11 @@
             "type": "string"
           },
           "reason": {
-            "type": "string"
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "recheck_after_ms": {
             "default": null,
@@ -88,14 +92,19 @@
             ]
           },
           "wake": {
+            "default": null,
             "enum": [
               "operator_input",
               "task_result",
               "external",
               "timer",
-              "system"
+              "system",
+              null
             ],
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "work_item_id": {
             "default": null,
@@ -106,8 +115,6 @@
           }
         },
         "required": [
-          "reason",
-          "wake",
           "delivery"
         ],
         "type": "object"

@@ -782,7 +782,123 @@ async fn invalid_final_wait_returns_error_without_requesting_report() {
 }
 
 #[tokio::test]
-async fn wait_tool_classifies_before_requesting_final_report_without_mutation() {
+async fn wait_for_rejects_bad_resources_before_requesting_a_final_report() {
+    let harness = LifecycleHarness::new();
+    let before = harness.snapshot();
+    for (input, expected_kind, validation) in [
+        (
+            serde_json::json!({"wake": "timer", "resource": "task_wrong", "delivery": "final"}),
+            "invalid_tool_input",
+            Some("resource_type_mismatch"),
+        ),
+        (
+            serde_json::json!({"wake": "timer", "delivery": "final"}),
+            "invalid_tool_input",
+            Some("required"),
+        ),
+        (
+            serde_json::json!({"resource": "task_missing", "delivery": "final"}),
+            "task_not_found",
+            None,
+        ),
+        (
+            serde_json::json!({"resource": "trigger_missing", "delivery": "final"}),
+            "external_trigger_not_found",
+            None,
+        ),
+    ] {
+        let result = crate::tool::tools::wait_for::execute(
+            harness.runtime(),
+            "default",
+            &AuthorityClass::OperatorInstruction,
+            &input,
+            &crate::tool::spec::ToolExecutionContext::default(),
+        )
+        .await;
+        let error = match result {
+            Ok(result) => {
+                assert!(result.loop_directive.is_none());
+                assert!(result.runtime_state.prepared_wait_for.is_none());
+                result.envelope.error.unwrap()
+            }
+            Err(error) => crate::tool::tool_error_from_anyhow(&error),
+        };
+        assert_eq!(error.kind, expected_kind);
+        assert!(error.recovery_hint.is_some());
+        if let Some(validation) = validation {
+            assert_eq!(error.details.unwrap()["validation_error"], validation);
+        } else {
+            assert_eq!(
+                error.domain,
+                Some(crate::runtime_error::RuntimeErrorDomain::NotFound)
+            );
+        }
+        harness.assert_unchanged(&before);
+    }
+}
+
+#[tokio::test]
+async fn wait_for_external_resolution_respects_explicit_wake_and_owned_triggers() {
+    use serde_json::json;
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    let trigger = runtime
+        .default_external_trigger(holon_domain::CallbackDeliveryMode::WakeHint)
+        .await
+        .unwrap();
+    for (input, wake, resolution, reason, reason_resolution) in [
+        (
+            json!({"resource": trigger.external_trigger_id, "delivery": "silent"}),
+            "external",
+            "inferred_from_resource",
+            format!(
+                "waiting for external signal: {}",
+                trigger.external_trigger_id
+            ),
+            "generated",
+        ),
+        (
+            json!({"resource": "github:owner/repo#1", "reason": "  scheduled review  ", "delivery": "silent"}),
+            "external",
+            "inferred_from_resource",
+            "scheduled review".into(),
+            "explicit",
+        ),
+        (
+            json!({"wake": "operator_input", "resource": trigger.external_trigger_id, "reason": "  ", "delivery": "silent"}),
+            "operator_input",
+            "explicit",
+            "waiting for operator input".into(),
+            "generated",
+        ),
+        (
+            json!({"reason": "please wait for task task_missing", "delivery": "silent"}),
+            "external",
+            "default_external",
+            "please wait for task task_missing".into(),
+            "explicit",
+        ),
+    ] {
+        let result = crate::tool::tools::wait_for::execute(
+            runtime,
+            "default",
+            &AuthorityClass::OperatorInstruction,
+            &input,
+            &crate::tool::spec::ToolExecutionContext::default(),
+        )
+        .await
+        .unwrap();
+        assert!(result.should_sleep, "{:?}", result.envelope);
+        let payload = result.envelope.result.unwrap();
+        assert_eq!(payload["wake"], wake);
+        assert_eq!(payload["wake_resolution"], resolution);
+        assert_eq!(payload["reason"], reason);
+        assert_eq!(payload["reason_resolution"], reason_resolution);
+    }
+}
+
+#[tokio::test]
+async fn wait_for_inferred_task_classifies_before_requesting_final_report_without_mutation() {
     for completed in [false, true] {
         let harness = LifecycleHarness::new();
         let work_item = harness
@@ -790,7 +906,7 @@ async fn wait_tool_classifies_before_requesting_final_report_without_mutation() 
             .create_work_item("classify wait".into(), None, None, Vec::new())
             .await
             .unwrap();
-        let running = running_task("task-classify", &work_item.id, harness.now());
+        let running = running_task("task_classify", &work_item.id, harness.now());
         harness
             .runtime()
             .persist_task_transition(&running, "task_created")
@@ -804,10 +920,7 @@ async fn wait_tool_classifies_before_requesting_final_report_without_mutation() 
         let before = harness.snapshot();
         for delivery in ["silent", "final"] {
             let input = serde_json::json!({
-                "wake": "task_result",
                 "resource": running.id,
-                "work_item_id": work_item.id,
-                "reason": "classify without committing",
                 "delivery": delivery,
             });
             let result = crate::tool::tools::wait_for::execute(
@@ -860,8 +973,17 @@ async fn wait_tool_classifies_before_requesting_final_report_without_mutation() 
             } else {
                 result
             };
+            let payload = result.envelope.result.as_ref().unwrap();
+            assert_eq!(payload["wake"], "task_result");
+            assert_eq!(payload["wake_resolution"], "inferred_from_resource");
+            assert_eq!(payload["reason_resolution"], "generated");
+            let reason_key = if completed { "wait_reason" } else { "reason" };
             assert_eq!(
-                result.envelope.result.as_ref().unwrap()["continuation"],
+                payload[reason_key],
+                format!("waiting for task {}", running.id)
+            );
+            assert_eq!(
+                payload["continuation"],
                 if completed {
                     "yield_and_reenter"
                 } else {
