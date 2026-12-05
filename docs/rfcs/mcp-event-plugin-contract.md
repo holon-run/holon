@@ -123,6 +123,9 @@ local HTTP:
    - A grant for `repo = "holon-run/holon"` admits `{ "repo": "holon-run/holon" }`
      and rejects `{ "repo": "other/repo" }`, wildcards, or omitted required
      scopes.
+   - Exact-agent and wildcard-agent grants are additive. A delivery mode is
+     allowed only if one applicable grant allows both the supplied arguments
+     and that mode; grant order does not affect authorization.
    - An upstream `401`/`403` refusal is recorded and surfaced as an
      authentication/permission error—never a trigger to silently try another
      credential profile.
@@ -144,6 +147,15 @@ Repeating the identical `(owner_agent_id, installation_id, event_name, canonical
 subscription while active is idempotent and returns the existing `InboxBinding`
 and its `position`. Regrants or incompatible schema changes fence the previous
 `inbox_bindings.generation`.
+
+Poll workers recheck the grant on each poll, and stream workers recheck it
+before committing events or heartbeat progress. Loss of authorization retires
+the binding with a revocation reason, including when its pinned delivery mode
+is no longer allowed but another mode still is. There is no automatic delivery
+mode switch. If the authorization check cannot complete, the worker commits
+nothing, records degraded health, and retries with backoff instead of retiring.
+Restoring a grant does not restart a retired binding; the agent must subscribe
+explicitly.
 
 ---
 

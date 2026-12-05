@@ -493,9 +493,312 @@
     "aliases": []
   },
   {
+    "path": "config.credentials.import",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "from",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "gh"
+        ],
+        "required": true
+      },
+      {
+        "long": "hostname",
+        "short": null,
+        "default_value": "github.com",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "config.credentials.list",
     "positionals": [],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.complete",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "authorization-response",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "session-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.login",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "authorization-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-secret",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-secret-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "device-authorization-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "flow",
+        "short": null,
+        "default_value": "authorization_code",
+        "possible_values": [
+          "authorization_code",
+          "device_code",
+          "client_credentials"
+        ],
+        "required": false
+      },
+      {
+        "long": "issuer",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "redirect-uri",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "registration-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "resource-metadata-url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "scope",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "token-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.logout",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.refresh",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.credentials.oauth.start",
+    "positionals": [
+      {
+        "name": "profile",
+        "value_name": "PROFILE",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "authorization-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-id",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-secret",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "client-secret-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "device-authorization-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "issuer",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "redirect-uri",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": true
+      },
+      {
+        "long": "registration-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "resource-metadata-url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "scope",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "token-endpoint",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -523,6 +826,30 @@
     ],
     "flags": [
       {
+        "long": "field",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "fields-json-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "header",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "kind",
         "short": null,
         "default_value": null,
@@ -537,6 +864,13 @@
         "required": false
       },
       {
+        "long": "password",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "stdin",
         "short": null,
         "default_value": null,
@@ -544,6 +878,13 @@
           "true",
           "false"
         ],
+        "required": false
+      },
+      {
+        "long": "username",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
         "required": false
       }
     ],
@@ -571,6 +912,232 @@
   {
     "path": "config.list",
     "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.add",
+    "positionals": [
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "close-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connect-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "env",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "http",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "min-poll-interval-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "request-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "stdio",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.disable",
+    "positionals": [
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.enable",
+    "positionals": [
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.grant",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "allow-arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "delivery",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "poll",
+          "stream"
+        ],
+        "required": false
+      },
+      {
+        "long": "event",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "tool",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.remove",
+    "positionals": [
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.revoke",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "event",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "tool",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.show",
+    "positionals": [
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
     "flags": [],
     "aliases": []
   },

@@ -61,33 +61,49 @@ pub struct PersistedConfigTransaction {
 
 impl PersistedConfigTransaction {
     pub fn begin(path: &Path) -> Result<Self> {
-        let parent = config_parent(path);
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-        // Never unlink this sidecar: saving replaces config.json's inode.
-        let lock_path = path.with_extension("json.lock");
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lock = options
-            .open(&lock_path)
-            .with_context(|| format!("failed to open {}", lock_path.display()))?;
-        fs2::FileExt::lock_exclusive(&lock)
-            .with_context(|| format!("failed to lock {}", lock_path.display()))?;
         Ok(Self {
             path: path.to_path_buf(),
-            _lock: lock,
+            _lock: lock_persisted_config(path, true)?,
         })
     }
 
     pub fn load(&self) -> Result<HolonConfigFile> {
         load_persisted_config_at(&self.path)
     }
+}
 
+/// Hold a read lock across an action whose authorization depends on config.
+/// Run on a blocking thread; operators serialize writes with the same lock.
+pub fn with_persisted_config_read_lock<T>(path: &Path, action: impl FnOnce() -> T) -> Result<T> {
+    let _lock = lock_persisted_config(path, false)?;
+    Ok(action())
+}
+
+fn lock_persisted_config(path: &Path, exclusive: bool) -> Result<fs::File> {
+    let parent = config_parent(path);
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    // Never unlink this sidecar: saving replaces config.json's inode.
+    let lock_path = path.with_extension("json.lock");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&lock_path)
+        .with_context(|| format!("failed to open {}", lock_path.display()))?;
+    if exclusive {
+        fs2::FileExt::lock_exclusive(&lock)
+    } else {
+        fs2::FileExt::lock_shared(&lock)
+    }
+    .with_context(|| format!("failed to lock {}", lock_path.display()))?;
+    Ok(lock)
+}
+
+impl PersistedConfigTransaction {
     pub fn save(&self, config: &HolonConfigFile) -> Result<()> {
         // Preserve the ignored legacy section on disk only. Do not put it in
         // the typed configuration, runtime snapshot, or operator surfaces.

@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 use support::{spawn_server_with_config, TestConfigBuilder};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 
 const CONTROL_TOKEN: &str = "mcp-plugin-test-control-token";
 
@@ -42,6 +42,9 @@ struct MockMcpState {
     poll_pages: Arc<Mutex<VecDeque<Value>>>,
     stream_events: Arc<Mutex<Vec<Value>>>,
     poll_count: Arc<AtomicUsize>,
+    second_poll: Option<Arc<Notify>>,
+    late_stream_frame: Option<Arc<Notify>>,
+    stream_count: Arc<AtomicUsize>,
     oauth_refresh_count: Arc<AtomicUsize>,
     rotated_access_token: String,
     rotated_refresh_token: String,
@@ -56,6 +59,9 @@ impl Default for MockMcpState {
             poll_pages: Arc::new(Mutex::new(VecDeque::new())),
             stream_events: Arc::new(Mutex::new(Vec::new())),
             poll_count: Arc::new(AtomicUsize::new(0)),
+            second_poll: None,
+            late_stream_frame: None,
+            stream_count: Arc::new(AtomicUsize::new(0)),
             oauth_refresh_count: Arc::new(AtomicUsize::new(0)),
             rotated_access_token: "fresh-oauth-token-2".into(),
             rotated_refresh_token: "fresh-refresh-token-2".into(),
@@ -231,7 +237,12 @@ async fn mock_mcp_endpoint(
         )
             .into_response(),
         "events/poll" => {
-            state.poll_count.fetch_add(1, Ordering::SeqCst);
+            let index = state.poll_count.fetch_add(1, Ordering::SeqCst);
+            if index == 1 {
+                if let Some(gate) = &state.second_poll {
+                    gate.notified().await;
+                }
+            }
             let next = state
                 .poll_pages
                 .lock()
@@ -257,6 +268,7 @@ async fn mock_mcp_endpoint(
                 .into_response()
         }
         "events/stream" => {
+            state.stream_count.fetch_add(1, Ordering::SeqCst);
             let mut frames: Vec<Result<SseEvent, Infallible>> = Vec::new();
             let active = json!({
                 "jsonrpc": "2.0",
@@ -304,8 +316,27 @@ async fn mock_mcp_endpoint(
                 .data(hb.to_string())));
 
             // Keep stream open briefly before completing so client processes all frames.
-            let pending = stream::pending::<Result<SseEvent, Infallible>>();
-            let sse_stream = futures_util::StreamExt::chain(stream::iter(frames), pending);
+            let late = stream::once(async move {
+                if let Some(gate) = state.late_stream_frame {
+                    gate.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+                let heartbeat = json!({
+                    "jsonrpc": "2.0", "method": "notifications/events/heartbeat",
+                    "params": {
+                        "_meta": { "io.modelcontextprotocol/subscriptionId": id },
+                        "cursor": "stream-revoked"
+                    }
+                });
+                Ok::<_, Infallible>(
+                    SseEvent::default()
+                        .event("message")
+                        .data(heartbeat.to_string()),
+                )
+            });
+            use futures_util::StreamExt;
+            let sse_stream = stream::iter(frames).chain(late).chain(stream::pending());
             Sse::new(sse_stream)
                 .keep_alive(KeepAlive::default())
                 .into_response()
@@ -333,6 +364,294 @@ async fn spawn_mock_mcp(state: MockMcpState) -> Result<(String, JoinHandle<()>)>
         let _ = axum::serve(listener, app).await;
     });
     Ok((format!("http://{addr}"), handle))
+}
+
+#[test]
+fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = persisted_config_path(home.path());
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_holon"))
+            .env_clear()
+            .env("HOLON_HOME", home.path())
+            .env("HOME", home.path())
+            .args(["config", "mcp"])
+            .args(args)
+            .output()
+    };
+    let read = |args: &[&str]| -> Result<Value> {
+        let output = run(args)?;
+        anyhow::ensure!(output.status.success(), "MCP command failed: {args:?}");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+
+    read(&["add", "one", "--stdio", "mock-plugin"])?;
+    read(&["grant", "default", "one", "--tool", "echo"])?;
+    let before = std::fs::read(&path)?;
+    for args in [
+        &["add", "one", "--http", "file:///invalid"][..],
+        &[
+            "grant",
+            "default",
+            "one",
+            "--tool",
+            "echo",
+            "--delivery",
+            "poll",
+        ],
+        &["revoke", "default", "one", "--tool", "missing"],
+    ] {
+        assert!(
+            !run(args)?.status.success(),
+            "accepted invalid edit: {args:?}"
+        );
+        assert!(
+            std::fs::read(&path)? == before,
+            "invalid edit changed config"
+        );
+    }
+
+    read(&["disable", "one"])?;
+    let shown = read(&["show", "one"])?;
+    assert_eq!(shown["installation"]["enabled"], false);
+    assert_eq!(shown["grants"][0]["tools"], json!(["echo"]));
+    read(&["enable", "one"])?;
+    assert_eq!(read(&["show", "one"])?["installation"]["enabled"], true);
+    assert_eq!(read(&["remove", "one"])?["removed_grants"], 1);
+    assert_eq!(read(&["list"])?["installations"], json!([]));
+    assert!(!run(&["show", "one"])?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> {
+    let poll_gate = Arc::new(Notify::new());
+    let stream_gate = Arc::new(Notify::new());
+    let upstream = MockMcpState {
+        second_poll: Some(poll_gate.clone()),
+        late_stream_frame: Some(stream_gate.clone()),
+        ..MockMcpState::default()
+    };
+    upstream.poll_pages.lock().unwrap().extend([
+        json!({"events": [], "cursor": "poll-before-revoke", "hasMore": false, "nextPollMs": 100}),
+        json!({
+            "events": [{
+                "eventId": "late-poll-event", "name": "github.pr.checks",
+                "timestamp": "2026-12-03T12:05:00Z", "cursor": "poll-after-revoke",
+                "data": {"repo": "example/example"},
+                "_meta": {"io.holon.inbox": {"summary": "must not arrive"}}
+            }],
+            "cursor": "poll-after-revoke", "hasMore": false, "nextPollMs": 100
+        }),
+    ]);
+    let (mock_base, mock_server) = spawn_mock_mcp(upstream.clone()).await?;
+    let config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    let home = config.home_dir.clone();
+    let edit = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
+        command
+            .env_clear()
+            .env("HOLON_HOME", &home)
+            .env("HOME", &home)
+            .args(["config", "mcp"])
+            .args(args)
+            .kill_on_drop(true);
+        async move {
+            let result = tokio::time::timeout(Duration::from_secs(10), command.output()).await??;
+            anyhow::ensure!(
+                result.status.success(),
+                "MCP operator command failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+    edit(&[
+        "add",
+        "hot",
+        "--http",
+        &format!("{mock_base}/mcp"),
+        "--min-poll-interval-ms",
+        "100",
+    ])
+    .await?;
+    let grant = [
+        "grant",
+        "default",
+        "hot",
+        "--tool",
+        "echo",
+        "--event",
+        "github.pr.checks",
+        "--event",
+        "feishu.mentions",
+    ];
+    edit(&grant).await?;
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    host.mount_inbox().await?;
+    let client = Client::new();
+    let root = format!("{base}/api/control/agents/default");
+    let subscriptions = format!("{root}/inbox/subscriptions");
+    let add = |name, delivery| {
+        let arguments = if name == "github.pr.checks" {
+            json!({"repo": "example/example"})
+        } else {
+            json!({})
+        };
+        let request = client
+            .post(&subscriptions)
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({
+                "installation_id": "hot", "event_name": name, "delivery": delivery,
+                "arguments": arguments,
+            }));
+        async move {
+            let result = expect_json(request.send().await?, StatusCode::OK).await?;
+            Ok::<_, anyhow::Error>(result["binding_id"].as_str().unwrap().to_owned())
+        }
+    };
+    let poll = add("github.pr.checks", "poll").await?;
+    let stream = add("feishu.mentions", "stream").await?;
+    let status = |id: &str| {
+        let request = client
+            .get(format!("{subscriptions}/{id}"))
+            .bearer_auth(CONTROL_TOKEN);
+        async move {
+            let result = expect_json(request.send().await?, StatusCode::OK).await?;
+            Ok::<_, anyhow::Error>(result["subscription"].clone())
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if upstream.poll_count.load(Ordering::SeqCst) == 2
+                && status(&poll).await?["remote_checkpoint"] == "poll-before-revoke"
+                && status(&stream).await?["remote_checkpoint"] == "stream-c2"
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+
+    // Narrow the already-running stream to poll-only. The pinned stream must
+    // retire even though its event grant still allows another delivery mode.
+    edit(&[
+        "grant",
+        "default",
+        "hot",
+        "--event",
+        "feishu.mentions",
+        "--delivery",
+        "poll",
+    ])
+    .await?;
+    stream_gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let stream_status = status(&stream).await?;
+            if stream_status["status"] == "paused" {
+                assert_eq!(
+                    stream_status["last_error"],
+                    "revoked: delivery mode no longer granted"
+                );
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    assert_ne!(status(&poll).await?["status"], "paused");
+    edit(&["revoke", "default", "hot"]).await?;
+    poll_gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if status(&poll).await?["status"] == "paused"
+                && status(&stream).await?["status"] == "paused"
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    for (id, checkpoint) in [(&poll, "poll-before-revoke"), (&stream, "stream-c2")] {
+        let paused = status(id).await?;
+        assert_eq!(paused["remote_checkpoint"], checkpoint);
+        assert!(paused["last_error"]
+            .as_str()
+            .is_some_and(|s| s.contains("revoked")));
+    }
+    let entries = expect_json(
+        client
+            .get(format!("{root}/inbox/entries"))
+            .bearer_auth(CONTROL_TOKEN)
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(entries["entries"].as_array().unwrap().len(), 0);
+
+    let tools = format!("{root}/mcp/installations/hot/tools");
+    for request in [
+        client.get(&tools),
+        client
+            .post(format!("{tools}/call"))
+            .json(&json!({"tool_name": "echo"})),
+    ] {
+        let response = request.bearer_auth(CONTROL_TOKEN).send().await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    edit(&grant).await?;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(status(&poll).await?["status"], "paused");
+    assert_eq!(status(&stream).await?["status"], "paused");
+    assert_eq!(upstream.poll_count.load(Ordering::SeqCst), 2);
+    assert_eq!(upstream.stream_count.load(Ordering::SeqCst), 1);
+    let resumed = add("feishu.mentions", "stream").await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while status(&resumed).await?["status"] != "active" {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(upstream.stream_count.load(Ordering::SeqCst), 2);
+
+    // An unreadable config is not proof of revocation. An idle stream must
+    // degrade instead of retiring and reconnect after the config recovers.
+    let config_path = persisted_config_path(&home);
+    let valid_config = tokio::fs::read(&config_path).await?;
+    tokio::fs::write(&config_path, b"{").await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = status(&resumed).await?;
+            assert_ne!(current["status"], "paused");
+            if current["status"] == "degraded" {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    tokio::fs::write(&config_path, valid_config).await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while status(&resumed).await?["status"] != "active"
+            || upstream.stream_count.load(Ordering::SeqCst) < 3
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    host.shutdown().await?;
+    server.abort();
+    mock_server.abort();
+    Ok(())
 }
 
 async fn expect_json(response: reqwest::Response, expected: StatusCode) -> Result<Value> {

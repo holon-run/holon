@@ -19,6 +19,82 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ConfigCredentialOauthCommands {
+    /// Begin a headless PKCE login and print the authorization URL.
+    Start {
+        profile: String,
+        #[arg(long)]
+        redirect_uri: String,
+        #[command(flatten)]
+        options: ConfigCredentialOauthOptions,
+    },
+    /// Complete a one-time headless PKCE session.
+    Complete {
+        profile: String,
+        #[arg(long)]
+        session_id: String,
+        #[arg(
+            long,
+            help = "Callback URL or code; omit to read from stdin (recommended)"
+        )]
+        authorization_response: Option<String>,
+    },
+    /// Log in via a browser, a device code, or client credentials.
+    Login {
+        profile: String,
+        #[arg(long, value_enum, default_value = "authorization_code")]
+        flow: ConfigCredentialOauthFlow,
+        #[arg(long)]
+        redirect_uri: Option<String>,
+        #[command(flatten)]
+        options: ConfigCredentialOauthOptions,
+    },
+    /// Force a token refresh for an OAuth2 profile.
+    Refresh { profile: String },
+    /// Remove local OAuth2 credentials and outstanding login sessions.
+    Logout { profile: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ConfigCredentialOauthFlow {
+    AuthorizationCode,
+    DeviceCode,
+    ClientCredentials,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigCredentialOauthOptions {
+    #[arg(long)]
+    pub endpoint: String,
+    #[arg(long, num_args = 1..)]
+    pub scope: Vec<String>,
+    #[arg(long)]
+    pub client_id: Option<String>,
+    #[arg(
+        long,
+        requires = "client_id",
+        conflicts_with = "client_secret_stdin",
+        help = "Prefer --client-secret-stdin to keep secrets out of process arguments"
+    )]
+    pub client_secret: Option<String>,
+    #[arg(long, requires = "client_id")]
+    pub client_secret_stdin: bool,
+    #[arg(long)]
+    pub issuer: Option<String>,
+    #[arg(long)]
+    pub authorization_endpoint: Option<String>,
+    #[arg(long)]
+    pub token_endpoint: Option<String>,
+    #[arg(long)]
+    pub registration_endpoint: Option<String>,
+    #[arg(long)]
+    pub resource_metadata_url: Option<String>,
+    #[arg(long)]
+    pub device_authorization_endpoint: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum InboxCommands {
     /// Show inbox watermarks, unread totals, and binding health
     Status {
@@ -757,6 +833,11 @@ pub enum ConfigCommands {
         #[command(subcommand)]
         command: ConfigCredentialCommands,
     },
+    /// Manage MCP installations and grants (local operator only).
+    Mcp {
+        #[command(subcommand)]
+        command: ConfigMcpCommands,
+    },
     Models {
         #[command(subcommand)]
         command: ConfigModelCommands,
@@ -873,18 +954,109 @@ impl std::fmt::Debug for ConfigProviderHeaderCommands {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ConfigMcpCommands {
+    /// Register or update an installation without changing its grants.
+    Add {
+        installation_id: String,
+        #[arg(long, required_unless_present = "http", conflicts_with = "http")]
+        stdio: Option<String>,
+        #[arg(long)]
+        http: Option<String>,
+        #[arg(long = "arg", requires = "stdio", allow_hyphen_values = true)]
+        args: Vec<String>,
+        #[arg(long, requires = "stdio", value_name = "KEY=TEMPLATE")]
+        env: Vec<String>,
+        #[arg(long)]
+        credential: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        min_poll_interval_ms: Option<u64>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        connect_timeout_ms: Option<u64>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        request_timeout_ms: Option<u64>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        close_timeout_ms: Option<u64>,
+    },
+    /// List installations without credentials, arguments or environment values.
+    List,
+    /// Show an installation and its grants.
+    Show {
+        installation_id: String,
+    },
+    Enable {
+        installation_id: String,
+    },
+    Disable {
+        installation_id: String,
+    },
+    /// Delete an installation and all of its grants.
+    Remove {
+        installation_id: String,
+    },
+    /// Add tool rights or replace constraints for named events.
+    Grant {
+        agent_id: String,
+        installation_id: String,
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+        #[arg(long = "event")]
+        events: Vec<String>,
+        #[arg(
+            long = "allow-arg",
+            requires = "events",
+            value_name = "KEY=JSON_OR_STRING"
+        )]
+        allow_args: Vec<String>,
+        #[arg(long = "delivery", requires = "events", value_parser = ["poll", "stream"])]
+        delivery: Vec<String>,
+    },
+    /// Remove exact rights; fail without writing if another grant still covers them.
+    Revoke {
+        agent_id: String,
+        installation_id: String,
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+        #[arg(long = "event")]
+        events: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ConfigCredentialCommands {
     Set {
         profile: String,
         #[arg(long)]
         kind: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "material")]
         stdin: bool,
         #[arg(
             long,
             help = "Raw credential material (not recommended for secrets; prefer --stdin to avoid shell history/process args leakage)."
         )]
         material: Option<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long, help = "Prefer --fields-json-stdin for secrets")]
+        password: Option<String>,
+        #[arg(long = "field", value_name = "NAME=VALUE")]
+        fields: Vec<String>,
+        #[arg(long, conflicts_with_all = ["stdin", "material", "username", "password", "fields", "headers"])]
+        fields_json_stdin: bool,
+        #[arg(long = "header", value_name = "NAME=TEMPLATE")]
+        headers: Vec<String>,
+    },
+    /// Explicitly import a token from GitHub CLI into the Holon credential store.
+    Import {
+        profile: String,
+        #[arg(long, value_parser = ["gh"])]
+        from: String,
+        #[arg(long, default_value = "github.com")]
+        hostname: String,
+    },
+    /// Authorize a Holon credential profile for an MCP server using OAuth2.
+    Oauth {
+        #[command(subcommand)]
+        command: ConfigCredentialOauthCommands,
     },
     List,
     Remove {

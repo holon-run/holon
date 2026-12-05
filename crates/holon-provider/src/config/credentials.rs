@@ -7,9 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
-use anyhow::anyhow;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::CredentialKind;
@@ -34,6 +32,10 @@ pub struct OAuthCredentialState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<OAuthTokenAuthMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
@@ -44,6 +46,42 @@ pub struct OAuthCredentialState {
     /// Unix epoch seconds when `access_token` expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthTokenAuthMethod {
+    None,
+    ClientSecretBasic,
+    ClientSecretPost,
+}
+
+impl OAuthTokenAuthMethod {
+    pub fn authenticate<'a>(
+        self,
+        request: reqwest::RequestBuilder,
+        form: &mut Vec<(&'a str, &'a str)>,
+        id: Option<&'a str>,
+        secret: Option<&'a str>,
+    ) -> Result<reqwest::RequestBuilder> {
+        if self == Self::ClientSecretBasic {
+            let id = id.ok_or_else(|| anyhow!("OAuth client ID missing"))?;
+            let secret = secret.ok_or_else(|| anyhow!("OAuth client secret missing"))?;
+            let encode = |value: &str| {
+                url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+            };
+            return Ok(request.basic_auth(encode(id), Some(encode(secret))));
+        }
+        if let Some(id) = id {
+            form.push(("client_id", id));
+        }
+        if self == Self::ClientSecretPost {
+            if let Some(secret) = secret {
+                form.push(("client_secret", secret));
+            }
+        }
+        Ok(request)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,7 +193,16 @@ pub fn load_credential_store_at(path: &Path) -> Result<CredentialStoreFile> {
     ensure_owner_only_file(path)?;
     let content =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&content).with_context(|| format!("failed to parse {}", path.display()))
+    // A data error from serde may include the invalid value, which could be
+    // secret material. Surface its location but never the original value.
+    serde_json::from_str(&content).map_err(|error| {
+        anyhow::anyhow!(
+            "failed to parse {} at line {} column {}",
+            path.display(),
+            error.line(),
+            error.column()
+        )
+    })
 }
 
 pub fn save_credential_store_at(path: &Path, store: &CredentialStoreFile) -> Result<()> {

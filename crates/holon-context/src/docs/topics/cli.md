@@ -30,6 +30,70 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - In agent mode, the trigger commands are self-only and require the `external_trigger` capability. `url` and `rotate` return a capability secret. Use it only to configure the intended external sender; never copy it into chat, logs, or shared records.
 - `WaitFor(wake="external")` registers a wait (optionally with a resource locator), even without a default trigger. It does not provision a trigger, configure a sender, or subscribe to events. If a webhook will supply the wake, explicitly provision the capability and configure the intended sender separately.
 
+## MCP Tools and the Inbox
+
+- `holon mcp list` shows the installations granted to you. Use
+  `holon mcp tools <installation_id>` to inspect their tools and
+  `holon mcp call <installation_id> <tool_name> --arg KEY=VALUE` to call one.
+  `--args-json` accepts a JSON object for complex arguments. These commands do
+  not install plugins or accept raw endpoint URLs or credentials.
+- Use `holon inbox status` to inspect the inbox, `holon inbox read` to read
+  entries, and `holon inbox ack` to acknowledge processed entries. Use
+  `holon inbox webhook` for webhook binding operations.
+- `holon inbox sub add <event_name> --installation <installation_id>`
+  subscribes to a granted MCP event. Pass arguments with `--arg KEY=VALUE`
+  and choose `--delivery poll` or `--delivery stream` only if you need to
+  override automatic negotiation. Inspect and stop bindings with
+  `holon inbox sub list`, `holon inbox sub status <binding_id>`, and
+  `holon inbox sub remove <binding_id>`.
+
+### Local operator setup
+
+1. If authentication is required, create a named Holon credential profile:
+   `holon config credentials set <profile> --kind api_key --stdin` for a single
+   secret, `--fields-json-stdin` for a JSON object with `fields`, `headers`,
+   `material`, `username`, or `password`, or
+   `holon config credentials import <profile> --from gh` for an explicit
+   GitHub CLI token import. Prefer stdin over command-line arguments for
+   secrets. Profiles stay under `$HOLON_HOME`.
+2. Register a trusted plugin with `holon config mcp add <installation_id>
+   --stdio <program>` or `--http <url>`. Add `--credential <profile>` to bind
+   the profile. For stdio, `--env 'KEY={{field}}'` references a profile field;
+   never pass a secret as a literal command argument or environment template.
+3. Use `holon config mcp grant <agent_id> <installation_id> --tool <name>` to
+   add tool rights; `--event <name> --allow-arg KEY=VALUE --delivery poll`
+   sets the complete constraint for that event. Quote `'*'` to grant to all
+   agents or grant all tools. Exact grants do not restrict wildcard grants.
+4. Inspect with `holon config mcp list` or `show <installation_id>`. `disable`
+   blocks access; `remove` also removes the associated grants. `revoke
+   <agent_id> <installation_id>` removes the exact grant, or pass `--tool`
+   and/or `--event` to remove individual rights. `--tool '*'` clears tools
+   without removing event rights. Revocation fails without writing if another
+   grant still covers the removed rights. Affected subscriptions stop and
+   must be added again after restoring access.
+
+### OAuth for remote MCP servers
+
+On a desktop, run `holon config credentials oauth login <profile>
+--endpoint <mcp-url>` and approve the request in your browser. Holon uses a
+temporary loopback callback. On a headless host, run `holon config credentials
+oauth start <profile> --endpoint <mcp-url> --redirect-uri <registered-uri>`,
+open the returned `authorization_url`, then paste the full callback URL on
+stdin of `holon config credentials oauth complete <profile> --session-id <id>`.
+Treat the pending login output as private. The callback URL validates `state`
+and the issuer; a bare code does not carry either. Sessions expire after 15
+minutes and can only be used once.
+
+Use `--scope` if the server requires particular scopes. Holon discovers
+OAuth metadata and dynamically registers a client when possible. For an
+existing registration, pass `--client-id` and, if needed, supply its secret via
+`--client-secret-stdin`. Providers can also opt into `login --flow device_code`
+or `login --flow client_credentials`. Bind the resulting profile with
+`holon config mcp add ... --credential <profile>`. `oauth refresh <profile>`
+requires a refresh token; `oauth logout <profile>` removes the local profile
+and its pending sessions but does not revoke consent at the provider. Holon
+does not use the UXC credential store.
+
 ## Official Documentation Search Fallback
 
 Prefer local embedded manuals (`holon docs <topic>`) and repository docs first. When local documentation is insufficient and network access is permitted, search the official documentation index:

@@ -3,6 +3,7 @@ use super::*;
 pub use holon_provider::config::{
     credential_store_lock_path, load_credential_store_at, save_credential_store_at,
     CredentialProfileFile, CredentialStoreFile, CredentialStoreLock, OAuthCredentialState,
+    OAuthTokenAuthMethod,
 };
 
 const CREDENTIAL_STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -24,16 +25,28 @@ pub fn set_credential_profile_at(
     kind: CredentialKind,
     material: String,
 ) -> Result<CredentialProfileStatus> {
-    let profile = normalize_credential_profile_id(profile)?;
-    validate_stored_credential_kind(kind)?;
     if material.trim().is_empty() {
         return Err(anyhow!("credential material must not be empty"));
     }
+    write_credential_profile_at(path, profile, CredentialProfileFile::new(kind, material))
+}
+
+pub fn write_credential_profile_at(
+    path: &Path,
+    profile: &str,
+    entry: CredentialProfileFile,
+) -> Result<CredentialProfileStatus> {
+    let profile = normalize_credential_profile_id(profile)?;
+    let kind = entry.kind;
+    validate_stored_credential_kind(kind)?;
+    if !entry.is_configured() {
+        return Err(anyhow!(
+            "credential profile must have non-empty material or fields"
+        ));
+    }
     let _lock = CredentialStoreLock::acquire_blocking(path, CREDENTIAL_STORE_LOCK_TIMEOUT)?;
     let mut store = load_credential_store_at(path)?;
-    store
-        .profiles
-        .insert(profile.clone(), CredentialProfileFile::new(kind, material));
+    store.profiles.insert(profile.clone(), entry);
     save_credential_store_at(path, &store)?;
     Ok(CredentialProfileStatus {
         profile,
