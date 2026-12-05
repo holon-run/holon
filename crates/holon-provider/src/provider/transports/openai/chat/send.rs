@@ -2,8 +2,8 @@ use super::super::*;
 use super::parse::parse_chat_completion_response;
 #[cfg(any(test, feature = "runtime-tests"))]
 use super::parse::{
-    accumulate_chat_completion_stream_events, process_chat_completion_sse_event,
-    ChatCompletionSseEvent,
+    accumulate_chat_completion_stream_events, parse_buffered_chat_completion_response,
+    process_chat_completion_sse_event, ChatCompletionSseEvent,
 };
 #[cfg(any(test, feature = "runtime-tests"))]
 use crate::openai_chat::complete_chat_request;
@@ -175,14 +175,21 @@ impl ChatCompletionsTransport for RuntimeChatTransport<'_> {
                 }
             };
         let response_body_completed_at = chrono::Utc::now();
-        trace_response_body(request_trace, &body);
 
         material.read(|| crate::resource_io::admit_json_payload(&body))?;
         let parsed: Value = serde_json::from_str(&body).map_err(|error| {
+            trace_response_body(request_trace, &body);
             invalid_response_error("invalid OpenAI Chat Completions JSON", error)
         })?;
 
-        let parsed = parse_chat_completion_response(parsed)?;
+        let ended_at_length = parsed["choices"][0]["finish_reason"].as_str() == Some("length");
+        let result = parse_chat_completion_response(parsed);
+        // A length-limited response that fails decoding may contain partial
+        // tool arguments, even when another error takes precedence over EOF.
+        if !ended_at_length || result.is_ok() {
+            trace_response_body(request_trace, &body);
+        }
+        let parsed = result?;
         let parse_completed_at = chrono::Utc::now();
         Ok(parsed
             .with_provider_request_id(provider_request_id)
@@ -380,7 +387,7 @@ pub async fn send_chat_completion_stream_request(
     }
 
     let response = read_chat_completion_stream(response).await?;
-    parse_chat_completion_response(response)
+    parse_buffered_chat_completion_response(response)
 }
 
 #[cfg(any(test, feature = "runtime-tests"))]

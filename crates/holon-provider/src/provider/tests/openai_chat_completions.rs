@@ -9,6 +9,82 @@ use crate::provider::transports::{
 };
 use serde_json::json;
 
+#[tokio::test]
+async fn chat_output_truncation_does_not_capture_raw_arguments_in_http_trace() {
+    use crate::provider::http_trace::ProviderHttpTrace;
+    use crate::provider::retry::ProviderTransportError;
+    use crate::provider::transports::openai::chat::send_chat_completion_request;
+    use axum::{routing::post, Json, Router};
+
+    let args = format!(
+        "{{\"value\":\"PRIVATE_SENTINEL{}PRIVATE_TAIL",
+        "界".repeat(900)
+    );
+    let response = json!({"choices": [{
+        "finish_reason": "length",
+        "message": {"role": "assistant", "tool_calls": [
+            {"id": "test-call", "function": {"name": "lookup", "arguments": args}}
+        ]}
+    }]});
+    let base_url = spawn_test_server(Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let response = response.clone();
+            async move { Json(response) }
+        }),
+    ))
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let trace = ProviderHttpTrace::all_for_tests(home.path());
+    let error = send_chat_completion_request(
+        &reqwest::Client::new(),
+        format!("{base_url}/chat/completions"),
+        json!({"model": "test", "messages": [{"role": "user", "content": "test"}]}),
+        vec![],
+        Some(&trace),
+        Some("truncation-test"),
+        None,
+        &ProviderRequestMaterial::default(),
+    )
+    .await
+    .unwrap_err();
+
+    let failure = error.downcast_ref::<ProviderTransportError>().unwrap();
+    assert_eq!(
+        failure.classification.kind,
+        ProviderFailureKind::OutputTruncated
+    );
+    assert_eq!(
+        failure.classification.disposition,
+        RetryDisposition::Retryable
+    );
+    assert_eq!(failure.details.len(), 2);
+    assert_eq!(failure.details["finish_reason"], "length");
+    assert_eq!(failure.details["arguments_bytes"], args.len().to_string());
+
+    let files = std::fs::read_dir(home.path().join(".holon/http-trace/truncation-test"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    let recorded = std::fs::read_to_string(files[0].path()).unwrap();
+    let trace_events: Vec<serde_json::Value> = recorded
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(trace_events
+        .iter()
+        .any(|event| event["type"] == "response_headers"));
+    assert!(!trace_events
+        .iter()
+        .any(|event| event["type"] == "response_body"));
+    for diagnostic in [format!("{error:#?}"), format!("{error:#}"), recorded] {
+        assert!(!diagnostic.contains("PRIVATE_SENTINEL"));
+        assert!(!diagnostic.contains("PRIVATE_TAIL"));
+        assert!(!diagnostic.contains("EOF while parsing"));
+    }
+}
+
 #[test]
 fn chat_completion_message_conversion_handles_text_conversation() {
     let system_prompt = "You are a helpful assistant.";

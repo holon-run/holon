@@ -1599,7 +1599,7 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
                 let trace = ProviderHttpTrace::from_env(self.trace_home_dir.clone());
 
                 // Send to /v1/chat/completions endpoint
-                let parsed = match send_chat_completion_request_with_material(
+                let result = match send_chat_completion_request_with_material(
                     &self.transport,
                     body.clone(),
                     headers.clone(),
@@ -1610,7 +1610,7 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
                 )
                 .await
                 {
-                    Ok(parsed) => parsed,
+                    Ok(parsed) => Ok(parsed),
                     Err(error) => {
                         // A rejected OAuth credential is recoverable in-turn:
                         // force one refresh and replay the request once.
@@ -1622,7 +1622,7 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
                             .await?
                         {
                             headers = refreshed;
-                            match send_chat_completion_request_with_material(
+                            send_chat_completion_request_with_material(
                                 &self.transport,
                                 body.clone(),
                                 headers.clone(),
@@ -1632,27 +1632,27 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
                                 &material,
                             )
                             .await
-                            {
-                                Ok(parsed) => parsed,
-                                Err(error) => {
-                                    invalidate_openai_continuation_after_failure(
-                                        &self.continuation,
-                                        plan.scope.as_ref(),
-                                        &error,
-                                    );
-                                    return Err(error);
-                                }
-                            }
                         } else {
-                            invalidate_openai_continuation_after_failure(
-                                &self.continuation,
-                                plan.scope.as_ref(),
-                                &error,
-                            );
-                            return Err(error);
+                            Err(error)
                         }
                     }
                 };
+                let parsed = result.map_err(|mut error| {
+                    use crate::provider::retry::{
+                        allow_chat_output_truncation_retry, classify_provider_error,
+                    };
+                    invalidate_openai_continuation_after_failure(
+                        &self.continuation,
+                        plan.scope.as_ref(),
+                        &error,
+                    );
+                    if classify_provider_error(&error).kind == ProviderFailureKind::OutputTruncated
+                        && self.transport.output_truncation_retry_fits(&mut body)
+                    {
+                        allow_chat_output_truncation_retry(&mut error);
+                    }
+                    error
+                })?;
 
                 update_openai_continuation(
                     &self.continuation,

@@ -1,9 +1,26 @@
 use super::super::*;
 use crate::openai_chat::{decode_response, ChatResponse, ChatResponseError};
 use crate::provider::{set_provider_transport_usage_evidence, AttemptTokenUsage};
-use holon_model_client::ContentPart;
+use holon_model_client::{ClientError, ContentPart};
 
 pub fn parse_chat_completion_response(response: Value) -> Result<ParsedOpenAiResponse> {
+    parse_chat_completion_with(response, decode_response)
+}
+
+#[cfg(any(test, feature = "runtime-tests"))]
+pub(super) fn parse_buffered_chat_completion_response(
+    response: Value,
+) -> Result<ParsedOpenAiResponse> {
+    parse_chat_completion_with(
+        response,
+        crate::openai_chat::decode_buffered_stream_response,
+    )
+}
+
+fn parse_chat_completion_with(
+    response: Value,
+    decode: fn(Value) -> std::result::Result<ChatResponse, ChatResponseError>,
+) -> Result<ParsedOpenAiResponse> {
     // `reasoning_tokens` lives in the raw usage block; the decoded `Usage`
     // struct does not carry it. Capture it before `decode_response` consumes
     // the payload.
@@ -16,10 +33,27 @@ pub fn parse_chat_completion_response(response: Value) -> Result<ParsedOpenAiRes
         completion: parsed,
         raw_message,
         served_service_tier,
-    } = decode_response(response).map_err(|error| match error {
+    } = decode(response).map_err(|error| match error {
         ChatResponseError::MissingMessage => invalid_response_error(
             "OpenAI Chat Completions choice did not contain message",
             "missing message",
+        ),
+        ChatResponseError::InvalidResponse(
+            error @ ClientError::OutputTruncated { arguments_bytes },
+        ) => crate::provider::retry::set_provider_transport_details(
+            provider_transport_error(
+                ProviderFailureClassification {
+                    kind: ProviderFailureKind::OutputTruncated,
+                    disposition: RetryDisposition::Retryable,
+                },
+                None,
+                None,
+                error.to_string(),
+            ),
+            [
+                ("finish_reason".into(), "length".into()),
+                ("arguments_bytes".into(), arguments_bytes.to_string()),
+            ],
         ),
         ChatResponseError::InvalidResponse(error) => invalid_response_error(
             "OpenAI Chat Completions response could not be parsed",

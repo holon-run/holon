@@ -10,7 +10,8 @@ use holon_model_client::{
 use reqwest::{Body, Client, RequestBuilder};
 use serde_json::Value;
 
-use crate::budget::effective_output_tokens;
+use crate::budget::{effective_output_tokens, estimate_context_budget};
+use crate::provider::retry::CHAT_OUTPUT_TRUNCATION_HINT;
 
 pub struct ChatCompletionsConfig {
     pub base_url: String,
@@ -124,6 +125,33 @@ impl OpenAiChatCompletionsProvider {
         if let Some(field) = body.get_mut(self.max_output_tokens_parameter) {
             *field = Value::from(output_limit);
         }
+    }
+
+    /// Preview the hint against the full wire request and its actual
+    /// (possibly context-clamped) output limit. The caller discards this body.
+    pub(crate) fn output_truncation_retry_fits(&self, body: &mut Value) -> bool {
+        if self.context_window_tokens.is_none() {
+            return true;
+        }
+        let Some(Value::String(prompt)) = body["messages"]
+            .get_mut(0)
+            .filter(|message| message["role"].as_str() == Some("system"))
+            .and_then(|message| message.get_mut("content"))
+        else {
+            return false;
+        };
+        prompt.push_str(CHAT_OUTPUT_TRUNCATION_HINT);
+        let output_limit = body[self.max_output_tokens_parameter]
+            .as_u64()
+            .and_then(|limit| u32::try_from(limit).ok())
+            .unwrap_or(self.max_output_tokens);
+        estimate_context_budget(
+            self.context_window_tokens,
+            output_limit,
+            body,
+            &[self.max_output_tokens_parameter],
+        )
+        .is_none_or(|budget| budget.overflow_tokens() == 0)
     }
 
     pub async fn complete<T: ChatCompletionsTransport>(
@@ -243,6 +271,20 @@ pub struct ChatResponse {
 }
 
 pub fn decode_response(response: Value) -> Result<ChatResponse, ChatResponseError> {
+    decode_response_with(response, parse_response)
+}
+
+#[cfg(any(test, feature = "runtime-tests"))]
+pub(crate) fn decode_buffered_stream_response(
+    response: Value,
+) -> Result<ChatResponse, ChatResponseError> {
+    decode_response_with(response, holon_model_client::parse_buffered_stream_response)
+}
+
+fn decode_response_with(
+    response: Value,
+    parse: fn(Value) -> Result<CompletionResponse, ClientError>,
+) -> Result<ChatResponse, ChatResponseError> {
     let raw_message = response
         .get("choices")
         .and_then(Value::as_array)
@@ -254,7 +296,7 @@ pub fn decode_response(response: Value) -> Result<ChatResponse, ChatResponseErro
         .get("service_tier")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let completion = parse_response(response).map_err(ChatResponseError::InvalidResponse)?;
+    let completion = parse(response).map_err(ChatResponseError::InvalidResponse)?;
     Ok(ChatResponse {
         completion,
         raw_message,

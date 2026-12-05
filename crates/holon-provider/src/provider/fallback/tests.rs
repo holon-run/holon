@@ -61,6 +61,15 @@ fn http_candidate(
     home_dir: &std::path::Path,
     transport: ProviderTransportKind,
 ) -> ProviderCandidate {
+    http_candidate_with_context_window(base_url, home_dir, transport, None)
+}
+
+fn http_candidate_with_context_window(
+    base_url: &str,
+    home_dir: &std::path::Path,
+    transport: ProviderTransportKind,
+    context_window: Option<usize>,
+) -> ProviderCandidate {
     let id = match transport {
         ProviderTransportKind::AnthropicMessages => ProviderId::anthropic(),
         ProviderTransportKind::GeminiGenerateContent => ProviderId::gemini(),
@@ -94,10 +103,11 @@ fn http_candidate(
             .unwrap(),
         ),
         ProviderTransportKind::OpenAiChatCompletions => Arc::new(
-            OpenAiChatCompletionsProvider::from_runtime_config(
+            OpenAiChatCompletionsProvider::from_resolved_runtime_config_with_context_window(
                 &config,
                 "test",
                 128,
+                context_window,
                 home_dir,
                 env!("CARGO_PKG_VERSION"),
             )
@@ -156,6 +166,192 @@ async fn http_failure_server(
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (base_url, requests, server)
+}
+
+#[tokio::test]
+async fn chat_output_truncation_retry_obeys_request_budget_and_fallback() {
+    use crate::provider::budget::estimate_context_budget;
+    use serde_json::{json, Value};
+
+    let truncated = json!({"choices": [{
+        "finish_reason": "length",
+        "message": {"role": "assistant", "tool_calls": [
+            {"id": "rejected-valid", "function": {"name": "lookup", "arguments": "{}"}},
+            {"id": "rejected-partial", "function": {"name": "lookup", "arguments": "{\"field\":\"incomplete"}}
+        ]}
+    }]});
+    let complete = json!({"choices": [{
+        "finish_reason": "tool_calls",
+        "message": {"role": "assistant", "tool_calls": [
+            {"id": "accepted", "function": {"name": "lookup", "arguments": "{\"ok\":true}"}}
+        ]}
+    }]});
+    let empty = json!({"choices": [{
+        "finish_reason": "stop",
+        "message": {"role": "assistant", "content": ""}
+    }]});
+    let mut budget_exhausted = vec![empty; provider_max_attempts() - 1];
+    budget_exhausted.push(truncated.clone());
+
+    for (name, context_window, responses, hinted_attempt, succeeds, backup) in [
+        (
+            "fits",
+            Some(32_768),
+            vec![truncated.clone(), complete],
+            Some(1),
+            true,
+            false,
+        ),
+        (
+            "repeated",
+            None,
+            vec![truncated.clone(), truncated.clone()],
+            Some(1),
+            false,
+            true,
+        ),
+        (
+            "context full",
+            Some(4_200),
+            vec![truncated.clone()],
+            None,
+            false,
+            false,
+        ),
+        (
+            "budget exhausted",
+            None,
+            budget_exhausted,
+            None,
+            false,
+            false,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = requests.clone();
+        let expected = responses.len();
+        let truncated_attempt = if name == "budget exhausted" {
+            expected - 1
+        } else {
+            0
+        };
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                let responses = responses.clone();
+                async move {
+                    let mut requests = captured.lock().await;
+                    let index = requests.len();
+                    requests.push(body);
+                    Json(responses.get(index).cloned().unwrap_or_default())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut candidates = vec![http_candidate_with_context_window(
+            &base_url,
+            home.path(),
+            ProviderTransportKind::OpenAiChatCompletions,
+            context_window,
+        )];
+        if backup {
+            candidates.push(scripted_candidate(
+                "openai/fallback",
+                vec![ScriptedFailure::Succeed],
+            ));
+        }
+        let provider = FallbackProvider::new(candidates, |_| {});
+        let result = provider
+            .complete_turn_with_diagnostics(plain_turn_request())
+            .await;
+        let attempts = if succeeds {
+            let (response, diagnostics) = result.unwrap();
+            assert!(
+                matches!(&response.blocks[..], [ModelBlock::ToolUse { id, .. }] if id == "accepted")
+            );
+            diagnostics.unwrap().attempts
+        } else {
+            let error = result.unwrap_err();
+            let timeline = provider_attempt_timeline(&error).unwrap();
+            assert_eq!(
+                timeline.pending_fallback_model_ref.as_deref(),
+                backup.then_some("openai/fallback")
+            );
+            assert_eq!(
+                timeline.pending_fallback_disposition,
+                backup.then_some(provider_fallback_disposition(
+                    ProviderFailureKind::OutputTruncated
+                ))
+            );
+            assert_eq!(
+                timeline.attempts.last().unwrap().outcome,
+                ProviderAttemptOutcome::RetriesExhausted
+            );
+            timeline.attempts.clone()
+        };
+        assert_eq!(attempts.len(), expected, "{name}");
+        let attempt = &attempts[truncated_attempt];
+        assert_eq!(attempt.failure_kind.as_deref(), Some("output_truncated"));
+        assert_eq!(attempt.disposition.as_deref(), Some("retryable"));
+        assert_eq!(
+            attempt.outcome,
+            if hinted_attempt.is_some() {
+                ProviderAttemptOutcome::Retrying
+            } else {
+                ProviderAttemptOutcome::RetriesExhausted
+            }
+        );
+        let requests = requests.lock().await;
+        assert_eq!(requests.len(), expected, "{name}");
+        let first = &requests[0];
+        if name == "context full" {
+            let original_limit = first["max_tokens"].as_u64().unwrap() as u32;
+            assert!(original_limit > 1 && original_limit < 128);
+            assert_eq!(
+                estimate_context_budget(context_window, original_limit, first, &["max_tokens"])
+                    .unwrap()
+                    .overflow_tokens(),
+                0
+            );
+        } else {
+            assert_eq!(first["max_tokens"], 128);
+        }
+        assert_eq!(first["model"], "test");
+        assert_eq!(first["stream"], false);
+        assert!(!first["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(CHAT_OUTPUT_TRUNCATION_HINT));
+        for (index, request) in requests.iter().enumerate() {
+            let mut expected = first.clone();
+            if hinted_attempt == Some(index) {
+                expected["messages"][0]["content"] = json!(format!(
+                    "{}{CHAT_OUTPUT_TRUNCATION_HINT}",
+                    first["messages"][0]["content"].as_str().unwrap()
+                ));
+            }
+            assert_eq!(request, &expected, "{name}: request {index}");
+        }
+        server.abort();
+    }
+
+    let policy = crate::provider::retry::provider_retry_policy_json();
+    assert!(policy["retryable_failure_kinds"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("output_truncated")));
+    assert!(!policy["fail_fast_failure_kinds"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("output_truncated")));
+    assert!(!policy["fallback"]["deferred_failure_kinds"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("output_truncated")));
 }
 
 #[tokio::test]

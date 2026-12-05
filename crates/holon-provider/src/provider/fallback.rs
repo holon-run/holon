@@ -10,10 +10,11 @@ use super::{
     provider_transport_diagnostics, provider_transport_error_with_code, provider_turn_error,
     quota::ProviderQuotaCoordinator,
     retry::{
-        classify_provider_error, format_provider_failure, provider_error_retry_after,
-        provider_fallback_disposition, provider_max_attempts, provider_retry_delay,
-        provider_retry_jitter_seed, ProviderFailureClassification, ProviderFailureKind,
-        ProviderRetryDelay, RetryDisposition, PROVIDER_RATE_LIMIT_MAX_RETRIES,
+        chat_output_truncation_retry_fits, classify_provider_error, format_provider_failure,
+        provider_error_retry_after, provider_fallback_disposition, provider_max_attempts,
+        provider_retry_delay, provider_retry_jitter_seed, ProviderFailureClassification,
+        ProviderFailureKind, ProviderRetryDelay, RetryDisposition, CHAT_OUTPUT_TRUNCATION_HINT,
+        PROVIDER_RATE_LIMIT_MAX_RETRIES,
     },
     transports::is_dispatch_guard_rejected,
     AgentProvider, ConversationMessage, PromptContentBlock, ProviderAttemptOutcome,
@@ -145,12 +146,22 @@ impl AgentProvider for FallbackProvider {
         let mut attempt = 1;
         let mut rate_limit_retries = 0;
         let mut shared_account_retry = false;
+        let mut truncation_retry_used = false;
+        let mut add_truncation_hint = false;
         loop {
-            let attempt_request = request_for_model_attempt(
+            let mut attempt_request = request_for_model_attempt(
                 &candidate_request,
                 &requested_model_ref,
                 &candidate.model_ref,
             );
+            if std::mem::take(&mut add_truncation_hint) {
+                // Only this non-streaming Chat request uses the hint; neither
+                // the base prompt nor the conversation is modified.
+                attempt_request
+                    .prompt_frame
+                    .system_prompt
+                    .push_str(CHAT_OUTPUT_TRUNCATION_HINT);
+            }
             let attempt_started_at = Utc::now();
             let attempt_started = std::time::Instant::now();
             let quota_identity = candidate.provider.quota_identity();
@@ -272,6 +283,12 @@ impl AgentProvider for FallbackProvider {
                     let should_retry = !shared_recovery
                         && classification.disposition == RetryDisposition::Retryable
                         && (attempt < max_attempts || rate_limit_retry_available);
+                    let output_truncated =
+                        classification.kind == ProviderFailureKind::OutputTruncated;
+                    let should_retry = should_retry
+                        && (!output_truncated
+                            || (!truncation_retry_used
+                                && chat_output_truncation_retry_fits(&error)));
                     let hard_quota = provider_transport_diagnostics(&error)
                         .and_then(|diagnostics| diagnostics.throttle.as_ref())
                         .is_some_and(|throttle| {
@@ -337,6 +354,10 @@ impl AgentProvider for FallbackProvider {
                         (self.record_retry)(retry_started.elapsed());
                         if classification.kind == super::retry::ProviderFailureKind::RateLimited {
                             rate_limit_retries = rate_limit_retries.saturating_add(1);
+                        }
+                        if output_truncated {
+                            truncation_retry_used = true;
+                            add_truncation_hint = true;
                         }
                         attempt = attempt.saturating_add(1);
                         continue;

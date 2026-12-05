@@ -36,6 +36,7 @@ pub enum ProviderFailureKind {
     PaymentRequired,
     ServerError,
     EmptyResponse,
+    OutputTruncated,
     AuthError,
     ContractError,
     InvalidResponse,
@@ -77,7 +78,22 @@ pub struct ProviderTransportError {
     /// they never come from provider payloads and never affect retry,
     /// classification, or fallback behavior.
     pub details: BTreeMap<String, String>,
+    chat_output_truncation_retry_fits: bool,
     message: String,
+}
+
+pub(crate) const CHAT_OUTPUT_TRUNCATION_HINT: &str = "\n\n本轮少发几个工具调用，每个调用必须完整。";
+
+pub(crate) fn allow_chat_output_truncation_retry(error: &mut anyhow::Error) {
+    if let Some(error) = error.downcast_mut::<ProviderTransportError>() {
+        error.chat_output_truncation_retry_fits = true;
+    }
+}
+
+pub(crate) fn chat_output_truncation_retry_fits(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ProviderTransportError>()
+        .is_some_and(|error| error.chat_output_truncation_retry_fits)
 }
 
 pub fn set_provider_transport_streaming(
@@ -140,6 +156,7 @@ impl ProviderFailureKind {
             Self::PaymentRequired => "payment_required",
             Self::ServerError => "server_error",
             Self::EmptyResponse => "empty_response",
+            Self::OutputTruncated => "output_truncated",
             Self::AuthError => "auth_error",
             Self::ContractError => "contract_error",
             Self::InvalidResponse => "invalid_response",
@@ -188,6 +205,7 @@ pub fn provider_retry_policy_json() -> Value {
             ProviderFailureKind::RateLimited.as_str(),
             ProviderFailureKind::ServerError.as_str(),
             ProviderFailureKind::EmptyResponse.as_str(),
+            ProviderFailureKind::OutputTruncated.as_str(),
         ],
         "fail_fast_failure_kinds": [
             ProviderFailureKind::PaymentRequired.as_str(),
@@ -455,6 +473,7 @@ pub fn provider_transport_error_with_evidence(
         normalized_token_usage: None,
         retry_after,
         details: BTreeMap::new(),
+        chat_output_truncation_retry_fits: false,
         message: message.into(),
     }
     .into()
