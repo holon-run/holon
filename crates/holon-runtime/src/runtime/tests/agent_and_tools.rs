@@ -2509,8 +2509,8 @@ async fn wait_for_timer_validation_returns_recoverable_tool_errors() {
         &agent_id,
         &AuthorityClass::OperatorInstruction,
         crate::tool::tools::wait_for::WaitForArgs {
-            reason: "wait for timer in final delivery".into(),
-            wake: crate::tool::tools::wait_for::WaitForWakeArg::Timer,
+            reason: Some("wait for timer in final delivery".into()),
+            wake: Some(crate::tool::tools::wait_for::WaitForWakeArg::Timer),
             delivery: crate::tool::tools::wait_for::WaitForDeliveryArg::Final,
             work_item_id: None,
             resource: Some("timer-does-not-exist".into()),
@@ -2534,7 +2534,7 @@ async fn wait_for_timer_validation_returns_recoverable_tool_errors() {
     runtime
         .storage()
         .append_timer(&TimerRecord {
-            id: "foreign-timer".into(),
+            id: "timer_foreign".into(),
             agent_id: "other-agent".into(),
             created_at: Utc::now(),
             duration_ms: 60_000,
@@ -2550,7 +2550,7 @@ async fn wait_for_timer_validation_returns_recoverable_tool_errors() {
             calendar: None,
         })
         .unwrap();
-    let foreign = wait_for("wait-foreign-timer", "foreign-timer".into())
+    let foreign = wait_for("wait-foreign-timer", "timer_foreign".into())
         .await
         .expect("foreign timer should be a tool result");
     let foreign_error = foreign.envelope.error.expect("foreign timer error");
@@ -2588,6 +2588,50 @@ async fn wait_for_timer_validation_returns_recoverable_tool_errors() {
         .expect("active timer should register successfully");
     assert!(!active.is_error());
     assert!(active.should_sleep);
+
+    let infer_timer = |resource: String| {
+        let call = crate::tool::ToolCall {
+            id: format!("infer-{resource}"),
+            name: "WaitFor".into(),
+            input: serde_json::json!({"resource": resource, "delivery": "silent"}),
+        };
+        let runtime = runtime.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            crate::tool::tools::execute_builtin_tool(
+                &runtime,
+                &agent_id,
+                &AuthorityClass::OperatorInstruction,
+                &call,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    for timer_id in ["timer_missing", "timer_foreign"] {
+        let result = infer_timer(timer_id.into()).await;
+        assert!(!result.should_sleep);
+        let error = result.envelope.error.unwrap();
+        assert_eq!(error.kind, "timer_not_found");
+        assert_eq!(
+            error.domain,
+            Some(crate::runtime_error::RuntimeErrorDomain::NotFound)
+        );
+    }
+    let result = infer_timer(cancelled_timer.id).await;
+    assert!(!result.should_sleep);
+    assert_eq!(
+        result.envelope.error.unwrap().details.unwrap()["code"],
+        "timer_cancelled"
+    );
+    let timer = runtime.schedule_timer(60_000, None, None).await.unwrap();
+    let result = infer_timer(timer.id.clone()).await;
+    assert!(result.should_sleep);
+    let payload = result.envelope.result.unwrap();
+    assert_eq!(payload["wake"], "timer");
+    assert_eq!(payload["wake_resolution"], "inferred_from_resource");
+    assert_eq!(payload["reason_resolution"], "generated");
+    assert_eq!(payload["reason"], format!("waiting for timer {}", timer.id));
 }
 
 #[tokio::test]

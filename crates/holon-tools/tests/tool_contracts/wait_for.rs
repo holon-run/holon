@@ -5,8 +5,7 @@ use serde_json::json;
 #[test]
 fn wait_for_rejects_unknown_top_level_fields() {
     let error = parse_wait_for_args(&json!({
-        "reason": "wait",
-        "wake": "operator_input",
+        "delivery": "silent",
         "summary": "not allowed",
     }))
     .unwrap_err();
@@ -19,6 +18,16 @@ fn wait_for_rejects_unknown_top_level_fields() {
         .and_then(|value| value.get("parse_error"))
         .and_then(|value| value.as_str())
         .is_some_and(|error| error.contains("unknown field `summary`")));
+}
+
+#[test]
+fn wait_for_requires_only_delivery() {
+    let args = parse_wait_for_args(&json!({"delivery": "silent"})).unwrap();
+    assert_eq!(args.delivery, WaitForDeliveryArg::Silent);
+    assert!(args.wake.is_none());
+    assert!(args.reason.is_none());
+    validate_wait_for_args(&args).unwrap();
+    assert!(parse_wait_for_args(&json!({})).is_err());
 }
 
 #[test]
@@ -41,8 +50,8 @@ fn wait_for_requires_resource_for_task_and_timer_waits() {
 #[test]
 fn wait_for_validates_final_wait_before_deferring() {
     let args = WaitForArgs {
-        reason: "wait for timer".into(),
-        wake: WaitForWakeArg::Timer,
+        reason: None,
+        wake: Some(WaitForWakeArg::Timer),
         delivery: WaitForDeliveryArg::Final,
         work_item_id: None,
         resource: None,

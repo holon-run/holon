@@ -5,10 +5,12 @@ use crate::runtime::WaitForContinuation;
 use crate::runtime::WaitForRegistrationOutcome;
 use crate::runtime::WaitForScope;
 use crate::runtime::WaitForWakeKind;
-use crate::tool::helpers::validate_non_empty;
+use crate::runtime_error::RuntimeError;
+use crate::tool::helpers::invalid_tool_input;
 use crate::tool::spec::AwaitWaitReportDirective;
 use crate::tool::spec::ToolExecutionContext;
 use crate::tool::spec::ToolLoopDirective;
+use crate::tool::tool_error_from_anyhow;
 use crate::tool::ToolError;
 use crate::tool::ToolResult;
 use crate::types::AuthorityClass;
@@ -28,7 +30,6 @@ pub(crate) async fn execute(
     context: &ToolExecutionContext,
 ) -> Result<ToolResult> {
     let args = parse_wait_for_args(input)?;
-    validate_wait_for_args(&args)?;
     let needs_report =
         args.delivery == WaitForDeliveryArg::Final && context.completion_report_candidate.is_none();
     // Classification is side-effect free. Only a yielding outcome needs a report;
@@ -63,6 +64,121 @@ pub(crate) fn prepare_settlement<'a>(
     Box::pin(settle_impl(runtime, agent_id, args, true))
 }
 
+fn reserved_resource(resource: &str) -> Option<(&'static str, WaitForWakeArg)> {
+    if resource.starts_with("task_") {
+        Some(("task", WaitForWakeArg::TaskResult))
+    } else if resource.starts_with("timer_") {
+        Some(("timer", WaitForWakeArg::Timer))
+    } else if resource.starts_with("trigger_") {
+        Some(("external_trigger", WaitForWakeArg::External))
+    } else {
+        None
+    }
+}
+
+async fn resolve_wake(
+    runtime: &RuntimeHandle,
+    agent_id: &str,
+    wake: Option<WaitForWakeArg>,
+    resource: Option<&str>,
+) -> Result<(WaitForWakeArg, WaitForWakeResolution)> {
+    if let Some(wake) = wake {
+        if matches!(wake, WaitForWakeArg::TaskResult | WaitForWakeArg::Timer) {
+            if let Some((kind, expected_wake)) = resource.and_then(reserved_resource) {
+                if expected_wake != wake {
+                    return Err(invalid_tool_input(
+                        NAME,
+                        format!("WaitFor wake `{}` does not accept a {kind} ID", wake.as_str()),
+                        json!({
+                            "field": "resource",
+                            "wake": wake,
+                            "resource_kind": kind,
+                            "validation_error": "resource_type_mismatch",
+                        }),
+                        "provide an ID matching `wake`, or omit `wake` to infer it from an owned ID",
+                    ));
+                }
+            }
+        }
+        return Ok((wake, WaitForWakeResolution::Explicit));
+    }
+    let Some(resource) = resource else {
+        return Ok((
+            WaitForWakeArg::External,
+            WaitForWakeResolution::DefaultExternal,
+        ));
+    };
+
+    // Classification only: the normal wait preparation and commit still
+    // validate owner, lifecycle, and scheduling state.
+    let db = runtime.runtime_db().clone();
+    let owner = agent_id.to_owned();
+    let id = resource.to_owned();
+    let matches = tokio::task::spawn_blocking(move || -> Result<_> {
+        Ok([
+            db.tasks()
+                .latest(&id)?
+                .is_some_and(|task| task.agent_id == owner),
+            db.timers()
+                .latest(&id)?
+                .is_some_and(|timer| timer.agent_id == owner),
+            db.external_triggers()
+                .for_agent_and_id(&owner, &id)?
+                .is_some(),
+        ])
+    })
+    .await??;
+    let wake = match matches {
+        [true, false, false] => WaitForWakeArg::TaskResult,
+        [false, true, false] => WaitForWakeArg::Timer,
+        [false, false, true] => WaitForWakeArg::External,
+        [false, false, false] => {
+            if let Some((kind, _)) = reserved_resource(resource) {
+                return Err(RuntimeError::not_found(
+                    format!("{kind}_not_found"),
+                    format!("WaitFor {kind} ID not found for this agent"),
+                )
+                .with_recovery_hint("provide an existing resource ID owned by this agent")
+                .into());
+            }
+            WaitForWakeArg::External
+        }
+        _ => {
+            return Err(invalid_tool_input(
+                NAME,
+                "WaitFor resource matches more than one owned entity",
+                json!({"field": "resource", "validation_error": "ambiguous_resource"}),
+                "specify `wake` explicitly to select the intended resource type",
+            ));
+        }
+    };
+    Ok((wake, WaitForWakeResolution::InferredFromResource))
+}
+
+fn resolve_reason(
+    reason: Option<String>,
+    wake: WaitForWakeArg,
+    resource: Option<&str>,
+) -> (String, WaitForReasonResolution) {
+    if let Some(reason) = optional_resource(reason) {
+        return (reason, WaitForReasonResolution::Explicit);
+    }
+    let reason = match (wake, resource) {
+        (WaitForWakeArg::TaskResult, Some(id)) => format!("waiting for task {id}"),
+        (WaitForWakeArg::Timer, Some(id)) => format!("waiting for timer {id}"),
+        (WaitForWakeArg::External, Some(locator)) => {
+            format!("waiting for external signal: {locator}")
+        }
+        (WaitForWakeArg::External, None) => "waiting for external signal".into(),
+        (WaitForWakeArg::OperatorInput, _) => "waiting for operator input".into(),
+        (WaitForWakeArg::System, _) => "waiting for system tick".into(),
+        (WaitForWakeArg::TaskResult | WaitForWakeArg::Timer, None) => {
+            unreachable!("internal waits have a validated resource")
+        }
+    };
+    (reason, WaitForReasonResolution::Generated)
+}
+
 async fn settle_impl(
     runtime: &RuntimeHandle,
     agent_id: &str,
@@ -70,8 +186,24 @@ async fn settle_impl(
     prepare_only: bool,
 ) -> Result<ToolResult> {
     validate_wait_for_args(&args)?;
-    let reason = validate_non_empty(args.reason, NAME, "reason")?;
     let resource = optional_resource(args.resource);
+    let (wake, wake_resolution) =
+        match resolve_wake(runtime, agent_id, args.wake, resource.as_deref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => return Ok(ToolResult::error(NAME, tool_error_from_anyhow(&error))),
+        };
+    let (reason, reason_resolution) = resolve_reason(args.reason, wake, resource.as_deref());
+    let immediate = |outcome, disclosure: &WaitForOwnerDisclosure| {
+        let mut receipt = immediate_result(outcome, disclosure)?;
+        if let Some(Value::Object(payload)) = receipt.envelope.result.as_mut() {
+            payload.insert("wake".into(), json!(wake));
+            payload.insert("wake_resolution".into(), json!(wake_resolution));
+            payload.insert("reason_resolution".into(), json!(reason_resolution));
+            // Some fast paths already use `reason` for the outcome itself.
+            payload.insert("wait_reason".into(), json!(reason));
+        }
+        Ok(receipt)
+    };
 
     let context = query_context(runtime).await?;
     let state = runtime.agent_state().await?;
@@ -98,7 +230,7 @@ async fn settle_impl(
             .prepare_wait_for_outcome(
                 agent_id,
                 work_item_id.clone(),
-                args.wake.into(),
+                wake.into(),
                 resource.clone(),
                 reason.clone(),
                 args.recheck_after_ms,
@@ -109,14 +241,14 @@ async fn settle_impl(
                 crate::runtime::PrepareWaitForOutcome::Prepared(mut prepared) => {
                     prepared.delivery = args.delivery;
                     if prepared.command.task_result_admission.is_some() {
-                        let mut result = immediate_result(prepared.outcome(), &disclosure)?;
+                        let mut result = immediate(prepared.outcome(), &disclosure)?;
                         result.runtime_state.prepared_wait_for = Some(prepared);
                         return Ok(result);
                     }
                     (prepared.registration.clone(), Some(prepared))
                 }
                 crate::runtime::PrepareWaitForOutcome::Immediate(outcome) => {
-                    return immediate_result(outcome, &disclosure);
+                    return immediate(outcome, &disclosure);
                 }
             },
             Err(error) => return timer_wait_error_result(error),
@@ -126,7 +258,7 @@ async fn settle_impl(
             .register_wait_for_outcome(
                 agent_id,
                 work_item_id.clone(),
-                args.wake.into(),
+                wake.into(),
                 resource.clone(),
                 reason.clone(),
                 args.recheck_after_ms,
@@ -138,7 +270,7 @@ async fn settle_impl(
         };
         match outcome {
             WaitForRegistrationOutcome::Registered { registration } => (registration, None),
-            outcome => return immediate_result(outcome, &disclosure),
+            outcome => return immediate(outcome, &disclosure),
         }
     };
     let updated_context = query_context(runtime).await?;
@@ -178,7 +310,9 @@ async fn settle_impl(
         scope: registration.scope,
         owner,
         reason: reason.clone(),
-        wake: args.wake,
+        reason_resolution,
+        wake,
+        wake_resolution,
         resource,
         work_item_id,
         requested_work_item_id: disclosure.requested_work_item_id.clone(),

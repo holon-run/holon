@@ -278,7 +278,7 @@ async fn wait_snapshot_keeps_submillisecond_precision_and_rejects_stale_payloads
 }
 
 #[tokio::test]
-async fn true_settlement_discloses_its_actual_disposition() {
+async fn wait_for_consumed_task_discloses_its_actual_disposition() {
     let harness = LifecycleHarness::new();
     let (owner, task, original) = pending_result(&harness, QueueEntryStatus::Processed).await;
     harness
@@ -299,7 +299,7 @@ async fn true_settlement_discloses_its_actual_disposition() {
             "default",
             Some(owner.id),
             WaitForWakeKind::TaskResult,
-            Some(task.id),
+            Some(task.id.clone()),
             "observe actual settlement".into(),
             None,
         )
@@ -312,6 +312,21 @@ async fn true_settlement_discloses_its_actual_disposition() {
             ..
         }
     ));
+    harness.assert_unchanged(&before);
+    let result = crate::tool::tools::wait_for::execute(
+        harness.runtime(),
+        "default",
+        &AuthorityClass::OperatorInstruction,
+        &serde_json::json!({"resource": task.id, "delivery": "silent"}),
+        &crate::tool::spec::ToolExecutionContext::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!result.should_sleep);
+    let payload = result.envelope.result.unwrap();
+    assert_eq!(payload["continuation"], "continue_turn");
+    assert_eq!(payload["wake_resolution"], "inferred_from_resource");
+    assert_eq!(payload["reason_resolution"], "generated");
     harness.assert_unchanged(&before);
 }
 

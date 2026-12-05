@@ -278,8 +278,8 @@ continuation.
 
 ```text
 WaitFor {
-  reason: String
-  wake: operator_input | task_result | external | timer | system
+  reason: Option<String>
+  wake: Option<operator_input | task_result | external | timer | system>
   delivery: final | silent
   work_item_id: Option<String>
   resource: Option<String>
@@ -289,7 +289,6 @@ WaitFor {
 
 Rules:
 
-- `reason` is required and must be non-empty.
 - `delivery` is required. Only yielding outcomes request a report for `final`.
   Immediate `continue_turn` outcomes bypass the report protocol for both
   delivery modes. For yielding outcomes, `final` defers registration until the model produces
@@ -306,13 +305,20 @@ Rules:
   General loop budgets, cancellation and normal capability checks still apply.
   `silent` performs no follow-up model round and publishes no new Brief. It
   records typed no-brief settlement only when the Turn has no earlier Brief.
-- `reason` is scheduling metadata, not operator-facing assistant text.
+- `reason` is scheduling metadata, not operator-facing assistant text. If
+  omitted or blank, the runtime generates it from the resolved wake and resource.
   `delivery=silent` never promotes it into a result brief; waiting state remains
   authoritative in the wait condition and WorkItem projection.
-- `wake=task_result` requires `resource=<task_id>`.
-- `wake=external` may include `resource=<stable external object>`, such as a
-  URL or `github:holon-run/holon#1435`; omitting `resource` means any external
-  ingress can wake the wait.
+- Explicit `wake` wins. `wake=task_result` requires `resource=<task_id>`;
+  `wake=timer` requires `resource=<timer_id>`.
+- With no `wake`, an exact match to an owned task, timer, or external trigger
+  determines the wake. An unmatched `task_`, `timer_`, or `trigger_` ID is
+  rejected. An ordinary external locator (such as `github:holon-run/holon#1435`)
+  or no `resource` selects `external`. Subscriptions, not WaitFor parameters,
+  filter external events.
+- Successful receipts disclose `wake_resolution` (`explicit`,
+  `inferred_from_resource`, or `default_external`) and `reason_resolution`
+  (`explicit` or `generated`).
 - `wake=operator_input` may omit `resource`.
 - `recheck_after_ms` is optional. When present, it records a fallback recheck
   deadline at `now + recheck_after_ms`; when omitted, the wait has no fallback
