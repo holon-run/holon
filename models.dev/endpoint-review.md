@@ -9,6 +9,51 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-06 incremental review
+
+The December 6 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `d52cbd16cc96e3888d36033ff07ef55b28f1b79ac3a807ec31efa6abb7d88eab`,
+6,776,988 bytes, sampled **December 5, 2026 20:31 UTC**) against main
+`9c156cd13`. The pinned refresh (with `--supplement-path`) reported 12 drafted,
+58 retained, 2 removed, 139 deferred. No adoptable route change was identified
+this cycle; the review is docs-only.
+
+Ten of the twelve drafted entries repeat previously declined candidates
+(3 macaron v1.1 variants, 4 openai healthcare variants, `stepfun/step-5`,
+`volcengine/glm-5-4-261123`, `volcengine/kimi-k3-1-pro-261024`; the two
+volcengine dated-internal IDs alias models already routed as
+`volcengine@*/glm-5.4` and `volcengine@default/kimi-k3-1-pro`). The 2 removals
+are the same MissingUpstream pair as prior cycles
+(`openai/gpt-realtime-2.1`, `xiaomi/mimo-v2.5-pro-ultraspeed`), both still
+preserved per prior official-page listings.
+
+New drafted signals this cycle, both deferred: `dashscope/glm-5.4` (the
+aggregator now lists glm-5.4 under its alibaba and alibaba-token-plan
+providers, but the Alibaba Model Studio catalog captured this cycle
+(https://help.aliyun.com/zh/model-studio/models, lastModified 2026-12-04)
+still lists `glm-5.3` and `ZHIPU/GLM-5.3` with no plain `glm-5.4` entry, and
+the GLM series call page lists glm-5.2/glm-5.3 only — deferred pending
+official DashScope listing); `dashscope/qwen4-35b-a3b` remains absent from
+every official DashScope page captured (deferred, second cycle). The official
+opencode Go inference listing returned 37 callable models (glm-5.4,
+minimax-m4, qwen4-max included); membership is runtime-derived per #4760, no
+static change required.
+
+Watch items recorded from the China evidence group: the Tencent TokenHub
+product page marks `hy4-preview` with a 2026-12-07 retirement countdown while
+`hy3` remains on sale without a retirement mark — the five in-ledger
+`hy4-preview` routes (3 tencent-tokenhub, 2 opencode-go) stay unchanged this
+cycle and are scheduled for re-review on/after 2026-12-07; Volcengine retired
+`kimi-k3` on 2026-11-25 (migration to kimi-k3.1-pro), already reflected by
+the checked-in volcengine set. The Venice deprecations page could not be
+fetched this cycle from any of the three attempted routes (TLS resets and a
+522 upstream), so the `qwen3-235b-a22b-thinking-2507` removal-window status
+is unverified this cycle; the route stays within its 30-day listing window
+per the 2026-12-05 review.
+
+No route, capacity, or documentation table change was adopted; coverage
+`--check` passes on the unchanged tree (routes 586).
+
 ## 2026-12-05 incremental review
 
 The December 5 Beijing cycle pinned the live `models.dev` payload
