@@ -136,11 +136,20 @@ holon (v0.61.0)
 │   ├── status   Show inbox watermarks, unread totals, and binding health
 │   ├── read     Read one inbox entry or page through entries
 │   ├── ack      Acknowledge explicit entry IDs or all entries through a position
-│   └── webhook  Manage dedicated inbox webhook capability bindings
-│       ├── url     Print the capability webhook URL (idempotent ensure)
-│       ├── list    List sanitized webhook bindings (no tokens)
-│       ├── rotate  Rotate a webhook token and print the new URL
-│       └── revoke  Revoke a webhook binding
+│   ├── webhook  Manage dedicated inbox webhook capability bindings
+│   │   ├── url     Print the capability webhook URL (idempotent ensure)
+│   │   ├── list    List sanitized webhook bindings (no tokens)
+│   │   ├── rotate  Rotate a webhook token and print the new URL
+│   │   └── revoke  Revoke a webhook binding
+│   └── sub      Manage MCP event subscriptions feeding this agent's inbox
+│       ├── add     Open or idempotently resume an MCP event subscription
+│       ├── list    List MCP event subscriptions for this agent
+│       ├── status  Show status and health for one MCP event subscription
+│       └── remove  Remove an MCP event subscription
+├── mcp          Discover and invoke host-managed MCP plugin tools
+│   ├── list     List granted MCP plugin installations for an agent
+│   ├── tools    List granted tools on an MCP plugin installation
+│   └── call     Invoke a granted tool on an MCP plugin installation through the runtime host
 ├── skills         Manage skills
 │   ├── catalog    List Skill Library catalog
 │   ├── add        Add a skill to the library
@@ -669,20 +678,66 @@ holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 
 holon inbox webhook list
 holon inbox webhook rotate
 holon inbox webhook revoke
+holon inbox sub [--agent ID] add <EVENT_NAME> [--installation ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION]
+holon inbox sub [--agent ID] list
+holon inbox sub [--agent ID] status <BINDING_ID>
+holon inbox sub [--agent ID] remove <BINDING_ID>
 ```
 
 `holon inbox` reads an agent's persisted inbox ledger and manages dedicated
-inbox webhook bindings. Omit `--agent <AGENT>` to target the calling agent in
-agent subprocess mode (malformed `HOLON_CALLER_*` variables fail closed) or the
-configured default agent in operator mode. Agent subprocesses may access only
-their own inbox, and `webhook` subcommands require the `ExternalTrigger`
-capability family.
+inbox webhook bindings and MCP event subscriptions. Omit `--agent <AGENT>` to
+target the calling agent in agent subprocess mode (malformed `HOLON_CALLER_*`
+variables fail closed) or the configured default agent in operator mode. Agent
+subprocesses may access only their own inbox, and `webhook` subcommands require
+the `ExternalTrigger` capability family. On `webhook` and `sub`, pass
+`--agent <ID>` before the leaf subcommand (for example
+`holon inbox sub --agent reviewer list`).
 
 `read` accepts `--binding <ID>`, `--group <KEY>`, `--group-by-key`,
 `--after <POSITION>`, `--ack-through <POSITION>`, `--limit <N>` (default 50,
 max 200), and `--include-acked`. `webhook url|rotate|revoke` default `--name`
 to `"default"`; `url` defaults `--policy` to `coalesced` (`coalesced` or
 `quiet`) and defaults `--quiet-window-ms` and `--max-hold-ms` to `0`.
+
+`sub add` opens or idempotently resumes an MCP event subscription. Defaults:
+`--policy coalesced`, `--delivery auto` (prefers `stream`, otherwise `poll`),
+and `--retire-on-terminal true`. `--ttl` accepts positive durations with
+`ms`, `s`, `m`, `h`, or `d` suffixes (for example `500ms`, `30s`, `15m`, `2h`,
+`1d`); bare numbers are interpreted as seconds. Repeating `sub add` for the
+same agent, installation, event name, and canonical arguments is idempotent and
+returns `binding_id`, `installation_id`, `event_name`, `delivery_mode`,
+`status`, `generation`, `start_position`, and `created`. Incoming subscription
+events are written to the agent's inbox and consumed with `holon inbox read`
+and `holon inbox ack`. `sub remove <BINDING_ID>` fences the binding generation
+and cancels armed wait claims before stopping the worker so late events cannot
+be re-admitted after shutdown.
+
+### MCP plugin tools
+
+```bash
+holon mcp list [--agent ID]
+holon mcp tools <INSTALLATION_ID> [--agent ID]
+holon mcp call <INSTALLATION_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--agent ID]
+```
+
+`holon mcp` inspects and invokes operator-granted MCP plugin tools through the
+running Holon runtime host so agent shells never receive raw credentials.
+
+- `list` returns enabled installations for which the target agent holds at least
+  one event or tool grant.
+- `tools <INSTALLATION_ID>` discovers tools on the installation and returns only
+  those allowed by the agent's `mcp.grants` entry.
+- `call <INSTALLATION_ID> <TOOL_NAME>` executes the granted tool on the host.
+  Each `--arg KEY=VALUE` parses `VALUE` as a JSON literal (number, boolean,
+  array, object, or `null`) when valid and otherwise treats it as a plain
+  string. `--args-json` must be a JSON object; any `--arg` key overrides the
+  same key in `--args-json`.
+
+Only installations and tools granted in `$HOLON_HOME/config.json` are visible or
+callable. Agent subprocesses may target only themselves; cross-agent requests
+fail with `403 agent_scope_denied`, and ungranted installations or tools fail
+with `403 mcp_grant_denied` (or `404 source_unavailable` when an installation is
+missing or disabled). Requires a running runtime.
 
 ### Terminal UI
 

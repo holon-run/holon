@@ -75,12 +75,60 @@ Agent 内置的**收件箱 Webhook**（Inbox Webhook），并从收件箱读取�
 唤醒桥按策略调度。HTTP 入口对请求体限制为 256 KB（超限返回 `413 payload_too_large`），
 单个 Agent 的未读上限为 10,000 条或 64 MiB（达到上限返回 `429 inbox_backpressure`）。
 
+### MCP 事件订阅
+
+MCP 订阅是第二种 inbox 绑定类型（`mcp_subscription`），底层由操作者注册、且声明了
+`io.modelcontextprotocol/events` 扩展的 MCP 服务器提供支持。runtime 宿主负责监管后台
+`poll` 或 `stream` worker，并将入站事件与远端 checkpoint 原子地提交到 Agent 的 inbox。
+
+| 方法与路由 | 契约 |
+|---|---|
+| `GET /api/control/agents/:agent_id/inbox/subscriptions` | 列出归属于该 Agent 的 MCP 事件订阅绑定 |
+| `POST /api/control/agents/:agent_id/inbox/subscriptions` | 校验操作者 grant 与服务器事件描述符，然后幂等地开启或恢复订阅；在接收开启前捕获 `start_position` |
+| `GET /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | 返回订阅状态、投递模式、checkpoint、健康信息与生命周期元数据 |
+| `DELETE /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | 围栏保护 `generation`、取消已就绪的等待声明、将绑定标记为 `revoked` 并停止 worker |
+
+`start_position` 在事件接收开启前从 Agent 当前 inbox 的 `head_position` 捕获，为调用方
+后续的 `holon inbox read --after <start_position>` 提供无竞态基线。
+
+投递模式的选择取调用方偏好、服务器声明的事件描述符以及操作者 grant 中 `allowed_delivery`
+三者的交集：
+
+- `auto`（默认）在各方均支持时选择 `stream`，否则回退到 `poll`。
+- 若服务器在事件描述符中省略 `delivery`，Holon 将其视为支持 `poll`。
+- 若请求、服务器描述符与 grant 之间不存在共同允许的模式，创建订阅会失败并返回 `mcp_unsupported_capability`。
+
+服务器可在每条事件的 `_meta["io.holon.inbox"]` 下附带建议性收件箱提示：`subject`、
+`groupKey`、`summary`、`wakeClass`（`immediate`、`windowed` 或 `record_only`）以及
+`lifecycle.terminal`。这些字段仅作提示：不能覆盖绑定的本地 `notify_policy`（`quiet`
+会抑制所有非主动请求的唤醒），也不能修改归属身份、提升权限类别（恒为 `integration_signal`）
+或绕过 inbox 配额。
+
+自动退役机制可防止任务级订阅无限期运行：
+
+- `retire_on_terminal` 默认为 `true`。当一条带有 `_meta["io.holon.inbox"].lifecycle.terminal == true` 的事件提交时，宿主会先提交这条终态事件，让匹配的等待和唤醒正常触发，随后停止 worker 并将绑定移出活跃接收状态、转为 `paused`，附带退役原因（`retired: terminal lifecycle event`）。
+- 当 `ttl` 到期时，宿主停止 worker 并将绑定转为 `paused`（`retired: ttl expired`）。此前已提交的 inbox 条目仍按常规保留策略保留。
+- 显式移除（`DELETE` 或 `holon inbox sub remove`）会先递增 `generation`、取消已就绪的等待声明，并在停止 worker 前将绑定标记为 `revoked`，避免在途批次被重新写入。
+
+daemon 启动时，宿主会自动恢复状态为 `opening`、`active` 或 `degraded` 的持久化 MCP
+订阅。删除 Agent 时，系统会自动取消其活跃的订阅 worker。
+
+常见 MCP 订阅错误码：
+
+- `source_unavailable`（`404`）：installation 缺失或已禁用、事件未获授权，或服务器未声明该事件
+- `ambiguous_source`（`409`）：多个已授权 installation 提供所请求的事件且省略了 `installation_id`
+- `mcp_grant_denied`（`403`）：传入的参数超出操作者 grant 范围
+- `mcp_unsupported_capability`（`422`）：服务器不支持 `io.modelcontextprotocol/events`，或没有共同支持的投递模式
+- `mcp_authentication_failed`（`502`）：凭据查找、模板展开、OAuth 刷新或上游认证失败
+- `mcp_timeout`（`504`）：连接或 MCP 请求超时
+
 CLI 可通过 `holon inbox` 操作收件箱：
 
 - `holon inbox status [--agent ID]`
 - `holon inbox read [<ENTRY_ID>] [--agent ID] [--binding ID] [--group KEY] [--group-by-key] [--after POS] [--ack-through POS] [--limit N] [--include-acked]`
 - `holon inbox ack [--agent ID] (--id ID... | --through POS)`
-- `holon inbox webhook url|list|rotate|revoke [--agent ID] [--name NAME]`
+- `holon inbox webhook [--agent ID] url|list|rotate|revoke [--name NAME]`
+- `holon inbox sub [--agent ID] add|list|status|remove ...`
 
 在 Agent 子进程模式下，`holon inbox` 仅作用于调用方自身，跨 Agent 访问会返回
 `403 agent_scope_denied`；`holon inbox webhook` 子命令与 `/inbox/webhooks*` 控制路由同样要求持有 `ExternalTrigger` 能力族权限。

@@ -712,6 +712,28 @@ bearer 模式下，所有 `/api/control/*` 路由都要求 control token。
 { "authority_class": "operator_instruction" }
 ```
 
+**`POST /api/control/agents/:id/acp-model`** — 设置或清除 ACP 模型请求
+
+为 `acp` 驱动的 Agent 保存或清除持久化的 Agent 级 harness 模型请求，不会激活处于休眠状态的
+Agent。需要标准控制平面认证。对非 ACP Agent 调用或传入格式错误的模型 ID 会返回
+`400 Bad Request`。
+
+请求体（`set` 或 `clear`）：
+
+```json
+{ "action": "set", "model_id": "claude-sonnet-4-6" }
+```
+
+```json
+{ "action": "clear" }
+```
+
+响应：
+
+```json
+{ "ok": true, "agent_id": "main" }
+```
+
 **`POST /api/control/agents/:id/external-triggers/ensure`** — 获取或按需创建默认外部触发器
 
 返回该 Agent 当前活跃的默认 `wake_hint` 能力凭据；若尚无有效默认凭据，则按需创建
@@ -826,6 +848,87 @@ Agent 同步启动的前提下将事件写入收件箱，并触发异步唤醒�
 `ok`、`binding_id`、`disposition`（`inserted`、`duplicate` 或 `coalesced_ping`）、
 `entry_id` 与 `position`。载荷超限时返回 `413 payload_too_large`；达到未读上限
 （`10,000` 条或 `64 MiB`）时返回 `429 inbox_backpressure`。
+
+以下 MCP 订阅与宿主代理的 MCP 工具路由均要求标准控制平面认证。从 Agent 子进程调用
+（携带 `x-holon-caller-agent-id`）时，调用方只能操作自身 Agent ID；指向其他 Agent
+返回 `403 agent_scope_denied`。访问还受 `$HOLON_HOME/config.json` 中的操作者 grant
+约束（fail-closed）。
+
+**`GET /api/control/agents/:id/inbox/subscriptions`** — 列出 MCP 收件箱订阅
+
+返回 `{ "ok": true, "agent_id": "...", "items": [...] }`，包含该 Agent 的 MCP 事件订阅
+绑定（`binding_id`、`installation_id`、`event_name`、`arguments`、`delivery_mode`、
+`status`、`generation`、`notify_policy`、`quiet_window_ms`、`max_hold_ms`、
+`retire_on_terminal`、`expires_at`、`remote_checkpoint`、`gap_detected`、`last_error`、
+`created_at`、`updated_at`）。
+
+**`POST /api/control/agents/:id/inbox/subscriptions`** — 添加或恢复 MCP 收件箱订阅
+
+校验操作者 grant，连接 MCP 服务器核验 `io.modelcontextprotocol/events` 及事件的
+`inputSchema`，并幂等地开启或恢复订阅绑定。请求体字段与 `holon inbox sub add` 对应：
+
+```json
+{
+  "event_name": "example.events",
+  "installation_id": "team-events",
+  "arguments": { "repo": "example/project" },
+  "policy": "coalesced",
+  "quiet_window_ms": 0,
+  "max_hold_ms": 0,
+  "delivery": "auto",
+  "retire_on_terminal": true,
+  "ttl_ms": 1800000
+}
+```
+
+仅 `event_name` 为必填；`installation_id`、`arguments`、`policy`（`coalesced` 或
+`quiet`）、`quiet_window_ms`、`max_hold_ms`、`delivery`（`auto`、`poll` 或 `stream`）、
+`retire_on_terminal`（默认 `true`）与 `ttl_ms`（正毫秒数）均为可选。返回 `ok`、
+`agent_id`、`binding_id`、`installation_id`、`event_name`、`delivery_mode`、`status`、
+`generation`、`start_position` 与 `created`。
+
+**`GET /api/control/agents/:id/inbox/subscriptions/:binding_id`** — 获取 MCP 订阅状态
+
+返回 `{ "ok": true, "subscription": { ... } }`（字段与列表条目一致），不存在时返回
+`404 subscription_not_found`。
+
+**`DELETE /api/control/agents/:id/inbox/subscriptions/:binding_id`** — 移除 MCP 订阅
+
+递增绑定的 `generation`、取消已就绪的等待声明、将绑定标记为 `revoked` 并停止其后台
+worker。返回 `ok`、`binding_id`、`owner_agent_id`、`status` 与 `generation`，不存在时
+返回 `404 subscription_not_found`。
+
+**`GET /api/control/agents/:id/mcp/installations`** — 列出已授权的 MCP installation
+
+返回目标 Agent 至少拥有一项事件或工具 grant 的已启用 MCP installation（`ok`、`agent_id`
+及 `items`，每项包含 `installation_id`、`transport`、`has_credential_profile`、
+`granted_events` 与 `granted_tools`）。绝不返回原始 URL 或凭据。
+
+**`GET /api/control/agents/:id/mcp/installations/:installation_id/tools`** — 列出已授权的 MCP 工具
+
+通过宿主连接已授权的 installation，发现可用工具，并只返回该 Agent 的 grant 所允许的工具
+（`ok`、`agent_id`、`installation_id` 及 `tools`，每项包含 `name`、`title`、
+`description`、`input_schema` 与 `output_schema`）。
+
+**`POST /api/control/agents/:id/mcp/installations/:installation_id/tools/call`** — 调用已授权的 MCP 工具
+
+使用该 installation 绑定的凭据 profile，通过宿主代理执行一次已授权的工具调用。请求体：
+
+```json
+{
+  "tool_name": "lookup_item",
+  "arguments": { "repo": "example/project", "id": 42 }
+}
+```
+
+`arguments` 为可选，提供时必须为 JSON 对象。返回 `ok`、`agent_id`、`installation_id`、
+`tool_name`、`is_error`、`content`，以及可选的 `structured_content` 与 `meta`。
+
+MCP 订阅与工具端点的常见错误响应：`400 mcp_invalid_arguments`（或
+`mcp_configuration_error`）、`403 agent_scope_denied`、`403 mcp_grant_denied`、
+`404 source_unavailable`、`404 subscription_not_found`、`409 ambiguous_source`（包含
+`event_name` 与 `candidates`）、`422 mcp_unsupported_capability`、
+`502 mcp_authentication_failed`（或 `mcp_transport_error`）以及 `504 mcp_timeout`。
 
 **`GET /api/control/network/tailscale/serve`** — Tailscale Serve 状态
 

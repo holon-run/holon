@@ -92,6 +92,10 @@ Use [Reference](../reference/) for complete command syntax and schemas.
   Subscribe to shared GitHub, email, and Feishu streams via AgentInbox, wake agents with low-noise wake_hint signals, triage unread batches safely, and clean up temporary follows.
   <!-- mdorigin:index kind=article -->
 
+- [Connect MCP event sources and tools](./connect-mcp-event-sources.md)
+  Register an MCP plugin, grant an agent scoped access, stream or poll its events into the inbox, and call granted tools without exposing credentials.
+  <!-- mdorigin:index kind=article -->
+
 - [Schedule agent work](./schedule-agent-work.md)
   Schedule an authorized read-only check, verify the resulting work, and cancel the timer.
   <!-- mdorigin:index kind=article -->

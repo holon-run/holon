@@ -62,6 +62,23 @@ For full IdP setup and session timeouts, see [Configure OIDC authentication](/gu
 4. Wait for the new response. Expand the turn's execution details if the agent
    reports a failure or you need to inspect a tool result.
 
+## Delete a turn's content
+
+Once a turn finishes, hover over its header to reveal the delete action. The
+action is only shown for turns in a terminal state and does not appear while a
+turn is still running.
+
+- Opening the confirmation dialog loads the deletion scope first, showing the
+  counts of inputs, replies, tool executions, and transcript entries in that
+  turn. Confirming deletes those records permanently.
+- The turn identifier, timestamps, and settlement references remain in place,
+  along with any formal completion brief on a settled WorkItem.
+- If the turn is still running or its content version has changed, the server
+  rejects the request with a conflict and makes no partial changes; reload the
+  page and try again.
+- Deleting turn content only affects Holon records and does not revert external
+  side effects such as file edits, pull requests, or sent messages.
+
 ## Follow a WorkItem or Task
 
 For work that must survive across turns, ask the agent to track the objective,
@@ -275,11 +292,20 @@ Web Search, Decision), and **Advanced** (execution limits and diagnostics):
   (provider ID, transport, base URL, optional API key, and discovery settings),
   star favorite models, or click a model to set it as the global default.
 - **Language Models** — set the global default model and reorder fallback models
-  with arrows or drag-and-drop. You can also override per-agent models and
-  thinking effort directly from the agent conversation view; this applies to
-  agents driven by Holon's native runtime. Agents driven by an external ACP
-  harness show a read-only label instead — the harness decides the model for
-  their sessions, and Holon model/speed/thinking selections do not apply. See
+  with arrows or drag-and-drop. For agents driven by Holon's native runtime, you
+  can also override per-agent models and thinking effort directly from the agent
+  conversation view. Agents driven by an external ACP harness omit Holon's
+  model, speed, and thinking selectors and show a collapsible **ACP model**
+  panel below the input bar. The panel displays the request source (a per-agent
+  request, inherited from the profile, or left to the harness), the request
+  status (waiting for the next prompt, accepted, confirmed, or failed), and the
+  current model echoed by the harness or the last reported model from prior
+  turns; when the current ACP session advertises selectable models, the panel
+  also provides a model selector. Selecting a model saves a per-agent request
+  that takes effect on the next turn, and clearing the request falls back to
+  the profile's `model` setting or the harness default.
+  The harness decides whether to accept the request; if it fails, the panel
+  shows an error and does not silently fall back to another model. See
   [Configure models](configure-models.md) for route details.
 - **Local provider discovery** — credential-free and anonymous-access local
   servers (such as Ollama, vLLM, and Magpie) are not probed automatically at
