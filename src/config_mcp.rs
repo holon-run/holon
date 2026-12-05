@@ -86,6 +86,9 @@ fn edit(mcp: &mut McpConfigFile, command: ConfigMcpCommands) -> Result<Value> {
                 connect_timeout_ms,
                 request_timeout_ms,
                 close_timeout_ms,
+                idle_ttl_secs: None,
+                session_scope: None,
+                exclusive_keys: Vec::new(),
             };
             installation.validate(&installation_id)?;
             let response = installation_summary(&installation_id, &installation);
