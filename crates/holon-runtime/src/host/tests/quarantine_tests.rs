@@ -214,10 +214,9 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
         return Ok(());
     }
 
-    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime::resident_input_evidence::ExecutionSourceCoverage;
     use crate::runtime_db::{
         evidence::append_message_tx,
-        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
         repositories::{upsert_queue_entry_tx, upsert_turn_record_tx},
     };
     use crate::types::{
@@ -240,13 +239,20 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
     let (_home, host) = canonical_test_host();
     let agent_id = "legacy-recovery";
     seed_observed_startup_owner(&host, agent_id).await;
-    let scope = InputEvidenceScope {
-        agent_id: agent_id.into(),
-        identity_incarnation: host.active_agent_identity(agent_id)?.incarnation,
-    };
-    host.runtime_db().transaction(|tx| {
+    let incarnation = host.active_agent_identity(agent_id)?.incarnation;
+    let config = host.config().as_ref().clone();
+    host.shutdown().await?;
+    drop(host);
+
+    let mut connection = rusqlite::Connection::open(config.runtime_db_path())?;
+    let tx = connection.transaction()?;
+    crate::runtime_db::migrations::rewind_to_v125_schema_for_test(&tx)?;
+    tx.execute_batch(
+        "DELETE FROM schema_migrations WHERE version > 125;
+         PRAGMA user_version = 125;",
+    )?;
+    {
         for (prefix, hops, mismatches) in [("deep", 65, 8), ("gap-a", 2, 0), ("gap-b", 2, 0)] {
-            let mut evidence = Vec::new();
             let mut source: Option<(String, String)> = None;
             for hop in 0..=hops {
                 let mut message = if let Some((source_id, source_turn)) = &source {
@@ -302,11 +308,11 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
                 let turn_id = format!("legacy-turn-{prefix}-{hop}");
                 message.id = format!("legacy-msg-{prefix}-{hop}");
                 message.turn_id = (hop < hops).then(|| turn_id.clone());
-                let (message, _) = append_message_tx(tx, &message)?;
-                evidence.push(CanonicalInputEvidence::Message(message.clone()));
+                let (message, inserted) = append_message_tx(&tx, &message)?;
+                assert!(inserted);
                 if hop == hops {
                     upsert_queue_entry_tx(
-                        tx,
+                        &tx,
                         &QueueEntryRecord {
                             message_id: message.id,
                             agent_id: agent_id.into(),
@@ -328,11 +334,9 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
                     completed_at: Utc::now(),
                     duration_ms: 1,
                 });
-                upsert_turn_record_tx(tx, &turn)?;
-                evidence.push(CanonicalInputEvidence::Turn(turn));
+                upsert_turn_record_tx(&tx, &turn)?;
                 source = Some((message.id, turn_id));
             }
-            register_committed_input_evidence_tx(tx, &scope, &evidence)?;
         }
         assert_eq!(
             tx.execute(
@@ -342,15 +346,80 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
             )?,
             2
         );
-        Ok(())
-    })?;
-    let history = |host: &RuntimeHost| {
-        host.runtime_db().transaction(|tx| {
-            [
+        // v125 recorded writer qualification separately from the canonical
+        // bodies. Freeze the actual persisted payloads and assignments,
+        // including the queued tail and the two intentional assignment gaps.
+        let mut statement = tx.prepare(
+            "WITH legacy(family, id, payload, hash, seq, turn_index, created_at,
+                         owner_kind, owner_id, related_turn_id) AS (
+                SELECT 'message', m.evidence_id, m.payload_json, m.content_hash,
+                       m.message_seq, NULL, m.created_at, NULL, NULL, a.turn_id
+                FROM messages m LEFT JOIN conversation_input_assignments a
+                  ON a.agent_id=m.agent_id AND a.message_id=m.evidence_id
+                WHERE m.agent_id=?1 AND m.evidence_id GLOB 'legacy-msg-*'
+                UNION ALL
+                SELECT 'turn', turn_id, payload_json, NULL, NULL, turn_index,
+                       created_at, owner_kind, owner_id, NULL
+                FROM turn_records WHERE agent_id=?1 AND turn_id GLOB 'legacy-turn-*'
+             )
+             SELECT family, id, payload, json_object(
+                'content_hash', hash, 'sequence', seq, 'turn_index', turn_index,
+                'created_at', created_at, 'owner_kind', owner_kind, 'owner_id', owner_id,
+                'revision_marker', 'canonical_body',
+                'payload_bytes', length(CAST(payload AS BLOB)),
+                'related_turn_id', related_turn_id
+             ) FROM legacy",
+        )?;
+        let digest = |payload: &str| {
+            holon_storage::evidence::content_hash(payload)
+                .strip_prefix("sha256:")
+                .expect("canonical hash prefix")
+                .to_owned()
+        };
+        let mut rows = statement.query([agent_id])?;
+        while let Some(row) = rows.next()? {
+            let family = row.get_ref(0)?.as_str()?;
+            let id = row.get_ref(1)?.as_str()?;
+            tx.execute(
+                "INSERT INTO input_evidence_current
+                 (agent_id, identity_incarnation, family, record_id, revision,
+                  content_digest, fingerprint_json, availability, qualification)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 'present', 'committed_writer')",
+                rusqlite::params![
+                    agent_id,
+                    incarnation,
+                    family,
+                    id,
+                    digest(row.get_ref(2)?.as_str()?),
+                    row.get_ref(3)?.as_str()?,
+                ],
+            )?;
+            if family == "message" {
+                let metadata = serde_json::to_string(&ExecutionSourceCoverage {
+                    source_message_id: id.to_owned(),
+                    revision: 1,
+                    allocation_highwater: 0,
+                    attempts: Default::default(),
+                })?;
+                tx.execute(
+                    "INSERT INTO input_evidence_execution_current_sources
+                     (agent_id, identity_incarnation, source_message_id, revision,
+                      metadata_json, content_digest)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+                    rusqlite::params![agent_id, incarnation, id, metadata, digest(&metadata)],
+                )?;
+            }
+        }
+    }
+
+    let history = |connection: &rusqlite::Connection| {
+        [
                 "SELECT json_array(message_id, payload_json, content_hash) FROM messages
                  WHERE agent_id=?1 AND message_id GLOB 'legacy-msg-*' ORDER BY message_id",
-                "SELECT json_array(record_id, content_digest, fingerprint_json) FROM input_evidence_current
-                 WHERE agent_id=?1 AND record_id GLOB 'legacy-msg-*' ORDER BY record_id",
+                "SELECT json_array(family, record_id, content_digest, fingerprint_json)
+                 FROM input_evidence_current WHERE agent_id=?1
+                 AND (record_id GLOB 'legacy-msg-*' OR record_id GLOB 'legacy-turn-*')
+                 ORDER BY family, record_id",
                 "SELECT json_array(source_message_id, metadata_json, content_digest)
                  FROM input_evidence_execution_current_sources
                  WHERE agent_id=?1 AND source_message_id GLOB 'legacy-msg-*' ORDER BY source_message_id",
@@ -359,30 +428,21 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
             ]
             .into_iter()
             .map(|sql| {
-                let mut statement = tx.prepare(sql)?;
+                let mut statement = connection.prepare(sql)?;
                 let rows = statement
                     .query_map([agent_id], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
             .collect::<anyhow::Result<Vec<_>>>()
-        })
     };
-    let before = history(&host)?;
-    assert_eq!(before[0].len(), 72);
-    let config = host.config().as_ref().clone();
-    host.shutdown().await?;
-    drop(host);
-    {
-        let mut connection = rusqlite::Connection::open(config.runtime_db_path())?;
-        let tx = connection.transaction()?;
-        crate::runtime_db::migrations::rewind_to_v125_schema_for_test(&tx)?;
-        tx.execute_batch(
-            "DELETE FROM schema_migrations WHERE version > 125;
-             PRAGMA user_version = 125;",
-        )?;
-        tx.commit()?;
-    }
+    let before = history(&tx)?;
+    assert_eq!(
+        before.iter().map(Vec::len).collect::<Vec<_>>(),
+        [72, 141, 72, 67]
+    );
+    tx.commit()?;
+    drop(connection);
     let mut host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let output = Arc::new(Mutex::new(Vec::new()));
     let writer = output.clone();
@@ -429,12 +489,8 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
             "{captured}"
         );
         assert!(host.try_get_loaded_runtime(agent_id).await.is_some());
-        assert!(
-            !host
-                .agent_is_quarantined(agent_id, scope.identity_incarnation)
-                .await
-        );
-        assert_eq!(history(&host)?, before);
+        assert!(!host.agent_is_quarantined(agent_id, incarnation).await);
+        assert_eq!(host.runtime_db().transaction(|tx| history(tx))?, before);
         if iteration == 0 {
             // Restart without releasing dispatch, so these exact inputs are
             // observed at startup again rather than consumed by the provider.

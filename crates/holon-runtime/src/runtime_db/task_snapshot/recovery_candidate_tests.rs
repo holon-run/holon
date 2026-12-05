@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     runtime_db::{
         evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
+        migrations::{apply_migration, MIGRATIONS},
         task_recovery::{
             commit_task_recovery_candidate_tx, prepare_bootstrap_task_domains_tx,
             prepare_task_recovery_candidate_tx,
@@ -122,31 +123,32 @@ fn legacy_reader_fixture(
     missing_messages: bool,
     terminal_count: usize,
 ) -> Result<(tempfile::TempDir, RuntimeDb, InputEvidenceBudgetLedger)> {
-    let mut message_schema: Option<String> = None;
-    let (home, db) = fixtures::legacy(true, |tx| {
-        for index in 0..terminal_count {
-            let mut task = fixtures::task(&format!("legacy-{index:03}"), TaskStatus::Completed);
-            task.updated_at -= chrono::Duration::seconds(index as i64);
-            repositories::upsert_task_tx(tx, &task)?;
-        }
-        if missing_messages {
-            message_schema = Some(tx.query_row(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'",
-                [],
-                |row| row.get(0),
-            )?);
-            tx.execute_batch("DROP TABLE messages")?;
-        }
-        Ok(())
-    })?;
+    let (home, db) = fixtures::legacy_fixture(
+        true,
+        |tx| {
+            for index in 0..terminal_count {
+                let mut task = fixtures::task(&format!("legacy-{index:03}"), TaskStatus::Completed);
+                task.updated_at -= chrono::Duration::seconds(index as i64);
+                repositories::upsert_task_tx(tx, &task)?;
+            }
+            Ok(())
+        },
+        |conn| {
+            if missing_messages {
+                conn.execute_batch("ALTER TABLE messages RENAME TO fixture_messages")?;
+                for migration in MIGRATIONS.iter().filter(|m| (90..=94).contains(&m.version)) {
+                    apply_migration(conn, migration)?;
+                }
+                // Restore the schema after the frozen inventory records the
+                // gap but before later ownership migrations require the table.
+                conn.execute_batch("ALTER TABLE fixture_messages RENAME TO messages")?;
+            }
+            Ok(())
+        },
+    )?;
     let budget = InputEvidenceBudgetLedger::new(Default::default())?;
     let request = fixtures::request();
     db.transaction(|tx| {
-        // Current schema availability cannot retroactively turn the original
-        // unavailable historical table into an observed empty namespace.
-        if let Some(sql) = &message_schema {
-            tx.execute_batch(sql)?;
-        }
         prepare_bootstrap_task_domains_tx(
             tx,
             &fixtures::scope(),

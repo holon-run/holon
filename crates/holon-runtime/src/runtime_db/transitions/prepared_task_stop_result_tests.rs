@@ -326,12 +326,14 @@ fn frozen_stop_result_delivers_without_physical_join_and_owns_work_wait_input_ac
         crate::runtime_db::current_read_writes::CurrentFamily::Queue,
         message_id.clone(),
     )));
-    let birth: u64 = f.db.connection()?.query_row(
-        "SELECT birth_seq FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3",
+    let (birth, revision): (u64, u64) = f.db.connection()?.query_row(
+        "SELECT input_evidence_birth_seq,input_evidence_revision FROM messages
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3",
         params![f.scope.agent_id, f.scope.identity_incarnation, message_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert_eq!(birth, 1);
+    assert_eq!(revision, 1);
     let next_input = input_owner
         .with_committed(input, Default::default())?
         .context("Stop Input publication")?;

@@ -182,7 +182,8 @@ async fn cooling_replan_case(case: ReplanCase) {
     let cooling_until = scope_cooling_deadline(&error).unwrap();
     assert!(dispatch_pause(&error).is_none());
     let before = admission.episode().unwrap().total_requests;
-    let mut source_fingerprint = None;
+    let mut source_qualification = None;
+    let mut source_payload = None;
     let expected = match case {
         ReplanCase::AllCooling => {
             use crate::runtime_db::provider_admission::ProviderAdmissionReservation;
@@ -335,14 +336,16 @@ async fn cooling_replan_case(case: ReplanCase) {
                 .await
                 .unwrap()
                 .input_evidence_scope();
-            runtime
+            source_qualification = Some(runtime
                 .runtime_db()
                 .transaction(|tx| {
-                    tx.execute(
-                        "DELETE FROM messages WHERE evidence_id = ?1",
-                        [&scheduled.message.id],
+                    let qualification: (u64, Option<u64>) = tx.query_row(
+                        "SELECT input_evidence_revision,input_evidence_birth_seq FROM messages
+                         WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3",
+                        rusqlite::params![scope.agent_id, scope.identity_incarnation, scheduled.message.id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
-                    crate::runtime_db::input_evidence_snapshot::register_pruned_input_evidence_tx(
+                    crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(
                         tx,
                         &scope,
                         &[crate::runtime::resident_input_evidence::InputEvidenceKey::new(
@@ -350,9 +353,9 @@ async fn cooling_replan_case(case: ReplanCase) {
                             &scheduled.message.id,
                         )],
                     )?;
-                    Ok(())
+                    Ok(qualification)
                 })
-                .unwrap();
+                .unwrap());
             // Force the replan to observe the fault instead of the resident Message.
             let mut guard = runtime.begin_mutation().await.unwrap();
             guard.unprepare_input_evidence_fixture().await.unwrap();
@@ -361,8 +364,8 @@ async fn cooling_replan_case(case: ReplanCase) {
         ReplanCase::StorageRead => {
             let mut guard = runtime.begin_mutation().await.unwrap();
             let scope = guard.input_evidence_scope();
-            // Corrupt the stored read proof, not a canonical body rejected before decode.
-            source_fingerprint = Some(
+            // Corrupt the payload of the still-qualified source to fail its durable read.
+            source_payload = Some(
                 runtime
                     .runtime_db()
                     .transaction(|tx| {
@@ -371,23 +374,23 @@ async fn cooling_replan_case(case: ReplanCase) {
                             i64::try_from(scope.identity_incarnation)?,
                             &scheduled.message.id,
                         ];
-                        let fingerprint: String = tx.query_row(
-                            "SELECT fingerprint_json FROM input_evidence_current
+                        let payload: String = tx.query_row(
+                            "SELECT payload_json FROM messages
                              WHERE agent_id = ?1 AND identity_incarnation = ?2
-                               AND family = 'message' AND record_id = ?3",
+                               AND evidence_id = ?3",
                             params,
                             |row| row.get(0),
                         )?;
                         assert_eq!(
                             tx.execute(
-                                "UPDATE input_evidence_current SET fingerprint_json = '{}'
+                                "UPDATE messages SET payload_json = '{}'
                                  WHERE agent_id = ?1 AND identity_incarnation = ?2
-                                   AND family = 'message' AND record_id = ?3",
+                                   AND evidence_id = ?3",
                                 params,
                             )?,
                             1
                         );
-                        Ok(fingerprint)
+                        Ok(payload)
                     })
                     .unwrap(),
             );
@@ -448,14 +451,14 @@ async fn cooling_replan_case(case: ReplanCase) {
         runtime
             .runtime_db()
             .transaction(|tx| {
-                if let Some(fingerprint) = source_fingerprint.as_deref() {
+                if let Some(payload) = source_payload.as_deref() {
                     assert_eq!(
                         tx.execute(
-                            "UPDATE input_evidence_current SET fingerprint_json = ?1
+                            "UPDATE messages SET payload_json = ?1
                              WHERE agent_id = ?2 AND identity_incarnation = ?3
-                               AND family = 'message' AND record_id = ?4",
+                               AND evidence_id = ?4",
                             rusqlite::params![
-                                fingerprint,
+                                payload,
                                 &scope.agent_id,
                                 i64::try_from(scope.identity_incarnation)?,
                                 &source_message.id,
@@ -464,21 +467,33 @@ async fn cooling_replan_case(case: ReplanCase) {
                         1
                     );
                 }
-                crate::runtime_db::evidence::upsert_message_tx(tx, &source_message)?;
-                let committed = crate::runtime_db::evidence::committed_message_tx(
-                    tx,
-                    &source_message.agent_id,
-                    &source_message.id,
-                )?;
-                crate::runtime_db::input_evidence_snapshot::register_committed_input_evidence_tx(
-                    tx,
-                    &scope,
-                    &[
-                        crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence::Message(
-                            committed,
-                        ),
-                    ],
-                )?;
+                if let Some((revision, birth_seq)) = source_qualification {
+                    assert_eq!(
+                        tx.execute(
+                            "DELETE FROM input_evidence_prune_tombstones
+                             WHERE agent_id=?1 AND identity_incarnation=?2
+                               AND family='message' AND record_id=?3",
+                            rusqlite::params![scope.agent_id, scope.identity_incarnation, source_message.id],
+                        )?,
+                        1
+                    );
+                    crate::runtime_db::evidence::upsert_message_tx(tx, &source_message)?;
+                    assert_eq!(
+                        tx.execute(
+                            "UPDATE messages
+                             SET identity_incarnation=?2,input_evidence_revision=?4,input_evidence_birth_seq=?5
+                             WHERE agent_id=?1 AND evidence_id=?3",
+                            rusqlite::params![
+                                scope.agent_id,
+                                scope.identity_incarnation,
+                                source_message.id,
+                                revision,
+                                birth_seq,
+                            ],
+                        )?,
+                        1
+                    );
+                }
                 Ok(())
             })
             .unwrap();

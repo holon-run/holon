@@ -459,8 +459,13 @@ fn queue_receipt_follows_exact_count_and_replay_carries_no_old_installation() ->
                 value.effects.messages[0].id.clone(),
             )));
             let birth: u64 = f.db.connection()?.query_row(
-                "SELECT birth_seq FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3",
-                params![f.scope.agent_id, f.scope.identity_incarnation, value.effects.messages[0].id],
+                "SELECT input_evidence_birth_seq FROM messages
+                 WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3",
+                params![
+                    f.scope.agent_id,
+                    f.scope.identity_incarnation,
+                    value.effects.messages[0].id
+                ],
                 |row| row.get(0),
             )?;
             assert_eq!(birth, 1);
@@ -1262,10 +1267,23 @@ fn deleting_cleanup_rolls_back_all_derived_facts_and_receipt_on_precommit_fault(
 #[cfg(holon_lib_test_shard = "e")]
 #[test]
 fn deleting_cleanup_requires_original_qualified_source_and_cannot_admit_or_start() -> Result<()> {
+    use crate::{
+        runtime::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey},
+        runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx,
+    };
+
     let f = Fixture::new()?;
     let queue = f.admitted_cleanup()?;
+    let QueueMutation::CompareAndSet { expected, .. } = &queue.command.mutation else {
+        anyhow::bail!("cleanup fixture must settle an admitted source queue entry");
+    };
+    let key = InputEvidenceKey::new(InputEvidenceFamily::Message, &expected.message_id);
+    f.db.transaction(|tx| {
+        let removal = prune_input_evidence_for_test_tx(tx, &f.scope, std::slice::from_ref(&key))?;
+        assert_eq!(removal.removals.len(), 1);
+        Ok(())
+    })?;
     f.deleting()?;
-    f.db.connection()?.execute("UPDATE input_evidence_current SET availability='pruned' WHERE agent_id=?1 AND family='message'", [&f.scope.agent_id])?;
     let original =
         PreparedInputTransition::queue(f.scope.clone(), "pruned-cleanup".into(), f.at, queue)?;
     assert!(f
@@ -1340,7 +1358,7 @@ fn deleting_cleanup_requires_original_qualified_source_and_cannot_admit_or_start
 fn cleanup_cannot_recreate_deleted_derived_body_with_pruned_alias() -> Result<()> {
     use crate::{
         runtime::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey},
-        runtime_db::input_evidence_snapshot::register_pruned_input_evidence_tx,
+        runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx,
     };
     for family in [InputEvidenceFamily::Brief, InputEvidenceFamily::Transcript] {
         let f = Fixture::new()?;
@@ -1362,14 +1380,7 @@ fn cleanup_cannot_recreate_deleted_derived_body_with_pruned_alias() -> Result<()
         };
         let key = InputEvidenceKey::new(family, &id);
         f.db.transaction(|tx| {
-            assert_eq!(
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE agent_id=?1 AND evidence_id=?2"),
-                    rusqlite::params![f.scope.agent_id, id],
-                )?,
-                1
-            );
-            let removal = register_pruned_input_evidence_tx(tx, &f.scope, &[key.clone()])?;
+            let removal = prune_input_evidence_for_test_tx(tx, &f.scope, &[key.clone()])?;
             assert_eq!(removal.removals.len(), 1);
             Ok(())
         })?;
@@ -1413,10 +1424,10 @@ fn cleanup_cannot_recreate_deleted_derived_body_with_pruned_alias() -> Result<()
             0
         );
         assert_eq!(connection.query_row(
-            "SELECT availability FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
+            "SELECT prune_revision FROM input_evidence_prune_tombstones WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
             rusqlite::params![f.scope.agent_id, f.scope.identity_incarnation, family.as_str(), id],
-            |row| row.get::<_, String>(0),
-        )?, "pruned");
+            |row| row.get::<_, i64>(0),
+        )?, 2);
     }
     Ok(())
 }

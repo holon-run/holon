@@ -4762,6 +4762,11 @@ CREATE TABLE acp_model_requests (
         name: "canonical_current_read_ownership",
         sql: schema::CANONICAL_CURRENT_READ_OWNERSHIP_SCHEMA,
     },
+    Migration {
+        version: 130,
+        name: "canonical_input_evidence_ownership",
+        sql: schema::CANONICAL_INPUT_EVIDENCE_OWNERSHIP_SCHEMA,
+    },
 ];
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {
@@ -5051,6 +5056,7 @@ pub enum RuntimeBackfill {
     TaskDomain,
     Scheduling,
     CanonicalCurrentReadOwnership,
+    CanonicalInputEvidenceOwnership,
     DispatchMemory,
 }
 
@@ -5234,6 +5240,9 @@ fn apply_migration_transaction(
         }
         "qualified_scheduling_domain" => Some(RuntimeBackfill::Scheduling),
         "canonical_current_read_ownership" => Some(RuntimeBackfill::CanonicalCurrentReadOwnership),
+        "canonical_input_evidence_ownership" => {
+            Some(RuntimeBackfill::CanonicalInputEvidenceOwnership)
+        }
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };

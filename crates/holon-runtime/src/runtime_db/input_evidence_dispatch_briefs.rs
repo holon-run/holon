@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// Uses the same RecentBriefs selector, scope, fixed eligibility and raw digest
-/// rules as D3 preparation. It does not hydrate aliases or expand source closure.
+/// Uses the same scoped RecentBriefs selector as preparation without expanding
+/// the source closure.
 pub(crate) fn qualified_dispatch_briefs_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -19,34 +19,10 @@ pub(crate) fn qualified_dispatch_briefs_tx(
         &InputWindowSelector::RecentBriefs,
         limit,
     )?;
-    let mut bytes = 0usize;
     let mut result = Vec::with_capacity(keys.len());
     for key in keys {
-        let fingerprint = fingerprint_on(tx, &scope.agent_id, &key)?
-            .context("qualified dispatch Brief disappeared")?;
-        let alias = alias_on(tx, scope, &key)?;
-        if let Some(alias) = &alias {
-            ensure!(alias.present, "pruned dispatch Brief reappeared");
-            if alias.fingerprint != fingerprint {
-                observed_projection_drift(&key.id);
-            }
-        } else {
-            ensure!(
-                is_existing_member_on(tx, scope, &binding, &key)?,
-                InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
-            );
-        }
-
         let payload = payload_on(tx, &scope.agent_id, &key)?
             .context("qualified dispatch Brief payload disappeared")?;
-        let actual_digest = bytes_digest(payload.as_bytes());
-        // Dispatched Briefs are trusted as persisted rows; read-time digest
-        // re-proof no longer records drift.
-        if let Some(alias) = alias {
-            if alias.digest.as_deref() != Some(actual_digest.as_str()) {
-                observed_projection_drift(&key.id);
-            }
-        }
         let record = prepare_record_on(
             tx,
             &scope.agent_id,
@@ -56,7 +32,6 @@ pub(crate) fn qualified_dispatch_briefs_tx(
         let PreparedInputEvidence::Brief(brief) = record else {
             anyhow::bail!("dispatch Brief selector returned another family")
         };
-        bytes = bytes.saturating_add(payload.len());
         result.push(brief);
     }
     // Match read_recent_briefs: chronological order among the selected tail.
@@ -64,8 +39,7 @@ pub(crate) fn qualified_dispatch_briefs_tx(
     Ok(result)
 }
 
-/// Metadata-only sizing of the exact existing qualified selector. The actual
-/// reader still performs canonical/raw digest validation before using bodies.
+/// Metadata-only sizing of the exact scoped selector used by the body reader.
 pub(crate) fn qualified_dispatch_brief_material_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

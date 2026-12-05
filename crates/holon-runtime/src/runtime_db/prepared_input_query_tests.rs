@@ -234,7 +234,8 @@ fn original_query_publication_rejects_foreign_ledger_stale_source_and_equal_othe
     );
     assert_eq!(f.count("transcript_entries")?, 1);
     assert_eq!(f.count("input_mutation_receipts")?, 1);
-    assert_eq!(f.count("input_query_birth_members")?, 1);
+    assert_eq!(f.transcript_birth_count()?, 1);
+    assert_eq!(f.birth_cursor()?, Some(1));
     assert_eq!(
         original
             .capture_for_request(&request)?
@@ -272,14 +273,11 @@ fn original_query_publication_receipt_fault_rolls_back_and_preserves_prepared_ba
         format!("{error:#}").contains("query receipt fault"),
         "{error:#}"
     );
-    for table in [
-        "transcript_entries",
-        "input_evidence_current",
-        "input_query_birth_members",
-        "input_mutation_receipts",
-    ] {
+    for table in ["transcript_entries", "input_mutation_receipts"] {
         assert_eq!(f.count(table)?, 0, "{table}");
     }
+    assert_eq!(f.transcript_birth_count()?, 0);
+    assert_eq!(f.birth_cursor()?, None);
     assert_eq!(ledger.report()?.observed_bytes, before);
     assert_eq!(
         original
@@ -300,22 +298,7 @@ fn prepared_birth_query_loads_on_a_query_only_reader_without_initializing_missin
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let (_original, request) = prepared_query(&f, &ledger)?;
-    let read = f.db.read_for_preparation(|tx| {
-        crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
-            tx, &f.scope, &request,
-        )
-    })?;
-    let InputEvidenceBootstrapSnapshot::Current(read) = read else {
-        anyhow::bail!("expected qualified current input")
-    };
-    assert_eq!(read.resident.query_coverage()?.birth_cursor, 0);
-    f.db.transaction(|tx| {
-        tx.execute(
-            "DELETE FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
-            rusqlite::params![f.scope.agent_id, f.scope.identity_incarnation],
-        )?;
-        Ok(())
-    })?;
+    assert_eq!(f.birth_cursor()?, None);
     let read_without_cursor = f.db.read_for_preparation(|tx| {
         crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
             tx, &f.scope, &request,
@@ -328,13 +311,6 @@ fn prepared_birth_query_loads_on_a_query_only_reader_without_initializing_missin
         read_without_cursor.resident.query_coverage()?.birth_cursor,
         0
     );
-    let remaining: usize = f.db.read_for_preparation(|tx| {
-        Ok(tx.query_row(
-            "SELECT COUNT(*) FROM input_query_birth_cursors WHERE agent_id=?1",
-            [&f.scope.agent_id],
-            |r| r.get(0),
-        )?)
-    })?;
-    assert_eq!(remaining, 0);
+    assert_eq!(f.birth_cursor()?, None);
     Ok(())
 }

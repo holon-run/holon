@@ -1,7 +1,7 @@
-//! The exclusive startup actor may advance only a fixed unbound seed's exact
-//! members, plus Outcomes actually produced by its canonical recovery commands.
+//! Shared startup seed identity for Task and Scheduling maintenance, plus
+//! historical InputEvidence overlay verification for migrations.
 use super::*;
-use crate::domain::execution_protocol::{command_payload_hash, ExecutionProtocolCommand};
+use crate::domain::execution_protocol::ExecutionAttempt;
 use crate::runtime_db::{RuntimeDb, RuntimeDbLock};
 use std::path::{Path, PathBuf};
 use tokio::sync::MutexGuard;
@@ -59,19 +59,13 @@ pub(crate) struct LegacySeedRecoveryScope {
     pub seed_id: String,
     pub boundary_id: String,
     pub source_kind: String,
-    pub capture_checkpoint_digest: String,
 }
 #[derive(Debug, thiserror::Error)]
-#[error("legacy input recovery needs explicit fixed-seed preparation for {0}")]
+#[error("startup recovery has no explicit fixed seed for {0}")]
 pub(crate) struct NeedsLegacyRecoveryPreparation(pub String);
 
-pub(crate) struct PreparedLegacySeedRecovery {
-    pub(super) scope: LegacySeedRecoveryScope,
-    existing: BTreeMap<Key, Fingerprint>,
-}
-
-/// Durable namespace facts only; the repository must also borrow a genuine
-/// ExclusiveStartupInputRecovery for the entire original recovery transaction.
+/// Durable namespace facts only. Task and Scheduling check their own fixed
+/// evidence under the exclusive capability; this is not InputEvidence authority.
 pub(crate) fn legacy_seed_recovery_scope_tx(
     tx: &Transaction<'_>,
     agent: &str,
@@ -99,190 +93,15 @@ pub(crate) fn legacy_seed_recovery_scope_tx(
         boundary == actual_boundary,
         "legacy startup fixed boundary mismatch"
     );
-    let captures = {
-        let mut statement=tx.prepare("SELECT capture_phase,policy_version,includes_tails,metadata_digest FROM input_evidence_captures WHERE seed_id=?1 ORDER BY capture_phase")?;
-        let rows = statement.query_map([&seed], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, bool>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    ensure!(
-        !captures.is_empty() && captures.iter().all(|x| x.1 == 1),
-        "legacy startup has no fixed input capture"
-    );
     Ok(LegacySeedRecoveryScope {
         agent_id: agent.into(),
         seed_id: seed,
         boundary_id: boundary,
         source_kind: source,
-        capture_checkpoint_digest: bytes_digest(&serde_json::to_vec(&captures)?),
     })
 }
-fn validate_scope_tx(tx: &Transaction<'_>, scope: &LegacySeedRecoveryScope) -> Result<()> {
-    ensure!(
-        legacy_seed_recovery_scope_tx(tx, &scope.agent_id)? == *scope,
-        "legacy recovery fixed proof changed"
-    );
-    Ok(())
-}
-
-pub(crate) fn prepare_unbound_seed_recovery_tx(
-    tx: &Transaction<'_>,
-    scope: &LegacySeedRecoveryScope,
-    keys: &[Key],
-) -> Result<PreparedLegacySeedRecovery> {
-    validate_scope_tx(tx, scope)?;
-    let mut selected = BTreeSet::new();
-    let mut bytes = 0;
-    extend_metadata_selection(&mut selected, &mut bytes, keys.iter().cloned())?;
-    let mut existing = BTreeMap::new();
-    for key in selected {
-        let current = fingerprint_on(tx, &scope.agent_id, &key)?
-            .ok_or_else(|| NeedsLegacyRecoveryPreparation(key.id.clone()))?;
-        require_eligible(
-            tx,
-            &Binding {
-                seed_id: Some(scope.seed_id.clone()),
-            },
-            &key,
-            &current,
-        )?;
-        existing.insert(key, current);
-    }
-    Ok(PreparedLegacySeedRecovery {
-        scope: scope.clone(),
-        existing,
-    })
-}
-
-/// Called after the original canonical SQL and command-result write, before its
-/// COMMIT. It cannot grant unrelated rows or recapture any optional history tail.
-pub(crate) fn register_unbound_seed_recovery_tx(
-    tx: &Transaction<'_>,
-    prepared: &PreparedLegacySeedRecovery,
-    records: &[CanonicalInputEvidence],
-    commands: &[ExecutionProtocolCommand],
-) -> Result<()> {
-    validate_scope_tx(tx, &prepared.scope)?;
-    let agent = &prepared.scope.agent_id;
-    let witnesses = commands
-        .iter()
-        .map(recovery_witness)
-        .collect::<Result<Vec<_>>>()?;
-    for supplied in records {
-        let key = supplied.key();
-        let payload = payload_on(tx, agent, &key)?.context("legacy recovery ACK row missing")?;
-        ensure!(
-            decode_canonical_on(tx, agent, &key, &payload)? == *supplied,
-            "legacy recovery ACK differs from canonical SQL"
-        );
-        let mut current =
-            fingerprint_on(tx, agent, &key)?.context("legacy recovery ACK metadata missing")?;
-        // The validated original actor may advance this fixed member version.
-        // A later first materialization must prove this exact acknowledged body.
-        let digest = bytes_digest(payload.as_bytes());
-        validate_canonical_payload_digest(&key, &current, &digest)?;
-        if requires_frozen_body_digest(&key, &current) {
-            current.frozen_payload_digest = Some(digest);
-        }
-        let (origin, attempt, kind, identity, hash) = if prepared.existing.contains_key(&key) {
-            ("fixed_member", None, None, None, None)
-        } else {
-            let CanonicalInputEvidence::Outcome(outcome) = supplied else {
-                return Err(NeedsLegacyRecoveryPreparation(key.id).into());
-            };
-            ensure!(
-                prepared
-                    .existing
-                    .contains_key(&Key::new(Family::Attempt, &outcome.attempt_id)),
-                "new legacy Outcome has no fixed predecessor"
-            );
-            let witness = witnesses
-                .iter()
-                .find(|w| w.outcome == outcome.outcome_id && w.attempt == outcome.attempt_id)
-                .context("new legacy Outcome is not produced by this recovery")?;
-            let actual = holon_storage::execution::stored_command_hash_tx(
-                tx,
-                agent,
-                witness.kind,
-                &witness.identity,
-            )?;
-            ensure!(
-                actual.as_deref() == Some(witness.hash.as_str()),
-                "legacy recovery command witness missing or changed"
-            );
-            (
-                "recovery_created",
-                Some(witness.attempt.clone()),
-                Some(witness.kind.to_string()),
-                Some(witness.identity.clone()),
-                Some(witness.hash.clone()),
-            )
-        };
-        let old:Option<(i64,String)>=tx.query_row("SELECT revision,fingerprint_json FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3",params![prepared.scope.seed_id,key.family.as_str(),key.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((_, json)) = old.as_ref() {
-            let old_fingerprint: Fingerprint = serde_json::from_str(json)?;
-            if old_fingerprint == current {
-                continue;
-            }
-        }
-        let revision = old.map_or(Ok(1i64), |(revision, _)| {
-            revision
-                .checked_add(1)
-                .context("legacy recovery revision overflow")
-        })?;
-        let json = serde_json::to_string(&current)?;
-        tx.execute("INSERT INTO input_evidence_seed_recovery_current(seed_id,family,record_id,revision,fingerprint_json,origin_kind,origin_attempt_id,command_kind,command_identity,command_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(seed_id,family,record_id) DO UPDATE SET revision=excluded.revision,fingerprint_json=excluded.fingerprint_json",params![prepared.scope.seed_id,key.family.as_str(),key.id,revision,json,origin,attempt,kind,identity,hash])?;
-        let actual:(i64,String)=tx.query_row("SELECT revision,fingerprint_json FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3",params![prepared.scope.seed_id,key.family.as_str(),key.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        ensure!(
-            actual == (revision, json),
-            "legacy recovery alias exact readback mismatch"
-        );
-    }
-    super::execution::register_seed_recovery_tx(
-        tx,
-        &prepared.scope.seed_id,
-        &prepared.scope.agent_id,
-        records,
-    )?;
-    Ok(())
-}
-struct RecoveryWitness {
-    attempt: String,
-    outcome: String,
-    kind: &'static str,
-    identity: String,
-    hash: String,
-}
-fn recovery_witness(command: &ExecutionProtocolCommand) -> Result<RecoveryWitness> {
-    let (attempt, outcome) = match command {
-        ExecutionProtocolCommand::Interrupt(c) => (&c.attempt_id, &c.outcome_id),
-        ExecutionProtocolCommand::RecoverInterruptedTaskResultClaim(c) => {
-            (&c.attempt_id, &c.outcome_id)
-        }
-        ExecutionProtocolCommand::RecoverUnadvancedTaskResultClaim(c) => {
-            (&c.attempt_id, &c.outcome_id)
-        }
-        _ => anyhow::bail!("unbound seed actor accepts only canonical startup recovery commands"),
-    };
-    let (kind, identity) = command.identity();
-    Ok(RecoveryWitness {
-        attempt: attempt.clone(),
-        outcome: outcome.clone(),
-        kind,
-        identity: identity.to_owned(),
-        hash: command_payload_hash(command)?,
-    })
-}
-
-/// Loader validation after later identity materialization. The immutable fixed
-/// membership remains the origin; a recovery-created Outcome needs its exact
-/// stored canonical command hash and fixed/validated predecessor membership.
+/// Verify persisted pre-cutover proof while translating historical schemas.
+/// Neither a live reader nor a startup writer may consult this overlay.
 pub(super) fn validate_seed_overlay_on(tx: &Transaction<'_>, seed: &str, key: &Key) -> Result<()> {
     let row:Option<(String,Option<String>,Option<String>,Option<String>,Option<String>)>=tx.query_row("SELECT origin_kind,origin_attempt_id,command_kind,command_identity,command_hash FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3",params![seed,key.family.as_str(),key.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
     let Some((origin, attempt, kind, identity, hash)) = row else {
@@ -295,7 +114,7 @@ pub(super) fn validate_seed_overlay_on(tx: &Transaction<'_>, seed: &str, key: &K
     }
     if origin == "maintenance_created" {
         ensure!(!fixed, "fallback created origin overwrote fixed membership");
-        return maintenance::fallback::validate_origin_tx(tx, seed, key);
+        return validate_legacy_origin_on(tx, seed, key);
     }
     ensure!(
         origin == "recovery_created" && key.family == Family::Outcome && !fixed,
@@ -312,6 +131,74 @@ pub(super) fn validate_seed_overlay_on(tx: &Transaction<'_>, seed: &str, key: &K
         actual == hash && actual.is_some(),
         "legacy recovery origin witness no longer matches"
     );
+    Ok(())
+}
+
+/// Historical schema only: decoded by the upgrade verifier, never persisted
+/// by the live fallback.
+#[derive(Deserialize)]
+struct FallbackOrigin {
+    seed_id: String,
+    boundary_id: String,
+    source_kind: String,
+    fixed_roots: BTreeSet<Key>,
+    key: Key,
+    recovery_message_id: String,
+    predecessor: Option<ExecutionAttempt>,
+}
+
+/// Validate persisted pre-cutover origin evidence for historical migrations.
+fn validate_legacy_origin_on(tx: &Transaction<'_>, seed: &str, key: &Key) -> Result<()> {
+    let json:String=tx.query_row("SELECT maintenance_proof_json FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3",params![seed,key.family.as_str(),key.id],|r|r.get(0))?;
+
+    let origin: FallbackOrigin = serde_json::from_str(&json)?;
+    ensure!(
+        origin.seed_id == seed && origin.key == *key && !origin.fixed_roots.is_empty(),
+        "fallback origin namespace differs"
+    );
+    let (agent, boundary, source): (String, String, String) = tx.query_row(
+        "SELECT agent_id,boundary_id,source_kind FROM episode_continuity_seeds WHERE seed_id=?1",
+        [seed],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    ensure!(
+        boundary == origin.boundary_id && source == origin.source_kind,
+        "fallback fixed seed changed"
+    );
+    let mut bounded = BTreeSet::new();
+    let mut bytes = 0;
+    extend_metadata_selection(&mut bounded, &mut bytes, origin.fixed_roots.iter().cloned())?;
+    for root in &origin.fixed_roots {
+        let fixed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_eligibility WHERE seed_id=?1 AND family=?2 AND record_id=?3)",params![seed,root.family.as_str(),root.id],|r|r.get(0))?;
+        ensure!(
+            fixed,
+            "fallback provenance is not immutable fixed membership"
+        );
+    }
+    match key.family {
+        Family::Outcome => {
+            let before = origin
+                .predecessor
+                .context("fallback Outcome predecessor missing")?;
+            ensure!(
+                origin
+                    .fixed_roots
+                    .contains(&Key::new(Family::Attempt, &before.attempt_id))
+                    && before.source_message_id.as_ref().is_some_and(|id| origin
+                        .fixed_roots
+                        .contains(&Key::new(Family::Message, id))),
+                "fallback Outcome lacks fixed admission/source"
+            );
+            maintenance::fallback::validate_created_outcome_tx(tx, &agent, key, &before)?;
+        }
+        Family::Message => {
+            ensure!(
+                origin.predecessor.is_none() && key.id == origin.recovery_message_id,
+                "fallback recovery Message origin differs"
+            );
+        }
+        _ => anyhow::bail!("unsupported fallback derived family"),
+    }
     Ok(())
 }
 

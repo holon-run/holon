@@ -11,12 +11,14 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use holon_domain::conversation::ConversationSourceKind;
 
 use crate::{
     runtime::resident_input_evidence::{
-        CommittedInputEvidenceDelta, InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope,
+        CommittedEvidenceRemoval, CommittedInputEvidenceDelta, InputEvidenceFamily,
+        InputEvidenceKey, InputEvidenceScope,
     },
     runtime_db::{
         evidence::{audit_event_sequence_scope, insert_runtime_index_changes_tx},
@@ -169,11 +171,11 @@ impl RuntimeDb {
         let policy = policy.validate()?;
         if !policy.enabled {
             let connection = self.connection()?;
-            return build_retention_commit(&connection, &policy, now, true, None);
+            return build_retention_commit(&connection, &policy, now, true, None, None);
         }
         self.transaction_with_context(
             RuntimeDbWriteContext::sync("runtime_db.retention", "retained_evidence"),
-            |tx| build_retention_commit(tx, &policy, now, false, Some(tx)),
+            |tx| build_retention_commit(tx, &policy, now, false, Some(tx), None),
         )
     }
 
@@ -247,10 +249,20 @@ impl RuntimeDb {
                 &scope.agent_id,
             )?;
         }
-        let committed = build_retention_commit(tx, &policy, now, false, Some(tx))?;
+        let mut removals = Vec::new();
+        let committed =
+            build_retention_commit(tx, &policy, now, false, Some(tx), Some(&mut removals))?;
         let mut input_deltas = Vec::new();
         for scope in scopes {
-            let mut keys = Vec::new();
+            let scoped: Vec<_> = removals
+                .iter()
+                .filter(|removal| &removal.scope == scope)
+                .cloned()
+                .collect();
+            if scoped.is_empty() {
+                continue;
+            }
+            let keys: BTreeSet<_> = scoped.iter().map(|entry| entry.key.clone()).collect();
             let mut related = BTreeSet::new();
             for (family, removals, table) in [
                 (
@@ -265,8 +277,10 @@ impl RuntimeDb {
                 ),
             ] {
                 let source_kinds = source_kinds_for_evidence_table(table);
-                for removed in removals.iter().filter(|r| r.agent_id == scope.agent_id) {
-                    keys.push(InputEvidenceKey::new(family, &removed.evidence_id));
+                for removed in removals.iter().filter(|r| {
+                    r.agent_id == scope.agent_id
+                        && keys.contains(&InputEvidenceKey::new(family, &r.evidence_id))
+                }) {
                     if let Some(turn) = &removed.turn_id {
                         related.insert(InputEvidenceKey::new(InputEvidenceFamily::Turn, turn));
                     }
@@ -278,11 +292,8 @@ impl RuntimeDb {
                     }
                 }
             }
-            if keys.is_empty() {
-                continue;
-            }
-            let mut delta = super::input_evidence_snapshot::register_pruned_input_evidence_tx(
-                tx, scope, &keys,
+            let mut delta = super::input_evidence_snapshot::publish_pruned_input_evidence_tx(
+                tx, scope, scoped,
             )?;
             // Actual surviving projection footprint only; never grant a
             // previously unqualified historical Turn by reading it here.
@@ -360,6 +371,7 @@ fn retention_affected_input_scopes_tx(
         false,
         &mut Vec::new(),
         Some(&mut agents),
+        None,
     )?;
     plan_evidence_table(
         tx,
@@ -372,6 +384,7 @@ fn retention_affected_input_scopes_tx(
         true,
         &mut Vec::new(),
         Some(&mut agents),
+        None,
     )?;
     super::input_evidence_writes::current_input_evidence_scopes_tx(tx, &agents)
 }
@@ -383,7 +396,7 @@ fn build_retention_report(
     dry_run: bool,
     delete_tx: Option<&Transaction<'_>>,
 ) -> Result<RuntimeDbRetentionReport> {
-    Ok(build_retention_commit(connection, policy, now, dry_run, delete_tx)?.report)
+    Ok(build_retention_commit(connection, policy, now, dry_run, delete_tx, None)?.report)
 }
 
 /// Source kinds backed by the given evidence table, derived from the single
@@ -403,6 +416,7 @@ fn build_retention_commit(
     now: DateTime<Utc>,
     dry_run: bool,
     delete_tx: Option<&Transaction<'_>>,
+    mut input_removals: Option<&mut Vec<CommittedEvidenceRemoval>>,
 ) -> Result<RuntimeDbRetentionCommit> {
     let started = Instant::now();
     let stats = database_page_stats(connection)?;
@@ -429,6 +443,7 @@ fn build_retention_commit(
         false,
         &mut removed_transcript_entries,
         None,
+        input_removals.as_deref_mut(),
     )?;
     let tool_executions = plan_evidence_table(
         connection,
@@ -441,6 +456,7 @@ fn build_retention_commit(
         true,
         &mut removed_tool_executions,
         None,
+        input_removals,
     )?;
     let usage_attempts = plan_usage_attempts(
         connection,
@@ -746,6 +762,7 @@ fn plan_evidence_table(
     delete_index_sources: bool,
     removed: &mut Vec<RetainedEvidenceRemoval>,
     scope_inventory: Option<&mut BTreeSet<String>>,
+    mut input_removals: Option<&mut Vec<CommittedEvidenceRemoval>>,
 ) -> Result<RuntimeDbRetentionTableReport> {
     let mut report = RuntimeDbRetentionTableReport::default();
     report.observed_rows =
@@ -815,14 +832,32 @@ fn plan_evidence_table(
         return Ok(report);
     }
     let tx = delete_tx.ok_or_else(|| anyhow!("{table} retention delete requires transaction"))?;
+    let family = if delete_index_sources {
+        InputEvidenceFamily::ToolExecution
+    } else {
+        InputEvidenceFamily::Transcript
+    };
+    let mut delete = tx.prepare(&format!(
+        "DELETE FROM {table} WHERE agent_id=?1 AND evidence_id=?2
+         RETURNING identity_incarnation,input_evidence_revision,
+                   CASE WHEN ?3 AND identity_incarnation IS NOT NULL THEN payload_json END"
+    ))?;
     for candidate in &deletions {
-        let deleted = tx.execute(
-            &format!("DELETE FROM {table} WHERE agent_id = ?1 AND evidence_id = ?2"),
-            params![candidate.agent_id, candidate.id],
-        )?;
-        if deleted == 0 {
+        let deleted = delete
+            .query_row(
+                params![candidate.agent_id, candidate.id, input_removals.is_some()],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<u64>>(0)?,
+                        row.get::<_, Option<u64>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((incarnation, revision, payload)) = deleted else {
             continue;
-        }
+        };
         // Do not publish tombstones or removals for a row retained by SQL.
         let retained: bool = tx.query_row(
             &format!(
@@ -836,6 +871,38 @@ fn plan_evidence_table(
             "retention delete retained evidence {}",
             candidate.id
         );
+        if let Some(identity_incarnation) = incarnation {
+            let prune_revision = revision
+                .and_then(|revision| revision.checked_add(1))
+                .context("retained InputEvidence has invalid revision")?;
+            tx.execute(
+                "INSERT INTO input_evidence_prune_tombstones
+                    (agent_id,identity_incarnation,family,record_id,prune_revision)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    candidate.agent_id,
+                    identity_incarnation,
+                    family.as_str(),
+                    candidate.id,
+                    prune_revision
+                ],
+            )?;
+            if let Some(removals) = input_removals.as_deref_mut() {
+                let payload = payload.context("retained InputEvidence is missing its body")?;
+                removals.push(CommittedEvidenceRemoval {
+                    scope: InputEvidenceScope {
+                        agent_id: candidate.agent_id.clone(),
+                        identity_incarnation,
+                    },
+                    key: InputEvidenceKey::new(family, &candidate.id),
+                    revision: prune_revision,
+                    previous_content_digest: Some(format!(
+                        "{:x}",
+                        Sha256::digest(payload.as_bytes())
+                    )),
+                });
+            }
+        }
         if delete_index_sources {
             let record: ToolExecutionRecord =
                 serde_json::from_str(candidate.payload_json.as_deref().ok_or_else(|| {

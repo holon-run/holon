@@ -5573,11 +5573,17 @@ async fn p1_recovery_rejects_missing_or_foreign_snapshot_admission() {
         let attempt_turn_integrity =
             matches!(invalid_evidence, "source_agent" | "source_record_id");
         if attempt_turn_integrity {
-            // Attempt relation validation rejects either canonical identity
-            // mismatch before Input projection or attachment validation.
-            assert_eq!(
-                error.to_string(),
-                "Attempt Turn has a different canonical scope",
+            // Either canonical Turn validation path must reject the corrupt
+            // address before admitting any attachments.
+            let projection_error = if invalid_evidence == "source_agent" {
+                "Turn payload scope mismatch"
+            } else {
+                "evidence payload ID mismatch"
+            };
+            let reason = error.to_string();
+            assert!(
+                reason == "Attempt Turn has a different canonical scope"
+                    || reason == projection_error,
                 "{invalid_evidence}: {error:#}"
             );
             assert!(!error.is::<InputEvidenceSnapshotError>());

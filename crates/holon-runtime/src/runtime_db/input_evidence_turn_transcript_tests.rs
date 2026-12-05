@@ -77,116 +77,53 @@ fn predecessor() -> Result<Connection> {
     Ok(connection)
 }
 
-fn select(connection: &mut Connection, seed_id: Option<&str>, turn: &str) -> Result<Vec<String>> {
-    let tx = connection.transaction()?;
-    Ok(qualified_turn_transcript_keys(
-        &tx,
-        &scope(),
-        &Binding {
-            seed_id: seed_id.map(str::to_owned),
-        },
-        turn,
-        1,
-    )?
-    .into_iter()
-    .map(|key| key.id)
-    .collect())
-}
-
 #[test]
-fn turn_transcript_upgrade_preserves_overrides_and_bounds_history_scans() -> Result<()> {
-    let mut connection = predecessor()?;
+fn turn_transcript_lookup_uses_canonical_scope_and_bounds_history_scans() -> Result<()> {
+    let mut connection = Connection::open_in_memory()?;
+    ensure_migration_table(&connection)?;
+    for migration in MIGRATIONS {
+        apply_migration(&mut connection, migration)?;
+    }
     connection.execute_batch(
-        r#"
-BEGIN;
-INSERT INTO episode_continuity_seeds(
-  seed_id,agent_id,policy_version,boundary_id,identity_incarnation,
-  source_kind,roots_json,candidate_payloads_json,import_required,captured_at
-) VALUES
-  ('seed-a','agent-a',1,'fixture',1,'upgrade_identity','{}','[]',0,'2026-10-01'),
-  ('seed-b','agent-b',1,'fixture',1,'upgrade_identity','{}','[]',0,'2026-10-01');
-WITH RECURSIVE history(seq) AS (
-  VALUES(1) UNION ALL SELECT seq+1 FROM history WHERE seq<50000
-)
-INSERT INTO input_evidence_current(
-  agent_id,identity_incarnation,family,record_id,revision,
-  fingerprint_json,availability,qualification
-)
-SELECT 'agent-a',1,'transcript',printf('current-old-%05d',seq),1,
-  '{"related_turn_id":"old-turn"}','present','committed_writer' FROM history;
-INSERT INTO input_evidence_eligibility
-SELECT 'seed-a','upgrade','transcript','seed-'||record_id,fingerprint_json,0
-  FROM input_evidence_current;
-INSERT INTO input_evidence_seed_recovery_current(
-  seed_id,family,record_id,revision,fingerprint_json,origin_kind
-)
-SELECT 'seed-a','transcript','recovery-'||record_id,1,fingerprint_json,'fixed_member'
-  FROM input_evidence_current;
-INSERT INTO input_evidence_current(
-  agent_id,identity_incarnation,family,record_id,revision,
-  fingerprint_json,availability,qualification
-) VALUES
-  ('agent-a',1,'transcript','current',1,'{"related_turn_id":"target"}','present','committed_writer'),
-  ('agent-a',1,'transcript','current-overrides-seed',1,'{"related_turn_id":"other"}','present','committed_writer'),
-  ('agent-a',1,'transcript','pruned-overrides-seed',1,'{"related_turn_id":"other"}','pruned','committed_writer'),
-  ('agent-a',1,'transcript','current-overrides-recovery',1,'{"related_turn_id":"other"}','present','committed_writer'),
-  ('agent-a',2,'transcript','other-incarnation',1,'{"related_turn_id":"target"}','present','committed_writer'),
-  ('agent-b',1,'transcript','other-agent',1,'{"related_turn_id":"target"}','present','committed_writer'),
-  ('agent-a',1,'message','not-transcript',1,'not-json','present','committed_writer');
-INSERT INTO input_evidence_eligibility(seed_id,capture_phase,family,record_id,fingerprint_json,mandatory) VALUES
-  ('seed-a','upgrade','transcript','seed', '{"related_turn_id":"target"}',0),
-  ('seed-a','upgrade','transcript','current-overrides-seed','{"related_turn_id":"target"}',0),
-  ('seed-a','upgrade','transcript','pruned-overrides-seed','{"related_turn_id":"target"}',0),
-  ('seed-a','upgrade','transcript','recovery-overrides-seed','{"related_turn_id":"target"}',0),
-  ('seed-a','upgrade','transcript','recovery-reassigned','{"related_turn_id":"target"}',0),
-  ('seed-b','upgrade','transcript','other-seed','{"related_turn_id":"target"}',0),
-  ('seed-a','upgrade','message','not-transcript','not-json',0);
-INSERT INTO input_evidence_seed_recovery_current(
-  seed_id,family,record_id,revision,fingerprint_json,origin_kind
-) VALUES
-  ('seed-a','transcript','recovery',1,'{"related_turn_id":"target"}','fixed_member'),
-  ('seed-a','transcript','recovery-overrides-seed',1,'{"related_turn_id":"target"}','fixed_member'),
-  ('seed-a','transcript','recovery-reassigned',1,'{"related_turn_id":"other"}','fixed_member'),
-  ('seed-a','transcript','current-overrides-recovery',1,'{"related_turn_id":"target"}','fixed_member'),
-  ('seed-b','transcript','other-recovery-seed',1,'{"related_turn_id":"target"}','fixed_member'),
-  ('seed-a','message','not-transcript',1,'not-json','fixed_member');
-COMMIT;
-"#,
+        "WITH RECURSIVE history(seq) AS (
+           VALUES(1) UNION ALL SELECT seq+1 FROM history WHERE seq<50000
+         )
+         INSERT INTO transcript_entries(
+           evidence_id,agent_id,turn_id,created_at,kind,payload_json,
+           identity_incarnation,input_evidence_revision
+         ) SELECT printf('old-%05d',seq),'agent-a','old-turn','2026-10-01',
+                  'assistant_round','{}',1,1 FROM history;
+         INSERT INTO transcript_entries(
+           evidence_id,agent_id,turn_id,created_at,kind,payload_json,
+           identity_incarnation,input_evidence_revision
+         ) VALUES
+           ('target-a','agent-a','target','2026-10-01','assistant_round','{}',1,1),
+           ('target-b','agent-a','target','2026-10-01','assistant_round','{}',1,1),
+           ('pruned','agent-a','target','2026-10-01','assistant_round','{}',1,1),
+           ('moved','agent-a','other','2026-10-01','assistant_round','{}',1,2),
+           ('other-incarnation','agent-a','target','2026-10-01','assistant_round','{}',2,1),
+           ('other-agent','agent-b','target','2026-10-01','assistant_round','{}',1,1),
+           ('unowned','agent-a','target','2026-10-01','assistant_round','{}',NULL,NULL);
+         DELETE FROM transcript_entries WHERE evidence_id='pruned';
+         INSERT INTO input_evidence_prune_tombstones(
+           agent_id,identity_incarnation,family,record_id,prune_revision
+         ) VALUES
+           ('agent-a',1,'transcript','pruned',2),
+           ('agent-a',1,'transcript','other-incarnation',2);",
     )?;
-    let expected = ["current", "recovery", "recovery-overrides-seed", "seed"];
-    assert_eq!(select(&mut connection, Some("seed-a"), "target")?, expected);
-    assert_eq!(select(&mut connection, None, "target")?, ["current"]);
-    assert_eq!(
-        select(&mut connection, Some("seed-a"), "other")?,
-        [
-            "current-overrides-recovery",
-            "current-overrides-seed",
-            "pruned-overrides-seed",
-            "recovery-reassigned",
-        ]
-    );
-
-    let counts = |connection: &Connection| -> Result<Vec<i64>> {
-        [
-            "input_evidence_current",
-            "input_evidence_eligibility",
-            "input_evidence_seed_recovery_current",
-        ]
-        .into_iter()
-        .map(|table| {
-            Ok(connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
-        })
-        .collect()
+    let select = |connection: &mut Connection,
+                  scope: &InputEvidenceScope,
+                  turn: &str|
+     -> Result<Vec<String>> {
+        let tx = connection.transaction()?;
+        Ok(
+            qualified_turn_transcript_keys(&tx, scope, &Binding { seed_id: None }, turn, 1)?
+                .into_iter()
+                .map(|key| key.id)
+                .collect(),
+        )
     };
-    let before = counts(&connection)?;
-    apply_migration(&mut connection, migration())?;
-    assert_eq!(counts(&connection)?, before);
-    assert_eq!(
-        crate::runtime_db::migrations::current_schema_version(&connection)?,
-        migration().version
-    );
 
-    // The actual selector must avoid three long tails, regardless of timing.
     let ticks = Arc::new(AtomicUsize::new(0));
     connection.progress_handler(
         1_000,
@@ -198,23 +135,37 @@ COMMIT;
             }
         }),
     );
-    let selected = select(&mut connection, Some("seed-a"), "target");
+    let selected = select(&mut connection, &scope(), "target");
     connection.progress_handler(0, None::<fn() -> bool>);
-    assert_eq!(selected?, expected);
+    assert_eq!(selected?, ["target-a", "target-b"]);
     assert!(
         ticks.load(Ordering::Relaxed) < 10,
         "turn transcript lookup scanned unrelated history: at least {} VM steps",
         ticks.load(Ordering::Relaxed) * 1_000
     );
-    assert_eq!(select(&mut connection, None, "target")?, ["current"]);
+    assert_eq!(select(&mut connection, &scope(), "other")?, ["moved"]);
     assert_eq!(
-        select(&mut connection, Some("seed-a"), "other")?,
-        [
-            "current-overrides-recovery",
-            "current-overrides-seed",
-            "pruned-overrides-seed",
-            "recovery-reassigned",
-        ]
+        select(
+            &mut connection,
+            &InputEvidenceScope {
+                identity_incarnation: 2,
+                ..scope()
+            },
+            "target",
+        )?,
+        ["other-incarnation"],
+        "an old incarnation's tombstone cannot hide the new incarnation's row"
+    );
+    assert_eq!(
+        select(
+            &mut connection,
+            &InputEvidenceScope {
+                agent_id: "agent-b".into(),
+                ..scope()
+            },
+            "target",
+        )?,
+        ["other-agent"],
     );
     Ok(())
 }
@@ -289,6 +240,16 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
         .with_committed(&start, roots.clone())?
         .unwrap();
 
+    let mut unowned = TranscriptEntry::new(
+        "agent-a",
+        TranscriptEntryKind::AssistantRound,
+        None,
+        None,
+        serde_json::json!({"turn_id": turn.turn_id}),
+    );
+    unowned.id = "unowned-transcript".into();
+    db.transaction(|tx| append_transcript_entry_tx(tx, &unowned).map(|_| ()))?;
+
     let mut keys = BTreeSet::new();
     for (round, kind) in [
         (1, TranscriptEntryKind::AssistantRound),
@@ -312,10 +273,11 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
                     &[CanonicalInputEvidence::Transcript(actual)],
                 )
             })?;
-            assert!(delta
+            assert!(!delta
                 .records
                 .iter()
                 .any(|record| record.locator.key == turn_key));
+            // The child extends coverage without republishing the unchanged Turn.
             assert!(delta.turn_transcript_keys.is_empty());
             resident = resident.with_committed(&delta, roots.clone())?.unwrap();
             assert_eq!(
@@ -345,11 +307,15 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
 
     let pruned = keys.first().context("fixture transcript")?;
     let removed = db.transaction(|tx| {
-        tx.execute(
-            "DELETE FROM transcript_entries WHERE evidence_id=?1",
-            [&pruned.id],
-        )?;
-        register_pruned_input_evidence_tx(tx, &scope(), std::slice::from_ref(pruned))
+        let scope = scope();
+        let removed = prune_input_evidence_for_test_tx(tx, &scope, std::slice::from_ref(pruned))?;
+        assert_eq!(removed.removals.len(), 1);
+        assert_eq!(
+            canonical_input::prune_revision_on(tx, &scope, pruned)?,
+            Some(removed.removals[0].revision)
+        );
+        assert_eq!(canonical_input::revision_on(tx, &scope, pruned)?, None);
+        Ok(removed)
     })?;
     resident = resident.with_committed(&removed, BTreeSet::new())?.unwrap();
 
@@ -404,7 +370,14 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
                 MAX_RECORDS,
             )
         })?;
-        assert_eq!(warm.turn_transcript_keys[&turn_id], cold_keys);
+        // A warm capture can still address a known pruned attachment as
+        // unavailable. A fresh scoped query enumerates surviving bodies only.
+        let available_warm_keys: BTreeSet<_> = warm.turn_transcript_keys[&turn_id]
+            .iter()
+            .filter(|key| !warm.unavailable.contains(*key))
+            .cloned()
+            .collect();
+        assert_eq!(available_warm_keys, cold_keys);
     }
     Ok(())
 }

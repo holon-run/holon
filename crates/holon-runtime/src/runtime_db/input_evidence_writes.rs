@@ -9,7 +9,8 @@ use crate::{
         CommittedInputEvidenceDelta, InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope,
     },
     runtime_db::input_evidence_snapshot::{
-        register_committed_input_evidence_tx, CanonicalInputEvidence,
+        register_committed_input_evidence_tx, replay_committed_input_append_tx,
+        CanonicalInputEvidence,
     },
     types::{AgentIdentityRecord, AgentRegistryStatus},
 };
@@ -78,8 +79,32 @@ pub(crate) fn acknowledge_input_evidence_tx<T>(
     record: T,
     facts: &[CanonicalInputEvidence],
 ) -> Result<InputEvidenceCommit<T>> {
-    let input_delta = register_committed_input_evidence_tx(tx, scope, facts)?;
-    Ok(InputEvidenceCommit {
+    Ok(input_evidence_commit(
+        record,
+        register_committed_input_evidence_tx(tx, scope, facts)?,
+    ))
+}
+
+pub(super) fn acknowledge_input_append_tx<T>(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    record: T,
+    fact: CanonicalInputEvidence,
+    inserted: bool,
+) -> Result<InputEvidenceCommit<T>> {
+    let delta = if inserted {
+        register_committed_input_evidence_tx(tx, scope, std::slice::from_ref(&fact))?
+    } else {
+        replay_committed_input_append_tx(tx, scope, &fact)?
+    };
+    Ok(input_evidence_commit(record, delta))
+}
+
+fn input_evidence_commit<T>(
+    record: T,
+    input_delta: CommittedInputEvidenceDelta,
+) -> InputEvidenceCommit<T> {
+    InputEvidenceCommit {
         current_read_writes: None,
         work_delta: None,
         task_delta: None,
@@ -87,7 +112,7 @@ pub(crate) fn acknowledge_input_evidence_tx<T>(
         record,
         input_delta,
         agent_state: None,
-    })
+    }
 }
 
 /// Multiple pieces of one transaction may refresh the same related alias.

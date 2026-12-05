@@ -1,4 +1,5 @@
 //! Metadata-only original Message ACKs refresh already observed Task heads.
+use super::super::input_evidence_snapshot::canonical_input;
 use super::*;
 use crate::runtime::{
     input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
@@ -67,15 +68,23 @@ pub(crate) fn register_task_source_metadata_tx(
                         == InputEvidenceKey::new(InputEvidenceFamily::Message, &message.id),
                 "Task source ACK crossed scope/key"
             );
-            let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3 AND availability='present' AND revision=?4 AND content_digest=?5)",params![scope.agent_id,scope.identity_incarnation,message.id,record.locator.revision,record.locator.content_digest],|row|row.get(0))?;
-            ensure!(exact, "Task source ACK differs from its actual Input alias");
+            let revision = canonical_input::revision_on(tx, scope, &record.locator.key)?;
+            ensure!(
+                revision == Some(record.locator.revision)
+                    && canonical_input::prune_revision_on(tx, scope, &record.locator.key)?
+                        .is_none(),
+                "Task source ACK differs from its actual canonical Input version"
+            );
         }
     }
     for removed in &input.removals {
         if removed.key.family == InputEvidenceFamily::Message {
             ensure!(removed.scope == *scope, "Task source removal crossed scope");
-            let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3 AND availability='pruned' AND revision=?4)",params![scope.agent_id,scope.identity_incarnation,removed.key.id,removed.revision],|row|row.get(0))?;
-            ensure!(exact, "Task source removal lacks its actual pruning ACK");
+            let revision = canonical_input::prune_revision_on(tx, scope, &removed.key)?;
+            ensure!(
+                revision == Some(removed.revision),
+                "Task source removal lacks its actual pruning ACK"
+            );
         }
     }
     let base_revision = coverage.revision;

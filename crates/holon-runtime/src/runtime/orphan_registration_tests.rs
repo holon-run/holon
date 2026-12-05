@@ -40,7 +40,11 @@ const ORIGINAL_ROWS: &[&str] = &[
     "SELECT work_item_id, agent_id, state, objective, revision, created_at, updated_at, payload_json
        FROM work_items ORDER BY work_item_id",
     "SELECT * FROM tasks ORDER BY task_id",
-    "SELECT * FROM briefs ORDER BY evidence_id",
+    // v130 adds InputEvidence ownership columns to briefs; this preserved-
+    // history snapshot pins the pre-upgrade columns instead of SELECT *.
+    "SELECT evidence_id, agent_id, turn_id, message_id, task_id, work_item_id, created_at,
+       kind, content_ref, content_hash, preview, payload_json, created_event_seq
+       FROM briefs ORDER BY evidence_id",
     "SELECT * FROM agent_episode_continuity ORDER BY agent_id, identity_incarnation",
     "SELECT * FROM episode_continuity_seeds ORDER BY seed_id",
     "SELECT * FROM current_read_qualification ORDER BY agent_id, identity_incarnation, family, record_id",
@@ -178,6 +182,25 @@ fn upgraded_orphan_history_and_unproven_incarnations_cannot_be_registered() -> R
         original
     );
     let db = RuntimeDb::open_and_migrate(&path, &lock)?;
+    // The ownership upgrade adopts only proven writer rows; the unproven
+    // fixture Brief must stay unowned rather than be claimed by migration.
+    assert_eq!(
+        db.with_read(|connection| {
+            Ok(connection.query_row(
+                "SELECT identity_incarnation, input_evidence_revision, input_evidence_birth_seq
+                 FROM briefs WHERE agent_id='only-brief'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )?)
+        })?,
+        (None, None, None)
+    );
     let before = db.with_read(|connection| snapshot(&connection, WRITES_TO_FORBID))?;
     for (agent_id, reason) in [
         ("only-work", "agent_orphan_records"),

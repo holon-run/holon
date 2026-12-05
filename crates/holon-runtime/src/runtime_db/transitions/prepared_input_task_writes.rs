@@ -100,8 +100,11 @@ impl Material<'_, '_> {
         // D3 may validate a larger already-stored body before a duplicate append
         // is rejected. Reserve both actual materials without loading either again.
         let (existing, metadata_records): (usize, usize) = tx.query_row(
-            "SELECT COALESCE((SELECT SUM(length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)+length(CAST(created_at AS BLOB))) FROM messages WHERE evidence_id=?1 OR message_id=?1),0)+COALESCE((SELECT length(CAST(turn_id AS BLOB)) FROM conversation_input_assignments WHERE agent_id=?2 AND message_id=?1),0)+COALESCE((SELECT SUM(length(CAST(fingerprint_json AS BLOB))+COALESCE(length(CAST(content_digest AS BLOB)),0)+COALESCE(length(CAST(attempt_turn_proof_json AS BLOB)),0)) FROM input_evidence_current WHERE agent_id=?2 AND identity_incarnation=?3 AND family='message' AND record_id=?1),0)+COALESCE((SELECT SUM(length(CAST(m.fingerprint_json AS BLOB))) FROM input_evidence_seed_membership m JOIN agent_episode_continuity b ON b.seed_id=m.seed_id WHERE b.agent_id=?2 AND b.identity_incarnation=?3 AND b.policy_version=1 AND m.family='message' AND m.record_id=?1),0),1+(SELECT COUNT(*) FROM messages WHERE evidence_id=?1 OR message_id=?1)+(SELECT COUNT(*) FROM conversation_input_assignments WHERE agent_id=?2 AND message_id=?1)+(SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?2 AND identity_incarnation=?3 AND family='message' AND record_id=?1)+(SELECT COUNT(*) FROM input_evidence_seed_membership m JOIN agent_episode_continuity b ON b.seed_id=m.seed_id WHERE b.agent_id=?2 AND b.identity_incarnation=?3 AND b.policy_version=1 AND m.family='message' AND m.record_id=?1)",
-            params![message.id, self.scope.agent_id, self.scope.identity_incarnation],
+            "SELECT COALESCE((SELECT SUM(length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)+length(CAST(created_at AS BLOB))) FROM messages WHERE evidence_id=?1 OR message_id=?1),0)
+                    +COALESCE((SELECT length(CAST(turn_id AS BLOB)) FROM conversation_input_assignments WHERE agent_id=?2 AND message_id=?1),0),
+                    1+(SELECT COUNT(*) FROM messages WHERE evidence_id=?1 OR message_id=?1)
+                     +(SELECT COUNT(*) FROM conversation_input_assignments WHERE agent_id=?2 AND message_id=?1)",
+            params![message.id, self.scope.agent_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let frozen = usize::try_from(serialized_bytes(message)?)?;

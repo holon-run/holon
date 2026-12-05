@@ -546,12 +546,21 @@ fn insert_seed_with_candidates_tx(
         source_kind,
         "legacy_identity_import" | "legacy_state_import"
     ) {
-        super::input_evidence_snapshot::capture_input_evidence_seed_tx(
-            tx,
-            seed_id,
-            "legacy_import",
-            true,
+        // Pre-v130 migration replay still needs the old capture format. A
+        // live import has no authority to adopt historical InputEvidence.
+        let canonical_input: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=130)",
+            [],
+            |row| row.get(0),
         )?;
+        if !canonical_input {
+            super::input_evidence_snapshot::capture_input_evidence_seed_tx(
+                tx,
+                seed_id,
+                "legacy_import",
+                true,
+            )?;
+        }
         super::task_snapshot::capture_task_domain_seed_if_ready_tx(tx, seed_id, "legacy_import")?;
         super::scheduling_snapshot::capture_scheduling_seed_if_ready_tx(
             tx,
@@ -3347,9 +3356,9 @@ mod tests {
             let error = work_checkpoint::capture(tx, "agent-a", None, &EpisodeContinuityRoots::default(), 0, true).unwrap_err();
             assert!(format!("{error:#}").contains("scope/key mismatch"));
             tx.execute("DELETE FROM transcript_entries WHERE evidence_id='optional-source'", [])?;
-            tx.execute("INSERT INTO input_evidence_current(agent_id,identity_incarnation,family,record_id,revision,content_digest,fingerprint_json,availability,qualification) VALUES('agent-other',1,'transcript','optional-source',1,NULL,'{}','pruned','committed_writer')", [])?;
+            tx.execute("INSERT INTO input_evidence_prune_tombstones(agent_id,identity_incarnation,family,record_id,prune_revision) VALUES('agent-other',1,'transcript','optional-source',1)", [])?;
             let error = work_checkpoint::capture(tx, "agent-a", None, &EpisodeContinuityRoots::default(), 0, true).unwrap_err();
-            assert!(format!("{error:#}").contains("qualified or pruned"));
+            assert!(format!("{error:#}").contains("Work completion source is pruned"));
             Ok(())
         }).unwrap();
     }

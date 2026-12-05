@@ -61,6 +61,7 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_db::input_evidence_snapshot::legacy_recovery::NeedsLegacyRecoveryPreparation;
     use crate::{
         domain::execution_protocol::{
             ExecutionAttempt, ExecutionSourceIdentity, WaitReference, WorkItemExecutionRecord,
@@ -403,7 +404,10 @@ mod tests {
             .startup_input_recovery_scopes(&agents)
             .err()
             .context("live orphan still requires its original fixed seed")?;
-        assert!(format!("{error:#}").contains("explicit fixed-seed preparation"));
+        let missing = error
+            .downcast_ref::<NeedsLegacyRecoveryPreparation>()
+            .context("live orphan must report missing fixed-seed preparation")?;
+        assert_eq!(missing.0, "closed-benchmark");
         Ok(())
     }
 
@@ -458,10 +462,10 @@ mod tests {
                     .startup_input_recovery_scopes(&agents)
                     .err()
                     .context("live orphan must retain the original fixed-seed requirement")?;
-                assert!(
-                    format!("{error:#}").contains("explicit fixed-seed preparation"),
-                    "{terminal}/{source}: {error:#}"
-                );
+                let missing = error
+                    .downcast_ref::<NeedsLegacyRecoveryPreparation>()
+                    .with_context(|| format!("{terminal}/{source}: {error:#}"))?;
+                assert_eq!(missing.0, "closed-attempt-owner", "{terminal}/{source}");
                 db.transaction(|tx| {
                     tx.execute(
                         "UPDATE execution_protocol_attempts SET lifecycle_state=?1",
@@ -2834,8 +2838,8 @@ INSERT INTO storage_domains (
 );
 "#,
             )?;
-            // Materialize the foundation and canonical Work/Scheduling tables recorded below.
-            for version in [1, 2, 4, 6, 12] {
+            // Materialize the foundation, evidence and Work/Scheduling tables recorded below.
+            for version in [1, 2, 4, 5, 6, 8, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()
@@ -4540,8 +4544,8 @@ INSERT INTO queue_entries (
   );
 "#,
             )?;
-            // Materialize the foundation and canonical Work/Scheduling tables recorded below.
-            for version in [1, 2, 4, 6, 12] {
+            // Materialize the foundation, evidence and Work/Scheduling tables recorded below.
+            for version in [1, 2, 4, 5, 6, 8, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()
@@ -5125,8 +5129,8 @@ CREATE TABLE working_memory_deltas (
         {
             let connection = open_connection(&db_path)?;
             ensure_migration_table(&connection)?;
-            // Materialize the foundation and canonical Work/Scheduling tables recorded below.
-            for version in [1, 2, 4, 6, 12] {
+            // Materialize the foundation, evidence and Work/Scheduling tables recorded below.
+            for version in [1, 2, 4, 5, 6, 8, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()

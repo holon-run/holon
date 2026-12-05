@@ -318,7 +318,13 @@ fn validate_actual_result_ack_tx(
                         == expected.as_ref().map(|r| r.result_identity.as_str()),
                 "Stop Result ACK changed frozen address"
             );
-            let actual:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m JOIN input_evidence_current a ON a.family='message' AND a.record_id=m.evidence_id AND a.agent_id=m.agent_id JOIN queue_entries q ON q.message_id=m.evidence_id AND q.agent_id=m.agent_id WHERE m.evidence_id=?1 AND m.agent_id=?2 AND m.message_seq=?3 AND a.identity_incarnation=?4 AND a.availability='present' AND q.status='queued')",
+            let actual:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM messages m
+                    JOIN queue_entries q ON q.message_id=m.evidence_id AND q.agent_id=m.agent_id
+                    WHERE m.evidence_id=?1 AND m.agent_id=?2 AND m.message_seq=?3
+                      AND m.identity_incarnation=?4 AND m.input_evidence_revision>0 AND q.status='queued'
+                      AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
+                          WHERE p.agent_id=m.agent_id AND p.identity_incarnation=m.identity_incarnation
+                            AND p.family='message' AND p.record_id=m.evidence_id))",
                 params![message_id,record.intent.task.scope.agent_id,message_seq,record.intent.task.scope.identity_incarnation],|r|r.get(0))?;
             ensure!(
                 actual,

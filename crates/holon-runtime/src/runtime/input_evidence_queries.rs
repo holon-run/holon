@@ -12,8 +12,9 @@ pub(crate) struct InputQueryCoverage {
     pub required_keys: BTreeSet<InputEvidenceKey>,
     pub birth_after: Option<u64>,
     pub birth_cursor: u64,
-    // Sequence keys make completeness checkable in one ordered pass without
-    // allocating another set; body addresses remain independently qualified.
+    // A cold canonical scan covers survivors through this cursor. Sequence
+    // gaps in that cut can outlive pruned rows; subsequent ACKs cannot skip.
+    scanned_through: u64,
     pub born: BTreeMap<u64, InputEvidenceKey>,
 }
 
@@ -28,21 +29,44 @@ pub(crate) enum InputQueryError {
 }
 
 impl InputQueryCoverage {
+    pub(crate) fn from_canonical_scan(
+        selection: &InputQuerySelection,
+        cursor: u64,
+        born: BTreeMap<u64, InputEvidenceKey>,
+    ) -> Result<Self> {
+        let coverage = Self {
+            required_keys: selection.required_keys.clone(),
+            birth_after: selection.birth_after,
+            birth_cursor: cursor,
+            scanned_through: cursor,
+            born,
+        };
+        coverage.validate()?;
+        Ok(coverage)
+    }
+
     pub(crate) fn observation_keys(&self) -> impl Iterator<Item = &InputEvidenceKey> {
         self.required_keys.iter().chain(self.born.values())
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.scanned_through <= self.birth_cursor,
+            InputQueryError::Incomplete
+        );
         match self.birth_after {
             None => ensure!(self.born.is_empty(), InputQueryError::Incomplete),
             Some(after) => {
                 ensure!(after <= self.birth_cursor, InputQueryError::Incomplete);
-                ensure!(
-                    u64::try_from(self.born.len())? == self.birth_cursor - after,
-                    InputQueryError::Incomplete
-                );
-                let mut expected = after;
+                let mut expected = self.scanned_through.max(after);
                 for seq in self.born.keys() {
+                    ensure!(
+                        *seq > after && *seq <= self.birth_cursor,
+                        InputQueryError::Incomplete
+                    );
+                    if *seq <= self.scanned_through {
+                        continue;
+                    }
                     expected = expected
                         .checked_add(1)
                         .context(InputQueryError::Incomplete)?;
@@ -90,6 +114,7 @@ impl InputQueryCoverage {
             required_keys: selection.required_keys.clone(),
             birth_after: selection.birth_after,
             birth_cursor: self.birth_cursor,
+            scanned_through: self.scanned_through,
             born,
         })
     }

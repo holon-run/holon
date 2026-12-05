@@ -42,7 +42,7 @@ use tokio::time::{sleep, Duration};
 /// `crates/holon-storage/src/migrations.rs::MIGRATIONS`; the regeneration
 /// test in `crates/holon-runtime/src/host/tests/golden_db_fixture_tests.rs`
 /// fails if the fixtures disagree.
-const HEAD_SCHEMA_VERSION: i64 = 129;
+const HEAD_SCHEMA_VERSION: i64 = 130;
 
 struct SnapshotCase {
     file: &'static str,
@@ -517,6 +517,11 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 }
             })
             .await;
+            if !matches!(&settled, Ok(Ok(()))) {
+                if let Ok(connection) = open_readonly(&db_path) {
+                    dump_replay_diagnostics(&connection, agent_id, &message_id);
+                }
+            }
             assert!(
                 settled.is_ok(),
                 "{}: agent {agent_id} never finished its fresh stub dispatch round \

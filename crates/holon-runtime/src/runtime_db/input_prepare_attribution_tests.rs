@@ -114,12 +114,11 @@ fn owner_change_bootstrap_prepare_is_attributed() -> Result<()> {
 }
 
 #[test]
-fn legacy_first_delivery_backfill_is_attributed() -> Result<()> {
+fn upgraded_first_delivery_reads_canonical_ownership_without_backfill() -> Result<()> {
     let (_directory, db) = legacy(|tx| {
         append_message_tx(tx, &message("legacy-msg"))?;
         Ok(())
     })?;
-    let before = stage_count("db.input.prepare.op.qualification_reread");
     let prepared = db.transaction(|tx| {
         prepare_input_evidence_snapshot_tx(tx, &scope(), &exact_roots(&["legacy-msg"]))
     })?;
@@ -131,12 +130,8 @@ fn legacy_first_delivery_backfill_is_attributed() -> Result<()> {
     assert_eq!(run.source, "owner_change");
     assert_eq!(run.records, 1);
     assert_eq!(
-        run.qualification_backfills, 1,
-        "legacy first delivery backfills the missing qualification"
-    );
-    assert!(
-        stage_count("db.input.prepare.op.qualification_reread") >= before + 1,
-        "a qualification backfill is followed by a counted re-read"
+        run.qualification_backfills, 0,
+        "delivery must not backfill ownership already established by migration"
     );
     Ok(())
 }

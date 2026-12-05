@@ -371,8 +371,7 @@ impl Fixture {
             "execution_protocol_attempts",
             "execution_protocol_outcomes",
             "execution_protocol_command_results",
-            "input_evidence_current",
-            "input_evidence_execution_current_sources",
+            "input_evidence_prune_tombstones",
             "conversation_input_assignments",
             "conversation_source_revisions",
             "conversation_turn_revisions",
@@ -748,7 +747,8 @@ fn deleting_upgrade_startup_qualifies_original_attempt_interruption_and_source()
 }
 
 #[test]
-fn deleting_upgrade_startup_outcome_alias_failure_rolls_back_complete_recovery() -> Result<()> {
+fn deleting_upgrade_startup_outcome_qualification_failure_rolls_back_complete_recovery(
+) -> Result<()> {
     let fixture = Fixture::legacy_with_open_attempt()?;
     let before = fixture.recovery_rows()?;
     assert_eq!(before["execution_protocol_attempts"].len(), 1);
@@ -756,15 +756,16 @@ fn deleting_upgrade_startup_outcome_alias_failure_rolls_back_complete_recovery()
     assert!(before["audit_events"].is_empty());
     fixture.db.transaction(|tx| {
         tx.execute_batch(
-            "CREATE TRIGGER fail_deleting_startup_outcome_alias
-            BEFORE INSERT ON input_evidence_current WHEN NEW.family='outcome'
-            BEGIN SELECT RAISE(ABORT,'deleting startup outcome alias fault'); END;",
+            "CREATE TRIGGER fail_deleting_startup_outcome_qualification
+            BEFORE UPDATE OF input_evidence_revision ON execution_protocol_outcomes
+            WHEN OLD.input_evidence_revision IS NULL AND NEW.input_evidence_revision IS NOT NULL
+            BEGIN SELECT RAISE(ABORT,'deleting startup outcome qualification fault'); END;",
         )?;
         Ok(())
     })?;
     let error = fixture.recover_startup().unwrap_err();
     assert!(
-        format!("{error:#}").contains("deleting startup outcome alias fault"),
+        format!("{error:#}").contains("deleting startup outcome qualification fault"),
         "{error:#}"
     );
     assert_eq!(
@@ -773,7 +774,7 @@ fn deleting_upgrade_startup_outcome_alias_failure_rolls_back_complete_recovery()
         "failed qualification must roll back canonical recovery and its audit/sequence effects"
     );
     fixture.db.transaction(|tx| {
-        tx.execute_batch("DROP TRIGGER fail_deleting_startup_outcome_alias")?;
+        tx.execute_batch("DROP TRIGGER fail_deleting_startup_outcome_qualification")?;
         Ok(())
     })?;
     // The identical original Attempt remains eligible and can recover after rollback.

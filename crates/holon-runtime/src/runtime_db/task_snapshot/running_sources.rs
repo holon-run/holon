@@ -11,9 +11,13 @@ WHERE q.agent_id=?3 AND q.status IN ('queued','interrupted','dequeued','interjec
   AND f.inventory_id=?1 AND f.evidence_id=q.message_id
   AND t.inventory_id=f.inventory_id AND t.task_id=f.source_task_id
   AND f.running_created_at IS NOT NULL AND f.running_generation_digest IS NOT NULL
-  AND EXISTS(SELECT 1 FROM input_evidence_seed_membership e
-    WHERE e.seed_id=?2 AND e.family='message' AND e.record_id=f.evidence_id
-      AND e.fingerprint_json=f.fingerprint_json)";
+  AND EXISTS(SELECT 1 FROM messages m JOIN agent_episode_continuity b
+    ON b.agent_id=m.agent_id AND b.identity_incarnation=m.identity_incarnation
+    WHERE m.agent_id=q.agent_id AND m.evidence_id=f.evidence_id AND m.input_evidence_revision>0
+      AND m.identity_incarnation=?4 AND b.policy_version=1 AND b.seed_id=?2
+      AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
+        WHERE p.agent_id=m.agent_id AND p.identity_incarnation=m.identity_incarnation
+          AND p.family='message' AND p.record_id=m.evidence_id))";
 
 pub(super) fn observe_tx(
     tx: &Transaction<'_>,
@@ -40,9 +44,9 @@ pub(super) fn observe_tx(
         inventory.agent_id == scope.agent_id,
         "fixed Running source crossed original namespace"
     );
-    // Both memberships belong to the original seed. A raw late Message or Task
-    // cannot enter by sharing an ID with an unrelated accepted current record.
-    let (count,bytes):(usize,usize)=tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(f.evidence_id AS BLOB))+length(CAST(f.content_digest AS BLOB))+length(CAST(f.source_task_id AS BLOB))+length(CAST(f.running_created_at AS BLOB))+length(CAST(f.running_generation_digest AS BLOB))+length(CAST(t.content_digest AS BLOB))+256),0) {POOL}"),params![inventory.id,seed,scope.agent_id],|row|Ok((row.get(0)?,row.get(1)?)))?;
+    // The associations still belong to the original Task cohort. The live
+    // Message must also be canonically owned by the bound incarnation.
+    let (count,bytes):(usize,usize)=tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(f.evidence_id AS BLOB))+length(CAST(f.content_digest AS BLOB))+length(CAST(f.source_task_id AS BLOB))+length(CAST(f.running_created_at AS BLOB))+length(CAST(f.running_generation_digest AS BLOB))+length(CAST(t.content_digest AS BLOB))+256),0) {POOL}"),params![inventory.id,seed,scope.agent_id,scope.identity_incarnation],|row|Ok((row.get(0)?,row.get(1)?)))?;
     // Native strings/map slots are all bounded before SQLite returns a String.
     charge(
         bytes,
@@ -52,7 +56,12 @@ pub(super) fn observe_tx(
     )?;
     let mut result = TaskRunningSourceCoverage::default();
     let mut statement=tx.prepare(&format!("SELECT f.evidence_id,f.content_digest,f.source_task_id,f.running_created_at,f.running_generation_digest,t.content_digest {POOL} ORDER BY f.evidence_id"))?;
-    let mut rows = statement.query(params![inventory.id, seed, scope.agent_id])?;
+    let mut rows = statement.query(params![
+        inventory.id,
+        seed,
+        scope.agent_id,
+        scope.identity_incarnation
+    ])?;
     while let Some(row) = rows.next()? {
         let (source_id, source_digest, task_id, created, generation, task_digest): (
             String,

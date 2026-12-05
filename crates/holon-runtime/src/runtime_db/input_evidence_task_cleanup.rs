@@ -45,11 +45,10 @@ impl ExistingAdmissionInputProof {
             |row| row.get(0),
         )?;
         if !existing {
-            let known: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family='message' AND record_id=?1 UNION ALL SELECT 1 FROM input_evidence_eligibility WHERE family='message' AND record_id=?1)",
-                [&key.id], |row| row.get(0),
-            )?;
-            ensure!(!known, "Task cleanup cannot revive an old Message ID");
+            ensure!(
+                !canonical_input::known_on(tx, &key)?,
+                "Task cleanup cannot revive an old Message ID"
+            );
         }
         let witness = DerivedTaskMessage {
             intent_digest: message_intent_digest(message)?,
@@ -194,8 +193,10 @@ impl ExistingAdmissionInputProof {
             |r| r.get(0),
         )?;
         if !existing {
-            let known:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE family='message' AND record_id=?1 UNION ALL SELECT 1 FROM input_evidence_eligibility WHERE family='message' AND record_id=?1)",[&key.id],|r|r.get(0))?;
-            ensure!(!known, "Task cleanup cannot revive an old Message ID");
+            ensure!(
+                !canonical_input::known_on(tx, &key)?,
+                "Task cleanup cannot revive an old Message ID"
+            );
         }
         let _bytes = self
             .allowed
@@ -240,7 +241,7 @@ impl ExistingAdmissionInputProof {
         // A later prune revokes even a retained original proof. Qualification
         // never permits a deleted body to be re-created under its old ID.
         ensure!(
-            !alias_on(tx, &self.scope, &actual.key())?.is_some_and(|alias| !alias.present),
+            canonical_input::prune_revision_on(tx, &self.scope, &actual.key())?.is_none(),
             "Task cleanup cannot revive a pruned evidence ID"
         );
         ensure!(

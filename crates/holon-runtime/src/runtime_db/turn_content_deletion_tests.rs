@@ -414,7 +414,7 @@ fn delete_turn_removes_exclusive_content_and_is_idempotent() -> Result<()> {
 }
 
 #[test]
-fn delete_turn_rejects_active_shared_and_sealed() -> Result<()> {
+fn delete_turn_rejects_active_and_shared_content() -> Result<()> {
     let (_dir, db) = database()?;
     seed_agent_state(&db)?;
     seed_turn(&db, "turn-x", 1)?;
@@ -457,34 +457,6 @@ fn delete_turn_rejects_active_shared_and_sealed() -> Result<()> {
     assert_eq!(
         error,
         TurnContentDeletionError::Conflict(TurnContentDeletionConflict::SharedContent)
-    );
-
-    // Sealed reference: mandatory eligibility names the turn.
-    db.transaction(|tx| {
-        tx.execute(
-            "DELETE FROM conversation_source_revisions WHERE activity_seq = 999",
-            [],
-        )?;
-        tx.execute(
-            "INSERT INTO episode_continuity_seeds
-               (seed_id, agent_id, policy_version, boundary_id, source_kind,
-                roots_json, candidate_payloads_json, import_required, captured_at)
-             VALUES ('seed-1', 'agent-a', 1, 'boundary-1', 'upgrade_identity',
-                     '{}', '[]', 0, ?1)",
-            rusqlite::params![TIME],
-        )?;
-        tx.execute(
-            "INSERT INTO input_evidence_eligibility
-               (seed_id, capture_phase, family, record_id, fingerprint_json, mandatory)
-             VALUES ('seed-1', 'upgrade', 'turn', 'turn-x', '{}', 1)",
-            [],
-        )?;
-        Ok(())
-    })?;
-    let error = delete_turn_content(&db, "agent-a", "turn-x", None, Utc::now())?.unwrap_err();
-    assert_eq!(
-        error,
-        TurnContentDeletionError::Conflict(TurnContentDeletionConflict::SealedReference)
     );
 
     // Rejections deleted nothing.

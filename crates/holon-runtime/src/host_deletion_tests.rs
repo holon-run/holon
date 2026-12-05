@@ -68,6 +68,7 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
         .create_work_item("existing work".into(), None, None, Vec::new())
         .await?;
     let agent_id = &work.agent_id;
+    let incarnation = host.active_agent_identity(agent_id)?.incarnation;
     let storage = host.agent_storage(agent_id)?;
     let now = Utc::now();
     let legacy = [
@@ -154,7 +155,7 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
         crate::runtime_db::work_snapshot::restore_legacy_work_alias_for_test(
             &db, agent_id, &work.id,
         )?;
-        crate::runtime_db::migrations::rewind_post_v126_schema_for_test(&db)?;
+        crate::runtime_db::migrations::rewind_to_v125_schema_for_test(&db)?;
         crate::runtime_db::migrations::rewind_canonical_work_schema_for_test(&db)?;
         db.execute(
             "DELETE FROM schema_migrations WHERE version >= ?1",
@@ -178,15 +179,73 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
                 1,
             );
         }
+        // v120's writers froze InputEvidence separately from the canonical
+        // rows. Use this fixture's persisted bodies and Message assignments,
+        // not post-v130 ownership. Freeze Turns with the fence still present
+        // so v121 retirement and v123 fingerprint repair both run on them.
+        let mut read = db.prepare(
+            "WITH legacy(family, id, payload, hash, seq, turn_index, created_at,
+                         owner_kind, owner_id, revision_marker, related_turn_id) AS (
+                SELECT 'message', m.evidence_id, m.payload_json, m.content_hash,
+                       m.message_seq, NULL, m.created_at, NULL, NULL, 'canonical_body',
+                       a.turn_id
+                FROM messages m LEFT JOIN conversation_input_assignments a
+                  ON a.agent_id=m.agent_id AND a.message_id=m.evidence_id
+                WHERE m.agent_id=?1
+                UNION ALL
+                SELECT 'turn', turn_id, payload_json, NULL, NULL, turn_index,
+                       created_at, owner_kind, owner_id, 'canonical_body', NULL
+                FROM turn_records WHERE agent_id=?1
+                UNION ALL
+                SELECT 'tool_execution', evidence_id, payload_json, content_hash,
+                       NULL, NULL, created_at, NULL, NULL, 'canonical_body', NULL
+                FROM tool_executions WHERE agent_id=?1 AND evidence_id=?3
+                UNION ALL
+                SELECT 'work_execution', work_item_id, payload_json, NULL,
+                       NULL, NULL, '', NULL, NULL,
+                       source_revision||':'||generation||':'||lifecycle_state, NULL
+                FROM execution_protocol_work_items WHERE agent_id=?1 AND work_item_id=?2
+             )
+             SELECT family, id, payload, json_object(
+                'content_hash', hash, 'sequence', seq, 'turn_index', turn_index,
+                'created_at', created_at, 'owner_kind', owner_kind, 'owner_id', owner_id,
+                'revision_marker', revision_marker, 'related_turn_id', related_turn_id,
+                'payload_bytes', length(CAST(payload AS BLOB))
+             ) FROM legacy",
+        )?;
+        let mut rows = read.query(params![agent_id, work.id, receipt.id])?;
+        while let Some(row) = rows.next()? {
+            let payload = row.get_ref(2)?.as_str()?;
+            let hash = holon_storage::evidence::content_hash(payload);
+            assert_eq!(
+                db.execute(
+                    "INSERT INTO input_evidence_current
+                     (agent_id, identity_incarnation, family, record_id, revision,
+                      content_digest, fingerprint_json, availability, qualification)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 'present', 'committed_writer')",
+                    params![
+                        agent_id,
+                        incarnation,
+                        row.get_ref(0)?.as_str()?,
+                        row.get_ref(1)?.as_str()?,
+                        hash.strip_prefix("sha256:").unwrap(),
+                        row.get_ref(3)?.as_str()?,
+                    ],
+                )?,
+                1
+            );
+        }
+        drop(rows);
+        drop(read);
         db.commit()?;
     }
 
     for startup in 0..2 {
-        let host = RuntimeHost::new_with_provider(
-            config.clone(),
-            Arc::new(StubProvider::new("done")),
-        )?;
-        host.recover_orphaned_queue_claims_at_startup().await?;
+        let host =
+            RuntimeHost::new_with_provider(config.clone(), Arc::new(StubProvider::new("done")))?;
+        host.recover_orphaned_queue_claims_at_startup()
+            .await
+            .with_context(|| format!("orphan claim recovery on cold start {startup}"))?;
         assert!(!command_marker.exists());
         assert!(!verify_marker.exists());
         let db = host.runtime_db();
@@ -234,8 +293,14 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
         assert_eq!(preserved.input, receipt.input);
         assert_eq!(preserved.output, receipt.output);
         assert_eq!(preserved.status, receipt.status);
-        let runtime = host.default_runtime().await?;
-        let (_, picked) = runtime.pick_work_item(work.id.clone()).await?;
+        let runtime = host
+            .default_runtime()
+            .await
+            .with_context(|| format!("default runtime on cold start {startup}"))?;
+        let (_, picked) = runtime
+            .pick_work_item(work.id.clone())
+            .await
+            .with_context(|| format!("pick existing WorkItem after cold start {startup}"))?;
         assert_eq!(picked.id, work.id);
         let continued = runtime
             .update_work_item_fields(
@@ -246,8 +311,12 @@ async fn startup_retires_legacy_destructive_operations_without_executing_them() 
                 None,
                 None,
             )
-            .await?;
-        assert_eq!(continued.objective, format!("authorized follow-up after startup {startup}"));
+            .await
+            .with_context(|| format!("edit existing WorkItem after cold start {startup}"))?;
+        assert_eq!(
+            continued.objective,
+            format!("authorized follow-up after startup {startup}")
+        );
         host.shutdown().await?;
     }
     Ok(())
@@ -1191,10 +1260,7 @@ async fn daemon_coordinator_notified_before_residue_cursor_commit() {
         )
         .unwrap();
 
-    let error = host
-        .scan_legacy_deletion_residue_batch()
-        .await
-        .unwrap_err();
+    let error = host.scan_legacy_deletion_residue_batch().await.unwrap_err();
     assert!(
         format!("{error:#}").contains("injected legacy residue cursor failure"),
         "{error:#}"
@@ -1406,7 +1472,9 @@ async fn operator_delete_status_reads_private_agent_job_after_supervision_ends()
         .expect("operator read must stay reachable after the agent lost its delete surface");
     assert_eq!(visible_identity.agent_id, identity.agent_id);
     assert_eq!(
-        visible_job.expect("stranded job must be readable").deletion_id,
+        visible_job
+            .expect("stranded job must be readable")
+            .deletion_id,
         job.deletion_id
     );
     assert!(matches!(

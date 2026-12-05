@@ -634,7 +634,10 @@ pub(super) fn update_result_heads(
     observe_metadata(brief_ids.len(), brief_ids.iter().map(String::len).sum())?;
     for id in brief_ids {
         let key = InputEvidenceKey::new(InputEvidenceFamily::Brief, id);
-        let present:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND family='brief' AND record_id=?3 AND availability='present')",params![scope.agent_id,scope.identity_incarnation,id],|row|row.get(0))?;
+        let present =
+            super::super::input_evidence_snapshot::existing_cleanup_input_evidence_member_tx(
+                tx, scope, &key,
+            )?;
         ensure!(
             present,
             "actual Result Brief was not qualified by its original D3 writer"
@@ -669,7 +672,19 @@ pub(super) fn update_result_heads(
     }
     for work in touched {
         // Qualification is explicit. Existing raw same-name rows never win.
-        let head:Option<String>=tx.query_row("SELECT b.evidence_id FROM briefs b WHERE b.agent_id=?1 AND b.work_item_id=?3 AND b.kind='result' AND length(json_extract(b.payload_json,'$.text'))>0 AND (EXISTS(SELECT 1 FROM input_evidence_current a WHERE a.family='brief' AND a.record_id=b.evidence_id AND a.agent_id=?1 AND a.identity_incarnation=?2 AND a.availability='present') OR (NOT EXISTS(SELECT 1 FROM input_evidence_current a WHERE a.family='brief' AND a.record_id=b.evidence_id AND a.agent_id=?1 AND a.identity_incarnation=?2) AND EXISTS(SELECT 1 FROM agent_episode_continuity c JOIN input_evidence_eligibility e USING(seed_id) WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND e.family='brief' AND e.record_id=b.evidence_id))) ORDER BY b.created_at DESC,b.evidence_id DESC LIMIT 1",params![scope.agent_id,scope.identity_incarnation,work],|row|row.get(0)).optional()?;
+        let head: Option<String> = tx
+            .query_row(
+                "SELECT b.evidence_id FROM briefs b
+             WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.work_item_id=?3
+               AND b.kind='result' AND length(json_extract(b.payload_json,'$.text'))>0
+               AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones t
+                 WHERE t.agent_id=b.agent_id AND t.identity_incarnation=b.identity_incarnation
+                   AND t.family='brief' AND t.record_id=b.evidence_id)
+             ORDER BY b.created_at DESC,b.evidence_id DESC LIMIT 1",
+                params![scope.agent_id, scope.identity_incarnation, work],
+                |row| row.get(0),
+            )
+            .optional()?;
         let head = head.context("actual qualified Result has no current head")?;
         let result = super::completion::completion_head_refs_tx(tx, scope, &head)?;
         loader::persist_result_head(

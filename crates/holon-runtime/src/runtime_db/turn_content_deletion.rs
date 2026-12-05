@@ -47,8 +47,7 @@ fn source_kind_tables() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// `input_evidence_current.family` values whose `record_id` names turn-owned
-/// evidence. Matching rows flip to `availability = 'pruned'`.
+/// Canonical InputEvidence families physically removed with turn content.
 const INPUT_EVIDENCE_FAMILIES: [(&str, &str); 4] = [
     ("message", "messages"),
     ("tool_execution", "tool_executions"),
@@ -85,7 +84,7 @@ pub enum TurnContentDeletionConflict {
     RevisionConflict,
     /// Turn content is shared with another turn or a replay chain.
     SharedContent,
-    /// Sealed input-evidence eligibility still requires this content.
+    /// Retained for compatibility with callers of the legacy eligibility check.
     SealedReference,
 }
 
@@ -247,12 +246,12 @@ pub fn delete_turn_content(
             .filter(|path| !shared_paths.contains(path))
             .collect();
 
+        mark_input_evidence_pruned(tx, agent_id, &target)?;
         let removed_evidence =
             remove_exclusive_evidence(tx, agent_id, &target, &evidence, &tool_payloads, now)?;
         scrub_retained_payloads(tx, agent_id, &target)?;
         let invalidated_episodes = invalidate_episodes(tx, agent_id, &target, now)?;
         update_agent_working_memory(tx, agent_id, &target)?;
-        mark_input_evidence_pruned(tx, agent_id, &target, &evidence)?;
         enqueue_artifact_deletions(tx, agent_id, &artifact_paths, now)?;
 
         let deleted_at = holon_storage::codec::timestamp(now);
@@ -468,36 +467,8 @@ fn audit_deletion_conflicts(
         return Ok(Some(TurnContentDeletionConflict::SharedContent));
     }
 
-    // Sealed input-evidence eligibility with mandatory membership.
-    for (family, table) in INPUT_EVIDENCE_FAMILIES {
-        let ids = evidence.ids_for(table);
-        if ids.is_empty() {
-            continue;
-        }
-        let mut bindings = vec![family.to_owned()];
-        bindings.extend(ids);
-        let sql = format!(
-            "SELECT 1 FROM input_evidence_eligibility
-              WHERE mandatory = 1 AND family = ? AND record_id IN ({})",
-            placeholders(bindings.len() - 1)
-        );
-        let sealed = {
-            let mut statement = tx.prepare(&sql)?;
-            statement.exists(rusqlite::params_from_iter(bindings.iter()))?
-        };
-        if sealed {
-            return Ok(Some(TurnContentDeletionConflict::SealedReference));
-        }
-    }
-    // The turn itself may be sealed evidence.
-    if exists(
-        tx,
-        "SELECT 1 FROM input_evidence_eligibility
-          WHERE mandatory = 1 AND family = 'turn' AND record_id = ?1",
-        &[&target.turn_id],
-    )? {
-        return Ok(Some(TurnContentDeletionConflict::SealedReference));
-    }
+    // Historical eligibility is not a live reference. The canonical checks
+    // above protect actual consumers; the deletion transaction records prunes.
     Ok(None)
 }
 
@@ -918,27 +889,31 @@ fn mark_input_evidence_pruned(
     tx: &Transaction<'_>,
     agent_id: &str,
     target: &TargetTurn,
-    evidence: &TurnEvidence,
 ) -> Result<()> {
     for (family, table) in INPUT_EVIDENCE_FAMILIES {
-        let ids = evidence.ids_for(table);
-        if ids.is_empty() {
-            continue;
-        }
-        let mut bindings = vec![agent_id.to_owned(), family.to_owned()];
-        bindings.extend(ids);
         let sql = format!(
-            "UPDATE input_evidence_current
-                SET availability = 'pruned', content_digest = NULL
-              WHERE agent_id = ? AND family = ? AND record_id IN ({})",
-            placeholders(bindings.len() - 2)
+            "INSERT INTO input_evidence_prune_tombstones
+                (agent_id,identity_incarnation,family,record_id,prune_revision)
+             SELECT agent_id,identity_incarnation,?3,evidence_id,input_evidence_revision+1
+             FROM {table}
+             WHERE agent_id=?1 AND turn_id=?2 AND identity_incarnation IS NOT NULL
+             ON CONFLICT DO NOTHING"
         );
-        tx.execute(&sql, rusqlite::params_from_iter(bindings.iter()))?;
+        tx.execute(&sql, params![agent_id, target.turn_id, family])?;
     }
     tx.execute(
-        "UPDATE input_evidence_current
-            SET availability = 'pruned', content_digest = NULL
-          WHERE agent_id = ?1 AND family = 'turn' AND record_id = ?2",
+        "INSERT INTO input_evidence_prune_tombstones
+            (agent_id,identity_incarnation,family,record_id,prune_revision)
+         SELECT agent_id,identity_incarnation,'turn',turn_id,input_evidence_revision+1
+         FROM turn_records
+         WHERE agent_id=?1 AND turn_id=?2 AND identity_incarnation IS NOT NULL
+         ON CONFLICT DO NOTHING",
+        params![agent_id, target.turn_id],
+    )?;
+    // The erased Turn remains a conversation address, not readable InputEvidence.
+    tx.execute(
+        "UPDATE turn_records SET identity_incarnation=NULL,input_evidence_revision=NULL,
+            input_evidence_birth_seq=NULL WHERE agent_id=?1 AND turn_id=?2",
         params![agent_id, target.turn_id],
     )?;
     Ok(())

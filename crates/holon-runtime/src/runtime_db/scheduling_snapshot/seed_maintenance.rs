@@ -23,8 +23,6 @@ fn validate_unbound(
 ) -> Result<()> {
     let (n,bytes):(usize,usize)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(seed_id AS BLOB))+length(CAST(boundary_id AS BLOB))+length(CAST(source_kind AS BLOB))+length(CAST(agent_id AS BLOB))),0) FROM episode_continuity_seeds WHERE agent_id=?1",[&scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     material.charge(bytes, n)?;
-    let (n,bytes):(usize,usize)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(capture_phase AS BLOB))+length(CAST(metadata_digest AS BLOB))+64),0) FROM input_evidence_captures WHERE seed_id=?1",[&scope.seed_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    material.charge(bytes, n)?;
     let boundary:usize=tx.query_row("SELECT COALESCE(SUM(length(CAST(value AS BLOB))),0) FROM runtime_metadata WHERE key='episode_continuity/v1/upgrade_boundary'",[],|r|r.get(0))?;
     material.charge(boundary, 1)?;
     ensure!(

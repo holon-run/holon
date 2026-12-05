@@ -479,7 +479,7 @@ async fn final_tool_loan_is_exact_bounded_and_retained_until_product_release() -
 }
 
 #[tokio::test]
-async fn final_tool_loan_refuses_foreign_ledger_changed_body_and_missing_alias() -> Result<()> {
+async fn final_tool_loan_refuses_foreign_ledger_changed_body_and_pruned_record() -> Result<()> {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();
     let (_, session) = runtime.begin_task_birth_session().await?;
@@ -506,17 +506,23 @@ async fn final_tool_loan_refuses_foreign_ledger_changed_body_and_missing_alias()
         runtime.inner.input_evidence_budget.report()?.observed_bytes,
         before
     );
+    let incarnation = i64::try_from(read.tasks.scope.identity_incarnation)
+        .context("RunOnce Tool scope incarnation overflows i64")?;
+    // The retired current alias no longer gates this loan; a prune tombstone
+    // is the scoped removal record that must refuse the accepted body.
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
-            "DELETE FROM input_evidence_current WHERE record_id=?1 AND family='tool_execution'",
-            [&original.id],
+            "INSERT INTO input_evidence_prune_tombstones
+               (agent_id,identity_incarnation,family,record_id,prune_revision)
+             VALUES (?1,?2,'tool_execution',?3,1)",
+            rusqlite::params![&read.tasks.scope.agent_id, incarnation, &original.id],
         )?;
         Ok(())
     })?;
     let error = runtime
         .run_once_tools(&read)
         .err()
-        .context("missing Tool alias accepted")?;
+        .context("pruned Tool record accepted")?;
     assert!(error.to_string().contains("unavailable"), "{error:#}");
     assert_eq!(
         runtime.inner.input_evidence_budget.report()?.observed_bytes,

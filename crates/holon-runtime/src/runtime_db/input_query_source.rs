@@ -1,4 +1,4 @@
-//! Count the complete original birth interval; qualify bodies separately.
+//! Scan canonical survivors in the original birth interval; qualify bodies separately.
 use super::*;
 use crate::runtime::resident_input_evidence::{
     InputQueryCoverage, InputQueryError, InputQuerySelection,
@@ -8,6 +8,45 @@ pub(super) struct PreparedInputQuery {
     pub coverage: InputQueryCoverage,
     pub guards: Vec<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
 }
+
+// Query in the original sequence order across the eight owned record families.
+// The predicate is applied per table so each arm uses its scoped birth index.
+macro_rules! birth_rows {
+    ($table:literal, $id:literal, $family:literal) => {
+        concat!(
+            "SELECT input_evidence_birth_seq AS birth_seq, '",
+            $family,
+            "' AS family, ",
+            $id,
+            " AS record_id FROM ",
+            $table,
+            " WHERE agent_id=?1 AND identity_incarnation=?2",
+            " AND input_evidence_birth_seq>?3 AND input_evidence_birth_seq<=?4"
+        )
+    };
+}
+
+const BIRTH_ROWS: &str = concat!(
+    birth_rows!("messages", "evidence_id", "message"),
+    " UNION ALL ",
+    birth_rows!("turn_records", "turn_id", "turn"),
+    " UNION ALL ",
+    birth_rows!("tool_executions", "evidence_id", "tool_execution"),
+    " UNION ALL ",
+    birth_rows!("briefs", "evidence_id", "brief"),
+    " UNION ALL ",
+    birth_rows!("transcript_entries", "evidence_id", "transcript"),
+    " UNION ALL ",
+    birth_rows!("execution_protocol_attempts", "attempt_id", "attempt"),
+    " UNION ALL ",
+    birth_rows!("execution_protocol_outcomes", "outcome_id", "outcome"),
+    " UNION ALL ",
+    birth_rows!(
+        "execution_protocol_work_items",
+        "work_item_id",
+        "work_execution"
+    ),
+);
 
 pub(super) fn prepare_tx(
     tx: &Transaction<'_>,
@@ -21,28 +60,17 @@ pub(super) fn prepare_tx(
         InputQueryError::NeedsPreparation
     );
     let mut material = read_material::InputReadMaterial::new(scope, ledger, limits, None)?;
-    let cursor: Option<u64> = tx.query_row(
-        "SELECT high_water FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
-    ).optional()?;
-    let highest: u64 = tx.query_row(
-        "SELECT COALESCE(MAX(birth_seq),0) FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation], |row| row.get(0),
-    )?;
-    let cursor = cursor.unwrap_or(highest);
-    ensure!(highest == cursor, InputQueryError::Incomplete);
+    let cursor = native_birth::cursor_tx(tx, scope)?.unwrap_or(0);
     let (rows, raw): (usize, usize) = if let Some(after) = selection.birth_after {
         ensure!(after <= cursor, InputQueryError::FrontierNotPrepared);
-        let counts = tx.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(length(CAST(family AS BLOB))+length(CAST(record_id AS BLOB))),0) FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND birth_seq>?3 AND birth_seq<=?4",
+        tx.query_row(
+            &format!(
+                "SELECT COUNT(*),COALESCE(SUM(length(CAST(family AS BLOB))+
+                 length(CAST(record_id AS BLOB))),0) FROM ({BIRTH_ROWS})"
+            ),
             params![scope.agent_id, scope.identity_incarnation, after, cursor],
             |row| Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?)),
-        )?;
-        ensure!(
-            u64::try_from(counts.0)? == cursor - after,
-            InputQueryError::Incomplete
-        );
-        counts
+        )?
     } else {
         (0, 0)
     };
@@ -68,9 +96,7 @@ pub(super) fn prepare_tx(
     material.observe_native_footprint(bytes, nodes)?;
     let mut born = BTreeMap::new();
     if let Some(after) = selection.birth_after {
-        let mut statement = tx.prepare(
-            "SELECT birth_seq,family,record_id FROM input_query_birth_members WHERE agent_id=?1 AND identity_incarnation=?2 AND birth_seq>?3 AND birth_seq<=?4 ORDER BY birth_seq",
-        )?;
+        let mut statement = tx.prepare(&format!("{BIRTH_ROWS} ORDER BY birth_seq"))?;
         let mut selected = statement.query(params![
             scope.agent_id,
             scope.identity_incarnation,
@@ -89,12 +115,10 @@ pub(super) fn prepare_tx(
             );
         }
     }
-    let coverage = InputQueryCoverage {
-        required_keys: selection.required_keys.clone(),
-        birth_after: selection.birth_after,
-        birth_cursor: cursor,
-        born,
-    };
+    // Both passes share the same SQLite snapshot; the count is of surviving
+    // canonical members, not every number ever allocated in this scope.
+    ensure!(born.len() == rows, InputQueryError::Incomplete);
+    let coverage = InputQueryCoverage::from_canonical_scan(selection, cursor, born)?;
     coverage.validate_selection(selection)?;
     let (_, _, guards) = material.retain();
     Ok(PreparedInputQuery { coverage, guards })
