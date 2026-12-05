@@ -1,8 +1,13 @@
 use super::super::*;
 use super::support::*;
 
+use crate::ingress::WakeHint;
 use crate::tool::ApplyPatchSurface;
 use crate::types::{ToolExecutionStatus, WaitConditionKind};
+use holon_inbox::{
+    BatchProgress, BindingScope, InboxConfig, InboxStore, IncomingEvent, McpSubscriptionOptions,
+    NotifyPolicy, ReadQuery, WakeClass,
+};
 
 #[tokio::test]
 async fn canonical_turn_start_uses_retained_history_high_water() {
@@ -2441,6 +2446,297 @@ async fn wait_for_only_tool_round_completes_without_extra_provider_turn() {
             .and_then(|terminal| terminal.no_brief_reason.as_ref()),
         Some(&TurnNoBriefReason::ToolOnlyWait)
     );
+}
+
+struct InboxHintDuringWaitProvider {
+    final_report: bool,
+    hint_round: usize,
+    calls: std::sync::atomic::AtomicUsize,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    woke: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl AgentProvider for InboxHintDuringWaitProvider {
+    async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
+        let round = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if round == self.hint_round {
+            if round == 1 {
+                assert!(request.tools.iter().all(|tool| tool.name != "WaitFor"));
+            }
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        let wake_round = 1 + usize::from(self.final_report);
+        let blocks = if round == 0 {
+            vec![ModelBlock::ToolUse {
+                id: "wait-for-subscription".into(),
+                name: "WaitFor".into(),
+                input: serde_json::json!({
+                    "wake": "external",
+                    "resource": "github:holon-run/holon#4913",
+                    "reason": "waiting for subscription test",
+                    "delivery": if self.final_report { "final" } else { "silent" },
+                }),
+                kind: crate::provider::ModelToolCallKind::Function,
+                provider_data: None,
+            }]
+        } else if round < wake_round {
+            vec![ModelBlock::Text {
+                text: "The external wait is ready.".into(),
+            }]
+        } else {
+            assert_eq!(round, wake_round, "unexpected model reentry");
+            self.woke.notify_one();
+            vec![ModelBlock::Text {
+                text: "The inbox wake reached the next turn.".into(),
+            }]
+        };
+        Ok(ProviderTurnResponse {
+            normalized_token_usage: None,
+            material: Default::default(),
+            blocks,
+            stop_reason: None,
+            input_tokens: 10,
+            output_tokens: 10,
+            cache_usage: None,
+            provider_message_id: None,
+            provider_request_id: None,
+            request_diagnostics: None,
+        })
+    }
+}
+
+async fn inbox_hint_during_wait(final_report: bool, hint_round: usize) {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let provider = Arc::new(InboxHintDuringWaitProvider {
+        final_report,
+        hint_round,
+        calls: Default::default(),
+        reached: Default::default(),
+        release: Default::default(),
+        woke: Default::default(),
+    });
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        provider.clone(),
+        "default".into(),
+        ContextConfig {
+            prompt_budget_estimated_tokens: 65536,
+            compaction_trigger_estimated_tokens: 65536,
+            turn_projection_budget_ratio: 1.0,
+            ..context_config()
+        },
+    )
+    .unwrap();
+    isolate_test_user_home(&runtime);
+    let work_item = runtime
+        .create_work_item("owned subscription wait".into(), None, None, Vec::new())
+        .await
+        .unwrap();
+    let mut message = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: Some("control".into()),
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "wait".into(),
+        },
+    )
+    .with_admission(
+        MessageDeliverySurface::HttpControlPrompt,
+        AdmissionContext::ControlAuthenticated,
+    );
+    message.work_item_id = Some(work_item.id.clone());
+    runtime.enqueue(message).await.unwrap();
+    let mut task = tokio::spawn(runtime.clone().run());
+    let deadline = std::time::Duration::from_secs(10);
+    tokio::time::timeout(deadline, provider.reached.notified())
+        .await
+        .expect("provider did not reach the race window");
+
+    let active_waits = || {
+        runtime
+            .storage()
+            .active_wait_conditions_for_agent("default")
+            .unwrap()
+    };
+    assert!(active_waits().is_empty(), "wait must not be published yet");
+    let first_turn = runtime
+        .agent_state()
+        .await
+        .unwrap()
+        .current_turn_id
+        .unwrap();
+    if hint_round == 1 {
+        assert!(runtime
+            .storage()
+            .read_tool_executions_for_turn(&first_turn)
+            .unwrap()
+            .iter()
+            .any(
+                |tool| tool.tool_name == "WaitFor" && tool.status == ToolExecutionStatus::Deferred
+            ));
+    }
+    let mut inbox = InboxStore::open(dir.path().join("inbox.db"), InboxConfig::default()).unwrap();
+    let now = Utc::now();
+    let subscription = inbox
+        .ensure_mcp_subscription_binding(
+            "default",
+            "fixture",
+            McpSubscriptionOptions {
+                notify_policy: NotifyPolicy::Coalesced,
+                quiet_window_ms: 0,
+                max_hold_ms: 0,
+                config: serde_json::json!({}),
+            },
+            now,
+        )
+        .unwrap();
+    inbox
+        .activate_and_ingest_batch(
+            BindingScope {
+                owner_agent_id: "default",
+                binding_id: "fixture",
+                generation: subscription.binding.generation,
+            },
+            &[IncomingEvent {
+                external_event_id: Some("subscription-fixture-1"),
+                source: "mcp:fixture",
+                event_name: "fixture.changed",
+                subject: None,
+                group_key: None,
+                wake_class: WakeClass::Immediate,
+                summary: "synthetic subscription event",
+                provenance: &serde_json::json!({}),
+                occurred_at: now,
+                payload: None,
+            }],
+            BatchProgress::default(),
+            now,
+        )
+        .unwrap();
+    let [due]: [holon_inbox::DueWake; 1] =
+        inbox.list_due_agent_wakes(now).unwrap().try_into().unwrap();
+    let hint = WakeHint {
+        agent_id: due.owner_agent_id.clone(),
+        reason: "synthetic subscription event".into(),
+        description: None,
+        source: Some("inbox_wake_bridge".into()),
+        scope: None,
+        external_trigger_id: None,
+        resource: None,
+        body: Some(MessageBody::Text {
+            text: "The event inbox has one unacknowledged entry.".into(),
+        }),
+        content_type: Some("text/plain".into()),
+        correlation_id: None,
+        causation_id: None,
+    };
+    assert_eq!(
+        runtime.submit_wake_hint(hint).await.unwrap(),
+        WakeDisposition::Coalesced
+    );
+    inbox
+        .mark_wake_discharged("default", due.through_position, now)
+        .unwrap();
+    assert!(inbox.list_due_agent_wakes(now).unwrap().is_empty());
+    assert!(active_waits().is_empty());
+    assert!(runtime
+        .agent_state()
+        .await
+        .unwrap()
+        .pending_wake_hint
+        .is_some());
+    provider.release.notify_one();
+    tokio::select! {
+        wake = tokio::time::timeout(deadline, provider.woke.notified()) => {
+            wake.expect("the retained hint did not wake the next turn");
+        }
+        result = &mut task => panic!("runtime exited before the wake turn: {result:?}"),
+    }
+
+    let waits = active_waits();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(
+        waits[0].work_item_id.as_deref(),
+        Some(work_item.id.as_str())
+    );
+    assert_eq!(waits[0].waiting_for, "waiting for subscription test");
+    let turn = runtime
+        .storage()
+        .read_turn_by_id(&first_turn)
+        .unwrap()
+        .unwrap();
+    assert!(turn.waiting_condition_ids.contains(&waits[0].id));
+    assert_eq!(turn.produced_brief_ids.len(), usize::from(final_report));
+    if let Some(brief_id) = turn.produced_brief_ids.first() {
+        let brief = runtime
+            .storage()
+            .read_brief_by_id(brief_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(brief.kind, BriefKind::Result);
+        assert_eq!(brief.text, "The external wait is ready.");
+    }
+    assert!(runtime
+        .agent_state()
+        .await
+        .unwrap()
+        .pending_wake_hint
+        .is_none());
+    assert_eq!(
+        runtime
+            .all_messages()
+            .unwrap()
+            .iter()
+            .filter(|message| message.kind == MessageKind::SystemTick
+                && message.metadata.as_ref().is_some_and(|metadata| {
+                    metadata["wake_hint"]["source"] == "inbox_wake_bridge"
+                }))
+            .count(),
+        1
+    );
+    let unread = inbox
+        .read_entries("default", ReadQuery::default(), now)
+        .unwrap();
+    assert_eq!(unread.entries.len(), 1);
+    assert!(unread.entries[0].latest.acked_at.is_none());
+    assert_eq!(
+        inbox
+            .ack_through("default", due.through_position, now)
+            .unwrap(),
+        1
+    );
+    let events = runtime.all_events().unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == "scheduler_stale_run_projection_recovered"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn inbox_hint_before_silent_wait_reaches_next_turn() {
+    inbox_hint_during_wait(false, 0).await;
+}
+
+#[tokio::test]
+async fn inbox_hint_before_final_wait_reaches_next_turn() {
+    inbox_hint_during_wait(true, 0).await;
+}
+
+#[tokio::test]
+async fn inbox_hint_during_final_wait_report_reaches_next_turn() {
+    inbox_hint_during_wait(true, 1).await;
 }
 
 async fn run_wait_for_final_report_test(

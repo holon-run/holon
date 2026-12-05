@@ -6407,7 +6407,10 @@ impl RuntimeHandle {
                 } else if let Some(prepared) = prepared_completion {
                     rebase_prepared_completion_agent_state(prepared, guard.committed_state())?
                 } else if let Some(prepared) = prepared_wait.as_deref() {
-                    if let Some(mutation) = prepared.command.agent_state.as_ref() {
+                    // A prepared wait owns a delta, not the live wake slot.
+                    // In particular, final delivery can receive an inbox hint
+                    // after preparation while the provider writes its report.
+                    let mut state = if let Some(mutation) = prepared.command.agent_state.as_ref() {
                         rebase_committed_agent_state(
                             mutation.expected.as_deref().ok_or_else(|| {
                                 anyhow!("prepared wait is missing its agent state baseline")
@@ -6418,7 +6421,9 @@ impl RuntimeHandle {
                         .0
                     } else {
                         guard.state.clone()
-                    }
+                    };
+                    state.pending_wake_hint = guard.state.pending_wake_hint.clone();
+                    state
                 } else {
                     let mut state = guard.state.clone();
                     if let Some(update) = agent_update.as_ref() {
@@ -6474,7 +6479,13 @@ impl RuntimeHandle {
                                     && binding.source_message_id == record.message_id
                             })
                     {
-                        state.current_run_id = None;
+                        if prepared_wait.is_some() {
+                            // Settle the wait and its run together so the
+                            // normal Idle tick can consume the retained hint.
+                            scheduler::apply_idle_projection(&mut state, &self.inner.storage)?;
+                        } else {
+                            state.current_run_id = None;
+                        }
                     }
                     state.current_turn_id = Some(transition.terminal.turn_id.clone());
                     state.last_turn_terminal = Some(transition.terminal.clone());

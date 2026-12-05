@@ -350,6 +350,12 @@ fn append_candidate_group<'a>(
         if let Some(blocked_by) = record.blocked_by.as_deref() {
             summary.push_str(&format!(" :: blocked_by={blocked_by}"));
         }
+        for wait in item.active_wait_conditions.iter().take(4) {
+            summary.push_str(&format!(
+                " :: waiting_for={}",
+                bounded_inline(&wait.waiting_for, 180)
+            ));
+        }
         lines.push(summary);
         if let Some(report) = completion_report {
             if let Some(brief_id) = report.brief_id {

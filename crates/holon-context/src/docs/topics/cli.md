@@ -46,6 +46,19 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
   override automatic negotiation. Inspect and stop bindings with
   `holon inbox sub list`, `holon inbox sub status <binding_id>`, and
   `holon inbox sub remove <binding_id>`.
+- For ongoing intake, use a standing subscription with `--policy coalesced`
+  and set `--quiet-window-ms` to debounce bursts. Wake-eligible events
+  activate the agent automatically; no `WaitFor` is needed.
+- For an in-progress WorkItem, narrow the subscription at the source (for
+  example, `--arg repo=... --arg pr=123` and `--retire-on-terminal true` if
+  the source reports completion). Call `WaitFor` with `wake="external"` and a
+  concrete `reason` to yield the WorkItem, not to subscribe or match an entry.
+  An eligible wake arriving during the turn is held for the next turn, without
+  interrupting a final report. On wake, use the waiting WorkItems' reasons and
+  `holon inbox read` to find the relevant item; the Inbox wake does not resume
+  it automatically. If its blocker is resolved, use `PickWorkItem` with
+  `clear_blocker=true` and a reason. Acknowledge only processed entries with
+  `holon inbox ack`; a plain read does not acknowledge them.
 
 ### Local operator setup
 

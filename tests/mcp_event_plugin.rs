@@ -1,4 +1,6 @@
 mod support;
+#[path = "mcp_event_plugin/waiting_work_items.rs"]
+mod waiting_work_items;
 
 use anyhow::Result;
 use axum::{
