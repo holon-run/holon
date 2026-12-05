@@ -2143,6 +2143,9 @@ pub async fn abort_current_run(
         })
         .await
         .map_err(abort_error_response)?;
+    if matches!(mode, CurrentRunAbortMode::StopAfterAbort) {
+        let _ = state.host.evict_agent_mcp_sessions(&agent_id).await;
+    }
     Ok(Json(json!({
         "ok": true,
         "aborted": true,

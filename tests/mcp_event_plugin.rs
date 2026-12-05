@@ -16,7 +16,7 @@ use holon::config::{
     credential_store_path, persisted_config_path, save_credential_store_at,
     save_persisted_config_at, CredentialKind, CredentialProfileFile, CredentialStoreFile,
     HolonConfigFile, McpAgentGrantConfigFile, McpConfigFile, McpEventGrantConfigFile,
-    McpInstallationConfigFile, McpTransportConfigFile, OAuthCredentialState,
+    McpInstallationConfigFile, McpSessionScope, McpTransportConfigFile, OAuthCredentialState,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -362,6 +362,9 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
             connect_timeout_ms: Some(5_000),
             request_timeout_ms: Some(5_000),
             close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            exclusive_keys: Vec::new(),
         },
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
@@ -565,6 +568,9 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
                 connect_timeout_ms: Some(5_000),
                 request_timeout_ms: Some(5_000),
                 close_timeout_ms: Some(2_000),
+                idle_ttl_secs: None,
+                session_scope: None,
+                exclusive_keys: Vec::new(),
             },
         );
     }
@@ -792,6 +798,9 @@ async fn mcp_subscription_stream_push_and_remove_fencing() -> Result<()> {
             connect_timeout_ms: Some(5_000),
             request_timeout_ms: Some(5_000),
             close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            exclusive_keys: Vec::new(),
         },
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
@@ -952,6 +961,9 @@ for line in sys.stdin:
             connect_timeout_ms: Some(5_000),
             request_timeout_ms: Some(5_000),
             close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            exclusive_keys: Vec::new(),
         },
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
@@ -1058,6 +1070,9 @@ for line in sys.stdin:
             connect_timeout_ms: Some(5_000),
             request_timeout_ms: Some(5_000),
             close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            exclusive_keys: Vec::new(),
         },
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
@@ -1124,6 +1139,9 @@ async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
             connect_timeout_ms: Some(5_000),
             request_timeout_ms: Some(5_000),
             close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            exclusive_keys: Vec::new(),
         },
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
@@ -1212,6 +1230,9 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
             connect_timeout_ms: Some(5_000),
             request_timeout_ms: Some(5_000),
             close_timeout_ms: Some(2_000),
+            idle_ttl_secs: None,
+            session_scope: None,
+            exclusive_keys: Vec::new(),
         },
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
@@ -1350,5 +1371,365 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
     host.shutdown().await?;
     server.abort();
     mcp_server.abort();
+    Ok(())
+}
+
+const STATEFUL_STDIO_MCP_PY: &str = r#"
+import json, os, sys
+
+counter = 0
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "server/discover":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "stateful-stdio-mcp", "version": "1.0.0" }
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "stateful-stdio-mcp", "version": "1.0.0" }
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [
+                    { "name": "bump", "inputSchema": { "type": "object" } },
+                    { "name": "admin_only", "inputSchema": { "type": "object" } }
+                ]
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        counter += 1
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": False,
+                "content": [{ "type": "text", "text": "ok" }],
+                "structuredContent": {
+                    "pid": os.getpid(),
+                    "count": counter,
+                    "token": os.environ.get("PLUGIN_TOKEN", "")
+                }
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+
+#[tokio::test]
+async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop() -> Result<()> {
+    let make_stdio = |idle_ttl_secs: Option<u64>, session_scope: Option<McpSessionScope>| {
+        McpInstallationConfigFile {
+            enabled: true,
+            transport: McpTransportConfigFile::Stdio {
+                program: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), STATEFUL_STDIO_MCP_PY.into()],
+            },
+            credential_profile: None,
+            env: BTreeMap::new(),
+            min_poll_interval_ms: Some(100),
+            connect_timeout_ms: Some(5_000),
+            request_timeout_ms: Some(5_000),
+            close_timeout_ms: Some(2_000),
+            idle_ttl_secs,
+            session_scope,
+            exclusive_keys: Vec::new(),
+        }
+    };
+
+    let mut mcp_cfg = McpConfigFile::default();
+    mcp_cfg
+        .installations
+        .insert("ephemeral-stdio".into(), make_stdio(None, None));
+    mcp_cfg
+        .installations
+        .insert("pooled-per-agent".into(), make_stdio(Some(60), None));
+    mcp_cfg.installations.insert(
+        "pooled-shared".into(),
+        make_stdio(Some(60), Some(McpSessionScope::Shared)),
+    );
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "*".into(),
+        installation_id: "ephemeral-stdio".into(),
+        events: vec![],
+        tools: vec!["bump".into()],
+    });
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "*".into(),
+        installation_id: "pooled-per-agent".into(),
+        events: vec![],
+        tools: vec!["bump".into()],
+    });
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "pooled-shared".into(),
+        events: vec![],
+        tools: vec!["*".into()],
+    });
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "agent-b".into(),
+        installation_id: "pooled-shared".into(),
+        events: vec![],
+        tools: vec!["bump".into()],
+    });
+
+    let mut config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    config.stored_config.mcp = mcp_cfg;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    let client = Client::new();
+
+    // 1. Default (idle_ttl_secs = None) stays ephemeral: fresh PID and counter == 1 each call.
+    let eph1 = expect_json(
+        client
+            .post(format!(
+                "{base}/api/control/agents/default/mcp/installations/ephemeral-stdio/tools/call"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({ "tool_name": "bump" }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let eph2 = expect_json(
+        client
+            .post(format!(
+                "{base}/api/control/agents/default/mcp/installations/ephemeral-stdio/tools/call"
+            ))
+            .bearer_auth(CONTROL_TOKEN)
+            .json(&json!({ "tool_name": "bump" }))
+            .send()
+            .await?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(eph1["structured_content"]["count"], 1);
+    assert_eq!(eph2["structured_content"]["count"], 1);
+    assert_ne!(
+        eph1["structured_content"]["pid"],
+        eph2["structured_content"]["pid"]
+    );
+    assert!(host.mcp_list_sessions().await.is_empty());
+
+    // 2. Pooled per_agent (default scope): default agent reuses state/PID; agent-b is isolated.
+    let pa1 = host
+        .mcp_call_tool("default", "pooled-per-agent", "bump", None)
+        .await?;
+    let pa2 = host
+        .mcp_call_tool("default", "pooled-per-agent", "bump", None)
+        .await?;
+    let pb1 = host
+        .mcp_call_tool("agent-b", "pooled-per-agent", "bump", None)
+        .await?;
+    assert_eq!(pa1.structured_content.as_ref().unwrap()["count"], 1);
+    assert_eq!(pa2.structured_content.as_ref().unwrap()["count"], 2);
+    assert_eq!(
+        pa1.structured_content.as_ref().unwrap()["pid"],
+        pa2.structured_content.as_ref().unwrap()["pid"]
+    );
+    assert_eq!(pb1.structured_content.as_ref().unwrap()["count"], 1);
+    assert_ne!(
+        pa1.structured_content.as_ref().unwrap()["pid"],
+        pb1.structured_content.as_ref().unwrap()["pid"]
+    );
+
+    // 3. Pooled shared: both agents share one stateful process, while tools/list still filters by grant.
+    let sh1 = host
+        .mcp_call_tool("default", "pooled-shared", "bump", None)
+        .await?;
+    let sh2 = host
+        .mcp_call_tool("agent-b", "pooled-shared", "bump", None)
+        .await?;
+    assert_eq!(sh1.structured_content.as_ref().unwrap()["count"], 1);
+    assert_eq!(sh2.structured_content.as_ref().unwrap()["count"], 2);
+    assert_eq!(
+        sh1.structured_content.as_ref().unwrap()["pid"],
+        sh2.structured_content.as_ref().unwrap()["pid"]
+    );
+    let default_tools = host.mcp_list_tools("default", "pooled-shared").await?;
+    let agent_b_tools = host.mcp_list_tools("agent-b", "pooled-shared").await?;
+    assert_eq!(default_tools.tools.len(), 2);
+    assert_eq!(agent_b_tools.tools.len(), 1);
+    assert_eq!(agent_b_tools.tools[0].name, "bump");
+
+    // 4. Stopping the default agent evicts its per_agent session without touching agent-b or shared.
+    assert_eq!(host.mcp_list_sessions().await.len(), 3);
+    host.control_public_agent("default", holon::types::ControlAction::Stop)
+        .await?;
+    let remaining = host.mcp_list_sessions().await;
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining
+        .iter()
+        .all(|s| !s.session_key.starts_with("agent:default|")));
+
+    // 5. Host shutdown cleanly closes and clears all remaining pooled sessions.
+    host.shutdown().await?;
+    assert!(host.mcp_list_sessions().await.is_empty());
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disable() -> Result<()> {
+    let make_pooled = |exclusive_key: &str| McpInstallationConfigFile {
+        enabled: true,
+        transport: McpTransportConfigFile::Stdio {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), STATEFUL_STDIO_MCP_PY.into()],
+        },
+        credential_profile: Some("pool-cred".into()),
+        env: BTreeMap::from([("PLUGIN_TOKEN".into(), "{{secret}}".into())]),
+        min_poll_interval_ms: Some(100),
+        connect_timeout_ms: Some(5_000),
+        request_timeout_ms: Some(5_000),
+        close_timeout_ms: Some(2_000),
+        idle_ttl_secs: Some(60),
+        session_scope: Some(McpSessionScope::PerAgent),
+        exclusive_keys: vec![exclusive_key.into()],
+    };
+
+    let mut mcp_cfg = McpConfigFile::default();
+    mcp_cfg
+        .installations
+        .insert("pooled-a".into(), make_pooled("browser-profile:alpha"));
+    mcp_cfg
+        .installations
+        .insert("pooled-b".into(), make_pooled("browser-profile:alpha"));
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "pooled-a".into(),
+        events: vec![],
+        tools: vec!["bump".into()],
+    });
+    mcp_cfg.grants.push(McpAgentGrantConfigFile {
+        agent_id: "default".into(),
+        installation_id: "pooled-b".into(),
+        events: vec![],
+        tools: vec!["bump".into()],
+    });
+
+    let config = TestConfigBuilder::new()
+        .with_control_token(CONTROL_TOKEN)
+        .build_retained();
+    let cfg_path = persisted_config_path(&config.home_dir);
+    let mut persisted = HolonConfigFile::default();
+    persisted.mcp = mcp_cfg;
+    save_persisted_config_at(&cfg_path, &persisted)?;
+
+    let cred_path = credential_store_path(&config.home_dir);
+    let mut store = CredentialStoreFile::default();
+    store.profiles.insert(
+        "pool-cred".into(),
+        CredentialProfileFile::new(CredentialKind::BearerToken, "secret-v1".into()),
+    );
+    save_credential_store_at(&cred_path, &store)?;
+
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    let client = Client::new();
+
+    // Initial two calls reuse the same pooled process with secret-v1.
+    let call1 = host
+        .mcp_call_tool("default", "pooled-a", "bump", None)
+        .await?;
+    let call2 = host
+        .mcp_call_tool("default", "pooled-a", "bump", None)
+        .await?;
+    assert_eq!(
+        call1.structured_content.as_ref().unwrap()["token"],
+        "secret-v1"
+    );
+    assert_eq!(call2.structured_content.as_ref().unwrap()["count"], 2);
+    assert_eq!(
+        call1.structured_content.as_ref().unwrap()["pid"],
+        call2.structured_content.as_ref().unwrap()["pid"]
+    );
+    // Session keys must never expose raw secret values.
+    for snap in host.mcp_list_sessions().await {
+        assert!(!snap.session_key.contains("secret-v1"));
+    }
+
+    // Rotating the credential in credentials.json changes the fingerprint and evicts the old session.
+    store.profiles.insert(
+        "pool-cred".into(),
+        CredentialProfileFile::new(CredentialKind::BearerToken, "secret-v2".into()),
+    );
+    save_credential_store_at(&cred_path, &store)?;
+
+    let call3 = host
+        .mcp_call_tool("default", "pooled-a", "bump", None)
+        .await?;
+    assert_eq!(
+        call3.structured_content.as_ref().unwrap()["token"],
+        "secret-v2"
+    );
+    assert_eq!(call3.structured_content.as_ref().unwrap()["count"], 1);
+    assert_ne!(
+        call1.structured_content.as_ref().unwrap()["pid"],
+        call3.structured_content.as_ref().unwrap()["pid"]
+    );
+    assert_eq!(host.mcp_list_sessions().await.len(), 1);
+
+    // Calling pooled-b with the same exclusive_key evicts pooled-a before spawning pooled-b.
+    let call_b = host
+        .mcp_call_tool("default", "pooled-b", "bump", None)
+        .await?;
+    assert_eq!(call_b.structured_content.as_ref().unwrap()["count"], 1);
+    let active = host.mcp_list_sessions().await;
+    assert_eq!(active.len(), 1);
+    assert!(active[0].session_key.contains("|inst:pooled-b|"));
+
+    // Disabling pooled-b in config.json immediately rejects calls and evicts the lingering session.
+    persisted
+        .mcp
+        .installations
+        .get_mut("pooled-b")
+        .unwrap()
+        .enabled = false;
+    save_persisted_config_at(&cfg_path, &persisted)?;
+
+    let denied = client
+        .post(format!(
+            "{base}/api/control/agents/default/mcp/installations/pooled-b/tools/call"
+        ))
+        .bearer_auth(CONTROL_TOKEN)
+        .json(&json!({ "tool_name": "bump" }))
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    assert!(host.mcp_list_sessions().await.is_empty());
+
+    host.shutdown().await?;
+    server.abort();
     Ok(())
 }

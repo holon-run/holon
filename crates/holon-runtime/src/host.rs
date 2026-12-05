@@ -6643,6 +6643,9 @@ impl RuntimeHost {
             .control_command_admitted(control_key, invocation, admission)
             .await
             .map_err(PublicAgentError::Runtime)?;
+        if matches!(action, crate::types::ControlAction::Stop) {
+            let _ = self.evict_agent_mcp_sessions(agent_id).await;
+        }
         self.notify_runtime_recovery(agent_id).await;
         Ok(runtime)
     }
@@ -6652,11 +6655,19 @@ impl RuntimeHost {
         agent_id: &str,
         request: crate::runtime::CurrentRunAbortRequest,
     ) -> std::result::Result<crate::runtime::CurrentRunAbortOutcome, PublicAgentError> {
+        let stop_after_abort = matches!(
+            request.mode,
+            crate::runtime::CurrentRunAbortMode::StopAfterAbort
+        );
         let runtime = self.get_public_agent(agent_id).await?;
-        runtime
+        let outcome = runtime
             .abort_current_run(request)
             .await
-            .map_err(PublicAgentError::Runtime)
+            .map_err(PublicAgentError::Runtime)?;
+        if stop_after_abort {
+            let _ = self.evict_agent_mcp_sessions(agent_id).await;
+        }
+        Ok(outcome)
     }
 
     pub async fn enqueue_public_work_item(

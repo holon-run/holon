@@ -239,6 +239,23 @@ impl McpConfigFile {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSessionScope {
+    #[default]
+    PerAgent,
+    Shared,
+}
+
+impl McpSessionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerAgent => "per_agent",
+            Self::Shared => "shared",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpInstallationConfigFile {
     #[serde(default = "default_true")]
@@ -261,6 +278,18 @@ pub struct McpInstallationConfigFile {
     pub request_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_timeout_ms: Option<u64>,
+    /// Optional idle TTL in seconds for pooled MCP tool sessions.
+    /// `None` or `Some(0)` disables pooling and preserves short-lived
+    /// `connect -> call -> close` behavior (default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_secs: Option<u64>,
+    /// Isolation scope for pooled MCP tool sessions (`per_agent` by default, or `shared`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_scope: Option<McpSessionScope>,
+    /// Optional exclusive resource conflict keys forwarded to `uxc_mcp::McpSessionPolicy`.
+    /// When another pooled session holds an overlapping key, it is evicted before connecting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusive_keys: Vec<String>,
 }
 
 impl McpInstallationConfigFile {
@@ -299,6 +328,14 @@ impl McpInstallationConfigFile {
         if let Some(profile) = &self.credential_profile {
             normalize_credential_profile_id(profile)?;
         }
+        for key in &self.exclusive_keys {
+            let trimmed = key.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+                return Err(anyhow!(
+                    "MCP installation '{installation_id}' contains invalid exclusive_key"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -324,6 +361,14 @@ impl McpInstallationConfigFile {
         self.close_timeout_ms
             .unwrap_or(DEFAULT_MCP_CLOSE_TIMEOUT_MS)
             .max(100)
+    }
+
+    pub fn idle_ttl_secs(&self) -> u64 {
+        self.idle_ttl_secs.unwrap_or(0)
+    }
+
+    pub fn session_scope(&self) -> McpSessionScope {
+        self.session_scope.unwrap_or_default()
     }
 }
 
@@ -482,6 +527,9 @@ mod tests {
                 connect_timeout_ms: None,
                 request_timeout_ms: None,
                 close_timeout_ms: None,
+                idle_ttl_secs: None,
+                session_scope: None,
+                exclusive_keys: Vec::new(),
             },
         );
         cfg.installations.insert(
@@ -498,6 +546,9 @@ mod tests {
                 connect_timeout_ms: None,
                 request_timeout_ms: None,
                 close_timeout_ms: None,
+                idle_ttl_secs: None,
+                session_scope: None,
+                exclusive_keys: Vec::new(),
             },
         );
         cfg.grants.push(McpAgentGrantConfigFile {
@@ -594,5 +645,37 @@ mod tests {
         );
         assert!(render_credential_template("{{missing}}", Some(&profile)).is_err());
         assert!(render_credential_template("plain-value", None).unwrap() == "plain-value");
+    }
+
+    #[test]
+    fn session_pool_fields_default_to_ephemeral_per_agent_and_validate_exclusive_keys() {
+        let raw = json!({
+            "transport": "stdio",
+            "program": "/usr/local/bin/playwright-mcp"
+        });
+        let parsed: McpInstallationConfigFile = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.idle_ttl_secs(), 0);
+        assert_eq!(parsed.session_scope(), McpSessionScope::PerAgent);
+        assert!(parsed.exclusive_keys.is_empty());
+        assert!(parsed.validate("playwright").is_ok());
+
+        let pooled_raw = json!({
+            "transport": "stdio",
+            "program": "/usr/local/bin/playwright-mcp",
+            "idle_ttl_secs": 300,
+            "session_scope": "shared",
+            "exclusive_keys": ["chrome-profile:/tmp/profile-a"]
+        });
+        let pooled: McpInstallationConfigFile = serde_json::from_value(pooled_raw).unwrap();
+        assert_eq!(pooled.idle_ttl_secs(), 300);
+        assert_eq!(pooled.session_scope(), McpSessionScope::Shared);
+        assert_eq!(pooled.exclusive_keys, vec!["chrome-profile:/tmp/profile-a"]);
+        assert!(pooled.validate("playwright").is_ok());
+
+        let mut bad = pooled.clone();
+        bad.exclusive_keys = vec!["   ".into()];
+        assert!(bad.validate("playwright").is_err());
+        bad.exclusive_keys = vec!["line1\nline2".into()];
+        assert!(bad.validate("playwright").is_err());
     }
 }

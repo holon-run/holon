@@ -10,8 +10,10 @@ use holon_config::{
     McpInstallationConfigFile, McpTransportConfigFile, OAuthCredentialState,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -274,6 +276,16 @@ impl CredentialProvider for HolonMcpCredentialProvider {
     }
 }
 
+fn credential_profile_fingerprint(profile: &CredentialProfileFile) -> String {
+    let bytes = serde_json::to_vec(profile).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Build `uxc_mcp::McpConnectOptions` for one operator-registered installation.
 ///
 /// Never reads or writes `~/.uxc/`. All secrets come from `$HOLON_HOME/credentials.json`.
@@ -283,6 +295,19 @@ pub(crate) async fn build_connect_options(
     installation: &McpInstallationConfigFile,
     credential_lock: Arc<AsyncMutex<()>>,
 ) -> Result<McpConnectOptions, McpHostError> {
+    build_connect_options_with_fingerprint(home_dir, installation_id, installation, credential_lock)
+        .await
+        .map(|(options, _)| options)
+}
+
+/// Build `uxc_mcp::McpConnectOptions` together with a secret-free SHA-256
+/// fingerprint of the resolved Holon credential profile (if any).
+pub(crate) async fn build_connect_options_with_fingerprint(
+    home_dir: &Path,
+    installation_id: &str,
+    installation: &McpInstallationConfigFile,
+    credential_lock: Arc<AsyncMutex<()>>,
+) -> Result<(McpConnectOptions, Option<String>), McpHostError> {
     installation
         .validate(installation_id)
         .map_err(|e| McpHostError::InvalidArguments(e.to_string()))?;
@@ -293,7 +318,7 @@ pub(crate) async fn build_connect_options(
         close: Duration::from_millis(installation.close_timeout_ms()),
     };
 
-    let endpoint = match &installation.transport {
+    let (endpoint, credential_fingerprint) = match &installation.transport {
         McpTransportConfigFile::Stdio { program, args } => {
             let profile = match &installation.credential_profile {
                 Some(profile_id) => {
@@ -312,40 +337,56 @@ pub(crate) async fn build_connect_options(
                 }
                 None => None,
             };
+            let fingerprint = profile.as_ref().map(credential_profile_fingerprint);
             let mut env_overrides = HashMap::with_capacity(installation.env.len());
             for (key, template) in &installation.env {
                 let value = render_credential_template(template, profile.as_ref())
                     .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
                 env_overrides.insert(key.clone(), value);
             }
-            McpEndpoint::Stdio {
-                program: program.clone(),
-                args: args.clone(),
-                env_overrides,
-            }
+            (
+                McpEndpoint::Stdio {
+                    program: program.clone(),
+                    args: args.clone(),
+                    env_overrides,
+                },
+                fingerprint,
+            )
         }
         McpTransportConfigFile::StreamableHttp { url } => {
-            let auth = match &installation.credential_profile {
-                None => McpHttpAuth::Anonymous,
+            let (auth, fingerprint) = match &installation.credential_profile {
+                None => (McpHttpAuth::Anonymous, None),
                 Some(profile_id) => {
                     let provider = Arc::new(HolonMcpCredentialProvider::new(
                         home_dir,
                         profile_id.clone(),
                         credential_lock,
                     )?);
-                    let initial = provider
-                        .credentials()
+                    let profile = provider
+                        .load_and_refresh_profile()
                         .await
                         .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
-                    McpHttpAuth::Managed(initial.with_shared_provider(provider))
+                    let fingerprint = Some(credential_profile_fingerprint(&profile));
+                    let initial = managed_from_profile(&profile)
+                        .map_err(|_| McpHostError::Client(uxc_mcp::McpError::Authentication))?;
+                    (
+                        McpHttpAuth::Managed(initial.with_shared_provider(provider)),
+                        fingerprint,
+                    )
                 }
             };
-            McpEndpoint::StreamableHttp {
-                url: url.clone(),
-                auth,
-            }
+            (
+                McpEndpoint::StreamableHttp {
+                    url: url.clone(),
+                    auth,
+                },
+                fingerprint,
+            )
         }
     };
 
-    Ok(McpConnectOptions { endpoint, timeouts })
+    Ok((
+        McpConnectOptions { endpoint, timeouts },
+        credential_fingerprint,
+    ))
 }
