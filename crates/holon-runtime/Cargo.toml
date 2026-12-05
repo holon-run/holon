@@ -61,7 +61,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-casefold = "0.2"
 url = "2.5"
-uxc-mcp = { git = "https://github.com/holon-run/uxc.git", rev = "c67db2c07d125a63481c0ab9e1140fde9c06203a" }
+uxc-mcp = { git = "https://github.com/holon-run/uxc.git", rev = "e3085461093ad89d08a2ceb9ac323d824b978ce6" }
 uuid = { version = "1.11", features = ["serde", "v4"] }
 fs2 = "0.4"
 

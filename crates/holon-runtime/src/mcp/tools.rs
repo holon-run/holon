@@ -1,12 +1,156 @@
 //! Host-proxied on-demand `MCP Tools` (`tools/list`, `tools/call`) execution.
+//!
+//! By default (`idle_ttl_secs` omitted or `0`), tool calls remain ephemeral
+//! (`connect -> call -> close`). When an installation configures a positive
+//! `idle_ttl_secs`, tool calls route through `uxc_mcp::McpSessionPool` keyed by
+//! `(scope, installation_id, config_and_credential_fingerprint)`.
 
 use super::{
-    credentials::build_connect_options, load_effective_mcp_config, McpHostError,
-    McpInstallationListResult, McpToolCallOutcome, McpToolListResult, McpToolSummary,
+    credentials::{build_connect_options, build_connect_options_with_fingerprint},
+    load_effective_mcp_config, McpHostError, McpInstallationListResult, McpToolCallOutcome,
+    McpToolListResult, McpToolSummary,
 };
 use crate::host::RuntimeHost;
-use serde_json::Value;
-use uxc_mcp::McpClient;
+use holon_config::{McpConfigFile, McpGrantError, McpInstallationConfigFile, McpSessionScope};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{fmt::Write as _, time::Duration};
+use uxc_mcp::{McpClient, McpSessionPolicy};
+
+pub(crate) fn agent_session_prefix(agent_id: &str) -> String {
+    format!("agent:{agent_id}|")
+}
+
+fn installation_key_marker(installation_id: &str) -> String {
+    format!("|inst:{installation_id}|")
+}
+
+fn session_scope_prefix(scope: McpSessionScope, agent_id: &str, installation_id: &str) -> String {
+    match scope {
+        McpSessionScope::PerAgent => format!("agent:{agent_id}|inst:{installation_id}|"),
+        McpSessionScope::Shared => format!("shared|inst:{installation_id}|"),
+    }
+}
+
+fn session_config_fingerprint(
+    installation: &McpInstallationConfigFile,
+    credential_fingerprint: Option<&str>,
+) -> String {
+    let payload = json!({
+        "transport": &installation.transport,
+        "credential_profile": &installation.credential_profile,
+        "credential_fingerprint": credential_fingerprint,
+        "env": &installation.env,
+        "connect_timeout_ms": installation.connect_timeout_ms(),
+        "request_timeout_ms": installation.request_timeout_ms(),
+        "close_timeout_ms": installation.close_timeout_ms(),
+        "idle_ttl_secs": installation.idle_ttl_secs(),
+        "session_scope": installation.session_scope().as_str(),
+        "exclusive_keys": &installation.exclusive_keys,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn build_session_policy(installation: &McpInstallationConfigFile) -> McpSessionPolicy {
+    McpSessionPolicy {
+        idle_ttl: Some(Duration::from_secs(installation.idle_ttl_secs())),
+        exclusive_keys: installation.exclusive_keys.clone(),
+        cache_tools: true,
+    }
+}
+
+async fn evict_installation_sessions(host: &RuntimeHost, installation_id: &str) {
+    let marker = installation_key_marker(installation_id.trim());
+    let _ = host
+        .inner
+        .mcp_host
+        .session_pool
+        .evict_matching(|key| key.contains(&marker))
+        .await;
+}
+
+/// Evict pooled sessions that are no longer authorized after a grant resolution failure.
+async fn evict_on_grant_error(
+    host: &RuntimeHost,
+    cfg: &McpConfigFile,
+    agent_id: &str,
+    installation_id: &str,
+    err: &McpGrantError,
+) {
+    let installation_id = installation_id.trim();
+    match err {
+        McpGrantError::SourceUnavailable(_) => {
+            evict_installation_sessions(host, installation_id).await;
+        }
+        McpGrantError::GrantDenied(_) => {
+            // If this agent has no remaining tool grants on the installation,
+            // evict its per_agent session immediately.
+            let agent_has_any_tool = cfg.grants.iter().any(|g| {
+                g.installation_id == installation_id
+                    && g.matches_agent(agent_id)
+                    && !g.tools.is_empty()
+            });
+            if !agent_has_any_tool {
+                let prefix =
+                    session_scope_prefix(McpSessionScope::PerAgent, agent_id, installation_id);
+                let _ = host
+                    .inner
+                    .mcp_host
+                    .session_pool
+                    .evict_matching(|key| key.starts_with(&prefix))
+                    .await;
+            }
+            // If no agent at all retains any tool grant on this installation,
+            // also evict any shared session.
+            let any_tool_grant = cfg
+                .grants
+                .iter()
+                .any(|g| g.installation_id == installation_id && !g.tools.is_empty());
+            if !any_tool_grant {
+                let shared_prefix =
+                    session_scope_prefix(McpSessionScope::Shared, agent_id, installation_id);
+                let _ = host
+                    .inner
+                    .mcp_host
+                    .session_pool
+                    .evict_matching(|key| key.starts_with(&shared_prefix))
+                    .await;
+            }
+        }
+        McpGrantError::AmbiguousSource { .. } => {}
+    }
+}
+
+/// Evict any pooled session for `installation_id` whose scope or config/credential
+/// fingerprint no longer matches the current effective configuration.
+async fn evict_stale_installation_sessions(
+    host: &RuntimeHost,
+    installation_id: &str,
+    scope: McpSessionScope,
+    fingerprint: &str,
+) {
+    let marker = installation_key_marker(installation_id);
+    let expected_scope_tag = match scope {
+        McpSessionScope::PerAgent => "agent:",
+        McpSessionScope::Shared => "shared|",
+    };
+    let expected_fp_suffix = format!("|fp:{fingerprint}");
+    let _ = host
+        .inner
+        .mcp_host
+        .session_pool
+        .evict_matching(|key| {
+            key.contains(&marker)
+                && (!key.starts_with(expected_scope_tag) || !key.ends_with(&expected_fp_suffix))
+        })
+        .await;
+}
 
 pub(crate) fn list_installations(
     host: &RuntimeHost,
@@ -25,19 +169,51 @@ pub(crate) async fn list_tools(
     installation_id: &str,
 ) -> Result<McpToolListResult, McpHostError> {
     let cfg = load_effective_mcp_config(host)?;
-    let (installation, filter) = cfg.resolve_tool_list_grant(agent_id, installation_id)?;
-    let options = build_connect_options(
-        &host.config().home_dir,
-        installation_id,
-        installation,
-        host.inner.mcp_host.credential_lock.clone(),
-    )
-    .await?;
+    let (installation, filter) = match cfg.resolve_tool_list_grant(agent_id, installation_id) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            evict_on_grant_error(host, &cfg, agent_id, installation_id, &err).await;
+            return Err(err.into());
+        }
+    };
+    let installation_id = installation_id.trim();
 
-    let mut client = McpClient::connect(options).await?;
-    let result = client.list_tools().await;
-    let _ = client.close().await;
-    let tools = result?;
+    let tools = if installation.idle_ttl_secs() > 0 {
+        host.inner.mcp_host.ensure_session_reaper_started();
+        let (options, credential_fingerprint) = build_connect_options_with_fingerprint(
+            &host.config().home_dir,
+            installation_id,
+            installation,
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+        .await?;
+        let scope = installation.session_scope();
+        let fp = session_config_fingerprint(installation, credential_fingerprint.as_deref());
+        evict_stale_installation_sessions(host, installation_id, scope, &fp).await;
+        let session_key = format!(
+            "{}fp:{fp}",
+            session_scope_prefix(scope, agent_id, installation_id)
+        );
+        let policy = build_session_policy(installation);
+        host.inner
+            .mcp_host
+            .session_pool
+            .list_tools(&session_key, options, policy)
+            .await?
+    } else {
+        evict_installation_sessions(host, installation_id).await;
+        let options = build_connect_options(
+            &host.config().home_dir,
+            installation_id,
+            installation,
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+        .await?;
+        let mut client = McpClient::connect(options).await?;
+        let result = client.list_tools().await;
+        let _ = client.close().await;
+        result?
+    };
 
     let filtered = tools
         .into_iter()
@@ -81,19 +257,51 @@ pub(crate) async fn call_tool(
     }
 
     let cfg = load_effective_mcp_config(host)?;
-    let installation = cfg.resolve_tool_grant(agent_id, installation_id, tool_name)?;
-    let options = build_connect_options(
-        &host.config().home_dir,
-        installation_id,
-        installation,
-        host.inner.mcp_host.credential_lock.clone(),
-    )
-    .await?;
+    let installation = match cfg.resolve_tool_grant(agent_id, installation_id, tool_name) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            evict_on_grant_error(host, &cfg, agent_id, installation_id, &err).await;
+            return Err(err.into());
+        }
+    };
+    let installation_id = installation_id.trim();
 
-    let mut client = McpClient::connect(options).await?;
-    let result = client.call_tool(tool_name, arguments).await;
-    let _ = client.close().await;
-    let outcome = result?;
+    let outcome = if installation.idle_ttl_secs() > 0 {
+        host.inner.mcp_host.ensure_session_reaper_started();
+        let (options, credential_fingerprint) = build_connect_options_with_fingerprint(
+            &host.config().home_dir,
+            installation_id,
+            installation,
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+        .await?;
+        let scope = installation.session_scope();
+        let fp = session_config_fingerprint(installation, credential_fingerprint.as_deref());
+        evict_stale_installation_sessions(host, installation_id, scope, &fp).await;
+        let session_key = format!(
+            "{}fp:{fp}",
+            session_scope_prefix(scope, agent_id, installation_id)
+        );
+        let policy = build_session_policy(installation);
+        host.inner
+            .mcp_host
+            .session_pool
+            .call_tool(&session_key, options, policy, tool_name, arguments)
+            .await?
+    } else {
+        evict_installation_sessions(host, installation_id).await;
+        let options = build_connect_options(
+            &host.config().home_dir,
+            installation_id,
+            installation,
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+        .await?;
+        let mut client = McpClient::connect(options).await?;
+        let result = client.call_tool(tool_name, arguments).await;
+        let _ = client.close().await;
+        result?
+    };
 
     Ok(McpToolCallOutcome {
         installation_id: installation_id.to_string(),
@@ -103,4 +311,66 @@ pub(crate) async fn call_tool(
         structured_content: outcome.structured_content,
         meta: outcome.meta,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use holon_config::McpTransportConfigFile;
+    use std::collections::BTreeMap;
+
+    fn sample_installation() -> McpInstallationConfigFile {
+        McpInstallationConfigFile {
+            enabled: true,
+            transport: McpTransportConfigFile::Stdio {
+                program: "/usr/local/bin/playwright-mcp".into(),
+                args: vec!["--headless".into()],
+            },
+            credential_profile: Some("browser-auth".into()),
+            env: BTreeMap::from([("TOKEN".into(), "{{secret}}".into())]),
+            min_poll_interval_ms: None,
+            connect_timeout_ms: None,
+            request_timeout_ms: None,
+            close_timeout_ms: None,
+            idle_ttl_secs: Some(300),
+            session_scope: Some(McpSessionScope::PerAgent),
+            exclusive_keys: vec!["chrome:profile-a".into()],
+        }
+    }
+
+    #[test]
+    fn session_fingerprint_changes_on_config_or_credential_or_policy_edits() {
+        let base = sample_installation();
+        let fp_base = session_config_fingerprint(&base, Some("cred-hash-1"));
+
+        let fp_cred_changed = session_config_fingerprint(&base, Some("cred-hash-2"));
+        assert_ne!(fp_base, fp_cred_changed);
+
+        let mut args_changed = base.clone();
+        args_changed.transport = McpTransportConfigFile::Stdio {
+            program: "/usr/local/bin/playwright-mcp".into(),
+            args: vec!["--headed".into()],
+        };
+        assert_ne!(
+            fp_base,
+            session_config_fingerprint(&args_changed, Some("cred-hash-1"))
+        );
+
+        let mut excl_changed = base.clone();
+        excl_changed.exclusive_keys = vec!["chrome:profile-b".into()];
+        assert_ne!(
+            fp_base,
+            session_config_fingerprint(&excl_changed, Some("cred-hash-1"))
+        );
+
+        let mut ttl_changed = base.clone();
+        ttl_changed.idle_ttl_secs = Some(60);
+        assert_ne!(
+            fp_base,
+            session_config_fingerprint(&ttl_changed, Some("cred-hash-1"))
+        );
+
+        // Session key never contains raw secret strings.
+        assert!(!fp_base.contains("cred-hash-1"));
+    }
 }

@@ -26,13 +26,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
-    path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use thiserror::Error;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use uxc_mcp::McpError;
+use uxc_mcp::{McpError, McpSessionPool, McpSessionSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpClientErrorKind {
@@ -238,11 +238,16 @@ pub(crate) struct ActiveWorker {
     pub handle: JoinHandle<()>,
 }
 
-/// Host-owned registry of active MCP subscription workers and credential I/O lock.
+pub(crate) const MCP_SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Host-owned registry of active MCP subscription workers, pooled tool sessions,
+/// and credential I/O lock.
 pub(crate) struct McpHostState {
     pub(crate) credential_lock: Arc<AsyncMutex<()>>,
     pub(crate) workers: Mutex<HashMap<String, ActiveWorker>>,
     pub(crate) shutdown_token: CancellationToken,
+    pub(crate) session_pool: McpSessionPool,
+    pub(crate) session_reaper: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Default for McpHostState {
@@ -251,7 +256,26 @@ impl Default for McpHostState {
             credential_lock: Arc::new(AsyncMutex::new(())),
             workers: Mutex::new(HashMap::new()),
             shutdown_token: CancellationToken::new(),
+            session_pool: McpSessionPool::new(),
+            session_reaper: Mutex::new(None),
         }
+    }
+}
+
+impl McpHostState {
+    /// Start the periodic idle reaper lazily on first pooled tool request.
+    pub(crate) fn ensure_session_reaper_started(&self) {
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let mut guard = self.session_reaper.lock().unwrap();
+        if guard.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        *guard = Some(
+            self.session_pool
+                .start_idle_reaper(MCP_SESSION_REAPER_INTERVAL),
+        );
     }
 }
 
@@ -333,14 +357,43 @@ impl RuntimeHost {
         subscriptions::spawn_persisted_subscriptions(self);
     }
 
-    /// Stop all MCP subscription workers belonging to `agent_id` (used during
-    /// agent deletion so workers stop and stdio children are reaped promptly).
-    pub async fn cancel_agent_mcp_subscriptions(&self, agent_id: &str) {
-        subscriptions::cancel_agent_subscriptions(self, agent_id).await;
+    /// Evict all `per_agent` pooled MCP tool sessions owned by `agent_id`.
+    pub async fn evict_agent_mcp_sessions(&self, agent_id: &str) -> usize {
+        let prefix = tools::agent_session_prefix(agent_id);
+        self.inner
+            .mcp_host
+            .session_pool
+            .evict_matching(|key| key.starts_with(&prefix))
+            .await
     }
 
-    /// Stop all active MCP subscription workers and await clean child reap.
+    /// Reap any idle pooled MCP tool sessions whose `idle_ttl_secs` has elapsed.
+    pub async fn mcp_reap_idle_sessions(&self) -> usize {
+        self.inner.mcp_host.session_pool.reap_idle().await
+    }
+
+    /// Return a secret-free snapshot of currently pooled MCP tool sessions.
+    pub async fn mcp_list_sessions(&self) -> Vec<McpSessionSnapshot> {
+        self.inner.mcp_host.session_pool.list_sessions().await
+    }
+
+    /// Stop all MCP subscription workers and evict `per_agent` pooled tool
+    /// sessions belonging to `agent_id` (used during agent deletion so workers
+    /// stop and stdio children are reaped promptly).
+    pub async fn cancel_agent_mcp_subscriptions(&self, agent_id: &str) {
+        subscriptions::cancel_agent_subscriptions(self, agent_id).await;
+        let _ = self.evict_agent_mcp_sessions(agent_id).await;
+    }
+
+    /// Stop all active MCP subscription workers, halt the session pool idle
+    /// reaper, and close all pooled tool sessions cleanly.
     pub async fn shutdown_mcp_host(&self) {
         subscriptions::shutdown_all(self).await;
+        let reaper = self.inner.mcp_host.session_reaper.lock().unwrap().take();
+        if let Some(handle) = reaper {
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.inner.mcp_host.session_pool.shutdown().await;
     }
 }
