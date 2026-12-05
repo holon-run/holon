@@ -39,7 +39,7 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
   not install plugins or accept raw endpoint URLs or credentials.
 - Use `holon inbox status` to inspect the inbox, `holon inbox read` to read
   entries, and `holon inbox ack` to acknowledge processed entries. Use
-  `holon inbox webhook --help` for webhook binding operations.
+  `holon inbox webhook` for webhook binding operations.
 - `holon inbox sub add <event_name> --installation <installation_id>`
   subscribes to a granted MCP event. Pass arguments with `--arg KEY=VALUE`
   and choose `--delivery poll` or `--delivery stream` only if you need to
