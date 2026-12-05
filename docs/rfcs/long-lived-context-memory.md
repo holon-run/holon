@@ -185,6 +185,11 @@ After a turn reaches closure, the runtime should:
 
 This keeps memory extraction deterministic and tied to runtime evidence.
 
+Runtime selects the evidence for the current Turn and WorkItem. The tools crate
+extracts candidate references from supplied messages and tool records, and the
+domain crate normalizes them into the bounded reference list. Runtime publishes
+material changes through the WorkItem revision, audit event, and index update.
+
 ### Episode Boundaries
 
 The runtime should finalize an active episode when one of these boundaries is

@@ -1,6 +1,6 @@
 //! Canonical WorkItem records and lifecycle values.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -126,6 +126,74 @@ pub struct WorkItemRef {
 pub struct TodoItem {
     pub text: String,
     pub state: TodoItemState,
+}
+
+pub const MAX_ACTIVE_WORK_REFS: usize = 12;
+
+pub fn merge_work_refs(existing: &[WorkItemRef], additions: Vec<WorkItemRef>) -> Vec<WorkItemRef> {
+    let mut merged = BTreeMap::<(WorkItemRefKind, String), WorkItemRef>::new();
+    for work_ref in existing.iter().chain(additions.iter()) {
+        if work_ref.ref_id.trim().is_empty() {
+            continue;
+        }
+        let key = (work_ref.kind, work_ref.ref_id.clone());
+        merged
+            .entry(key)
+            .and_modify(|existing| {
+                if work_ref.last_seen_at >= existing.last_seen_at {
+                    let title = work_ref.title.clone().or_else(|| existing.title.clone());
+                    let source_ref = work_ref
+                        .source_ref
+                        .clone()
+                        .or_else(|| existing.source_ref.clone());
+                    let mut metadata = existing.metadata.clone();
+                    metadata.extend(work_ref.metadata.clone());
+                    let material_changed = existing.title != title
+                        || existing.reason != work_ref.reason
+                        || existing.status != work_ref.status
+                        || existing.source_ref != source_ref
+                        || existing.metadata != metadata;
+                    if material_changed {
+                        existing.title = title;
+                        existing.reason = work_ref.reason.clone();
+                        existing.status = work_ref.status;
+                        existing.last_seen_at = work_ref.last_seen_at;
+                        existing.source_ref = source_ref;
+                        existing.metadata = metadata;
+                    }
+                }
+            })
+            .or_insert_with(|| work_ref.clone());
+    }
+
+    let mut refs = merged.into_values().collect::<Vec<_>>();
+    refs.sort_by(|left, right| {
+        ref_status_rank(left.status)
+            .cmp(&ref_status_rank(right.status))
+            .then_with(|| right.last_seen_at.cmp(&left.last_seen_at))
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.ref_id.cmp(&right.ref_id))
+    });
+
+    let mut active_seen = 0usize;
+    refs.into_iter()
+        .filter(|work_ref| {
+            if work_ref.status != WorkItemRefStatus::Active {
+                return true;
+            }
+            active_seen += 1;
+            active_seen <= MAX_ACTIVE_WORK_REFS
+        })
+        .collect()
+}
+
+fn ref_status_rank(status: WorkItemRefStatus) -> u8 {
+    match status {
+        WorkItemRefStatus::Active => 0,
+        WorkItemRefStatus::Stale => 1,
+        WorkItemRefStatus::Resolved => 2,
+        WorkItemRefStatus::Archived => 3,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
