@@ -204,10 +204,15 @@ fn finite_event_history_reads_canonical_startup_observations_without_additional_
         "startup_external_side_effect_indeterminate",
         serde_json::json!({}),
     );
-    f.db.audit_events()
-        .append(Some(&f.scope.agent_id), &event)?;
+    let raw =
+        f.db.audit_events()
+            .append(Some(&f.scope.agent_id), &event)?;
+    let prepared = AuditEvent::legacy("prepared", serde_json::json!({}));
+    crate::runtime_db::current_query::append_qualified_event_for_fixture(
+        &f.db, &f.scope, &ledger, &prepared,
+    )?;
     f.db.transaction(|tx| {
-        let before: (i64, i64) = tx.query_row(
+        let before: (i64, Option<i64>) = tx.query_row(
             "SELECT total_changes(),(SELECT current_read_revision FROM audit_events WHERE audit_event_id=?1)",
             [&event.id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -224,15 +229,23 @@ fn finite_event_history_reads_canonical_startup_observations_without_additional_
         )?;
         assert_eq!(page.events().next().context("startup event")?.id, event.id);
         drop(page);
-        // The original append owns the event for both readers; neither read stamps it.
+        // A mixed interval cannot silently skip the unprepared history row.
         let live = CurrentSelection {
             events_after: Some(0),
             ..Default::default()
         };
+        let error = prepare(tx, &f.scope, Some(&live), &ledger, (1024 * 1024, 1024))
+            .err()
+            .context("cold history gained live authority")?;
+        assert!(error.to_string().contains("Current body needs original writer preparation"));
+        let live = CurrentSelection {
+            events_after: Some(raw.event_seq),
+            ..Default::default()
+        };
         let query = prepare(tx, &f.scope, Some(&live), &ledger, (1024 * 1024, 1024))?;
         assert_eq!(
-            query.capture(&live, &ledger)?.events().next().context("live startup event")?.id,
-            event.id,
+            query.capture(&live, &ledger)?.events().next().context("prepared live event")?.id,
+            prepared.id,
         );
         let after = tx.query_row(
             "SELECT total_changes(),(SELECT current_read_revision FROM audit_events WHERE audit_event_id=?1)",
@@ -240,7 +253,7 @@ fn finite_event_history_reads_canonical_startup_observations_without_additional_
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         assert_eq!(before, after);
-        assert!(after.1 > 0);
+        assert_eq!(after.1, None);
         Ok(())
     })?;
     assert_eq!(ledger.report()?.observed_bytes, 0);

@@ -1,14 +1,17 @@
-//! v129-only adoption from acknowledged Current writes and the fixed upgrade cut.
+//! v129-only adoption from prior Current writes, Episode receipts and the fixed upgrade cut.
 use super::*;
 use crate::{
     runtime::resident_input_evidence::InputEvidenceScope,
     types::{AuditEvent, MessageEnvelope, QueueEntryRecord, QueueEntryStatus},
 };
+use holon_domain::{episode_memory::EpisodeMemoryReceipt, EpisodeMemoryInvocation};
+use holon_storage::episode_continuity::EPISODE_MEMORY_PHASE;
 
 #[derive(Default)]
 struct Counts {
     queue: usize,
     event: usize,
+    history_only_event: usize,
     tombstones: usize,
     skipped_records: usize,
     skipped_seeds: usize,
@@ -41,6 +44,7 @@ fn historical<T>(value: Result<T>, skipped: &mut usize) -> Result<Option<T>> {
 pub(in crate::runtime_db) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
     let mut counts = Counts::default();
     backfill_acknowledged(tx, &mut counts)?;
+    backfill_episode_event_history(tx, &mut counts)?;
     backfill_fixed_seeds(tx, &mut counts)?;
     if counts.skipped_records > 0 || counts.skipped_seeds > 0 {
         tracing::warn!(
@@ -54,6 +58,7 @@ pub(in crate::runtime_db) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
         schema_version = 129,
         queue = counts.queue,
         event = counts.event,
+        history_only_event = counts.history_only_event,
         tombstones = counts.tombstones,
         "migrated canonical CurrentRead ownership"
     );
@@ -114,6 +119,109 @@ fn backfill_acknowledged(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()
         }
     }
     Ok(())
+}
+
+fn backfill_episode_event_history(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
+    let mut receipts = tx.prepare(
+        "SELECT agent_id,identity_incarnation,turn_id,command_digest,invocation_json,
+                finalized_episode_id,result_json,committed_at
+         FROM episode_memory_results WHERE phase_version=?1",
+    )?;
+    let mut event = tx.prepare(
+        "SELECT agent_id,event_seq,kind,created_at,data_json FROM audit_events
+         WHERE audit_event_id=?1
+           AND identity_incarnation IS NULL AND current_read_revision IS NULL
+           AND NOT EXISTS(SELECT 1 FROM current_read_qualification q
+                          WHERE q.family='event' AND q.record_id=?1
+                            AND q.qualification_state<>'unborn')
+           AND NOT EXISTS(SELECT 1 FROM current_read_prune_tombstones p
+                          WHERE p.family='event' AND p.record_id=?1)",
+    )?;
+    // A receipt can bind an idempotent append that found a preexisting row.
+    // Conflicting generations are therefore ambiguous, not first-writer wins.
+    let mut bindings = std::collections::BTreeMap::new();
+    let mut rows = receipts.query([EPISODE_MEMORY_PHASE])?;
+    while let Some(row) = rows.next()? {
+        let Some(receipt) = historical(decode_episode_receipt(row), &mut counts.skipped_records)?
+        else {
+            continue;
+        };
+        let agent = &receipt.key.agent_id;
+        let incarnation = i64::try_from(receipt.key.identity_incarnation)?;
+        for binding in receipt.audit_bindings {
+            let id = &binding.audit_event_id;
+            let exact = (|| -> Result<bool> {
+                ensure!(
+                    !id.is_empty() && !binding.event_log_epoch.is_empty(),
+                    "empty Episode Event binding"
+                );
+                let mut rows = event.query([id])?;
+                let Some(row) = rows.next()? else {
+                    // Already qualified, fenced, or no longer present.
+                    return Ok(false);
+                };
+                let event = validate_event_columns(row, agent, id, row.get_ref(4)?.as_str()?)?;
+                ensure!(
+                    event.event_seq == binding.event_seq
+                        && event.event_log_epoch == binding.event_log_epoch,
+                    "historical Episode Event sequence or epoch differs"
+                );
+                Ok(true)
+            })();
+            if historical(exact, &mut counts.skipped_records)? != Some(true) {
+                continue;
+            }
+            bindings
+                .entry(binding.audit_event_id)
+                .and_modify(|owner| {
+                    if *owner != Some(incarnation) {
+                        *owner = None;
+                    }
+                })
+                .or_insert(Some(incarnation));
+        }
+    }
+
+    let mut update = tx.prepare(
+        "UPDATE audit_events SET identity_incarnation=?2
+         WHERE audit_event_id=?1 AND identity_incarnation IS NULL AND current_read_revision IS NULL",
+    )?;
+    for (id, incarnation) in bindings {
+        let Some(incarnation) = incarnation else {
+            counts.skipped_records += 1;
+            continue;
+        };
+        ensure!(
+            update.execute(params![id, incarnation])? == 1,
+            "Event ownership changed during upgrade"
+        );
+        counts.history_only_event += 1;
+    }
+    Ok(())
+}
+
+fn decode_episode_receipt(row: &rusqlite::Row<'_>) -> Result<EpisodeMemoryReceipt> {
+    let receipt: EpisodeMemoryReceipt = serde_json::from_str(row.get_ref(6)?.as_str()?)?;
+    let key = &receipt.key;
+    ensure!(
+        !key.agent_id.is_empty()
+            && key.agent_id == row.get_ref(0)?.as_str()?
+            && key.identity_incarnation > 0
+            && key.identity_incarnation == row.get::<_, u64>(1)?
+            && !key.actual_dispatch_turn_id.is_empty()
+            && key.actual_dispatch_turn_id == row.get_ref(2)?.as_str()?
+            && receipt.phase == EPISODE_MEMORY_PHASE
+            && !receipt.command_digest.is_empty()
+            && receipt.command_digest == row.get_ref(3)?.as_str()?
+            && !receipt.invocation.message_id.trim().is_empty()
+            && receipt.invocation.turn_index > 0
+            && receipt.invocation
+                == serde_json::from_str::<EpisodeMemoryInvocation>(row.get_ref(4)?.as_str()?)?
+            && receipt.outcome.finalized_episode_id == row.get::<_, Option<String>>(5)?
+            && receipt.committed_at.to_rfc3339() == row.get_ref(7)?.as_str()?,
+        "historical Episode receipt columns differ"
+    );
+    Ok(receipt)
 }
 
 fn backfill_tombstones(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
@@ -241,6 +349,16 @@ fn validate_event(tx: &Transaction<'_>, agent: &str, id: &str, digest: &str) -> 
         bytes_digest(payload.as_bytes()) == digest,
         "historical Event digest differs"
     );
+    validate_event_columns(row, agent, id, payload)?;
+    Ok(())
+}
+
+fn validate_event_columns(
+    row: &rusqlite::Row<'_>,
+    agent: &str,
+    id: &str,
+    payload: &str,
+) -> Result<AuditEvent> {
     let event: AuditEvent = serde_json::from_str(payload)?;
     ensure!(
         event.id == id
@@ -252,10 +370,21 @@ fn validate_event(tx: &Transaction<'_>, agent: &str, id: &str, digest: &str) -> 
                 == row.get_ref(3)?.as_str()?,
         "historical Event columns differ"
     );
-    Ok(())
+    Ok(event)
 }
 
 fn backfill_fixed_seeds(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
+    // Name-accepted fixture lineages can reach v129 with the identity registry
+    // recorded but never materialized; without registry identities no fixed
+    // seed can be validated, so the seed cut stays empty.
+    let registry: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_identities')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !registry {
+        return Ok(());
+    }
     let boundary: Option<String> = historical(
         tx.query_row(
             "SELECT value FROM runtime_metadata WHERE key=?1",

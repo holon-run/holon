@@ -728,9 +728,13 @@ The target model should therefore rename or document `events.jsonl` as
 be promoted into the state-recovery source of truth.
 
 Agent-scoped Current reads use the generation and revision on the canonical
-`queue_entries` and `audit_events` rows. Both columns are positive integers or
-both are `NULL`; an unbound row cannot authorize a Current read. The live
-reader and cold Event pagination do not recompute historical payload digests.
+`queue_entries` and `audit_events` rows. Queue requires both columns to be
+positive integers or both to be `NULL`. An Event may also have a positive
+generation and a `NULL` revision: same-generation cold pagination can read
+it, but live Current treats it as unprepared and rejects any live interval
+that selects it. An unbound row cannot authorize a read in either path. The
+live reader and cold Event pagination do not recompute historical payload
+digests.
 Retention records the address and prune revision before removing an owned
 row, so reinserting the same old body cannot make it visible again. These
 tombstones carry no body and are removed with the agent's private data.

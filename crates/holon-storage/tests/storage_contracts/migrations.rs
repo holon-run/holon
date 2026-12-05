@@ -32,13 +32,19 @@ fn current_read_ownership_is_a_pair_of_positive_integers() -> Result<()> {
         let update = format!("UPDATE {table} SET identity_incarnation=?1,current_read_revision=?2");
         for invalid in [
             params![None::<i64>, 1],
-            params![1, None::<i64>],
             params![0, 1],
+            params![0, None::<i64>],
             params![1, -1],
             params![1.5, 1],
             params![1, 1.5],
         ] {
             assert!(conn.execute(&update, invalid).is_err(), "{table}");
+        }
+        if table == "audit_events" {
+            conn.execute(&update, params![3, None::<i64>])?;
+            assert_eq!(conn.query_row(&pair_sql, [], load)?, (Some(3), None));
+        } else {
+            assert!(conn.execute(&update, params![3, None::<i64>]).is_err());
         }
         conn.execute(&update, params![3, 5])?;
         assert_eq!(conn.query_row(&pair_sql, [], load)?, (Some(3), Some(5)));

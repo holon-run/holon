@@ -486,10 +486,11 @@ fn validate_body(
     let mut statement = tx.prepare_cached(family.sql())?;
     let mut rows = statement.query([id])?;
     let row = rows.next()?.context("Current accepted body was removed")?;
+    let revision = body.revision.context("Current body has no live revision")?;
     ensure!(
         row.get_ref(0)?.as_str()? == scope.agent_id
             && row.get::<_, Option<u64>>(2)? == Some(scope.identity_incarnation)
-            && row.get::<_, Option<i64>>(3)? == Some(body.revision)
+            && row.get::<_, Option<i64>>(3)? == Some(revision)
             && !address_was_pruned(tx, family, id)?,
         "Current accepted body changed outside its original writer"
     );
@@ -702,7 +703,17 @@ fn load_body(
         row.get::<_, Option<u64>>(2)? == Some(scope.identity_incarnation),
         "Current body generation differs"
     );
-    decode_body(tx, scope, family, id, payload, revision, material, None).map(Some)
+    decode_body(
+        tx,
+        scope,
+        family,
+        id,
+        payload,
+        Some(revision),
+        material,
+        None,
+    )
+    .map(Some)
 }
 
 // Shared decoding and accounting, not read authority. Live callers validate
@@ -713,7 +724,7 @@ fn decode_body(
     family: CurrentFamily,
     id: &str,
     payload: &str,
-    revision: i64,
+    revision: Option<i64>,
     material: &mut InputReadMaterial<'_>,
     mut costs: Option<&mut event_page::EventPageCosts>,
 ) -> Result<Arc<OwnedCurrentRecord>> {

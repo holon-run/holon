@@ -90,7 +90,7 @@ fn current_read_scope_watermark_uses_revision_order() -> Result<()> {
            COALESCE((SELECT MAX(current_read_revision) FROM queue_entries
                      WHERE agent_id=?1 AND identity_incarnation=?2),0),
            COALESCE((SELECT MAX(current_read_revision) FROM audit_events
-                     WHERE agent_id=?1 AND identity_incarnation=?2),0),
+                     WHERE agent_id=?1 AND identity_incarnation=?2 AND current_read_revision IS NOT NULL),0),
            COALESCE((SELECT MAX(prune_revision) FROM current_read_prune_tombstones
                      WHERE agent_id=?1 AND identity_incarnation=?2),0)
          )",
@@ -105,7 +105,7 @@ fn current_read_scope_watermark_uses_revision_order() -> Result<()> {
     ] {
         assert!(
             details.iter().any(|detail| detail.contains(&format!(
-                "USING COVERING INDEX {index} (agent_id=? AND identity_incarnation=?)"
+                "USING COVERING INDEX {index} (agent_id=? AND identity_incarnation=?"
             ))),
             "{details:?}"
         );

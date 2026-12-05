@@ -35,52 +35,46 @@ fn canonical_current_schema_installed(tx: &Transaction<'_>) -> Result<bool> {
     Ok(false)
 }
 
-/// The real Event append is also used by repair/diagnostic paths that don't
-/// publish a Current ACK. Attribute its new row without attributing raw SQL
-/// imports, and without inferring an owner when no exact identity exists.
-pub(super) fn stamp_appended_event(tx: &Transaction<'_>, agent_id: &str, id: &str) -> Result<()> {
-    if !canonical_current_schema_installed(tx)? {
-        return Ok(());
+pub(super) fn prepare_event_append(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    let installed = canonical_current_schema_installed(tx)?;
+    if installed {
+        ensure!(
+            !address_was_pruned(tx, CurrentFamily::Event, id)?,
+            "Current Event address was pruned"
+        );
     }
-    let incarnation: Option<u64> = tx
+    Ok(installed)
+}
+
+/// Attribute a new agent Event to exact cold history without granting live authority.
+pub(super) fn own_appended_event_history(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    id: &str,
+) -> Result<()> {
+    let incarnation: Option<i64> = tx
         .query_row(
             "SELECT CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1
-                     WHEN json_type(payload_json,'$.incarnation')='integer'
-                     THEN json_extract(payload_json,'$.incarnation') END
-         FROM agent_identities
-         WHERE agent_id=?1 AND status='active'
-           AND json_extract(payload_json,'$.agent_id')=?1
-           AND json_extract(payload_json,'$.status')=status",
+                         WHEN json_type(payload_json,'$.incarnation')='integer'
+                         THEN json_extract(payload_json,'$.incarnation') END
+             FROM agent_identities
+             WHERE agent_id=?1 AND status='active'
+               AND json_extract(payload_json,'$.agent_id')=?1
+               AND json_extract(payload_json,'$.status')=status",
             [agent_id],
             |row| row.get(0),
         )
         .optional()?
         .flatten();
-    let Some(identity_incarnation) = incarnation.filter(|&generation| generation > 0) else {
-        return Ok(());
-    };
-    let scope = InputEvidenceScope {
-        agent_id: agent_id.to_owned(),
-        identity_incarnation,
-    };
-    let revision = current_revision(tx, &scope)?
-        .checked_add(1)
-        .context("Current revision overflow")?;
-    ensure!(
-        tx.execute(
-            CurrentFamily::Event.stamp_sql(),
-            params![id, identity_incarnation, revision, agent_id, None::<u64>]
-        )? == 1,
-        "Current Event append did not own its new row"
-    );
-    Ok(())
-}
-
-pub(super) fn reject_pruned_event_append(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    if canonical_current_schema_installed(tx)? {
+    if let Some(incarnation) = incarnation.filter(|&generation| generation > 0) {
         ensure!(
-            !address_was_pruned(tx, CurrentFamily::Event, id)?,
-            "Current Event address was pruned"
+            tx.execute(
+                "UPDATE audit_events SET identity_incarnation=?2
+                 WHERE audit_event_id=?1 AND agent_id=?3
+                   AND identity_incarnation IS NULL AND current_read_revision IS NULL",
+                params![id, incarnation, agent_id],
+            )? == 1,
+            "Event append did not own its new history row"
         );
     }
     Ok(())
@@ -137,7 +131,8 @@ pub(crate) enum CurrentRecord {
 #[derive(Debug)]
 pub(crate) struct OwnedCurrentRecord {
     pub(super) record: CurrentRecord,
-    pub(super) revision: i64,
+    // Finite Event history decodes bodies without conferring live authority.
+    pub(super) revision: Option<i64>,
     pub(super) _material: Arc<BudgetViewGuard>,
     pub(super) _address_material: Arc<BudgetViewGuard>,
 }
@@ -252,7 +247,7 @@ pub(super) fn current_revision(tx: &Transaction<'_>, scope: &InputEvidenceScope)
            COALESCE((SELECT MAX(current_read_revision) FROM queue_entries
                      WHERE agent_id=?1 AND identity_incarnation=?2),0),
            COALESCE((SELECT MAX(current_read_revision) FROM audit_events
-                     WHERE agent_id=?1 AND identity_incarnation=?2),0),
+                     WHERE agent_id=?1 AND identity_incarnation=?2 AND current_read_revision IS NOT NULL),0),
            COALESCE((SELECT MAX(prune_revision) FROM current_read_prune_tombstones
                      WHERE agent_id=?1 AND identity_incarnation=?2),0)
          )",
@@ -670,15 +665,10 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         for guard in &self.guards {
             material.validate_guard_binding(guard)?;
         }
-        let next_revision = self
+        let revision = self
             .base_revision
             .checked_add(1)
             .context("Current revision overflow")?;
-        // A transaction can append more than one canonical Event, including
-        // helpers without an ACK slot. Coalesce acknowledged rows at its
-        // final waterline instead of trying to rewind past those inserts.
-        let observed_revision = current_revision(self.tx, &self.scope)?;
-        let revision = next_revision.max(observed_revision);
         let mut advanced = false;
         let mut queue_touched = false;
         let mut event_touched = false;
@@ -736,20 +726,17 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                         match slot.original {
                             OriginalAddress::MayWrite =>
                                 original_owner == Some(self.scope.identity_incarnation),
-                            OriginalAddress::MayBirth =>
-                                original_owner.is_none()
-                                    || (family == CurrentFamily::Event
-                                        && original_owner == Some(self.scope.identity_incarnation)
-                                        && row.get::<_, Option<i64>>(3)?.is_some_and(|rev| rev
-                                            > self.base_revision
-                                            && rev <= revision)),
+                            // Only a row absent at original observation can be
+                            // prepared after the append attributes its history.
+                            OriginalAddress::MayBirth => original_owner.is_none()
+                                || (family == CurrentFamily::Event
+                                    && original_owner == Some(self.scope.identity_incarnation)
+                                    && row.get::<_, Option<i64>>(3)?.is_none()),
                             _ => false,
                         },
-                        "Current {family:?} preimage ownership diverged ({:?}, owner generation {original_owner:?}, expected {}, row revision {:?}, scope waterline {}..={revision})",
+                        "Current {family:?} preimage ownership diverged ({:?}, owner generation {original_owner:?}, expected {})",
                         slot.original,
                         self.scope.identity_incarnation,
-                        row.get::<_, Option<i64>>(3)?,
-                        self.base_revision,
                     );
                     let payload = row.get_ref(1)?.as_str()?;
                     let canonical_event = (family == CurrentFamily::Event)
@@ -821,7 +808,7 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
                     };
                     body = Some(Arc::new(OwnedCurrentRecord {
                         record,
-                        revision,
+                        revision: Some(revision),
                         _material: guard,
                         _address_material: self
                             .guards
@@ -882,7 +869,7 @@ impl<'tx, 'conn> OriginalCurrentWrites<'tx, 'conn> {
         let revision = if advanced {
             revision
         } else {
-            observed_revision
+            self.base_revision
         };
         let query_source = self.query_source.take();
         let queue_posture = queue_touched
@@ -1106,7 +1093,7 @@ impl CommittedCurrentWrites {
                 .validate_owned_material_binding(scope, ledger, 0)?;
             ensure!(
                 matches!(fact, CurrentAddressFact::Qualified(revision)
-                    if *revision > 0 && *revision == record.revision
+                    if *revision > 0 && Some(*revision) == record.revision
                          && u64::try_from(*revision).ok() == Some(self.revision))
                     && match record.record() {
                         CurrentRecord::Queue(value) =>

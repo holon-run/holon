@@ -1088,8 +1088,16 @@ fn current_raw_rows_and_late_addresses_do_not_gain_original_ack_authority() -> R
         Ok(())
     })?;
     assert!(!denied.is_complete());
-    // The append owns the canonical row, but did not observe the address for this ACK.
-    assert_eq!(qualified_count(&f)?, 1);
+    // The late append belongs to cold history, not to this ACK or a later one.
+    let ownership: (Option<u64>, Option<u64>) = f.db.connection()?.query_row(
+        "SELECT identity_incarnation,current_read_revision FROM audit_events WHERE audit_event_id=?1",
+        [&late.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(ownership, (Some(f.scope.identity_incarnation), None));
+    let denied = attempt(&f, &ledger, &late_keys, &late_keys, |_| Ok(()))?;
+    assert!(!denied.is_complete());
+    assert_eq!(qualified_count(&f)?, 0);
     let new = AuditEvent::legacy("new", serde_json::json!({}));
     let new_keys = [(CurrentFamily::Event, new.id.as_str())];
     let accepted = attempt(&f, &ledger, &new_keys, &new_keys, |tx| {
@@ -1097,7 +1105,9 @@ fn current_raw_rows_and_late_addresses_do_not_gain_original_ack_authority() -> R
         Ok(())
     })?;
     assert!(accepted.is_complete());
-    assert_eq!(qualified_count(&f)?, 2);
+    assert_eq!(accepted.base_revision, 0);
+    assert_eq!(accepted.revision, 1);
+    assert_eq!(qualified_count(&f)?, 1);
     Ok(())
 }
 
@@ -1108,7 +1118,8 @@ fn current_finalizer_failure_rolls_back_original_business_and_revision() -> Resu
     f.db.connection()?.execute_batch(
         "CREATE TRIGGER current_finalizer_fault
          BEFORE UPDATE OF current_read_revision ON audit_events
-         WHEN OLD.current_read_revision IS NOT NULL
+         WHEN OLD.identity_incarnation > 0
+          AND OLD.current_read_revision IS NULL AND NEW.current_read_revision > 0
          BEGIN SELECT RAISE(ABORT,'Current finalizer fault'); END;",
     )?;
     let event = AuditEvent::legacy("rollback", serde_json::json!({}));

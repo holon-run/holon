@@ -224,7 +224,7 @@ pub(crate) fn prepare_event_page_with_scan(
                 CurrentFamily::Event,
                 id,
                 payload,
-                row.get(5)?,
+                None,
                 &mut material,
                 Some(&mut costs),
             )?;
@@ -278,7 +278,7 @@ fn event_page_sql(descending: bool, has_upper: bool, filtered: bool) -> String {
     let direction = if descending { "DESC" } else { "ASC" };
     let upper_op = if has_upper { "<" } else { "<=" };
     let bounds = format!("{CURRENT_EVENT_SCOPE} AND event_seq>?3 AND event_seq{upper_op}?4");
-    let columns = "audit_event_id,event_seq,data_json,kind,created_at,current_read_revision";
+    let columns = "audit_event_id,event_seq,data_json,created_at";
     if filtered {
         let key = holon_storage::schema::EVENT_PAGE_KIND_KEY;
         // Two disjoint, ordered index ranges. The fallback cannot be dropped:

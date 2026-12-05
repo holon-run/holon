@@ -262,6 +262,122 @@ fn current_upgrade_transfers_old_acknowledgements_but_not_drift_or_negative_evid
 }
 
 #[test]
+fn current_upgrade_binds_exact_episode_receipts_only_to_cold_history() -> Result<()> {
+    use holon_domain::episode_memory::{
+        EpisodeMemoryAuditBinding, EpisodeMemoryOutcome, EpisodeMemoryReceipt,
+    };
+    use holon_domain::{EpisodeMemoryInvocation, EpisodeMemoryKey};
+    use holon_storage::episode_continuity::{
+        insert_episode_memory_result_tx, EPISODE_MEMORY_PHASE,
+    };
+
+    let (mut connection, _) = legacy(0)?;
+    migrate_to(&mut connection, 128)?;
+    let tx = connection.transaction()?;
+    let mut events = std::collections::BTreeMap::new();
+    for kind in [
+        "exact",
+        "wrong-epoch",
+        "wrong-seq",
+        "fenced",
+        "ambiguous",
+        "unbound",
+    ] {
+        let (event, inserted) = append_audit_event_tx(
+            &tx,
+            Some(AGENT),
+            &AuditEvent::legacy(kind, serde_json::json!({})),
+        )?;
+        assert!(inserted);
+        events.insert(kind, event);
+    }
+    let binding = |kind: &str| {
+        let event = &events[kind];
+        EpisodeMemoryAuditBinding {
+            audit_event_id: event.id.clone(),
+            event_seq: event.event_seq,
+            event_log_epoch: event.event_log_epoch.clone(),
+        }
+    };
+    let mut wrong_epoch = binding("wrong-epoch");
+    wrong_epoch.event_log_epoch = "another-log".into();
+    let mut wrong_seq = binding("wrong-seq");
+    wrong_seq.event_seq += 1;
+    for (incarnation, audit_bindings) in [
+        (1, vec![binding("ambiguous")]),
+        (
+            2,
+            vec![
+                binding("exact"),
+                binding("fenced"),
+                binding("ambiguous"),
+                wrong_epoch,
+                wrong_seq,
+            ],
+        ),
+    ] {
+        insert_episode_memory_result_tx(
+            &tx,
+            &EpisodeMemoryReceipt {
+                phase: EPISODE_MEMORY_PHASE.into(),
+                key: EpisodeMemoryKey {
+                    agent_id: AGENT.into(),
+                    identity_incarnation: incarnation,
+                    actual_dispatch_turn_id: format!("turn-{incarnation}"),
+                },
+                invocation: EpisodeMemoryInvocation {
+                    message_id: "message".into(),
+                    turn_index: 1,
+                },
+                command_digest: "digest".into(),
+                outcome: EpisodeMemoryOutcome {
+                    episode_memory_changed: false,
+                    business_fields_changed: false,
+                    boundary_reason: None,
+                    finalized_episode_id: None,
+                    previous_builder_id: None,
+                    active_builder_id: None,
+                    compression_epoch_before: 0,
+                    compression_epoch_after: 0,
+                    archived_episode_count_before: 0,
+                    archived_episode_count_after: 0,
+                },
+                agent_control_revision: 1,
+                audit_bindings,
+                index_bindings: vec![],
+                committed_at: events["exact"].created_at,
+            },
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO current_read_revisions VALUES (?1,2,7)",
+        [AGENT],
+    )?;
+    tx.execute(
+        "INSERT INTO current_read_qualification VALUES (?1,2,'event',?2,7,'unprepared',NULL)",
+        params![AGENT, events["fenced"].id],
+    )?;
+    tx.commit()?;
+    apply_migration(&mut connection, current_migration())?;
+    let fence_revision: i64 = connection.query_row(
+        "SELECT prune_revision FROM current_read_prune_tombstones
+         WHERE agent_id=?1 AND identity_incarnation=2 AND family='event' AND record_id=?2",
+        params![AGENT, events["fenced"].id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fence_revision, 7);
+    for (kind, event) in events {
+        let version: (Option<i64>, Option<i64>) = connection.query_row(
+            "SELECT identity_incarnation,current_read_revision FROM audit_events WHERE audit_event_id=?1",
+            [&event.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(version, ((kind == "exact").then_some(2), None), "{kind}");
+    }
+    Ok(())
+}
+
+#[test]
 fn current_upgrade_requires_original_mandatory_input_membership() -> Result<()> {
     for sql in [
         "UPDATE input_evidence_eligibility SET mandatory=0 WHERE family='message' AND record_id='source-01'",

@@ -7,8 +7,8 @@ ALTER TABLE queue_entries ADD COLUMN current_read_revision INTEGER
 ALTER TABLE audit_events ADD COLUMN identity_incarnation INTEGER
   CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
 ALTER TABLE audit_events ADD COLUMN current_read_revision INTEGER
-  CHECK ((identity_incarnation IS NULL) = (current_read_revision IS NULL)
-     AND (current_read_revision IS NULL OR (typeof(current_read_revision) = 'integer' AND current_read_revision > 0)));
+  CHECK (current_read_revision IS NULL
+     OR (identity_incarnation IS NOT NULL AND typeof(current_read_revision) = 'integer' AND current_read_revision > 0));
 
 CREATE INDEX idx_queue_entries_current_scope_status ON queue_entries(agent_id, identity_incarnation, status)
   WHERE identity_incarnation IS NOT NULL;
@@ -19,7 +19,7 @@ CREATE INDEX idx_audit_events_current_scope_seq ON audit_events(agent_id, identi
 CREATE INDEX idx_queue_entries_current_scope_revision ON queue_entries(agent_id, identity_incarnation, current_read_revision)
   WHERE identity_incarnation IS NOT NULL;
 CREATE INDEX idx_audit_events_current_scope_revision ON audit_events(agent_id, identity_incarnation, current_read_revision)
-  WHERE identity_incarnation IS NOT NULL;
+  WHERE identity_incarnation IS NOT NULL AND current_read_revision IS NOT NULL;
 
 -- A fence outlives its canonical body and carries no payload.
 CREATE TABLE current_read_prune_tombstones (
