@@ -19,6 +19,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["rt", "macros", "fs"] }
+url = "2.5"
 
 [dev-dependencies]
 holon-provider = { version = "0.1.0", path = "../holon-provider", features = ["runtime-tests"] }
