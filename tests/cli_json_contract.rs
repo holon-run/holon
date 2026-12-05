@@ -1762,7 +1762,7 @@ fn agent_delete_malformed_caller_declaration_fails_closed() {
     );
 
     // The target was untouched: the request never left the process.
-    let status = run_json_with_env(&home, &["agent", "get", "caller-fixture"], &envs);
+    let status = run_json_with_env_retrying_busy(&home, &["agent", "get", "caller-fixture"], &envs);
     assert_eq!(status["identity"]["agent_id"], json!("caller-fixture"));
 }
 
