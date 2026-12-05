@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     runtime_db::{
-        current_query::{prepare, prepare_event_page, CurrentSelection},
-        current_read_writes,
         evidence::{
             append_audit_event_tx, append_message_tx, upsert_agent_identity_tx,
             upsert_agent_state_tx,
@@ -32,7 +29,7 @@ fn migrate_to(connection: &mut Connection, version: i64) -> Result<()> {
 fn current_migration() -> &'static Migration {
     MIGRATIONS
         .iter()
-        .find(|migration| migration.version == current_read_writes::VERSION)
+        .find(|migration| migration.name == "canonical_current_read_ownership")
         .unwrap()
 }
 
@@ -129,255 +126,253 @@ fn legacy(count: usize) -> Result<(Connection, Vec<MessageEnvelope>)> {
     Ok((connection, messages))
 }
 
-fn qualified_count(connection: &Connection) -> Result<usize> {
-    let exists: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='current_read_qualification')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Ok(0);
-    }
+fn queue_version(connection: &Connection, id: &str) -> Result<(Option<i64>, Option<i64>)> {
     Ok(connection.query_row(
-        "SELECT COUNT(*) FROM current_read_qualification",
-        [],
-        |row| row.get(0),
+        "SELECT identity_incarnation,current_read_revision FROM queue_entries WHERE message_id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?)
 }
 
-fn assert_history_is_unqualified(connection: &Connection) -> Result<()> {
-    let history_tables: usize = connection.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'event_history_%'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(history_tables, 0);
-    let qualified_events: usize = connection.query_row(
-        "SELECT COUNT(*) FROM current_read_qualification WHERE family='event'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(qualified_events, 0);
-    Ok(())
-}
-
 #[test]
-fn current_upgrade_adopts_only_fixed_pending_queues_and_no_event_history() -> Result<()> {
-    let (mut connection, messages) = legacy(1)?;
-    migrate_to(&mut connection, current_read_writes::VERSION)?;
-    assert_eq!(qualified_count(&connection)?, 1);
-    assert_history_is_unqualified(&connection)?;
-    let scope = InputEvidenceScope {
-        agent_id: AGENT.into(),
-        identity_incarnation: 1,
-    };
-    let selection = CurrentSelection {
-        queue_ids: [messages[0].id.clone()].into_iter().collect(),
-        ..Default::default()
-    };
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    {
-        let tx = connection.transaction()?;
-        let query = prepare(&tx, &scope, Some(&selection), &ledger, (1024 * 1024, 1024))?;
-        let _captured = query.capture(&selection, &ledger)?;
-        assert!(query.queue_record(&messages[0].id)?.is_some());
-        let history = CurrentSelection {
-            events_after: Some(0),
-            ..Default::default()
-        };
-        assert!(prepare(&tx, &scope, Some(&history), &ledger, (1024 * 1024, 1024)).is_err());
-    }
-    apply_migration(&mut connection, current_migration())?;
-    assert_eq!(qualified_count(&connection)?, 1);
-    Ok(())
-}
-
-#[test]
-fn offline_event_before_upgrade_is_readable_without_history_qualification() -> Result<()> {
-    let (mut connection, _messages) = legacy(1)?;
-    let scope = InputEvidenceScope {
-        agent_id: AGENT.into(),
-        identity_incarnation: 1,
-    };
-    let event = AuditEvent::legacy("offline-before-history", serde_json::json!({}));
-    {
-        let tx = connection.transaction()?;
-        append_audit_event_tx(&tx, Some(AGENT), &event)?;
-        tx.commit()?;
-    }
-    migrate_to(&mut connection, current_read_writes::VERSION)?;
-    assert_history_is_unqualified(&connection)?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let tx = connection.transaction()?;
-    let page = prepare_event_page(
-        &tx,
-        &scope,
-        &ledger,
-        None,
-        Some(0),
-        10,
-        crate::storage::EventLogPageOrder::Asc,
-        |_| true,
-    )?;
-    assert!(page.events().any(|stored| stored.id == event.id));
-    assert_history_is_unqualified(&tx)?;
-    Ok(())
-}
-
-#[test]
-fn current_upgrade_preserves_finite_history_without_granting_live_qualification() -> Result<()> {
-    let (mut connection, _messages) = legacy(1)?;
-    // Give the legacy database real Events before the Current cut.
-    {
-        let tx = connection.transaction()?;
-        for index in 0..3 {
-            let mut event =
-                AuditEvent::legacy("legacy_history", serde_json::json!({"index": index}));
-            event.id = format!("legacy-event-{index}");
-            append_audit_event_tx(&tx, Some(AGENT), &event)?;
-        }
-        tx.commit()?;
-    }
-    let expected_ids = {
-        let mut statement = connection.prepare(
-            "SELECT audit_event_id FROM audit_events WHERE agent_id=?1 ORDER BY event_seq",
-        )?;
-        let ids = statement
-            .query_map([AGENT], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ids
-    };
-    migrate_to(&mut connection, current_read_writes::VERSION)?;
-    let scope = InputEvidenceScope {
-        agent_id: AGENT.into(),
-        identity_incarnation: 1,
-    };
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    assert_eq!(qualified_count(&connection)?, 1);
-    assert_history_is_unqualified(&connection)?;
-    {
-        let tx = connection.transaction()?;
-        // Live Current selection still refuses the legacy Event window.
-        let history = CurrentSelection {
-            events_after: Some(0),
-            ..Default::default()
-        };
-        assert!(prepare(&tx, &scope, Some(&history), &ledger, (1024 * 1024, 1024)).is_err());
-        // Finite history reads ordinary archived bodies without live qualification.
-        let page = prepare_event_page(
-            &tx,
-            &scope,
-            &ledger,
-            None,
-            Some(0),
-            10,
-            crate::storage::EventLogPageOrder::Asc,
-            |_| true,
-        )?;
-        let ids = page
-            .events()
-            .map(|event| event.id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, expected_ids);
-        drop(page);
-        // History has no frozen ACK digest: it reads the current durable body.
-        tx.execute(
-            "UPDATE audit_events SET data_json=json_set(data_json,'$.data.index',999)
-             WHERE audit_event_id='legacy-event-1'",
-            [],
-        )?;
-        let updated = prepare_event_page(
-            &tx,
-            &scope,
-            &ledger,
-            None,
-            Some(0),
-            10,
-            crate::storage::EventLogPageOrder::Asc,
-            |_| true,
-        )?;
-        let event = updated
-            .events()
-            .find(|event| event.id == "legacy-event-1")
-            .context("updated archived event is present")?;
-        assert_eq!(serde_json::to_value(event)?["data"]["index"], 999);
-        assert_eq!(qualified_count(&tx)?, 1);
-        assert_history_is_unqualified(&tx)?;
-        assert!(prepare(&tx, &scope, Some(&history), &ledger, (1024 * 1024, 1024)).is_err());
-    }
-    Ok(())
-}
-
-#[test]
-fn current_upgrade_does_not_adopt_a_later_raw_queue_address() -> Result<()> {
-    let (mut connection, _) = legacy(1)?;
+fn current_upgrade_keeps_the_fixed_cut_without_legacy_shadow_writes() -> Result<()> {
+    let (mut connection, _) = legacy(3)?;
     freeze_episode_cut(&mut connection)?;
-    connection.execute(
-        "INSERT INTO queue_entries(message_id,agent_id,priority,status,created_at,updated_at,payload_json)
+    // Persist InputEvidence's own original capture before corrupting an independent Queue.
+    migrate_to(&mut connection, 102)?;
+    connection.execute_batch(
+        "UPDATE queue_entries SET priority='background' WHERE message_id='source-01';
+         DELETE FROM queue_entries WHERE message_id='source-02';
+         INSERT INTO queue_entries(message_id,agent_id,priority,status,created_at,updated_at,payload_json)
          SELECT 'late-queue',agent_id,priority,status,created_at,updated_at,
-                json_set(payload_json,'$.message_id','late-queue') FROM queue_entries",
+                json_set(payload_json,'$.message_id','late-queue')
+         FROM queue_entries WHERE message_id='source-00';",
+    )?;
+    migrate_to(&mut connection, current_migration().version)?;
+    assert_eq!(queue_version(&connection, "source-00")?, (Some(1), Some(1)));
+    assert_eq!(queue_version(&connection, "source-01")?, (None, None));
+    assert_eq!(queue_version(&connection, "late-queue")?, (None, None));
+    let (old_q, old_r, event_owners): (i64, i64, i64) = connection.query_row(
+        "SELECT (SELECT COUNT(*) FROM current_read_qualification),
+                (SELECT COUNT(*) FROM current_read_revisions),
+                (SELECT COUNT(identity_incarnation) FROM audit_events)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!((old_q, old_r, event_owners), (0, 0, 0));
+    // Applying a recorded migration again cannot qualify a repaired body.
+    connection.execute(
+        "UPDATE queue_entries SET priority='normal' WHERE message_id='source-01'",
         [],
     )?;
-    migrate_to(&mut connection, current_read_writes::VERSION)?;
-    assert_eq!(qualified_count(&connection)?, 1);
-    assert_eq!(
-        connection.query_row(
-            "SELECT COUNT(*) FROM current_read_qualification WHERE record_id='late-queue'",
-            [],
-            |row| row.get::<_, usize>(0),
-        )?,
-        0
-    );
+    apply_migration(&mut connection, current_migration())?;
+    assert_eq!(queue_version(&connection, "source-01")?, (None, None));
     Ok(())
 }
 
 #[test]
-fn current_upgrade_rejects_fixed_queue_or_canonical_column_drift() -> Result<()> {
-    for sql in [
-        "UPDATE queue_entries SET payload_json=json_set(payload_json,'$.priority','background')",
-        "UPDATE queue_entries SET status='processed'",
-        "UPDATE queue_entries SET priority='background'",
-        "UPDATE queue_entries SET updated_at='2026-12-01T00:00:00.000Z'",
-        "UPDATE queue_entries SET agent_id='foreign'",
+fn current_upgrade_transfers_old_acknowledgements_but_not_drift_or_negative_evidence() -> Result<()>
+{
+    let (mut connection, _) = legacy(5)?;
+    migrate_to(&mut connection, 128)?;
+    connection.execute_batch(
+        "INSERT INTO current_read_revisions VALUES ('current-upgrade',1,27),('current-upgrade',2,27);",
+    )?;
+    for (id, incarnation, revision, state) in [
+        ("source-00", 1, 23, "qualified"),
+        ("source-01", 1, 24, "qualified"),
+        ("source-02", 1, 25, "absent"),
+        ("source-03", 1, 26, "qualified"),
+        ("source-04", 2, 27, "unprepared"),
+        ("source-00", 2, 27, "unprepared"),
+        ("never-born", 1, 27, "unborn"),
     ] {
-        let (mut connection, _) = legacy(1)?;
-        migrate_to(&mut connection, current_read_writes::VERSION - 1)?;
-        connection.execute(sql, [])?;
-        assert!(
-            apply_migration(&mut connection, current_migration()).is_err(),
-            "{sql}"
-        );
-        assert_eq!(qualified_count(&connection)?, 0);
-    }
-    Ok(())
-}
-
-#[test]
-fn current_upgrade_rejects_message_rewrites_even_with_a_new_canonical_hash() -> Result<()> {
-    for cut in [
-        episode_migration_version(),
-        current_read_writes::VERSION - 1,
-    ] {
-        let (mut connection, _) = legacy(1)?;
-        freeze_episode_cut(&mut connection)?;
-        migrate_to(&mut connection, cut)?;
-        let original: String =
-            connection.query_row("SELECT payload_json FROM messages", [], |row| row.get(0))?;
-        let changed = original.replace("original", "tampered");
-        assert_eq!(original.len(), changed.len());
-        assert_ne!(original, changed);
+        let digest = if state == "qualified" {
+            let payload: String = connection.query_row(
+                "SELECT payload_json FROM queue_entries WHERE message_id=?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            Some(bytes_digest(payload.as_bytes()))
+        } else {
+            None
+        };
         connection.execute(
-            "UPDATE messages SET payload_json=?1,content_hash=?2",
-            params![
-                changed,
-                format!("sha256:{}", bytes_digest(changed.as_bytes()))
-            ],
+            "INSERT INTO current_read_qualification VALUES (?1,?2,'queue',?3,?4,?5,?6)",
+            params![AGENT, incarnation, id, revision, state, digest],
         )?;
-        assert!(
-            migrate_to(&mut connection, current_read_writes::VERSION).is_err(),
-            "cut={cut}"
-        );
-        assert_eq!(qualified_count(&connection)?, 0);
+    }
+    let (event_id, event_json): (String, String) = connection.query_row(
+        "SELECT audit_event_id,data_json FROM audit_events WHERE kind='old-event'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    connection.execute(
+        "INSERT INTO current_read_qualification VALUES (?1,2,'event',?2,17,'qualified',?3)",
+        params![AGENT, event_id, bytes_digest(event_json.as_bytes())],
+    )?;
+    connection.execute_batch(
+        "UPDATE queue_entries SET payload_json=json_set(payload_json,'$.priority','background')
+           WHERE message_id='source-01';
+         DELETE FROM queue_entries WHERE message_id='source-03';",
+    )?;
+    apply_migration(&mut connection, current_migration())?;
+    assert_eq!(
+        queue_version(&connection, "source-00")?,
+        (Some(1), Some(23))
+    );
+    for id in ["source-01", "source-02", "source-04"] {
+        assert_eq!(queue_version(&connection, id)?, (None, None), "{id}");
+    }
+    let event_version: (i64, i64) = connection.query_row(
+        "SELECT identity_incarnation,current_read_revision FROM audit_events WHERE audit_event_id=?1",
+        [&event_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(event_version, (2, 17));
+    let tombstones = connection
+        .prepare(
+            "SELECT record_id,identity_incarnation,prune_revision
+                  FROM current_read_prune_tombstones ORDER BY record_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        tombstones,
+        vec![
+            ("source-00".into(), 2, 27),
+            ("source-02".into(), 1, 25),
+            ("source-03".into(), 1, 26),
+            ("source-04".into(), 2, 27)
+        ]
+    );
+    let old_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM current_read_qualification",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(old_count, 8);
+    Ok(())
+}
+
+#[test]
+fn current_upgrade_binds_exact_episode_receipts_only_to_cold_history() -> Result<()> {
+    use holon_domain::episode_memory::{
+        EpisodeMemoryAuditBinding, EpisodeMemoryOutcome, EpisodeMemoryReceipt,
+    };
+    use holon_domain::{EpisodeMemoryInvocation, EpisodeMemoryKey};
+    use holon_storage::episode_continuity::{
+        insert_episode_memory_result_tx, EPISODE_MEMORY_PHASE,
+    };
+
+    let (mut connection, _) = legacy(0)?;
+    migrate_to(&mut connection, 128)?;
+    let tx = connection.transaction()?;
+    let mut events = std::collections::BTreeMap::new();
+    for kind in [
+        "exact",
+        "wrong-epoch",
+        "wrong-seq",
+        "fenced",
+        "ambiguous",
+        "unbound",
+    ] {
+        let (event, inserted) = append_audit_event_tx(
+            &tx,
+            Some(AGENT),
+            &AuditEvent::legacy(kind, serde_json::json!({})),
+        )?;
+        assert!(inserted);
+        events.insert(kind, event);
+    }
+    let binding = |kind: &str| {
+        let event = &events[kind];
+        EpisodeMemoryAuditBinding {
+            audit_event_id: event.id.clone(),
+            event_seq: event.event_seq,
+            event_log_epoch: event.event_log_epoch.clone(),
+        }
+    };
+    let mut wrong_epoch = binding("wrong-epoch");
+    wrong_epoch.event_log_epoch = "another-log".into();
+    let mut wrong_seq = binding("wrong-seq");
+    wrong_seq.event_seq += 1;
+    for (incarnation, audit_bindings) in [
+        (1, vec![binding("ambiguous")]),
+        (
+            2,
+            vec![
+                binding("exact"),
+                binding("fenced"),
+                binding("ambiguous"),
+                wrong_epoch,
+                wrong_seq,
+            ],
+        ),
+    ] {
+        insert_episode_memory_result_tx(
+            &tx,
+            &EpisodeMemoryReceipt {
+                phase: EPISODE_MEMORY_PHASE.into(),
+                key: EpisodeMemoryKey {
+                    agent_id: AGENT.into(),
+                    identity_incarnation: incarnation,
+                    actual_dispatch_turn_id: format!("turn-{incarnation}"),
+                },
+                invocation: EpisodeMemoryInvocation {
+                    message_id: "message".into(),
+                    turn_index: 1,
+                },
+                command_digest: "digest".into(),
+                outcome: EpisodeMemoryOutcome {
+                    episode_memory_changed: false,
+                    business_fields_changed: false,
+                    boundary_reason: None,
+                    finalized_episode_id: None,
+                    previous_builder_id: None,
+                    active_builder_id: None,
+                    compression_epoch_before: 0,
+                    compression_epoch_after: 0,
+                    archived_episode_count_before: 0,
+                    archived_episode_count_after: 0,
+                },
+                agent_control_revision: 1,
+                audit_bindings,
+                index_bindings: vec![],
+                committed_at: events["exact"].created_at,
+            },
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO current_read_revisions VALUES (?1,2,7)",
+        [AGENT],
+    )?;
+    tx.execute(
+        "INSERT INTO current_read_qualification VALUES (?1,2,'event',?2,7,'unprepared',NULL)",
+        params![AGENT, events["fenced"].id],
+    )?;
+    tx.commit()?;
+    apply_migration(&mut connection, current_migration())?;
+    let fence_revision: i64 = connection.query_row(
+        "SELECT prune_revision FROM current_read_prune_tombstones
+         WHERE agent_id=?1 AND identity_incarnation=2 AND family='event' AND record_id=?2",
+        params![AGENT, events["fenced"].id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fence_revision, 7);
+    for (kind, event) in events {
+        let version: (Option<i64>, Option<i64>) = connection.query_row(
+            "SELECT identity_incarnation,current_read_revision FROM audit_events WHERE audit_event_id=?1",
+            [&event.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(version, ((kind == "exact").then_some(2), None), "{kind}");
     }
     Ok(())
 }
@@ -385,25 +380,22 @@ fn current_upgrade_rejects_message_rewrites_even_with_a_new_canonical_hash() -> 
 #[test]
 fn current_upgrade_requires_original_mandatory_input_membership() -> Result<()> {
     for sql in [
-        "UPDATE input_evidence_eligibility SET mandatory=0 WHERE family='message'",
-        "DELETE FROM input_evidence_eligibility WHERE family='message'",
-        "DELETE FROM input_evidence_captures",
-        "DELETE FROM messages",
+        "UPDATE input_evidence_eligibility SET mandatory=0 WHERE family='message' AND record_id='source-01'",
+        "DELETE FROM input_evidence_eligibility WHERE family='message' AND record_id='source-01'",
+        "DELETE FROM messages WHERE evidence_id='source-01'",
     ] {
-        let (mut connection, _) = legacy(1)?;
-        migrate_to(&mut connection, current_read_writes::VERSION - 1)?;
+        let (mut connection, _) = legacy(2)?;
+        migrate_to(&mut connection, 128)?;
         connection.execute(sql, [])?;
-        assert!(
-            apply_migration(&mut connection, current_migration()).is_err(),
-            "{sql}"
-        );
-        assert_eq!(qualified_count(&connection)?, 0);
+        apply_migration(&mut connection, current_migration())?;
+        assert_eq!(queue_version(&connection, "source-00")?, (Some(1), Some(1)));
+        assert_eq!(queue_version(&connection, "source-01")?, (None, None), "{sql}");
     }
     Ok(())
 }
 
 #[test]
-fn current_upgrade_never_borrows_another_or_unbound_identity_scope() -> Result<()> {
+fn current_upgrade_never_borrows_another_or_unbound_seed_scope() -> Result<()> {
     for sql in [
         "UPDATE episode_continuity_seeds SET identity_incarnation=2",
         "UPDATE episode_continuity_seeds SET identity_incarnation=NULL",
@@ -416,139 +408,37 @@ fn current_upgrade_never_borrows_another_or_unbound_identity_scope() -> Result<(
         "UPDATE agent_identities SET payload_json=json_set(payload_json,'$.status','deleted')",
     ] {
         let (mut connection, _) = legacy(1)?;
-        migrate_to(&mut connection, current_read_writes::VERSION - 1)?;
+        migrate_to(&mut connection, 128)?;
         connection.execute(sql, [])?;
-        let _ = apply_migration(&mut connection, current_migration());
-        assert_eq!(qualified_count(&connection)?, 0, "{sql}");
+        apply_migration(&mut connection, current_migration())?;
+        assert_eq!(
+            queue_version(&connection, "source-00")?,
+            (None, None),
+            "{sql}"
+        );
     }
     Ok(())
 }
 
 #[test]
-fn current_upgrade_rolls_back_earlier_qualifications_and_retries_the_original_cut() -> Result<()> {
-    let (mut connection, messages) = legacy(2)?;
-    migrate_to(&mut connection, current_read_writes::VERSION - 1)?;
-    let original: String = connection.query_row(
-        "SELECT payload_json FROM queue_entries WHERE message_id=?1",
-        [&messages[1].id],
-        |row| row.get(0),
+fn current_upgrade_propagates_sqlite_failure_and_rolls_back() -> Result<()> {
+    let (mut connection, _) = legacy(1)?;
+    migrate_to(&mut connection, 128)?;
+    connection.execute_batch(
+        "CREATE TRIGGER broken_upgrade BEFORE UPDATE ON queue_entries
+         BEGIN SELECT RAISE(ABORT,'injected SQLite failure'); END;",
     )?;
-    connection.execute(
-        "UPDATE queue_entries SET payload_json=json_set(payload_json,'$.priority','background') WHERE message_id=?1",
-        [&messages[1].id],
-    )?;
-    assert!(apply_migration(&mut connection, current_migration()).is_err());
+    let error = apply_migration(&mut connection, current_migration()).unwrap_err();
+    assert!(error.downcast_ref::<rusqlite::Error>().is_some());
     assert_eq!(
         connection.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| row
             .get::<_, i64>(
             0
-        ),)?,
-        current_read_writes::VERSION - 1
+        ))?,
+        128
     );
-    assert_eq!(qualified_count(&connection)?, 0);
-    connection.execute(
-        "UPDATE queue_entries SET payload_json=?2 WHERE message_id=?1",
-        params![messages[1].id, original],
-    )?;
+    connection.execute_batch("DROP TRIGGER broken_upgrade;")?;
     apply_migration(&mut connection, current_migration())?;
-    assert_eq!(qualified_count(&connection)?, 2);
-    Ok(())
-}
-
-#[test]
-fn current_upgrade_is_not_a_startup_requalification_path() -> Result<()> {
-    let (mut connection, messages) = legacy(1)?;
-    migrate_to(&mut connection, current_read_writes::VERSION)?;
-    connection.execute(
-        "UPDATE current_read_qualification SET qualification_state='unprepared',content_digest=NULL,revision=2",
-        [],
-    )?;
-    apply_migration(&mut connection, current_migration())?;
-    assert_eq!(
-        connection.query_row(
-            "SELECT qualification_state FROM current_read_qualification WHERE record_id=?1",
-            [&messages[0].id],
-            |row| row.get::<_, String>(0),
-        )?,
-        "unprepared"
-    );
-    let tx = connection.transaction()?;
-    assert!(capture_tx(&tx).is_err());
-    Ok(())
-}
-
-#[test]
-fn current_upgrade_does_not_scan_history_bodies_outside_a_finite_page() -> Result<()> {
-    const HISTORY_EVENT_COUNT: usize = 65_537;
-
-    let (mut connection, _) = legacy(1)?;
-    migrate_to(&mut connection, current_read_writes::VERSION - 1)?;
-    let original: usize = connection.query_row(
-        "SELECT COUNT(*) FROM audit_events WHERE agent_id=?1",
-        [AGENT],
-        |r| r.get(0),
-    )?;
-    let history_end = {
-        let tx = connection.transaction()?;
-        let last: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(event_seq),0) FROM audit_events WHERE agent_id=?1",
-            [AGENT],
-            |r| r.get(0),
-        )?;
-        let mut insert = tx.prepare(
-            "INSERT INTO audit_events(audit_event_id,event_seq,agent_id,kind,created_at,data_json)
-            VALUES(?1,?2,?3,'fixture','2026-10-01T00:00:00Z','{}')",
-        )?;
-        for index in 0..HISTORY_EVENT_COUNT {
-            insert.execute(params![
-                format!("bulk-event-{index}"),
-                last + i64::try_from(index)? + 1,
-                AGENT
-            ])?;
-        }
-        drop(insert);
-        // An oversized non-text body cannot be decoded or adopted by an archive scan.
-        tx.execute(
-            "UPDATE audit_events SET data_json=?1 WHERE audit_event_id='bulk-event-0'",
-            [vec![0xffu8; 1024 * 1024 + 1]],
-        )?;
-        tx.commit()?;
-        u64::try_from(last + 1)?
-    };
-    apply_migration(&mut connection, current_migration())?;
-    let events: usize = connection.query_row(
-        "SELECT COUNT(*) FROM audit_events WHERE agent_id=?1",
-        [AGENT],
-        |r| r.get(0),
-    )?;
-    assert_eq!(events, original + HISTORY_EVENT_COUNT);
-    assert_eq!(qualified_count(&connection)?, 1);
-    assert_history_is_unqualified(&connection)?;
-    let scope = InputEvidenceScope {
-        agent_id: AGENT.into(),
-        identity_incarnation: 1,
-    };
-    let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits {
-        history_per_agent_bytes: 16 * 1024,
-        pending_per_agent_bytes: 16 * 1024,
-        ..Default::default()
-    })?;
-    let tx = connection.transaction()?;
-    // The cursor excludes the malformed archive, even with a much smaller material budget.
-    let page = prepare_event_page(
-        &tx,
-        &scope,
-        &ledger,
-        Some(history_end),
-        Some(0),
-        original + 1,
-        crate::storage::EventLogPageOrder::Asc,
-        |_| true,
-    )?;
-    assert_eq!(page.events().len(), original);
-    assert!(ledger.report()?.observed_bytes < 32 * 1024);
-    assert_history_is_unqualified(&tx)?;
-    drop(page);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
+    assert_eq!(queue_version(&connection, "source-00")?, (Some(1), Some(1)));
     Ok(())
 }

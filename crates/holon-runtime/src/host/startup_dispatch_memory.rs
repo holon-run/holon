@@ -2298,12 +2298,12 @@ mod tests {
                 &**event, &**current
             ));
             drop(execution);
-            let qualification: String = host.runtime_db().connection()?.query_row(
-                "SELECT qualification_state FROM current_read_qualification WHERE agent_id=?1 AND identity_incarnation=?2 AND family='event' AND record_id=?3",
+            let revision: u64 = host.runtime_db().connection()?.query_row(
+                "SELECT current_read_revision FROM audit_events WHERE agent_id=?1 AND identity_incarnation=?2 AND audit_event_id=?3",
                 params![scope.agent_id, scope.identity_incarnation, audit_event_id],
                 |row| row.get(0),
             )?;
-            assert_eq!(qualification, "qualified");
+            assert!(revision > 0);
             witness.finish_original_attempt();
             // Actual Finish ACK was lost. Session goes away, but the original
             // immutable whole receipt is sufficient for this phase's recovery.

@@ -43,13 +43,18 @@ fn canonical(connection: &Connection) -> Result<Vec<Vec<Vec<Value>>>> {
         .iter()
         .map(|table| {
             // Compare original business columns across the additive recovery
-            // (v83) and Scheduling ownership schema boundaries.
+            // (v83), Scheduling ownership and CurrentRead ownership schema
+            // boundaries; canonical ownership columns are covered by the
+            // CurrentRead upgrade tests.
             let projection = match *table {
                 "task_result_settlements" => {
                     "result_identity,agent_id,task_id,message_id,work_item_id,
                      rejoin_generation,parent_turn_id,state,activation_id,disposition,
                      created_at,updated_at,admitted_at,settled_at,deferred_reason,
                      deferred_at,next_recheck_at,payload_json"
+                }
+                "queue_entries" => {
+                    "message_id,agent_id,priority,status,created_at,updated_at,payload_json"
                 }
                 "timers" => {
                     "timer_id,agent_id,status,summary,created_at,duration_ms,interval_ms,

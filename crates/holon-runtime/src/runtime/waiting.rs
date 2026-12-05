@@ -3331,9 +3331,8 @@ mod mutation_tests {
             runtime
                 .runtime_db()
                 .transaction(|tx| {
-                    tx.execute(
-                        "DELETE FROM current_read_qualification WHERE family='event'",
-                        [],
+                    tx.execute_batch(
+                        "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
                     )?;
                     let page = crate::runtime_db::current_query::prepare_event_page(
                         tx,
@@ -3502,9 +3501,8 @@ mod mutation_tests {
         runtime
             .runtime_db()
             .transaction(|tx| {
-                tx.execute(
-                    "DELETE FROM current_read_qualification WHERE family='event'",
-                    [],
+                tx.execute_batch(
+                    "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
                 )?;
                 let page = crate::runtime_db::current_query::prepare_event_page(
                     tx,
@@ -3641,9 +3639,8 @@ mod mutation_tests {
         runtime
             .runtime_db()
             .transaction(|tx| {
-                tx.execute(
-                    "DELETE FROM current_read_qualification WHERE family='event'",
-                    [],
+                tx.execute_batch(
+                    "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
                 )?;
                 let page = crate::runtime_db::current_query::prepare_event_page(
                     tx,

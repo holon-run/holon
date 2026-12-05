@@ -190,7 +190,7 @@ fn independent_audit_faults_roll_back_event_qualification_and_receipt_not_prior_
         assert!(!f.db.audit_events().has_event_by_id(&event.id)?);
         assert_eq!(f.receipt_count()?, 0);
         let qualified: usize = f.db.connection()?.query_row(
-            "SELECT COUNT(*) FROM current_read_qualification WHERE record_id=?1",
+            "SELECT COUNT(*) FROM audit_events WHERE audit_event_id=?1 AND current_read_revision IS NOT NULL",
             [&event.id],
             |row| row.get(0),
         )?;
@@ -308,8 +308,8 @@ fn retiring_audit_observation_is_scope_checked_raw_and_never_a_command() -> Resu
     assert_eq!(observed.id, event.id);
     assert!(observed.event_seq > 0);
     assert!(!f.db.connection()?.query_row(
-        "SELECT EXISTS(SELECT 1 FROM current_read_qualification
-         WHERE agent_id=?1 AND identity_incarnation=?2 AND family='event' AND record_id=?3)",
+        "SELECT EXISTS(SELECT 1 FROM audit_events
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND audit_event_id=?3)",
         rusqlite::params![f.scope.agent_id, f.scope.identity_incarnation, event.id],
         |row| row.get::<_, bool>(0),
     )?);

@@ -3208,7 +3208,15 @@ impl RuntimeTransitionRepository<'_> {
         if let Some(native) = native_input.as_mut() {
             native.bind_query_source(input_query_source, memory_ledger)?;
         }
-        *original_current = if let Some(native) = native_input.as_mut() {
+        *original_current = if matches!(
+            prepared.command.as_ref(),
+            InputTransitionCommand::TaskResult(_)
+        ) && prepared.memory.is_none()
+        {
+            // Task-result recovery without an attached memory write owns no
+            // Current addresses. Do not read the Event log to make an empty ACK.
+            None
+        } else if let Some(native) = native_input.as_mut() {
             native.with_input_phase(tx, memory_ledger, memory_budget.as_mut(), |material| {
                 let mut current =
                     crate::runtime_db::current_read_writes::OriginalCurrentWrites::prepare(

@@ -4919,18 +4919,26 @@ pub(super) fn legacy_recovery_home(
         "ATTACH DATABASE ?1 AS original",
         [database.path().to_str().unwrap()],
     )?;
-    // Input-only history changes retain the original Current writer's proof,
-    // including negative facts; changed Queue/Event bytes still fail its digest.
+    // Input-only history changes retain the original Current writer's
+    // ownership and negative facts, not ownership inferred by the backfill.
     let tx = connection.transaction()?;
-    tx.execute_batch(
-        "DELETE FROM main.current_read_qualification;
-         DELETE FROM main.current_read_revisions;",
-    )?;
-    for table in ["current_read_revisions", "current_read_qualification"] {
+    for (table, key) in [
+        ("queue_entries", "message_id"),
+        ("audit_events", "audit_event_id"),
+    ] {
         tx.execute_batch(&format!(
-            "INSERT INTO main.\"{table}\" SELECT * FROM original.\"{table}\";"
+            "UPDATE main.{table} AS target
+             SET (identity_incarnation,current_read_revision) =
+                 (SELECT source.identity_incarnation,source.current_read_revision
+                  FROM original.{table} AS source
+                  WHERE source.{key}=target.{key} AND source.agent_id=target.agent_id);"
         ))?;
     }
+    tx.execute_batch(
+        "DELETE FROM main.current_read_prune_tombstones;
+         INSERT INTO main.current_read_prune_tombstones
+           SELECT * FROM original.current_read_prune_tombstones;",
+    )?;
     tx.commit()?;
     Ok(home)
 }
@@ -5591,14 +5599,13 @@ async fn p1_recovery_rejects_missing_or_foreign_snapshot_admission() {
             assert!(!error.is::<crate::runtime_error::IdleInputRecoveryRejection>());
         }
         let current_integrity = match invalid_evidence {
-            "queue_missing" => Some("Current absent address needs preparation"),
-            "queue_agent" => Some("Current body needs original writer preparation"),
+            "queue_agent" => Some("Current Queue body address differs"),
             "message_agent" => Some("message payload scope mismatch"),
             _ => None,
         };
         if let Some(expected) = current_integrity {
-            // The native Current boundary rejects live tampering before the
-            // attachment predicate. This is not attachment semantic coverage.
+            // Typed address validation still rejects a foreign body before
+            // the attachment predicate. A missing Queue is checked below.
             assert_eq!(error.to_string(), expected);
             assert!(!error.is::<crate::runtime_error::IdleInputRecoveryRejection>());
         }

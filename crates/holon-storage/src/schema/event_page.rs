@@ -35,5 +35,15 @@ pub const EVENT_PAGE_KIND_INDEX: &str = concat!(
     "),event_seq,created_at);"
 );
 
+// Do not parse unowned archive bodies while installing the scoped index.
+pub const CANONICAL_CURRENT_READ_OWNERSHIP_SCHEMA: &str = concat!(
+    include_str!("canonical_current_read_ownership.sql"),
+    "\n",
+    "CREATE INDEX idx_audit_events_current_scope_canonical_kind_seq \
+     ON audit_events(agent_id,identity_incarnation,(",
+    event_page_kind_key!(),
+    "),event_seq,created_at) WHERE identity_incarnation IS NOT NULL;"
+);
+
 #[cfg(test)]
 mod tests;

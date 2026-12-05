@@ -44,7 +44,8 @@ const ORIGINAL_ROWS: &[&str] = &[
     "SELECT * FROM agent_episode_continuity ORDER BY agent_id, identity_incarnation",
     "SELECT * FROM episode_continuity_seeds ORDER BY seed_id",
     "SELECT * FROM current_read_qualification ORDER BY agent_id, identity_incarnation, family, record_id",
-    "SELECT * FROM queue_entries ORDER BY message_id",
+    "SELECT message_id, agent_id, priority, status, created_at, updated_at, payload_json
+       FROM queue_entries ORDER BY message_id",
 ];
 const WRITES_TO_FORBID: &[&str] = &[
     "SELECT * FROM agent_identities ORDER BY agent_id",
@@ -253,8 +254,7 @@ async fn upgraded_orphan_queue_stays_cold_and_cannot_be_opened_or_recreated() ->
              VALUES (?1,1,1,'fresh_empty',NULL,?2)",
             rusqlite::params![registered, owner.created_at.to_rfc3339()],
         )?;
-        // Start with the registered owner's empty Current revision so its normal
-        // initialization does not look like a write to an orphan scope.
+        // The retired scope revision is retained for compatibility, not recovery.
         old.execute(
             "INSERT INTO current_read_revisions (agent_id,identity_incarnation,revision)
              VALUES (?1,1,0)",
@@ -275,6 +275,13 @@ async fn upgraded_orphan_queue_stays_cold_and_cannot_be_opened_or_recreated() ->
     let before = host
         .runtime_db()
         .with_read(|connection| snapshot(&connection, WRITES_TO_FORBID))?;
+    assert_eq!(
+        host.runtime_db().with_read(|connection| rows_on(
+            connection,
+            "SELECT identity_incarnation,current_read_revision FROM queue_entries ORDER BY message_id",
+        ))?,
+        vec![vec![Value::Null, Value::Null]; 2],
+    );
     assert!(host
         .recover_orphaned_queue_claims_at_startup()
         .await?
@@ -378,6 +385,74 @@ async fn default_runtime_cannot_claim_orphan_when_no_registered_fallback_exists(
         before
     );
     host.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn orphan_audit_and_continuation_block_registration_and_reincarnation() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let db = RuntimeDb::open_and_migrate(
+        home.path().join("runtime.sqlite"),
+        home.path().join("runtime.lock"),
+    )?;
+    let cases = [
+        ("raw-audit", "agent_orphan_records"),
+        ("only-continuation", "agent_orphan_records"),
+        ("owned-audit", "agent_ownership_inconsistent"),
+        ("owned-queue", "agent_ownership_inconsistent"),
+        ("only-prune", "agent_ownership_inconsistent"),
+    ];
+    db.transaction(|tx| {
+        tx.execute_batch(
+            "INSERT INTO audit_events
+               (audit_event_id,agent_id,kind,created_at,data_json,event_seq,identity_incarnation,current_read_revision)
+             VALUES ('raw-event','raw-audit','fixture','now','{}',1,NULL,NULL),
+                    ('owned-event','owned-audit','fixture','now','{}',1,3,7);
+             INSERT INTO work_item_continuations
+               (continuation_id,agent_id,suspended_work_item_id,active_work_item_id,
+                return_policy,state,created_at,updated_at,payload_json)
+             VALUES ('orphan-cont','only-continuation','missing-a','missing-b','resume','active','now','now','{}');
+             INSERT INTO current_read_prune_tombstones
+               (agent_id,identity_incarnation,family,record_id,prune_revision)
+             VALUES ('only-prune',3,'event','pruned-event',7);",
+        )?;
+        insert_legacy_queue_entry(tx, "owned-queue")?;
+        tx.execute(
+            "UPDATE queue_entries SET identity_incarnation=3,current_read_revision=7
+             WHERE agent_id='owned-queue'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let statements = [
+        "SELECT * FROM audit_events ORDER BY audit_event_id",
+        "SELECT * FROM queue_entries ORDER BY message_id",
+        "SELECT * FROM work_item_continuations ORDER BY continuation_id",
+        "SELECT * FROM current_read_prune_tombstones ORDER BY agent_id",
+    ];
+    let before = db.with_read(|connection| snapshot(connection, &statements))?;
+    let ledger = super::input_evidence_budget::InputEvidenceBudgetLedger::new(Default::default())?;
+    for (agent_id, reason) in cases {
+        let identities = db.agent_identities();
+        let registration = identities
+            .create_with_relations(&identity(agent_id), &Default::default())
+            .expect_err("orphaned records must not authorize registration");
+        assert!(
+            format!("{registration:#}").contains(reason),
+            "{registration:#}"
+        );
+        let rebuild = identities
+            .reincarnate_with_bootstrap_and_relations(agent_id, "fixture", &ledger, |_| {
+                panic!("rebuild callback ran without a canonical identity")
+            })
+            .expect_err("orphaned records must not authorize reincarnation");
+        assert!(format!("{rebuild:#}").contains(reason), "{rebuild:#}");
+        assert!(identities.latest(agent_id)?.is_none());
+    }
+    assert_eq!(
+        db.with_read(|connection| snapshot(connection, &statements))?,
+        before
+    );
     Ok(())
 }
 

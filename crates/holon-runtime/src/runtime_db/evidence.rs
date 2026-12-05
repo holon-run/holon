@@ -354,6 +354,8 @@ pub(crate) fn append_audit_event_tx(
     agent_id: Option<&str>,
     event: &AuditEvent,
 ) -> Result<(AuditEvent, bool)> {
+    let canonical_ownership =
+        agent_id.is_some() && super::current_read_writes::prepare_event_append(tx, &event.id)?;
     if let Some(existing) = audit_event_by_id_tx(tx, agent_id, &event.id)? {
         ensure_same_audit_event_content(&existing, event, "audit_event_id")?;
         return Ok((existing, false));
@@ -368,6 +370,9 @@ pub(crate) fn append_audit_event_tx(
     )?;
     insert_audit_event_with_sequence_tx(tx, agent_id, &event)?;
     if let Some(agent_id) = agent_id {
+        if canonical_ownership {
+            super::current_read_writes::own_appended_event_history(tx, agent_id, &event.id)?;
+        }
         super::write_queue::record_audit_insert(agent_id, event.event_seq);
     }
     Ok((event, true))

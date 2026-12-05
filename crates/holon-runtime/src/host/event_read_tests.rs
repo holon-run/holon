@@ -28,20 +28,26 @@ impl serde::Serialize for BorrowedEvents<'_> {
 async fn finite_history_cold_read_matches_original_page_without_activation_or_live_publication(
 ) -> Result<()> {
     let (_home, host) = fixture().await?;
+    let identity = host.ensure_default_agent_identity()?;
+    host.runtime_db().connection()?.execute_batch(
+        "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+    )?;
     let storage = host.agent_storage_read_only("default")?;
-    // A committed startup observation has no live Current qualification.
+    // An ordinary append is visible in cold history without live authority.
     let event = AuditEvent::legacy(
         "startup_external_side_effect_indeterminate",
         serde_json::json!({"index": 4}),
     );
     host.runtime_db()
         .audit_events()
-        .append(Some("default"), &event)?;
-    let revision: u64 = host.runtime_db().connection()?.query_row(
-        "SELECT revision FROM current_read_revisions WHERE agent_id='default'",
-        [],
-        |row| row.get(0),
-    )?;
+        .append(Some(&identity.agent_id), &event)?;
+    let columns = "SELECT identity_incarnation,current_read_revision
+                   FROM audit_events WHERE audit_event_id=?1";
+    let revision: (u64, Option<u64>) =
+        host.runtime_db()
+            .connection()?
+            .query_row(columns, [&event.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    assert_eq!(revision, (identity.incarnation, None));
     for order in [EventLogPageOrder::Asc, EventLogPageOrder::Desc] {
         let expected = storage.read_event_page_matching(None, Some(0), 1, order, |event| {
             event.data["index"].as_u64().unwrap() % 2 == 0
@@ -64,21 +70,29 @@ async fn finite_history_cold_read_matches_original_page_without_activation_or_li
         assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
     }
     assert!(host.inner.runtimes.read().await.agents.is_empty());
-    let after: u64 = host.runtime_db().connection()?.query_row(
-        "SELECT revision FROM current_read_revisions WHERE agent_id='default'",
-        [],
-        |row| row.get(0),
-    )?;
+    let after: (u64, Option<u64>) =
+        host.runtime_db()
+            .connection()?
+            .query_row(columns, [&event.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
     assert_eq!(
         after, revision,
         "reads must not create Current publications"
     );
-    let qualifications: usize = host.runtime_db().connection()?.query_row(
-        "SELECT COUNT(*) FROM current_read_qualification WHERE record_id=?1",
+    // An otherwise visible history body cannot override the address tombstone.
+    host.runtime_db().connection()?.execute(
+        "INSERT INTO current_read_prune_tombstones
+         SELECT agent_id,identity_incarnation,'event',audit_event_id,1
+         FROM audit_events WHERE audit_event_id=?1",
         [&event.id],
-        |row| row.get(0),
     )?;
-    assert_eq!(qualifications, 0);
+    let restored_id = event.id.as_str();
+    let page = host
+        .operator_event_page("default", None, Some(0), 5, EventLogPageOrder::Asc, |_| {
+            Ok(|candidate: &AuditEvent| candidate.id == restored_id)
+        })
+        .await?;
+    assert_eq!(page.events().len(), 0);
+    drop(page);
     host.shutdown().await?;
     Ok(())
 }

@@ -8,6 +8,61 @@ use holon_storage::migrations::{
 use rusqlite::{params, Connection};
 
 #[test]
+fn current_read_ownership_is_a_pair_of_positive_integers() -> Result<()> {
+    let mut conn = Connection::open_in_memory()?;
+    ensure_migration_table(&conn)?;
+    conn.execute_batch(
+        "CREATE TABLE queue_entries(message_id TEXT PRIMARY KEY, agent_id TEXT, status TEXT);
+         CREATE TABLE audit_events(audit_event_id TEXT PRIMARY KEY, agent_id TEXT,
+             event_seq INTEGER, kind TEXT, created_at TEXT, data_json TEXT);
+         INSERT INTO queue_entries VALUES ('existing','agent','queued');
+         INSERT INTO audit_events VALUES ('existing','agent',1,'kind','date','{}');",
+    )?;
+    let migration = MIGRATIONS.iter().find(|row| row.version == 129).unwrap();
+    for _ in 0..2 {
+        apply_migration(&mut conn, migration, |_, _| Ok(()))?;
+    }
+
+    for table in ["queue_entries", "audit_events"] {
+        let pair_sql = format!("SELECT identity_incarnation,current_read_revision FROM {table}");
+        let load = |row: &rusqlite::Row<'_>| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
+        };
+        assert_eq!(conn.query_row(&pair_sql, [], load)?, (None, None));
+        let update = format!("UPDATE {table} SET identity_incarnation=?1,current_read_revision=?2");
+        for invalid in [
+            params![None::<i64>, 1],
+            params![0, 1],
+            params![0, None::<i64>],
+            params![1, -1],
+            params![1.5, 1],
+            params![1, 1.5],
+        ] {
+            assert!(conn.execute(&update, invalid).is_err(), "{table}");
+        }
+        if table == "audit_events" {
+            conn.execute(&update, params![3, None::<i64>])?;
+            assert_eq!(conn.query_row(&pair_sql, [], load)?, (Some(3), None));
+        } else {
+            assert!(conn.execute(&update, params![3, None::<i64>]).is_err());
+        }
+        conn.execute(&update, params![3, 5])?;
+        assert_eq!(conn.query_row(&pair_sql, [], load)?, (Some(3), Some(5)));
+    }
+    let insert = "INSERT INTO current_read_prune_tombstones VALUES ('agent',?1,?2,'existing',?3)";
+    assert_eq!(conn.execute(insert, params![3, "queue", 5])?, 1);
+    for invalid in [
+        params![3, "queue", 5],
+        params![3, "timer", 5],
+        params![0, "queue", 5],
+        params![4, "queue", 1.5],
+    ] {
+        assert!(conn.execute(insert, invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn canonical_work_ownership_copies_bodyless_prunes_and_keeps_old_rows() -> Result<()> {
     let mut conn = Connection::open_in_memory()?;
     ensure_migration_table(&conn)?;

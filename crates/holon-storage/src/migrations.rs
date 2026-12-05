@@ -4757,6 +4757,11 @@ CREATE TABLE acp_model_requests (
         name: "canonical_scheduling_ownership",
         sql: schema::CANONICAL_SCHEDULING_OWNERSHIP_SCHEMA,
     },
+    Migration {
+        version: 129,
+        name: "canonical_current_read_ownership",
+        sql: schema::CANONICAL_CURRENT_READ_OWNERSHIP_SCHEMA,
+    },
 ];
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {
@@ -5045,7 +5050,7 @@ pub enum RuntimeBackfill {
     CanonicalSchedulingOwnership,
     TaskDomain,
     Scheduling,
-    CurrentRead,
+    CanonicalCurrentReadOwnership,
     DispatchMemory,
 }
 
@@ -5228,7 +5233,7 @@ fn apply_migration_transaction(
             Some(RuntimeBackfill::TaskDomain)
         }
         "qualified_scheduling_domain" => Some(RuntimeBackfill::Scheduling),
-        "original_current_read_qualification" => Some(RuntimeBackfill::CurrentRead),
+        "canonical_current_read_ownership" => Some(RuntimeBackfill::CanonicalCurrentReadOwnership),
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };

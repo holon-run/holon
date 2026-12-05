@@ -12,7 +12,6 @@ pub struct EventPageCosts {
     pub matched: usize,
     pub returned: usize,
     pub payload_bytes: usize,
-    pub hash: std::time::Duration,
     pub nodes: std::time::Duration,
     pub decode: std::time::Duration,
     pub filter: std::time::Duration,
@@ -161,8 +160,8 @@ pub(crate) fn prepare_event_page_with_scan(
         Some(&scope.agent_id),
     )?;
     let cursor_seq = tx.query_row(
-        "SELECT MAX(event_seq) FROM audit_events WHERE agent_id=?1",
-        [&scope.agent_id],
+        &format!("SELECT MAX(event_seq) FROM audit_events WHERE {CURRENT_EVENT_SCOPE}"),
+        params![scope.agent_id, scope.identity_incarnation],
         |row| row.get(0),
     )?;
     let mut events = Vec::new();
@@ -172,9 +171,20 @@ pub(crate) fn prepare_event_page_with_scan(
     let upper = upper.unwrap_or(i64::MAX);
     let mut statement = tx.prepare(&sql)?;
     let mut rows = if let Some(kind) = kind {
-        statement.query(params![scope.agent_id, lower, upper, kind])?
+        statement.query(params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            lower,
+            upper,
+            kind
+        ])?
     } else {
-        statement.query(params![scope.agent_id, lower, upper])?
+        statement.query(params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            lower,
+            upper
+        ])?
     };
     let mut has_more = false;
     let mut scanned_seq = None;
@@ -192,7 +202,7 @@ pub(crate) fn prepare_event_page_with_scan(
                 .context("stored audit event sequence is negative")?;
             let payload = row.get_ref(2)?.as_str()?;
             // SQLite's borrowed UTF-8 cell is the canonical input, not a
-            // reserialized value. Admit it before hashing or walking JSON.
+            // reserialized value. Admit it before walking JSON.
             if scan.is_some() && payload.len() > MAX_PAGE_PAYLOAD_BYTES - costs.payload_bytes {
                 if costs.scanned == 0 {
                     return Err(crate::runtime_error::RuntimeError::new(
@@ -208,16 +218,13 @@ pub(crate) fn prepare_event_page_with_scan(
             }
             costs.scanned += 1;
             costs.payload_bytes += payload.len();
-            let started = std::time::Instant::now();
-            let hash = digest(payload);
-            costs.hash += started.elapsed();
             let body = decode_body(
                 tx,
                 scope,
                 CurrentFamily::Event,
                 id,
                 payload,
-                hash,
+                None,
                 &mut material,
                 Some(&mut costs),
             )?;
@@ -270,15 +277,15 @@ pub(crate) fn prepare_event_page_with_scan(
 fn event_page_sql(descending: bool, has_upper: bool, filtered: bool) -> String {
     let direction = if descending { "DESC" } else { "ASC" };
     let upper_op = if has_upper { "<" } else { "<=" };
-    let bounds = format!("agent_id=?1 AND event_seq>?2 AND event_seq{upper_op}?3");
-    let columns = "audit_event_id,event_seq,data_json,kind,created_at";
+    let bounds = format!("{CURRENT_EVENT_SCOPE} AND event_seq>?3 AND event_seq{upper_op}?4");
+    let columns = "audit_event_id,event_seq,data_json,created_at";
     if filtered {
         let key = holon_storage::schema::EVENT_PAGE_KIND_KEY;
         // Two disjoint, ordered index ranges. The fallback cannot be dropped:
         // normalized kind alone says nothing about a legacy/corrupt body.
         format!(
             "SELECT {columns} FROM audit_events
-             WHERE {bounds} AND ({key})=?4
+             WHERE {bounds} AND ({key})=?5
              UNION ALL
              SELECT {columns} FROM audit_events
              WHERE {bounds} AND ({key}) IS NULL

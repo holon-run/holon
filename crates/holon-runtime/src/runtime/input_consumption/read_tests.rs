@@ -2210,7 +2210,7 @@ async fn idle_queue_read_keeps_original_body_material_until_last_holder() -> Res
 }
 
 #[tokio::test]
-async fn idle_queue_read_refuses_raw_tampered_and_unproven_absent_addresses() -> Result<()> {
+async fn idle_queue_read_returns_absence_but_rejects_unowned_and_foreign_rows() -> Result<()> {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();
     runtime.await_initial_resources().await;
@@ -2219,30 +2219,41 @@ async fn idle_queue_read_refuses_raw_tampered_and_unproven_absent_addresses() ->
     runtime.enqueue(message.clone()).await?;
     let material = material(runtime)?;
     assert!(runtime
-        .with_idle_read(None, &material, |read| read.queue("never-qualified"))
-        .is_err());
+        .with_idle_read(None, &material, |read| read.queue("no-such-address"))?
+        .is_none());
+    runtime.runtime_db().transaction(|tx| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE queue_entries SET identity_incarnation=identity_incarnation+1
+                 WHERE message_id=?1 AND identity_incarnation>0",
+                [&message.id],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    let material = self::material(runtime)?;
+    let error = runtime
+        .with_idle_read(None, &material, |read| read.queue(&message.id))
+        .err()
+        .context("foreign Queue generation was accepted")?;
+    assert_eq!(error.to_string(), "Current body generation differs");
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
-            "UPDATE queue_entries SET payload_json=json_set(payload_json,'$.status','interjected') WHERE message_id=?1",
+            "UPDATE queue_entries SET identity_incarnation=NULL,current_read_revision=NULL WHERE message_id=?1",
             [&message.id],
         )?;
         Ok(())
     })?;
     let material = self::material(runtime)?;
-    assert!(runtime
+    let error = runtime
         .with_idle_read(None, &material, |read| read.queue(&message.id))
-        .is_err());
-    runtime.runtime_db().transaction(|tx| {
-        tx.execute(
-            "DELETE FROM current_read_qualification WHERE family='queue' AND record_id=?1",
-            [&message.id],
-        )?;
-        Ok(())
-    })?;
-    let material = self::material(runtime)?;
-    assert!(runtime
-        .with_idle_read(None, &material, |read| read.queue(&message.id))
-        .is_err());
+        .err()
+        .context("unowned Queue row was accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "Current body needs original writer preparation"
+    );
     Ok(())
 }
 
@@ -2252,11 +2263,11 @@ async fn idle_queue_read_preserves_proven_absence_and_rejects_incarnation_drift(
     let runtime = harness.runtime();
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
-    // Establish the original Current namespace before inserting its negative fact.
+    // Establish the canonical Current namespace before inserting its negative fact.
     runtime.enqueue(message()).await?;
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
-            "INSERT INTO current_read_qualification VALUES(?1,?2,'queue',?3,1,'absent',NULL)",
+            "INSERT INTO current_read_prune_tombstones VALUES(?1,?2,'queue',?3,1)",
             params![
                 "default",
                 runtime.inner.identity_incarnation,

@@ -42,7 +42,7 @@ use tokio::time::{sleep, Duration};
 /// `crates/holon-storage/src/migrations.rs::MIGRATIONS`; the regeneration
 /// test in `crates/holon-runtime/src/host/tests/golden_db_fixture_tests.rs`
 /// fails if the fixtures disagree.
-const HEAD_SCHEMA_VERSION: i64 = 128;
+const HEAD_SCHEMA_VERSION: i64 = 129;
 
 struct SnapshotCase {
     file: &'static str,
@@ -298,6 +298,37 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 "{}: applied history",
                 case.file
             );
+            if matches!(case.source_schema_version, 123 | 125) {
+                let pending: (i64, i64) = connection.query_row(
+                    "SELECT e.identity_incarnation,e.current_read_revision
+                     FROM queue_entries e JOIN current_read_qualification q
+                       ON q.family='queue' AND q.record_id=e.message_id AND q.agent_id=e.agent_id
+                     WHERE e.message_id='golden-pending-v123'
+                       AND e.identity_incarnation=q.identity_incarnation
+                       AND e.current_read_revision=q.revision",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(pending.0, 1, "{}: pending Queue scope", case.file);
+                assert!(pending.1 > 0, "{}: pending Queue revision", case.file);
+                let (healthy, drifted): (Option<i64>, Option<i64>) = connection.query_row(
+                    "SELECT
+                       (SELECT identity_incarnation FROM audit_events
+                        WHERE agent_id='golden-agent-v123' AND kind='scheduler_posture_decision'
+                        ORDER BY event_seq LIMIT 1),
+                       (SELECT identity_incarnation FROM audit_events
+                        WHERE agent_id='golden-agent-v123' AND kind='work_item_plan_artifact_refreshed'
+                        ORDER BY event_seq LIMIT 1)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(
+                    (healthy, drifted),
+                    (Some(1), None),
+                    "{}: a healthy and a digest-drifted Event in the same migration",
+                    case.file
+                );
+            }
             if let Some((incarnation, revision)) = source_prune_scope {
                 assert_eq!(
                     connection.query_row(
