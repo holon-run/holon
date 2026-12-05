@@ -264,7 +264,10 @@ impl Default for McpHostState {
 /// (for example in in-memory unit tests).
 pub(crate) fn load_effective_mcp_config(host: &RuntimeHost) -> Result<McpConfigFile, McpHostError> {
     let path = persisted_config_path(&host.config().home_dir);
-    if !path.exists() {
+    if !path
+        .try_exists()
+        .map_err(|error| McpHostError::Storage(error.into()))?
+    {
         return Ok(host.config().stored_config.mcp.clone());
     }
     let cfg = load_persisted_config_at(&path).map_err(McpHostError::Storage)?;

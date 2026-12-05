@@ -8,6 +8,10 @@ use super::{
 };
 use crate::host::RuntimeHost;
 use chrono::{DateTime, TimeDelta, Utc};
+use holon_config::{
+    persisted_config_path, with_persisted_config_read_lock, McpGrantError,
+    McpInstallationConfigFile, ResolvedMcpEventGrant,
+};
 use holon_inbox::{
     mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
     InboxBinding, InboxError, IncomingEvent, IncomingPayload, McpSubscriptionOptions, NotifyPolicy,
@@ -27,6 +31,7 @@ const MAX_BURST_POLL_PAGES: usize = 8;
 const DEFAULT_POLL_MAX_EVENTS: u64 = 100;
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+const STREAM_AUTHORIZATION_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUMMARY_CHARS: usize = 240;
 const MAX_LABEL_CHARS: usize = 128;
 
@@ -45,7 +50,6 @@ pub(crate) async fn add_subscription(
 
     let installation_id = resolved.installation_id.clone();
     let installation = resolved.installation.clone();
-    let event_grant = resolved.event_grant.clone();
 
     // Connect and verify server capability + EventDescriptor + inputSchema
     // before admitting or modifying any inbox binding.
@@ -75,7 +79,7 @@ pub(crate) async fn add_subscription(
 
     let delivery_mode = select_delivery_mode(
         &descriptor.delivery,
-        &event_grant,
+        &resolved,
         request.delivery.unwrap_or_default(),
     )?;
 
@@ -414,41 +418,18 @@ async fn run_poll_worker(
                 None => break,
             };
 
-        let mcp_cfg = match load_effective_mcp_config(&host) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                record_health_degraded(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    &err.to_string(),
-                )
-                .await;
-                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                continue;
-            }
-        };
-
-        let resolved = match mcp_cfg.resolve_event_grant(
+        let installation = match check_worker_authorization(
+            &host,
             &owner_agent_id,
-            Some(&sub_cfg.installation_id),
-            &sub_cfg.event_name,
-            &sub_cfg.arguments,
-        ) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                record_health_degraded(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    &err.to_string(),
-                )
-                .await;
+            &binding_id,
+            generation,
+            &sub_cfg,
+        )
+        .await
+        {
+            Ok(installation) => installation,
+            Err(CommitError::StopWorker) => break,
+            Err(CommitError::Retryable) => {
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
                     break;
                 }
@@ -457,14 +438,14 @@ async fn run_poll_worker(
             }
         };
 
-        let min_poll_ms = resolved.installation.min_poll_interval_ms();
-        let transport_kind = resolved.installation.transport.kind_str().to_string();
+        let min_poll_ms = installation.min_poll_interval_ms();
+        let transport_kind = installation.transport.kind_str().to_string();
 
         if client.is_none() {
             let options = match build_connect_options(
                 &host.config().home_dir,
                 &sub_cfg.installation_id,
-                resolved.installation,
+                &installation,
                 host.inner.mcp_host.credential_lock.clone(),
             )
             .await
@@ -520,6 +501,26 @@ async fn run_poll_worker(
                 stop_loop = true;
                 break;
             }
+            match check_worker_authorization(
+                &host,
+                &owner_agent_id,
+                &binding_id,
+                generation,
+                &sub_cfg,
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(CommitError::StopWorker) => {
+                    stop_loop = true;
+                    break;
+                }
+                Err(CommitError::Retryable) => {
+                    next_delay = backoff;
+                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                    break;
+                }
+            }
             let Some(active_client) = client.as_mut() else {
                 break;
             };
@@ -538,14 +539,13 @@ async fn run_poll_worker(
 
             match poll_outcome {
                 Ok(page) => {
-                    backoff = INITIAL_RETRY_BACKOFF;
                     let page_cursor = (!page.cursor.is_empty()).then_some(page.cursor.clone());
                     let commit_res = commit_mcp_items(
                         &host,
                         &owner_agent_id,
                         &binding_id,
                         generation,
-                        &sub_cfg.installation_id,
+                        &sub_cfg,
                         &transport_kind,
                         &page.events,
                         page_cursor.as_deref(),
@@ -556,6 +556,7 @@ async fn run_poll_worker(
 
                     match commit_res {
                         Ok(outcome) => {
+                            backoff = INITIAL_RETRY_BACKOFF;
                             is_opening = false;
                             if let Some(next_cursor) = page_cursor {
                                 cursor = Some(next_cursor);
@@ -663,41 +664,18 @@ async fn run_stream_worker(
                 None => break,
             };
 
-        let mcp_cfg = match load_effective_mcp_config(&host) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                record_health_degraded(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    &err.to_string(),
-                )
-                .await;
-                if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
-                    break;
-                }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
-                continue;
-            }
-        };
-
-        let resolved = match mcp_cfg.resolve_event_grant(
+        let installation = match check_worker_authorization(
+            &host,
             &owner_agent_id,
-            Some(&sub_cfg.installation_id),
-            &sub_cfg.event_name,
-            &sub_cfg.arguments,
-        ) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                record_health_degraded(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    &err.to_string(),
-                )
-                .await;
+            &binding_id,
+            generation,
+            &sub_cfg,
+        )
+        .await
+        {
+            Ok(installation) => installation,
+            Err(CommitError::StopWorker) => break,
+            Err(CommitError::Retryable) => {
                 if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
                     break;
                 }
@@ -705,12 +683,12 @@ async fn run_stream_worker(
                 continue;
             }
         };
-        let transport_kind = resolved.installation.transport.kind_str().to_string();
+        let transport_kind = installation.transport.kind_str().to_string();
 
         let options = match build_connect_options(
             &host.config().home_dir,
             &sub_cfg.installation_id,
-            resolved.installation,
+            &installation,
             host.inner.mcp_host.credential_lock.clone(),
         )
         .await
@@ -783,7 +761,7 @@ async fn run_stream_worker(
             &owner_agent_id,
             &binding_id,
             generation,
-            &sub_cfg.installation_id,
+            &sub_cfg,
             &transport_kind,
             &[],
             initial_cursor.as_deref(),
@@ -812,8 +790,13 @@ async fn run_stream_worker(
         }
 
         let mut stop_permanently = false;
+        let mut recheck = tokio::time::interval_at(
+            tokio::time::Instant::now() + STREAM_AUTHORIZATION_INTERVAL,
+            STREAM_AUTHORIZATION_INTERVAL,
+        );
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        loop {
+        'messages: loop {
             let ttl_sleep = async {
                 match sub_cfg.expires_at {
                     Some(deadline) => {
@@ -824,29 +807,43 @@ async fn run_stream_worker(
                 }
             };
 
-            let next_msg = tokio::select! {
-                _ = cancel.cancelled() => {
-                    stop_permanently = true;
-                    break;
+            let next_msg = {
+                let receive = client.next_event_message(&mut handle);
+                tokio::pin!(receive, ttl_sleep);
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            stop_permanently = true;
+                            break 'messages;
+                        }
+                        _ = &mut ttl_sleep => {
+                            retire_subscription(&host, &owner_agent_id, &binding_id, generation, "retired: ttl expired").await;
+                            stop_permanently = true;
+                            break 'messages;
+                        }
+                        _ = recheck.tick() => {
+                            if let Err(error) = check_worker_authorization(
+                                &host, &owner_agent_id, &binding_id, generation, &sub_cfg,
+                            ).await {
+                                stop_permanently = matches!(error, CommitError::StopWorker);
+                                break 'messages;
+                            }
+                        }
+                        msg = &mut receive => break msg,
+                    }
                 }
-                _ = ttl_sleep => {
-                    retire_subscription(&host, &owner_agent_id, &binding_id, generation, "retired: ttl expired").await;
-                    stop_permanently = true;
-                    break;
-                }
-                msg = client.next_event_message(&mut handle) => msg,
             };
 
             match next_msg {
                 Some(EventStreamMessage::Active {
                     cursor, truncated, ..
                 }) => {
-                    if let Err(CommitError::StopWorker) = commit_mcp_items(
+                    if let Err(error) = commit_mcp_items(
                         &host,
                         &owner_agent_id,
                         &binding_id,
                         generation,
-                        &sub_cfg.installation_id,
+                        &sub_cfg,
                         &transport_kind,
                         &[],
                         cursor.as_deref(),
@@ -855,7 +852,7 @@ async fn run_stream_worker(
                     )
                     .await
                     {
-                        stop_permanently = true;
+                        stop_permanently = matches!(error, CommitError::StopWorker);
                         break;
                     }
                 }
@@ -866,7 +863,7 @@ async fn run_stream_worker(
                         &owner_agent_id,
                         &binding_id,
                         generation,
-                        &sub_cfg.installation_id,
+                        &sub_cfg,
                         &transport_kind,
                         &[item],
                         cursor.as_deref(),
@@ -904,12 +901,12 @@ async fn run_stream_worker(
                 }
                 Some(EventStreamMessage::Heartbeat { cursor }) => {
                     if let Some(cursor) = cursor {
-                        if let Err(CommitError::StopWorker) = commit_mcp_items(
+                        if let Err(error) = commit_mcp_items(
                             &host,
                             &owner_agent_id,
                             &binding_id,
                             generation,
-                            &sub_cfg.installation_id,
+                            &sub_cfg,
                             &transport_kind,
                             &[],
                             Some(&cursor),
@@ -918,7 +915,7 @@ async fn run_stream_worker(
                         )
                         .await
                         {
-                            stop_permanently = true;
+                            stop_permanently = matches!(error, CommitError::StopWorker);
                             break;
                         }
                     }
@@ -960,13 +957,74 @@ enum CommitError {
     Retryable,
 }
 
+enum AuthorizationError {
+    Revoked(&'static str),
+    Unavailable,
+}
+
+const AUTHORIZATION_UNAVAILABLE: &str = "MCP subscription authorization could not be checked";
+
+fn authorize_subscription(
+    host: &RuntimeHost,
+    agent_id: &str,
+    subscription: &PersistedMcpSubscriptionConfig,
+) -> Result<McpInstallationConfigFile, AuthorizationError> {
+    let cfg = load_effective_mcp_config(host).map_err(|_| AuthorizationError::Unavailable)?;
+    let resolved = cfg
+        .resolve_event_grant(
+            agent_id,
+            Some(&subscription.installation_id),
+            &subscription.event_name,
+            &subscription.arguments,
+        )
+        .map_err(|error| match error {
+            McpGrantError::SourceUnavailable(_) | McpGrantError::GrantDenied(_) => {
+                AuthorizationError::Revoked("revoked: grant removed or installation unavailable")
+            }
+            McpGrantError::AmbiguousSource { .. } => AuthorizationError::Unavailable,
+        })?;
+    if !resolved.allows_delivery(&subscription.delivery_mode) {
+        return Err(AuthorizationError::Revoked(
+            "revoked: delivery mode no longer granted",
+        ));
+    }
+    Ok(resolved.installation.clone())
+}
+
+async fn check_worker_authorization(
+    host: &RuntimeHost,
+    agent_id: &str,
+    binding_id: &str,
+    generation: u64,
+    subscription: &PersistedMcpSubscriptionConfig,
+) -> Result<McpInstallationConfigFile, CommitError> {
+    match authorize_subscription(host, agent_id, subscription) {
+        Ok(installation) => Ok(installation),
+        Err(AuthorizationError::Revoked(reason)) => {
+            retire_subscription(host, agent_id, binding_id, generation, reason).await;
+            Err(CommitError::StopWorker)
+        }
+        Err(AuthorizationError::Unavailable) => {
+            record_health_degraded(
+                host,
+                agent_id,
+                binding_id,
+                generation,
+                AUTHORIZATION_UNAVAILABLE,
+            )
+            .await;
+            Err(CommitError::Retryable)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit_mcp_items(
     host: &RuntimeHost,
     owner_agent_id: &str,
     binding_id: &str,
     generation: u64,
-    installation_id: &str,
+    subscription: &PersistedMcpSubscriptionConfig,
     transport_kind: &str,
     items: &[EventItem],
     remote_checkpoint: Option<&str>,
@@ -975,7 +1033,7 @@ async fn commit_mcp_items(
 ) -> Result<CommitOutcome, CommitError> {
     let normalized: Vec<NormalizedEvent> = items
         .iter()
-        .map(|item| normalize_event_item(item, installation_id, transport_kind))
+        .map(|item| normalize_event_item(item, &subscription.installation_id, transport_kind))
         .collect();
     let saw_terminal = normalized.iter().any(|ev| ev.terminal);
 
@@ -983,6 +1041,8 @@ async fn commit_mcp_items(
     let bid = binding_id.to_string();
     let checkpoint = remote_checkpoint.map(str::to_string);
     let now = Utc::now();
+    let auth_host = host.clone();
+    let subscription = subscription.clone();
 
     let result = host
         .with_inbox(move |store| {
@@ -1013,16 +1073,33 @@ async fn commit_mcp_items(
                 remote_checkpoint: checkpoint.as_deref(),
                 gap_detected,
             };
-            if activate_opening {
-                store.activate_and_ingest_batch(scope, &incoming, progress, now)
-            } else {
-                store.ingest_batch(scope, &incoming, progress, now)
-            }
+            let config_path = persisted_config_path(&auth_host.config().home_dir);
+            // Linearize authorization and inbox commit against operator writes.
+            with_persisted_config_read_lock(&config_path, || {
+                match authorize_subscription(&auth_host, &owner, &subscription) {
+                    Ok(_) => {}
+                    Err(AuthorizationError::Revoked(reason)) => {
+                        store.retire_mcp_subscription_binding(scope, reason, Utc::now())?;
+                        return Ok(None);
+                    }
+                    Err(AuthorizationError::Unavailable) => {
+                        return Err(InboxError::Invalid(AUTHORIZATION_UNAVAILABLE));
+                    }
+                }
+                let receipts = if activate_opening {
+                    store.activate_and_ingest_batch(scope, &incoming, progress, now)?
+                } else {
+                    store.ingest_batch(scope, &incoming, progress, now)?
+                };
+                Ok(Some(receipts))
+            })
+            .map_err(|_| InboxError::Invalid("failed to lock MCP configuration for delivery"))?
         })
         .await;
 
     match result {
-        Ok(receipts) => {
+        Ok(None) => Err(CommitError::StopWorker),
+        Ok(Some(receipts)) => {
             let inserted = receipts
                 .iter()
                 .filter(|r| matches!(r, Receipt::Inserted(_)))
@@ -1041,6 +1118,14 @@ async fn commit_mcp_items(
             ) => Err(CommitError::StopWorker),
             _ => {
                 warn!(binding_id = %binding_id, %error, "MCP inbox batch commit failed");
+                record_health_degraded(
+                    host,
+                    owner_agent_id,
+                    binding_id,
+                    generation,
+                    "MCP inbox batch commit failed",
+                )
+                .await;
                 Err(CommitError::Retryable)
             }
         },
@@ -1262,7 +1347,7 @@ async fn find_event_descriptor(
 
 fn select_delivery_mode(
     advertised: &[String],
-    grant: &holon_config::McpEventGrantConfigFile,
+    grant: &ResolvedMcpEventGrant<'_>,
     preference: McpDeliveryPreference,
 ) -> Result<String, McpHostError> {
     let server_supports = |mode: &str| {

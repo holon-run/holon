@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+mod config_credentials;
+mod config_mcp;
 mod inbox;
 mod mcp;
 
@@ -20,13 +22,12 @@ use holon::{
     },
     config::{
         built_in_provider_default_config, config_schema, credential_store_path, default_holon_home,
-        get_config_key, list_credential_profiles_at, load_credential_store_at,
-        load_persisted_config_at, persisted_config_path, provider_config_view,
-        provider_config_views, remove_credential_profile_at, resolved_provider_discovery,
-        set_config_key, set_credential_profile_at, set_provider_headers, unset_config_key,
-        unset_provider_headers, validate_provider_config, AppConfig, ControlAuthMode,
-        CredentialKind, CredentialSource, PersistedConfigTransaction, ProviderAuthConfig,
-        ProviderConfigFile, ProviderEndpointId, ProviderId, ProviderTransportKind,
+        get_config_key, load_credential_store_at, load_persisted_config_at, persisted_config_path,
+        provider_config_view, provider_config_views, resolved_provider_discovery, set_config_key,
+        set_provider_headers, unset_config_key, unset_provider_headers, validate_provider_config,
+        AppConfig, ControlAuthMode, CredentialKind, CredentialSource, PersistedConfigTransaction,
+        ProviderAuthConfig, ProviderConfigFile, ProviderEndpointId, ProviderId,
+        ProviderTransportKind,
     },
     config::{AgentTemplateRemoteSourceConfigFile, AgentTemplatesConfigFile},
     daemon::{
@@ -80,12 +81,11 @@ use tracing_subscriber::EnvFilter;
 
 use holon::cli::{
     AgentCommands, AgentDetailArg, AgentModelCommands, AgentTriggerCommands, Cli, Commands,
-    ConfigCommands, ConfigCredentialCommands, ConfigModelCommands, ConfigModelProviderCommands,
-    ConfigProviderCommands, ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands,
-    DebugCommands, DeletionResolveDecision, DeletionStatusFilter, EventsCommands,
-    MemoryIndexCommands, ModelOperationArg, ModelsDevCommands, ServeAccess, ServeOptions,
-    SkillsCommands, TaskCommands, TemplateCommands, TimerCommands, TimerCreateArgs,
-    WorkItemCommands, WorkspaceCommands,
+    ConfigCommands, ConfigModelCommands, ConfigModelProviderCommands, ConfigProviderCommands,
+    ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands, DebugCommands,
+    DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryIndexCommands,
+    ModelOperationArg, ModelsDevCommands, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
+    TemplateCommands, TimerCommands, TimerCreateArgs, WorkItemCommands, WorkspaceCommands,
 };
 
 // Linux daemons swap in jemalloc so freed pages are purged back to the OS
@@ -8608,7 +8608,8 @@ async fn handle_config_command(command: ConfigCommands) -> Result<()> {
         },
         ConfigCommands::Unset { key } => config_unset_command(key).await,
         ConfigCommands::Providers { command } => handle_config_providers_command(command).await,
-        ConfigCommands::Credentials { command } => handle_config_credentials_command(command).await,
+        ConfigCommands::Credentials { command } => config_credentials::handle(command).await,
+        ConfigCommands::Mcp { command } => config_mcp::handle(command),
         ConfigCommands::Models { command } => handle_config_models_command(command).await,
         ConfigCommands::ModelProviders { command } => {
             handle_config_model_providers_command(command).await
@@ -9245,59 +9246,6 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
             print_json(&serde_json::json!({
                 "provider": provider_config_view(&config, provider_cfg),
                 "model_chain_diagnostics": chain_entries,
-            }))
-        }
-    }
-}
-
-async fn handle_config_credentials_command(command: ConfigCredentialCommands) -> Result<()> {
-    let path = credentials_file_path();
-    match command {
-        ConfigCredentialCommands::Set {
-            profile,
-            kind,
-            stdin,
-            material,
-        } => {
-            if stdin && material.is_some() {
-                anyhow::bail!("--stdin cannot be used together with --material");
-            }
-            let mut material = if let Some(value) = material {
-                value
-            } else if stdin {
-                eprint!("Enter credential material for {profile} and press Enter: ");
-                std::io::stderr()
-                    .flush()
-                    .context("failed to flush credential prompt to stderr")?;
-                let mut value = String::new();
-                std::io::stdin()
-                    .read_line(&mut value)
-                    .context("failed to read credential material from stdin")?;
-                value
-            } else {
-                anyhow::bail!("credential set requires either --stdin or --material");
-            };
-            trim_trailing_newlines(&mut material);
-            let status = set_credential_profile_at(
-                &path,
-                &profile,
-                CredentialKind::parse(&kind)?,
-                material,
-            )?;
-            print_json(&serde_json::json!({
-                "applied_via": "offline_store",
-                "credential": status,
-            }))
-        }
-        ConfigCredentialCommands::List => {
-            let profiles = list_credential_profiles_at(&path)?;
-            print_json(&serde_json::to_value(profiles)?)
-        }
-        ConfigCredentialCommands::Remove { profile } => {
-            let status = remove_credential_profile_at(&path, &profile)?;
-            print_json(&serde_json::json!({
-                "applied_via": "offline_store",
-                "credential": status,
             }))
         }
     }

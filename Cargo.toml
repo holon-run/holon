@@ -15,6 +15,8 @@ publish = false
 [dependencies]
 holon-runtime = { version = "0.1.0", path = "crates/holon-runtime" }
 anyhow = "1.0"
+axum = { version = "0.8", features = ["json"] }
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 holon-context = { version = "0.1.0", path = "crates/holon-context" }
@@ -31,6 +33,7 @@ tokio = { version = "1.43", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
+uuid = { version = "1.11", features = ["serde", "v4"] }
 
 [features]
 default = []
@@ -39,8 +42,6 @@ recovery-acceptance = ["holon-runtime/recovery-acceptance"]
 
 [dev-dependencies]
 async-trait = "0.1"
-axum = { version = "0.8", features = ["json"] }
-base64 = "0.22"
 flate2 = "1.0"
 fs2 = "0.4"
 futures-util = "0.3"
@@ -52,7 +53,6 @@ rusqlite = { version = "0.31", features = ["bundled", "hooks", "trace"] }
 tar = "0.4"
 tokio = { version = "1.43", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
-uuid = { version = "1.11", features = ["serde", "v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux daemons use jemalloc so freed pages are purged back to the OS instead

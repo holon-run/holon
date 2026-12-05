@@ -1,0 +1,290 @@
+use super::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn config() -> McpConfigFile {
+        let mut config = McpConfigFile::default();
+        config.installations.insert(
+            "plugin".into(),
+            serde_json::from_value(json!({"transport": "stdio", "program": "mock"})).unwrap(),
+        );
+        config
+    }
+
+    fn event(scope: &str, delivery: &str) -> McpEventGrantConfigFile {
+        McpEventGrantConfigFile {
+            event_name: "event.sample".into(),
+            allowed_arguments: BTreeMap::from([("scope".into(), json!(scope))]),
+            allowed_delivery: vec![delivery.into()],
+        }
+    }
+
+    #[test]
+    fn upsert_is_incremental_for_tools_and_replaces_only_the_named_event() {
+        let mut config = config();
+        let mut other = event("other", "stream");
+        other.event_name = "event.other".into();
+        config
+            .upsert_grant(
+                "agent",
+                "plugin",
+                &["first".into()],
+                &[event("old", "poll"), other.clone()],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            config
+                .upsert_grant(
+                    "agent",
+                    "plugin",
+                    &["second".into()],
+                    &[event("new", "stream")],
+                )
+                .unwrap();
+        }
+        let grant = &config.grants[0];
+        assert_eq!(grant.tools, ["first", "second"]);
+        assert_eq!(grant.events, [other, event("new", "stream")]);
+    }
+
+    #[test]
+    fn overlapping_or_missing_revoke_is_atomic_and_clear_prunes_empty_grants() {
+        let mut config = config();
+        config
+            .upsert_grant("agent", "plugin", &["*".into()], &[event("one", "stream")])
+            .unwrap();
+        config
+            .upsert_grant("*", "plugin", &["second".into()], &[])
+            .unwrap();
+        let before = config.clone();
+        assert!(config
+            .revoke_grant("agent", "plugin", &["*".into()], &[])
+            .is_err());
+        assert!(config
+            .revoke_grant("agent", "plugin", &[], &["event.missing".into()])
+            .is_err());
+        assert!(config.revoke_grant("*", "plugin", &[], &[]).is_err());
+        assert_eq!(config, before);
+
+        // The grants cover each other until the operator narrows one of them
+        // in the config. Neither revoke should report a partial success.
+        config.grants[0].tools = vec!["first".into()];
+        config.revoke_grant("*", "plugin", &[], &[]).unwrap();
+        config
+            .revoke_grant("agent", "plugin", &["*".into()], &[])
+            .unwrap();
+        assert!(config.grants[0].tools.is_empty());
+        config
+            .revoke_grant("agent", "plugin", &[], &["event.sample".into()])
+            .unwrap();
+        assert!(config.grants.is_empty());
+    }
+}
+use anyhow::bail;
+
+impl McpConfigFile {
+    /// Upsert the named rights without changing unrelated rights, even in
+    /// configs with historical duplicate exact-agent rows.
+    pub fn upsert_grant(
+        &mut self,
+        agent_id: &str,
+        installation_id: &str,
+        tools: &[String],
+        events: &[McpEventGrantConfigFile],
+    ) -> Result<()> {
+        self.check_edit_target(agent_id, installation_id)?;
+        if tools.is_empty() && events.is_empty() {
+            bail!("provide at least one --tool or --event");
+        }
+        for tool in tools {
+            check_name(tool, "tool", true)?;
+        }
+        for event in events {
+            check_name(&event.event_name, "event", false)?;
+            if event
+                .allowed_delivery
+                .iter()
+                .any(|mode| !matches!(mode.as_str(), "poll" | "stream"))
+            {
+                bail!("MCP event delivery must be poll or stream");
+            }
+        }
+
+        let exact = |grant: &McpAgentGrantConfigFile| {
+            grant.agent_id == agent_id && grant.installation_id == installation_id
+        };
+        let first = self.grants.iter().position(exact).unwrap_or_else(|| {
+            self.grants.push(McpAgentGrantConfigFile {
+                agent_id: agent_id.into(),
+                installation_id: installation_id.into(),
+                tools: Vec::new(),
+                events: Vec::new(),
+            });
+            self.grants.len() - 1
+        });
+        if !tools.is_empty() {
+            let mut merged: BTreeSet<String> = tools.iter().cloned().collect();
+            for grant in self.grants.iter_mut().filter(|grant| exact(grant)) {
+                merged.extend(std::mem::take(&mut grant.tools));
+            }
+            self.grants[first].tools = if merged.contains("*") {
+                vec!["*".into()]
+            } else {
+                merged.into_iter().collect()
+            };
+        }
+        if !events.is_empty() {
+            let replacements: BTreeMap<_, _> = events
+                .iter()
+                .map(|event| (&event.event_name, event))
+                .collect();
+            for grant in self.grants.iter_mut().filter(|grant| exact(grant)) {
+                grant
+                    .events
+                    .retain(|event| !replacements.contains_key(&event.event_name));
+            }
+            self.grants[first]
+                .events
+                .extend(replacements.into_values().cloned());
+        }
+        self.grants
+            .retain(|grant| !exact(grant) || !is_empty(grant));
+        Ok(())
+    }
+
+    /// Remove rights from all exact-agent rows. Validate the candidate before
+    /// publishing it, including any overlapping rights in positive grants.
+    pub fn revoke_grant(
+        &mut self,
+        agent_id: &str,
+        installation_id: &str,
+        tools: &[String],
+        events: &[String],
+    ) -> Result<()> {
+        self.check_edit_target(agent_id, installation_id)?;
+        for tool in tools {
+            check_name(tool, "tool", true)?;
+        }
+        for event in events {
+            check_name(event, "event", false)?;
+        }
+        let exact = |grant: &McpAgentGrantConfigFile| {
+            grant.agent_id == agent_id && grant.installation_id == installation_id
+        };
+        if !self.grants.iter().any(exact) {
+            bail!("no exact MCP grant for agent '{agent_id}' on '{installation_id}'");
+        }
+
+        let remove_all = tools.is_empty() && events.is_empty();
+        let clear_tools = tools.iter().any(|tool| tool == "*");
+        let mut removed_tools = BTreeSet::new();
+        let mut removed_events = Vec::new();
+        let mut candidate = self.grants.clone();
+        for grant in candidate.iter_mut().filter(|grant| exact(grant)) {
+            grant.tools.retain(|tool| {
+                let remove = remove_all || clear_tools || tools.contains(tool);
+                if remove {
+                    removed_tools.insert(tool.clone());
+                }
+                !remove
+            });
+            grant.events.retain(|event| {
+                let remove = remove_all || events.contains(&event.event_name);
+                if remove {
+                    removed_events.push(event.clone());
+                }
+                !remove
+            });
+        }
+        if clear_tools && removed_tools.is_empty() {
+            bail!("no tools are granted in the exact MCP grant");
+        }
+        if !clear_tools {
+            for tool in tools {
+                if !removed_tools.contains(tool) {
+                    if candidate
+                        .iter()
+                        .any(|grant| exact(grant) && grant.tools.iter().any(|name| name == "*"))
+                    {
+                        bail!("tool '{tool}' remains allowed by the exact grant's wildcard tool; use --tool '*' to clear or narrow that grant first");
+                    }
+                    bail!("tool '{tool}' is not granted in the exact MCP grant");
+                }
+            }
+        }
+        for event in events {
+            if !removed_events
+                .iter()
+                .any(|removed| &removed.event_name == event)
+            {
+                bail!("event '{event}' is not granted in the exact MCP grant");
+            }
+        }
+        candidate.retain(|grant| !exact(grant) || !is_empty(grant));
+        for grant in candidate.iter().filter(|grant| {
+            grant.installation_id == installation_id
+                && (agent_id == "*" || grant.matches_agent(agent_id))
+        }) {
+            let tool_overlap = removed_tools.iter().any(|removed| {
+                grant
+                    .tools
+                    .iter()
+                    .any(|remaining| removed == remaining || removed == "*" || remaining == "*")
+            });
+            let event_overlap = removed_events.iter().any(|removed| {
+                grant
+                    .events
+                    .iter()
+                    .any(|remaining| event_grants_overlap(removed, remaining))
+            });
+            if tool_overlap || event_overlap {
+                bail!(
+                    "requested MCP rights remain covered by grant for agent '{}' on '{}'; narrow or remove that covering grant before revoking",
+                    grant.agent_id,
+                    installation_id
+                );
+            }
+        }
+        self.grants = candidate;
+        Ok(())
+    }
+
+    fn check_edit_target(&self, agent_id: &str, installation_id: &str) -> Result<()> {
+        check_name(agent_id, "agent id", true)?;
+        if !self.installations.contains_key(installation_id) {
+            bail!("unknown MCP installation '{installation_id}'");
+        }
+        Ok(())
+    }
+}
+
+fn check_name(value: &str, kind: &str, allow_wildcard: bool) -> Result<()> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        || (!allow_wildcard && value == "*")
+    {
+        bail!("invalid MCP {kind}");
+    }
+    Ok(())
+}
+
+fn is_empty(grant: &McpAgentGrantConfigFile) -> bool {
+    grant.tools.is_empty() && grant.events.is_empty()
+}
+
+fn event_grants_overlap(a: &McpEventGrantConfigFile, b: &McpEventGrantConfigFile) -> bool {
+    a.event_name == b.event_name
+        && ["poll", "stream"]
+            .iter()
+            .any(|mode| a.allows_delivery(mode) && b.allows_delivery(mode))
+        && a.allowed_arguments.iter().all(|(key, value)| {
+            b.allowed_arguments
+                .get(key)
+                .is_none_or(|other| other == value)
+        })
+}

@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 use url::Url;
 
+mod grant_edit;
+
 pub const DEFAULT_MCP_MIN_POLL_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_MCP_CONNECT_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MCP_REQUEST_TIMEOUT_MS: u64 = 30_000;
@@ -31,7 +33,8 @@ impl McpConfigFile {
         self.installations.is_empty() && self.grants.is_empty()
     }
 
-    /// Resolve a single granted installation and event grant for `agent_id`.
+    /// Resolve a single granted installation and the delivery modes admitted
+    /// by its grants for `agent_id` and the supplied arguments.
     ///
     /// Enforces deterministic binding:
     /// - 0 matching granted installations -> `SourceUnavailable`
@@ -72,18 +75,27 @@ impl McpConfigFile {
                     "agent '{agent_id}' is not granted event '{event_name}' on installation '{explicit_id}'"
                 )));
             }
-            for event_grant in matching_grants {
-                if event_grant.admits_arguments(arguments) {
-                    return Ok(ResolvedMcpEventGrant {
-                        installation_id: explicit_id.to_string(),
-                        installation,
-                        event_grant,
-                    });
-                }
+            let mut matching_arguments = matching_grants
+                .into_iter()
+                .filter(|grant| grant.admits_arguments(arguments))
+                .peekable();
+            if matching_arguments.peek().is_none() {
+                return Err(McpGrantError::GrantDenied(format!(
+                    "subscription arguments for '{event_name}' on '{explicit_id}' are outside operator grant"
+                )));
             }
-            return Err(McpGrantError::GrantDenied(format!(
-                "subscription arguments for '{event_name}' on '{explicit_id}' are outside operator grant"
-            )));
+            let mut poll = false;
+            let mut stream = false;
+            for grant in matching_arguments {
+                poll |= grant.allows_delivery("poll");
+                stream |= grant.allows_delivery("stream");
+            }
+            return Ok(ResolvedMcpEventGrant {
+                installation_id: explicit_id.to_string(),
+                installation,
+                poll,
+                stream,
+            });
         }
 
         let mut candidate_ids = BTreeSet::new();
@@ -405,7 +417,18 @@ impl McpEventGrantConfigFile {
 pub struct ResolvedMcpEventGrant<'a> {
     pub installation_id: String,
     pub installation: &'a McpInstallationConfigFile,
-    pub event_grant: &'a McpEventGrantConfigFile,
+    poll: bool,
+    stream: bool,
+}
+
+impl ResolvedMcpEventGrant<'_> {
+    pub fn allows_delivery(&self, mode: &str) -> bool {
+        match mode {
+            "poll" => self.poll,
+            "stream" => self.stream,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -545,6 +568,51 @@ mod tests {
             .resolve_event_grant("agent-1", Some("github-work"), "github.repo.events", &args)
             .expect("explicit installation binds");
         assert_eq!(resolved.installation_id, "github-work");
+    }
+
+    #[test]
+    fn event_delivery_is_the_union_only_of_grants_that_allow_the_arguments() {
+        let mut cfg = sample_config();
+        let event_name = "github.repo.events";
+        let agent_id = "agent-1";
+        let installation_id = "github-work";
+        let exact = cfg
+            .grants
+            .iter_mut()
+            .find(|grant| grant.agent_id == agent_id && grant.installation_id == installation_id)
+            .unwrap();
+        exact.events[0].allowed_delivery = vec!["poll".into()];
+        let mut wildcard = exact.clone();
+        wildcard.agent_id = "*".into();
+        wildcard.events[0].allowed_arguments =
+            BTreeMap::from([("repo".into(), json!("other/repo"))]);
+        wildcard.events[0].allowed_delivery = vec!["stream".into()];
+        cfg.grants.push(wildcard);
+
+        let args = json!({ "repo": "holon-run/holon" });
+        for matching_wildcard in [false, true] {
+            if matching_wildcard {
+                let wildcard = cfg
+                    .grants
+                    .iter_mut()
+                    .find(|grant| grant.agent_id == "*")
+                    .unwrap();
+                wildcard.events[0].allowed_arguments.clear();
+            }
+            for _ in 0..2 {
+                let resolved = cfg
+                    .resolve_event_grant(
+                        agent_id,
+                        Some(installation_id),
+                        event_name,
+                        args.as_object().unwrap(),
+                    )
+                    .unwrap();
+                assert!(resolved.allows_delivery("poll"));
+                assert_eq!(resolved.allows_delivery("stream"), matching_wildcard);
+                cfg.grants.reverse();
+            }
+        }
     }
 
     #[test]

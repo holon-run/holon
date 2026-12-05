@@ -7,7 +7,7 @@ use chrono::Utc;
 use holon_config::{
     credential_store_path, load_credential_store_at, render_credential_template,
     save_credential_store_at, CredentialProfileFile, CredentialStoreLock,
-    McpInstallationConfigFile, McpTransportConfigFile, OAuthCredentialState,
+    McpInstallationConfigFile, McpTransportConfigFile, OAuthCredentialState, OAuthTokenAuthMethod,
 };
 use serde::Deserialize;
 use std::{
@@ -104,31 +104,34 @@ impl HolonMcpCredentialProvider {
             return Ok(false);
         };
 
-        let mut form: Vec<(&str, String)> = vec![
-            ("grant_type", "refresh_token".to_string()),
-            ("refresh_token", refresh_token.to_string()),
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
         ];
-        if let Some(client_id) = oauth.client_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            form.push(("client_id", client_id.to_string()));
+        let scope = oauth.scopes.join(" ");
+        if !scope.is_empty() {
+            form.push(("scope", &scope));
         }
-        if let Some(client_secret) = oauth
-            .client_secret
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            form.push(("client_secret", client_secret.to_string()));
+        if let Some(resource) = oauth.resource.as_deref() {
+            form.push(("resource", resource));
         }
-        if !oauth.scopes.is_empty() {
-            form.push(("scope", oauth.scopes.join(" ")));
-        }
-
-        let response = self
-            .http
-            .post(token_endpoint)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|_| CredentialError::Message("OAuth token refresh request failed".into()))?;
+        let request = oauth
+            .token_endpoint_auth_method
+            .unwrap_or(OAuthTokenAuthMethod::ClientSecretPost)
+            .authenticate(
+                self.http.post(token_endpoint),
+                &mut form,
+                oauth.client_id.as_deref().filter(|s| !s.trim().is_empty()),
+                oauth
+                    .client_secret
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty()),
+            )
+            .map_err(|_| CredentialError::Message("invalid OAuth client credentials".into()))?;
+        let response =
+            request.form(&form).send().await.map_err(|_| {
+                CredentialError::Message("OAuth token refresh request failed".into())
+            })?;
         if !response.status().is_success() {
             return Err(CredentialError::Message(format!(
                 "OAuth token refresh rejected with HTTP {}",
