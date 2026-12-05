@@ -313,7 +313,7 @@ pub(crate) async fn call_tool(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests {
     use super::*;
     use holon_config::McpTransportConfigFile;
