@@ -5,6 +5,32 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-06
+
+Pinned payload: SHA-256
+`d52cbd16cc96e3888d36033ff07ef55b28f1b79ac3a807ec31efa6abb7d88eab`,
+6,776,988 bytes, sampled December 5, 2026 20:31 UTC, against main
+`9c156cd13`. Pinned refresh (with `--supplement-path`): 12 drafted / 58
+retained / 2 removed / 139 deferred. No metadata change adopted this cycle.
+
+Declined / deferred metadata signals: ten drafted candidates repeat prior
+declines (3 macaron v1.1, 4 openai healthcare, `stepfun/step-5`, and the two
+volcengine dated-internal IDs aliasing already-routed `glm-5.4` and
+`kimi-k3-1-pro`); `dashscope/glm-5.4` is newly drafted but the Alibaba
+Model Studio catalog captured this cycle (lastModified 2026-12-04) lists
+`glm-5.3` and `ZHIPU/GLM-5.3` with no plain `glm-5.4` entry and the GLM
+series call page lists glm-5.2/glm-5.3 only, so it is deferred pending an
+official DashScope listing (aggregator alibaba / alibaba-token-plan presence
+alone is not admission evidence); `dashscope/qwen4-35b-a3b` again has no
+official listing (deferred, second cycle); the two MissingUpstream removals
+(`openai/gpt-realtime-2.1`, `xiaomi/mimo-v2.5-pro-ultraspeed`) remain
+preserved per prior official-page listings. Venice Deprecation Tracker was
+unreachable this cycle (TLS reset from three routes), so
+`qwen3-235b-a22b-thinking-2507` stays inside its 30-day window per the
+2026-12-05 record, unverified this cycle. Supplement ledger stays 60 models;
+coverage routes 586; `coverage --check` passes on the unchanged tree; docs
+tables unchanged.
+
 ## Incremental review: 2026-12-05
 
 Pinned payload: SHA-256
