@@ -103,12 +103,76 @@ asynchronously. HTTP ingress enforces a 256 KB body limit (`413
 payload_too_large` on payload overflow) and per-agent unread limits of 10,000
 entries or 64 MiB (`429 inbox_backpressure`).
 
+### MCP event subscriptions
+
+An MCP subscription is a second inbox binding kind (`mcp_subscription`) backed
+by an operator-registered MCP server that advertises the
+`io.modelcontextprotocol/events` extension. The runtime host supervises a
+background `poll` or `stream` worker and commits incoming events together with
+the remote checkpoint atomically into the agent's inbox.
+
+| Method and route | Contract |
+|---|---|
+| `GET /api/control/agents/:agent_id/inbox/subscriptions` | List MCP event subscription bindings owned by the agent |
+| `POST /api/control/agents/:agent_id/inbox/subscriptions` | Validate operator grants and server event descriptor, then idempotently open or resume a subscription; captures `start_position` before intake opens |
+| `GET /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | Return subscription status, delivery mode, checkpoint, health, and lifecycle metadata |
+| `DELETE /api/control/agents/:agent_id/inbox/subscriptions/:binding_id` | Fence `generation`, cancel armed wait claims, mark the binding `revoked`, and stop the worker |
+
+`start_position` is captured from the agent's current inbox `head_position`
+before intake opens, giving callers a race-free baseline for subsequent
+`holon inbox read --after <start_position>` calls.
+
+Delivery mode selection intersects the caller's preference, the server's
+advertised event descriptor, and the operator grant's `allowed_delivery`:
+
+- `auto` (the default) selects `stream` when mutually supported and falls back
+  to `poll`.
+- If the server omits `delivery` on its event descriptor, Holon treats it as
+  supporting `poll`.
+- If no mode is mutually allowed by the request, server descriptor, and grant,
+  subscription creation fails with `mcp_unsupported_capability`.
+
+Servers may attach advisory inbox hints on each event under
+`_meta["io.holon.inbox"]`: `subject`, `groupKey`, `summary`, `wakeClass`
+(`immediate`, `windowed`, or `record_only`), and `lifecycle.terminal`. These
+fields are hints only: they cannot override the binding's local `notify_policy`
+(`quiet` suppresses all unsolicited wakes), and they cannot set owner identity,
+authority class (always `integration_signal`), or bypass inbox quotas.
+
+Auto-retirement prevents task-scoped subscriptions from running indefinitely:
+
+- `retire_on_terminal` defaults to `true`. When an event commits with
+  `_meta["io.holon.inbox"].lifecycle.terminal == true`, the host commits the
+  final event first so matching waits and wakes fire normally, then stops the
+  worker and transitions the binding out of active intake into `paused` with a
+  retirement reason (`retired: terminal lifecycle event`).
+- When `ttl` expires, the host stops the worker and transitions the binding to
+  `paused` (`retired: ttl expired`). Previously committed inbox entries remain
+  available under normal retention.
+- Explicit removal (`DELETE` or `holon inbox sub remove`) bumps `generation`,
+  cancels armed wait claims, and marks the binding `revoked` before stopping the
+  worker so in-flight batches cannot be re-admitted.
+
+On daemon startup, the host automatically resumes persisted MCP subscriptions
+whose status is `opening`, `active`, or `degraded`. Deleting an agent cancels
+its active subscription workers.
+
+Common MCP subscription error codes:
+
+- `source_unavailable` (`404`): installation missing/disabled, event not granted, or event not advertised by the server
+- `ambiguous_source` (`409`): multiple granted installations offer the requested event and `installation_id` was omitted
+- `mcp_grant_denied` (`403`): supplied arguments fall outside the operator grant
+- `mcp_unsupported_capability` (`422`): server lacks `io.modelcontextprotocol/events` or no delivery mode is mutually supported
+- `mcp_authentication_failed` (`502`): credential lookup, template expansion, OAuth refresh, or upstream authentication failed
+- `mcp_timeout` (`504`): connection or MCP request timed out
+
 Operate an agent's inbox from the CLI with `holon inbox`:
 
 - `holon inbox status [--agent ID]`
 - `holon inbox read [<ENTRY_ID>] [--agent ID] [--binding ID] [--group KEY] [--group-by-key] [--after POS] [--ack-through POS] [--limit N] [--include-acked]`
 - `holon inbox ack [--agent ID] (--id ID... | --through POS)`
-- `holon inbox webhook url|list|rotate|revoke [--agent ID] [--name NAME]`
+- `holon inbox webhook [--agent ID] url|list|rotate|revoke [--name NAME]`
+- `holon inbox sub [--agent ID] add|list|status|remove ...`
 
 In agent subprocess mode, `holon inbox` targets the calling agent and rejects
 access to other agents (`403 agent_scope_denied`); `holon inbox webhook`

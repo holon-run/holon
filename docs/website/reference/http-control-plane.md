@@ -796,6 +796,28 @@ Reverts to the default model. Accepts an optional body:
 { "authority_class": "operator_instruction" }
 ```
 
+**`POST /api/control/agents/:id/acp-model`** — Set or clear ACP model request
+
+Stores or clears a persisted per-agent harness model request for an `acp`-driver
+agent without activating a sleeping agent. Requires standard control-plane
+authentication. Non-ACP agents and malformed model IDs return `400 Bad Request`.
+
+Request body (`set` or `clear`):
+
+```json
+{ "action": "set", "model_id": "claude-sonnet-4-6" }
+```
+
+```json
+{ "action": "clear" }
+```
+
+Response:
+
+```json
+{ "ok": true, "agent_id": "main" }
+```
+
 **`POST /api/control/agents/:id/external-triggers/ensure`** — Ensure default external trigger
 
 Returns the agent's active default `wake_hint` capability or creates one on
@@ -929,6 +951,98 @@ and triggers the asynchronous wake bridge. Returns `202 Accepted` with `ok`,
 `entry_id`, and `position`. Returns `413 payload_too_large` when payload limits
 are exceeded and `429 inbox_backpressure` when unread limits (`10,000` entries
 or `64 MiB`) are reached.
+
+The MCP subscription and host-proxied MCP tool routes below require standard
+control-plane authentication. When called from an agent subprocess
+(`x-holon-caller-agent-id`), the caller may only target its own agent ID;
+targeting another agent returns `403 agent_scope_denied`. Access is further
+restricted by operator grants in `$HOLON_HOME/config.json` (fail closed).
+
+**`GET /api/control/agents/:id/inbox/subscriptions`** — List MCP inbox subscriptions
+
+Returns `{ "ok": true, "agent_id": "...", "items": [...] }` containing the
+agent's MCP event subscription bindings (`binding_id`, `installation_id`,
+`event_name`, `arguments`, `delivery_mode`, `status`, `generation`,
+`notify_policy`, `quiet_window_ms`, `max_hold_ms`, `retire_on_terminal`,
+`expires_at`, `remote_checkpoint`, `gap_detected`, `last_error`, `created_at`,
+`updated_at`).
+
+**`POST /api/control/agents/:id/inbox/subscriptions`** — Add or resume MCP inbox subscription
+
+Validates operator grants, connects to the MCP server to verify
+`io.modelcontextprotocol/events` and the event's `inputSchema`, and idempotently
+opens or resumes the subscription binding. Request body fields mirror
+`holon inbox sub add`:
+
+```json
+{
+  "event_name": "example.events",
+  "installation_id": "team-events",
+  "arguments": { "repo": "example/project" },
+  "policy": "coalesced",
+  "quiet_window_ms": 0,
+  "max_hold_ms": 0,
+  "delivery": "auto",
+  "retire_on_terminal": true,
+  "ttl_ms": 1800000
+}
+```
+
+Only `event_name` is required; `installation_id`, `arguments`, `policy`
+(`coalesced` or `quiet`), `quiet_window_ms`, `max_hold_ms`, `delivery` (`auto`,
+`poll`, or `stream`), `retire_on_terminal` (default `true`), and `ttl_ms`
+(positive milliseconds) are optional. Returns `ok`, `agent_id`, `binding_id`,
+`installation_id`, `event_name`, `delivery_mode`, `status`, `generation`,
+`start_position`, and `created`.
+
+**`GET /api/control/agents/:id/inbox/subscriptions/:binding_id`** — Get MCP subscription status
+
+Returns `{ "ok": true, "subscription": { ... } }` with the same fields as the
+list entry, or `404 subscription_not_found`.
+
+**`DELETE /api/control/agents/:id/inbox/subscriptions/:binding_id`** — Remove MCP subscription
+
+Bumps the binding `generation`, cancels armed wait claims, marks the binding
+`revoked`, and stops its background worker. Returns `ok`, `binding_id`,
+`owner_agent_id`, `status`, and `generation`, or `404 subscription_not_found`.
+
+**`GET /api/control/agents/:id/mcp/installations`** — List granted MCP installations
+
+Returns enabled MCP installations for which the target agent holds at least one
+event or tool grant (`ok`, `agent_id`, and `items` with `installation_id`,
+`transport`, `has_credential_profile`, `granted_events`, and `granted_tools`).
+Raw URLs and credentials are never returned.
+
+**`GET /api/control/agents/:id/mcp/installations/:installation_id/tools`** — List granted MCP tools
+
+Connects to the granted installation through the host, discovers available
+tools, and returns only tools allowed by the agent's grant (`ok`, `agent_id`,
+`installation_id`, and `tools` with `name`, `title`, `description`,
+`input_schema`, and `output_schema`).
+
+**`POST /api/control/agents/:id/mcp/installations/:installation_id/tools/call`** — Invoke granted MCP tool
+
+Proxies one granted tool call through the host using the installation's bound
+credential profile. Request body:
+
+```json
+{
+  "tool_name": "lookup_item",
+  "arguments": { "repo": "example/project", "id": 42 }
+}
+```
+
+`arguments` is optional and must be a JSON object when provided. Returns `ok`,
+`agent_id`, `installation_id`, `tool_name`, `is_error`, `content`, and optional
+`structured_content` and `meta`.
+
+Common error responses across the MCP subscription and tool endpoints:
+`400 mcp_invalid_arguments` (or `mcp_configuration_error`),
+`403 agent_scope_denied`, `403 mcp_grant_denied`, `404 source_unavailable`,
+`404 subscription_not_found`, `409 ambiguous_source` (includes `event_name` and
+`candidates`), `422 mcp_unsupported_capability`,
+`502 mcp_authentication_failed` (or `mcp_transport_error`), and
+`504 mcp_timeout`.
 
 **`GET /api/control/network/tailscale/serve`** — Tailscale Serve status
 

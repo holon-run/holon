@@ -25,6 +25,7 @@
 - [Run a Long-Lived Task](https://holon.run/guides/run-long-lived-task.md): Track progress across sessions and survive daemon restarts.
 - [Build a Local PR Code Reviewer](https://holon.run/guides/build-code-reviewer.md): Continuous event-driven PR review with `code-reviewer`.
 - [Connect External Events](https://holon.run/guides/connect-external-events.md): Webhook ingress and `wake_hint` verification.
+- [Connect MCP Event Sources and Tools](https://holon.run/guides/connect-mcp-event-sources.md): Register an MCP plugin, grant scoped access, stream or poll events into the inbox, and call granted tools through the host.
 - [Automate Holon over HTTP](https://holon.run/guides/automate-over-http.md): Submit and monitor work through the HTTP control plane.
 - [Configure and Switch Models](https://holon.run/guides/configure-models.md): Local Ollama/vLLM setup, cloud providers, and failover chains.
 

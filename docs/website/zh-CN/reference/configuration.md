@@ -790,6 +790,88 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 
 若你的部署涉及跨域 Cookie 认证访问，可在 `api.csrf.trusted_origins` 中配置受信任的完整 Origin（例如 `["https://app.example.com"]`）。带有会话 Cookie 的不安全变更请求（`POST`、`PUT`、`DELETE`、`PATCH`）必须附带匹配的 `Origin` 请求头；若缺少 Origin 或不在列表中，请求会被拒绝并返回 HTTP 403。
 
+## MCP 插件宿主
+
+MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/config.json` 顶层的 `mcp` 对象下。该结构未纳入 `holon config schema`，需要直接编辑 `config.json` 来新增或修改条目。runtime 宿主会在每次新的 MCP 操作（列出 installation、列出或调用工具、添加订阅）时读取已持久化的 `config.json`。已在运行中的订阅 worker 会继续沿用启动时的配置快照，直到重新添加订阅或重启 daemon。
+
+### `mcp.installations.<id>`
+
+`mcp.installations` 下的每个键注册一个由操作者管理的 MCP 服务器（installation ID 的 UTF-8 编码长度为 1–128 字节，不得包含空白字符或控制字符，且不能为 `.` 或 `..`）：
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | 该 installation 是否可用于提供订阅与工具调用 |
+| `transport` | string | required | 传输协议：`stdio` 或 `streamable_http` |
+| `program` | string | required（`stdio`） | 直接启动的可执行文件名或路径，不经过 shell |
+| `args` | string_list | `[]` | 传给 `program` 的参数列表（仅 `stdio`） |
+| `url` | string | required（`streamable_http`） | `http://` 或 `https://` 端点 URL；拒绝内嵌凭据和 `#fragment` |
+| `credential_profile` | string | unset | 绑定到该 installation 的 `$HOLON_HOME/credentials.json` 凭据 profile ID |
+| `env` | object | `{}` | 子进程环境变量模板（仅 `stdio`） |
+| `min_poll_interval_ms` | integer | `1000` | 轮询周期的最小间隔毫秒数（下限钳制为 `100`） |
+| `connect_timeout_ms` | integer | `30000` | 连接超时毫秒数（最小 `100`） |
+| `request_timeout_ms` | integer | `30000` | 单次请求超时毫秒数（最小 `100`） |
+| `close_timeout_ms` | integer | `5000` | 优雅关闭与子进程回收超时毫秒数（最小 `100`） |
+
+对于 `stdio` 类型的 installation，`env` 的值可以引用从所绑定凭据 profile 解析的占位符：`{{secret}}`、`{{username}}`、`{{password}}`、`{{access_token}}`、`{{refresh_token}}`，或 profile 的 `fields` 映射中存储的任意自定义键 `{{field}}`。模板仅在宿主进程内部展开，若引用的字段缺失或为空则 fail-closed 拒绝；Agent 的 shell 环境永远不会收到原始凭据。对于 `streamable_http` 类型的 installation，HTTP 认证直接从绑定的凭据 profile 提供（bearer token、用户名/密码、自定义渲染请求头或 OAuth 状态）。
+
+### `mcp.grants`
+
+`mcp.grants` 是按 Agent 配置授权条目的数组：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `agent_id` | string | 精确的 Agent ID，或用 `"*"` 匹配全部 Agent |
+| `installation_id` | string | 在 `mcp.installations` 下声明的 installation 键名 |
+| `events` | array | 事件 grant 列表；每项包含 `event_name`（string）、可选的 `allowed_arguments`（object）以及可选的 `allowed_delivery`（string list） |
+| `tools` | string_list | 该 installation 上允许调用的工具名称列表，或用 `"*"` 允许服务器暴露的全部工具 |
+
+`allowed_arguments` 中的每个键都必须出现在订阅参数中并满足严格 JSON 相等校验；遗漏键或通配值都会被拒绝。省略 `allowed_delivery` 或留空时，同时允许 `poll` 和 `stream`。访问控制遵循 fail-closed 原则：没有匹配的 grant 时，事件订阅和工具调用会直接被拒绝，不会连接 MCP 服务器。若多个已授权 installation 提供同一个 `event_name` 且调用方省略了 `installation_id`，宿主会返回 `ambiguous_source` 及候选 installation ID，不会隐式择一。
+
+### 示例
+
+请将示例中的 installation、URL、事件名称、参数约束与工具名称替换为你实际 MCP 服务器对应的值：
+
+```json
+{
+  "mcp": {
+    "installations": {
+      "team-events": {
+        "enabled": true,
+        "transport": "streamable_http",
+        "url": "https://mcp.example.com/mcp",
+        "credential_profile": "team-events",
+        "min_poll_interval_ms": 2000
+      }
+    },
+    "grants": [
+      {
+        "agent_id": "main",
+        "installation_id": "team-events",
+        "events": [
+          {
+            "event_name": "example.events",
+            "allowed_arguments": {
+              "repo": "example/project"
+            }
+          }
+        ],
+        "tools": ["lookup_item"]
+      }
+    ]
+  }
+}
+```
+
+如需为 `credential_profile` 存储单个 bearer token，可运行：
+
+```bash
+holon config credentials set --kind bearer_token --stdin team-events
+```
+
+更复杂的凭据 profile（用户名/密码、自定义请求头以及 OAuth 刷新状态）由宿主管理，并在 token 刷新时原子持久化回 `$HOLON_HOME/credentials.json`。
+
+可用的事件名称、投递模式与工具均由各 MCP 服务器自身声明；Holon 不捆绑连接器插件。
+
 ## ACP 托管代理设置
 
 使用 `acp` 执行驱动的 Agent 会在外部托管进程（如 `agy acp`，内置 profile 为 `antigravity`）中运行模型轮次。在 Holon home 下的 `config.json` 中，默认行为配置在 `runtime.acp`，按 profile 的覆盖项配置在 `runtime.acp.profiles.<name>`。旧的顶层 `acp` 会触发警告，继续被忽略，不会自动迁移。
@@ -809,6 +891,8 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 | `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `unattended` 为 `true`，`interactive` 为 `false` | 传入 profile 声明的权限绕过开关（`antigravity` 为 `--dangerously-skip-permissions`）。`interactive` 默认关闭，因为该开关会让 Harness 自动批准所有权限请求、绕过人工审批；显式配置始终优先，设为 `false` 可恢复静态权限门禁。每次放开权限门的 turn 都会记录一条 `acp_permission_gate_disabled` 审计事件 |
 
 模型 ID 是否有效由 Harness 决定。设置 `model` 后，Holon 会把它作为会话元数据发送；若 Harness 未确认该模型，Holon 会在发送提示前尝试显式选择。如果 Harness 拒绝或无法启用所请求的模型，本轮会失败，错误会包含请求的模型 ID 和 Harness 的错误提示，不会静默回落到默认模型。未设置时，Holon 不下发模型覆盖，由 Harness 自行选择。若已知，`GetAgent` 会在 `agent.agent.acp_current_model` 中返回最近一次建立会话时 Harness 确认的模型，与 Holon 自身的 provider 路由无关。
+
+操作者还可以在 Web GUI 的 **ACP 模型** 面板或通过 `POST /api/control/agents/:id/acp-model` 保存 Agent 级 ACP 模型请求。该请求会在后续轮次中优先于 profile 的 `model`；清除请求后会回退到 profile 配置值或 Harness 默认模型。
 
 `holon config schema` 会列出规范键。`holon config get runtime.acp`、`holon config get runtime.acp.profiles.antigravity` 和对具体叶子键的读取都返回**持久化覆盖值**，而不是生效的默认值。未设置的叶子键返回 `null`。只有叶子键可写；`set` 会整体替换 `args` 或 `env` 的 JSON 值，`unset` 会清除覆盖项。例如：
 

@@ -898,6 +898,115 @@ Authenticated Web GUI and native client sessions expire after 7 days of inactivi
 
 When your deployment serves cookie-authenticated sessions across origins, populate `api.csrf.trusted_origins` with exact trusted origins (e.g. `["https://app.example.com"]`). Unsafe mutating requests (`POST`, `PUT`, `DELETE`, `PATCH`) with session cookies must present an exact matching `Origin` header. Requests without an Origin or with an unlisted origin fail closed with HTTP 403.
 
+## MCP Plugin Host
+
+MCP plugin installations and per-agent grants live under the top-level `mcp`
+object in `$HOLON_HOME/config.json`. This structure is not exposed by
+`holon config schema`; edit `config.json` directly to add or modify entries.
+The runtime host reads the persisted `config.json` on each new MCP operation
+(listing installations, listing or calling tools, or adding subscriptions).
+Already-running subscription workers keep the configuration snapshot they
+started with until the subscription is re-added or the daemon restarts.
+
+### `mcp.installations.<id>`
+
+Each key under `mcp.installations` registers one operator-managed MCP server
+(installation IDs must be 1–128 bytes of UTF-8, without whitespace or control
+characters, and not `.` or `..`):
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | Whether the installation can serve subscriptions and tool calls |
+| `transport` | string | required | Transport protocol: `stdio` or `streamable_http` |
+| `program` | string | required for `stdio` | Executable name or path launched directly without a shell |
+| `args` | string_list | `[]` | Arguments passed to `program` (`stdio` only) |
+| `url` | string | required for `streamable_http` | `http://` or `https://` endpoint URL; embedded credentials and `#fragment` are rejected |
+| `credential_profile` | string | unset | Profile ID in `$HOLON_HOME/credentials.json` bound to this installation |
+| `env` | object | `{}` | Child-process environment variable templates (`stdio` only) |
+| `min_poll_interval_ms` | integer | `1000` | Minimum interval between poll cycles in milliseconds (clamped to a minimum of `100`) |
+| `connect_timeout_ms` | integer | `30000` | Connection timeout in milliseconds (minimum `100`) |
+| `request_timeout_ms` | integer | `30000` | Per-request timeout in milliseconds (minimum `100`) |
+| `close_timeout_ms` | integer | `5000` | Graceful shutdown and child-reap timeout in milliseconds (minimum `100`) |
+
+For `stdio` installations, values in `env` may reference placeholders resolved
+from the bound credential profile: `{{secret}}`, `{{username}}`,
+`{{password}}`, `{{access_token}}`, `{{refresh_token}}`, or any custom key
+`{{field}}` stored in the profile's `fields` map. Templates are expanded only
+inside the host process and fail closed if a referenced field is missing or
+empty; agent shells never receive raw credentials. For `streamable_http`
+installations, HTTP authentication is supplied directly from the bound
+credential profile (bearer token, username/password, custom rendered headers,
+or OAuth state).
+
+### `mcp.grants`
+
+`mcp.grants` is an array of per-agent authorization entries:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `agent_id` | string | Exact agent ID, or `"*"` to match all agents |
+| `installation_id` | string | Installation key declared under `mcp.installations` |
+| `events` | array | Event grants; each item has `event_name` (string), optional `allowed_arguments` (object), and optional `allowed_delivery` (string list) |
+| `tools` | string_list | Allowed tool names on this installation, or `"*"` for all tools exposed by the server |
+
+Every key in `allowed_arguments` must be present in the subscription arguments
+and match with strict JSON equality; omitted keys and wildcard values are
+rejected. When `allowed_delivery` is omitted or empty, both `poll` and `stream`
+are allowed. Access is fail-closed: without a matching grant, event
+subscriptions and tool calls are rejected without contacting the MCP server. If
+multiple granted installations offer the same `event_name` and the caller omits
+`installation_id`, the host returns `ambiguous_source` with candidate
+installation IDs rather than choosing implicitly.
+
+### Example
+
+Replace the placeholder installation, URL, event name, argument constraints,
+and tool name below with values from your actual MCP server:
+
+```json
+{
+  "mcp": {
+    "installations": {
+      "team-events": {
+        "enabled": true,
+        "transport": "streamable_http",
+        "url": "https://mcp.example.com/mcp",
+        "credential_profile": "team-events",
+        "min_poll_interval_ms": 2000
+      }
+    },
+    "grants": [
+      {
+        "agent_id": "main",
+        "installation_id": "team-events",
+        "events": [
+          {
+            "event_name": "example.events",
+            "allowed_arguments": {
+              "repo": "example/project"
+            }
+          }
+        ],
+        "tools": ["lookup_item"]
+      }
+    ]
+  }
+}
+```
+
+To store a single bearer token for `credential_profile`, run:
+
+```bash
+holon config credentials set --kind bearer_token --stdin team-events
+```
+
+More complex credential profiles (username/password, custom headers, and OAuth
+refresh state) are managed by the host and persisted atomically back to
+`$HOLON_HOME/credentials.json` on token refresh.
+
+Available event names, delivery modes, and tools are declared by each MCP
+server itself; Holon does not bundle connector plugins.
+
 ## ACP Harness Settings
 
 Agents using the `acp` execution driver run model turns inside an external harness process such as `agy acp` (built-in profile: `antigravity`). Configure harness defaults under `runtime.acp` and per-profile overrides under `runtime.acp.profiles.<name>` in `config.json` in Holon home. A legacy top-level `acp` is ignored with a warning and is not migrated automatically.
@@ -917,6 +1026,11 @@ Agents using the `acp` execution driver run model turns inside an external harne
 | `runtime.acp.profiles.<name>.dangerously_skip_permissions` | boolean | `true` for `unattended`, `false` for `interactive` | Pass the profile-declared permission-bypass flag (`--dangerously-skip-permissions` for `antigravity`). `interactive` defaults to `false` because the flag also auto-approves every permission request and would bypass operator approval; an explicit value always wins, and `false` restores the static permission gate. Each turn that opens the gate records one `acp_permission_gate_disabled` audit event |
 
 The harness determines which model IDs are valid. When `model` is set, Holon sends it as session metadata and, if the harness does not confirm it, attempts explicit session-level selection before prompting. If the harness rejects or cannot establish the requested model, the turn fails with the requested ID and the harness error; it does not silently use the default. When unset, Holon sends no model override and leaves selection to the harness. `GetAgent` exposes the last model the harness confirmed at session acquisition as `agent.agent.acp_current_model` when known, separate from Holon's provider routing.
+
+Operators can also store a per-agent ACP model request from the Web GUI
+**ACP model** panel or `POST /api/control/agents/:id/acp-model`. The request
+takes precedence over the profile's `model` for subsequent turns; clearing it
+falls back to the profile value or the harness default.
 
 `holon config schema` lists the canonical keys. `holon config get runtime.acp`, `holon config get runtime.acp.profiles.antigravity`, and leaf reads show **persisted overrides**, not effective defaults. An unset leaf returns `null`. Only leaves can be written. `set` replaces `args` and `env` as whole JSON values; `unset` removes the override. For example:
 

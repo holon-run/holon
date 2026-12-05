@@ -90,6 +90,10 @@ order: 30
   通过 AgentInbox 统一订阅 GitHub、邮件与飞书等多源外部通知，以低噪 wake_hint 唤醒 Agent，在权限边界内分批拉取、去重审阅并清理临时订阅。
   <!-- mdorigin:index kind=article -->
 
+- [接入 MCP 事件源与工具](./connect-mcp-event-sources.md)
+  注册 MCP 插件，为 Agent 授予受限访问权限，将事件以流式或轮询方式写入 inbox，并在不暴露凭据的前提下调用已授权工具。
+  <!-- mdorigin:index kind=article -->
+
 - [调度 Agent 工作](./schedule-agent-work.md)
   定时执行已授权的只读检查，验证返回的工作结果并及时取消定时器。
   <!-- mdorigin:index kind=article -->

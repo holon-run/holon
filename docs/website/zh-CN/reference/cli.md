@@ -132,11 +132,20 @@ holon (v0.61.0)
 │   ├── status   显示收件箱水位线、未读总量与绑定健康状态
 │   ├── read     读取单条收件箱条目或分页浏览条目
 │   ├── ack      按条目 ID 或位置上限确认条目
-│   └── webhook  管理专用收件箱 Webhook 能力绑定
-│       ├── url     输出 Webhook 能力 URL（幂等确保存在）
-│       ├── list    列出脱敏后的 Webhook 绑定（不含 token）
-│       ├── rotate  轮换 Webhook token 并输出新 URL
-│       └── revoke  吊销 Webhook 绑定
+│   ├── webhook  管理专用收件箱 Webhook 能力绑定
+│   │   ├── url     输出 Webhook 能力 URL（幂等确保存在）
+│   │   ├── list    列出脱敏后的 Webhook 绑定（不含 token）
+│   │   ├── rotate  轮换 Webhook token 并输出新 URL
+│   │   └── revoke  吊销 Webhook 绑定
+│   └── sub      管理向该 Agent 收件箱投递事件的 MCP 事件订阅
+│       ├── add     开启或幂等恢复一条 MCP 事件订阅
+│       ├── list    列出该 Agent 的 MCP 事件订阅
+│       ├── status  显示单条 MCP 事件订阅的状态与健康信息
+│       └── remove  移除一条 MCP 事件订阅
+├── mcp          发现并调用由宿主托管的 MCP 插件工具
+│   ├── list     列出 Agent 已获授权的 MCP 插件 installation
+│   ├── tools    列出某个 MCP 插件 installation 上已获授权的工具
+│   └── call     通过 runtime 宿主调用某个 MCP 插件 installation 上已获授权的工具
 ├── skills         管理 skill
 │   ├── catalog    列出 Skill Library 目录
 │   ├── add        向库中添加 skill
@@ -582,19 +591,54 @@ holon inbox webhook url --policy coalesced --quiet-window-ms 5000 --max-hold-ms 
 holon inbox webhook list
 holon inbox webhook rotate
 holon inbox webhook revoke
+holon inbox sub [--agent ID] add <EVENT_NAME> [--installation ID] [--arg KEY=VALUE]... [--args-json JSON] [--policy coalesced|quiet] [--quiet-window-ms MS] [--max-hold-ms MS] [--delivery auto|poll|stream] [--retire-on-terminal true|false] [--ttl DURATION]
+holon inbox sub [--agent ID] list
+holon inbox sub [--agent ID] status <BINDING_ID>
+holon inbox sub [--agent ID] remove <BINDING_ID>
 ```
 
-`holon inbox` 用于读取 Agent 的持久化收件箱账本并管理专用收件箱 Webhook 绑定。
+`holon inbox` 用于读取 Agent 的持久化收件箱账本，并管理专用收件箱 Webhook 绑定与 MCP 事件订阅。
 省略 `--agent <AGENT>` 时，Agent 子进程模式默认作用于调用方自身（格式异常的
 `HOLON_CALLER_*` 环境变量会按 fail-closed 拒绝），操作者模式默认作用于已配置的默认
 Agent。Agent 子进程只能访问自己的收件箱，且 `webhook` 子命令还要求持有
-`ExternalTrigger` 能力族权限。
+`ExternalTrigger` 能力族权限。在 `webhook` 和 `sub` 命令下，请将 `--agent <ID>`
+放在叶子子命令之前（例如 `holon inbox sub --agent reviewer list`）。
 
 `read` 支持 `--binding <ID>`、`--group <KEY>`、`--group-by-key`、
 `--after <POSITION>`、`--ack-through <POSITION>`、`--limit <N>`（默认 50，上限
 200）与 `--include-acked`。`webhook url|rotate|revoke` 的 `--name` 默认为
 `"default"`；`url` 的 `--policy` 默认为 `coalesced`（可选 `coalesced` 或
 `quiet`），`--quiet-window-ms` 与 `--max-hold-ms` 默认为 `0`。
+
+`sub add` 用于开启或幂等恢复一条 MCP 事件订阅。默认值为 `--policy coalesced`、
+`--delivery auto`（优先选择 `stream`，否则使用 `poll`）与 `--retire-on-terminal true`。
+`--ttl` 接受带 `ms`、`s`、`m`、`h` 或 `d` 后缀的正时长（例如 `500ms`、`30s`、
+`15m`、`2h`、`1d`）；不带后缀的数字按秒解释。对同一 Agent、installation、事件名与
+规范化参数重复执行 `sub add` 具有幂等性，返回 `binding_id`、`installation_id`、
+`event_name`、`delivery_mode`、`status`、`generation`、`start_position` 与 `created`。
+订阅收到的事件会写入 Agent 的收件箱，可通过 `holon inbox read` 与 `holon inbox ack`
+消费。`sub remove <BINDING_ID>` 会先围栏保护 binding 的 `generation` 并取消已就绪的
+等待声明，再停止 worker，防止关闭后仍有迟到事件被重新写入。
+
+### MCP 插件工具
+
+```bash
+holon mcp list [--agent ID]
+holon mcp tools <INSTALLATION_ID> [--agent ID]
+holon mcp call <INSTALLATION_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--agent ID]
+```
+
+`holon mcp` 通过运行中的 Holon runtime 宿主查看并调用由操作者授权的 MCP 插件工具，
+Agent 的 shell 环境不会收到任何原始凭据。
+
+- `list` 返回目标 Agent 至少拥有一项事件或工具 grant 的已启用 installation。
+- `tools <INSTALLATION_ID>` 发现该 installation 上的工具，且只返回 Agent 的 `mcp.grants` 条目所允许的工具。
+- `call <INSTALLATION_ID> <TOOL_NAME>` 通过宿主执行已授权的工具。每个 `--arg KEY=VALUE` 在 `VALUE` 为合法 JSON 字面量（数字、布尔值、数组、对象或 `null`）时按 JSON 解析，否则视为普通字符串。`--args-json` 必须为 JSON 对象；若存在同名键，`--arg` 覆盖 `--args-json` 中的对应键。
+
+只有 `$HOLON_HOME/config.json` 中授予的 installation 与工具可见且可调用。Agent 子进程只能
+操作自身；跨 Agent 请求返回 `403 agent_scope_denied`，未获授权的 installation 或工具返回
+`403 mcp_grant_denied`（installation 不存在或已禁用时返回 `404 source_unavailable`）。
+命令要求 runtime 正在运行。
 
 ### 终端 UI
 
