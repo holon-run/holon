@@ -2,8 +2,8 @@
 //! A Message/Attempt turn_id alone remains only a preallocated/replay hint.
 use super::*;
 use crate::domain::execution_protocol::{
-    AdmittedFences, ExecutionAttemptState, ExecutionOutcomeRecord, ExecutionSource,
-    ExecutionSourceIdentity, StoredExecutionBinding,
+    AdmittedFences, ExecutionAttemptState, ExecutionSource, ExecutionSourceIdentity,
+    StoredExecutionBinding,
 };
 use crate::types::{
     AdmissionContext, AgentMessageDeliveryState, AgentState, AgentStatus, AuthorityClass,
@@ -215,7 +215,7 @@ fn settled_batchless_replay_on(
             return Ok(None);
         }
     }
-    let outcome: ExecutionOutcomeRecord = serde_json::from_str(
+    let outcome = crate::runtime_db::outcome_reads::decode_outcome_payload(
         &payload_on(tx, &scope.agent_id, &outcome_key)?
             .context("missing provider replay Outcome")?,
     )?;
