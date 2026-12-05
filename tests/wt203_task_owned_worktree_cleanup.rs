@@ -34,12 +34,29 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn init_git_repo(path: &Path) -> Result<()> {
+    // `git init` is idempotent, so a mistaken call on a real checkout would
+    // rewrite its user identity, overwrite README.md, and add a stray commit.
+    if path.join(".git").exists() {
+        anyhow::bail!(
+            "init_git_repo refuses to reuse an existing git repository at {}",
+            path.display()
+        );
+    }
     git(path, &["init"])?;
-    git(path, &["config", "user.email", "holon@example.com"])?;
-    git(path, &["config", "user.name", "Holon Test"])?;
     std::fs::write(path.join("README.md"), "holon\n")?;
     git(path, &["add", "README.md"])?;
-    git(path, &["commit", "-m", "init"])?;
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Holon Test",
+            "-c",
+            "user.email=holon@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+    )?;
     Ok(())
 }
 
