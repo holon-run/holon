@@ -280,6 +280,80 @@ fn rejects_empty_content_without_finish_reason_or_tool_calls() {
 }
 
 #[test]
+fn selected_length_tool_batch_rejects_only_eof_as_truncated() {
+    let response = |reason: &str, calls: Value| {
+        json!({"choices": [
+            {"finish_reason": reason, "message": {"role": "assistant", "tool_calls": calls}},
+            {"finish_reason": "length", "message": {"role": "assistant"}}
+        ]})
+    };
+    let call = |arguments: Value| json!({"id": "call", "function": {"name": "lookup", "arguments": arguments}});
+    let partial = format!(r#"{{"query":"{}SENSITIVE_TAIL"#, "界".repeat(800));
+    let error = parse_response(response(
+        "length",
+        json!([call(json!("{}")), call(json!(partial))]),
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(error, ClientError::OutputTruncated { arguments_bytes }
+        if arguments_bytes as usize == partial.len())
+    );
+    assert!(!format!("{error:?} {error}").contains("SENSITIVE_TAIL"));
+    assert!(matches!(
+        parse_buffered_stream_response(response("length", json!([call(json!(partial))]))),
+        Err(ClientError::Decode(_))
+    ));
+
+    for (reason, calls) in [
+        ("stop", json!([call(json!(partial))])),
+        ("length", json!([call(json!("{\"query\":!}"))])),
+        (
+            "length",
+            json!([call(json!(partial)), {"function": {"name": "missing_id"}}]),
+        ),
+        (
+            "length",
+            json!([{"id": "missing_name", "function": {"arguments": partial}}]),
+        ),
+    ] {
+        assert!(matches!(
+            parse_response(response(reason, calls)),
+            Err(ClientError::Decode(_))
+        ));
+    }
+
+    let calls = json!([
+        call(json!(r#"{"query":"complete"}"#)),
+        call(json!(" \n\t")),
+        call(Value::Null),
+        {"id": "omitted", "function": {"name": "lookup"}},
+        call(json!({"compatible": true}))
+    ]);
+    let parsed = parse_response(response("length", calls)).unwrap();
+    assert_eq!(
+        parsed
+            .tool_calls
+            .into_iter()
+            .map(|call| call.arguments)
+            .collect::<Vec<_>>(),
+        [
+            json!({"query": "complete"}),
+            json!({}),
+            json!({}),
+            json!({}),
+            json!({"compatible": true})
+        ]
+    );
+    let text = parse_response(json!({"choices": [
+        {"finish_reason": "length", "message": {"role": "assistant", "content": "text"}},
+        {"finish_reason": "length", "message": {"role": "assistant", "tool_calls": [call(json!(partial))]}}
+    ]}))
+    .unwrap();
+    assert!(text.tool_calls.is_empty());
+    assert!(matches!(&text.message.content[..], [ContentPart::Text { text }] if text == "text"));
+}
+
+#[test]
 fn rejects_continuation_until_request_replay_is_supported() {
     let mut request = CompletionRequest::new("gpt-test", vec![Message::user("continue")]);
     request.continuation = Some(ContinuationState::response_id("chatcmpl-test"));

@@ -19,7 +19,9 @@ pub mod chat_completions;
 mod openai_compatible;
 
 #[cfg(feature = "openai-compatible")]
-pub use openai_compatible::{parse_response, OpenAiCompatibleClient, OpenAiCompatibleConfig};
+pub use openai_compatible::{
+    parse_buffered_stream_response, parse_response, OpenAiCompatibleClient, OpenAiCompatibleConfig,
+};
 
 /// Context supplied by the host runtime for one provider attempt.
 ///
@@ -303,6 +305,10 @@ pub enum ClientError {
     },
     #[error("provider response could not be decoded: {0}")]
     Decode(String),
+    /// The selected Chat Completions choice ended with `length` and an
+    /// otherwise valid tool batch contained incomplete JSON arguments.
+    #[error("provider tool arguments were truncated (finish_reason=length, arguments_bytes={arguments_bytes})")]
+    OutputTruncated { arguments_bytes: u32 },
 }
 
 #[cfg(test)]

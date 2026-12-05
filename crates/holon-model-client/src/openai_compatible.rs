@@ -355,6 +355,19 @@ fn lower_extensions(body: &mut Map<String, Value>, extensions: &RequestExtension
 /// an embedding runtime can preserve provider-native fields that are not part
 /// of the common contract.
 pub fn parse_response(value: Value) -> Result<CompletionResponse, ClientError> {
+    parse_response_inner(value, true)
+}
+
+/// Parse a response assembled from Chat Completions stream deltas. Streaming
+/// argument errors retain the ordinary decode error contract.
+pub fn parse_buffered_stream_response(value: Value) -> Result<CompletionResponse, ClientError> {
+    parse_response_inner(value, false)
+}
+
+fn parse_response_inner(
+    value: Value,
+    recognize_argument_truncation: bool,
+) -> Result<CompletionResponse, ClientError> {
     let choices = value
         .get("choices")
         .and_then(Value::as_array)
@@ -366,17 +379,32 @@ pub fn parse_response(value: Value) -> Result<CompletionResponse, ClientError> {
         .get("message")
         .ok_or_else(|| ClientError::Decode("response is missing message".to_string()))?;
     let mut message = parse_message(raw_message)?;
-    let tool_calls: Vec<ToolCall> = raw_message
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .map(|calls| calls.iter().map(parse_tool_call).collect())
-        .transpose()?
-        .unwrap_or_default();
-    message.tool_calls = tool_calls.clone();
     let finish_reason = choice
         .get("finish_reason")
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let mut tool_calls = Vec::new();
+    let mut truncated = None;
+    if let Some(calls) = raw_message.get("tool_calls").and_then(Value::as_array) {
+        for call in calls {
+            match parse_tool_call(
+                call,
+                recognize_argument_truncation && finish_reason.as_deref() == Some("length"),
+            ) {
+                Ok(call) => tool_calls.push(call),
+                Err(error @ ClientError::OutputTruncated { .. }) => {
+                    // Finish validating the batch: a structural error takes
+                    // precedence over EOF, and neither can emit partial calls.
+                    truncated.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if let Some(error) = truncated {
+        return Err(error);
+    }
+    message.tool_calls = tool_calls.clone();
     let has_supported_content = message.content.iter().any(|part| match part {
         ContentPart::Text { text } => !text.is_empty(),
         ContentPart::ImageUrl { .. } => true,
@@ -462,17 +490,13 @@ fn parse_message(value: &Value) -> Result<Message, ClientError> {
     })
 }
 
-fn parse_tool_call(value: &Value) -> Result<ToolCall, ClientError> {
+fn parse_tool_call(value: &Value, ended_at_length: bool) -> Result<ToolCall, ClientError> {
     let function = value
         .get("function")
         .ok_or_else(|| ClientError::Decode("tool call is missing function".to_string()))?;
-    let arguments = match function.get("arguments") {
-        Some(Value::String(arguments)) if arguments.trim().is_empty() => json!({}),
-        Some(Value::String(arguments)) => serde_json::from_str(arguments).map_err(|error| {
-            ClientError::Decode(format!("invalid tool call arguments JSON: {error}"))
-        })?,
-        Some(Value::Null) | None => json!({}),
-        Some(arguments) => arguments.clone(),
+    let arguments = match parse_tool_arguments(function.get("arguments"), ended_at_length) {
+        Err(error @ ClientError::OutputTruncated { .. }) => Err(error),
+        result => Ok(result?),
     };
     let id = value
         .get("id")
@@ -485,7 +509,29 @@ fn parse_tool_call(value: &Value) -> Result<ToolCall, ClientError> {
     Ok(ToolCall {
         id: id.to_string(),
         name: name.to_string(),
-        arguments,
+        arguments: arguments?,
+    })
+}
+
+fn parse_tool_arguments(
+    arguments: Option<&Value>,
+    ended_at_length: bool,
+) -> Result<Value, ClientError> {
+    Ok(match arguments {
+        Some(Value::String(arguments)) if arguments.trim().is_empty() => json!({}),
+        Some(Value::String(arguments)) => serde_json::from_str(arguments).map_err(|error| {
+            if ended_at_length && error.is_eof() {
+                ClientError::OutputTruncated {
+                    arguments_bytes: u32::try_from(arguments.len()).unwrap_or(u32::MAX),
+                }
+            } else if ended_at_length {
+                ClientError::Decode("invalid tool call arguments JSON".to_string())
+            } else {
+                ClientError::Decode(format!("invalid tool call arguments JSON: {error}"))
+            }
+        })?,
+        Some(Value::Null) | None => json!({}),
+        Some(arguments) => arguments.clone(),
     })
 }
 

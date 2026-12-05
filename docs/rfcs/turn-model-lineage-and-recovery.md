@@ -170,6 +170,15 @@ response whose items are unknown or unsupported remains
 failure evidence and is included in the provider attempt timeline; it does not
 change the classification.
 
+For non-streaming Chat Completions, `output_truncated + retryable` means that
+the selected choice ended with `length` and an otherwise structurally valid
+tool batch contained JSON arguments that ended before decoding completed.
+Reject the whole batch. Within the existing attempt budget, the same provider
+and model may regenerate once with a request-only hint, provided it fits
+without changing the original output limit. `invalid_response` otherwise
+defaults to fail-fast; #2902 is a per-attempt exception for certain transient
+protocol violations.
+
 ### 5.3 Cross-Lineage Fallback Defers To The Next Turn
 
 When the active lineage cannot complete a provider request after its retry
