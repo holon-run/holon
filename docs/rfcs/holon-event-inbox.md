@@ -5,6 +5,7 @@ status: draft
 issue:
   - 4612
   - 4772
+  - 4913
 ---
 
 # RFC: Holon Event Inbox and Coalesced External Ingress
@@ -40,9 +41,16 @@ The Event Inbox core is intentionally **source-agnostic**:
    External MCP Event servers (`io.modelcontextprotocol/events`, specified in
    [MCP Event Plugin Contract and UXC Embedded Host](./mcp-event-plugin-contract.md))
    supply typed `poll`, `stream`, or signed `webhook` occurrences via embedded
-   `uxc::mcp` into the same host-owned receipt, checkpoint, wake-gate, `WaitFor`
-   claim, and local ACK machinery—without embedding vendor schemas or a separate
-   Node daemon into Holon core.
+   `uxc::mcp` into the same host-owned receipt, checkpoint, wake-gate, and
+   local ACK machinery—without embedding vendor schemas or a separate Node
+   daemon into Holon core.
+
+**Subscriptions and webhook bindings** determine what to accept and when to
+activate the agent. **Inbox** durably buffers and coalesces notifications for
+accepted events and gives the agent explicit `read` and `ack` operations.
+**`WaitFor`** lets an in-progress WorkItem yield with a human- and
+model-readable `reason`; it neither subscribes to an event source nor claims
+an Inbox entry.
 
 The Event Inbox is neither a second turn scheduler nor an operator instruction
 channel, and it is distinct from [Operator Inbox Notifications](./operator-inbox-notifications.md)
@@ -68,10 +76,9 @@ External event ingress into long-lived agents faces a structural mismatch:
   `wake_hint` payloads overwrites intermediate occurrences while the agent is
   mid-turn.
 
-Embedding the **storage, deduplication, wake gating, local ACK, and exact
-`WaitFor` matching** kernel inside Holon—while keeping provider-specific
-adapters, outbound replies, and model-facing tool surfaces outside the core—
-eliminates both failure modes cleanly.
+Embedding the **storage, deduplication, wake gating, and local ACK** kernel
+inside Holon—while keeping provider-specific adapters, outbound replies, and
+model-facing tool surfaces outside the core—eliminates both failure modes.
 
 ---
 
@@ -106,13 +113,18 @@ state transitions:
      + updated checkpoint + per-agent wake state atomically to `inbox.db`, and
      immediately returns HTTP `2xx` (for webhooks) **without acquiring
      `RuntimeDb`'s writer lock or the target agent's mutation lock**.
-  2. A host background bridge observes eligible wake watermarks and `WaitClaim`
-     matches in `inbox.db`, submits continuations or coalesced wake hints
+  2. A host background bridge observes eligible wake watermarks in `inbox.db`
+     and submits coalesced agent-level wake hints
      through the [Runtime Transition Commit Contract](./runtime-transition-commit-contract.md)
      and [Agent Activation, Settlement, and Dispatch](./agent-activation-settlement-and-dispatch.md),
      and advances `discharged_position` idempotently.
   3. On daemon restart, undischarged watermarks in `inbox.db` are replayed
      safely even if the upstream source never redelivers.
+
+`inbox_wait_claims` is a reserved low-level capability in `holon-inbox`.
+`holon-runtime` does not use it to register or admit waits, and the wake bridge
+does not dispatch claims. There is no two-phase wait state machine spanning
+`runtime.db` and `inbox.db`.
 
 ### 3. CLI-First Surface & Zero Standing Prompt Tax
 
@@ -121,14 +133,12 @@ Following [Prompt Single-Owner Architecture and Tool Surface Convergence](./prom
 - **No sprawl of standing Native Tools or premature prompt/docs noise**: Reading
   batches, acknowledging entries, managing Inbox Webhooks, and managing
   subscriptions are exposed through **`holon inbox` CLI subcommands**, not as
-  7–8 permanent model-facing JSON tool schemas in `tools[]`. Embedded
-  `holon docs inbox` manuals are intentionally deferred until agents actively
-  cut over to built-in Event Inbox workflows so unaffected agents see zero
-  prompt or manual-catalog distraction.
-- **Native `WaitFor` reuse**: Only `WaitFor(wake = "external", ...)` remains a
-  first-class Native Tool, extended in a dedicated follow-up slice to accept a
-  local inbox wait selector (`binding_id`, `after_position`, optional `subject`)
-  because `WaitFor` is a turn-settling scheduler primitive.
+  permanent model-facing JSON tool schemas in `tools[]`. The Inbox workflows
+  are documented under `holon docs cli`.
+- **Native `WaitFor` reuse**: `WaitFor(wake = "external", reason = "...", ...)`
+  is a turn-settling scheduler primitive. It has no Inbox selector
+  (`binding_id`, `after_position`, `binding_generation`, or `subject`) and
+  needs none for subscription-driven activation.
 - **Just-in-time wake guidance (`L4` / Turn Envelope)**: Ordinary turns pay zero
   system-prompt tokens for inbox rules. When a coalesced inbox notification
   wakes an agent that actually received inbox events, the wake envelope itself
@@ -147,8 +157,8 @@ Following [Prompt Single-Owner Architecture and Tool Surface Convergence](./prom
   authorization only—never operator instruction authority, agent routing
   override, or implicit capability elevation.
 - **Inbound-only kernel**: Holon Event Inbox owns inbound durability, wake
-  gating, local ACK, and exact `WaitFor` matching (while Holon's native `Timer`
-  subsystem owns time-based scheduling). Platform-specific context window
+  gating, and local ACK (while Holon's native `Timer` subsystem owns
+  time-based scheduling). Platform-specific context window
   queries, cloud document/attachment conversion, credential brokering (`uxc`),
   and **outbound replies** (`deliver invoke`) remain in MCP tools, `uxc`, and
   skills.
@@ -184,7 +194,7 @@ and join tables), alongside an internal stream-bus (`streams` / `stream_events`
   owns natively.
 - Mutating and superseding folded `digest_threads` rows complicates
   `ack --through` synchronization across two tables and obscures monotonic
-  `after_position` `WaitFor` semantics.
+  position-based pagination.
 
 Holon therefore keeps **`inbox_entries` strictly single-layer and append-only**
 (`1 accepted occurrence = 1 immutable row` with one `acked_at` column), places
@@ -205,8 +215,8 @@ projection.
    primary-key operations on `inbox_agent_state`—never `UPDATE`-ing `notified=1`
    across hundreds of `inbox_entries` rows.
 2. **Narrow hot metadata table + vertical payload partitioning** (`inbox_entries`
-   + `inbox_payloads`): List pagination (`holon inbox read`) and `WaitFor`
-   matching scan compact metadata pages without pulling multi-kilobyte raw JSON
+   + `inbox_payloads`): List pagination (`holon inbox read`) scans compact
+   metadata pages without pulling multi-kilobyte raw JSON
    blobs into SQLite page cache; full payloads load by primary key only on
    detail inspect (`holon inbox read <entry_id>`).
 3. **Cross-retention deduplication tombstones** (`inbox_dedup_tombstones`):
@@ -327,7 +337,7 @@ CREATE INDEX idx_inbox_dedup_expires_at
 CREATE INDEX idx_inbox_dedup_owner
     ON inbox_dedup_tombstones (owner_agent_id);
 
--- 6. Exact WaitFor(external) claims serialized with inbox intake.
+-- 6. Reserved low-level inbox claim storage; not used by runtime scheduling.
 CREATE TABLE inbox_wait_claims (
     wait_id             TEXT NOT NULL,
     wait_generation     INTEGER NOT NULL,
@@ -380,7 +390,7 @@ CREATE INDEX idx_inbox_webhook_tokens_owner
      receives its own independent `InboxEntry` and independent `acked_at` state.
    - Authentic retries with matching `payload_sha256` return `2xx` without
      inserting a duplicate entry, advancing `eligible_wake_position`, or
-     re-triggering waits.
+     triggering a duplicate wake.
    - Reusing the same `(binding_id, binding_generation, external_event_id)` with
      a different `payload_sha256` sets `conflict_quarantined = 1` on the
      tombstone and records a binding health fault without overwriting the first
@@ -388,7 +398,7 @@ CREATE INDEX idx_inbox_webhook_tokens_owner
 
 ---
 
-## Receipt, Wake Gate, and Exact `WaitFor` Semantics
+## Receipt, Wake Gate, and Turn Settlement
 
 ### 1. Atomic Intake and Crash Recovery
 
@@ -404,15 +414,12 @@ CREATE INDEX idx_inbox_webhook_tokens_owner
      `poll`, commit the entire page + `remote_checkpoint` atomically or
      neither);
    - Update `inbox_agent_state` (`head_position`, `unread_count`,
-     `unread_bytes`, and wake-gate fields below);
-   - Match the earliest armed `inbox_wait_claims` row (`admission_status = 'armed'`)
-     if eligible, marking it `'matched_pending'`.
+     `unread_bytes`, and wake-gate fields below).
 3. **Wire acknowledgement**: Webhook HTTP `2xx` is returned **only** after the
    `inbox.db` transaction commits. Storage failure or quota exhaustion returns
    a non-`2xx` (`503` / `429`) without advancing checkpoints.
-4. **Bridge dispatch priority**: The asynchronous host bridge processes
-   `'matched_pending'` `WaitClaim` admissions **before** firing general
-   coalesced wake notices.
+4. **Asynchronous bridge dispatch**: Once the wake gate is due, the host bridge
+   submits a coalesced `WakeHint` for the agent, not a WorkItem continuation.
 
 ### 2. Wake Gate State Transitions (`coalesced`, `quiet`, and `wake_class`)
 
@@ -431,37 +438,50 @@ unsolicited wake turns). Under `notify_policy = 'coalesced'` (default):
 - **Discharging a wake**: Whenever `eligible_wake_position > discharged_position`
   and `(wake_hold_until IS NULL OR now >= wake_hold_until)`, the bridge submits
   at most **one** coalesced wake notice covering entries through current
-  `head_position`, then sets `discharged_position = head_position` and clears
-  `wake_hold_until` / `wake_window_started_at`.
-- **Read != Ack & no infinite re-wake loop**: Reading entries never sets
-  `acked_at`. Even if an agent finishes its turn without calling
+  `head_position` at selection time, then discharges that submitted
+  `through_position`. Discharging a wake never acknowledges entries.
+- **Read != Ack & no infinite re-wake loop**: Plain reads never set `acked_at`.
+  Even if an agent finishes its turn without calling
   `holon inbox ack`, `eligible_wake_position <= discharged_position` prevents
   repeated wake loops until a genuinely new wake-eligible event arrives.
 
-### 3. TOCTOU-Free Exact `WaitFor` Matching
+### 3. Standing Subscriptions and Task-Scoped Waiting
 
-`after_position` is an exclusive **local** inbox position captured *before*
-triggering the external side effect whose completion the agent wants to await:
+- **Standing subscription**: For ongoing intake (such as new email, mentions,
+  or repository issues), configure a standing subscription with
+  `notify_policy = coalesced` and a `quiet_window_ms` appropriate for the feed.
+  Wake-eligible receipts activate the agent automatically; no `WaitFor` is
+  needed. Read the Inbox in bounded batches and acknowledge processed entries.
+- **Task-scoped wait**: Narrow the subscription at the source with structured
+  arguments such as `--arg repo=... --arg pr=123`; use
+  `--retire-on-terminal true` when the source reports a terminal event. Call
+  `WaitFor(wake = "external", reason = "waiting for PR #123 CI", ...)` to
+  yield the current WorkItem and prevent `ContinueActive` from re-entering it
+  while it waits. The subscription, not the wait, activates the agent.
+- **After activation**: The `WakeHint` turn context lists waiting WorkItems
+  and their reasons. Use `holon inbox read` and that context to identify the
+  relevant item, even if the event was unexpected (such as a review arriving
+  while CI is pending). The hint does not claim an entry, select a WorkItem, or
+  clear its wait. If the event resolves the blocker, use `PickWorkItem` with
+  `clear_blocker = true` and a reason. Explicitly acknowledge processed entries
+  with `holon inbox ack`.
 
-1. Capture `pos` (from `holon inbox status` or subscription activation).
-2. Trigger the external action (e.g., push branch / start CI / dispatch job).
-3. Call `WaitFor(wake = "external", ...)` anchored to `(binding_id, after_position = pos, optional subject)`.
+### 4. In-Flight Wake Hints Across the Turn Boundary
 
-Registration and intake matching serialize against `inbox.db`:
+A wake-eligible event can commit and its Inbox watermark can be discharged
+while the agent is `AwakeRunning`, before `WaitFor(external)` is called or
+while `delivery = "final"` awaits its final report. The resulting
+`state.pending_wake_hint` must survive wait preparation, re-preparation, and
+terminal commit; settlement must not overwrite it with an earlier `None`
+snapshot.
 
-- **Event arrived before `WaitFor` registered**: Registration scans retained
-  `inbox_entries` with `position > after_position` matching
-  `(binding_id, binding_generation, subject)`. If an eligible entry already
-  exists, the wait claims it and resolves immediately without sleeping.
-- **Event arrives after `WaitFor` registered**: Intake marks the earliest
-  matching `'armed'` `WaitClaim` as `'matched_pending'`; the bridge verifies the
-  runtime's cancellation, replacement, stop, and completion fences at admission
-  and resumes **that exact bound `WorkItem` continuation**—never whichever
-  `WorkItem` happens to hold current focus.
-- **Orthogonality of claim and ACK**: One entry satisfies at most one
-  `WaitClaim` within a binding. Winning a `WaitClaim` does not set `acked_at`,
-  and calling `holon inbox ack` from an ordinary turn never races an armed
-  `WaitFor` out of its eligible match.
+The hint neither rejects the wait nor interrupts the final report. The turn
+settles normally into `Idle`, atomically persisting its `WaitCondition` with
+the `Brief` when `delivery = "final"`. Once idle, the scheduler immediately
+consumes the retained hint in the next `WakeHint` turn. If the wake watermark
+has not yet been discharged, the due-wake bridge can still deliver it. An
+event arriving after the WorkItem has yielded follows that same agent-level
+wake path. None of these transitions acknowledges the entries.
 
 ---
 
@@ -579,15 +599,13 @@ When structured subscriptions are enabled in Phase 2:
   and `max_hold_ms`.
 - **No silent unread eviction**: Acknowledged `inbox_entries` (and cascading
   `inbox_payloads`) age out under retention while preserving compact rows in
-  `inbox_dedup_tombstones` across the accepted retry/replay horizon and
-  protecting any entry referenced by an active `inbox_wait_claims` row. Unread
+  `inbox_dedup_tombstones` across the accepted retry/replay horizon. Unread
   entries are **never** silently evicted: when an agent's unread quota fills,
   apply HTTP `429` / `507` backpressure on webhook intake (or pause polling),
   mark `inbox_bindings.status = 'degraded'`, and surface an explicit overflow
   health record.
 - **Explicit gaps over false emptiness**: Querying `holon inbox read --after <pos>`
-  or registering `WaitFor(after_position = pos)` where
-  `pos < retained_floor_position`—or when an upstream MCP source reports
+  where `pos < retained_floor_position`—or when an upstream MCP source reports
   `truncated` / `gap`—returns a structured `gap_detected` status rather than
   pretending no events occurred.
 - **Agent deletion cleanup**: Deleting an agent purges its rows across all 6
@@ -616,10 +634,9 @@ Tracked under `#4772`:
    `inbox.db -> RuntimeHandle` wake bridge (with self-describing CLI hints in
    the wake notice), and agent deletion `purge_agent` wiring—while leaving
    legacy `/api/callbacks/wake/{token}` and embedded `holon docs` untouched.
-4. **Follow-up Phase 1 Extensions**: Exact two-phase `WaitFor(after_position)`
-   claim integration, Web GUI Webhook + Inbox status panel (`#4776`), and
-   `holon docs inbox` onboarding once agents actively migrate off external
-   `AgentInbox`.
+4. **Follow-up Phase 1 Extensions**: Preserve subscription wake hints across
+   `WaitFor(external)` settlement and expose waiting WorkItem reasons (`#4913`);
+   Web GUI Webhook + Inbox status panel (`#4776`).
 
 ### Phase 2 — Structured Standing Subscriptions via MCP Events (`SEP-3415`)
 
@@ -639,7 +656,9 @@ Tracked under `#4772`:
 | **Webhook burst while agent is busy or offline** | 100 rapid callbacks commit 100 ordered `inbox_entries` rows in `inbox.db` with zero `RuntimeDb` writer lock contention and at most **one** coalesced wake turn; `holon inbox read` scans metadata without loading unrelated `inbox_payloads` blobs. |
 | **Wake gate (`record_only` / `windowed` / `immediate`)** | `record_only` entries persist without advancing `eligible_wake_position` or waking the agent; `windowed` entries coalesce behind `wake_hold_until` (bounded by `max_hold_ms`); an `immediate` entry pierces any active hold window and wakes the agent once with all accumulated entries. |
 | **Webhook commit failure vs. lost HTTP `2xx` retry** | Storage/quota failure returns non-`2xx` with no checkpoint advance; retrying an already-committed `external_event_id` matches `inbox_dedup_tombstones` (even after entry retention pruning) and returns `2xx` without a second entry or wake. |
-| **Daemon crash between `inbox.db` commit and `RuntimeDb` bridge** | Committed entries and checkpoints survive restart; undischarged `eligible_wake_position > discharged_position` watermarks and `'matched_pending'` `WaitClaim` rows replay and trigger admission once after recovery. |
-| **Event arrives just before vs. just after `WaitFor(after_position)`** | Both orderings resume the exact bound `WorkItem` once without sleeping past an already-received match; unrelated/cancelled/replaced waits and `focus` WorkItems are never falsely resumed; `acked_at` remains unchanged until explicit `holon inbox ack`. |
-| **Cross-agent isolation & `HOLON_CALLER_*` boundary** | Two bindings observing the same upstream `external_event_id` maintain independent entries and `acked_at` states; foreign-agent `read` / `ack` / `WaitFor` under `HOLON_CALLER_*` fails closed without leaking payloads. |
-| **Quota exhaustion, retention floor, or capability rotation** | Quota exhaustion backpressures intake and marks binding `degraded` without evicting unread entries; reading/waiting below `retained_floor_position` reports `gap_detected`; trigger rotation/revocation fences new matches immediately. |
+| **Daemon crash between `inbox.db` commit and `RuntimeDb` bridge** | Committed entries and checkpoints survive restart; undischarged `eligible_wake_position > discharged_position` watermarks are replayed after recovery. |
+| **Wake-eligible event arrives during the turn, before `WaitFor(external)` or during `awaiting_final_report`** | Both `silent` and `final` settle normally, with the `Brief` and wait committed atomically in `final`. The retained `pending_wake_hint` triggers the next `WakeHint` turn after `Idle`, even when the Inbox watermark is already discharged. The entry is readable and `acked_at` stays unchanged until explicit acknowledgement. |
+| **Wake-eligible MCP event arrives after `WaitFor(external)`** | The subscription wakes the idle agent even if the event retires the subscription; the committed entry remains readable and the agent can resume the relevant WorkItem. |
+| **Multiple WorkItems are waiting** | The `WakeHint` context shows each waiting WorkItem and its reason. No WorkItem is automatically claimed or unblocked, and `ContinueActive` does not spin. |
+| **Cross-agent isolation & `HOLON_CALLER_*` boundary** | Two bindings observing the same upstream `external_event_id` maintain independent entries and `acked_at` states; foreign-agent `read` / `ack` under `HOLON_CALLER_*` fails closed without leaking payloads. |
+| **Quota exhaustion, retention floor, or capability rotation** | Quota exhaustion backpressures intake and marks binding `degraded` without evicting unread entries; reading below `retained_floor_position` reports `gap_detected`; trigger rotation/revocation fences new receipts immediately. |

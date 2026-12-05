@@ -208,15 +208,16 @@ Host normalization rules:
 Task-scoped subscriptions (for example, watching a single Pull Request until it
 merges or closes) must not leak zombie pollers:
 
-- `holon inbox sub add` accepts `--retire-on-terminal` (default `true` when the
-  descriptor advertises lifecycle termination) and optional `--ttl <duration>`.
-- When an occurrence commits with `_meta["io.holon.inbox"].lifecycle.terminal == true`
-  (e.g. `PullRequestEvent.closed`) or `--ttl` expires:
-  1. The final occurrence(s) commit to `inbox.db` and trigger any matching
-     `WaitClaim` or wake gate normally;
-  2. The host stops the poll/stream worker (or calls `events/unsubscribe`),
-     transitions the `InboxBinding` out of `active` with a terminal reason, and
-     retains previously received `inbox_entries` under normal retention.
+- `holon inbox sub add` accepts `--retire-on-terminal <true|false>` (default
+  `true`) and optional `--ttl <duration>`.
+- A terminal occurrence (`_meta["io.holon.inbox"].lifecycle.terminal == true`,
+  e.g. `PullRequestEvent.closed`) commits to `inbox.db` and passes through the
+  normal wake gate before retirement. Retiring the subscription does not
+  suppress an eligible wake or require a `WaitFor`.
+- On terminal retirement or `--ttl` expiry, the host stops the poll/stream
+  worker (or calls `events/unsubscribe`), transitions the `InboxBinding` out
+  of `active` with a terminal reason, and retains previously received
+  `inbox_entries` under normal retention.
 
 ---
 
@@ -228,14 +229,15 @@ and without adding standing model tools (`prompt_topology_inventory.json`
 remains unchanged until explicit agent-facing docs rollout):
 
 - **Inbound event subscriptions (`holon inbox sub`)**:
-  - `holon inbox sub add <event_name> [--installation <id>] [--arg key=value]... [--args-json <json>] [--policy coalesced|quiet] [--quiet-window-ms <ms>] [--max-hold-ms <ms>] [--retire-on-terminal] [--ttl <dur>] [--agent <id>]`
-    Validates grant + schema, opens intake, and returns `{ binding_id, installation_id, status: "opening" | "active", start_position }` (`start_position` is captured before intake opens for TOCTOU-free `WaitFor(after_position)`).
+  - `holon inbox sub add <event_name> [--installation <id>] [--arg key=value]... [--args-json <json>] [--policy coalesced|quiet] [--quiet-window-ms <ms>] [--max-hold-ms <ms>] [--retire-on-terminal <true|false>] [--ttl <dur>] [--agent <id>]`
+    Validates grant + schema, opens intake, and returns `{ binding_id, installation_id, status: "opening" | "active", start_position }`.
+    The `start_position` captured before intake opens is an Inbox read cursor,
+    not a `WaitFor` argument.
   - `holon inbox sub list [--agent <id>]`
   - `holon inbox sub status <binding_id> [--agent <id>]`
   - `holon inbox sub remove <binding_id> [--agent <id>]`
-    Fences `inbox_bindings.generation` and cancels armed `WaitClaim`s **before**
-    stopping the worker or calling remote unsubscribe so cleanup retries never
-    re-admit late events.
+    Fences `inbox_bindings.generation` **before** stopping the worker or
+    calling remote unsubscribe so cleanup retries never re-admit late events.
 - **On-demand context & outbound reply tools (`holon mcp`)**:
   - `holon mcp tools <installation_id> [--agent <id>]` — lists granted tools and
     input schemas on the plugin installation.
