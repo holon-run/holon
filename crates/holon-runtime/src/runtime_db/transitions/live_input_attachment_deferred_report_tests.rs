@@ -3,21 +3,12 @@
 
 use super::{deferred_report_pending_tx, DEFERRED_REPORT_PENDING_SQL};
 use crate::{
-    runtime_db::{evidence::insert_tool_evidence_tx, RuntimeDb},
+    runtime_db::{evidence::insert_tool_evidence_tx, temp_fixture::TempRuntimeDb, RuntimeDb},
     tool::names::{COMPLETE_WORK_ITEM, SLEEP, WAIT_FOR},
     types::{AuthorityClass, ToolExecutionRecord, ToolExecutionStatus},
 };
 
 type Result<T> = std::result::Result<T, anyhow::Error>;
-
-fn database() -> Result<(tempfile::TempDir, RuntimeDb)> {
-    let directory = tempfile::tempdir()?;
-    let db = RuntimeDb::open_and_migrate(
-        directory.path().join("runtime.sqlite"),
-        directory.path().join("runtime.lock"),
-    )?;
-    Ok((directory, db))
-}
 
 fn tool_record(
     id: &str,
@@ -63,7 +54,8 @@ fn query_plan(db: &RuntimeDb, sql: &str) -> Result<Vec<String>> {
 
 #[test]
 fn deferred_wait_for_and_complete_work_item_flag_target_turn() -> Result<()> {
-    let (_directory, db) = database()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.evidence().append_tool_execution(&tool_record(
         "tool-wait",
         "agent-a",
@@ -71,8 +63,8 @@ fn deferred_wait_for_and_complete_work_item_flag_target_turn() -> Result<()> {
         WAIT_FOR,
         ToolExecutionStatus::Deferred,
     ))?;
-    assert!(pending(&db, "agent-a", "turn-target")?);
-    assert!(!pending(&db, "agent-a", "turn-clean")?);
+    assert!(pending(db, "agent-a", "turn-target")?);
+    assert!(!pending(db, "agent-a", "turn-clean")?);
 
     db.evidence().append_tool_execution(&tool_record(
         "tool-complete",
@@ -81,13 +73,14 @@ fn deferred_wait_for_and_complete_work_item_flag_target_turn() -> Result<()> {
         COMPLETE_WORK_ITEM,
         ToolExecutionStatus::Deferred,
     ))?;
-    assert!(pending(&db, "agent-a", "turn-complete")?);
+    assert!(pending(db, "agent-a", "turn-complete")?);
     Ok(())
 }
 
 #[test]
 fn foreign_tools_statuses_agents_and_turns_do_not_flag() -> Result<()> {
-    let (_directory, db) = database()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     let rows = [
         ("other-tool", "agent-a", Some("turn-target"), SLEEP),
         ("success-wait", "agent-a", Some("turn-target"), WAIT_FOR),
@@ -113,17 +106,18 @@ fn foreign_tools_statuses_agents_and_turns_do_not_flag() -> Result<()> {
         db.evidence()
             .append_tool_execution(&tool_record(id, agent, *turn, tool, status))?;
     }
-    assert!(!pending(&db, "agent-a", "turn-target")?);
+    assert!(!pending(db, "agent-a", "turn-target")?);
     // The foreign turn's deferred record still fences its own turn.
-    assert!(pending(&db, "agent-a", "turn-other")?);
+    assert!(pending(db, "agent-a", "turn-other")?);
     // Legacy rows without a turn fence no turn under either reading.
-    assert!(!pending(&db, "agent-a", "turn-legacy")?);
+    assert!(!pending(db, "agent-a", "turn-legacy")?);
     Ok(())
 }
 
 #[test]
 fn appended_rows_keep_column_and_payload_turn_id_agreed() -> Result<()> {
-    let (_directory, db) = database()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.evidence().append_tool_execution(&tool_record(
         "with-turn",
         "agent-a",
@@ -158,7 +152,8 @@ fn appended_rows_keep_column_and_payload_turn_id_agreed() -> Result<()> {
 
 #[test]
 fn probe_plan_is_scoped_and_stays_accurate_with_foreign_history() -> Result<()> {
-    let (_directory, db) = database()?;
+    let fixture = TempRuntimeDb::from_template()?;
+    let db = &fixture.db;
     db.transaction(|tx| {
         for index in 0..5 {
             insert_tool_evidence_tx(
@@ -186,7 +181,7 @@ fn probe_plan_is_scoped_and_stays_accurate_with_foreign_history() -> Result<()> 
         }
         Ok(())
     })?;
-    assert!(!pending(&db, "agent-a", "turn-target")?);
+    assert!(!pending(db, "agent-a", "turn-target")?);
 
     db.evidence().append_tool_execution(&tool_record(
         "tool-late-deferred",
@@ -195,9 +190,9 @@ fn probe_plan_is_scoped_and_stays_accurate_with_foreign_history() -> Result<()> 
         WAIT_FOR,
         ToolExecutionStatus::Deferred,
     ))?;
-    assert!(pending(&db, "agent-a", "turn-target")?);
+    assert!(pending(db, "agent-a", "turn-target")?);
 
-    let scoped = query_plan(&db, DEFERRED_REPORT_PENDING_SQL)?;
+    let scoped = query_plan(db, DEFERRED_REPORT_PENDING_SQL)?;
     assert!(
         scoped
             .iter()
@@ -208,7 +203,7 @@ fn probe_plan_is_scoped_and_stays_accurate_with_foreign_history() -> Result<()> 
     );
     let legacy_sql =
         DEFERRED_REPORT_PENDING_SQL.replace("agent_id = ?1 AND turn_id = ?2", "agent_id = ?1");
-    let legacy = query_plan(&db, &legacy_sql)?;
+    let legacy = query_plan(db, &legacy_sql)?;
     assert!(
         legacy
             .iter()
