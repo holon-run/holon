@@ -1038,6 +1038,10 @@ impl AcpInteractionChannel for AcpInteractionBroker {
 
 impl super::RuntimeHandle {
     async fn register_acp_interaction(&self, pending: PendingAcpInteraction) -> Result<()> {
+        ensure!(
+            pending.agent_id == self.instance_agent_id(),
+            "ACP interaction agent does not match the runtime agent"
+        );
         let interaction_id = pending.id.clone();
         let view = pending.to_value();
         self.inner
@@ -1058,9 +1062,11 @@ impl super::RuntimeHandle {
 
     /// Pending operator-facing ACP interactions for this agent.
     pub async fn pending_acp_interactions(&self) -> Vec<Value> {
+        let agent_id = self.instance_agent_id();
         let interactions = self.inner.acp_interactions.lock().await;
         interactions
             .values()
+            .filter(|pending| pending.agent_id == agent_id)
             .map(PendingAcpInteraction::to_value)
             .collect()
     }
@@ -1122,12 +1128,15 @@ impl super::RuntimeHandle {
         interaction_id: &str,
         resolution: AcpInteractionResolution,
     ) -> Result<AcpInteractionOutcome> {
-        {
-            let interactions = self.inner.acp_interactions.lock().await;
+        let pending = {
+            let mut interactions = self.inner.acp_interactions.lock().await;
             let Some(existing) = interactions.get(interaction_id) else {
                 drop(interactions);
                 return Ok(self.acp_interaction_settled_outcome(interaction_id).await);
             };
+            if existing.agent_id != self.instance_agent_id() {
+                return Ok(AcpInteractionOutcome::Unknown);
+            }
             let expected_kind = existing.request.kind();
             let actual_kind = match &resolution {
                 AcpInteractionResolution::Permission(_) => "permission",
@@ -1138,15 +1147,9 @@ impl super::RuntimeHandle {
                     "interaction `{interaction_id}` is `{expected_kind}`, not `{actual_kind}`"
                 ));
             }
-        }
-        let pending = self
-            .inner
-            .acp_interactions
-            .lock()
-            .await
-            .remove(interaction_id);
-        let Some(pending) = pending else {
-            return Ok(self.acp_interaction_settled_outcome(interaction_id).await);
+            interactions
+                .remove(interaction_id)
+                .context("checked ACP interaction must still be pending")?
         };
         let accepted = pending.responder.send(resolution.clone()).is_ok();
         if accepted {
@@ -4601,6 +4604,41 @@ mod acp_driver_tests {
     }
 
     #[tokio::test]
+    async fn acp_interaction_registration_rejects_mismatched_owner_without_side_effects() {
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let (responder, _receiver) = tokio::sync::oneshot::channel();
+        let error = runtime
+            .register_acp_interaction(PendingAcpInteraction {
+                id: "acpint-owner-check".into(),
+                agent_id: "different-agent".into(),
+                session_id: "s1".into(),
+                created_at: chrono::Utc::now(),
+                request: AcpInteractionRequest::Elicitation {
+                    message: "q".into(),
+                    requested_schema: None,
+                    tool_call_id: None,
+                },
+                responder,
+            })
+            .await
+            .expect_err("reject an interaction owned by a different agent");
+        assert_eq!(
+            error.to_string(),
+            "ACP interaction agent does not match the runtime agent"
+        );
+        assert!(runtime.inner.acp_interactions.lock().await.is_empty());
+        let events = runtime
+            .inner
+            .runtime_db
+            .audit_events()
+            .recent(None, 32)
+            .expect("read audit events");
+        assert!(!events
+            .iter()
+            .any(|event| event.kind == "acp_interaction_requested"));
+    }
+
+    #[tokio::test]
     async fn timed_out_interaction_is_removed_from_the_pending_list() {
         let (_home, _workspace, runtime) = acp_continuity_runtime();
         let broker = AcpInteractionBroker::new(
@@ -4682,6 +4720,7 @@ mod acp_driver_tests {
             loop {
                 let pending = runtime.pending_acp_interactions().await;
                 if let Some(view) = pending.first() {
+                    assert_eq!(view["agent_id"], "default");
                     let id = view["interaction_id"]
                         .as_str()
                         .expect("interaction id")

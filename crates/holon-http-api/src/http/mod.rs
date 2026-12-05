@@ -3170,6 +3170,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn operator_acp_interaction_routes_keep_empty_and_unknown_contracts() {
+        let (_home, host, runtime) =
+            crate::runtime::http_test_support::host_backed_test_runtime().await;
+        let agent_id = runtime.instance_agent_id();
+        let path = format!("/api/control/agents/{agent_id}/acp-interactions");
+        let app = router(AppState::for_unix(host.clone()));
+
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let wire: serde_json::Value =
+            serde_json::from_slice(&to_bytes(list.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"agent_id": agent_id, "interactions": []})
+        );
+
+        let missing = app
+            .oneshot(
+                Request::post(format!("{path}/not-pending"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"decline"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let wire: serde_json::Value =
+            serde_json::from_slice(&to_bytes(missing.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(wire["error"], "no pending ACP interaction `not-pending`");
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn operator_state_route_serializes_owned_projection_without_changing_the_wire() {
         let (_home, host, runtime) =
             crate::runtime::http_test_support::host_backed_test_runtime().await;
