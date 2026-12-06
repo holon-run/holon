@@ -333,6 +333,31 @@ holon config credentials set --kind api_key --material "sk-..." deepseek
 
 `<PROFILE>` 参数是你自选的标签（例如 `deepseek`、`bigmodel`、`openai`）。
 
+### 导入凭据
+
+`holon config credentials import <PROFILE> --from gh [--hostname github.com]`
+会运行 `gh auth token --hostname <host>`，并把结果存储为 `bearer_token`
+profile。这是一次显式导入，要求 `gh` 已针对该主机完成认证。
+
+### OAuth 凭据
+
+使用 `holon config credentials oauth` 存储和维护 OAuth 凭据 profile（例如通过
+`holon config mcp add ... --credential <PROFILE>` 绑定到某个 MCP installation）：
+
+- **桌面 / 交互式登录（`oauth login`）**：
+  `holon config credentials oauth login <PROFILE> --endpoint <MCP_RESOURCE_URL>`
+  会从 `--endpoint` 发现 OAuth protected-resource 与授权服务器元数据，并在服务器支持时动态注册客户端。默认的 `authorization_code` 流程会在 `127.0.0.1` 上打开临时回环回调（随机端口），打印授权 URL 并尝试打开浏览器；传 `--redirect-uri` 会跳过回环监听，改为提示粘贴完整回调 URL。也可以使用 `--flow device_code` 和 `--flow client_credentials`（两者都不接受 `--redirect-uri`），以及 `--scope`、`--client-id`、`--client-secret-stdin`（从重定向的标准输入读取；拒绝交互式终端）和发现覆盖项（`--issuer`、`--authorization-endpoint`、`--token-endpoint`、`--registration-endpoint`、`--resource-metadata-url`、`--device-authorization-endpoint`）。
+- **无头 PKCE 登录（`oauth start` + `oauth complete`）**：
+  `holon config credentials oauth start <PROFILE> --endpoint <URL> --redirect-uri <REGISTERED_URI>`
+  会启动一个 15 分钟后过期的一次性会话，并输出
+  `{profile, kind, session_id, authorization_url, scopes, expires_at}`。随后用
+  `holon config credentials oauth complete <PROFILE> --session-id <ID> [--authorization-response <CALLBACK_URL_OR_CODE>]`
+  完成（省略 `--authorization-response` 时从标准输入读取；优先使用完整回调 URL，以便执行 `state` 与 issuer 校验）。
+- **刷新与登出**：
+  `holon config credentials oauth refresh <PROFILE>` 强制刷新 token（需要 refresh token）。`holon config credentials oauth logout <PROFILE>` 删除本地 OAuth profile 与待完成的登录会话，但不会在提供方撤销授权。
+
+端到端的 MCP 凭据与 grant 流程见[连接 MCP 事件源与工具](../guides/connect-mcp-event-sources.md)。
+
 ### 列出与删除
 
 ```bash
@@ -792,7 +817,7 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 
 ## MCP 插件宿主
 
-MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/config.json` 顶层的 `mcp` 对象下。该结构未纳入 `holon config schema`，需要直接编辑 `config.json` 来新增或修改条目。runtime 宿主会在每次新的 MCP 操作（列出 installation、列出或调用工具、添加订阅）时读取已持久化的 `config.json`。已在运行中的订阅 worker 会继续沿用启动时的配置快照，直到重新添加订阅或重启 daemon。
+MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/config.json` 顶层的 `mcp` 对象下。该结构未纳入 `holon config schema`；请使用 `holon config mcp`（仅限本地操作者）管理 installation 与 grant。只有在需要配置 CLI 未暴露的会话池字段（`idle_ttl_secs`、`session_scope` 和 `exclusive_keys`）时，才直接编辑 `config.json`。runtime 宿主会在每次新的 MCP 操作（列出 installation、列出或调用工具、添加订阅）时读取已持久化的 `config.json`。已在运行中的订阅 worker 会继续沿用启动时的配置快照，直到重新添加订阅或重启 daemon。完整操作流程见[连接 MCP 事件源与工具](../guides/connect-mcp-event-sources.md)。
 
 ### `mcp.installations.<id>`
 
@@ -801,6 +826,7 @@ MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/conf
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | boolean | `true` | 该 installation 是否可用于提供订阅与工具调用 |
+| `description` | string | unset | 供 `holon config mcp list` 与 Agent 提示词使用的简短目录标签 |
 | `transport` | string | required | 传输协议：`stdio` 或 `streamable_http` |
 | `program` | string | required（`stdio`） | 直接启动的可执行文件名或路径，不经过 shell |
 | `args` | string_list | `[]` | 传给 `program` 的参数列表（仅 `stdio`） |
@@ -811,6 +837,9 @@ MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/conf
 | `connect_timeout_ms` | integer | `30000` | 连接超时毫秒数（最小 `100`） |
 | `request_timeout_ms` | integer | `30000` | 单次请求超时毫秒数（最小 `100`） |
 | `close_timeout_ms` | integer | `5000` | 优雅关闭与子进程回收超时毫秒数（最小 `100`） |
+| `idle_ttl_secs` | integer | `0` | `0` 表示工具调用保持临时连接（连接、调用、关闭）；正数表示工具调用走池化的 MCP 会话，并在最后一次使用后继续保持该秒数 |
+| `session_scope` | string | `"per_agent"` | 池化工具会话的隔离范围：`per_agent` 或 `shared` |
+| `exclusive_keys` | string_list | `[]` | 可选的冲突键（每个 1–256 字节，不含控制字符）；如果已有池化会话持有重叠键，会在连接前被驱逐 |
 
 对于 `stdio` 类型的 installation，`env` 的值可以引用从所绑定凭据 profile 解析的占位符：`{{secret}}`、`{{username}}`、`{{password}}`、`{{access_token}}`、`{{refresh_token}}`，或 profile 的 `fields` 映射中存储的任意自定义键 `{{field}}`。模板仅在宿主进程内部展开，若引用的字段缺失或为空则 fail-closed 拒绝；Agent 的 shell 环境永远不会收到原始凭据。对于 `streamable_http` 类型的 installation，HTTP 认证直接从绑定的凭据 profile 提供（bearer token、用户名/密码、自定义渲染请求头或 OAuth 状态）。
 
@@ -829,7 +858,23 @@ MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/conf
 
 ### 示例
 
-请将示例中的 installation、URL、事件名称、参数约束与工具名称替换为你实际 MCP 服务器对应的值：
+请将示例中的 installation、URL、事件名称、参数约束与工具名称替换为你实际 MCP 服务器对应的值。
+
+使用 `holon config mcp`：
+
+```bash
+holon config mcp add team-events \
+  --http https://mcp.example.com/mcp \
+  --credential team-events \
+  --min-poll-interval-ms 2000
+
+holon config mcp grant main team-events \
+  --tool lookup_item \
+  --event example.events \
+  --allow-arg repo=example/project
+```
+
+等价的 `config.json` 结构（完整字段参考；如果还要配置 `idle_ttl_secs`、`session_scope` 或 `exclusive_keys`，请直接编辑 `config.json`）：
 
 ```json
 {

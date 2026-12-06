@@ -295,17 +295,18 @@ Web Search, Decision), and **Advanced** (execution limits and diagnostics):
   with arrows or drag-and-drop. For agents driven by Holon's native runtime, you
   can also override per-agent models and thinking effort directly from the agent
   conversation view. Agents driven by an external ACP harness omit Holon's
-  model, speed, and thinking selectors and show a collapsible **ACP model**
-  panel below the input bar. The panel displays the request source (a per-agent
-  request, inherited from the profile, or left to the harness), the request
-  status (waiting for the next prompt, accepted, confirmed, or failed), and the
-  current model echoed by the harness or the last reported model from prior
-  turns; when the current ACP session advertises selectable models, the panel
-  also provides a model selector. Selecting a model saves a per-agent request
-  that takes effect on the next turn, and clearing the request falls back to
-  the profile's `model` setting or the harness default.
-  The harness decides whether to accept the request; if it fails, the panel
-  shows an error and does not silently fall back to another model. See
+  model, speed, and thinking selectors and instead show a **Model: \<name\>**
+  control in the composer. It opens the same model menu used for native agents,
+  listing **Default** and the models advertised by the active ACP session with
+  the current choice marked; if the session has not advertised models yet, the
+  menu notes that no models are available to choose yet.
+  Choosing a model saves a per-agent ACP model request that applies on the next
+  turn, and if a turn is running, the menu notes that the current reply will not
+  change. Choosing **Default** clears the request and falls back to the
+  profile's `model` setting or the harness default. The harness decides whether
+  to accept the request; if it fails, the composer shows an error with a
+  **Choose again** action, that turn's message is not sent to the model, and
+  Holon does not silently fall back to another model. See
   [Configure models](configure-models.md) for route details.
 - **Local provider discovery** — credential-free and anonymous-access local
   servers (such as Ollama, vLLM, and Magpie) are not probed automatically at

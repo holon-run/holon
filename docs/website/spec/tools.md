@@ -219,8 +219,29 @@ explicitly choose a delivery mode:
 
 **Key contracts:**
 
-- **Required parameters**: `reason` (non-empty explanation), `wake` (`task_result`,
-  `operator_input`, `external`, `timer`, or `system`), and `delivery` (`final` or `silent`).
+- **Parameters**: `delivery` (`final` or `silent`) is required. `wake`
+  (`task_result`, `operator_input`, `external`, `timer`, or `system`) and
+  `reason` are optional.
+- **Wake resolution**: An explicit `wake` takes precedence, except that an
+  explicit `task_result` or `timer` paired with a reserved ID prefix of the
+  other kind is rejected. When `wake` is omitted, Holon infers it from
+  `resource`:
+  - an existing task owned by the agent resolves to `task_result`;
+  - an existing timer owned by the agent resolves to `timer`;
+  - an existing external trigger owned by the agent resolves to `external`;
+  - an omitted `resource` defaults to `external`;
+  - a `task_`, `timer_`, or `trigger_` prefix or an owned entity that does not
+    exist returns a not-found error;
+  - a `resource` that matches more than one owned entity kind fails with
+    `ambiguous_resource` (pass `wake` explicitly to disambiguate).
+- **Reason resolution**: When `reason` is omitted, Holon generates one from the
+  resolved wait target: `waiting for task <id>`, `waiting for timer <id>`,
+  `waiting for external signal: <locator>`, `waiting for external signal`,
+  `waiting for operator input`, or `waiting for system tick`.
+- **Receipt fields**: The `WaitFor` receipt reports the resolved `wake`,
+  `wake_resolution` (`explicit`, `inferred_from_resource`, or
+  `default_external`), `reason_resolution` (`explicit` or `generated`), and
+  `wait_reason`.
 - **Atomic settlement**: The runtime commits the chosen delivery mode, wait
   registration, tool evidence, turn terminal, and queue terminal together in one
   atomic transaction. A stale task, execution binding, WorkItem revision, wake,
