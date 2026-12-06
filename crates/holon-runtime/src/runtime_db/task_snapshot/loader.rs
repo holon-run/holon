@@ -485,6 +485,18 @@ fn load_selected_with_scope_material(
                         if is_raw_owned_address(tx, &scope.agent_id, &key)? {
                             return Err(TaskSnapshotError::NeedsPreparation(key).into());
                         }
+                        // Named reads must preserve the typed foreign error without reading
+                        // an unqualified body. A tombstone or a different incarnation of
+                        // the same agent is not evidence that the physical owner is foreign.
+                        let (table, id, owner) = family_table(key.family);
+                        let foreign: bool = tx.query_row(
+                            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {id}=?1 AND {owner}<>?2)"),
+                            params![key.id, scope.agent_id],
+                            |row| row.get(0),
+                        )?;
+                        if foreign {
+                            return Err(TaskSnapshotError::ForeignRecord(key).into());
+                        }
                         anyhow::bail!("Task address is not owned by this scope");
                     }
                     observations.insert(key, TaskAvailability::Absent);

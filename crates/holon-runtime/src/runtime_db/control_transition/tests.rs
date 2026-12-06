@@ -272,15 +272,15 @@ impl Fixture {
         activation_in_binding: bool,
         binding: Option<ExecutionBinding>,
     ) -> MessageEnvelope {
-        self.seed_claim_with_hint(started, activation_in_binding, binding, None)
+        self.seed_claim_with_source(started, activation_in_binding, binding, |_| {})
     }
 
-    fn seed_claim_with_hint(
+    fn seed_claim_with_source(
         &self,
         started: bool,
         activation_in_binding: bool,
         binding: Option<ExecutionBinding>,
-        hint: Option<&str>,
+        configure_source: impl FnOnce(&mut MessageEnvelope),
     ) -> MessageEnvelope {
         let owner = binding.as_ref().map(|binding| match binding {
             ExecutionBinding::Command => crate::types::TurnOwner::Command,
@@ -305,8 +305,9 @@ impl Fixture {
             },
         );
         message.id = "consuming-control".into();
-        message.turn_id = hint.map(str::to_owned);
         message.created_at = self.time;
+        // Publish the exact source once; the started Turn and claim refer to it.
+        configure_source(&mut message);
         self.db
             .transaction(|tx| {
                 let (stored, _) = append_message_tx(tx, &message)?;
@@ -392,55 +393,40 @@ impl Fixture {
                     });
                 }
                 upsert_agent_state_tx(tx, &state)?;
-                self.qualify_claim_tx(tx)?;
+                self.qualify_claim_tx(tx, Some(&message))?;
                 Ok(())
             })
             .unwrap();
         message
     }
     fn seed_reducer(&self, kind: MessageKind, text: &str) -> MessageEnvelope {
-        let mut message = self.seed_claim(true, false, None);
-        message.kind = kind;
-        message.body = MessageBody::Text { text: text.into() };
-        if message.kind == MessageKind::TaskStatus {
-            message.origin = MessageOrigin::Task {
-                task_id: "status-task".into(),
-            };
-            message.authority_class = AuthorityClass::RuntimeInstruction;
-            message.task_id = Some("status-task".into());
-            message.metadata = Some(
-                json!({"task_id":"status-task", "task_kind":"command_task", "task_status":"running"}),
-            );
-        }
-        self.db
-            .transaction(|tx| {
-                crate::runtime_db::evidence::upsert_message_tx(tx, &message)?;
-                let mut turn: TurnRecord = payload_optional(
-                    tx,
-                    "SELECT payload_json FROM turn_records WHERE turn_id=?1",
-                    "started-turn",
-                )?
-                .unwrap();
-                turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&message));
-                upsert_turn_record_tx(tx, &turn)?;
-                self.qualify_claim_tx(tx)?;
-                Ok(())
-            })
-            .unwrap();
-        message
+        self.seed_claim_with_source(true, false, None, |message| {
+            message.kind = kind;
+            message.body = MessageBody::Text { text: text.into() };
+            if message.kind == MessageKind::TaskStatus {
+                message.origin = MessageOrigin::Task {
+                    task_id: "status-task".into(),
+                };
+                message.authority_class = AuthorityClass::RuntimeInstruction;
+                message.task_id = Some("status-task".into());
+                message.metadata = Some(json!({
+                    "task_id": "status-task",
+                    "task_kind": "command_task",
+                    "task_status": "running"
+                }));
+            }
+        })
     }
 
-    fn qualify_claim_tx(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    fn qualify_claim_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        source: Option<&MessageEnvelope>,
+    ) -> Result<()> {
         use crate::runtime_db::input_evidence_snapshot::{
             register_committed_input_evidence_tx, CanonicalInputEvidence as Fact,
         };
-        let source: MessageEnvelope = payload_optional(
-            tx,
-            "SELECT payload_json FROM messages WHERE message_id=?1",
-            "consuming-control",
-        )?
-        .context("fixture source missing")?;
-        let mut facts = vec![Fact::Message(source)];
+        let mut facts: Vec<_> = source.cloned().map(Fact::Message).into_iter().collect();
         if let Some(turn) = payload_optional::<TurnRecord>(
             tx,
             "SELECT payload_json FROM turn_records WHERE turn_id=?1",
@@ -893,12 +879,9 @@ fn healthy_start_preserves_claim_window_and_started_command_with_unbound_attempt
 }
 
 fn seed_preallocated_claim(f: &Fixture) -> MessageEnvelope {
-    f.seed_claim_with_hint(
-        false,
-        false,
-        Some(ExecutionBinding::Command),
-        Some("preallocated-unstarted-turn"),
-    )
+    f.seed_claim_with_source(false, false, Some(ExecutionBinding::Command), |message| {
+        message.turn_id = Some("preallocated-unstarted-turn".into());
+    })
 }
 
 #[test]
@@ -940,16 +923,15 @@ fn preallocated_claim_without_started_turn_allows_healthy_start_and_stop() {
 #[test]
 fn healthy_start_replay_claim_preserves_the_existing_terminal_input_assignment() {
     let f = Fixture::new();
-    let mut message = f.seed_claim(
+    let message = f.seed_claim_with_source(
         true,
         true,
         Some(ExecutionBinding::AgentLifecycle {
             agent_id: f.key.agent_id.clone(),
         }),
+        |message| message.turn_id = Some("started-turn".into()),
     );
-    message.turn_id = Some("started-turn".into());
     f.db.transaction(|tx| {
-        crate::runtime_db::evidence::upsert_message_tx(tx, &message)?;
         let protocol =
             execution_protocol_repository::context_execution_protocol_on(tx, &f.key.agent_id)?
                 .unwrap();
@@ -989,7 +971,8 @@ fn healthy_start_replay_claim_preserves_the_existing_terminal_input_assignment()
             duration_ms: 0,
         });
         upsert_turn_record_tx(tx, &turn)?;
-        Ok(())
+        // Publish the changed Turn and Attempts without touching the assigned source.
+        f.qualify_claim_tx(tx, None)
     })
     .unwrap();
     let mut input = f.input(ControlAction::Start);

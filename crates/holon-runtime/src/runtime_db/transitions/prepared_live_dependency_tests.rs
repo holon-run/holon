@@ -2,6 +2,7 @@
 use super::*;
 use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 use crate::runtime_db::task_snapshot as tasks;
+use sha2::{Digest, Sha256};
 use std::{
     sync::{mpsc, Arc},
     time::Duration,
@@ -288,6 +289,20 @@ fn prepared_live_input_dependency_probe_rechecks_old_source_and_result_relations
             reply_projection: None,
         };
         assert!(crate::runtime_db::task_result_settlement::upsert_pending_tx(tx, &settlement)?);
+        // The raw business insert is not visible to the scoped Task probe until published.
+        assert_eq!(
+            tx.execute(
+                "UPDATE task_result_settlements
+                 SET identity_incarnation=?2, task_publication_revision=1
+                 WHERE agent_id=?1 AND result_identity=?3",
+                params![
+                    f.f.scope.agent_id,
+                    f.f.scope.identity_incarnation,
+                    settlement.result_identity
+                ],
+            )?,
+            1
+        );
         assert!(!tasks::unchanged::message_is_unrelated_tx(
             tx, &f.f.scope, &message
         )?);
@@ -333,20 +348,30 @@ fn prepared_live_input_dependency_probe_rejects_source_order_and_queue_membershi
         )?);
         // A negative scalar observation must be checked again in the writer,
         // not inferred from the envelope or a previously borrowed Task root.
+        let mut reordered = message.clone();
+        reordered.message_seq = Some(message.message_seq.unwrap_or_default() + 1);
+        let payload = serde_json::to_string(&reordered)?;
+        let hash = format!("{:x}", Sha256::digest(payload.as_bytes()));
         assert_eq!(
             tx.execute(
-                "UPDATE task_message_order_headers SET message_seq=COALESCE(message_seq,0)+1
+                "UPDATE messages SET message_seq=?4, payload_json=?5, content_hash=?6
                  WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3",
                 params![
                     f.f.scope.agent_id,
                     f.f.scope.identity_incarnation,
-                    message.id
+                    message.id,
+                    reordered.message_seq,
+                    payload,
+                    hash,
                 ],
             )?,
             1
         );
         assert!(!tasks::unchanged::message_is_unrelated_tx(
             tx, &f.f.scope, &message
+        )?);
+        assert!(tasks::unchanged::message_is_unrelated_tx(
+            tx, &f.f.scope, &reordered
         )?);
         let mut queue = QueueEntryRecord {
             agent_id: f.f.scope.agent_id.clone(),
