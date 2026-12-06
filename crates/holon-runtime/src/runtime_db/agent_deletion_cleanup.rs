@@ -132,6 +132,7 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("episode_memory_results", "agent_id"),
     ("control_cancellation_obligations", "agent_id"),
     ("control_command_receipts", "agent_id"),
+    ("current_run_abort_intents", "agent_id"),
     ("task_stop_effects", "agent_id"),
     ("command_task_creation_sources", "agent_id"),
     ("provider_queue_parking", "agent_id"),

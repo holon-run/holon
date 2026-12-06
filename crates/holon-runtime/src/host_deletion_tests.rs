@@ -1,3 +1,84 @@
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn agent_deletion_purges_only_owned_current_run_abort_intents() -> Result<()> {
+    use crate::runtime_db::current_run_abort::CurrentRunAbortIntent;
+    use rusqlite::params;
+
+    let (_home, host) = test_host();
+    let agent_id = "delete-after-abort";
+    let agent = AgentIdentityRecord::new(
+        agent_id,
+        AgentKind::Default,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    host.append_agent_identity(&agent)?;
+    let db = host.runtime_db();
+    db.agent_identities().upsert(&agent)?;
+
+    let other_agent_id = host.config().default_agent_id.clone();
+    let other_incarnation = host.active_agent_identity(&other_agent_id)?.incarnation;
+    db.transaction(|tx| {
+        for (owner, incarnation) in [
+            (agent_id, agent.incarnation),
+            (other_agent_id.as_str(), other_incarnation),
+        ] {
+            let intent = CurrentRunAbortIntent {
+                agent_id: owner.into(),
+                identity_incarnation: incarnation,
+                owner_epoch: 1,
+                run_id: "run-aborted".into(),
+                runtime_lease_id: "abort-lease".into(),
+                activation_id: None,
+                source_message_id: "abort-input".into(),
+                turn_id: Some("abort-turn".into()),
+                stop_after_abort: true,
+                requested_at: Utc::now(),
+            };
+            tx.execute(
+                "INSERT INTO current_run_abort_intents
+                 (agent_id, identity_incarnation, run_id, source_message_id, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    intent.agent_id,
+                    intent.identity_incarnation,
+                    intent.run_id,
+                    intent.source_message_id,
+                    serde_json::to_string(&intent)?,
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let (_, job, created) = host
+        .begin_public_agent_deletion(agent_id, false, "operator")
+        .await?;
+    assert!(created);
+    host.execute_deletion_job(job).await?;
+    let completed = db
+        .agent_deletions()
+        .latest_for_agent(agent_id)?
+        .expect("deletion job");
+    assert_eq!(completed.status, AgentDeletionStatus::Completed);
+    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(db, agent_id)?;
+    db.transaction(|tx| {
+        let count = |owner: &str| {
+            tx.query_row(
+                "SELECT COUNT(*) FROM current_run_abort_intents WHERE agent_id = ?1",
+                [owner],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(count(agent_id)?, 0);
+        assert_eq!(count(&other_agent_id)?, 1);
+        Ok(())
+    })
+}
+
 async fn pause_deletion_before_private_purge(host: &RuntimeHost, mut job: AgentDeletionJob) {
     if job.archive_path.is_none() {
         // Give internal cleanup fixtures the same pre-purge observation barrier.
