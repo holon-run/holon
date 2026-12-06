@@ -37,6 +37,7 @@ use crate::system::{
     CaptureSpec, EffectiveExecution, ProcessHost, ProcessPurpose, ProcessRequest,
     ProgramInvocation, StdioSpec, StopSignal,
 };
+use crate::types::{AuthorityClass, ToolExecutionRecord, ToolExecutionStatus, TranscriptEntry};
 
 /// Provider-data format marker for every ACP-projected block.
 pub(crate) const ACP_PROVIDER_DATA_FORMAT: &str = "acp_v1";
@@ -1302,6 +1303,137 @@ fn acp_assistant_round_entry(
                 "permission_decisions": permission_decisions,
             }),
         )
+    }
+}
+
+/// Live activity uses the same transcript and tool sources as the conversation
+/// feed. The assistant row becomes the settled round; the tool rows are only
+/// observations, never Holon dispatches.
+struct AcpLiveProgress {
+    assistant: TranscriptEntry,
+    text: String,
+    text_chars: usize,
+    tools: BTreeMap<String, ToolExecutionRecord>,
+}
+
+impl AcpLiveProgress {
+    fn new(agent_id: &str, session_id: &str, turn: &AcpTurnMetadata) -> Self {
+        let mut assistant = acp_assistant_round_entry(
+            agent_id,
+            &AcpTurnProjection::new(),
+            "",
+            Vec::new(),
+            session_id,
+            turn,
+        );
+        assistant.stop_reason = None;
+        Self {
+            assistant,
+            text: String::new(),
+            text_chars: 0,
+            tools: BTreeMap::new(),
+        }
+    }
+
+    async fn record(
+        &mut self,
+        runtime: &super::RuntimeHandle,
+        turn: &AcpTurnMetadata,
+        update: &SessionUpdate,
+    ) -> Result<bool> {
+        let (call_id, kind, status) = match update {
+            SessionUpdate::AgentMessageChunk { content } => {
+                if let Some(text) = content.as_text() {
+                    // Bound live writes to the conversation preview; settled
+                    // evidence still contains the original text.
+                    const PREVIEW_CHARS: usize = 4000;
+                    let old_len = self.text.len();
+                    for ch in text.chars().take(PREVIEW_CHARS - self.text_chars) {
+                        self.text.push(ch);
+                        self.text_chars += 1;
+                    }
+                    if self.text.len() != old_len && !self.text.trim().is_empty() {
+                        self.assistant.data["blocks"] = json!([ModelBlock::Text {
+                            text: self.text.clone()
+                        }]);
+                        runtime.persist_transcript_evidence(&self.assistant).await?;
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            SessionUpdate::ToolCall { tool_call } => (
+                &tool_call.tool_call_id,
+                tool_call.kind.as_deref(),
+                Some(
+                    tool_call
+                        .status
+                        .as_ref()
+                        .unwrap_or(&ToolCallStatus::Pending),
+                ),
+            ),
+            SessionUpdate::ToolCallUpdate { tool_call_update } => (
+                &tool_call_update.tool_call_id,
+                tool_call_update.kind.as_deref(),
+                tool_call_update.status.as_ref(),
+            ),
+            _ => return Ok(false),
+        };
+        let status = match status {
+            Some(ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
+                // Pending is reserved for native external-command attempts.
+                ToolExecutionStatus::Deferred
+            }
+            Some(ToolCallStatus::Completed) => ToolExecutionStatus::Success,
+            Some(ToolCallStatus::Failed) => ToolExecutionStatus::Error,
+            Some(ToolCallStatus::Unknown) | None => return Ok(false),
+        };
+        if call_id.is_empty() {
+            return Ok(false);
+        }
+        let now = runtime.now();
+        if let Some(record) = self.tools.get_mut(call_id) {
+            if record.status == status
+                || (status == ToolExecutionStatus::Deferred && record.completed_at.is_some())
+            {
+                return Ok(false);
+            }
+            record.status = status;
+            record.completed_at = Some(now);
+            runtime.persist_tool_execution_evidence(record).await?;
+            return Ok(true);
+        }
+
+        // Free-form titles and payloads can contain commands, arguments or
+        // results. Only a recognized kind enters the public activity.
+        let tool_name = match kind {
+            Some(
+                kind @ ("read" | "edit" | "delete" | "move" | "search" | "execute" | "think"
+                | "fetch" | "switch_mode"),
+            ) => format!("ACP tool ({kind})"),
+            _ => "ACP tool".to_string(),
+        };
+        let record = ToolExecutionRecord {
+            id: crate::ids::tool_execution_id(),
+            agent_id: self.assistant.agent_id.clone(),
+            work_item_id: turn.work_item_id.clone(),
+            turn_index: turn.turn_index,
+            turn_id: Some(turn.turn_id.clone()),
+            tool_name,
+            created_at: now,
+            completed_at: (status != ToolExecutionStatus::Deferred).then_some(now),
+            duration_ms: 0,
+            authority_class: AuthorityClass::ExternalEvidence,
+            status,
+            input: Value::Null,
+            output: Value::Null,
+            summary: "Tool observed via ACP".into(),
+            call_binding: None,
+            invocation_surface: Some("acp".into()),
+        };
+        runtime.persist_tool_execution_evidence(&record).await?;
+        self.tools.insert(call_id.clone(), record);
+        Ok(true)
     }
 }
 
@@ -2804,17 +2936,55 @@ impl super::RuntimeHandle {
         );
         #[cfg(all(test, holon_lib_test_shard = "a"))]
         real_agy_smoke::observe_prompt(self, &handoff);
-        let mut updates: Vec<SessionUpdate> = Vec::new();
-        let outcome = {
-            let prompt_future = session
-                .client
-                .prompt(PromptParams::text(session_id.clone(), handoff), |update| {
-                    updates.push(update.clone())
-                });
-            tokio::pin!(prompt_future);
-            tokio::select! {
-                result = &mut prompt_future => Outcome::Settled(result),
-                _ = cancel.cancelled() => Outcome::Cancelled,
+        let mut updates = Vec::new();
+        let mut live = AcpLiveProgress::new(agent_id, &session_id, turn);
+        let outcome = async {
+            // The ACP callback is synchronous. Only poll the prompt while
+            // waiting for an update or result, not while writing activity.
+            let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+            let outcome = {
+                let prompt_future = session.client.prompt(
+                    PromptParams::text(session_id.clone(), handoff),
+                    move |update| {
+                        let _ = send.send(update.clone());
+                    },
+                );
+                tokio::pin!(prompt_future);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break Outcome::Cancelled,
+                        Some(update) = receive.recv() => {
+                            if live.record(self, turn, &update).await? {
+                                // The conversation cursor advances on audit events,
+                                // not just on activity source revisions. Emit a
+                                // metadata-only event after the source commits.
+                                self.append_audit_event(
+                                    "acp_activity_updated",
+                                    json!({"agent_id": agent_id, "turn_id": turn.turn_id}),
+                                ).await?;
+                            }
+                            updates.push(update);
+                        }
+                        result = &mut prompt_future => break Outcome::Settled(result),
+                    }
+                }
+            };
+            // The final protocol response can drain callbacks in the same
+            // poll. Consume only the updates the live loop hasn't handled.
+            while let Ok(update) = receive.try_recv() {
+                live.record(self, turn, &update).await?;
+                updates.push(update);
+            }
+            Ok::<_, anyhow::Error>(outcome)
+        }
+        .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.clear_live_acp_model();
+                control.cancel_and_reap().await;
+                return Err(error.context("persisting ACP conversation progress"));
             }
         };
 
@@ -2847,26 +3017,26 @@ impl super::RuntimeHandle {
             }
             return Err(error);
         }
-        let transcript_entry_id = match self
-            .persist_acp_evidence(
-                agent_id,
-                &projection,
-                &stop_reason,
-                session.gate.drain(),
-                session_id.as_str(),
-                turn,
-            )
-            .await
-        {
-            Ok(entry_id) => entry_id,
-            Err(error) => {
-                self.clear_live_acp_model();
-                if matches!(&outcome, Outcome::Settled(Ok(_))) {
-                    control.cancel_and_reap().await;
-                }
-                return Err(error);
+        // Replace the live assistant activity with the settled round without
+        // introducing a second assistant activity or replaying tool states.
+        let mut entry = acp_assistant_round_entry(
+            agent_id,
+            &projection,
+            &stop_reason,
+            session.gate.drain(),
+            session_id.as_str(),
+            turn,
+        );
+        entry.id = live.assistant.id;
+        entry.created_at = live.assistant.created_at;
+        if let Err(error) = self.persist_transcript_evidence(&entry).await {
+            self.clear_live_acp_model();
+            if matches!(&outcome, Outcome::Settled(Ok(_))) {
+                control.cancel_and_reap().await;
             }
-        };
+            return Err(error);
+        }
+        let transcript_entry_id = entry.id;
 
         match outcome {
             Outcome::Settled(Ok(_)) => {
@@ -2971,29 +3141,6 @@ impl super::RuntimeHandle {
             .await?;
         }
         Ok(())
-    }
-
-    /// Append the ACP turn evidence to the agent ledger.
-    async fn persist_acp_evidence(
-        &self,
-        agent_id: &str,
-        projection: &AcpTurnProjection,
-        stop_reason: &str,
-        permission_decisions: Vec<Value>,
-        session_id: &str,
-        turn: &AcpTurnMetadata,
-    ) -> Result<String> {
-        let entry = acp_assistant_round_entry(
-            agent_id,
-            projection,
-            stop_reason,
-            permission_decisions,
-            session_id,
-            turn,
-        );
-        let entry_id = entry.id.clone();
-        self.persist_transcript_evidence(&entry).await?;
-        Ok(entry_id)
     }
 
     /// Binding for an agent whose inner loop is owned by an ACP harness.
@@ -3541,6 +3688,21 @@ mod acp_driver_tests {
         config: TestPeerConfig,
         exited_processes: usize,
     ) -> Arc<TestPeerLog> {
+        install_test_peer_with_gates(runtime, config, exited_processes, None).await
+    }
+
+    #[derive(Default)]
+    struct TestPromptGates {
+        finish_tool: tokio::sync::Notify,
+        finish_prompt: tokio::sync::Notify,
+    }
+
+    async fn install_test_peer_with_gates(
+        runtime: &RuntimeHandle,
+        config: TestPeerConfig,
+        exited_processes: usize,
+        gates: Option<Arc<TestPromptGates>>,
+    ) -> Arc<TestPeerLog> {
         let log = Arc::new(TestPeerLog::default());
         let factory_log = Arc::clone(&log);
         let config = Arc::new(config);
@@ -3552,6 +3714,7 @@ mod acp_driver_tests {
                     server_io,
                     Arc::clone(&config),
                     Arc::clone(&factory_log),
+                    gates.clone(),
                 ));
                 let client = AcpClient::new(client_io, handler);
                 let client = if matches!(config.model_behavior, TestPeerModelBehavior::ModelTimeout)
@@ -3613,6 +3776,7 @@ mod acp_driver_tests {
         stream: tokio::io::DuplexStream,
         config: Arc<TestPeerConfig>,
         log: Arc<TestPeerLog>,
+        gates: Option<Arc<TestPromptGates>>,
     ) {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut lines = BufReader::new(read_half).lines();
@@ -3842,6 +4006,49 @@ mod acp_driver_tests {
                         },
                     )
                     .await;
+                    if let Some(gates) = &gates {
+                        for update in [
+                            json!({
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": {"type": "text", "text": "PRIVATE_THOUGHT"},
+                            }),
+                            json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "PRIVATE_CALL_ID",
+                                "title": "PRIVATE_TITLE",
+                                "kind": "execute",
+                                "status": "in_progress",
+                                "rawInput": {"secret": "PRIVATE_INPUT"},
+                            }),
+                            json!({
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "PRIVATE_CALL_ID",
+                                "status": "completed",
+                                "rawOutput": {"secret": "PRIVATE_OUTPUT"},
+                            }),
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": " finished."},
+                            }),
+                        ] {
+                            match update["sessionUpdate"].as_str() {
+                                Some("tool_call_update") => gates.finish_tool.notified().await,
+                                Some("agent_message_chunk") => gates.finish_prompt.notified().await,
+                                _ => {}
+                            }
+                            write_peer_frame(
+                                &mut write_half,
+                                Frame::Notification {
+                                    method: "session/update".into(),
+                                    params: Some(json!({
+                                        "sessionId": session_id,
+                                        "update": update,
+                                    })),
+                                },
+                            )
+                            .await;
+                        }
+                    }
                     write_peer_frame(
                         &mut write_half,
                         Frame::Response {
@@ -3874,6 +4081,190 @@ mod acp_driver_tests {
             profile: holon_acp::antigravity::NAME.into(),
             role: None,
         }
+    }
+
+    #[tokio::test]
+    async fn acp_conversation_progress_precedes_one_final_result() {
+        use crate::domain::conversation::{
+            ConversationActivity, ConversationChange, ExecutionState,
+        };
+        use crate::types::{
+            AdmissionContext, AgentExecutionDriver, AgentExecutionDriverKind, ControlAction,
+            MessageBody, MessageDeliverySurface, MessageEnvelope, MessageKind, MessageOrigin,
+            Priority,
+        };
+
+        let (_home, _workspace, runtime) = acp_continuity_runtime();
+        let gates = Arc::new(TestPromptGates::default());
+        install_test_peer_with_gates(&runtime, TestPeerConfig::default(), 0, Some(gates.clone()))
+            .await;
+        runtime
+            .apply_execution_driver(AgentExecutionDriver {
+                kind: AgentExecutionDriverKind::Acp,
+                harness_profile: Some(holon_acp::antigravity::NAME.into()),
+                role: None,
+            })
+            .await
+            .unwrap();
+        runtime
+            .enqueue(
+                MessageEnvelope::new(
+                    "default",
+                    MessageKind::OperatorPrompt,
+                    MessageOrigin::Operator {
+                        actor_id: Some("control".into()),
+                        actor_display_name: None,
+                    },
+                    AuthorityClass::OperatorInstruction,
+                    Priority::Normal,
+                    MessageBody::Text {
+                        text: "Check progress".into(),
+                    },
+                )
+                .with_admission(
+                    MessageDeliverySurface::HttpControlPrompt,
+                    AdmissionContext::ControlAuthenticated,
+                ),
+            )
+            .await
+            .unwrap();
+        let conversation = runtime.runtime_db().conversation();
+        let snapshot = || {
+            conversation
+                .summary_snapshot("default", 10, None, "test", "public")
+                .unwrap()
+                .unwrap()
+        };
+        let before = snapshot().snapshot_cursor;
+        let runner = tokio::spawn(runtime.clone().run());
+        let read = |after: &str| {
+            conversation
+                .change_batch("default", Some(after), 256, 64, "test", "public")
+                .unwrap()
+                .unwrap()
+        };
+        let active = || {
+            let turn = snapshot().value.active_turns.into_iter().next().unwrap();
+            assert!(matches!(turn.execution, ExecutionState::Active));
+            assert!(turn.brief_ids.is_empty());
+            assert!(runtime.storage().read_recent_briefs(10).unwrap().is_empty());
+            turn.turn_id
+        };
+        let tool = |changes: &[ConversationChange]| {
+            changes.iter().find_map(|change| match change {
+                ConversationChange::ActivityUpsert {
+                    activity: ConversationActivity::Tool(item),
+                    ..
+                } => Some(item.clone()),
+                _ => None,
+            })
+        };
+        let tick = || tokio::time::sleep(Duration::from_millis(10));
+        let (started, assistant_key, start_checkpoint) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let batch = read(&before);
+                    let assistant = batch.changes.iter().find_map(|change| match change {
+                        ConversationChange::ActivityUpsert {
+                            activity: ConversationActivity::Assistant(item),
+                            ..
+                        } if item.summary == "round 1" => Some(item.key.clone()),
+                        _ => None,
+                    });
+                    if let (Some(started), Some(assistant_key)) = (tool(&batch.changes), assistant)
+                    {
+                        return (started, assistant_key, batch.checkpoint);
+                    }
+                    tick().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "assistant text and tool start must be visible while the prompt is blocked; changes: {:?}",
+                    read(&before).changes,
+                )
+            });
+        assert_eq!(started.summary, "ACP tool (execute) · deferred");
+        let turn_id = active();
+
+        gates.finish_tool.notify_one();
+        let (completed, tool_checkpoint) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let batch = read(&start_checkpoint);
+                if let Some(completed) =
+                    tool(&batch.changes).filter(|item| item.revision > started.revision)
+                {
+                    return (completed, batch.checkpoint);
+                }
+                tick().await;
+            }
+        })
+        .await
+        .expect("tool completion must be visible while the prompt is still blocked");
+        assert_eq!(completed.summary, "ACP tool (execute) · success");
+        assert_eq!(completed.key, started.key);
+        assert!(completed.revision > started.revision);
+        assert_eq!(active(), turn_id);
+        assert!(!serde_json::to_string(&read(&before).changes)
+            .unwrap()
+            .contains("PRIVATE_"));
+
+        gates.finish_prompt.notify_one();
+        let settled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let turn = runtime
+                    .storage()
+                    .read_turn_by_id(&turn_id)
+                    .unwrap()
+                    .unwrap();
+                if turn.terminal.is_some() && !turn.produced_brief_ids.is_empty() {
+                    break turn;
+                }
+                tick().await;
+            }
+        })
+        .await
+        .expect("the final response must settle the existing turn");
+        let briefs = runtime.storage().read_recent_briefs(10).unwrap();
+        assert_eq!(briefs.len(), 1);
+        assert_eq!(settled.produced_brief_ids, [briefs[0].id.clone()]);
+        assert_eq!(briefs[0].text, "round 1 finished.");
+        let final_batch = read(&tool_checkpoint);
+        assert!(tool(&final_batch.changes).is_none());
+        // The stream invalidates detail after settlement instead of sending
+        // the terminal activity page inline.
+        assert!(final_batch.changes.iter().any(|change| matches!(
+            change,
+            ConversationChange::DetailInvalidated { turn_id: id, .. } if id == &turn_id
+        )));
+        let detail = conversation
+            .activities("default", &turn_id, 64, None, None)
+            .unwrap()
+            .unwrap();
+        let assistant: Vec<_> = detail
+            .activities
+            .iter()
+            .filter_map(|activity| match activity {
+                ConversationActivity::Assistant(item) => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistant.len(), 1);
+        assert_eq!(assistant[0].key, assistant_key);
+        assert!(assistant[0].summary.contains("finished."));
+        let tools: Vec<_> = detail
+            .activities
+            .iter()
+            .filter_map(|activity| match activity {
+                ConversationActivity::Tool(item) => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, [&completed]);
+        assert!(!serde_json::to_string(&detail).unwrap().contains("PRIVATE_"));
+        runtime.control(ControlAction::Stop).await.unwrap();
+        runner.await.unwrap().unwrap();
     }
 
     async fn turn(runtime: &RuntimeHandle, execution: &EffectiveExecution, prompt: &str) -> String {
