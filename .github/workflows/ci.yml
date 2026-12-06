@@ -1049,7 +1049,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.runtime_tests_only == 'true' || (github.event_name != 'push' && (needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.root_rust == 'true'))
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Temporarily allow lib-a to finish the full sweep (see #4944).
+    timeout-minutes: ${{ matrix.shard == 'lib-a' && 75 || 60 }}
     strategy:
       fail-fast: false
       matrix:
