@@ -241,6 +241,21 @@ CREATE TABLE input_evidence_prune_tombstones (
  PRIMARY KEY (agent_id, identity_incarnation, family, record_id)
 ) WITHOUT ROWID;
 CREATE INDEX idx_input_evidence_prune_address ON input_evidence_prune_tombstones(family, record_id);
+
+CREATE TABLE input_evidence_ownership_audit (
+ agent_id TEXT NOT NULL,
+ identity_incarnation INTEGER NOT NULL
+   CHECK (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0),
+ family TEXT NOT NULL CHECK (family IN
+   ('message','turn','tool_execution','brief','transcript','attempt','outcome','work_execution')),
+ record_id TEXT NOT NULL,
+ evidence_revision INTEGER NOT NULL
+   CHECK (typeof(evidence_revision) = 'integer' AND evidence_revision > 0),
+ disposition TEXT NOT NULL CHECK (disposition IN ('bound_drift','degraded','recovered')),
+ reason TEXT NOT NULL,
+ observed_at TEXT NOT NULL,
+ PRIMARY KEY (agent_id, identity_incarnation, family, record_id)
+) WITHOUT ROWID;
 "#;
 
 pub const INPUT_MUTATION_RECEIPT_SCHEMA: &str = r#"
