@@ -9,6 +9,60 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-07 incremental review
+
+The December 7 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `2153a0df4ae27801735d999e8246e68d2cafb18b8705c23d83c2ade35f636197`,
+6,774,353 bytes, sampled **December 6, 2026 20:31 UTC**) against main
+`33cbade84`. The pinned refresh (with `--supplement-path`) reported 12 drafted,
+58 retained, 2 removed, 139 deferred.
+
+Two route changes were adopted. **Retired: `tencent-tokenhub@{default,messages,
+responses}/hy4-preview` (3 routes).** The official Tencent announcement
+https://cloud.tencent.com/document/product/1823/2559 confirms hy4-preview was
+retired from TokenHub (plus ADP and CloudBase) at Beijing time 2026-12-07
+00:00, with eligible postpaid and Token Plan users auto-migrated to `hy4` and
+unmigrated calls failing; the TokenHub model list still carries the
+2026-12-07 retirement mark while `hy4`/`hy4-flash`/`hy3` remain on sale without
+one. The removal follows the 2026-11-18 retirement precedent (#4242):
+the ID is dropped from `TENCENT_TOKENHUB_ADDITIONAL_MODEL_IDS` and its
+responses/chat test entries, the builtin snapshot regenerates without the
+model or its 3 routes, and the docs table row is removed.
+
+**Adopted: `dashscope@default/qwen4-35b-a3b`** (previously deferred for lack of
+official evidence). The official Alibaba Model Studio model card
+https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b (released 2026-12-04)
+confirms the open-weight sparse MoE Qwen4 35B-A3B with a 1M-token context,
+128K non-thinking / 256K thinking max output length, and text/image/video
+input modalities; the 2026-12-05 defer is resolved with direct official
+listing evidence, so the supplement gains the entry with mirror-conservative
+reviewed values.
+
+The two opencode-go `hy4-preview` routes (default/messages) are **retained**:
+the official opencode Go inference listing and pricing page still list
+hy4-preview ($30/$120 tier) after the Tencent retirement, so opencode has not
+followed the upstream vendor. Removal evidence exists only for the
+Tencent-side endpoints.
+
+Other signals, all deferred or unchanged: `dashscope/glm-5.4` remains drafted
+but the Alibaba Model Studio listing still exposes only
+`glm-5-4-by-zhipu` (ZHIPU/GLM-5.4, listed 2026-12-02) with no plain
+`glm-5.4` entry, so the plain id stays deferred pending an official listing;
+the ten repeat drafted candidates and the two MissingUpstream removals
+(`openai/gpt-realtime-2.1`, `xiaomi/mimo-v2.5-pro-ultraspeed`) are unchanged
+from 2026-12-06; the Venice Deprecation Tracker is now confirmed via the
+official GitHub source `veniceai/api-docs@81b380e6` (2026-12-06):
+`qwen3-235b-a22b-thinking-2507` was removed 2026-12-03 and stays listed for
+30 days (~2027-01-02), so the venice #092 route is retained inside the window
+with the replacement watch recorded; Mistral `zai-glm-5-4` is GA since
+2026-12-02 per official docs snapshots but remains deferred per the standing
+policy that Mistral-page absence/presence alone has not been re-reviewed this
+cycle; the opencode Go listing grew to 38 callable models — membership is
+runtime-derived per #4760, no static change required.
+
+Coverage routes 586→584 (−3 retired, +1 adopted); `coverage --check` and
+`models-dev validate` pass on the changed tree.
+
 ## 2026-12-06 incremental review
 
 The December 6 Beijing cycle pinned the live `models.dev` payload

@@ -5,6 +5,54 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-07
+
+Pinned payload: SHA-256
+`2153a0df4ae27801735d999e8246e68d2cafb18b8705c23d83c2ade35f636197`,
+6,774,353 bytes, sampled December 6, 2026 20:31 UTC, against main
+`33cbade84`. Pinned refresh (with `--supplement-path`): 12 drafted / 58
+retained / 2 removed / 139 deferred.
+
+**New model metadata — Qwen4 35B-A3B (dashscope@default/qwen4-35b-a3b).**
+Adopted on the official Alibaba Model Studio model card
+https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b (2026-12-04): 1M-token
+context, 128K non-thinking / 256K thinking max output length, and
+text/image/video input modalities. Reviewed values:
+context_window_tokens 1,000,000, effective_context_window_percent 95,
+auto_compact_token_limit 950,000, default_max_output_tokens 131,072
+conservative default (non-thinking bound) with
+max_output_tokens_upper_limit 262,144 (thinking bound), supports_reasoning
+true, image_input true, reasoning_effort_options none/low/high/xhigh from the
+pinned upstream `alibaba/qwen4-35b-a3b` reasoning options. Field sources are
+`model_builtin` for reviewed fields and `derived` for budget fields, matching
+the sibling dashscope entries. Supplement ledger 60→61 models; coverage routes
+586→584 (−3 retired tencent-tokenhub hy4-preview routes, +1 adopted); docs
+tables 433→434 models with the tencent-tokenhub hy4-preview row removed.
+`metadata-review.json` gains the `dashscope@default/qwen4-35b-a3b` baseline
+entry and drops the three stale tencent-tokenhub hy4-preview entries;
+`coverage --check` passes against it.
+
+**Retired routes — tencent-tokenhub hy4-preview (default/messages/responses).**
+Official announcement 2559 (https://cloud.tencent.com/document/product/1823/2559)
+confirms retirement at Beijing time 2026-12-07 00:00 with auto-migration to
+`hy4`; the builtin snapshot regenerates without the model and its 3 routes
+(−71 snapshot lines). The two opencode-go hy4-preview routes are retained: the
+official Go listing and pricing still list hy4-preview, so the opencode side
+has not followed the Tencent retirement.
+
+Declined / deferred metadata signals: `dashscope/glm-5.4` drafted again but
+the official Model Studio listing exposes only `glm-5-4-by-zhipu`
+(ZHIPU/GLM-5.4, listed 2026-12-02), so the plain `glm-5.4` id stays deferred;
+the ten repeat drafted candidates carry no new official capacity evidence;
+the two MissingUpstream removals remain preserved per prior official-page
+listings; Venice `qwen3-235b-a22b-thinking-2507` removal (2026-12-03) is now
+confirmed via the official GitHub deprecations source, and the route is
+retained inside the 30-day listing window (~2027-01-02) per the 2026-12-05
+record; Mistral `zai-glm-5-4` is GA since 2026-12-02 per official doc
+snapshots and stays deferred for a dedicated Mistral listing review; the
+opencode Go listing grew to 38 callable models (runtime-derived per #4760,
+no static metadata change).
+
 ## Incremental review: 2026-12-06
 
 Pinned payload: SHA-256
