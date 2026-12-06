@@ -179,7 +179,38 @@ def prepare_failures(directory):
     return install_failure, isolation_failure, missing_path
 
 
+def installation_contract(directory):
+    install = Path("/usr/lib/holon-acp-nightly")
+    assert nightly.INSTALL == install, "install under the protected /usr/lib parent chain"
+    assert nightly.isolation_paths() == (
+        install, Path("/usr/lib"), Path("/usr"), Path("/"),
+        install / "agy", install / "antigravity",
+    )
+    env = nightly.clean_env(directory)
+    assert env["PATH"] == f"{install}:{nightly.SYSTEM_PATH}"
+
+    # Stage test doubles outside the system directories. Exercise both the
+    # explicit prepare path and the PATH lookup used by the ACP probe.
+    staged = directory / "staged install"
+    staged.mkdir()
+    launcher = staged / "agy"
+    launcher.write_bytes((ROOT / "scripts/acp_nightly_agy.sh").read_bytes())
+    target = staged / "antigravity"
+    target.write_text('#!/bin/sh\nprintf "%s\\n" "$AGY_CLI_DISABLE_AUTO_UPDATE" "$@"\n')
+    for executable in (launcher, target):
+        executable.chmod(0o555)
+    env["PATH"] = f"{staged}:{nightly.SYSTEM_PATH}"
+    for command in (str(launcher), "agy"):
+        result = subprocess.run(
+            [*nightly.NO_PRIVS, command, "--version", "argument with spaces"],
+            env=env, cwd=directory, check=True, capture_output=True, timeout=5,
+        )
+        assert result.stdout == b"1\n--version\nargument with spaces\n"
+
+
 def exercise(directory):
+    installation_contract(directory)
+    print("protected install path and no-new-privs launcher: OK")
     assert entrypoint("gate", directory) == (0, "", "scheduled=true\n")
     for broader_scope in ("true", ""):
         status, stdout, output = entrypoint(
