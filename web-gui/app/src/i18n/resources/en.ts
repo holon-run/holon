@@ -156,26 +156,13 @@ const en = {
     "manageServices": "Manage model services →",
     "nextRunSelection": "Next run selection: {{model}}",
     "scopeHint": "Applies to this agent. Changes during execution take effect on the next run.",
-    "acpHarnessModel": "Model: chosen by ACP harness ({{profile}})",
-    "acpHarnessModelNoProfile": "Model: chosen by ACP harness",
-    "acpSelect": "Request an ACP model",
-    "acpSettings": "ACP model",
-    "acpClear": "Clear ACP model request",
-    "acpNoChoices": "The active ACP session has not advertised any models.",
-    "acpEcho": "Harness reports: {{model}}",
-    "acpHistorical": "Last reported model (historical): {{model}}",
-    "acpSource": {
-      "agent": "Requested: {{model}}",
-      "profile": "Inherited from profile: {{model}}",
-      "harness": "No request; selection left to the harness",
-    },
-    "acpAttempt": {
-      "pending": "Awaiting the next prompt",
-      "accepted": "Accepted (not independently confirmed)",
-      "confirmed": "Confirmed",
-      "failed": "Selection failed or was not confirmed",
-    },
-    "acpHarnessHint": "This agent runs in an external ACP harness. You can request a session model; the harness decides whether to accept it. Holon model, speed, and thinking settings do not apply."
+    "acpModelLabel": "Model: {{model}}",
+    "acpDefault": "Default",
+    "acpNoChoices": "No models are available to choose in this session yet.",
+    "acpNextRunHint": "This reply won't change. Your selection applies on the next turn.",
+    "acpSaveFailed": "Couldn't save the model choice. Try again.",
+    "acpSwitchFailed": "Couldn't switch models. The message for that turn wasn't sent to the model.",
+    "acpChooseAgain": "Choose again"
 },
   badge: {
     ready: "Ready",
