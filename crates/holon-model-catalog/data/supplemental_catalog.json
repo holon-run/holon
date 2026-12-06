@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "upstream_revision": "f87bdb61077f48726f92d2cabc25ac4e8ad5659534a66493a5a21f3e52c6ad0c",
+  "upstream_revision": "2153a0df4ae27801735d999e8246e68d2cafb18b8705c23d83c2ade35f636197",
   "adapter_version": "0.64.0 (26c99bf34)",
   "models": [
     {
