@@ -12,7 +12,7 @@ use super::{
     evidence::{
         append_brief_with_created_event_tx, append_transcript_entry_tx, committed_tool_tx,
         committed_transcript_tx, insert_runtime_index_changes_tx, insert_tool_evidence_tx,
-        BriefCreatedCommit,
+        upsert_transcript_entry_tx, BriefCreatedCommit,
     },
     input_evidence_snapshot::{
         validate_existing_input_evidence_tx, CanonicalInputEvidence as Fact,
@@ -923,7 +923,23 @@ impl EvidenceRepository<'_> {
                     )
                 }
                 EvidenceCommand::Transcript { record } => {
-                    append_transcript_entry_tx(tx, record)?;
+                    let (prior, inserted) = append_transcript_entry_tx(tx, record)?;
+                    // ACP streams one round, then settles that same round.
+                    // Other transcript appends keep their insert-once contract.
+                    if !inserted
+                        && record.data["driver"] == "acp"
+                        && prior.data["driver"] == "acp"
+                        && prior.stop_reason.is_none()
+                        && prior.agent_id == record.agent_id
+                        && prior.kind == record.kind
+                        && prior.data["turn_id"] == record.data["turn_id"]
+                    {
+                        let updated = TranscriptEntry {
+                            transcript_seq: prior.transcript_seq,
+                            ..record.clone()
+                        };
+                        upsert_transcript_entry_tx(tx, &updated)?;
+                    }
                     let actual = committed_transcript_tx(tx, agent, id)?;
                     let seq = actual.transcript_seq;
                     (
