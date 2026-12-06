@@ -698,7 +698,7 @@ fn attempted_scopes(
                 if recorded.was_probe
                     || (!deterministic_failure
                         && matches!(
-                            recorded.scope.kind,
+                            recorded.scope.kind(),
                             ScopeKind::Quota | ScopeKind::RouteThrottle | ScopeKind::Candidate
                         ))
                 {
@@ -1072,16 +1072,9 @@ impl RuntimeDb {
             )? {
                 return Ok(Preview::Blocked(blocked));
             }
-            // Mirrors reserve_admission: only an unresolved incident row
-            // yields a probe token; a missing row would be created resolved.
-            let is_probe =
-                normalized
-                    .iter()
-                    .try_fold(false, |probe, scope| -> Result<bool> {
-                        Ok(probe
-                            || read_state(connection, scope)?.is_some_and(|state| !state.resolved))
-                    })?;
-            Ok(Preview::Granted { is_probe })
+            Ok(Preview::Granted {
+                is_probe: has_unresolved_scope(connection, &normalized)?,
+            })
         })
     }
 
@@ -1095,11 +1088,7 @@ impl RuntimeDb {
     ) -> Result<ProviderRecoveryDispatchResult> {
         use ProviderRecoveryDispatchDenial as Denial;
         let deny = |reason| Ok(ProviderRecoveryDispatchResult::Denied(reason));
-        let scopes: Vec<_> = admission
-            .scopes
-            .iter()
-            .map(|lease| lease.scope.clone())
-            .collect();
+        let scopes: Vec<_> = admission.scopes().map(|(scope, _)| scope.clone()).collect();
         let mut episode = match dispatch_episode_tx(tx, expected, &scopes, request_id)? {
             Ok(episode) => episode,
             Err(denial) => return deny(denial),
@@ -1108,11 +1097,10 @@ impl RuntimeDb {
             return deny(Denial::StaleAdmission);
         }
         let recorded: Vec<_> = admission
-            .scopes
-            .iter()
-            .map(|lease| RecordedScope {
-                scope: lease.scope.clone(),
-                was_probe: lease.probe_token.is_some(),
+            .scopes()
+            .map(|(scope, was_probe)| RecordedScope {
+                scope: scope.clone(),
+                was_probe,
             })
             .collect();
         episode.revision += 1;
@@ -1225,7 +1213,7 @@ impl RuntimeDb {
                 }
                 ProviderRecoveryRequestOutcome::NetworkFailure(scope) => {
                     ensure!(
-                        scope.kind == ScopeKind::Transport
+                        scope.kind() == ScopeKind::Transport
                             && serde_json::from_str::<Vec<RecordedScope>>(&scopes)?
                                 .iter()
                                 .any(|recorded| recorded.scope == *scope),
@@ -1239,7 +1227,7 @@ impl RuntimeDb {
                 }
                 ProviderRecoveryRequestOutcome::RateLimited(scope) => {
                     ensure!(
-                        matches!(scope.kind, ScopeKind::Quota | ScopeKind::RouteThrottle)
+                        matches!(scope.kind(), ScopeKind::Quota | ScopeKind::RouteThrottle)
                             && serde_json::from_str::<Vec<RecordedScope>>(&scopes)?
                                 .iter()
                                 .any(|recorded| recorded.scope == *scope),
@@ -1249,7 +1237,7 @@ impl RuntimeDb {
                 }
                 ProviderRecoveryRequestOutcome::PaymentRequired(scope) => {
                     ensure!(
-                        scope.kind == ScopeKind::Candidate
+                        scope.kind() == ScopeKind::Candidate
                             && serde_json::from_str::<Vec<RecordedScope>>(&scopes)?
                                 .iter()
                                 .any(|recorded| recorded.scope == *scope),
@@ -1263,7 +1251,7 @@ impl RuntimeDb {
                 }
                 ProviderRecoveryRequestOutcome::AuthFailure(scope) => {
                     ensure!(
-                        matches!(scope.kind, ScopeKind::Quota | ScopeKind::RouteThrottle)
+                        matches!(scope.kind(), ScopeKind::Quota | ScopeKind::RouteThrottle)
                             && serde_json::from_str::<Vec<RecordedScope>>(&scopes)?
                                 .iter()
                                 .any(|recorded| recorded.scope == *scope),
@@ -1273,7 +1261,7 @@ impl RuntimeDb {
                 }
                 ProviderRecoveryRequestOutcome::ContractFailure(scope) => {
                     ensure!(
-                        scope.kind == ScopeKind::Candidate
+                        scope.kind() == ScopeKind::Candidate
                             && serde_json::from_str::<Vec<RecordedScope>>(&scopes)?
                                 .iter()
                                 .any(|recorded| recorded.scope == *scope),

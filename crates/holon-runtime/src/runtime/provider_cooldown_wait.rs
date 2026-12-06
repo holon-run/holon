@@ -12,6 +12,7 @@
 //! State. The slot's standard mutex is released before awaiting audit I/O.
 
 use super::RuntimeHandle;
+use crate::runtime_db::provider_admission::ProviderCooldownCause;
 use crate::runtime_event::RuntimeEventKind;
 use crate::types::{
     AgentStateChangedEvent, AuditEvent, ProviderCooldownCauseSummary, ProviderCooldownRetryAfter,
@@ -21,33 +22,29 @@ use crate::types::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-impl From<crate::runtime_db::provider_admission::ProviderCooldownCause>
-    for ProviderCooldownCauseSummary
-{
-    fn from(cause: crate::runtime_db::provider_admission::ProviderCooldownCause) -> Self {
-        let details_available = cause.details_available;
-        let retry_after = cause.server_not_before.map(|deadline| {
-            let seconds = (deadline - cause.occurred_at)
-                .num_seconds()
-                .try_into()
-                .ok()
-                .filter(|seconds| *seconds > 0);
-            ProviderCooldownRetryAfter {
-                source: ProviderCooldownRetryAfterSource::ServerHeader,
-                seconds,
-                policy: None,
-            }
-        });
-        Self {
-            failure_kind: Some(cause.failure_kind),
-            http_status: cause.http_status,
-            occurred_at: Some(cause.occurred_at),
-            retry_after,
-            incident_id: cause.incident_id,
-            // Stable reason code; user-facing text is localized by clients.
-            detail_unavailable_reason: (!details_available)
-                .then(|| "cause_details_unavailable".to_string()),
+pub(super) fn cooldown_cause_summary(cause: ProviderCooldownCause) -> ProviderCooldownCauseSummary {
+    let details_available = cause.details_available;
+    let retry_after = cause.server_not_before.map(|deadline| {
+        let seconds = (deadline - cause.occurred_at)
+            .num_seconds()
+            .try_into()
+            .ok()
+            .filter(|seconds| *seconds > 0);
+        ProviderCooldownRetryAfter {
+            source: ProviderCooldownRetryAfterSource::ServerHeader,
+            seconds,
+            policy: None,
         }
+    });
+    ProviderCooldownCauseSummary {
+        failure_kind: Some(cause.failure_kind),
+        http_status: cause.http_status,
+        occurred_at: Some(cause.occurred_at),
+        retry_after,
+        incident_id: cause.incident_id,
+        // Stable reason code; user-facing text is localized by clients.
+        detail_unavailable_reason: (!details_available)
+            .then(|| "cause_details_unavailable".to_string()),
     }
 }
 
@@ -412,7 +409,7 @@ mod tests {
             incident_id: Some("incident-9".into()),
             details_available: false,
         };
-        let summary = ProviderCooldownCauseSummary::from(cause);
+        let summary = cooldown_cause_summary(cause);
         assert_eq!(summary.failure_kind.as_deref(), Some("rate_limited"));
         assert_eq!(summary.http_status, Some(429));
         assert_eq!(summary.incident_id.as_deref(), Some("incident-9"));
@@ -434,7 +431,7 @@ mod tests {
             incident_id: None,
             details_available: true,
         };
-        let summary = ProviderCooldownCauseSummary::from(cause);
+        let summary = cooldown_cause_summary(cause);
         let retry_after = summary.retry_after.expect("server deadline mapped");
         assert_eq!(
             retry_after.source,

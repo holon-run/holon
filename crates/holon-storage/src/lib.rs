@@ -24,6 +24,7 @@ pub mod migrations;
 pub mod notifications;
 pub mod observer_sync;
 pub mod persistence;
+pub mod provider_admission;
 pub mod read_block;
 mod read_scope;
 mod reader_config;
