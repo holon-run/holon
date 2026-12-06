@@ -27,7 +27,14 @@ new_case() { # name
 args="$*"
 case "$args" in
   *"run list"*"--status success"*) jq -r '.[0].headSha // empty' "${STUB_DIR}/green.json" ;;
-  *"run list"*"--commit"*) cat "${STUB_DIR}/runs.json" ;;
+  *"run list"*"--commit"*)
+    # gh filters runs by --event; mirror it so the gate must ask for push runs.
+    if printf '%s' "$args" | grep -q -- '--event push'; then
+      jq '[.[] | select(.event == "push")]' "${STUB_DIR}/runs.json"
+    else
+      cat "${STUB_DIR}/runs.json"
+    fi
+    ;;
   *"api"*"/compare/"*)
     if [ -n "${STUB_COMPARE_EXIT:-}" ]; then
       printf 'compare unavailable\n' >&2
@@ -81,7 +88,7 @@ head_sha='2038a5570360f361e705e320d5e06cb41392aadb'
 
 # 1. A run that exists but has not completed is pending, never a failure.
 new_case pending
-printf '[{"status":"in_progress","conclusion":""}]\n' > "${case_dir}/runs.json"
+printf '[{"event":"push","status":"in_progress","conclusion":""}]\n' > "${case_dir}/runs.json"
 out="$(run_gate "$head_sha")"
 assert_eq 'pending decision' 'skip' "$(field "$out" decision)"
 assert_eq 'pending state' 'pending' "$(field "$out" state)"
@@ -90,14 +97,14 @@ assert_not_contains 'pending must not blame a failure' "$(field "$out" message)"
 
 # 2. Completed run with an empty conclusion is fail-closed, not success.
 new_case completed-empty-conclusion
-printf '[{"status":"completed","conclusion":""}]\n' > "${case_dir}/runs.json"
+printf '[{"event":"push","status":"completed","conclusion":""}]\n' > "${case_dir}/runs.json"
 out="$(run_gate "$head_sha")"
 assert_eq 'empty conclusion decision' 'skip' "$(field "$out" decision)"
 assert_eq 'empty conclusion state' 'blocked' "$(field "$out" state)"
 
 # 3. Green run for the candidate head passes unchanged.
 new_case success
-printf '[{"status":"completed","conclusion":"success"}]\n' > "${case_dir}/runs.json"
+printf '[{"event":"push","status":"completed","conclusion":"success"}]\n' > "${case_dir}/runs.json"
 out="$(run_gate "$head_sha")"
 assert_eq 'success decision' 'pass' "$(field "$out" decision)"
 assert_eq 'success state' 'success' "$(field "$out" state)"
@@ -106,11 +113,20 @@ assert_eq 'success notice' '' "$(field "$out" notice)"
 
 # 4. Red run keeps the legacy failure wording.
 new_case failure
-printf '[{"status":"completed","conclusion":"failure"}]\n' > "${case_dir}/runs.json"
+printf '[{"event":"push","status":"completed","conclusion":"failure"}]\n' > "${case_dir}/runs.json"
 out="$(run_gate "$head_sha")"
 assert_eq 'failure decision' 'skip' "$(field "$out" decision)"
 assert_eq 'failure state' 'blocked' "$(field "$out" state)"
 assert_contains 'failure message' "$(field "$out" message)" 'is failure; fix the failure'
+
+# 4b. Release gating reads the push CI run only: a newer schedule run that is
+# red on non-release coverage (the iOS daemon/ui tier, a stuck shard) must not
+# block the train; those failures are filed as issues instead.
+new_case schedule-failure-does-not-gate
+printf '[{"event":"schedule","status":"completed","conclusion":"failure"},{"event":"push","status":"completed","conclusion":"success"}]\n' > "${case_dir}/runs.json"
+out="$(run_gate "$head_sha")"
+assert_eq 'schedule failure ignored decision' 'pass' "$(field "$out" decision)"
+assert_eq 'schedule failure ignored state' 'success' "$(field "$out" state)"
 
 # 5. The 2026-11-25 incident: docs-only window inherits the last green main CI.
 new_case docs-only-inherit
