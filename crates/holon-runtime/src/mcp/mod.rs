@@ -308,7 +308,6 @@ impl RuntimeHost {
         agent_home: &std::path::Path,
         available_tools: &[crate::tool::ToolSpec],
     ) -> Option<String> {
-        let config = load_effective_mcp_config(self).unwrap_or_default();
         let has_shell = available_tools
             .iter()
             .any(|tool| tool.name == "ExecCommand");
@@ -316,8 +315,8 @@ impl RuntimeHost {
             &self.config().home_dir,
             agent_home,
             agent_id,
-            &config,
             has_shell,
+            || load_effective_mcp_config(self).unwrap_or_default(),
         )
     }
 

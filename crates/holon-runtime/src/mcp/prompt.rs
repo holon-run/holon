@@ -1,12 +1,12 @@
 use super::schema::{
-    self, catalog_dir, code, installation_component, path_code, Entry, EventsState,
+    self, catalog_dir, code, digest, installation_component, path_code, Entry, EventsState,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use holon_config::McpConfigFile;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
-    fs,
+    fs::{self, File, OpenOptions},
     io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
 };
@@ -17,9 +17,19 @@ pub(super) fn render(
     home: &Path,
     agent_home: &Path,
     agent_id: &str,
-    config: &McpConfigFile,
     has_shell: bool,
+    load_config: impl FnOnce() -> McpConfigFile,
 ) -> Option<String> {
+    // Both the daemon and the offline prompt preview can update this cache.
+    // Read grants under the same lock as publication and stale-index cleanup.
+    let _lock = match scoped_index_lock(home, agent_id) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!(%error, "could not lock scoped MCP indexes");
+            return None;
+        }
+    };
+    let config = load_config();
     let root = agent_home.join(".holon").join("mcp");
     let mut scoped = BTreeSet::new();
     let mut content = String::new();
@@ -162,6 +172,25 @@ fn real_dir(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_dir())
 }
 
+fn scoped_index_lock_file(home: &Path, agent_id: &str) -> Result<File> {
+    // Keep the lock in runtime-owned storage, outside the agent's cache.
+    let dir = home.join("mcp").join(".prompt-locks");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(digest(agent_id));
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .context("open scoped MCP index lock")
+}
+
+fn scoped_index_lock(home: &Path, agent_id: &str) -> Result<File> {
+    let lock = scoped_index_lock_file(home, agent_id)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
 fn write_scoped_index(root: &Path, component: &str, content: &str) -> Result<PathBuf> {
     let holon = root.parent().expect("scoped MCP root has a parent");
     let directory = root.join(component);
@@ -295,6 +324,36 @@ mod tests {
 
     fn twelve_tools() -> Vec<String> {
         (1..=12).map(|i| format!("tool_{i:02}")).collect()
+    }
+
+    fn render(
+        home: &Path,
+        agent_home: &Path,
+        agent_id: &str,
+        config: &McpConfigFile,
+        has_shell: bool,
+    ) -> Option<String> {
+        super::render(home, agent_home, agent_id, has_shell, || config.clone())
+    }
+
+    #[test]
+    fn config_is_loaded_under_only_the_target_agents_index_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let agent_home = tempfile::tempdir().unwrap();
+        let same = scoped_index_lock_file(home.path(), "agent-a").unwrap();
+        let other = scoped_index_lock_file(home.path(), "agent-b").unwrap();
+        let result = super::render(home.path(), agent_home.path(), "agent-a", true, || {
+            let error = fs2::FileExt::try_lock_exclusive(&same).unwrap_err();
+            assert_eq!(
+                error.raw_os_error(),
+                fs2::lock_contended_error().raw_os_error()
+            );
+            fs2::FileExt::try_lock_exclusive(&other).unwrap();
+            McpConfigFile::default()
+        });
+        assert!(result.is_none());
+        fs2::FileExt::try_lock_exclusive(&same).unwrap();
+        assert!(!agent_home.path().join(".holon").exists());
     }
 
     #[test]
