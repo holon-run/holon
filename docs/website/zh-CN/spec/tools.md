@@ -190,7 +190,16 @@ Holon 严格区分工具的**启动输入**与**结果元数据**：
 
 **核心契约：**
 
-- **必填参数**：`reason`（非空说明）、`wake`（`task_result`、`operator_input`、`external`、`timer` 或 `system`）以及 `delivery`（`final` 或 `silent`）。
+- **参数**：`delivery`（`final` 或 `silent`）必填；`wake`（`task_result`、`operator_input`、`external`、`timer` 或 `system`）和 `reason` 可选。
+- **唤醒解析**：显式 `wake` 优先；但如果显式传入 `task_result` 或 `timer`，却配上另一类保留前缀的 ID，会直接拒绝。省略 `wake` 时，Holon 从 `resource` 推断：
+  - 属于该 Agent 的已存在任务解析为 `task_result`；
+  - 属于该 Agent 的已存在定时器解析为 `timer`；
+  - 属于该 Agent 的已存在外部触发器解析为 `external`；
+  - 省略 `resource` 时默认为 `external`；
+  - 带 `task_`、`timer_` 或 `trigger_` 前缀、或属于该 Agent 但实际不存在的实体，返回 not-found 错误；
+  - `resource` 同时匹配多种属于该 Agent 的实体类型时返回 `ambiguous_resource`（需显式传 `wake` 消除歧义）。
+- **原因解析**：省略 `reason` 时，Holon 会根据解析后的等待目标生成：`waiting for task <id>`、`waiting for timer <id>`、`waiting for external signal: <locator>`、`waiting for external signal`、`waiting for operator input` 或 `waiting for system tick`。
+- **回执字段**：`WaitFor` 回执会报告解析后的 `wake`、`wake_resolution`（`explicit`、`inferred_from_resource` 或 `default_external`）、`reason_resolution`（`explicit` 或 `generated`）以及 `wait_reason`。
 - **原子结算**：运行时将交付模式、等待注册、工具证据、轮次终态与队列终态合并在同一个原子事务中提交。陈旧的任务、执行绑定、WorkItem 版本、唤醒或插话无法发布过期的等待报告。
 - **任务结果等待所有权**：对于 `wake=task_result`，等待的所有权严格解析自任务创建时捕获的所有者。切换 WorkItem 焦点（通过 `PickWorkItem` 或 `CreateWorkItem`）绝不会迁移后台任务或绕过其捕获的所有权边界。
 

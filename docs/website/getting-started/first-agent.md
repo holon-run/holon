@@ -98,6 +98,18 @@ Each install method updates within its own channel and does not overwrite anothe
 - **`install.sh`**: re-run the installer for the latest stable release, or pass `--version vX.Y.Z` to pin a version.
 - **`Holon.app` (macOS)**: updates itself via Sparkle against stable releases using the runtime bundled inside `Contents/Resources/bin/holon`. CLI updates never modify the app bundle, so the app and the CLI can report different versions while talking to the same daemon.
 
+**Upgrading a large runtime database:** When an upgrade changes the runtime
+database schema, the first start runs the schema migration and any one-time
+backfill of historical input evidence (messages, turns, tool executions,
+briefs, transcripts, and execution-protocol records) in a single transaction
+before the daemon serves requests. Historical evidence that cannot be proven is
+marked degraded rather than aborting the upgrade. On large runtime databases,
+this first start can take minutes to hours. Before upgrading, stop the daemon
+and back up `$HOLON_HOME` (`~/.holon` by default). After starting the new
+version, follow progress with `holon daemon logs` and do not interrupt the
+first start, because an interrupted migration rolls back and repeats on the
+next start.
+
 <a id="step-5-configure-models"></a>
 <a id="recommended-quick-setup-with-holon-onboard"></a>
 <a id="7-set-up-api-credentials"></a>

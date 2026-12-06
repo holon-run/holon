@@ -374,6 +374,48 @@ See the [credential setup steps](/guides/configure-models.md#steps).
 
 The `<PROFILE>` argument is a label you choose (e.g. `deepseek`, `bigmodel`, `openai`).
 
+### Importing Credentials
+
+`holon config credentials import <PROFILE> --from gh [--hostname github.com]`
+runs `gh auth token --hostname <host>` and stores the result as a `bearer_token`
+profile. This is an explicit import and requires `gh` to already be
+authenticated for that host.
+
+### OAuth Credentials
+
+Use `holon config credentials oauth` to store and maintain OAuth credential
+profiles (for example, to bind to an MCP installation with
+`holon config mcp add ... --credential <PROFILE>`):
+
+- **Desktop / interactive login (`oauth login`)**:
+  `holon config credentials oauth login <PROFILE> --endpoint <MCP_RESOURCE_URL>`
+  discovers OAuth protected-resource and authorization-server metadata and
+  dynamically registers a client when supported. The default
+  `authorization_code` flow opens a temporary loopback callback on `127.0.0.1`
+  (random port), prints the authorization URL, and tries to open the browser;
+  passing `--redirect-uri` skips the loopback listener and prompts for the full
+  callback URL. `--flow device_code` and `--flow client_credentials` are also
+  available (`--redirect-uri` is rejected for both), along with `--scope`,
+  `--client-id`, `--client-secret-stdin` (reads from redirected stdin; refuses
+  an interactive terminal), and discovery overrides (`--issuer`,
+  `--authorization-endpoint`, `--token-endpoint`, `--registration-endpoint`,
+  `--resource-metadata-url`, `--device-authorization-endpoint`).
+- **Headless PKCE login (`oauth start` + `oauth complete`)**:
+  `holon config credentials oauth start <PROFILE> --endpoint <URL> --redirect-uri <REGISTERED_URI>`
+  begins a 15-minute one-time session and prints
+  `{profile, kind, session_id, authorization_url, scopes, expires_at}`. Finish
+  with `holon config credentials oauth complete <PROFILE> --session-id <ID> [--authorization-response <CALLBACK_URL_OR_CODE>]`
+  (omit `--authorization-response` to read from stdin; prefer the full callback
+  URL so `state` and issuer validation run).
+- **Refresh and logout**:
+  `holon config credentials oauth refresh <PROFILE>` forces a token refresh
+  (requires a refresh token). `holon config credentials oauth logout <PROFILE>`
+  removes the local OAuth profile and outstanding login sessions without
+  revoking consent at the provider.
+
+See [Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md)
+for the end-to-end MCP credential and grant workflow.
+
 ### Listing & Removing
 
 ```bash
@@ -902,11 +944,16 @@ When your deployment serves cookie-authenticated sessions across origins, popula
 
 MCP plugin installations and per-agent grants live under the top-level `mcp`
 object in `$HOLON_HOME/config.json`. This structure is not exposed by
-`holon config schema`; edit `config.json` directly to add or modify entries.
-The runtime host reads the persisted `config.json` on each new MCP operation
-(listing installations, listing or calling tools, or adding subscriptions).
-Already-running subscription workers keep the configuration snapshot they
-started with until the subscription is re-added or the daemon restarts.
+`holon config schema`; manage installations and grants with `holon config mcp`
+(local operator only). Edit `config.json` directly only for session-pooling
+fields not exposed by `holon config mcp add` (`idle_ttl_secs`, `session_scope`,
+and `exclusive_keys`). The runtime host reads the persisted `config.json` on
+each new MCP operation (listing installations, listing or calling tools, or
+adding subscriptions). Already-running subscription workers keep the
+configuration snapshot they started with until the subscription is re-added or
+the daemon restarts. See
+[Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md) for
+the full operator workflow.
 
 ### `mcp.installations.<id>`
 
@@ -917,6 +964,7 @@ characters, and not `.` or `..`):
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean | `true` | Whether the installation can serve subscriptions and tool calls |
+| `description` | string | unset | Short catalog label used by `holon config mcp list` and the agent prompt |
 | `transport` | string | required | Transport protocol: `stdio` or `streamable_http` |
 | `program` | string | required for `stdio` | Executable name or path launched directly without a shell |
 | `args` | string_list | `[]` | Arguments passed to `program` (`stdio` only) |
@@ -927,6 +975,9 @@ characters, and not `.` or `..`):
 | `connect_timeout_ms` | integer | `30000` | Connection timeout in milliseconds (minimum `100`) |
 | `request_timeout_ms` | integer | `30000` | Per-request timeout in milliseconds (minimum `100`) |
 | `close_timeout_ms` | integer | `5000` | Graceful shutdown and child-reap timeout in milliseconds (minimum `100`) |
+| `idle_ttl_secs` | integer | `0` | `0` keeps tool calls ephemeral (connect, call, close); a positive value routes tool calls through a pooled MCP session kept alive for that many seconds after last use |
+| `session_scope` | string | `"per_agent"` | Isolation scope for pooled tool sessions: `per_agent` or `shared` |
+| `exclusive_keys` | string_list | `[]` | Optional conflict keys (each 1–256 bytes, no control characters); an existing pooled session holding an overlapping key is evicted before connecting |
 
 For `stdio` installations, values in `env` may reference placeholders resolved
 from the bound credential profile: `{{secret}}`, `{{username}}`,
@@ -961,7 +1012,25 @@ installation IDs rather than choosing implicitly.
 ### Example
 
 Replace the placeholder installation, URL, event name, argument constraints,
-and tool name below with values from your actual MCP server:
+and tool name below with values from your actual MCP server.
+
+With `holon config mcp`:
+
+```bash
+holon config mcp add team-events \
+  --http https://mcp.example.com/mcp \
+  --credential team-events \
+  --min-poll-interval-ms 2000
+
+holon config mcp grant main team-events \
+  --tool lookup_item \
+  --event example.events \
+  --allow-arg repo=example/project
+```
+
+Equivalent `config.json` structure (full field reference; edit `config.json`
+directly if you also configure `idle_ttl_secs`, `session_scope`, or
+`exclusive_keys`):
 
 ```json
 {

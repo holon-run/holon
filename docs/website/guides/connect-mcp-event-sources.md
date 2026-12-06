@@ -37,63 +37,106 @@ names come from the MCP server you connect.
     `io.modelcontextprotocol/events` extension.
   - On-demand tool calls require standard MCP tools (`tools/list` and
     `tools/call`).
-- If the server requires authentication, a credential profile in
-  `$HOLON_HOME/credentials.json`. For a single bearer token, create it first:
+- If the server requires authentication, create a credential profile in
+  `$HOLON_HOME/credentials.json` first:
+  - **Bearer token (simplest path):** read the token from stdin and press
+    `Ctrl+D`:
 
-```bash
-holon config credentials set --kind bearer_token --stdin team-events
-```
+    ```bash
+    holon config credentials set --kind bearer_token --stdin team-events
+    ```
 
-Paste the token on stdin and press `Ctrl+D`. For username/password, custom
-headers, or OAuth refresh state, see
+  - **Import a GitHub CLI token:** if `gh` is already authenticated for the
+    target host, explicitly import its token as a bearer token (pass
+    `--hostname` for GitHub Enterprise):
+
+    ```bash
+    holon config credentials import github-mcp --from gh
+    ```
+
+  - **Remote MCP OAuth (desktop loopback):** Holon discovers OAuth
+    protected-resource and authorization-server metadata from `--endpoint` and
+    dynamically registers a client when supported. By default,
+    `authorization_code` opens a temporary `127.0.0.1` loopback listener,
+    prints the authorization URL, and attempts to open a browser (pass
+    `--redirect-uri` to paste the callback URL manually instead, or use
+    `--flow device_code` / `--flow client_credentials`; pass `--client-id` and
+    `--client-secret-stdin` for an existing client registration):
+
+    ```bash
+    holon config credentials oauth login team-events \
+      --endpoint https://mcp.example.com/mcp
+    ```
+
+  - **Remote MCP OAuth (headless PKCE):** start a one-time login session
+    (expires after 15 minutes), open the printed `authorization_url` in a
+    browser, and finish with `oauth complete` (omit `--authorization-response`
+    to read it from stdin; prefer the full callback URL over a bare code so
+    `state` and issuer validation still run):
+
+    ```bash
+    holon config credentials oauth start team-events \
+      --endpoint https://mcp.example.com/mcp \
+      --redirect-uri https://app.example.com/oauth/callback
+
+    holon config credentials oauth complete team-events \
+      --session-id <SESSION_ID> \
+      --authorization-response '<CALLBACK_URL>'
+    ```
+
+  - **Manage OAuth credentials:** force a refresh when a refresh token is
+    stored with `holon config credentials oauth refresh <PROFILE>`, or remove
+    the local profile and any pending login sessions with
+    `holon config credentials oauth logout <PROFILE>` (this does not revoke
+    consent at the provider).
+
+For username/password, custom headers, or other credential kinds, see
 [MCP Plugin Host](/reference/configuration.md#mcp-plugin-host).
 
 ## 1. Register an installation
 
-MCP installations and grants are configured under the top-level `mcp` object in
-`$HOLON_HOME/config.json`. Because this section is not part of
-`holon config schema`, edit `$HOLON_HOME/config.json` directly.
+Register MCP installations locally as the operator with `holon config mcp`
+(all `config mcp` subcommands refuse to run from an agent CLI context). Pass
+either `--http` or `--stdio`, not both.
 
-For a remote server using `streamable_http`, specify `url` and an optional
-`credential_profile`:
+For a remote server using `streamable_http`:
 
-```json
-{
-  "mcp": {
-    "installations": {
-      "team-events": {
-        "enabled": true,
-        "transport": "streamable_http",
-        "url": "https://mcp.example.com/mcp",
-        "credential_profile": "team-events",
-        "min_poll_interval_ms": 2000
-      }
-    }
-  }
-}
+```bash
+holon config mcp add team-events \
+  --http https://mcp.example.com/mcp \
+  --description "Team issue and event feed" \
+  --credential team-events \
+  --min-poll-interval-ms 2000
 ```
 
-For a local plugin binary using `stdio`, specify `program`, optional `args`,
-and optional `env` templates instead of `url`:
+For a local plugin binary using `stdio` (`--arg` and `--env` require
+`--stdio`):
 
-```json
-{
-  "mcp": {
-    "installations": {
-      "local-events": {
-        "enabled": true,
-        "transport": "stdio",
-        "program": "/usr/local/bin/example-mcp-server",
-        "args": ["--stdio"],
-        "credential_profile": "team-events",
-        "env": {
-          "SERVICE_TOKEN": "{{secret}}"
-        }
-      }
-    }
-  }
-}
+```bash
+holon config mcp add local-events \
+  --stdio /usr/local/bin/example-mcp-server \
+  --arg --stdio \
+  --description "Local event plugin" \
+  --credential team-events \
+  --env 'SERVICE_TOKEN={{secret}}'
 ```
+
+Re-running `holon config mcp add` for an existing installation ID replaces the
+stored definition (transport, arguments, environment templates, credential
+binding, description, and timeouts) while keeping its current `enabled` flag
+and existing grants. Re-specify every optional flag you still want.
+
+Inspect registered installations with:
+
+```bash
+holon config mcp list
+holon config mcp show team-events
+```
+
+`holon config mcp list` prints `installation_id`, `enabled`, `description`,
+`transport`, `credential_profile`, `env_keys`, and timeouts without printing
+credential material, arguments, or environment values. `holon config mcp show`
+prints the installation plus its configured grants.
 
 Key differences between the two transports:
 
@@ -106,14 +149,10 @@ Key differences between the two transports:
   as `{{secret}}`, `{{username}}`, `{{password}}`, `{{access_token}}`,
   `{{refresh_token}}`, or custom `{{field}}` entries inside the host process.
 
-Replace the placeholder installation name, URL, program path, event name, and
-tool name with values from your actual MCP server.
-
-## 2. Grant an agent scoped access
-
-Registering an installation does not grant any agent access. Add an entry under
-`mcp.grants` in `$HOLON_HOME/config.json` to authorize a specific agent (or
-`"*"` for all agents):
+If you want pooled tool sessions instead of ephemeral connect-call-close tool
+calls, edit `$HOLON_HOME/config.json` directly for `idle_ttl_secs`,
+`session_scope`, and `exclusive_keys` (these fields are not exposed by
+`config mcp add`):
 
 ```json
 {
@@ -124,38 +163,99 @@ Registering an installation does not grant any agent access. Add an entry under
         "transport": "streamable_http",
         "url": "https://mcp.example.com/mcp",
         "credential_profile": "team-events",
-        "min_poll_interval_ms": 2000
+        "min_poll_interval_ms": 2000,
+        "idle_ttl_secs": 300,
+        "session_scope": "per_agent",
+        "exclusive_keys": ["workspace:team-events"]
       }
-    },
-    "grants": [
-      {
-        "agent_id": "main",
-        "installation_id": "team-events",
-        "events": [
-          {
-            "event_name": "example.events",
-            "allowed_arguments": {
-              "repo": "example/project"
-            }
-          }
-        ],
-        "tools": ["lookup_item"]
-      }
-    ]
+    }
   }
 }
 ```
 
+- `idle_ttl_secs` defaults to `0` (ephemeral tool calls). A positive value
+  routes tool calls through a pooled MCP session kept alive for that many
+  seconds after the last use.
+- `session_scope` is `per_agent` (default) or `shared`.
+- `exclusive_keys` is an optional list of conflict keys; when another pooled
+  session holds an overlapping key, it is evicted before connecting.
+
+Replace the placeholder installation name, URL, program path, event name, and
+tool name with values from your actual MCP server.
+
+### Schema materialization
+
+After saving the config transactionally, `holon config mcp add` attempts one
+schema sync. You can refresh cached schemas at any time with `config mcp sync`:
+
+```bash
+holon config mcp sync team-events
+# Or sync all enabled installations:
+holon config mcp sync
+```
+
+- `config mcp sync` connects directly (outside the runtime session pool) and
+  materializes public tool schemas—and, when the server declares the
+  capability, event schemas—under `$HOLON_HOME/mcp/<installation-id>/`
+  (`manifest.json`, `index.md`, `tools/`, and `events/`).
+- `manifest.json` records `events_state` as `complete` or `not_enumerated`.
+- Calling `sync` without an ID refreshes all enabled installations; naming a
+  disabled installation returns an error.
+- Sync failure during `add` or `sync` prints a warning (and `sync` reports
+  `synced: false`) without rolling back the config write or failing the
+  command.
+- Agents with at least one enabled grant and `ExecCommand` available receive a
+  prompt catalog pruned to their granted scope instead of adding MCP schemas to
+  the model tool list. Up to 10 visible tools are inlined; larger sets fold
+  into an index reference (pointing at the global `index.md` only when a
+  wildcard tool grant also covers every materialized event, and otherwise
+  writing a pruned `$AGENT_HOME/.holon/mcp/<installation-id>/index.md` whose
+  links point at the global JSON files). When events are not enumerated,
+  granted event names are listed with a `holon config mcp sync` hint instead of
+  a fabricated schema path.
+
+## 2. Grant an agent scoped access
+
+Registering an installation does not grant any agent access. Authorize a
+specific agent (or `'*'` for all agents) with `holon config mcp grant`,
+passing at least one `--tool` or `--event`:
+
+```bash
+holon config mcp grant main team-events \
+  --tool lookup_item \
+  --event example.events \
+  --allow-arg repo=example/project
+```
+
+To restrict an event to specific delivery modes, add `--delivery poll` or
+`--delivery stream` after `--event`:
+
+```bash
+holon config mcp grant main team-events \
+  --event example.events \
+  --allow-arg repo=example/project \
+  --delivery poll
+```
+
 Grant rules are fail-closed:
 
-- Every key in `allowed_arguments` must appear in the subscription arguments
-  with strict JSON equality. Omitted keys or wildcard values such as `"*"` are
-  rejected with `403 mcp_grant_denied` before contacting the server.
-- Omit `allowed_delivery` (or leave it empty) to allow both `poll` and
-  `stream`, or list explicit modes such as `["poll"]`.
-- `tools` is an explicit allowlist of tool names. Use `"*"` in `tools` only
-  when you intend to allow every tool advertised by that installation, and use
-  `"*"` in `agent_id` only for an intentional runtime-wide grant.
+- **Tool merging:** repeated `grant` commands merge `--tool` names into the
+  exact `(agent, installation)` grant. Passing `--tool '*'` collapses the tool
+  list to a wildcard allowing every tool advertised by that installation.
+- **Event constraint replacement:** naming an `--event` replaces the complete
+  constraint for that event (both allowed arguments and delivery modes).
+  `--allow-arg` and `--delivery` require `--event`.
+- **Exact argument matching:** each `--allow-arg KEY=VALUE` parses `VALUE` as
+  JSON when valid and otherwise as a plain string. Every constrained key must
+  appear in the subscription arguments with strict JSON equality; omitted keys
+  or wildcard values such as `"*"` are rejected with `403 mcp_grant_denied`
+  before contacting the server.
+- **Delivery modes:** omit `--delivery` to allow both `poll` and `stream`, or
+  pass `--delivery poll` and/or `--delivery stream`.
+- **Quoting wildcards:** quote `'*'` in your shell so it is not expanded to
+  local filenames. Use `--tool '*'` only when you intend to allow every tool on
+  that installation, and use `'*'` as `<AGENT_ID>` only for an intentional
+  runtime-wide grant. Exact agent grants do not narrow a wildcard grant.
 
 The host reads `$HOLON_HOME/config.json` on each new MCP operation, so new
 grants take effect immediately for subsequent commands. Already-running
@@ -164,18 +264,22 @@ or restarted.
 
 ## 3. Verify grants
 
-Confirm that the agent can see the installation and only its granted tools:
+Inspect the configured installation and grants from the operator side, then
+confirm what the running runtime exposes to the agent:
 
 ```bash
+holon config mcp show team-events
 holon mcp list --agent main
 holon mcp tools team-events --agent main
 ```
 
-`holon mcp list` returns granted installation metadata (`installation_id`,
-`transport`, `has_credential_profile`, `granted_events`, `granted_tools`)
-without exposing raw URLs or credentials. `holon mcp tools` connects to
-`team-events` through the host and filters the discovered tool list to the
-agent's granted tools (`lookup_item`).
+`holon config mcp show` prints the installation definition and its grants
+(`agent_id`, `tools`, event names, allowed argument keys, and allowed delivery
+modes). `holon mcp list` returns granted installation metadata
+(`installation_id`, `transport`, `has_credential_profile`, `granted_events`,
+`granted_tools`) without exposing raw URLs or credentials. `holon mcp tools`
+connects to `team-events` through the host and filters the discovered tool list
+to the agent's granted tools (`lookup_item`).
 
 ## 4. Subscribe to events
 
@@ -274,18 +378,70 @@ holon mcp call team-events lookup_item \
   --arg include_history=true
 ```
 
-## 7. Clean up
-
-Remove a subscription when you no longer need it:
+To pass a JSON object on stdin instead of the command line, use `--args-stdin`.
+It reads one JSON object from stdin and is mutually exclusive with `--arg` and
+`--args-json`:
 
 ```bash
-holon inbox sub --agent main remove <BINDING_ID>
+printf '{"repo":"example/project","include_history":true}\n' | \
+  holon mcp call team-events lookup_item --agent main --args-stdin
 ```
 
-Removal bumps the binding generation, cancels armed wait claims, marks the
-binding `revoked`, and stops the background worker (reaping any `stdio` child
-process) so late events cannot be re-admitted. Deleting an agent automatically
-cancels all of its active MCP subscription workers.
+When a tool returns MCP `image` content blocks, Holon decodes each image to
+`$AGENT_HOME/tmp/mcp-<uuid>.<ext>` (`png`, `jpg`, `webp`, or `gif`, falling
+back to `.bin` for other MIME types) and replaces the block in the output with
+`{ "type": "image", "mime_type": "...", "byte_len": ..., "saved_path": "..." }`.
+Text blocks are returned unchanged.
+
+## 7. Clean up
+
+Use the cleanup command that matches how much access you want to remove:
+
+- **Stop one subscription (`inbox sub remove`):** removes an active inbox
+  binding without changing grants or the installation:
+
+  ```bash
+  holon inbox sub --agent main remove <BINDING_ID>
+  ```
+
+  Removal bumps the binding generation, cancels armed wait claims, marks the
+  binding `revoked`, and stops the background worker (reaping any `stdio` child
+  process) so late events cannot be re-admitted. Deleting an agent
+  automatically cancels all of its active MCP subscription workers.
+
+- **Revoke part or all of an agent's grant (`config mcp revoke`):** removes
+  specific tools or events from the exact `(agent, installation)` grant, or
+  deletes the entire exact grant when called with no `--tool`/`--event` flags:
+
+  ```bash
+  # Remove specific tools or events:
+  holon config mcp revoke main team-events --tool lookup_item --event example.events
+  # Clear all tools without touching events:
+  holon config mcp revoke main team-events --tool '*'
+  # Remove the entire exact grant:
+  holon config mcp revoke main team-events
+  ```
+
+  If another grant still covers a right you are revoking (for example, a
+  wildcard grant), `revoke` fails without writing; clear or narrow the broader
+  grant first. Affected subscriptions stop and must be added again after access
+  is restored.
+
+- **Disable an installation (`config mcp disable`):** blocks all subscriptions
+  and tool calls while keeping the definition and grants so you can re-enable
+  it later (`holon config mcp enable` validates the definition first):
+
+  ```bash
+  holon config mcp disable team-events
+  ```
+
+- **Remove an installation (`config mcp remove`):** deletes the installation,
+  all of its grants (reporting `removed_grants`), and its materialized schema
+  cache under `$HOLON_HOME/mcp/<installation-id>/`:
+
+  ```bash
+  holon config mcp remove team-events
+  ```
 
 ## Security boundaries
 
@@ -301,6 +457,10 @@ cancels all of its active MCP subscription workers.
   OAuth token refresh happen inside the runtime host process; refreshed OAuth
   state is written back atomically to `$HOLON_HOME/credentials.json`. Agent
   shells never see raw secrets.
+- **Grant-scoped prompt catalog and schema cache:** The MCP catalog injected
+  into an agent's prompt is pruned to that agent's enabled grants, and
+  materialized files under `$HOLON_HOME/mcp/<installation-id>/` contain only
+  public tool and event schemas, never credentials or secrets.
 - **Untrusted plugin metadata:** Event payloads and `_meta["io.holon.inbox"]`
   hints cannot change owner identity, elevate `authority_class` above
   `integration_signal`, override a `quiet` binding policy, or bypass inbox

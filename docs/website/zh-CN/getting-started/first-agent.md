@@ -88,6 +88,8 @@ holon --help
 - **`install.sh`**：重新运行脚本即可更新到最新稳定版，或传入 `--version vX.Y.Z` 固定版本。
 - **`Holon.app`（macOS）**：通过 Sparkle 跟踪稳定版自更新，运行时自带在 `Contents/Resources/bin/holon`。CLI 升级不会改动应用包内的二进制，因此应用与 CLI 显示的版本号可能不同，但两者连接的仍是同一个守护进程。
 
+**升级大型运行时数据库：** 如果一次升级改变了运行时数据库的 schema，新版本首次启动会在守护进程开始处理请求之前，在单个事务内执行 schema 迁移及历史 input evidence（messages、turns、tool executions、briefs、transcripts 和 execution-protocol records）的一次性回填。无法证明的历史 evidence 会被标记为 degraded，而不是中止升级。运行时数据库较大时，这次首次启动可能耗时数分钟到数小时。升级前请停止守护进程并备份 `$HOLON_HOME`（默认 `~/.holon`）。启动新版本后，用 `holon daemon logs` 观察进度，不要中断首次启动；中断的迁移会回滚，并在下次启动时重新执行。
+
 <a id="step-5-configure-models"></a>
 <a id="recommended-quick-setup-with-holon-onboard"></a>
 <a id="7-set-up-api-credentials"></a>

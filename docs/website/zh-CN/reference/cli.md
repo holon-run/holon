@@ -69,10 +69,27 @@ holon (v0.61.0)
 │   │   ├── list   列出所有提供商
 │   │   ├── remove 删除提供商
 │   │   └── doctor 提供商凭据检查
-│   ├── credentials API key 存储
+│   ├── credentials 凭据存储
 │   │   ├── set    存储凭据
 │   │   ├── list   列出已存储的凭据
-│   │   └── remove 删除凭据
+│   │   ├── remove 删除凭据
+│   │   ├── import 从外部 CLI 导入凭据
+│   │   └── oauth  OAuth 凭据流程
+│   │       ├── login    完成认证并存储 OAuth 凭据 profile
+│   │       ├── start    启动无头 PKCE OAuth 登录会话
+│   │       ├── complete 完成无头 PKCE OAuth 登录会话
+│   │       ├── refresh  刷新 OAuth 凭据 profile
+│   │       └── logout   删除本地 OAuth profile 与待完成的登录会话
+│   ├── mcp     MCP 插件宿主配置
+│   │   ├── add     注册或替换 MCP installation
+│   │   ├── sync    物化公开的 MCP 工具与事件 schema
+│   │   ├── list    列出已配置的 MCP installation
+│   │   ├── show    显示 MCP installation 及其 grant
+│   │   ├── enable  启用 MCP installation
+│   │   ├── disable 停用 MCP installation
+│   │   ├── remove  删除 MCP installation、其 grant 与 schema 缓存
+│   │   ├── grant   授予 Agent 访问 MCP 工具或事件
+│   │   └── revoke  撤销 Agent 的 MCP 工具或事件 grant
 │   ├── models  模型目录与发现
 │   │   ├── list    列出可用模型
 │   │   └── refresh 刷新某提供商已发现的模型
@@ -444,6 +461,7 @@ holon config providers list      # 所有已注册的提供商（配置平面）
 holon config model-providers list # 已解析的提供商及其可用性与媒体能力
 holon config models list         # 默认仅已就绪可选模型（--all 显示全量）
 holon config credentials list    # 已存储的凭据配置
+holon config mcp list            # 已配置的 MCP 插件 installation
 ```
 
 目前稳定的、面向脚本的 JSON 契约覆盖 `holon config schema`、
@@ -472,7 +490,47 @@ holon docs models --json         # 输出结构化 JSON（亦可使用 --output 
 holon config credentials set --kind api_key --stdin deepseek
 # 粘贴密钥，按 Enter，然后按 Ctrl+D
 holon config credentials remove deepseek
+
+# 把现有 GitHub CLI token 导入为 bearer_token profile
+holon config credentials import github --from gh
+holon config credentials import github-ent --from gh --hostname github.example.com
+
+# OAuth 登录（默认在 127.0.0.1 上打开临时回环回调）
+holon config credentials oauth login team-mcp --endpoint https://mcp.example.com/mcp
+
+# 无头 PKCE OAuth 登录（15 分钟一次性会话）
+holon config credentials oauth start team-mcp \
+  --endpoint https://mcp.example.com/mcp \
+  --redirect-uri https://app.example.com/callback
+holon config credentials oauth complete team-mcp --session-id <SESSION_ID>
+
+# 刷新或删除本地 OAuth 状态
+holon config credentials oauth refresh team-mcp
+holon config credentials oauth logout team-mcp
 ```
+
+`import --from gh` 会针对指定主机运行 `gh auth token` 并显式存储 token；`gh` 必须已完成认证。`oauth login` 还支持 `--redirect-uri`（改为提示粘贴回调 URL，而不是监听回环）、`--flow device_code` 和 `--flow client_credentials`，以及 `--scope`、`--client-id` 和 `--client-secret-stdin`。省略 `--authorization-response` 时，`oauth complete` 会从标准输入读取回调 URL 或 code（优先使用完整回调 URL，以便执行 `state` 与 issuer 校验）。`oauth refresh` 需要 refresh token；`oauth logout` 只删除本地 profile 与登录会话状态，不会在提供方撤销授权。
+
+### MCP 宿主配置
+
+```bash
+holon config mcp add team-events \
+  --http https://mcp.example.com/mcp \
+  --credential team-mcp \
+  --description "团队事件源"
+holon config mcp sync team-events
+holon config mcp grant main team-events \
+  --tool lookup_item \
+  --event example.events \
+  --allow-arg repo=example/project
+holon config mcp show team-events
+holon config mcp disable team-events
+holon config mcp enable team-events
+holon config mcp revoke main team-events --tool lookup_item
+holon config mcp remove team-events
+```
+
+所有 `config mcp` 命令都仅限本地操作者使用，在 Agent CLI 上下文中会被拒绝。`add` 接受 `--stdio <PROGRAM>`（可附加 `--arg` 和 `--env KEY=TEMPLATE`）或 `--http <URL>`，以事务方式写入配置，并尝试向 `$HOLON_HOME/mcp/<installation-id>/` 执行一次 schema sync（同步失败只会警告，不会回滚写入）；重复执行 `add` 会替换存储的定义，同时保留 `enabled` 状态和既有 grant。不带 ID 的 `sync` 会同步所有已启用的 installation，`remove` 会删除 installation、其 grant 与 schema 缓存。完整工作流与配置细节见[连接 MCP 事件源与工具](../guides/connect-mcp-event-sources.md)和 [MCP 插件宿主](./configuration.md#mcp-插件宿主)。
 
 ### 自定义提供商
 
@@ -625,7 +683,7 @@ Agent。Agent 子进程只能访问自己的收件箱，且 `webhook` 子命令�
 ```bash
 holon mcp list [--agent ID]
 holon mcp tools <INSTALLATION_ID> [--agent ID]
-holon mcp call <INSTALLATION_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--agent ID]
+holon mcp call <INSTALLATION_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--args-stdin] [--agent ID]
 ```
 
 `holon mcp` 通过运行中的 Holon runtime 宿主查看并调用由操作者授权的 MCP 插件工具，
@@ -633,7 +691,13 @@ Agent 的 shell 环境不会收到任何原始凭据。
 
 - `list` 返回目标 Agent 至少拥有一项事件或工具 grant 的已启用 installation。
 - `tools <INSTALLATION_ID>` 发现该 installation 上的工具，且只返回 Agent 的 `mcp.grants` 条目所允许的工具。
-- `call <INSTALLATION_ID> <TOOL_NAME>` 通过宿主执行已授权的工具。每个 `--arg KEY=VALUE` 在 `VALUE` 为合法 JSON 字面量（数字、布尔值、数组、对象或 `null`）时按 JSON 解析，否则视为普通字符串。`--args-json` 必须为 JSON 对象；若存在同名键，`--arg` 覆盖 `--args-json` 中的对应键。
+- `call <INSTALLATION_ID> <TOOL_NAME>` 通过宿主执行已授权的工具。每个 `--arg KEY=VALUE` 在 `VALUE` 为合法 JSON 字面量（数字、布尔值、数组、对象或 `null`）时按 JSON 解析，否则视为普通字符串。`--args-json` 必须为 JSON 对象；若存在同名键，`--arg` 覆盖 `--args-json` 中的对应键。`--args-stdin` 从标准输入读取一个 JSON 对象，且与 `--arg`、`--args-json` 互斥。
+
+返回的 MCP `image` 内容块会被解码并写入
+`$AGENT_HOME/tmp/mcp-<uuid>.<ext>`（`png`、`jpg`、`webp` 或 `gif`；其他 MIME
+类型使用 `.bin`），然后在工具结果中替换为
+`{ "type": "image", "mime_type": "...", "byte_len": N, "saved_path": "..." }`。
+文本块原样返回。
 
 只有 `$HOLON_HOME/config.json` 中授予的 installation 与工具可见且可调用。Agent 子进程只能
 操作自身；跨 Agent 请求返回 `403 agent_scope_denied`，未获授权的 installation 或工具返回

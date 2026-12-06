@@ -73,10 +73,27 @@ holon (v0.61.0)
 │   │   ├── list   List all providers
 │   │   ├── remove Remove a provider
 │   │   └── doctor Provider credential check
-│   ├── credentials API key storage
+│   ├── credentials Credential storage
 │   │   ├── set    Store a credential
 │   │   ├── list   List stored credentials
-│   │   └── remove Remove a credential
+│   │   ├── remove Remove a credential
+│   │   ├── import Import a credential from an external CLI
+│   │   └── oauth  OAuth credential flows
+│   │       ├── login    Authenticate and store an OAuth credential profile
+│   │       ├── start    Start a headless PKCE OAuth login session
+│   │       ├── complete Complete a headless PKCE OAuth login session
+│   │       ├── refresh  Refresh an OAuth credential profile
+│   │       └── logout   Remove a local OAuth profile and pending login sessions
+│   ├── mcp     MCP plugin host configuration
+│   │   ├── add     Register or replace an MCP installation
+│   │   ├── sync    Materialize public MCP tool and event schemas
+│   │   ├── list    List configured MCP installations
+│   │   ├── show    Show an MCP installation and its grants
+│   │   ├── enable  Enable an MCP installation
+│   │   ├── disable Disable an MCP installation
+│   │   ├── remove  Remove an MCP installation, its grants, and schema cache
+│   │   ├── grant   Grant an agent access to MCP tools or events
+│   │   └── revoke  Revoke MCP tool or event grants from an agent
 │   ├── models  Model catalog and discovery
 │   │   ├── list    List available models
 │   │   └── refresh Refresh discovered models for a provider
@@ -519,6 +536,7 @@ holon config providers list      # All registered providers (configuration plane
 holon config model-providers list # Resolved providers with availability and media capability
 holon config models list         # Ready selectable models (--all shows the full catalog)
 holon config credentials list    # Stored credential profiles
+holon config mcp list            # Configured MCP plugin installations
 ```
 
 Stable script-facing JSON contracts currently cover `holon config schema`,
@@ -549,7 +567,65 @@ holon docs models --json         # Structured JSON output (also --output json)
 holon config credentials set --kind api_key --stdin deepseek
 # Paste key, press Enter, then Ctrl+D
 holon config credentials remove deepseek
+
+# Import an existing GitHub CLI token as a bearer_token profile
+holon config credentials import github --from gh
+holon config credentials import github-ent --from gh --hostname github.example.com
+
+# OAuth login (opens a temporary loopback callback on 127.0.0.1 by default)
+holon config credentials oauth login team-mcp --endpoint https://mcp.example.com/mcp
+
+# Headless PKCE OAuth login (15-minute one-time session)
+holon config credentials oauth start team-mcp \
+  --endpoint https://mcp.example.com/mcp \
+  --redirect-uri https://app.example.com/callback
+holon config credentials oauth complete team-mcp --session-id <SESSION_ID>
+
+# Refresh or remove local OAuth state
+holon config credentials oauth refresh team-mcp
+holon config credentials oauth logout team-mcp
 ```
+
+`import --from gh` runs `gh auth token` for the selected host and stores the
+token explicitly; `gh` must already be authenticated. `oauth login` also
+supports `--redirect-uri` (prompts for the callback URL instead of listening on
+loopback), `--flow device_code`, and `--flow client_credentials`, plus
+`--scope`, `--client-id`, and `--client-secret-stdin`. `oauth complete` reads
+the callback URL or code from stdin when `--authorization-response` is omitted
+(prefer the full callback URL so `state` and issuer validation run).
+`oauth refresh` requires a refresh token, and `oauth logout` removes only local
+profile and session state without revoking consent at the provider.
+
+### MCP host configuration
+
+```bash
+holon config mcp add team-events \
+  --http https://mcp.example.com/mcp \
+  --credential team-mcp \
+  --description "Team event source"
+holon config mcp sync team-events
+holon config mcp grant main team-events \
+  --tool lookup_item \
+  --event example.events \
+  --allow-arg repo=example/project
+holon config mcp show team-events
+holon config mcp disable team-events
+holon config mcp enable team-events
+holon config mcp revoke main team-events --tool lookup_item
+holon config mcp remove team-events
+```
+
+All `config mcp` commands are local operator-only and refuse to run from an
+agent CLI context. `add` accepts either `--stdio <PROGRAM>` (with optional
+`--arg` and `--env KEY=TEMPLATE`) or `--http <URL>`, writes config
+transactionally, and attempts one schema sync into
+`$HOLON_HOME/mcp/<installation-id>/` (a sync failure warns without rolling back
+the write); re-running `add` replaces the stored definition while keeping the
+`enabled` flag and existing grants. `sync` without an ID syncs all enabled
+installations, and `remove` deletes the installation, its grants, and its
+schema cache. See [Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md)
+and [MCP Plugin Host](./configuration.md#mcp-plugin-host) for full workflow and
+configuration details.
 
 ### Custom provider
 
@@ -717,7 +793,7 @@ be re-admitted after shutdown.
 ```bash
 holon mcp list [--agent ID]
 holon mcp tools <INSTALLATION_ID> [--agent ID]
-holon mcp call <INSTALLATION_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--agent ID]
+holon mcp call <INSTALLATION_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--args-stdin] [--agent ID]
 ```
 
 `holon mcp` inspects and invokes operator-granted MCP plugin tools through the
@@ -731,7 +807,14 @@ running Holon runtime host so agent shells never receive raw credentials.
   Each `--arg KEY=VALUE` parses `VALUE` as a JSON literal (number, boolean,
   array, object, or `null`) when valid and otherwise treats it as a plain
   string. `--args-json` must be a JSON object; any `--arg` key overrides the
-  same key in `--args-json`.
+  same key in `--args-json`. `--args-stdin` reads one JSON object from stdin
+  and is mutually exclusive with `--arg` and `--args-json`.
+
+Returned MCP `image` blocks are decoded and written to
+`$AGENT_HOME/tmp/mcp-<uuid>.<ext>` (`png`, `jpg`, `webp`, or `gif`; other MIME
+types use `.bin`), then replaced in the tool result with
+`{ "type": "image", "mime_type": "...", "byte_len": N, "saved_path": "..." }`.
+Text blocks are returned unchanged.
 
 Only installations and tools granted in `$HOLON_HOME/config.json` are visible or
 callable. Agent subprocesses may target only themselves; cross-agent requests
