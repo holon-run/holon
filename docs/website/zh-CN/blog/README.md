@@ -28,6 +28,13 @@ order: 4
 <h2 id="blog-arch-title">架构设计与工程实测</h2>
 <p>深入运行时内核、交付防线与本地大模型基准测试。</p>
 </div>
+<a class="blog-story" href="/zh-CN/blog/qwen4-local-agent-benchmark">
+<img src="/assets/qwen4-local-agent-benchmark-cover.webp" width="1280" height="720" alt="" loading="lazy" decoding="async">
+<div><span class="blog-category">基准实测 · 2026-12-06</span>
+<h3>本地编码 Agent 快了 3.27 倍：Qwen4-35B-A3B 与 llama.cpp 归因实测</h3>
+<p>同一套 8 个真实仓库任务，Qwen4-35B-A3B 在 M5 Pro 三次冷启动 22/24，比同引擎的 Qwen3.8-27B 快 3.27 倍；并在 24 GB RTX 3090 上完成 24/24 跨栈复测。</p>
+<span class="blog-read">阅读实测报告 <span aria-hidden="true">→</span></span></div>
+</a>
 <a class="blog-story" href="/zh-CN/blog/local-model-agent-benchmark">
 <img src="/assets/local-model-agent-benchmark-cover.webp" width="1280" height="720" alt="" loading="lazy" decoding="async">
 <div><span class="blog-category">基准实测 · 2026-11-18</span>

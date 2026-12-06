@@ -28,6 +28,13 @@ order: 4
 <h2 id="blog-arch-title">Architecture &amp; benchmarks</h2>
 <p>Runtime internals, verification layers, and local model evaluations.</p>
 </div>
+<a class="blog-story" href="/blog/qwen4-local-agent-benchmark">
+<img src="/assets/qwen4-local-agent-benchmark-cover.webp" width="1280" height="720" alt="" loading="lazy" decoding="async">
+<div><span class="blog-category">BENCHMARK · 2026-12-06</span>
+<h3>3.27x Faster Local Coding Agents: Benchmarking Qwen4-35B-A3B and llama.cpp with Controlled Attribution</h3>
+<p>We reran the same 8 real-repository tasks with Qwen4-35B-A3B on llama.cpp: 22/24 across three cold starts on an M5 Pro, 3.27x faster than Qwen3.8-27B on the same engine, plus a 24/24 cross-check on a 24 GB RTX 3090.</p>
+<span class="blog-read">Read the benchmark <span aria-hidden="true">→</span></span></div>
+</a>
 <a class="blog-story" href="/blog/local-model-agent-benchmark">
 <img src="/assets/local-model-agent-benchmark-cover.webp" width="1280" height="720" alt="" loading="lazy" decoding="async">
 <div><span class="blog-category">BENCHMARK · 2026-11-18</span>
