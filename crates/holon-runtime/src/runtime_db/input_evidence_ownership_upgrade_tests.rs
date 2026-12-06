@@ -63,6 +63,28 @@ fn legacy_scope(tx: &Transaction<'_>, agent: &str, inc: i64) -> Result<String> {
     Ok(seed)
 }
 
+fn fresh_scope(tx: &Transaction<'_>, agent: &str, inc: i64) -> Result<()> {
+    let mut identity = AgentIdentityRecord::new(
+        agent,
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    identity.incarnation = u64::try_from(inc)?;
+    AGENT_REGISTRY_MATERIAL
+        .upsert_agent_identity_tx(tx, &identity, |name| Ok(crate::types::agent_name_key(name)))?;
+    tx.execute(
+        "INSERT INTO agent_episode_continuity
+         (agent_id,identity_incarnation,policy_version,mode,seed_id,bound_at)
+         VALUES (?1,?2,1,'fresh_empty',NULL,?3)",
+        params![agent, inc, AT],
+    )?;
+    Ok(())
+}
+
 fn fingerprint(payload: &str, turn_index: Option<i64>, digest: Option<&str>) -> Value {
     json!({
         "content_hash": null, "sequence": null, "turn_index": turn_index, "created_at": AT,
@@ -423,5 +445,345 @@ fn v130_propagates_sqlite_failure_and_rolls_back_schema_and_data() -> Result<()>
         [],
         |r| r.get::<_, bool>(0),
     )?);
+    Ok(())
+}
+
+/// A schema-124 writer can be interrupted by the supported offline
+/// `scheduler-recovery --apply` path while the runtime database still lives at
+/// the old schema. Recovery rewrites the Attempt/WorkItem rows, so the frozen
+/// InputEvidence fingerprint no longer matches the canonical row. Migration
+/// 130 must keep the committed writer's ownership (canonical tables are
+/// authoritative) and record the drift, instead of leaving a `present` but
+/// unowned row that makes bootstrap fail with `NeedsPreparation`.
+#[test]
+fn v130_rebinds_drifted_committed_writer_for_bootstrap() -> Result<()> {
+    use crate::{
+        runtime::resident_input_evidence::InputEvidenceScope,
+        runtime_db::input_evidence_snapshot::{
+            prepare_input_evidence_snapshot_tx, InputEvidenceBootstrapSnapshot,
+            InputEvidenceLoadRequest,
+        },
+        types::{
+            AgentState, AgentStatus, AuthorityClass, MessageBody, MessageEnvelope, MessageKind,
+            MessageOrigin, Priority, WorkItemExecutionBinding,
+        },
+    };
+
+    let mut db = v129()?;
+    let tx = db.transaction()?;
+    fresh_scope(&tx, "agent", 1)?;
+    let mut state = AgentState::new("agent");
+    state.status = AgentStatus::AwakeIdle;
+    state.current_turn_id = Some("turn-m".into());
+    state.current_execution_binding = Some(WorkItemExecutionBinding {
+        activation_id: Some("activation:message:m".into()),
+        admission_provenance: None,
+        source_message_id: "m".into(),
+        turn_id: "turn-m".into(),
+        owner: None,
+        work_item_id: None,
+        claimed_work_revision: None,
+    });
+    crate::runtime_db::evidence::upsert_agent_state_tx(&tx, &state)?;
+    let payload = serde_json::to_string(&json!({
+        "attempt_id": "activation:message:m",
+        "agent_id": "agent",
+        "source_message_id": "m",
+        "input_projection": null,
+        "source": {
+            "identity": {"kind": "queue_message", "message_id": "m"},
+            "generation": 1
+        },
+        "binding": {"kind": "agent", "agent_id": "agent", "attribution": {}},
+        "provenance": {
+            "origin": "operator",
+            "trust": "operator_instruction",
+            "priority": "normal",
+            "correlation_id": null,
+            "causation_id": null
+        },
+        "admitted_fences": {
+            "source_revision": 1,
+            "work_item_source_revision": null,
+            "work_item_generation": null,
+            "rejoin": null,
+            "agent_control_revision": 1,
+            "host_registry_revision": 1
+        },
+        "state": "open",
+        "run_id": null,
+        "turn_id": "turn-m",
+        "recovery_of_attempt_id": null,
+        "terminal_outcome_id": null,
+        "admitted_at": AT,
+        "terminal_at": null
+    }))?;
+    tx.execute(
+        "INSERT INTO execution_protocol_attempts
+         (agent_id,attempt_id,lifecycle_state,source_identity_json,source_generation,
+          recovery_of_attempt_id,terminal_outcome_id,payload_json)
+         VALUES ('agent','activation:message:m','open','{}',1,NULL,NULL,?1)",
+        [&payload],
+    )?;
+    // The frozen proof predates the interruption transition.
+    let stale = fingerprint(&payload, None, None);
+    tx.execute(
+        "UPDATE execution_protocol_attempts SET lifecycle_state='interrupted',
+                payload_json=replace(payload_json,'\"state\":\"open\"','\"state\":\"interrupted\"')
+         WHERE agent_id='agent' AND attempt_id='activation:message:m'",
+        [],
+    )?;
+    let mut turn = crate::types::TurnRecord::new("agent", "turn-m", 1);
+    turn.created_at = AT.parse()?;
+    let turn_payload = serde_json::to_string(&turn)?;
+    tx.execute(
+        "INSERT INTO turn_records
+         (turn_id,turn_index,agent_id,created_at,payload_json)
+         VALUES ('turn-m',1,'agent',?1,?2)",
+        params![AT, &turn_payload],
+    )?;
+    let mut source = MessageEnvelope::new(
+        "agent",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text { text: "m".into() },
+    );
+    source.id = "m".into();
+    source.created_at = AT.parse()?;
+    let source_payload = serde_json::to_string(&source)?;
+    tx.execute(
+        "INSERT INTO messages (evidence_id,agent_id,created_at,kind,payload_json)
+         VALUES ('m','agent',?1,'operator_prompt',?2)",
+        params![AT, source_payload],
+    )?;
+    tx.execute(
+        "INSERT INTO input_evidence_current
+         (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+          fingerprint_json,availability,qualification,seed_id)
+         VALUES ('agent',1,'message','m',1,?1,?2,'present','committed_writer',NULL)",
+        params![
+            bytes_digest(source_payload.as_bytes()),
+            fingerprint(
+                &source_payload,
+                None,
+                Some(&bytes_digest(source_payload.as_bytes()))
+            )
+            .to_string()
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO input_evidence_current
+         (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+          fingerprint_json,availability,qualification,seed_id)
+         VALUES ('agent',1,'turn','turn-m',1,?1,?2,'present','committed_writer',NULL)",
+        params![
+            bytes_digest(turn_payload.as_bytes()),
+            fingerprint(
+                &turn_payload,
+                Some(1),
+                Some(&bytes_digest(turn_payload.as_bytes()))
+            )
+            .to_string()
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO input_evidence_current
+         (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+          fingerprint_json,availability,qualification,seed_id)
+         VALUES ('agent',1,'attempt','activation:message:m',1,?1,?2,'present','committed_writer',NULL)",
+        params![bytes_digest(payload.as_bytes()), stale.to_string()],
+    )?;
+    tx.commit()?;
+
+    upgrade(&mut db)?;
+
+    assert_eq!(
+        ownership(&db, Family::Attempt, "activation:message:m")?,
+        (Some(1), Some(1), None)
+    );
+    let disposition: String = db.query_row(
+        "SELECT disposition FROM input_evidence_ownership_audit
+         WHERE agent_id='agent' AND identity_incarnation=1
+           AND family='attempt' AND record_id='activation:message:m'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(disposition, "bound_drift");
+    let raw_counts: String = db.query_row(
+        "SELECT value FROM runtime_metadata WHERE key=?1",
+        [AUDIT_KEY],
+        |row| row.get(0),
+    )?;
+    let counts: Value = serde_json::from_str(&raw_counts)?;
+    assert_eq!(counts["bound_drift"], 1);
+    assert_eq!(counts["degraded_records"], 0);
+    assert_eq!(counts["skipped_records"], 0);
+
+    // This is the bootstrap read that previously returned NeedsPreparation
+    // for the state's current execution binding.
+    let scope = InputEvidenceScope {
+        agent_id: "agent".into(),
+        identity_incarnation: 1,
+    };
+    let request = InputEvidenceLoadRequest {
+        query: None,
+        selected_completion_brief_ids: Default::default(),
+        interrupted_sources: Default::default(),
+        windows: Vec::new(),
+        mandatory_roots: [Key::new(Family::Attempt, "activation:message:m")]
+            .into_iter()
+            .collect(),
+        record_limit: 1024,
+        byte_limit: 1024 * 1024,
+    };
+    let tx = db.transaction()?;
+    let snapshot = prepare_input_evidence_snapshot_tx(&tx, &scope, &request)?;
+    tx.commit()?;
+    assert!(matches!(
+        snapshot,
+        InputEvidenceBootstrapSnapshot::Current(_)
+    ));
+    Ok(())
+}
+
+/// `scheduler-recovery --apply` can settle a pre-v130 Attempt and create its
+/// terminal Outcome before ownership columns exist. The Attempt evidence is
+/// the writer proof; migration 130 must bind the Outcome it names even though
+/// the old schema had no place to publish Outcome evidence.
+#[test]
+fn v130_binds_offline_recovery_outcome_without_legacy_evidence() -> Result<()> {
+    let mut db = v129()?;
+    let tx = db.transaction()?;
+    fresh_scope(&tx, "agent", 1)?;
+    let attempt_id = "activation:message:m";
+    let outcome_id = "outcome:interrupted:activation:message:m";
+    let attempt_payload = serde_json::to_string(&json!({
+        "attempt_id": attempt_id,
+        "agent_id": "agent",
+        "admitted_at": AT,
+        "state": "interrupted",
+        "terminal_outcome_id": outcome_id,
+    }))?;
+    let outcome_payload = serde_json::to_string(&json!({
+        "outcome_id": outcome_id,
+        "attempt_id": attempt_id,
+        "created_at": AT,
+    }))?;
+    tx.execute(
+        "INSERT INTO execution_protocol_attempts
+         (agent_id,attempt_id,lifecycle_state,source_identity_json,source_generation,
+          recovery_of_attempt_id,terminal_outcome_id,payload_json)
+         VALUES ('agent',?1,'interrupted','{}',1,NULL,?2,?3)",
+        params![attempt_id, outcome_id, attempt_payload],
+    )?;
+    tx.execute(
+        "INSERT INTO execution_protocol_outcomes
+         (agent_id,outcome_id,attempt_id,payload_json)
+         VALUES ('agent',?1,?2,?3)",
+        params![outcome_id, attempt_id, outcome_payload],
+    )?;
+    let frozen = json!({
+        "content_hash": null, "sequence": null, "turn_index": null, "created_at": AT,
+        "owner_kind": null, "owner_id": null,
+        "revision_marker": format!("interrupted:1:{outcome_id}:"),
+        "payload_bytes": attempt_payload.len(), "related_turn_id": null,
+    });
+    tx.execute(
+        "INSERT INTO input_evidence_current
+         (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+          fingerprint_json,availability,qualification,seed_id)
+         VALUES ('agent',1,'attempt',?1,1,?2,?3,'present','committed_writer',NULL)",
+        params![
+            attempt_id,
+            bytes_digest(attempt_payload.as_bytes()),
+            frozen.to_string()
+        ],
+    )?;
+    tx.commit()?;
+
+    upgrade(&mut db)?;
+
+    assert_eq!(
+        ownership(&db, Family::Attempt, attempt_id)?,
+        (Some(1), Some(1), None)
+    );
+    assert_eq!(
+        ownership(&db, Family::Outcome, outcome_id)?,
+        (Some(1), Some(1), None)
+    );
+    let disposition: String = db.query_row(
+        "SELECT disposition FROM input_evidence_ownership_audit
+         WHERE agent_id='agent' AND family='outcome' AND record_id=?1",
+        [outcome_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(disposition, "recovered");
+    let raw_counts: String = db.query_row(
+        "SELECT value FROM runtime_metadata WHERE key=?1",
+        [AUDIT_KEY],
+        |row| row.get(0),
+    )?;
+    let counts: Value = serde_json::from_str(&raw_counts)?;
+    assert_eq!(counts["recovered_outcomes"], 1);
+    assert_eq!(counts["bound_drift"], 0);
+    assert_eq!(counts["degraded_records"], 0);
+    Ok(())
+}
+
+/// An unprovable historical row cannot be rebound. It must not stay
+/// `present` without canonical ownership; migration degrades it to a pruned,
+/// auditable tombstone so bootstrap treats it as unavailable instead of
+/// aborting the whole derived load.
+#[test]
+fn v130_degrades_present_evidence_without_canonical_row() -> Result<()> {
+    let mut db = v129()?;
+    let tx = db.transaction()?;
+    fresh_scope(&tx, "agent", 1)?;
+    tx.execute(
+        "INSERT INTO input_evidence_current
+         (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+          fingerprint_json,availability,qualification,seed_id)
+         VALUES ('agent',1,'message','missing-message',3,?1,?2,'present','committed_writer',NULL)",
+        params![
+            bytes_digest(b"{}"),
+            fingerprint("{}", None, Some(&bytes_digest(b"{}"))).to_string()
+        ],
+    )?;
+    tx.commit()?;
+
+    upgrade(&mut db)?;
+
+    let (availability, prune_revision): (String, i64) = db.query_row(
+        "SELECT c.availability,t.prune_revision
+         FROM input_evidence_current c
+         JOIN input_evidence_prune_tombstones t
+           ON t.agent_id=c.agent_id AND t.identity_incarnation=c.identity_incarnation
+          AND t.family=c.family AND t.record_id=c.record_id
+         WHERE c.agent_id='agent' AND c.family='message' AND c.record_id='missing-message'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(availability, "pruned");
+    assert_eq!(prune_revision, 3);
+    let disposition: String = db.query_row(
+        "SELECT disposition FROM input_evidence_ownership_audit
+         WHERE agent_id='agent' AND family='message' AND record_id='missing-message'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(disposition, "degraded");
+    let raw_counts: String = db.query_row(
+        "SELECT value FROM runtime_metadata WHERE key=?1",
+        [AUDIT_KEY],
+        |row| row.get(0),
+    )?;
+    let counts: Value = serde_json::from_str(&raw_counts)?;
+    assert_eq!(counts["degraded_records"], 1);
+    assert_eq!(counts["skipped_records"], 1);
     Ok(())
 }

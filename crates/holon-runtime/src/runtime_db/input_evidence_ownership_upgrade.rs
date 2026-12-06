@@ -30,6 +30,9 @@ const AUDIT_KEY: &str = "canonical_input_evidence_ownership";
 struct Counts {
     tombstones: usize,
     current: usize,
+    bound_drift: usize,
+    degraded_records: usize,
+    recovered_outcomes: usize,
     fixed: usize,
     recovered: usize,
     preserved_births: usize,
@@ -56,6 +59,7 @@ fn historical<T>(value: Result<T>, skipped: &mut usize) -> Result<Option<T>> {
             }) =>
         {
             *skipped += 1;
+            tracing::debug!(error = %error, "skipping historical InputEvidence record");
             Ok(None)
         }
         Err(error) => Err(error),
@@ -87,6 +91,7 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
     )?;
     if registry {
         backfill_scopes(tx, &mut counts)?;
+        backfill_recovery_outcomes(tx, &mut counts)?;
     }
 
     if counts.skipped_records + counts.skipped_captures + counts.skipped_seeds > 0 {
@@ -96,6 +101,15 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
             skipped_captures = counts.skipped_captures,
             skipped_seeds = counts.skipped_seeds,
             "skipped missing or invalid historical InputEvidence"
+        );
+    }
+    if counts.bound_drift + counts.degraded_records + counts.recovered_outcomes > 0 {
+        tracing::warn!(
+            schema_version = 130,
+            bound_drift = counts.bound_drift,
+            degraded_records = counts.degraded_records,
+            recovered_outcomes = counts.recovered_outcomes,
+            "degraded drifted historical InputEvidence to canonical ownership"
         );
     }
     let now = chrono::Utc::now().to_rfc3339();
@@ -481,14 +495,14 @@ fn backfill_current(
     while let Some(row) = rows.next()? {
         let candidate = (|| -> Result<_> {
             let family = Family::from_str(row.get_ref(0)?.as_str()?)?;
-            let id = row.get_ref(1)?.as_str()?;
+            let id = row.get_ref(1)?.as_str()?.to_owned();
             let revision: i64 = row.get(2)?;
             let digest: String = row.get(3)?;
             let frozen: Fingerprint = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
-            let qualification = row.get_ref(5)?.as_str()?;
+            let qualification = row.get_ref(5)?.as_str()?.to_owned();
             let stored_seed: Option<String> = row.get(6)?;
             ensure!(!id.is_empty() && revision > 0);
-            match qualification {
+            match qualification.as_str() {
                 "committed_writer" => {
                     // Legacy-adopted writers carried the binding seed ID too.
                     ensure!(stored_seed.as_deref() == bound_seed_id);
@@ -505,21 +519,261 @@ fn backfill_current(
                         )?
                         .query_row(params![seed.id, family.as_str(), id], |r| r.get(0))?;
                     if recovered {
-                        validate_recovery_origin(tx, scope.agent, seed, captures, family, id)?;
+                        validate_recovery_origin(tx, scope.agent, seed, captures, family, &id)?;
                     } else {
-                        ensure!(has_fixed_member(tx, seed.id, family, id, captures)?);
+                        ensure!(has_fixed_member(tx, seed.id, family, &id, captures)?);
                     }
                 }
                 _ => anyhow::bail!("unknown InputEvidence current qualification"),
             }
-            validate_canonical(tx, scope.agent, family, id, frozen, Some(&digest))?;
-            Ok((family, id, revision))
+            Ok((family, id, revision, frozen, digest, qualification))
         })();
-        if let Some((family, id, revision)) = historical(candidate, &mut counts.skipped_records)? {
-            let updated = bind(tx, scope, family, id, revision, counts)?;
-            counts.current += updated;
+        let Some((family, id, revision, frozen, digest, qualification)) =
+            historical(candidate, &mut counts.skipped_records)?
+        else {
+            continue;
+        };
+        if let Err(error) = validate_canonical(tx, scope.agent, family, &id, &frozen, Some(&digest))
+        {
+            // #4926 made byte equality with the canonical row a binding
+            // prerequisite. A committed writer's row may legitimately change
+            // after its evidence snapshot was frozen (Turn terminalization,
+            // scheduler recovery, work-item re-arm). Canonical tables are
+            // authoritative, so ownership stays provable and is rebound with
+            // an auditable drift record. An unprovable legacy seed proof or a
+            // missing canonical row cannot be rebound: mark the evidence
+            // pruned and retain an auditable tombstone instead of leaving a
+            // present-but-unowned row that poisons bootstrap reads.
+            let rebound = qualification == "committed_writer"
+                && canonical_row_exists(tx, scope.agent, family, &id)?
+                && canonical_payload_changed(tx, scope.agent, family, &id, &frozen)?;
+            if rebound {
+                record_ownership_audit(
+                    tx,
+                    scope,
+                    family,
+                    &id,
+                    revision,
+                    "bound_drift",
+                    &format!("{error:#}"),
+                )?;
+                counts.bound_drift += 1;
+            } else {
+                degrade_present(tx, scope, family, &id, revision)?;
+                record_ownership_audit(
+                    tx,
+                    scope,
+                    family,
+                    &id,
+                    revision,
+                    "degraded",
+                    &format!("{error:#}"),
+                )?;
+                counts.degraded_records += 1;
+                counts.skipped_records += 1;
+                continue;
+            }
+        }
+        let updated = bind(tx, scope, family, &id, revision, counts)?;
+        counts.current += updated;
+    }
+    Ok(())
+}
+
+fn canonical_row_exists(
+    tx: &Transaction<'_>,
+    agent: &str,
+    family: Family,
+    id: &str,
+) -> Result<bool> {
+    let (table, key) = table(family);
+    Ok(tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE agent_id=?1 AND {key}=?2)"),
+        params![agent, id],
+        |row| row.get(0),
+    )?)
+}
+
+/// A committed writer's canonical payload can legitimately change after its
+/// evidence was frozen: offline scheduler recovery rewrites Attempt,
+/// WorkExecution, and terminal Outcome rows. A digest mismatch alone cannot
+/// distinguish that drift from a proof that never matched. Payload shape
+/// separates them: when the frozen metadata still describes the canonical
+/// payload, a differing digest is an invalid proof, not drift.
+fn canonical_payload_changed(
+    tx: &Transaction<'_>,
+    agent: &str,
+    family: Family,
+    id: &str,
+    frozen: &Fingerprint,
+) -> Result<bool> {
+    let (table, key) = table(family);
+    let hash = match family {
+        Family::Message | Family::Transcript | Family::ToolExecution | Family::Brief => {
+            "r.content_hash"
+        }
+        _ => "NULL",
+    };
+    let marker = if family == Family::WorkExecution {
+        "r.source_revision||':'||r.generation"
+    } else {
+        "NULL"
+    };
+    let (bytes, content_hash, marker): (i64, Option<String>, Option<String>) = tx.query_row(
+        &format!(
+            "SELECT length(CAST(r.payload_json AS BLOB)),{hash},{marker}
+             FROM {table} r WHERE r.agent_id=?1 AND r.{key}=?2"
+        ),
+        params![agent, id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if usize::try_from(bytes)? != frozen.payload_bytes {
+        return Ok(true);
+    }
+    if frozen.content_hash.is_some() && frozen.content_hash != content_hash {
+        return Ok(true);
+    }
+    if let Some(actual) = marker {
+        if let Some(frozen_prefix) = frozen
+            .revision_marker
+            .rsplit_once(':')
+            .map(|(prefix, _)| prefix)
+        {
+            if frozen_prefix != actual {
+                return Ok(true);
+            }
         }
     }
+    Ok(false)
+}
+
+/// `scheduler-recovery --apply` runs before v130 installs canonical
+/// InputEvidence ownership. It can create terminal Outcome rows but cannot
+/// publish their ownership on the old schema. The bound Attempt that names
+/// the outcome is the original writer proof; bind the outcome it points at so
+/// bootstrap can replay the interrupted activation.
+fn backfill_recovery_outcomes(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
+    let candidates = {
+        let mut statement = tx.prepare(
+            "SELECT a.agent_id,a.identity_incarnation,o.outcome_id
+             FROM execution_protocol_attempts a
+             JOIN execution_protocol_outcomes o
+               ON o.agent_id=a.agent_id AND o.outcome_id=a.terminal_outcome_id
+              AND o.attempt_id=a.attempt_id
+             WHERE a.identity_incarnation IS NOT NULL
+               AND a.input_evidence_revision IS NOT NULL
+               AND o.identity_incarnation IS NULL
+               AND o.input_evidence_revision IS NULL
+               AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones t
+                 WHERE t.agent_id=o.agent_id AND t.family='outcome'
+                   AND t.record_id=o.outcome_id)
+               AND NOT EXISTS(SELECT 1 FROM input_evidence_current c
+                 WHERE c.agent_id=o.agent_id AND c.family='outcome'
+                   AND c.record_id=o.outcome_id)
+             ORDER BY a.agent_id,o.outcome_id",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (agent, incarnation, outcome_id) in candidates {
+        let updated = tx.execute(
+            "UPDATE execution_protocol_outcomes
+             SET identity_incarnation=?3,input_evidence_revision=1
+             WHERE agent_id=?1 AND outcome_id=?2
+               AND identity_incarnation IS NULL AND input_evidence_revision IS NULL",
+            params![agent, outcome_id, incarnation],
+        )?;
+        ensure!(updated == 1, "recovery outcome ownership disappeared");
+        let scope = Scope {
+            agent: &agent,
+            incarnation,
+        };
+        record_ownership_audit(
+            tx,
+            &scope,
+            Family::Outcome,
+            &outcome_id,
+            1,
+            "recovered",
+            "canonical outcome created before v130 installed ownership",
+        )?;
+        counts.recovered_outcomes += 1;
+    }
+    Ok(())
+}
+
+fn record_ownership_audit(
+    tx: &Transaction<'_>,
+    scope: &Scope<'_>,
+    family: Family,
+    id: &str,
+    revision: i64,
+    disposition: &str,
+    reason: &str,
+) -> Result<()> {
+    let reason: String = reason.chars().take(1024).collect();
+    let observed_at = chrono::Utc::now().to_rfc3339();
+    tx.execute(
+        "INSERT INTO input_evidence_ownership_audit
+         (agent_id,identity_incarnation,family,record_id,evidence_revision,
+          disposition,reason,observed_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO UPDATE SET
+           evidence_revision=excluded.evidence_revision,
+           disposition=excluded.disposition,
+           reason=excluded.reason,
+           observed_at=excluded.observed_at",
+        params![
+            scope.agent,
+            scope.incarnation,
+            family.as_str(),
+            id,
+            revision,
+            disposition,
+            reason,
+            observed_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn degrade_present(
+    tx: &Transaction<'_>,
+    scope: &Scope<'_>,
+    family: Family,
+    id: &str,
+    revision: i64,
+) -> Result<()> {
+    let updated = tx.execute(
+        "UPDATE input_evidence_current SET availability='pruned'
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4
+           AND availability='present'",
+        params![scope.agent, scope.incarnation, family.as_str(), id],
+    )?;
+    ensure!(updated == 1, "degraded InputEvidence row disappeared");
+    tx.execute(
+        "INSERT INTO input_evidence_prune_tombstones
+         (agent_id,identity_incarnation,family,record_id,prune_revision)
+         VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(agent_id,identity_incarnation,family,record_id) DO UPDATE SET
+           prune_revision=MAX(input_evidence_prune_tombstones.prune_revision,
+                              excluded.prune_revision)",
+        params![
+            scope.agent,
+            scope.incarnation,
+            family.as_str(),
+            id,
+            revision
+        ],
+    )?;
     Ok(())
 }
 
@@ -565,7 +819,7 @@ fn backfill_seed_members(
             } else {
                 ensure!(captures.contains(phase), "missing historical capture phase");
             }
-            validate_canonical(tx, scope.agent, family, id, frozen, None)?;
+            validate_canonical(tx, scope.agent, family, id, &frozen, None)?;
             Ok((family, id, revision, recovered))
         })();
         if let Some((family, id, revision, recovered)) =
@@ -711,7 +965,7 @@ fn validate_recovery_origin(
     Ok(())
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Fingerprint {
     content_hash: Option<String>,
     sequence: Option<i64>,
@@ -731,9 +985,10 @@ fn validate_canonical(
     agent: &str,
     family: Family,
     id: &str,
-    mut frozen: Fingerprint,
+    frozen: &Fingerprint,
     current_digest: Option<&str>,
 ) -> Result<()> {
+    let mut frozen = frozen.clone();
     let (table, key) = table(family);
     // Keep the historical format local to the migration. Invalid JSON is a
     // bad record, not SQLite stepping failure from json_extract().

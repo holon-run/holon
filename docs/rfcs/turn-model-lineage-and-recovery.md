@@ -397,6 +397,12 @@ consume no request. A non-network error does not replenish an already active
 recovery sequence. Complete usable responses end that sequence; other failures
 outside a recovery sequence keep their existing policies.
 
+`holon-storage` owns the shared cooldown rows and probe lease operations.
+The runtime supplies the same serialized quota identity used by existing
+incidents, including its confidence. The recovery budget remains in the
+runtime and composes lease reservation and validation with dispatch charging
+in the same SQLite transaction.
+
 Ordinary reads and replayed ingress do not start another budget epoch or extend
 its floor. A due explicit recheck uses the episode revision CAS, preserving the
 cursor, request history, and side-effect boundary. An operator grant cannot be

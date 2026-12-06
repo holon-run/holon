@@ -75,6 +75,7 @@ async fn subscription_wakes_waiting_work_items(reasons: &'static [&'static str])
         "github-work".into(),
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::StreamableHttp {
                 url: format!("{mcp_base}/mcp"),
             },

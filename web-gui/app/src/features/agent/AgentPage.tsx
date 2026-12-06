@@ -66,7 +66,7 @@ export interface ConversationTimelineBundle extends ConversationTimelineActions 
   onRetryLocation?: () => void;
 }
 
-import { AcpModelControls } from "./AcpModelControls";
+import { AcpModelOptions, acpModelName } from "./AcpModelOptions";
 
 interface AgentPageProps {
   agent: AgentSummary;
@@ -233,6 +233,9 @@ export function AgentPage({
   const [composerDragActive, setComposerDragActive] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [changingModel, setChangingModel] = useState<string | null>(null);
+  const [acpModelSaving, setAcpModelSaving] = useState(false);
+  const [acpModelSaveError, setAcpModelSaveError] = useState(false);
+  const [acpSavedSelection, setAcpSavedSelection] = useState<{ previous: string; id: string | null }>();
   const [selectedReasoningEffort, setSelectedReasoningEffort] = useState("auto");
   const [optionPopover, setOptionPopover] = useState<"speed" | "thinking" | null>(null);
   const [modelMenuStyle, setModelMenuStyle] = useState<CSSProperties | null>(null);
@@ -273,21 +276,24 @@ export function AgentPage({
     let lastKey = "";
     const position = () => {
       frame = requestAnimationFrame(position);
-      const anchor = modelPickerRef.current?.querySelector<HTMLElement>(".model-button") ?? modelPickerRef.current;
+      const anchor = modelPickerRef.current?.querySelector<HTMLElement>(".model-button");
       if (!anchor) return;
       const rect = anchor.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) return;
       const margin = 12;
-      const width = Math.min(420, Math.max(240, window.innerWidth - margin * 2));
+      const width = Math.min(420, window.innerWidth - margin * 2);
       const left = Math.max(margin, Math.min(rect.right - width, window.innerWidth - width - margin));
       const spaceAbove = Math.max(0, rect.top - margin - 8);
       const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - margin - 8);
       const showAbove = spaceAbove >= 260 || spaceAbove >= spaceBelow;
-      const maxHeight = Math.max(180, Math.min(480, showAbove ? spaceAbove : spaceBelow));
-      const next = showAbove
-        ? { left, bottom: window.innerHeight - rect.top + 8, width, maxHeight }
-        : { left, top: rect.bottom + 8, width, maxHeight };
-      const key = `${next.left}|${"bottom" in next ? next.bottom : next.top}|${next.width}|${next.maxHeight}`;
+      const spaceOnSide = showAbove ? spaceAbove : spaceBelow;
+      const maxHeight = Math.min(480, spaceOnSide);
+      const next = spaceOnSide < 180
+        ? { left, top: margin, width, maxHeight: window.innerHeight - margin * 2 }
+        : showAbove
+          ? { left, bottom: window.innerHeight - rect.top + 8, width, maxHeight }
+          : { left, top: rect.bottom + 8, width, maxHeight };
+      const key = JSON.stringify(next);
       if (key === lastKey) return;
       lastKey = key;
       setModelMenuStyle(next);
@@ -307,11 +313,26 @@ export function AgentPage({
 
   const activeAgent = detail?.agent ?? agent;
   const isAcpDriver = activeAgent.executionDriver?.kind === "acp";
-  const acpDriverLabel = isAcpDriver
-    ? (activeAgent.executionDriver?.harnessProfile
-      ? t("modelUi.acpHarnessModel", { profile: activeAgent.executionDriver.harnessProfile })
-      : t("modelUi.acpHarnessModelNoProfile"))
-    : undefined;
+  const acpModel = isAcpDriver ? activeAgent.acpModel : undefined;
+  const acpRequestKey = JSON.stringify([activeAgent.id, acpModel?.source, acpModel?.requested_model]);
+  // The write acknowledges a saved preference, before the next projection arrives.
+  const acpLocalSelection = acpSavedSelection?.previous === acpRequestKey ? acpSavedSelection : undefined;
+  const acpOverride = acpLocalSelection ? acpLocalSelection.id !== null : acpModel?.source === "agent";
+  const acpSelectedId = acpLocalSelection ? acpLocalSelection.id : acpModel?.requested_model;
+  const acpDisplayId = acpLocalSelection ? acpLocalSelection.id : acpSelectedId ?? acpModel?.current_model;
+  const acpTriggerLabel = t("modelUi.acpModelLabel", {
+    model: acpModelName(acpModel, acpDisplayId) ?? t("modelUi.acpDefault"),
+  });
+  const acpSwitchFailed = acpModel?.attempt === "failed" && !acpLocalSelection;
+  const acpMenuVisible = isAcpDriver && modelPickerOpen && modelMenuStyle !== null;
+
+  useLayoutEffect(() => {
+    if (acpMenuVisible) modelMenuRef.current?.focus();
+  }, [acpMenuVisible]);
+
+  useEffect(() => {
+    setAcpSavedSelection((selection) => selection?.previous === acpRequestKey ? selection : undefined);
+  }, [acpRequestKey]);
   const trimmedPrompt = prompt.trim();
   const composerHasDraft = trimmedPrompt.length > 0 || attachments.length > 0;
   const composerAction = composerPrimaryAction({
@@ -320,7 +341,7 @@ export function AgentPage({
     sendingPrompt,
   });
   const canStopCurrentRun = composerAction === "stop-run" && Boolean(activeAgent.currentRunId) && !abortingRun;
-  const canSendPrompt = composerHasDraft && !sendingPrompt && !sendDisabledReason;
+  const canSendPrompt = composerHasDraft && !sendingPrompt && !sendDisabledReason && !acpModelSaving;
   const selectedModelRoute = activeAgent.modelSelection ?? activeAgent.model;
   const selectedModelOption = modelCatalog.options.find((option) => option.routeRef === selectedModelRoute);
   const serviceTierValues = selectedModelOption?.serviceTierOptions ?? [];
@@ -779,8 +800,34 @@ export function AgentPage({
     const opening = !modelPickerOpen;
     if (opening) setOptionPopover(null);
     setModelPickerOpen(opening);
-    if (opening && !modelCatalogLoading && modelCatalog.options.length === 0) {
+    if (opening && !isAcpDriver && !modelCatalogLoading && modelCatalog.options.length === 0) {
       void onRefreshModels();
+    }
+  }
+
+  function closeModelPickerAndFocusTrigger() {
+    setModelPickerOpen(false);
+    modelPickerRef.current?.querySelector<HTMLButtonElement>(".model-button")?.focus();
+  }
+
+  async function handleSelectAcpModel(id: string | null) {
+    if (!onSetAcpModel || acpModelSaving) return;
+    if (id !== null && !acpModel?.choices.some((choice) => choice.id === id)) return;
+    if (acpOverride && id !== null && id === acpSelectedId) {
+      closeModelPickerAndFocusTrigger();
+      return;
+    }
+    setAcpModelSaveError(false);
+    setAcpModelSaving(true);
+    try {
+      await onSetAcpModel(id);
+      setAcpSavedSelection({ previous: acpRequestKey, id });
+      if (modelMenuRef.current?.contains(document.activeElement)) closeModelPickerAndFocusTrigger();
+      else setModelPickerOpen(false);
+    } catch {
+      setAcpModelSaveError(true);
+    } finally {
+      setAcpModelSaving(false);
     }
   }
 
@@ -992,6 +1039,12 @@ export function AgentPage({
             onStop={() => void stopCurrentRun()}
             onInterject={() => composerTextareaRef.current?.focus()} />
           {sendDisabledReason ? <div className="composer-status" role="status">{sendDisabledReason}</div> : null}
+          {isAcpDriver && (acpSwitchFailed || (acpModelSaveError && !acpMenuVisible)) ? (
+            <div className="composer-status acp-model-error">
+              <span role="alert">{t(acpSwitchFailed ? "modelUi.acpSwitchFailed" : "modelUi.acpSaveFailed")}</span>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setModelPickerOpen(true)}>{t("modelUi.acpChooseAgain")}</Button>
+            </div>
+          ) : null}
           <form
             className={composerDragActive ? "composer composer--drag" : "composer"}
             aria-label={t("agent.sendInputAria", { id: activeAgent.id })}
@@ -1065,28 +1118,21 @@ export function AgentPage({
                   <Paperclip size={16} />
                 </Button>
                 <div className="model-picker" ref={modelPickerRef}>
-                  {isAcpDriver ? (
-                    <div className="acp-driver-hint">
-                      <span className="model-button-label" title={t("modelUi.acpHarnessHint")}>{acpDriverLabel}</span>
-                      <a className="acp-driver-link" href="https://github.com/holon-run/holon/issues/4873" target="_blank" rel="noreferrer">#4873</a>
-                      <AcpModelControls key={activeAgent.id} model={activeAgent.acpModel} onSave={onSetAcpModel} />
-                    </div>
-                  ) : (
-                  <>
                   <Button
-                    className={`model-button${activeAgent.modelSource === "agent_override" ? " is-override" : ""}`}
+                    className={`model-button${(isAcpDriver ? acpOverride : activeAgent.modelSource === "agent_override") ? " is-override" : ""}`}
                     type="button"
                     variant="secondary"
                     aria-expanded={modelPickerOpen}
-                    aria-label={activeModelTitle}
-                    title={activeModelTitle}
+                    aria-haspopup="dialog"
+                    aria-label={isAcpDriver ? acpTriggerLabel : activeModelTitle}
+                    title={isAcpDriver ? acpTriggerLabel : activeModelTitle}
                     onClick={toggleModelPicker}
                   >
-                    {activeAgent.modelSource === "agent_override" ? <span className="model-override-dot" aria-hidden="true" /> : null}
-                    <span className="model-button-label">{shortModelLabel(activeAgent.model)}</span>
+                    {(isAcpDriver ? acpOverride : activeAgent.modelSource === "agent_override") ? <span className="model-override-dot" aria-hidden="true" /> : null}
+                    <span className="model-button-label">{isAcpDriver ? acpTriggerLabel : shortModelLabel(activeAgent.model)}</span>
                     <span aria-hidden="true">⌄</span>
                   </Button>
-                  {hasServiceTier ? (
+                  {!isAcpDriver && hasServiceTier ? (
                     <ComposerOptionPicker
                       kind="speed"
                       title={t("agent.speedMode")}
@@ -1105,7 +1151,7 @@ export function AgentPage({
                       onChange={(value) => void handleServiceTierChange(value)}
                     />
                   ) : null}
-                  {activeModelSupportsReasoning ? (
+                  {!isAcpDriver && activeModelSupportsReasoning ? (
                     <ComposerOptionPicker
                       kind="thinking"
                       title={t("agent.thinkingLevel")}
@@ -1126,7 +1172,19 @@ export function AgentPage({
                   ) : null}
                   {modelPickerOpen && modelMenuStyle ? (
                     createPortal(
-                      <div className="model-menu" ref={modelMenuRef} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setModelPickerOpen(false); modelPickerRef.current?.querySelector<HTMLButtonElement>(".model-button")?.focus(); } }} role="dialog" aria-label={t("agent.switchModelAria")} style={modelMenuStyle}>
+                      <div className="model-menu" ref={modelMenuRef} tabIndex={isAcpDriver ? -1 : undefined} onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); closeModelPickerAndFocusTrigger(); } }} role="dialog" aria-label={t("agent.switchModelAria")} style={modelMenuStyle}>
+                      {isAcpDriver ? (
+                        <AcpModelOptions
+                          choices={acpModel?.choices ?? []}
+                          override={Boolean(acpOverride)}
+                          selectedId={acpSelectedId}
+                          running={Boolean(activeAgent.currentRunId)}
+                          disabled={!onSetAcpModel || acpModelSaving}
+                          saveError={acpModelSaveError}
+                          onSelect={(id) => void handleSelectAcpModel(id)}
+                        />
+                      ) : (
+                      <>
                       <div className="model-menu-header">
                         <div>
                           <strong>{t("agent.switchModel")}</strong>
@@ -1170,12 +1228,12 @@ export function AgentPage({
                           description={t("agent.modelRefreshDesc")}
                         />
                       ) : null}
+                      </>
+                      )}
                       </div>,
                       document.body,
                     )
                   ) : null}
-                  </>
-                  )}
                 </div>
                 {composerAction === "stop-run" ? (
                   <Button

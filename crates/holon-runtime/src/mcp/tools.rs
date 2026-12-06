@@ -7,7 +7,7 @@
 
 use super::{
     credentials::{build_connect_options, build_connect_options_with_fingerprint},
-    load_effective_mcp_config, McpHostError, McpInstallationListResult, McpToolCallOutcome,
+    load_effective_mcp_config, schema, McpHostError, McpInstallationListResult, McpToolCallOutcome,
     McpToolListResult, McpToolSummary,
 };
 use crate::host::RuntimeHost;
@@ -15,7 +15,7 @@ use holon_config::{McpConfigFile, McpGrantError, McpInstallationConfigFile, McpS
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, time::Duration};
-use uxc_mcp::{McpClient, McpSessionPolicy};
+use uxc_mcp::{McpClient, McpSessionPolicy, McpTool};
 
 pub(crate) fn agent_session_prefix(agent_id: &str) -> String {
     format!("agent:{agent_id}|")
@@ -163,6 +163,80 @@ pub(crate) fn list_installations(
     })
 }
 
+async fn refresh_pooled_schema(
+    host: &RuntimeHost,
+    installation_id: &str,
+    installation: &McpInstallationConfigFile,
+    session_key: &str,
+    listed: Option<&[McpTool]>,
+) -> Result<(), McpHostError> {
+    let home = &host.config().home_dir;
+    let pool = &host.inner.mcp_host.session_pool;
+    let options = || {
+        build_connect_options(
+            home,
+            installation_id,
+            installation,
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+    };
+    let fetched;
+    let tools = match listed {
+        Some(tools) => tools,
+        None => {
+            // Read through the pool so its tools/list_changed invalidation applies.
+            fetched = pool
+                .list_tools(
+                    session_key,
+                    options().await?,
+                    build_session_policy(installation),
+                )
+                .await?;
+            &fetched
+        }
+    };
+    if schema::tools_need_refresh(home, installation_id, tools).unwrap_or(true) {
+        let discovery = pool
+            .discover(
+                session_key,
+                options().await?,
+                build_session_policy(installation),
+            )
+            .await?;
+        schema::write_tools(home, installation_id, installation, &discovery, tools)?;
+    }
+    Ok(())
+}
+
+async fn refresh_connected_schema(
+    home: &std::path::Path,
+    installation_id: &str,
+    installation: &McpInstallationConfigFile,
+    client: &mut McpClient,
+    listed: Option<&[McpTool]>,
+) -> Result<(), McpHostError> {
+    if schema::read_manifest(home, installation_id).is_ok_and(|manifest| manifest.is_some()) {
+        return Ok(());
+    }
+    let discovery = client.discover().await?;
+    let fetched;
+    let tools = match listed {
+        Some(tools) => tools,
+        None => {
+            fetched = client.list_tools().await?;
+            &fetched
+        }
+    };
+    schema::write_tools(home, installation_id, installation, &discovery, tools)?;
+    Ok(())
+}
+
+fn log_refresh_failure(installation_id: &str, result: Result<(), McpHostError>) {
+    if let Err(error) = result {
+        tracing::warn!(installation_id, error = %error, "could not refresh local MCP schema");
+    }
+}
+
 pub(crate) async fn list_tools(
     host: &RuntimeHost,
     agent_id: &str,
@@ -195,11 +269,24 @@ pub(crate) async fn list_tools(
             session_scope_prefix(scope, agent_id, installation_id)
         );
         let policy = build_session_policy(installation);
-        host.inner
+        let tools = host
+            .inner
             .mcp_host
             .session_pool
             .list_tools(&session_key, options, policy)
-            .await?
+            .await?;
+        log_refresh_failure(
+            installation_id,
+            refresh_pooled_schema(
+                host,
+                installation_id,
+                installation,
+                &session_key,
+                Some(&tools),
+            )
+            .await,
+        );
+        tools
     } else {
         evict_installation_sessions(host, installation_id).await;
         let options = build_connect_options(
@@ -211,6 +298,19 @@ pub(crate) async fn list_tools(
         .await?;
         let mut client = McpClient::connect(options).await?;
         let result = client.list_tools().await;
+        if let Ok(tools) = &result {
+            log_refresh_failure(
+                installation_id,
+                refresh_connected_schema(
+                    &host.config().home_dir,
+                    installation_id,
+                    installation,
+                    &mut client,
+                    Some(tools),
+                )
+                .await,
+            );
+        }
         let _ = client.close().await;
         result?
     };
@@ -283,11 +383,17 @@ pub(crate) async fn call_tool(
             session_scope_prefix(scope, agent_id, installation_id)
         );
         let policy = build_session_policy(installation);
-        host.inner
+        let outcome = host
+            .inner
             .mcp_host
             .session_pool
             .call_tool(&session_key, options, policy, tool_name, arguments)
-            .await?
+            .await?;
+        log_refresh_failure(
+            installation_id,
+            refresh_pooled_schema(host, installation_id, installation, &session_key, None).await,
+        );
+        outcome
     } else {
         evict_installation_sessions(host, installation_id).await;
         let options = build_connect_options(
@@ -299,6 +405,19 @@ pub(crate) async fn call_tool(
         .await?;
         let mut client = McpClient::connect(options).await?;
         let result = client.call_tool(tool_name, arguments).await;
+        if result.is_ok() {
+            log_refresh_failure(
+                installation_id,
+                refresh_connected_schema(
+                    &host.config().home_dir,
+                    installation_id,
+                    installation,
+                    &mut client,
+                    None,
+                )
+                .await,
+            );
+        }
         let _ = client.close().await;
         result?
     };
@@ -322,6 +441,7 @@ mod tests {
     fn sample_installation() -> McpInstallationConfigFile {
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::Stdio {
                 program: "/usr/local/bin/playwright-mcp".into(),
                 args: vec!["--headless".into()],

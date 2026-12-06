@@ -95,7 +95,7 @@ use crate::{
     context::ContextConfig,
     host_registry::{RuntimeRegistry, WorkspaceCleanupLeaseGuard},
     ids,
-    prompt::{build_effective_prompt_with_apply_patch_surface, EffectivePrompt},
+    prompt::EffectivePrompt,
     provider::{build_provider_from_config, AgentProvider, BootstrapProvider},
     runtime::{
         mutation_owner::{
@@ -9457,7 +9457,8 @@ impl RuntimeHost {
         if let Some(budget) = budget_override {
             context_config.prompt_budget_estimated_tokens = budget;
         }
-        build_effective_prompt_with_apply_patch_surface(
+        let mcp_usage = self.mcp_prompt_usage(&identity.agent_id, &agent_home, &prompt_tools);
+        crate::prompt::build_effective_prompt_with_tool_prompt_context(
             &storage,
             &state,
             &execution,
@@ -9470,7 +9471,10 @@ impl RuntimeHost {
             loaded_agent_memory,
             &skills,
             &prompt_tools,
-            apply_patch_surface,
+            crate::prompt::ToolPromptContext {
+                apply_patch_surface: Some(apply_patch_surface),
+            },
+            mcp_usage,
             None,
         )
     }
@@ -12998,6 +13002,17 @@ impl RuntimeHostBridge {
             .upgrade()
             .ok_or_else(|| anyhow!("runtime host is no longer available"))?;
         Ok(RuntimeHost { inner })
+    }
+
+    pub(crate) fn mcp_prompt_usage(
+        &self,
+        agent_id: &str,
+        agent_home: &std::path::Path,
+        tools: &[crate::tool::ToolSpec],
+    ) -> Option<String> {
+        self.host()
+            .ok()?
+            .mcp_prompt_usage(agent_id, agent_home, tools)
     }
 
     pub(crate) fn claim_reserved_mutation_owner(

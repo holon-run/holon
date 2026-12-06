@@ -1921,6 +1921,7 @@ mod coherent_acquisition_tests {
             crate::types::LoadedAgentMemory::default(),
             &[],
             crate::prompt::ToolPromptContext::default(),
+            None,
         )?;
         let clone = prompt.clone();
         host.shutdown().await?;
@@ -2074,6 +2075,7 @@ mod coherent_acquisition_tests {
             crate::types::LoadedAgentMemory::default(),
             &[],
             crate::prompt::ToolPromptContext::default(),
+            None,
         )
         .unwrap();
         assert_eq!(prompt.history_policy(), history_policy);

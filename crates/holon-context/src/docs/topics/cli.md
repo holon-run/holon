@@ -35,8 +35,12 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 - `holon mcp list` shows the installations granted to you. Use
   `holon mcp tools <installation_id>` to inspect their tools and
   `holon mcp call <installation_id> <tool_name> --arg KEY=VALUE` to call one.
-  `--args-json` accepts a JSON object for complex arguments. These commands do
-  not install plugins or accept raw endpoint URLs or credentials.
+  `--args-json` accepts a JSON object. Use `--args-stdin` to read one JSON
+  object from a file, pipe, or quoted heredoc instead; it cannot be combined
+  with `--arg` or `--args-json`. Returned image blocks include a `saved_path`
+  in the agent's `tmp/` directory rather than base64; open the file with
+  `ViewImage`. These commands do not install plugins or accept raw endpoint
+  URLs or credentials.
 - Use `holon inbox status` to inspect the inbox, `holon inbox read` to read
   entries, and `holon inbox ack` to acknowledge processed entries. Use
   `holon inbox webhook` for webhook binding operations.
@@ -70,9 +74,16 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
    GitHub CLI token import. Prefer stdin over command-line arguments for
    secrets. Profiles stay under `$HOLON_HOME`.
 2. Register a trusted plugin with `holon config mcp add <installation_id>
-   --stdio <program>` or `--http <url>`. Add `--credential <profile>` to bind
-   the profile. For stdio, `--env 'KEY={{field}}'` references a profile field;
-   never pass a secret as a literal command argument or environment template.
+   --stdio <program>` or `--http <url>`. Use `--description <text>` for the
+   catalog summary and `--credential <profile>` to bind credentials. For
+   stdio, `--env 'KEY={{field}}'` references a profile field; never pass a
+   secret as a literal command argument or environment template.
+   `add` attempts to fetch schemas without rolling back if the plugin is
+   unavailable. Run `holon config mcp sync [<installation_id>]` to refresh
+   the tool and event catalog for one enabled installation or all enabled
+   installations. Both operations may connect briefly outside the runtime
+   session pool. Ordinary tool calls can heal the local tool catalog;
+   event enumeration requires `add` or operator `sync`.
 3. Use `holon config mcp grant <agent_id> <installation_id> --tool <name>` to
    add tool rights; `--event <name> --allow-arg KEY=VALUE --delivery poll`
    sets the complete constraint for that event. Quote `'*'` to grant to all

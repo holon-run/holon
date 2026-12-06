@@ -14,7 +14,7 @@ use crate::{
         ProviderDispatchGuard, ProviderFailureKind, ProviderThrottleKind, ProviderTurnResponse,
     },
     runtime_db::provider_admission::{
-        ProviderAdmissionLease, ProviderAdmissionScope, ProviderCooldownCause,
+        quota_scope, ProviderAdmissionLease, ProviderAdmissionScope, ProviderCooldownCause,
         ProviderCooldownPolicy, ProviderDispatchPause, ProviderQueueParking,
         ProviderRecoveryAdmissionPreview, ProviderRecoveryBinding, ProviderRecoveryBudgetKind,
         ProviderRecoveryBudgetState, ProviderRecoveryDispatch, ProviderRecoveryDispatchAdmission,
@@ -1356,11 +1356,7 @@ impl RuntimeHandle {
                 "request",
                 &format!("{path}:{}", route.route_ref.as_string()),
             )?;
-            let quota = provider
-                .provider
-                .quota_identity()
-                .as_ref()
-                .map(ProviderAdmissionScope::quota);
+            let quota = provider.provider.quota_identity().as_ref().map(quota_scope);
             let payment = ProviderAdmissionScope::candidate(&format!(
                 "{path}:{}:{:?}",
                 route.route_ref.as_string(),
@@ -1996,7 +1992,7 @@ impl RuntimeHandle {
                     })
                     .transpose()?
                     .flatten()
-                    .map(crate::types::ProviderCooldownCauseSummary::from)
+                    .map(super::provider_cooldown_wait::cooldown_cause_summary)
                     .unwrap_or_else(|| crate::types::ProviderCooldownCauseSummary {
                         detail_unavailable_reason: Some("cause_record_unavailable".into()),
                         ..Default::default()

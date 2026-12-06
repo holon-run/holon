@@ -30,7 +30,7 @@ E2E.
 |---|---|---|
 | 02:00 Beijing (18:00 UTC) | E2E Scheduler Nightly (`0 18 * * *`) | Scheduled E2E runs (~20-30 min). GitHub can delay scheduled runs by hours; the train tolerates that via the 36h freshness gate below. The nightly full-sweep CI (`40 2 * * *`, 10:40 Beijing) stays on UTC and is not a train gate. |
 | 02:40 Beijing (18:40 UTC) | `holon-release` timer | 24h promotion gate for yesterday's beta (below). Pass → standard prep PR → dual verification → stable tag → Release workflow → channel verification. |
-| 03:00 Beijing (19:00 UTC) | `holon-release` timer | Dispatch `beta-train.yml` (`workflow_dispatch`). Preflight refuses to run unless the latest scheduled E2E run is green and less than 36h old; then requires no open `priority:critical` (P0) issues, new commits on `main` in the last 24h, the tag free, main CI green on HEAD, and no queued/running Release workflow (milestone releases keep the stable slot). Dispatches the Release E2E attestation (`candidate_ref` = main HEAD, `release_tag` = the beta tag, `previous_ref` = latest stable). Discovery tolerates GitHub's run-index lag for ~16 minutes via `scripts/beta_train_attestation_discover.sh`, which cross-checks the REST list and `gh run list` but still binds every candidate to `created_at >= dispatch_at`; the attestation artifact remains the identity gate. |
+| 03:00 Beijing (19:00 UTC) | `holon-release` timer | Dispatch `beta-train.yml` (`workflow_dispatch`). Preflight refuses to run unless the latest scheduled E2E run is green and less than 36h old; then requires no open `priority:critical` (P0) issues, new commits on `main` in the last 24h, the tag free, main push CI green on HEAD, and no queued/running Release workflow (milestone releases keep the stable slot). Dispatches the Release E2E attestation (`candidate_ref` = main HEAD, `release_tag` = the beta tag, `previous_ref` = latest stable). Discovery tolerates GitHub's run-index lag for ~16 minutes via `scripts/beta_train_attestation_discover.sh`, which cross-checks the REST list and `gh run list` but still binds every candidate to `created_at >= dispatch_at`; the attestation artifact remains the identity gate. |
 | ~03:10–06:00 Beijing (19:10Z–22:00Z) | `beta-train.yml` | When the attestation is green and its artifact is bound to this candidate SHA + tag, tags `vX.Y.Z-beta.<date>` on main HEAD, then dispatches the Release workflow on that tag (a `GITHUB_TOKEN` tag push does not trigger the tag-push workflow). Release runs in **beta mode**: CLI binaries + GHCR `:beta` + `:<version>` image, GitHub prerelease, no latest/Homebrew/appcast/mobile apps. An interrupted train resumes: an existing tag without a prerelease is re-dispatched instead of skipped, and Release updates the existing prerelease in place. |
 | after publish | `scripts/beta-real-lib-smoke.sh` (runs on the real-library Linux host) | Snapshots the live daemon home's runtime database (consistent sqlite `VACUUM INTO` of `state/runtime.sqlite`; unlike `.backup`, concurrent daemon writes do not restart the copy, so a large live home still completes) into a zero-credential sandbox — no `config.json`, `credentials.json`, or model-discovery cache is copied, and the serve environment is scrubbed (`env -i`), so no agent in the sandbox can make a model call or take any external action while the real database shape is still what gets migrated — then boots the published beta against it and flips the release-body marker to `[smoke: passed]`. A pre-made offline copy can be passed with `--db`/`SMOKE_DB_PATH` to skip the snapshot step. |
 | after publish | `scripts/demo-trial.sh run --image ghcr.io/holon-run/holon:<version-tag>` | Requires the candidate beta version (explicit `--expect-version` or a version-bearing image tag), points the Railway demo service at the beta image, waits for **this** deployment (bound to the new deployment id, not the mutable source image) to succeed, verifies the running daemon reports that `product_version`, and a live agent round-trip. The 24h trial starts here. |
@@ -51,11 +51,14 @@ Two operator-set gates (2026-11-24) apply to every daily beta:
 1. **An open P0 blocks the train.** While any issue labeled `priority:critical`
    (the repository's P0 equivalent) is open, the preflight skips the day and the
    train waits until the issue is resolved.
-2. **A red main CI is work, not a skip.** When main CI fails on the HEAD commit,
-   the preflight skips the day and `holon-release` diagnoses the failure: a real
-   regression is fixed (dispatching a developer agent for release-blocking
-   fixes) before the next train is dispatched; only a proven infrastructure
-   flake unblocks the train without a code fix.
+2. **A red main push CI is work, not a skip.** When the push CI run on the HEAD
+   commit fails, the preflight skips the day and `holon-release` diagnoses the
+   failure: a real regression is fixed (dispatching a developer agent for
+   release-blocking fixes) before the next train is dispatched; only a proven
+   infrastructure flake unblocks the train without a code fix. Scheduled-only
+   coverage is not a release gate: the iOS daemon/simulator/UI tier runs on the
+   schedule, ships in no release artifact, and its failures are filed as issues
+   instead of blocking the train.
 
 **Docs-only HEAD inherits the last green main CI.** `ci.yml` triggers on a
 positive paths whitelist, so a docs-only commit on `main` produces no CI run at

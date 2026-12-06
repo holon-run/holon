@@ -159,26 +159,13 @@ const zh: Record<string, any> = {
     "manageServices": "管理模型服务 →",
     "nextRunSelection": "下轮使用：{{model}}",
     "scopeHint": "应用于当前智能体，执行期间的修改将在下一轮生效。",
-    "acpHarnessModel": "模型由 ACP harness 决定（{{profile}}）",
-    "acpHarnessModelNoProfile": "模型由 ACP harness 决定",
-    "acpSelect": "请求 ACP 模型",
-    "acpSettings": "ACP 模型",
-    "acpClear": "清除 ACP 模型请求",
-    "acpNoChoices": "当前 ACP 会话尚未通告可选模型。",
-    "acpEcho": "harness 回显：{{model}}",
-    "acpHistorical": "最近回显（历史）：{{model}}",
-    "acpSource": {
-      "agent": "显式请求：{{model}}",
-      "profile": "继承 profile：{{model}}",
-      "harness": "无请求，由 harness 选择",
-    },
-    "acpAttempt": {
-      "pending": "等待下一轮 prompt",
-      "accepted": "已接受（未独立确认）",
-      "confirmed": "已确认",
-      "failed": "选模失败或未确认",
-    },
-    "acpHarnessHint": "该智能体由外部 ACP harness 驱动。你可以请求会话模型，是否接受由 harness 决定。Holon 的模型、速度与思考设置不适用。"
+    "acpModelLabel": "模型：{{model}}",
+    "acpDefault": "默认",
+    "acpNoChoices": "当前会话暂未提供可选模型。",
+    "acpNextRunHint": "当前回复不受影响，下轮使用新选择。",
+    "acpSaveFailed": "未能保存模型选择，请重试。",
+    "acpSwitchFailed": "模型切换失败，该轮消息未发送给模型。",
+    "acpChooseAgain": "重新选择"
 },
   badge: {
     ready: "就绪",

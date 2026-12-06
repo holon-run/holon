@@ -767,10 +767,29 @@ impl SessionNotification {
         let Some(update_value) = params.get("update") else {
             return Ok(None);
         };
-        let update: SessionUpdate =
-            serde_json::from_value(update_value.clone()).map_err(|error| {
-                crate::error::AcpError::protocol(format!("invalid session/update payload: {error}"))
-            })?;
+        // ACP sends tool fields beside the discriminator. Normalize them at
+        // ingress without changing the existing nested callback variants or raw evidence.
+        let mut payload = update_value.clone();
+        if let Some(fields) = payload.as_object_mut() {
+            let wrapper = match fields.get("sessionUpdate").and_then(Value::as_str) {
+                Some("tool_call") => Some("toolCall"),
+                Some("tool_call_update") => Some("toolCallUpdate"),
+                _ => None,
+            };
+            if let Some(wrapper) = wrapper
+                .filter(|key| fields.contains_key("toolCallId") && !fields.contains_key(*key))
+            {
+                let tag = fields
+                    .remove("sessionUpdate")
+                    .expect("matched discriminator");
+                let tool = std::mem::take(fields);
+                fields.insert("sessionUpdate".into(), tag);
+                fields.insert(wrapper.into(), Value::Object(tool));
+            }
+        }
+        let update: SessionUpdate = serde_json::from_value(payload).map_err(|error| {
+            crate::error::AcpError::protocol(format!("invalid session/update payload: {error}"))
+        })?;
         Ok(Some(Self {
             session_id: session_id.to_string(),
             update,
@@ -929,6 +948,38 @@ mod tests {
             .unwrap();
         assert_eq!(notification.update, SessionUpdate::Unknown);
         assert_eq!(notification.raw["payload"], json!({"x": 1}));
+    }
+
+    #[test]
+    fn maps_flat_tool_updates_without_rewriting_raw_evidence() {
+        let start = json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute",
+            "status": "in_progress", "rawInput": {"secret": "input"}
+        });
+        let end = json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "t1",
+            "status": "completed", "rawOutput": {"secret": "output"}
+        });
+        let parse = |raw: &Value| {
+            let params = json!({"sessionId": "s1", "update": raw});
+            let notification = SessionNotification::from_params(Some(&params))
+                .unwrap()
+                .unwrap();
+            assert_eq!(&notification.raw, raw);
+            notification.update
+        };
+        assert!(
+            matches!(parse(&start), SessionUpdate::ToolCall { tool_call }
+            if tool_call.tool_call_id == "t1" && tool_call.kind.as_deref() == Some("execute")
+                && tool_call.status == Some(ToolCallStatus::InProgress)
+                && tool_call.raw_input == Some(json!({"secret": "input"})))
+        );
+        assert!(
+            matches!(parse(&end), SessionUpdate::ToolCallUpdate { tool_call_update }
+            if tool_call_update.tool_call_id == "t1"
+                && tool_call_update.status == Some(ToolCallStatus::Completed)
+                && tool_call_update.raw_output == Some(json!({"secret": "output"})))
+        );
     }
 
     #[test]

@@ -13,16 +13,17 @@ fn payment_cooldown_cause_survives_restart_without_exposing_identity() -> Result
         incident_id: None,
         details_available: true,
     };
-    assert!(db.record_provider_admission_failure_with_cause(
+    assert!(transaction(&db, |tx| record_failure(
+        tx,
         &lease,
         &scope,
         ProviderCooldownPolicy::PaymentRequired,
         now(),
         None,
         "provider/model",
-        Some(&cause),
-    )?);
-    let observed = reopen(&dir)?.provider_cooldown_cause(&scope)?.unwrap();
+        Some(&cause)
+    ))?);
+    let observed = cooldown_cause(&reopen(&dir)?, &scope)?.unwrap();
     assert_eq!(observed.failure_kind, "payment_required");
     assert_eq!(observed.http_status, Some(402));
     assert!(observed.details_available);
@@ -47,18 +48,28 @@ fn candidate_identity_is_hashed_and_payment_failure_is_isolated() -> Result<()> 
         (&account, ProviderCooldownPolicy::PaymentRequired),
         (&path, ProviderCooldownPolicy::PaymentRequired),
     ] {
-        assert!(db
-            .record_provider_admission_failure(&lease, scope, policy, now(), None, "test/model")
-            .is_err());
+        assert!(transaction(&db, |tx| record_failure(
+            tx,
+            &lease,
+            scope,
+            policy,
+            now(),
+            None,
+            "test/model",
+            None
+        ))
+        .is_err());
     }
-    assert!(db.record_provider_admission_failure(
+    assert!(transaction(&db, |tx| record_failure(
+        tx,
         &lease,
         &failed,
         ProviderCooldownPolicy::PaymentRequired,
         now(),
         None,
         "test/model",
-    )?);
+        None
+    ))?);
     for raw in [
         "provider/endpoint/other-credential/model-a",
         "provider/endpoint/credential-secret/model-b",
@@ -72,7 +83,8 @@ fn candidate_identity_is_hashed_and_payment_failure_is_isolated() -> Result<()> 
     let stored = serde_json::to_string(&failed)?;
     assert!(!stored.contains("credential-secret"));
     assert!(!stored.contains("endpoint"));
-    db.with_read(|connection| {
+    {
+        let connection = &db;
         let row: (String, String, String) = connection.query_row(
             "SELECT identity_key, last_failure_kind, cooldown_policy
              FROM provider_candidate_incidents",
@@ -82,8 +94,7 @@ fn candidate_identity_is_hashed_and_payment_failure_is_isolated() -> Result<()> 
         assert_eq!(row.0, failed.key());
         assert_eq!(row.1, "payment_required");
         assert_eq!(row.2, "payment_required");
-        Ok(())
-    })?;
+    }
     Ok(())
 }
 
@@ -101,17 +112,19 @@ fn payment_backoff_survives_restart_and_is_capped() -> Result<()> {
         db = reopen(&dir)?;
         let before_due = due - Duration::milliseconds(1);
         assert_eq!(
-            db.provider_admission_blocked(std::slice::from_ref(&scope), before_due)?
+            blocked_with_policy(&db, std::slice::from_ref(&scope), before_due, false)?
                 .unwrap()
                 .not_before,
             due
         );
         assert!(matches!(
-            db.reserve_provider_admission(
+            transaction(&db, |tx| reserve_admission(
+                tx,
                 std::slice::from_ref(&scope),
                 before_due,
                 Duration::minutes(2),
-            )?,
+                false
+            ))?,
             ProviderAdmissionReservation::Blocked(_)
         ));
         at = due;
@@ -128,47 +141,53 @@ fn payment_probe_is_single_flight_and_stale_results_cannot_settle_replacement() 
     assert!(old.is_probe());
     let other = reopen(&dir)?;
     assert!(matches!(
-        other.reserve_provider_admission(
+        transaction(&other, |tx| reserve_admission(
+            tx,
             std::slice::from_ref(&scope),
             due,
             Duration::minutes(2),
-        )?,
+            false
+        ))?,
         ProviderAdmissionReservation::Blocked(_)
     ));
     let at = due + Duration::minutes(2);
     let replacement = reserve(&other, std::slice::from_ref(&scope), at)?;
-    assert!(!db.validate_provider_admission(&old, at)?);
-    assert_eq!(db.record_provider_admission_success(&old, at)?, 0);
-    assert!(!db.record_provider_admission_failure(
+    assert!(!lease_is_valid(&db, &old, at)?);
+    assert_eq!(transaction(&db, |tx| record_success(tx, &old, at))?, 0);
+    assert!(!transaction(&db, |tx| record_failure(
+        tx,
         &old,
         &scope,
         ProviderCooldownPolicy::PaymentRequired,
         at,
         None,
         "a",
-    )?);
-    assert!(other.validate_provider_admission(&replacement, at)?);
-    assert!(other.record_provider_admission_failure(
+        None
+    ))?);
+    assert!(lease_is_valid(&other, &replacement, at)?);
+    assert!(transaction(&other, |tx| record_failure(
+        tx,
         &replacement,
         &scope,
         ProviderCooldownPolicy::PaymentRequired,
         at,
         None,
         "a",
-    )?);
-    let next = other
-        .provider_admission_blocked(std::slice::from_ref(&scope), at)?
+        None
+    ))?);
+    let next = blocked_with_policy(&other, std::slice::from_ref(&scope), at, false)?
         .unwrap()
         .not_before;
     assert!(next - at >= Duration::minutes(30));
-    let release = reserve(&db, std::slice::from_ref(&scope), next)?;
-    db.release_provider_admission(&release)?;
+    let probe = reserve(&db, std::slice::from_ref(&scope), next)?;
+    transaction(&db, |tx| release(tx, &probe))?;
     let success = reserve(&other, std::slice::from_ref(&scope), next)?;
-    assert_eq!(other.record_provider_admission_success(&success, next)?, 1);
-    assert_eq!(db.record_provider_admission_success(&release, next)?, 0);
-    assert!(db
-        .provider_admission_blocked(std::slice::from_ref(&scope), next)?
-        .is_none());
+    assert_eq!(
+        transaction(&other, |tx| record_success(tx, &success, next))?,
+        1
+    );
+    assert_eq!(transaction(&db, |tx| record_success(tx, &probe, next))?, 0);
+    assert!(blocked_with_policy(&db, std::slice::from_ref(&scope), next, false)?.is_none());
     Ok(())
 }
 
@@ -179,25 +198,29 @@ fn payment_server_deadline_and_success_are_scope_specific() -> Result<()> {
     let b = ProviderAdmissionScope::candidate("candidate-b")?;
     let server = now() + Duration::hours(12);
     let initial = reserve(&db, std::slice::from_ref(&a), now())?;
-    assert!(db.record_provider_admission_failure(
+    assert!(transaction(&db, |tx| record_failure(
+        tx,
         &initial,
         &a,
         ProviderCooldownPolicy::PaymentRequired,
         now(),
         Some(server),
         "a",
-    )?);
-    let due = db
-        .provider_admission_blocked(std::slice::from_ref(&a), now())?
+        None
+    ))?);
+    let due = blocked_with_policy(&db, std::slice::from_ref(&a), now(), false)?
         .unwrap()
         .not_before;
     assert!(due > server);
     let b_due = fail(&db, &b, now(), ProviderCooldownPolicy::PaymentRequired)?;
     let other = reopen(&dir)?;
     let healthy = reserve(&other, std::slice::from_ref(&b), b_due)?;
-    assert_eq!(other.record_provider_admission_success(&healthy, b_due)?, 1);
     assert_eq!(
-        db.provider_admission_blocked(std::slice::from_ref(&a), b_due)?
+        transaction(&other, |tx| record_success(tx, &healthy, b_due))?,
+        1
+    );
+    assert_eq!(
+        blocked_with_policy(&db, std::slice::from_ref(&a), b_due, false)?
             .unwrap()
             .not_before,
         due

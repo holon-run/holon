@@ -6,16 +6,20 @@ use holon::{
         McpConfigFile, McpEventGrantConfigFile, McpInstallationConfigFile, McpTransportConfigFile,
         PersistedConfigTransaction,
     },
+    mcp::schema,
     types::ids::validate_agent_id_format,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn handle(command: ConfigMcpCommands) -> Result<()> {
+pub(super) async fn handle(command: ConfigMcpCommands) -> Result<()> {
     if super::cli_invocation_context()?.is_some() {
         bail!("holon config mcp is a local operator-only command");
     }
     let path = super::config_file_path();
+    let home = path
+        .parent()
+        .ok_or_else(|| anyhow!("invalid config path"))?;
     let response = match command {
         ConfigMcpCommands::List => {
             let mcp = load_persisted_config_at(&path)?.mcp;
@@ -40,11 +44,66 @@ pub(super) fn handle(command: ConfigMcpCommands) -> Result<()> {
                 "grants": grants,
             })
         }
+        ConfigMcpCommands::Sync { installation_id } => {
+            let mcp = load_persisted_config_at(&path)?.mcp;
+            let chosen = match installation_id.as_deref() {
+                Some(id) => {
+                    let installation = get_installation(&mcp, id)?;
+                    if !installation.enabled {
+                        bail!("MCP installation '{id}' is disabled");
+                    }
+                    vec![(id, installation)]
+                }
+                None => mcp
+                    .installations
+                    .iter()
+                    .filter(|(_, installation)| installation.enabled)
+                    .map(|(id, installation)| (id.as_str(), installation))
+                    .collect(),
+            };
+            let mut rows = Vec::new();
+            for (id, installation) in chosen {
+                let synced = match schema::sync_installation(home, id, installation).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("warning: MCP schema sync for {id:?} failed: {error}");
+                        false
+                    }
+                };
+                rows.push(json!({ "installation_id": id, "synced": synced }));
+            }
+            json!({ "installations": rows })
+        }
         command => {
+            let addition = match &command {
+                ConfigMcpCommands::Add {
+                    installation_id, ..
+                } => Some(installation_id.clone()),
+                _ => None,
+            };
+            let removal = match &command {
+                ConfigMcpCommands::Remove { installation_id } => Some(installation_id.clone()),
+                _ => None,
+            };
             let transaction = PersistedConfigTransaction::begin(&path)?;
             let mut config = transaction.load()?;
             let response = edit(&mut config.mcp, command)?;
             transaction.save(&config)?;
+            if let Some(id) = removal {
+                schema::remove_installation_cache(home, &id)?;
+            }
+            drop(transaction);
+            if let Some((id, installation)) = addition
+                .as_deref()
+                .and_then(|id| config.mcp.installations.get(id).map(|config| (id, config)))
+                .filter(|(_, config)| config.enabled)
+            {
+                if let Err(error) = schema::sync_installation(home, id, installation).await {
+                    eprintln!(
+                        "warning: MCP installation saved; schema sync for {id:?} failed: {error}"
+                    );
+                }
+            }
             response
         }
     };
@@ -57,6 +116,7 @@ fn edit(mcp: &mut McpConfigFile, command: ConfigMcpCommands) -> Result<Value> {
             installation_id,
             stdio,
             http,
+            description,
             args,
             env,
             credential,
@@ -76,6 +136,7 @@ fn edit(mcp: &mut McpConfigFile, command: ConfigMcpCommands) -> Result<Value> {
                     .installations
                     .get(&installation_id)
                     .is_none_or(|old| old.enabled),
+                description,
                 transport,
                 credential_profile: credential
                     .as_deref()
@@ -150,7 +211,9 @@ fn edit(mcp: &mut McpConfigFile, command: ConfigMcpCommands) -> Result<Value> {
             mcp.revoke_grant(&agent_id, &installation_id, &tools, &events)?;
             Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "revoked": true }))
         }
-        ConfigMcpCommands::List | ConfigMcpCommands::Show { .. } => unreachable!(),
+        ConfigMcpCommands::List
+        | ConfigMcpCommands::Show { .. }
+        | ConfigMcpCommands::Sync { .. } => unreachable!(),
     }
 }
 
@@ -175,6 +238,7 @@ fn installation_summary(id: &str, installation: &McpInstallationConfigFile) -> V
     json!({
         "installation_id": id,
         "enabled": installation.enabled,
+        "description": installation.description,
         "transport": installation.transport.kind_str(),
         "credential_profile": installation.credential_profile,
         "env_keys": installation.env.keys().collect::<Vec<_>>(),

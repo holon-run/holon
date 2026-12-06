@@ -27,7 +27,8 @@ SHA512 = (
     "bc704c0539f15dcf6f9b0661a68a2a5c18d63ef5e87061b677200e0c2f44cb93ab"
     "8920fd3db609cd54b061559620734955112fdc64900ddaa7c48ad621dc06ae"
 )
-INSTALL = Path("/opt/holon-acp-nightly")
+# GitHub's Ubuntu runners make /opt writable, which fails the parent-chain check.
+INSTALL = Path("/usr/lib/holon-acp-nightly")
 SYSTEM_PATH = "/usr/bin:/bin"
 NO_PRIVS = ["/usr/bin/setpriv", "--no-new-privs", "--"]
 CRATE = ROOT / "crates/holon-runtime"

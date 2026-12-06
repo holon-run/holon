@@ -19,6 +19,7 @@ ARTICLES = {
     "ai-delivery-quality-and-verification",
     "why-agents-need-skill-isolation",
     "local-model-agent-benchmark",
+    "qwen4-local-agent-benchmark",
 }
 CJK = re.compile(r"[\u3400-\u9fff]")
 DRAFT = re.compile(
