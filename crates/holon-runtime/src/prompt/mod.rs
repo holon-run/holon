@@ -644,6 +644,7 @@ pub fn build_effective_prompt(
         skills,
         available_tools,
         ToolPromptContext::default(),
+        None,
         continuation,
     )
 }
@@ -680,11 +681,12 @@ pub fn build_effective_prompt_with_apply_patch_surface(
         ToolPromptContext {
             apply_patch_surface: Some(apply_patch_surface),
         },
+        None,
         continuation,
     )
 }
 
-fn build_effective_prompt_with_tool_prompt_context(
+pub(crate) fn build_effective_prompt_with_tool_prompt_context(
     storage: &AppStorage,
     session: &AgentState,
     execution: &ExecutionSnapshot,
@@ -698,6 +700,7 @@ fn build_effective_prompt_with_tool_prompt_context(
     skills: &SkillsRuntimeView,
     available_tools: &[ToolSpec],
     tool_prompt_context: ToolPromptContext,
+    mcp_usage: Option<String>,
     continuation: Option<&ContinuationResolution>,
 ) -> Result<EffectivePrompt> {
     let mut time_reserved_config = config.clone();
@@ -739,6 +742,7 @@ fn build_effective_prompt_with_tool_prompt_context(
         skills,
         available_tools,
         tool_prompt_context,
+        mcp_usage,
     )
 }
 
@@ -754,6 +758,7 @@ pub(crate) fn build_effective_prompt_from_context_snapshot(
     loaded_agent_memory: impl Into<PromptResource<LoadedAgentMemory>>,
     available_tools: &[ToolSpec],
     tool_prompt_context: ToolPromptContext,
+    mcp_usage: Option<String>,
 ) -> Result<EffectivePrompt> {
     let effective_estimated_tokens = snapshot.prepared_budget();
     let built_context =
@@ -782,6 +787,7 @@ pub(crate) fn build_effective_prompt_from_context_snapshot(
         snapshot.skills(),
         available_tools,
         tool_prompt_context,
+        mcp_usage,
     )?;
     prompt._resource_read_material =
         snapshot
@@ -808,10 +814,11 @@ fn assemble_effective_prompt(
     skills: &SkillsRuntimeView,
     available_tools: &[ToolSpec],
     tool_prompt_context: ToolPromptContext,
+    mcp_usage: Option<String>,
 ) -> Result<EffectivePrompt> {
     let loaded_agents_md = loaded_agents_md.into();
     let loaded_agent_memory = loaded_agent_memory.into();
-    let system_sections = build_system_sections(
+    let mut system_sections = build_system_sections(
         identity,
         current_message,
         workspace_root,
@@ -821,6 +828,11 @@ fn assemble_effective_prompt(
         available_tools,
         tool_prompt_context,
     );
+    if let Some(content) = mcp_usage {
+        system_sections.push(holon_context::system_prompt::mcp_usage_contract_section(
+            content,
+        ));
+    }
     let context_sections = built_context.sections;
     let rendered_system_prompt = render_sections(&system_sections);
     let rendered_context_attachment = render_sections(&context_sections);

@@ -179,6 +179,7 @@ async fn mock_mcp_endpoint(
                             "description": "Echo payload back",
                             "inputSchema": { "type": "object" }
                         },
+                        { "name": "nested/inspect", "inputSchema": { "type": "object" } },
                         {
                             "name": "secret_tool",
                             "description": "Ungranted privileged tool",
@@ -422,6 +423,86 @@ fn operator_mcp_crud_and_invalid_edits_are_atomic() -> Result<()> {
     assert_eq!(read(&["remove", "one"])?["removed_grants"], 1);
     assert_eq!(read(&["list"])?["installations"], json!([]));
     assert!(!run(&["show", "one"])?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_mcp_catalog_add_sync_and_remove() -> Result<()> {
+    let token = "test-only-private-header";
+    let state = MockMcpState {
+        expected_bearer: Arc::new(Mutex::new(Some(token.into()))),
+        ..Default::default()
+    };
+    let (base, server) = spawn_mock_mcp(state).await?;
+    let home = tempfile::tempdir()?;
+    let run = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
+        command
+            .env_clear()
+            .env("HOLON_HOME", home.path())
+            .env("HOME", home.path())
+            .args(["config", "mcp"])
+            .args(args);
+        async move {
+            let result = command.output().await?;
+            anyhow::ensure!(
+                result.status.success(),
+                "config mcp failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok::<Value, anyhow::Error>(serde_json::from_slice(&result.stdout)?)
+        }
+    };
+    let mut store = CredentialStoreFile::default();
+    store.profiles.insert(
+        "catalog-test".into(),
+        CredentialProfileFile::new(CredentialKind::BearerToken, token.into()),
+    );
+    save_credential_store_at(&credential_store_path(home.path()), &store)?;
+    let url = format!("{base}/mcp");
+    run(&[
+        "add",
+        "catalog",
+        "--http",
+        &url,
+        "--description",
+        "Catalog test",
+        "--credential",
+        "catalog-test",
+    ])
+    .await?;
+    let catalog = home.path().join("mcp/catalog");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(catalog.join("manifest.json"))?)?;
+    assert_eq!(manifest["events_state"], "complete");
+    assert_eq!(manifest["events"].as_array().unwrap().len(), 2);
+    let nested = manifest["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "nested/inspect")
+        .unwrap();
+    let file = nested["file"].as_str().unwrap();
+    assert!(file.starts_with("nested-inspect-") && file.ends_with(".json"));
+    let tool = std::fs::read_to_string(catalog.join("tools").join(file))?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&tool)?["name"],
+        "nested/inspect"
+    );
+    let index = std::fs::read_to_string(catalog.join("index.md"))?;
+    assert!(index.contains("Catalog test") && index.contains(file));
+    for contents in [manifest.to_string(), index, tool] {
+        for private in [token, &url, "catalog-test"] {
+            assert!(!contents.contains(private));
+        }
+    }
+
+    let stale = catalog.join("tools/stale.json");
+    std::fs::write(&stale, b"{}")?;
+    assert_eq!(run(&["sync"]).await?["installations"][0]["synced"], true);
+    assert!(!stale.exists());
+    run(&["remove", "catalog"]).await?;
+    assert!(!catalog.exists());
+    server.abort();
     Ok(())
 }
 
@@ -674,6 +755,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
         "mock-http".into(),
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::StreamableHttp {
                 url: format!("{mock_base}/mcp"),
             },
@@ -882,6 +964,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
             id.into(),
             McpInstallationConfigFile {
                 enabled: true,
+                description: None,
                 transport: McpTransportConfigFile::StreamableHttp { url },
                 credential_profile: None,
                 env: BTreeMap::new(),
@@ -1110,6 +1193,7 @@ async fn mcp_subscription_stream_push_and_remove_fencing() -> Result<()> {
         "feishu".into(),
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::StreamableHttp {
                 url: format!("{mock_base}/mcp"),
             },
@@ -1272,6 +1356,7 @@ for line in sys.stdin:
         "py-stdio".into(),
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::Stdio {
                 program: "python3".into(),
                 args: vec!["-u".into(), "-c".into(), stdio_script.into()],
@@ -1378,6 +1463,7 @@ for line in sys.stdin:
         "py-fields".into(),
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::Stdio {
                 program: "python3".into(),
                 args: vec!["-u".into(), "-c".into(), stdio_script.into()],
@@ -1451,6 +1537,7 @@ async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
         "github-work".into(),
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::StreamableHttp {
                 url: format!("{mcp_base}/mcp"),
             },
@@ -1542,6 +1629,7 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
         "github-work".into(),
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::StreamableHttp {
                 url: format!("{mcp_base}/mcp"),
             },
@@ -1713,7 +1801,7 @@ for line in sys.stdin:
             "id": req_id,
             "result": {
                 "protocolVersion": "2026-07-28",
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": {}, "extensions": { "io.modelcontextprotocol/events": {} } },
                 "serverInfo": { "name": "stateful-stdio-mcp", "version": "1.0.0" }
             }
         }
@@ -1725,7 +1813,7 @@ for line in sys.stdin:
             "id": req_id,
             "result": {
                 "protocolVersion": "2025-11-25",
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": {}, "extensions": { "io.modelcontextprotocol/events": {} } },
                 "serverInfo": { "name": "stateful-stdio-mcp", "version": "1.0.0" }
             }
         }
@@ -1744,6 +1832,12 @@ for line in sys.stdin:
                 ]
             }
         }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "events/list":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {
+            "events": [{"name": "stateful.changed", "inputSchema": {"type": "object"}, "delivery": ["poll"]}]
+        }}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     elif method == "tools/call":
@@ -1770,6 +1864,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let make_stdio = |idle_ttl_secs: Option<u64>, session_scope: Option<McpSessionScope>| {
         McpInstallationConfigFile {
             enabled: true,
+            description: None,
             transport: McpTransportConfigFile::Stdio {
                 program: "python3".into(),
                 args: vec!["-u".into(), "-c".into(), STATEFUL_STDIO_MCP_PY.into()],
@@ -1825,6 +1920,8 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
+    let home = config.home_dir.clone();
+    let pooled = mcp_cfg.installations["pooled-per-agent"].clone();
     config.stored_config.mcp = mcp_cfg;
 
     let (host, base, server) = spawn_server_with_config(config).await?;
@@ -1867,6 +1964,17 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let pa1 = host
         .mcp_call_tool("default", "pooled-per-agent", "bump", None)
         .await?;
+    let catalog = home.join("mcp/pooled-per-agent");
+    let read_manifest = || -> Result<Value> {
+        Ok(serde_json::from_slice(&std::fs::read(
+            catalog.join("manifest.json"),
+        )?)?)
+    };
+    assert_eq!(read_manifest()?["events_state"], "not_enumerated");
+    assert!(!catalog.join("events/stateful.changed.json").exists());
+    holon::mcp::schema::sync_installation(&home, "pooled-per-agent", &pooled).await?;
+    assert_eq!(read_manifest()?["events_state"], "complete");
+    assert!(catalog.join("events/stateful.changed.json").is_file());
     let pa2 = host
         .mcp_call_tool("default", "pooled-per-agent", "bump", None)
         .await?;
@@ -1925,6 +2033,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
 async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disable() -> Result<()> {
     let make_pooled = |exclusive_key: &str| McpInstallationConfigFile {
         enabled: true,
+        description: None,
         transport: McpTransportConfigFile::Stdio {
             program: "python3".into(),
             args: vec!["-u".into(), "-c".into(), STATEFUL_STDIO_MCP_PY.into()],

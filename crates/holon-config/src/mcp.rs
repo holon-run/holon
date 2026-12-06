@@ -272,6 +272,8 @@ impl McpSessionScope {
 pub struct McpInstallationConfigFile {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(flatten)]
     pub transport: McpTransportConfigFile,
     /// Optional Holon credential profile ID in `$HOLON_HOME/credentials.json`.
@@ -541,6 +543,7 @@ mod tests {
             "github-work".into(),
             McpInstallationConfigFile {
                 enabled: true,
+                description: None,
                 transport: McpTransportConfigFile::StreamableHttp {
                     url: "https://mcp.work.example/mcp".into(),
                 },
@@ -559,6 +562,7 @@ mod tests {
             "github-personal".into(),
             McpInstallationConfigFile {
                 enabled: true,
+                description: None,
                 transport: McpTransportConfigFile::Stdio {
                     program: "/usr/local/bin/github-mcp".into(),
                     args: vec!["--stdio".into()],

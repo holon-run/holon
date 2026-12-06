@@ -202,6 +202,9 @@ pub enum McpCommands {
         args: Vec<String>,
         #[arg(long = "args-json", value_name = "JSON")]
         args_json: Option<String>,
+        /// Read one JSON object from standard input
+        #[arg(long, conflicts_with_all = ["args", "args_json"])]
+        args_stdin: bool,
         #[arg(long)]
         agent: Option<String>,
     },
@@ -962,6 +965,9 @@ pub enum ConfigMcpCommands {
         stdio: Option<String>,
         #[arg(long)]
         http: Option<String>,
+        /// A short description for the MCP catalog.
+        #[arg(long)]
+        description: Option<String>,
         #[arg(long = "arg", requires = "stdio", allow_hyphen_values = true)]
         args: Vec<String>,
         #[arg(long, requires = "stdio", value_name = "KEY=TEMPLATE")]
@@ -976,6 +982,10 @@ pub enum ConfigMcpCommands {
         request_timeout_ms: Option<u64>,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         close_timeout_ms: Option<u64>,
+    },
+    /// Fetch local schemas by connecting directly outside the runtime session pool.
+    Sync {
+        installation_id: Option<String>,
     },
     /// List installations without credentials, arguments or environment values.
     List,
