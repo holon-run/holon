@@ -12,10 +12,12 @@ use super::mutation_owner::OwnerDiagnosticPhase;
 use super::waiting::WorkItemBlockerClearance;
 use super::{task_state_reducer, *};
 use crate::config::{ModelRef, ProviderId};
+use crate::host::ChildInvocationReason;
 use crate::model_discovery::{ModelDiscoveryCacheState, ModelDiscoveryCacheStatus};
 use crate::runtime_db::transitions::WorkCommandLane;
 use crate::runtime_error::{
-    sanitize_runtime_error_text, RuntimeError, RuntimeErrorContext, RuntimeErrorDomain,
+    describe_runtime_error, sanitize_runtime_error_text, RuntimeError, RuntimeErrorContext,
+    RuntimeErrorDomain,
 };
 use crate::tool::helpers::truncate_output_to_char_budget;
 use crate::tool::ToolError;
@@ -73,6 +75,186 @@ enum ChildInvocationRecoveryState {
 enum ChildInvocationRecoveryStage {
     Resolve,
     Commit,
+}
+
+enum ChildInvocationDiagnosticFailure {
+    Resolve,
+    Persist(ChildInvocationRecoveryStage),
+}
+
+fn log_supervised_invocation_failure(
+    failure: ChildInvocationDiagnosticFailure,
+    task_id: &str,
+    child_agent_id: &str,
+    reason: ChildInvocationReason,
+    error: &anyhow::Error,
+) {
+    let (operation, stage, message) = match failure {
+        ChildInvocationDiagnosticFailure::Resolve => (
+            "resolve",
+            "resolve",
+            "could not resolve supervised invocation",
+        ),
+        ChildInvocationDiagnosticFailure::Persist(stage) => (
+            "persist",
+            match stage {
+                ChildInvocationRecoveryStage::Resolve => "resolve",
+                ChildInvocationRecoveryStage::Commit => "commit",
+            },
+            "could not persist supervised invocation diagnostic; original monitor retains recovery responsibility",
+        ),
+    };
+    let descriptor = describe_runtime_error(error);
+    let context = &descriptor.safe_context;
+    // Generic SQLite errors (e.g. trigger aborts) are not otherwise classified
+    // by the descriptor. Use typed write metadata, never the engine's text.
+    let write = error.downcast_ref::<crate::runtime_db::PersistenceFailure>();
+    let extended = crate::runtime_db::persistence::sqlite_extended_code(error);
+    let sqlite_code = context
+        .get("sqlite_code")
+        .and_then(|code| code.parse::<i32>().ok())
+        .or_else(|| extended.map(|code| code & 0xff));
+    let sqlite_extended_code = context
+        .get("sqlite_extended_code")
+        .and_then(|code| code.parse::<i32>().ok())
+        .or(extended);
+    let operator_message = if descriptor.domain == RuntimeErrorDomain::Unknown {
+        // Even sanitized arbitrary text could contain task content.
+        if sqlite_extended_code.is_some() {
+            "SQLite operation failed".to_string()
+        } else {
+            "runtime operation failed".to_string()
+        }
+    } else {
+        sanitize_runtime_error_text(&descriptor.operator_message)
+    };
+    tracing::error!(
+        task_id,
+        child_agent_id,
+        reason = ?reason,
+        operation,
+        stage,
+        domain = ?descriptor.domain,
+        code = descriptor.code.as_str(),
+        retryable = descriptor.retryable,
+        operator_message = operator_message.as_str(),
+        db_operation = context.get("operation").map(String::as_str).or_else(|| write.and_then(|failure| failure.operation())),
+        phase = context.get("phase").map(String::as_str).or_else(|| write.map(|failure| failure.phase().as_str())),
+        table = context.get("table").map(String::as_str).or_else(|| write.and_then(|failure| failure.table())),
+        sqlite_code,
+        sqlite_extended_code,
+        "{message}"
+    );
+}
+
+fn supervised_invocation_resolution_failure(
+    task_id: &str,
+    child_agent_id: &str,
+    error: &anyhow::Error,
+    reported: &mut bool,
+) -> (ChildInvocationRecoveryState, ChildInvocationReason) {
+    let reason = ChildInvocationReason::ResolutionFailed;
+    if !*reported {
+        log_supervised_invocation_failure(
+            ChildInvocationDiagnosticFailure::Resolve,
+            task_id,
+            child_agent_id,
+            reason,
+            error,
+        );
+        *reported = true;
+    }
+    (ChildInvocationRecoveryState::RecoveryBlocked, reason)
+}
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod supervised_invocation_failure_tests {
+    use super::*;
+
+    #[test]
+    fn supervised_invocation_resolution_failure_logs_safe_storage_metadata_once() {
+        let sqlite = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+            Some("sensitive source text".into()),
+        );
+        let error =
+            anyhow::Error::new(sqlite).context(crate::runtime_db::RuntimeDbRetryableError::new(
+                "read_invocation",
+                std::path::Path::new("/private/path/runtime.db"),
+                "sensitive wrapper text",
+            ));
+        let mut reported = false;
+        let logs = capture(|| {
+            for _ in 0..2 {
+                assert_eq!(
+                    supervised_invocation_resolution_failure(
+                        "task-1",
+                        "child-1",
+                        &error,
+                        &mut reported
+                    ),
+                    (
+                        ChildInvocationRecoveryState::RecoveryBlocked,
+                        ChildInvocationReason::ResolutionFailed,
+                    ),
+                );
+            }
+        });
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        for field in [
+            "operation=\"resolve\"",
+            "reason=ResolutionFailed",
+            "domain=Storage",
+            "code=\"runtime_db_busy\"",
+            "retryable=true",
+            "operator_message=\"runtime database operation read_invocation is temporarily unavailable\"",
+            "db_operation=\"read_invocation\"",
+            "sqlite_code=5",
+            "sqlite_extended_code=517",
+        ] {
+            assert!(logs.contains(field), "missing {field}: {logs}");
+        }
+        assert!(!logs.contains("sensitive"));
+        assert!(!logs.contains("runtime.db"));
+    }
+
+    #[test]
+    fn supervised_invocation_unknown_error_does_not_log_untrusted_text() {
+        let error = anyhow::anyhow!("sensitive source text").context("sensitive outer text");
+        let logs = capture(|| {
+            log_supervised_invocation_failure(
+                ChildInvocationDiagnosticFailure::Persist(ChildInvocationRecoveryStage::Commit),
+                "task-1",
+                "child-1",
+                ChildInvocationReason::MonitorCommitFailed,
+                &error,
+            );
+        });
+        for field in [
+            "operation=\"persist\"",
+            "stage=\"commit\"",
+            "reason=MonitorCommitFailed",
+            "domain=Unknown",
+            "code=\"runtime_error\"",
+            "retryable=false",
+            "operator_message=\"runtime operation failed\"",
+        ] {
+            assert!(logs.contains(field), "missing {field}: {logs}");
+        }
+        assert!(!logs.contains("sensitive"));
+        assert!(!logs.contains("sqlite_code"));
+    }
+
+    fn capture(run: impl FnOnce()) -> String {
+        let output = Arc::new(crate::host::InvocationDiagnosticLog::default());
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        output.text()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -827,7 +1009,7 @@ impl RuntimeHandle {
         )?;
         let mut task_handles = self.inner.task_handles.lock().await;
         let runner_material = producer.runner_material()?;
-        let handle = tokio::spawn(async move {
+        let monitor = async move {
             let _runner_material = runner_material;
             #[cfg(test)]
             let clock_monitor_observation = producer.clone();
@@ -850,7 +1032,10 @@ impl RuntimeHandle {
                 clock_monitor_observation.record_clock_monitor_failure_for_test(&error);
                 tracing::warn!(task_id=%task_id,error=%error,"original child monitor stage remains retained");
             }
-        });
+        };
+        #[cfg(all(test, holon_lib_test_shard = "d"))]
+        let monitor = tracing::instrument::WithSubscriber::with_current_subscriber(monitor);
+        let handle = tokio::spawn(monitor);
         control_lease.attach(handle);
         task_handles.insert(
             queued_task.id.clone(),
@@ -2084,7 +2269,7 @@ impl RuntimeHandle {
         delivery_id: Option<&str>,
         worktree: bool,
     ) -> Result<Option<Result<crate::host::ChildTaskTerminalResult>>> {
-        use crate::host::{ChildInvocationReason, ChildInvocationResolution};
+        use crate::host::ChildInvocationResolution;
         let bridge = self
             .inner
             .host_bridge
@@ -2114,6 +2299,7 @@ impl RuntimeHandle {
             )]),
         };
         let mut last_diagnostic = None;
+        let mut resolution_failure_reported = false;
         let mut diagnostic_write_failed = false;
         let mut poll_interval = Duration::from_millis(100);
         let mut task_roles = Vec::new();
@@ -2145,18 +2331,22 @@ impl RuntimeHandle {
             {
                 Ok(ChildInvocationResolution::Ready(result)) => return Ok(Some(Ok(result))),
                 Ok(ChildInvocationResolution::Pending(reason)) => {
+                    resolution_failure_reported = false;
                     (ChildInvocationRecoveryState::Pending, reason)
                 }
                 Ok(ChildInvocationResolution::RecoveryBlocked(reason)) => {
+                    resolution_failure_reported = false;
                     (ChildInvocationRecoveryState::RecoveryBlocked, reason)
                 }
-                Err(_) => (
-                    ChildInvocationRecoveryState::RecoveryBlocked,
-                    ChildInvocationReason::StorageUnavailable,
+                Err(error) => supervised_invocation_resolution_failure(
+                    &task.id,
+                    child_agent_id,
+                    &error,
+                    &mut resolution_failure_reported,
                 ),
             };
             if last_diagnostic != Some((state, reason)) {
-                if self
+                match self
                     .persist_child_invocation_diagnostic(
                         &task.id,
                         state,
@@ -2166,18 +2356,24 @@ impl RuntimeHandle {
                         None,
                     )
                     .await
-                    .is_ok()
                 {
-                    last_diagnostic = Some((state, reason));
-                    diagnostic_write_failed = false;
-                } else if !diagnostic_write_failed {
-                    diagnostic_write_failed = true;
-                    tracing::error!(
-                        task_id = %task.id,
-                        child_agent_id,
-                        reason = ?reason,
-                        "could not persist supervised invocation diagnostic; original monitor retains recovery responsibility"
-                    );
+                    Ok(()) => {
+                        last_diagnostic = Some((state, reason));
+                        diagnostic_write_failed = false;
+                    }
+                    Err(error) if !diagnostic_write_failed => {
+                        diagnostic_write_failed = true;
+                        log_supervised_invocation_failure(
+                            ChildInvocationDiagnosticFailure::Persist(
+                                ChildInvocationRecoveryStage::Resolve,
+                            ),
+                            &task.id,
+                            child_agent_id,
+                            reason,
+                            &error,
+                        );
+                    }
+                    Err(_) => {}
                 }
             }
             poll_interval =
@@ -2582,17 +2778,17 @@ impl RuntimeHandle {
                     producer.clone(),
                     terminal_task,
                     result_message,
-                    Some(child_agent_id),
+                    Some(child_agent_id.clone()),
                     agent_deletion,
                     worktree,
                 )
                 .await;
             if outcome.is_err() {
-                let _ = self
+                if let Err(error) = self
                     .persist_child_invocation_diagnostic(
                         &task_record.id,
                         ChildInvocationRecoveryState::RecoveryBlocked,
-                        crate::host::ChildInvocationReason::MonitorCommitFailed,
+                        ChildInvocationReason::MonitorCommitFailed,
                         ChildInvocationRecoveryStage::Commit,
                         if outcome.as_ref().err().is_some_and(|error| {
                             error
@@ -2605,7 +2801,18 @@ impl RuntimeHandle {
                         },
                         Some(&producer),
                     )
-                    .await;
+                    .await
+                {
+                    log_supervised_invocation_failure(
+                        ChildInvocationDiagnosticFailure::Persist(
+                            ChildInvocationRecoveryStage::Commit,
+                        ),
+                        &task_record.id,
+                        &child_agent_id,
+                        ChildInvocationReason::MonitorCommitFailed,
+                        &error,
+                    );
+                }
             }
             outcome
         })
