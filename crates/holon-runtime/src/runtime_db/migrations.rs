@@ -32,6 +32,7 @@ pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
              DROP INDEX idx_transcript_entries_input_evidence_recent;
              DROP INDEX idx_transcript_entries_input_evidence_turn;",
         )?;
+        connection.execute("DROP TABLE input_evidence_ownership_audit", [])?;
         connection.execute("DROP TABLE input_evidence_prune_tombstones", [])?;
         for (_, table, _) in input_evidence_ownership_upgrade::TABLES {
             connection.execute_batch(&format!(
