@@ -3461,52 +3461,14 @@ code {
   white-space: nowrap;
 }
 
-.acp-driver-hint {
-  display: inline-flex;
+.acp-model-error {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  max-width: 260px;
-  padding-inline: 10px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 
-.acp-driver-hint .model-button-label {
-  flex: 1 1 auto;
-}
-
-.acp-driver-link {
-  flex: 0 0 auto;
-  font-size: 0.85em;
-  text-decoration: none;
-}
-
-.acp-driver-link:hover,
-.acp-driver-link:focus-visible {
-  text-decoration: underline;
-}
-
-.acp-model-disclosure {
-  position: relative;
-  white-space: nowrap;
-}
-
-.acp-model-disclosure > summary {
-  cursor: pointer;
-}
-
-.acp-model-controls {
-  position: absolute;
-  z-index: 20;
-  bottom: calc(100% + 8px);
-  inset-inline-start: 0;
-  display: grid;
-  gap: 8px;
-  width: min(250px, 60vw);
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  white-space: normal;
+.acp-model-options {
   overflow-wrap: anywhere;
 }
 
@@ -3592,6 +3554,7 @@ code {
      escapes the overflow-hidden shells so narrow main columns stop clipping
      the menu behind the sidebar. */
   position: fixed;
+  box-sizing: border-box;
   z-index: 60;
   max-height: 480px;
   overflow: auto;
