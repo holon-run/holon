@@ -794,34 +794,48 @@ final class HolonUITests: XCTestCase {
         XCTAssertFalse(app.switches["privacy.accept"].exists)
     }
 
-    func testLoginConsentPrecedesAnyConnection() throws {
-        let app = launch(language: "en", dark: false, large: false)
+    func testLoginConsentPrecedesAnyConnectionForHTTPSAndBareHost() {
+        // Each sweep attempt must start without approvals from an earlier attempt.
+        let app = launchClean(language: "en", dark: false, large: false)
         defer { app.terminate() }
         XCTAssertTrue(app.buttons["onboarding.scan"].waitForExistence(timeout: UIWaitScale.scaled(15)))
+
+        assertLoginConsentFlow(app, input: "host.test", host: "host.test")
+
+        // Return through the shipped UI rather than restarting the app.
+        app.buttons["onboarding.back"].tap()
+        assertLoginConsentFlow(app, input: "https://unreachable.example.test",
+                               host: "unreachable.example.test", replacingAddress: true)
+    }
+
+    private func assertLoginConsentFlow(_ app: XCUIApplication, input: String, host: String,
+                                        replacingAddress: Bool = false) {
         let address = app.textFields["onboarding.address"]
         XCTAssertTrue(address.waitForExistence(timeout: UIWaitScale.scaled(10)))
+        reveal(address, in: app)
         address.tap()
-        address.typeText("https://unreachable.example.test")
+        if replacingAddress { clearTextField(address) }
+        address.typeText(input)
         let next = app.buttons["onboarding.checkAddress"]
         reveal(next, in: app)
         next.tap()
         // The prompt precedes the probe: an unreachable host still names itself first.
         let consent = app.switches["privacy.accept"]
         XCTAssertTrue(consent.waitForExistence(timeout: UIWaitScale.scaled(10)),
-                      "下一步 must stop at the sharing prompt before probing the host")
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@",
-                                                             "unreachable.example.test")).firstMatch.exists,
-                      "The prompt must name the host receiving the data")
-        XCTAssertEqual(consent.value as? String, "0", "Consent must never be preselected")
+                      "\(input) must stop at the sharing prompt before probing the host")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", host)).firstMatch.exists,
+                      "The prompt must name the host receiving the data: \(host)")
+        XCTAssertEqual(consent.value as? String, "0", "Consent for \(host) must never be preselected")
         let cancel = app.buttons["privacy.cancelLogin"]
         XCTAssertTrue(cancel.waitForExistence(timeout: UIWaitScale.scaled(5)))
         cancel.tap()
         XCTAssertTrue(address.waitForExistence(timeout: UIWaitScale.scaled(10)), "Declining consent returns to the address screen")
+        XCTAssertEqual(address.value as? String, input, "Retry must use the same address")
         XCTAssertFalse(app.staticTexts["connection.status"].exists,
-                       "Declining consent must not create a profile or probe the host")
+                       "Declining consent must not create a profile or probe \(host)")
         reveal(next, in: app)
         next.tap()
-        XCTAssertTrue(consent.waitForExistence(timeout: UIWaitScale.scaled(10)), "Declined consent is not persisted")
+        XCTAssertTrue(consent.waitForExistence(timeout: UIWaitScale.scaled(10)), "Declined consent for \(host) is not persisted")
         agreeToSharingConsent(app)
         let proceed = app.buttons["privacy.continueLogin"]
         reveal(proceed, in: app)
@@ -885,29 +899,6 @@ final class HolonUITests: XCTestCase {
                            "Deleting must remove the profile row")
         }
         XCTAssertTrue(app.buttons["onboarding.scan"].waitForExistence(timeout: UIWaitScale.scaled(10)))
-        app.terminate()
-    }
-
-    func testBareHostAddressReachesConsentPrompt() throws {
-        // A bare host normalizes to https and is gated by the sharing prompt
-        // before any probe; cancelling must return to the address screen.
-        let app = launch(language: "en", dark: false, large: false)
-        XCTAssertTrue(app.buttons["onboarding.scan"].waitForExistence(timeout: UIWaitScale.scaled(15)))
-        let address = app.textFields["onboarding.address"]
-        reveal(address, in: app)
-        address.tap()
-        address.typeText("host.test")
-        let next = app.buttons["onboarding.checkAddress"]
-        reveal(next, in: app)
-        next.tap()
-        let consent = app.switches["privacy.accept"]
-        XCTAssertTrue(consent.waitForExistence(timeout: UIWaitScale.scaled(10)),
-                      "A bare host must advance to the sharing consent prompt")
-        let cancel = app.buttons["privacy.cancelLogin"]
-        XCTAssertTrue(cancel.waitForExistence(timeout: UIWaitScale.scaled(5)))
-        cancel.tap()
-        XCTAssertTrue(app.textFields["onboarding.address"].waitForExistence(timeout: UIWaitScale.scaled(10)),
-                      "Cancelling consent must return to the address entry screen")
         app.terminate()
     }
 
