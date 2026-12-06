@@ -43,10 +43,25 @@ fn native_task_births_are_complete_beyond_terminal_window_and_updates_keep_the_c
         .collect::<Vec<_>>();
     let load = query(Some(0), &[]);
     db.transaction(|tx| {
+        tx.execute_batch(
+            "DROP TABLE task_query_task_births; DROP TABLE task_query_birth_cursors;",
+        )?;
         let facts = actual_tasks(tx, &values, &load)?;
         assert_eq!(facts.delta.revision, facts.delta.base_revision + 1);
         assert_eq!(facts.delta.coverage.query.birth_cursor, Some(130));
         assert_eq!(facts.delta.coverage.query.born_task_seqs.len(), 130);
+        let scope = scope();
+        let sequences = tx
+            .prepare(
+                "SELECT task_birth_seq FROM tasks
+                 WHERE owner_agent_id=?1 AND identity_incarnation=?2
+                 ORDER BY task_birth_seq",
+            )?
+            .query_map(params![scope.agent_id, scope.identity_incarnation], |row| {
+                row.get::<_, u64>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(sequences, (1..=130).collect::<Vec<_>>());
         Ok(())
     })?;
     let captured = db.transaction(|tx| {
@@ -87,8 +102,8 @@ fn existing_task_update_and_failed_original_tx_do_not_allocate_another_birth() -
     updated.status = TaskStatus::Running;
     updated.updated_at += chrono::Duration::seconds(1);
     db.transaction(|tx| {
-        actual_tasks(tx,std::slice::from_ref(&updated),&query(Some(0),&[]))?;
-        assert_eq!(tx.query_row("SELECT high_water FROM task_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=1",[&scope().agent_id],|row|row.get::<_,u64>(0))?,1);
+        let facts = actual_tasks(tx, std::slice::from_ref(&updated), &query(Some(0), &[]))?;
+        assert_eq!(facts.delta.coverage.query.birth_cursor, Some(1));
         Ok(())
     })?;
     let error = db
@@ -131,11 +146,22 @@ fn sqlite_upgrade_task_ids_have_birth_zero_without_late_adoption() -> Result<()>
         let capture = domain.capture_query(&query(Some(0), &[]).query)?;
         assert_eq!(capture.task_birth_cursor()?, 0);
         assert_eq!(capture.born_task_ids_after(0)?.count(), 0);
-        let rows: Vec<(String, u64)> = tx
-            .prepare("SELECT task_id,birth_seq FROM task_query_task_births WHERE agent_id=?1 ORDER BY task_id")?
-            .query_map([&scope().agent_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        assert_eq!(rows, vec![("original-fixed".into(), 0), ("second-fixed".into(), 0)]);
+        for id in ["original-fixed", "second-fixed"] {
+            let key = TaskKey::new(TaskFamily::Task, id);
+            assert_eq!(
+                publication(tx, &scope(), &key)?.map(|record| record.availability),
+                Some(TaskAvailability::Present)
+            );
+            let birth: Option<u64> = tx.query_row(
+                "SELECT task_birth_seq FROM tasks WHERE task_id=?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(birth, None);
+        }
+        assert!(
+            publication(tx, &scope(), &TaskKey::new(TaskFamily::Task, "raw-late-id"))?.is_none()
+        );
         Ok(())
     })
 }
@@ -180,15 +206,23 @@ fn completed_reply_relation_is_complete_beyond_128_and_observes_empty_and_pruned
 }
 
 #[test]
-fn query_relation_scalar_budget_precedes_member_id_or_task_body_decode() -> Result<()> {
+fn reply_prune_ids_are_charged_as_task_metadata() -> Result<()> {
     let (_home, db) = fresh()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let big = "x".repeat(64 * 1024);
     db.transaction(|tx| {
-        tx.execute("INSERT INTO task_query_task_members(agent_id,identity_incarnation,task_id,content_digest,projection_digest,reply_message_id,created_at) VALUES(?1,1,?2,?3,?3,'budget-reply','bad-date')",params![scope().agent_id,big,"a".repeat(64)])?;
-        let mut load=query(None,&["budget-reply"]);load.byte_limit=4096;
-        let error=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&load,&ledger).unwrap_err();
-        assert!(!matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::ResourceExhausted(_))));
+        let scope = scope();
+        tx.execute(
+            "INSERT INTO task_prune_tombstones
+                (agent_id,identity_incarnation,family,record_id,prune_revision,reply_message_id)
+             VALUES(?1,1,'task',?2,1,'budget-reply')",
+            params![scope.agent_id, big],
+        )?;
+        let load = query(None, &["budget-reply"]);
+        let mut material = read_preparation::TaskReadMaterial::new(&scope, &load, Some(&ledger));
+        let observed = query_relations::observe_tx(tx, &scope, &load.query, &mut material)?;
+        assert!(observed.reply_task_ids["budget-reply"].contains(&big));
+        assert!(material.material_estimate().bytes >= big.len());
         Ok(())
     })?;
     assert_eq!(ledger.report()?.observed_bytes, 0);
@@ -381,8 +415,7 @@ fn next_actual_ack_without_query_role_demotes_terminal_bodies_to_history_and_bac
 }
 
 #[test]
-fn exact_initialized_query_inventory_never_rescans_fixed_members_or_revives_old_reply_versions(
-) -> Result<()> {
+fn canonical_reply_query_does_not_rescan_fixed_members_or_lose_pruned_replies() -> Result<()> {
     let mut original = task("fixed-query-once", TaskStatus::Running);
     original.kind = crate::types::TaskKind::AgentMessageWait;
     let (_home, db) = legacy(true, |tx| {
@@ -392,74 +425,110 @@ fn exact_initialized_query_inventory_never_rescans_fixed_members_or_revives_old_
     let mut current = original.clone();
     current.status = TaskStatus::Completed;
     current.updated_at += chrono::Duration::seconds(1);
-    current.detail = Some(serde_json::json!({"message_id":"actual-new-reply"}));
-    let load = query(None, &["actual-new-reply", "original-observed-empty"]);
+    let parent = "task-original-parent";
+    current.detail = Some(serde_json::json!({
+        "message_id":"actual-new-reply",
+        "parent_turn_id":parent
+    }));
+    let mut load = query(None, &["actual-new-reply", "original-observed-empty"]);
+    load.query.parent_turn_ids.insert(parent.into());
     db.transaction(|tx| {
-        assert!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM task_query_task_inventory WHERE agent_id=?1)",[&scope().agent_id],|row|row.get::<_,bool>(0))?);
-        // Real ACK precedes first fixed initialization, and must remain stronger.
+        // A real ACK supersedes the older fixed observation.
         actual_tasks(tx,std::slice::from_ref(&current),&load)?;
-        let row:(Option<String>,u64)=tx.query_row("SELECT m.reply_message_id,b.birth_seq FROM task_query_task_members m JOIN task_query_task_births b USING(agent_id,identity_incarnation,task_id) WHERE m.agent_id=?1 AND m.task_id=?2",params![scope().agent_id,current.id],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        assert_eq!(row,(Some("actual-new-reply".into()),0));
-        tx.execute_batch("ALTER TABLE task_query_fixed_tasks RENAME TO query_fixed_member_scan_forbidden;
-            CREATE VIEW task_query_fixed_tasks AS SELECT inventory_id,task_id,content_digest,projection_digest,
-            reply_message_id,json_extract('fixed bulk rescan forbidden','$') AS created_at
-            FROM query_fixed_member_scan_forbidden;")?;
-        // Manifest COUNT remains available. Only a forbidden repeated full row
-        // INSERT SELECT would evaluate the poisoned created_at projection.
+        let row:(String,Option<u64>)=tx.query_row("SELECT json_extract(payload_json,'$.detail.message_id'),task_birth_seq FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND task_id=?3",params![scope().agent_id,scope().identity_incarnation,current.id],|row|Ok((row.get(0)?,row.get(1)?)))?;
+        assert_eq!(row,("actual-new-reply".into(),None));
+        let legacy_tables = tx
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'task_query_*'
+                      ORDER BY name='task_query_fixed_manifests', name")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(legacy_tables.iter().any(|name| name == "task_query_task_members"));
+        tx.execute_batch("DROP TABLE task_output_fixed_input_prunes")?;
+        for table in legacy_tables {
+            tx.execute_batch(&format!("DROP TABLE \"{}\"", table.replace('"', "\"\"")))?;
+        }
         for _ in 0..2 {
             let capture=prepare_task_domain_snapshot_tx(tx,&scope(),&load)?.require_current()?.resident.capture_query(&load.query)?;
             assert_eq!(capture.reply_task_ids("actual-new-reply")?.len(),1);
             assert!(capture.reply_task_ids("original-observed-empty")?.is_empty());
+            assert!(capture.parent_turn_task_headers(parent)?.contains_key(&current.id));
         }
         let keys=BTreeSet::from([TaskKey::new(TaskFamily::Task,&current.id)]);
         let proof=prepare_task_write_tx(tx,&scope(),&keys)?;
         tx.execute("DELETE FROM tasks WHERE task_id=?1",[&current.id])?;
         let state=ContextDurableRead::new(tx,&scope().agent_id).scope_facts()?.state.unwrap();
         register_task_writes_tx(tx,&proof,&keys,&state,&load)?;
-        let capture=prepare_task_domain_snapshot_tx(tx,&scope(),&load)?.require_current()?.resident.capture_query(&load.query)?;
-        assert!(matches!(capture.reply_task_ids("actual-new-reply").unwrap_err().downcast_ref::<TaskReadError>(),Some(TaskReadError::UnavailableQuery(_))));
-        let retained:Option<String>=tx.query_row("SELECT reply_message_id FROM task_query_task_members WHERE agent_id=?1 AND task_id=?2",params![scope().agent_id,current.id],|row|row.get(0))?;
-        assert_eq!(retained.as_deref(),Some("actual-new-reply"));
+        let retained: (Option<String>, Option<String>) = tx.query_row(
+            "SELECT reply_message_id,parent_turn_id FROM task_prune_tombstones
+             WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",
+            params![scope().agent_id,scope().identity_incarnation,current.id],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        )?;
+        assert_eq!(retained.0.as_deref(),Some("actual-new-reply"));
+        assert_eq!(retained.1.as_deref(),Some(parent));
+        Ok(())
+    })?;
+    db.transaction(|tx| {
+        let scope = scope();
+        let domain = prepare_task_domain_snapshot_tx(tx, &scope, &load)?
+            .require_current()?
+            .resident;
+        let key = TaskKey::new(TaskFamily::Task, &current.id);
+        assert_eq!(
+            domain.coverage().observations.get(&key),
+            Some(&TaskAvailability::Pruned)
+        );
+        assert!(domain.coverage().query.parent_turn_tasks[parent].is_empty());
+        assert!(domain.coverage().query.pruned_parent_turn_tasks[parent].contains(&current.id));
+        let capture = domain.capture_query(&load.query)?;
+        for error in [
+            capture.reply_task_ids("actual-new-reply").unwrap_err(),
+            capture.parent_turn_task_headers(parent).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error.downcast_ref::<TaskReadError>(),
+                Some(TaskReadError::UnavailableQuery(actual)) if *actual == key
+            ));
+        }
+        assert!(capture
+            .reply_task_ids("original-observed-empty")?
+            .is_empty());
+
+        let mut successor = identity();
+        successor.incarnation = 2;
+        crate::runtime_db::evidence::upsert_agent_identity_tx(tx, &successor)?;
+        let next = InputEvidenceScope {
+            identity_incarnation: 2,
+            ..scope
+        };
+        let domain = prepare_task_domain_snapshot_tx(tx, &next, &load)?
+            .require_current()?
+            .resident;
+        let capture = domain.capture_query(&load.query)?;
+        assert!(capture.reply_task_ids("actual-new-reply")?.is_empty());
+        assert!(capture.parent_turn_task_headers(parent)?.is_empty());
         Ok(())
     })
 }
 
 #[test]
-fn readonly_task_load_does_not_initialize_missing_source_inventory() -> Result<()> {
+fn readonly_task_load_does_not_need_or_recreate_retired_source_inventory() -> Result<()> {
     let (_home, db) = fresh()?;
     db.transaction(|tx| {
-        tx.execute("DELETE FROM task_message_source_inventory WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope().agent_id, scope().identity_incarnation])?;
+        prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
+        tx.execute_batch("DROP TABLE task_message_source_inventory")?;
         Ok(())
     })?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     db.with_read(|connection| {
         let tx = connection.transaction()?;
-        assert!(!query_sources::source_inventory_complete_tx(&tx, &scope())?);
-        let error = load_task_domain_snapshot_with_budget_tx(&tx, &scope(), &request(), &ledger)
-            .unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<TaskSnapshotError>(),
-            Some(TaskSnapshotError::CoverageNeedsPreparation)
-        ));
-        let markers: usize = tx.query_row(
-            "SELECT COUNT(*) FROM task_message_source_inventory",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(markers, 0);
-        tx.commit()?;
-        Ok(())
-    })?;
-    db.transaction(|tx| {
-        prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
-        Ok(())
-    })?;
-    db.with_read(|connection| {
-        let tx = connection.transaction()?;
-        assert!(query_sources::source_inventory_complete_tx(&tx, &scope())?);
         load_task_domain_snapshot_with_budget_tx(&tx, &scope(), &request(), &ledger)?
             .require_current()?;
+        assert!(!tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='task_message_source_inventory')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
         tx.commit()?;
         Ok(())
     })?;

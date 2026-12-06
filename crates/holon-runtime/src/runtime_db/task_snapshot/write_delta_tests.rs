@@ -204,9 +204,15 @@ fn incremental_changed_result_reuses_prepared_target_body() -> Result<()> {
             let result = TaskResultSettlementRecord::pending(&value, &source, at())?.unwrap();
             let owner = scope();
             let task_key = TaskKey::new(TaskFamily::Task, &value.id);
+            let revision = tx.query_row(
+                "SELECT task_publication_revision FROM tasks
+                 WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND task_id=?3",
+                params![owner.agent_id, owner.identity_incarnation, task_key.id],
+                |row| row.get::<_, u64>(0),
+            )?;
             let mut stale = stored_on(tx, &owner.agent_id, &task_key)?
                 .unwrap()
-                .qualified(&owner, alias(tx, &owner, &task_key)?.unwrap().revision)?
+                .qualified(&owner, revision)?
                 .locator
                 .clone();
             stale.revision += 1;

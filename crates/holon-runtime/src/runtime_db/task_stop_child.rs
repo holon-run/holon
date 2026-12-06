@@ -118,6 +118,11 @@ fn validate_current_parent_generation_tx(
         record_limit: usize::try_from(ledger.limits().record_limit)?,
         byte_limit,
     };
+    ensure!(
+        crate::runtime_db::task_snapshot::publication(tx, scope, &original.intent.task.key)?
+            .is_some_and(super::is_present_task),
+        "TaskStop current parent Task is not qualified in the original generation"
+    );
     let actual = crate::runtime_db::task_snapshot::prepare_task_sql_readback_tx(
         tx,
         scope,
@@ -126,13 +131,6 @@ fn validate_current_parent_generation_tx(
         ledger,
     )?;
     original.intent.validate_original(&actual.task)?;
-    let qualified:bool=tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3 AND availability='present' AND content_digest=?4 AND projection_digest=?5)",
-        params![scope.agent_id,scope.identity_incarnation,original.intent.task.key.id,actual.content_digest,actual.projection_digest],|row|row.get(0))?;
-    ensure!(
-        qualified,
-        "TaskStop current parent Task is not qualified in the original generation"
-    );
     Ok(actual.budget)
 }
 

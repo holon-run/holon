@@ -816,7 +816,13 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
         assert!(!descriptor.retryable);
         assert!(descriptor.recovery_hint.is_some());
     }
-    for case in ["missing", "null", "malformed", "different_birth"] {
+    for case in [
+        "missing",
+        "null",
+        "malformed",
+        "overprecision",
+        "different_birth",
+    ] {
         let mut bad = accepted.clone();
         bad.id = crate::ids::runtime_id("unassociated_running");
         bad.message_seq = None;
@@ -831,10 +837,19 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
             "malformed" => {
                 metadata.insert("task_created_at".into(), serde_json::json!("not-a-time"));
             }
+            "overprecision" => {
+                let expected = original
+                    .created_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                metadata.insert(
+                    "task_created_at".into(),
+                    serde_json::json!(format!("{}1Z", expected.strip_suffix('Z').unwrap())),
+                );
+            }
             "different_birth" => {
                 metadata.insert(
                     "task_created_at".into(),
-                    serde_json::json!(original.created_at + chrono::Duration::seconds(1)),
+                    serde_json::json!(original.created_at + chrono::Duration::nanoseconds(1)),
                 );
             }
             _ => unreachable!(),
@@ -853,6 +868,23 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
         assert_eq!(descriptor.code, "task_status_generation_mismatch", "{case}");
         assert!(!descriptor.retryable, "{case}");
         assert!(descriptor.recovery_hint.is_some(), "{case}");
+
+        // White-box legacy compatibility: today's producers always emit a
+        // header, so exercise the fallback with a test-only private seal.
+        let seal = OriginalRunningSeal(original.created_at);
+        let with_seal = qualify(&inputs, &tasks, &actual, &parsed, Some(&seal));
+        if case == "missing" {
+            assert_eq!(with_seal?.unwrap().created_at(), original.created_at);
+        } else {
+            let error = with_seal
+                .err()
+                .context("a seal overrode a present header")?;
+            assert_eq!(
+                crate::runtime_error::describe_runtime_error(&error).code,
+                GENERATION_MISMATCH,
+                "{case}"
+            );
+        }
     }
     let mut changed = original.clone();
     changed.created_at += chrono::Duration::seconds(1);
@@ -892,7 +924,7 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
 }
 
 #[tokio::test]
-async fn v81_no_header_pending_running_restarts_with_original_fixed_generation_and_real_child_ack(
+async fn v81_running_without_header_is_dropped_after_shadow_drop_and_recovery_advances(
 ) -> Result<()> {
     v81_running_restart().await
 }
@@ -903,6 +935,9 @@ fn v81_running_restart() -> std::pin::Pin<Box<dyn std::future::Future<Output = R
             agent_message_delivery, evidence,
             migrations::{apply_migration, ensure_migration_table, MIGRATIONS},
             repositories,
+            task_snapshot::retired_tables_test_support::{
+                drop_retired_task_tables, ensure_retired_task_tables_absent,
+            },
         };
         use crate::types::{
             AdmissionContext, AgentIdentityRecord, AgentKind, AgentLifecycleDisposition,
@@ -1139,9 +1174,21 @@ fn v81_running_restart() -> std::pin::Pin<Box<dyn std::future::Future<Output = R
             drop(connection);
             (born, child_id, task, running, delivery_id)
         };
-        // Opening the real new Host performs the one original upgrade cohort,
-        // then actual bootstrap registers a new original monitor and Running.
+        // Upgrade the released database before removing the retired schema.
+        // Reopening, startup recovery and both monitors must run without it.
         let clock_db_path = config.runtime_db_path();
+        drop(crate::runtime_db::RuntimeDb::open_and_migrate(
+            &clock_db_path,
+            config.runtime_db_lock_path(),
+        )?);
+        {
+            let mut connection = rusqlite::Connection::open(&clock_db_path)?;
+            // These deliberately absent tables reference one another.
+            connection.pragma_update(None, "foreign_keys", false)?;
+            let tx = connection.transaction()?;
+            drop_retired_task_tables(&tx)?;
+            tx.commit()?;
+        }
         assert!(config
             .agent_root_dir()
             .join(child_id)
@@ -1227,26 +1274,21 @@ fn v81_running_restart() -> std::pin::Pin<Box<dyn std::future::Future<Output = R
             let owner = parent.begin_mutation().await?;
             let selected = owner.capture_tasks(&TaskCaptureRequest::current())?;
             let inputs = owner.capture_input_evidence()?;
-            assert_eq!(selected.coverage.running.sources[&old.id].created_at, born);
             let parsed = crate::runtime::tasks::task_from_message(old, "default")?;
-            assert_eq!(
-                qualify(&inputs, &selected, old, &parsed, None)?
-                    .unwrap()
-                    .created_at(),
-                born
-            );
+            let error = qualify(&inputs, &selected, old, &parsed, None)
+                .err()
+                .context("legacy Running acquired a birth without a header or seal")?;
+            let descriptor = crate::runtime_error::describe_runtime_error(&error);
+            assert_eq!(descriptor.code, GENERATION_MISMATCH);
+            assert!(!descriptor.retryable);
         }
         let new_id = new.id.clone();
         gate.add_permits(1);
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if parent
-                    .runtime_db()
-                    .queue_entries()
-                    .latest(&running.id)?
-                    .unwrap()
-                    .status
-                    == QueueEntryStatus::Processed
+                let queue = parent.runtime_db().queue_entries();
+                if queue.latest(&running.id)?.unwrap().status == QueueEntryStatus::Dropped
+                    && queue.latest(&new_id)?.unwrap().status == QueueEntryStatus::Processed
                 {
                     return Ok::<(), anyhow::Error>(());
                 }
@@ -1254,8 +1296,29 @@ fn v81_running_restart() -> std::pin::Pin<Box<dyn std::future::Future<Output = R
             }
         })
         .await
-        .context("legacy old Running did not complete real Start/commonFinish")??;
+        .context("legacy Running was not dropped or the recovered Running did not advance")??;
+        let events = parent.storage().read_recent_events(usize::MAX)?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.kind == "scheduler_authority_input_rejected"
+                        && event.data["message_id"] == running.id
+                        && event.data["reason"] == GENERATION_MISMATCH
+                        && event.data["queue_disposition"] == "dropped"
+                })
+                .count(),
+            1,
+        );
+        let assignments: i64 = parent.runtime_db().connection()?.query_row(
+            "SELECT COUNT(*) FROM conversation_input_assignments
+             WHERE agent_id='default' AND message_id=?1",
+            [&running.id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(assignments, 0, "rejected legacy Running must not Start");
         let selected = parent.capture_current_task_record(&task.id)?;
+        assert_eq!(selected.record().unwrap().status, TaskStatus::Running);
         assert_eq!(selected.record().unwrap().created_at, born);
         assert_eq!(selected.record().unwrap().recovery, task.recovery);
         assert_eq!(
@@ -1263,32 +1326,15 @@ fn v81_running_restart() -> std::pin::Pin<Box<dyn std::future::Future<Output = R
             Some(1)
         );
         drop(selected);
-        assert_eq!(
-            parent
-                .runtime_db()
-                .queue_entries()
-                .latest(&new_id)?
-                .unwrap()
-                .status,
-            QueueEntryStatus::Queued
-        );
         child_gate.add_permits(1024);
         let terminal = wait_terminal(&parent, &task.id).await?;
         assert_eq!(terminal.created_at, born);
         assert_eq!(terminal.status, TaskStatus::Completed);
         assert_named_delivery_terminal(&parent, &terminal, child_id, &delivery_id)?;
-        assert_eq!(
-            parent
-                .runtime_db()
-                .queue_entries()
-                .latest(&new_id)?
-                .unwrap()
-                .status,
-            QueueEntryStatus::Queued
-        );
         let count:usize=parent.runtime_db().connection()?.query_row("SELECT COUNT(*) FROM input_mutation_receipts WHERE family='task' AND json_extract(outcome_json,'$.result.kind')='child_task_terminal' AND json_extract(outcome_json,'$.result.ack.original.admitted.key.id')=?1",[&task.id],|row|row.get(0))?;
         assert_eq!(count, 1);
         parent.runtime_db().transaction(|tx| {
+            ensure_retired_task_tables_absent(tx)?;
             let raw:String=tx.query_row("SELECT prepared_json FROM input_mutation_receipts WHERE family='task' AND json_extract(outcome_json,'$.result.kind')='child_task_terminal' AND json_extract(outcome_json,'$.result.ack.original.admitted.key.id')=?1",[&task.id],|row|row.get(0))?;
             assert!(crate::runtime_db::input_mutation_receipts::lookup_input_mutation_receipt_tx(tx,&serde_json::from_str(&raw)?)?.is_some());Ok(())
         })?;

@@ -18,9 +18,9 @@ use crate::{
         migrations::{apply_migration, MIGRATIONS},
     },
     types::{
-        AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
-        TaskStatus, TranscriptEntry, TranscriptEntryKind, TurnRecord, TurnTerminalKind,
-        TurnTerminalSummary,
+        AuthorityClass, BriefKind, BriefRecord, MessageBody, MessageEnvelope, MessageKind,
+        MessageOrigin, Priority, TaskStatus, TranscriptEntry, TranscriptEntryKind, TurnRecord,
+        TurnTerminalKind, TurnTerminalSummary,
     },
 };
 const TASK: &str = "focused-output";
@@ -116,11 +116,36 @@ fn historical(tx: &Transaction<'_>) -> Result<()> {
     historical_with_noise(tx, 514)
 }
 
+fn legacy_historical_output() -> Result<(tempfile::TempDir, crate::runtime_db::RuntimeDb)> {
+    let (home, db) = legacy(true, historical)?;
+    // The historical Message address must already be an accepted Task head;
+    // only its owning closure is recalled without Input qualification.
+    db.transaction(acknowledge_historical_window)?;
+    Ok((home, db))
+}
+
 fn acknowledge_historical_source(tx: &Transaction<'_>) -> Result<()> {
     let source = evidence::committed_message_tx(tx, &scope().agent_id, SOURCE)?;
     evidence::upsert_message_tx(tx, &source)?;
     let source = evidence::committed_message_tx(tx, &scope().agent_id, SOURCE)?;
     register_committed_input_evidence_tx(tx, &scope(), &[CanonicalInputEvidence::Message(source)])?;
+    Ok(())
+}
+
+fn acknowledge_historical_window(tx: &Transaction<'_>) -> Result<()> {
+    acknowledge_historical_source(tx)?;
+    // The historical selector counts generation-owned Message headers.
+    let newer = (0..=crate::runtime::resident_task::TASK_OUTPUT_RECENT_MESSAGES)
+        .map(|index| {
+            let id = format!("focused-noise-{index:03}");
+            let message = evidence::committed_message_tx(tx, &scope().agent_id, &id)?;
+            evidence::upsert_message_tx(tx, &message)?;
+            Ok(CanonicalInputEvidence::Message(
+                evidence::committed_message_tx(tx, &scope().agent_id, &id)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    register_committed_input_evidence_tx(tx, &scope(), &newer)?;
     Ok(())
 }
 
@@ -346,6 +371,7 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
                     .context("commit historical WorkExecution proof fixture before v130")
             },
         )?;
+        db.transaction(acknowledge_historical_window)?;
         let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         db.transaction(|tx| {
             let canonical_revision: Option<u64> = tx.query_row(
@@ -360,6 +386,16 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
                 _ => None,
             };
             assert_eq!(canonical_revision, expected_revision, "{proof_kind}");
+            if proof_kind == "fixed" {
+                let error = recall(tx, &ledger)
+                    .err()
+                    .context("unbound WorkExecution without a canonical Work owner was accepted")?;
+                assert!(matches!(
+                    error.downcast_ref::<InputEvidenceSnapshotError>(),
+                    Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == WORK
+                ));
+                return Ok(());
+            }
             let (tasks, recalled) = recall(tx, &ledger)
                 .with_context(|| format!("recall migrated {proof_kind} WorkExecution"))?;
             let domain =
@@ -386,22 +422,12 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
             drop(selected);
             drop(domain);
 
-            // Same-length edits break a sealed Task digest but are observed for
-            // canonically owned WorkExecution under #4707.
+            // Same-length edits are observed for canonically owned
+            // WorkExecution under #4707.
             tx.execute(
                 "UPDATE execution_protocol_work_items SET payload_json=?1 WHERE agent_id='task-agent' AND work_item_id=?2",
                 params![BODY.replace("\"repair\"", "\"edited\""), WORK],
             )?;
-            if proof_kind == "fixed" {
-                let error = recall(tx, &ledger)
-                    .err()
-                    .context("changed frozen WorkExecution bytes were accepted")?;
-                assert!(matches!(
-                    error.downcast_ref::<InputEvidenceSnapshotError>(),
-                    Some(InputEvidenceSnapshotError::NeedsPreparation(id)) if id == WORK
-                ));
-                return Ok(());
-            }
             let (tasks, recalled) = recall(tx, &ledger)?;
             let domain =
                 ResidentInputEvidence::with_task_output_recall(None, recalled, ledger.clone())?;
@@ -437,16 +463,16 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
 #[test]
 fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_repeats_without_body_sql(
 ) -> Result<()> {
-    let (_home, db) = legacy(true, historical)?;
+    let (_home, db) = legacy_historical_output()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let (tasks, domain) = db.transaction(|tx| {
-        // A later generic write does not extend the fixed Turn's reverse edges.
+        // The exact canonical Turn edge includes later owning Transcripts.
         let late = TranscriptEntry::new(
             "task-agent",
             TranscriptEntryKind::AssistantRound,
             Some(0),
             None,
-            serde_json::json!({"turn_id":TURN,"text":"not part of the fixed Output"}),
+            serde_json::json!({"turn_id":TURN,"text":"another owning transcript"}),
         );
         let (late, inserted) = evidence::append_transcript_entry_tx(tx, &late)?;
         assert!(inserted);
@@ -476,10 +502,9 @@ fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_
         );
         let owned: u64 = tx.query_row(
             "SELECT
-                (SELECT COUNT(*) FROM messages WHERE evidence_id=?1 AND identity_incarnation IS NOT NULL)
-              + (SELECT COUNT(*) FROM turn_records WHERE turn_id=?2 AND identity_incarnation IS NOT NULL)
-              + (SELECT COUNT(*) FROM transcript_entries WHERE evidence_id=?3 AND identity_incarnation IS NOT NULL)",
-            params![SOURCE, TURN, TRANSCRIPT],
+                (SELECT COUNT(*) FROM turn_records WHERE turn_id=?1 AND identity_incarnation IS NOT NULL)
+              + (SELECT COUNT(*) FROM transcript_entries WHERE evidence_id=?2 AND identity_incarnation IS NOT NULL)",
+            params![TURN, TRANSCRIPT],
             |row| row.get(0),
         )?;
         assert_eq!(owned, 0, "Task-only recall must not bind generic InputEvidence");
@@ -511,8 +536,8 @@ fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_
     let selected = domain.capture_task_output_for_request(locator, &inputs())?;
     assert_eq!(
         selected.records.len(),
-        3,
-        "only Source, its actual Turn and complete Transcript closure are pinned"
+        4,
+        "only Source, its actual Turn and both owning Transcripts are pinned"
     );
     assert!(selected
         .lookup(&InputEvidenceKey::new(InputEvidenceFamily::Turn, TURN))?
@@ -524,6 +549,7 @@ fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_
         ))?
         .unwrap();
     let weak = Arc::downgrade(transcript);
+    assert_eq!(transcript.locator.revision, 1);
     db.transaction(|tx| {
         for table in [
             "messages",
@@ -565,42 +591,61 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
         "foreign",
         "late",
         "task_revision",
-        "task_alias_pruned",
-        "task_alias_version",
+        "task_pruned",
+        "task_version",
         "task_body",
         "source_version",
-        "fixed_source_bytes",
+        "source_projection_drift",
         "transcript_relation",
     ] {
+        const OTHER_TRANSCRIPT: &str = "other-turn-output-transcript";
         let (_home, db) = legacy(true, |tx| {
-            historical_with_noise(tx, if mode == "source_version" { 1 } else { 514 })
+            historical_with_noise(tx, if mode == "source_version" { 1 } else { 514 })?;
+            if mode == "transcript_relation" {
+                let mut other = TranscriptEntry::new(
+                    "task-agent",
+                    TranscriptEntryKind::AssistantRound,
+                    Some(0),
+                    None,
+                    serde_json::json!({"turn_id":"focused-output-turn-002","text":"other turn"}),
+                );
+                other.id = OTHER_TRANSCRIPT.into();
+                evidence::append_transcript_entry_tx(tx, &other)?;
+            }
+            Ok(())
         })?;
         let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         db.transaction(|tx| {
-            if mode == "source_version" {
-                acknowledge_historical_source(tx)?;
-            }
+            acknowledge_historical_source(tx)?;
             let current=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&request(&ledger)?.load,&ledger)?.require_current()?;
             let capture=current.resident.capture_query(&request(&ledger)?.query)?;
             let fact=capture.lookup(&TaskKey::new(TaskFamily::Task,TASK))?.unwrap();
             let source=capture.output_source(TASK)?;
+            assert!(source.is_some(), "the test must select the accepted Message");
             match mode {
                 "foreign"|"late" => {
                     repositories::upsert_turn_record_tx(tx,&TurnRecord::new(if mode=="foreign" {"foreign-agent"} else {"task-agent"},"unaccepted-output-turn",515))?;
                     tx.execute("UPDATE conversation_input_assignments SET turn_id='unaccepted-output-turn' WHERE agent_id='task-agent' AND message_id=?1",[SOURCE])?;
                 }
                 "task_revision" => { tx.execute("UPDATE task_domain_current SET revision=revision+1 WHERE agent_id='task-agent' AND identity_incarnation=1",[])?; }
-                "task_alias_pruned" | "task_alias_version" => {
-                    upsert_alias(tx, &scope(), &fact.locator.key, &Alias {
-                        revision: fact.locator.revision + 1,
-                        availability: if mode == "task_alias_pruned" { TaskAvailability::Pruned } else { TaskAvailability::Present },
-                        digest: (mode == "task_alias_version").then(|| fact.locator.content_digest.clone()),
-                        projection_digest: (mode == "task_alias_version").then(|| fact.locator.projection_digest.clone()),
-                    })?;
+                "task_pruned" => {
+                    let before = stored_on(tx, &scope().agent_id, &fact.locator.key)?
+                        .context("fixture Task missing")?;
+                    assert_eq!(tx.execute("DELETE FROM tasks WHERE task_id=?1", [TASK])?, 1);
+                    publish_pruned(tx, &scope(), &fact.locator.key, fact.locator.revision + 1, &before)?;
                 }
+                "task_version" => { assert_eq!(tx.execute("UPDATE tasks SET revision=revision+1 WHERE task_id=?1", [TASK])?, 1); }
                 "task_body" => { tx.execute("UPDATE tasks SET payload_json=json_set(payload_json,'$.summary','unacknowledged task drift') WHERE task_id=?1",[TASK])?; }
-                "source_version" | "fixed_source_bytes" => { tx.execute("UPDATE messages SET payload_json=json_set(payload_json,'$.body.text','unacknowledged output drift') WHERE evidence_id=?1",[SOURCE])?; }
-                "transcript_relation" => { tx.execute("UPDATE transcript_entries SET turn_id='unaccepted-output-turn' WHERE evidence_id=?1",[TRANSCRIPT])?; }
+                "source_version" => { assert_eq!(tx.execute("UPDATE messages SET input_evidence_revision=input_evidence_revision+1 WHERE evidence_id=?1",[SOURCE])?,1); }
+                "source_projection_drift" => { assert_eq!(tx.execute("UPDATE messages SET payload_json=json_set(payload_json,'$.body.text','unacknowledged output drift') WHERE evidence_id=?1",[SOURCE])?,1); }
+                "transcript_relation" => {
+                    // The normalized relation points into the Output closure,
+                    // but the Transcript body still belongs to another Turn.
+                    assert_eq!(tx.execute(
+                        "UPDATE transcript_entries SET turn_id=?1 WHERE evidence_id=?2 AND turn_id='focused-output-turn-002'",
+                        [TURN, OTHER_TRANSCRIPT],
+                    )?, 1);
+                }
                 _=>unreachable!(),
             }
             let recalled = prepare_task_output_input_recall_tx(
@@ -612,10 +657,16 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
                 &request(&ledger)?.load,
                 &ledger,
             );
-            if mode == "source_version" {
+            if mode == "source_projection_drift" {
                 if let Err(err) = recalled {
                     panic!("{mode}: {err:#}");
                 }
+            } else if mode == "transcript_relation" {
+                let error = recalled.err().context("corrupt Transcript relation was recalled")?;
+                assert!(
+                    format!("{error:#}").contains("Output Transcript relation differs from its canonical accepted version"),
+                    "{error:#}"
+                );
             } else {
                 assert!(recalled.is_err(), "{mode}");
             }
@@ -629,37 +680,62 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
 #[test]
 fn selected_output_raw_material_is_budgeted_before_decode_and_failure_releases_actual_guards(
 ) -> Result<()> {
-    let (_home, db) = legacy(true, historical)?;
+    let (_home, db) = legacy(true, |tx| historical_with_noise(tx, 1))?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
-        let current = prepare_task_domain_snapshot_with_budget_tx(
-            tx,
-            &scope(),
-            &request(&ledger)?.load,
-            &ledger,
-        )?
-        .require_current()?;
-        let capture = current.resident.capture_query(&request(&ledger)?.query)?;
+        // Use an accepted canonical Message so this tests selected material,
+        // independently of the separate historical Task-only recall path.
+        acknowledge_historical_source(tx)?;
+        let request = request(&ledger)?;
+        let current =
+            prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request.load, &ledger)?
+                .require_current()?;
+        let capture = current.resident.capture_query(&request.query)?;
         let fact = capture
             .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
-            .unwrap();
-        // Corrupt storage after indexing so the output budget is exercised.
-        tx.execute_batch("DROP INDEX idx_messages_agent_trusted_operator;")?;
-        tx.execute(
-            "UPDATE messages SET payload_json=CAST(zeroblob(9437184) AS TEXT) WHERE evidence_id=?1",
-            [SOURCE],
-        )?;
+            .context("missing accepted Task")?;
+        let source = capture
+            .output_source(TASK)?
+            .context("missing accepted Source")?;
+        assert_eq!(source.message.key.id, SOURCE);
+        let state = current.facts.state.as_ref().context("missing State")?;
+        let revision = current.resident.coverage().revision;
+        drop(prepare_task_output_input_recall_tx(
+            tx,
+            state,
+            revision,
+            fact,
+            Some(source),
+            &request.load,
+            &ledger,
+        )?);
+        let before = ledger.report()?.observed_bytes;
+        assert!(before > 0);
+        // Keep the accepted headers selectable; only the oversized body is invalid.
+        assert_eq!(
+            tx.execute(
+                "UPDATE messages SET payload_json=json_set(
+                    payload_json,'$.body.type','invalid_test_body_type',
+                    '$.body.text',lower(hex(zeroblob(4718592)))) WHERE evidence_id=?1",
+                [SOURCE],
+            )?,
+            1
+        );
         let error = prepare_task_output_input_recall_tx(
             tx,
-            current.facts.state.as_ref().unwrap(),
-            current.resident.coverage().revision,
+            state,
+            revision,
             fact,
-            capture.output_source(TASK)?,
-            &request(&ledger)?.load,
+            Some(source),
+            &request.load,
             &ledger,
         )
         .err()
         .context("oversized output decoded before budget")?;
+        assert!(
+            format!("{error:#}").contains("invalid_test_body_type"),
+            "{error:#}"
+        );
         assert!(
             !matches!(
                 error.downcast_ref::<TaskSnapshotError>(),
@@ -667,6 +743,7 @@ fn selected_output_raw_material_is_budgeted_before_decode_and_failure_releases_a
             ),
             "{error:#}"
         );
+        assert_eq!(ledger.report()?.observed_bytes, before);
         Ok(())
     })?;
     assert_eq!(ledger.report()?.observed_bytes, 0);
@@ -679,6 +756,7 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
         // Keep the sole Transcript canonically prunable, but select historical Output.
         append_newer_messages(tx)
     })?;
+    db.transaction(acknowledge_historical_window)?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let (tasks, domain) = db.transaction(|tx| {
         let (tasks, recall) = recall(tx, &ledger)?;
@@ -692,12 +770,39 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
         .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
         .unwrap();
     let old = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
-    let delta=db.transaction(|tx| {
-        let delta=prune_input_evidence_for_test_tx(tx,&scope(),&[InputEvidenceKey::new(InputEvidenceFamily::Transcript,TRANSCRIPT)])?;
+    let delta = db.transaction(|tx| {
+        let delta = prune_input_evidence_for_test_tx(
+            tx,
+            &scope(),
+            &[InputEvidenceKey::new(InputEvidenceFamily::Transcript, TRANSCRIPT)],
+        )?;
         assert!(delta.output_recall_invalidation.is_some());
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_output_fixed_input_prunes WHERE family='transcript' AND record_id=?1",[TRANSCRIPT],|row|row.get::<_,u64>(0))?,1);
-        let state:AgentState=serde_json::from_str(&tx.query_row("SELECT payload_json FROM agent_states WHERE agent_id='task-agent'",[],|row|row.get::<_,String>(0))?)?;
-        assert!(prepare_task_output_input_recall_tx(tx,&state,tasks.coverage().revision,fact,capture.output_source(TASK)?,&request(&ledger)?.load,&ledger).is_err(),"a selected pruned child cannot disappear from the owning frontier");
+        let parent: String = tx.query_row(
+            "SELECT related_turn_id FROM input_evidence_prune_tombstones
+             WHERE agent_id='task-agent' AND identity_incarnation=1 AND family='transcript' AND record_id=?1",
+            [TRANSCRIPT],
+            |row| row.get(0),
+        )?;
+        assert_eq!(parent, TURN);
+        let state: AgentState = serde_json::from_str(&tx.query_row(
+            "SELECT payload_json FROM agent_states WHERE agent_id='task-agent'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?)?;
+        let cold = prepare_task_output_input_recall_tx(
+            tx,
+            &state,
+            tasks.coverage().revision,
+            fact,
+            capture.output_source(TASK)?,
+            &request(&ledger)?.load,
+            &ledger,
+        );
+        assert!(matches!(
+            cold.err().as_ref().and_then(|error| error.downcast_ref::<InputEvidenceSnapshotError>()),
+            Some(InputEvidenceSnapshotError::NeedsPreparation(reason))
+                if reason == &format!("pruned transcript:{TRANSCRIPT}")
+        ), "a selected pruned child cannot disappear from the owning frontier");
         Ok(delta)
     })?;
     let next = domain.with_committed(&delta, BTreeSet::new())?.unwrap();
@@ -781,7 +886,79 @@ fn output_read_retired_scope_and_no_state_never_hydrate_successor_or_ready() -> 
     Ok(())
 }
 #[test]
-fn fixed_source_actual_prune_keeps_accepted_head_unavailable_after_raw_restore() -> Result<()> {
+fn accepted_output_rejects_canonical_message_and_brief_tombstones() -> Result<()> {
+    const BRIEF: &str = "focused-output-brief";
+    for (family, id, table, diagnostic) in [
+        (
+            InputEvidenceFamily::Message,
+            SOURCE,
+            "messages",
+            "Task output Source is unavailable",
+        ),
+        (
+            InputEvidenceFamily::Brief,
+            BRIEF,
+            "briefs",
+            "pruned brief:focused-output-brief",
+        ),
+    ] {
+        let (_home, db) = legacy(true, |tx| {
+            historical_with_noise(tx, 1)?;
+            let mut brief = BriefRecord::new("task-agent", BriefKind::Result, "owned", None, None);
+            brief.id = BRIEF.into();
+            brief.turn_id = Some(TURN.into());
+            brief.created_at = at();
+            evidence::insert_brief_evidence_tx(tx, &brief)?;
+            let raw: String = tx.query_row(
+                "SELECT payload_json FROM turn_records WHERE turn_id=?1",
+                [TURN],
+                |row| row.get(0),
+            )?;
+            let mut turn: TurnRecord = serde_json::from_str(&raw)?;
+            turn.produced_brief_ids.push(brief.id);
+            repositories::upsert_turn_record_tx(tx, &turn)
+        })?;
+        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
+        db.transaction(|tx| {
+            acknowledge_historical_source(tx)?;
+            let request = request(&ledger)?;
+            let current =
+                prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request.load, &ledger)?
+                    .require_current()?;
+            let capture = current.resident.capture_query(&request.query)?;
+            let fact = capture
+                .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
+                .context("missing accepted Task")?;
+            let source = capture.output_source(TASK)?.context("missing accepted Source")?;
+            let state = current.facts.state.as_ref().context("missing State")?;
+            let revision = current.resident.coverage().revision;
+            prepare_task_output_input_recall_tx(tx, state, revision, fact, Some(source), &request.load, &ledger)?;
+            tx.execute(
+                &format!("CREATE TEMP TABLE erased_output_input AS SELECT * FROM {table} WHERE evidence_id=?1"),
+                [id],
+            )?;
+            let delta = prune_input_evidence_for_test_tx(tx, &scope(), &[InputEvidenceKey::new(family, id)])?;
+            assert!(delta.output_recall_invalidation.is_some());
+            for restore in [false, true] {
+                if restore {
+                    tx.execute(&format!("INSERT INTO {table} SELECT * FROM erased_output_input"), [])?;
+                }
+                let single = prepare_task_output_input_recall_tx(tx, state, revision, fact, Some(source), &request.load, &ledger)
+                    .err().context("accepted single Output reentered pruned InputEvidence")?;
+                assert!(single.to_string().contains(diagnostic), "{single:#}");
+                let batch = prepare_task_output_input_batch_tx(tx, state, &capture, &[TASK], &request.load, &ledger)
+                    .err().context("accepted batch Output reentered pruned InputEvidence")?;
+                assert!(batch.to_string().contains(diagnostic), "{batch:#}");
+            }
+            Ok(())
+        })?;
+        assert_eq!(ledger.report()?.observed_bytes, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_source_actual_prune_removes_output_head_and_excludes_raw_restore() -> Result<()> {
     let (_home, db) = legacy(true, |tx| historical_source(tx, None))?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
@@ -789,6 +966,7 @@ fn fixed_source_actual_prune_keeps_accepted_head_unavailable_after_raw_restore()
         let current=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&request(&ledger)?.load,&ledger)?.require_current()?;
         let capture=current.resident.capture_query(&request(&ledger)?.query)?;
         let fact=capture.lookup(&TaskKey::new(TaskFamily::Task,TASK))?.unwrap();
+        assert!(current.resident.coverage().output.heads[TASK].source.is_some());
         tx.execute_batch("CREATE TEMP TABLE original_readonly_source AS SELECT * FROM messages WHERE evidence_id='focused-output-source'")?;
         let delta=prune_input_evidence_for_test_tx(tx,&scope(),&[InputEvidenceKey::new(InputEvidenceFamily::Message,SOURCE)])?;
         assert!(delta.output_recall_invalidation.is_some());
@@ -796,14 +974,12 @@ fn fixed_source_actual_prune_keeps_accepted_head_unavailable_after_raw_restore()
         let (task_delta,_material)=register_task_source_metadata_tx(tx,&scope(),&delta,&request(&ledger)?.load,&ledger,None)?.context("actual focused prune did not refresh the same Task domain")?;
         assert_eq!(task_delta.base_revision,current.resident.coverage().revision);
         assert_eq!(task_delta.revision,task_delta.base_revision+1);
-        assert_eq!(task_delta.coverage.output.heads[TASK].source.as_ref().unwrap().availability,TaskOutputSourceAvailability::Pruned);
+        assert!(task_delta.coverage.output.heads[TASK].source.is_none());
         let installed=current.resident.with_committed(&task_delta)?;
         assert_eq!(installed.coverage().revision,task_delta.revision);
-        let head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator],|_,_|Ok(()))?;
-        assert_eq!(head.heads[TASK].source.as_ref().unwrap().availability,TaskOutputSourceAvailability::Pruned);
         tx.execute("INSERT INTO messages SELECT * FROM original_readonly_source",[])?;
         let head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator],|_,_|Ok(()))?;
-        assert_eq!(head.heads[TASK].source.as_ref().unwrap().availability,TaskOutputSourceAvailability::Pruned,"unacknowledged identical raw restore cannot reenter the old accepted Source");
+        assert!(head.heads[TASK].source.is_none(),"a raw restore must not put a pruned Message back in output ordering");
         assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",[],|row|row.get::<_,u64>(0))?,0);
         Ok(())
     })?;
@@ -813,7 +989,7 @@ fn fixed_source_actual_prune_keeps_accepted_head_unavailable_after_raw_restore()
 
 #[test]
 fn readonly_output_recall_above_legacy_history_hint_keeps_exact_guards() -> Result<()> {
-    let (_home, db) = legacy(true, historical)?;
+    let (_home, db) = legacy_historical_output()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits {
         history_per_agent_bytes: 1024,
         history_host_bytes: 1024,
@@ -843,7 +1019,7 @@ fn readonly_output_recall_above_legacy_history_hint_keeps_exact_guards() -> Resu
 #[test]
 fn output_sql_material_and_recall_copy_ignore_cumulative_request_hints() -> Result<()> {
     for mode in ["bytes", "records"] {
-        let (_home, db) = legacy(true, historical)?;
+        let (_home, db) = legacy_historical_output()?;
         let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let (tasks, domain) = db.transaction(|tx| {
             let (tasks, recall) = recall(tx, &ledger)?;
@@ -939,7 +1115,7 @@ fn output_sql_material_and_recall_copy_ignore_cumulative_request_hints() -> Resu
 #[test]
 fn original_read_only_fixed_task_preflight_authorizes_output_without_current_task_alias(
 ) -> Result<()> {
-    let (_home, db) = legacy(true, historical)?;
+    let (_home, db) = legacy_historical_output()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
         let empty = TaskDomainLoadRequest {

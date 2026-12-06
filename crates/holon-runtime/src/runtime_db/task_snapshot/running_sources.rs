@@ -1,111 +1,104 @@
-//! Legacy associations are original cohort metadata, not current Task adoption.
+//! Canonical queue/Task revision fence; no legacy Running birth association.
 use super::*;
 
-// Drive the immutable cohort lookup from the indexed live queue. Starting from
-// fixed Messages would revisit historical members even when none remain live.
-pub(super) const POOL: &str = "
+// Drive from the live queue and seek each Message by its exact address. An
+// agent-only Message index would revisit inactive history for every queue row.
+// This also fences receipt installation without reopening either body.
+const FRONTIER: &str = "
 FROM queue_entries q INDEXED BY idx_queue_entries_agent_status
-CROSS JOIN task_query_fixed_messages f
-CROSS JOIN task_query_fixed_tasks t
-WHERE q.agent_id=?3 AND q.status IN ('queued','interrupted','dequeued','interjected')
-  AND f.inventory_id=?1 AND f.evidence_id=q.message_id
-  AND t.inventory_id=f.inventory_id AND t.task_id=f.source_task_id
-  AND f.running_created_at IS NOT NULL AND f.running_generation_digest IS NOT NULL
-  AND EXISTS(SELECT 1 FROM messages m JOIN agent_episode_continuity b
-    ON b.agent_id=m.agent_id AND b.identity_incarnation=m.identity_incarnation
-    WHERE m.agent_id=q.agent_id AND m.evidence_id=f.evidence_id AND m.input_evidence_revision>0
-      AND m.identity_incarnation=?4 AND b.policy_version=1 AND b.seed_id=?2
-      AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
-        WHERE p.agent_id=m.agent_id AND p.identity_incarnation=m.identity_incarnation
-          AND p.family='message' AND p.record_id=m.evidence_id))";
+CROSS JOIN messages m INDEXED BY idx_messages_agent_evidence
+CROSS JOIN tasks t
+WHERE q.agent_id=?1 AND q.status IN ('queued','interrupted','dequeued','interjected')
+  AND m.evidence_id=q.message_id AND m.agent_id=q.agent_id
+  AND t.task_id=m.task_id AND t.owner_agent_id=m.agent_id
+  AND m.identity_incarnation=?2 AND m.input_evidence_revision>0 AND m.kind='task_status'
+  AND t.identity_incarnation=?2 AND t.task_publication_revision>0
+  AND t.status IN ('queued','running','cancelling')
+  AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
+    WHERE p.agent_id=m.agent_id AND p.identity_incarnation=?2
+      AND p.family='message' AND p.record_id=m.evidence_id)
+  AND NOT EXISTS(SELECT 1 FROM task_prune_tombstones p
+    WHERE p.family='task' AND p.record_id=t.task_id)";
 
-pub(super) fn observe_tx(
+pub(super) fn frontier_select() -> String {
+    format!(
+        "SELECT m.evidence_id,t.task_id,m.input_evidence_revision,
+            t.revision,t.task_publication_revision,t.task_birth_seq {FRONTIER}
+         ORDER BY m.evidence_id"
+    )
+}
+
+pub(super) struct RunningFrontierRow {
+    source_id: String,
+    task_id: String,
+    source_revision: u64,
+    task_revision: u64,
+    publication_revision: u64,
+    task_birth: Option<u64>,
+}
+
+pub(super) fn prepare_frontier_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    seed: Option<&str>,
-    fixed: &[super::super::episode_snapshot::task_checkpoint::TaskContinuityCheckpoint],
-    mut charge: impl FnMut(usize, usize) -> Result<()>,
-) -> Result<TaskRunningSourceCoverage> {
-    let (Some(seed), Some(checkpoint)) = (
-        seed,
-        fixed
-            .iter()
-            .rev()
-            .find(|item| item.query_inventory.is_some()),
-    ) else {
-        return Ok(Default::default());
-    };
-    let inventory = checkpoint
-        .query_inventory
-        .as_ref()
-        .expect("selected fixed inventory");
-    super::super::episode_snapshot::task_checkpoint::queries::validate(tx, inventory)?;
-    ensure!(
-        inventory.agent_id == scope.agent_id,
-        "fixed Running source crossed original namespace"
-    );
-    // The associations still belong to the original Task cohort. The live
-    // Message must also be canonically owned by the bound incarnation.
-    let (count,bytes):(usize,usize)=tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(f.evidence_id AS BLOB))+length(CAST(f.content_digest AS BLOB))+length(CAST(f.source_task_id AS BLOB))+length(CAST(f.running_created_at AS BLOB))+length(CAST(f.running_generation_digest AS BLOB))+length(CAST(t.content_digest AS BLOB))+256),0) {POOL}"),params![inventory.id,seed,scope.agent_id,scope.identity_incarnation],|row|Ok((row.get(0)?,row.get(1)?)))?;
-    // Native strings/map slots are all bounded before SQLite returns a String.
-    charge(
-        bytes,
-        count
-            .checked_mul(8)
-            .context("fixed Running metadata node overflow")?,
+    material: &mut read_preparation::TaskReadMaterial<'_>,
+) -> Result<Vec<RunningFrontierRow>> {
+    let (count, bytes): (usize, usize) = tx.query_row(
+        &format!(
+            "SELECT COUNT(*),COALESCE(SUM(length(CAST(m.evidence_id AS BLOB))+
+                length(CAST(t.task_id AS BLOB))+128),0) {FRONTIER}"
+        ),
+        params![scope.agent_id, scope.identity_incarnation],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut result = TaskRunningSourceCoverage::default();
-    let mut statement=tx.prepare(&format!("SELECT f.evidence_id,f.content_digest,f.source_task_id,f.running_created_at,f.running_generation_digest,t.content_digest {POOL} ORDER BY f.evidence_id"))?;
-    let mut rows = statement.query(params![
-        inventory.id,
-        seed,
-        scope.agent_id,
-        scope.identity_incarnation
-    ])?;
+    material.charge_ids(bytes, count)?;
+    let mut statement = tx.prepare(&frontier_select())?;
+    let mut rows = statement.query(params![scope.agent_id, scope.identity_incarnation])?;
+    let mut frontier = Vec::with_capacity(count);
     while let Some(row) = rows.next()? {
-        let (source_id, source_digest, task_id, created, generation, task_digest): (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-        ) = (
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-            row.get(5)?,
-        );
-        ensure!(
-            [&source_digest, &generation, &task_digest].into_iter().all(
-                |value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-            ),
-            "fixed Running association digest is invalid"
-        );
-        // Query inventory can include old optional history. Only the Task's
-        // original qualified checkpoint is an association counterpart.
-        if checkpoint.record_digests.get(&format!("task:{task_id}")) != Some(&task_digest) {
-            continue;
-        }
-        let created_at =
-            chrono::DateTime::parse_from_rfc3339(&created)?.with_timezone(&chrono::Utc);
-        let observation = RunningSourceGeneration {
-            source_id: source_id.clone(),
-            source_digest,
-            task_id,
-            created_at,
-            generation_digest: generation,
-        };
-        ensure!(
-            result.sources.insert(source_id, observation).is_none(),
-            "duplicate fixed Running association"
-        );
+        frontier.push(RunningFrontierRow {
+            source_id: row.get(0)?,
+            task_id: row.get(1)?,
+            source_revision: row.get(2)?,
+            task_revision: row.get(3)?,
+            publication_revision: row.get(4)?,
+            task_birth: row.get(5)?,
+        });
     }
-    ensure!(
-        result.sources.len() <= count,
-        "fixed Running pool changed during original read"
-    );
-    Ok(result)
+    Ok(frontier)
+}
+
+pub(super) fn frontier_matches_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    expected: &[RunningFrontierRow],
+) -> Result<bool> {
+    let mut statement = tx.prepare(&frontier_select())?;
+    let mut rows = statement.query(params![scope.agent_id, scope.identity_incarnation])?;
+    for previous in expected {
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        if row.get_ref(0)?.as_str()? != previous.source_id
+            || row.get_ref(1)?.as_str()? != previous.task_id
+            || row.get::<_, u64>(2)? != previous.source_revision
+            || row.get::<_, u64>(3)? != previous.task_revision
+            || row.get::<_, u64>(4)? != previous.publication_revision
+            || row.get::<_, Option<u64>>(5)? != previous.task_birth
+        {
+            return Ok(false);
+        }
+    }
+    Ok(rows.next()?.is_none())
+}
+
+// Existing snapshot callers receive no associations. Never read or decode a
+// legacy Running body or current Task to reconstruct its expected birth.
+pub(super) fn observe_tx(
+    _tx: &Transaction<'_>,
+    _scope: &InputEvidenceScope,
+    _seed: Option<&str>,
+    _fixed: &[super::super::episode_snapshot::task_checkpoint::TaskContinuityCheckpoint],
+    _charge: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<TaskRunningSourceCoverage> {
+    Ok(TaskRunningSourceCoverage::default())
 }

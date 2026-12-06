@@ -95,7 +95,17 @@ pub(super) fn legacy_fixture(
     finish_fixture: impl FnOnce(&mut Connection) -> Result<()>,
 ) -> Result<(tempfile::TempDir, RuntimeDb)> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("runtime.sqlite");
+    let db = open_legacy_fixture(dir.path(), sealed, prepare, finish_fixture)?;
+    Ok((dir, db))
+}
+
+fn open_legacy_fixture(
+    state_dir: &std::path::Path,
+    sealed: bool,
+    prepare: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    finish_fixture: impl FnOnce(&mut Connection) -> Result<()>,
+) -> Result<RuntimeDb> {
+    let path = state_dir.join("runtime.sqlite");
     let mut conn = Connection::open(&path)?;
     ensure_migration_table(&conn)?;
     for m in MIGRATIONS.iter().filter(|m| m.version <= 89) {
@@ -113,8 +123,7 @@ pub(super) fn legacy_fixture(
     }
     finish_fixture(&mut conn)?;
     drop(conn);
-    let db = RuntimeDb::open_and_migrate(&path, dir.path().join("runtime.lock"))?;
-    Ok((dir, db))
+    RuntimeDb::open_and_migrate(&path, state_dir.join("runtime.lock"))
 }
 fn write_task(tx: &Transaction<'_>, value: &TaskRecord) -> Result<CommittedTaskFacts> {
     let keys = BTreeSet::from([TaskKey::new(TaskFamily::Task, &value.id)]);
@@ -127,6 +136,313 @@ fn write_task(tx: &Transaction<'_>, value: &TaskRecord) -> Result<CommittedTaskF
         &AgentState::new("task-agent"),
         &request(),
     )
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+#[tokio::test]
+async fn upgraded_task_domain_reopens_and_prunes_without_retired_tables() -> Result<()> {
+    use super::retired_tables_test_support::{
+        drop_retired_task_tables, ensure_retired_task_tables_absent,
+    };
+    use crate::{
+        config::AppConfig,
+        host::RuntimeHost,
+        runtime_db::{
+            task_result_settlement::TaskResultSettlementDisposition,
+            task_stop::{
+                load_task_stop_by_sequence_tx, validate_original_task_stop_receipt_tx,
+                TaskStopSignal,
+            },
+        },
+        types::{ChildAgentWorkspaceMode, WaitConditionStatus, WakeSource},
+    };
+    use std::{sync::Arc, time::Duration};
+
+    let dir = tempfile::tempdir()?;
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir(&state_dir)?;
+    let db = open_legacy_fixture(
+        &state_dir,
+        true,
+        |tx| repositories::upsert_task_tx(tx, &task("old-task", TaskStatus::Completed)).map(|_| ()),
+        |_| Ok(()),
+    )?;
+    let scope = scope();
+    let key = TaskKey::new(TaskFamily::Task, "post-upgrade");
+    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
+    db.transaction(|tx| {
+        drop_retired_task_tables(tx)?;
+        write_task(tx, &task(&key.id, TaskStatus::Running))?;
+        assert!(super::super::cold_summary::prepare_tx(tx, &scope, &ledger)?
+            .domains
+            .is_some());
+        Ok(())
+    })?;
+    drop(db);
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )?;
+    let mut config = AppConfig::load_with_home(Some(dir.path().to_path_buf()))?;
+    config.data_dir = dir.path().to_path_buf();
+    config.user_home_dir = None;
+    config.default_agent_id = scope.agent_id.clone();
+    let provider = Arc::new(UpgradedTaskProvider::default());
+    let host = RuntimeHost::new_with_provider(config, provider.clone())?;
+    host.runtime_db().transaction(|tx| {
+        let current = prepare_task_domain_snapshot_tx(tx, &scope, &request())?.require_current()?;
+        assert!(current
+            .resident
+            .capture(&request().capture)?
+            .lookup(&key)?
+            .is_some());
+        let keys = BTreeSet::from([key.clone()]);
+        let proof = prepare_task_write_tx(tx, &scope, &keys)?;
+        tx.execute("DELETE FROM tasks WHERE task_id=?1", [&key.id])?;
+        register_task_writes_tx(
+            tx,
+            &proof,
+            &keys,
+            &AgentState::new(&scope.agent_id),
+            &request(),
+        )?;
+        assert_eq!(
+            publication(tx, &scope, &key)?.map(|value| value.availability),
+            Some(TaskAvailability::Pruned)
+        );
+        assert!(prepare_task_write_tx(tx, &scope, &keys).is_err());
+        let successor = InputEvidenceScope {
+            identity_incarnation: scope.identity_incarnation + 1,
+            ..scope.clone()
+        };
+        assert!(publication(tx, &successor, &key)?.is_none());
+        assert!(is_pruned_anywhere(tx, &key)?);
+        Ok(())
+    })?;
+
+    let runtime = host.get_or_create_agent(&scope.agent_id).await?;
+    // Keep an actual parent turn open until the child task has a rejoin fence.
+    let (parent_entered, release_parent) = provider.hold_next_turn();
+    runtime
+        .enqueue(
+            MessageEnvelope::new(
+                &scope.agent_id,
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "Delegate during this turn".into(),
+                },
+            )
+            .with_admission(
+                crate::types::MessageDeliverySurface::HttpControlPrompt,
+                crate::types::AdmissionContext::ControlAuthenticated,
+            ),
+        )
+        .await?;
+    let timeout = Duration::from_secs(15);
+    tokio::time::timeout(timeout, parent_entered)
+        .await
+        .context("parent never entered its model turn")??;
+    let (delegated_entered, release_delegated) = provider.hold_next_turn();
+    let delegated = runtime
+        .schedule_child_agent_task(
+            "upgrade delegation".into(),
+            "Produce the delegation result".into(),
+            AuthorityClass::OperatorInstruction,
+            ChildAgentWorkspaceMode::Inherit,
+        )
+        .await?;
+    let fence = delegated.rejoin_fence().map_err(anyhow::Error::msg)?;
+    tokio::time::timeout(timeout, delegated_entered)
+        .await
+        .context("delegated child never entered its model turn")??;
+    release_parent
+        .send(Some(delegated.id.clone()))
+        .map_err(|_| anyhow::anyhow!("parent model turn closed before WaitFor"))?;
+    // Ownerless task results need a matching wait to reach the model rather
+    // than being reduced without delivery. Commit the wait before child exit.
+    let wake = WakeSource::TaskResult {
+        task_id: delegated.id.clone(),
+    };
+    tokio::time::timeout(timeout, async {
+        loop {
+            if host
+                .runtime_db()
+                .wait_conditions()
+                .latest_for_agent(&scope.agent_id)?
+                .iter()
+                .any(|wait| {
+                    wait.status == WaitConditionStatus::Active && wait.wake_sources.contains(&wake)
+                })
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("parent did not commit WaitFor for the delegated child")??;
+    release_delegated
+        .send(None)
+        .map_err(|_| anyhow::anyhow!("delegated model turn closed before release"))?;
+
+    let settlement = tokio::time::timeout(timeout, async {
+        loop {
+            let current = runtime
+                .task_record(&delegated.id)
+                .await?
+                .context("delegated task disappeared")?;
+            // Running TaskStatus messages also populate parent_message_id.
+            if !matches!(current.status, TaskStatus::Queued | TaskStatus::Running) {
+                assert_eq!(current.status, TaskStatus::Completed);
+                let message_id = current
+                    .parent_message_id
+                    .as_deref()
+                    .context("completed child task lacks a result message")?;
+                let record = host
+                    .runtime_db()
+                    .task_result_settlements()
+                    .latest_for_message(message_id)?
+                    .context("terminal child result lacks a settlement")?;
+                if record.state == TaskResultSettlementState::Settled {
+                    break Ok::<_, anyhow::Error>(record);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("delegated task result never settled")??;
+    assert_eq!(settlement.task_id, delegated.id);
+    assert_eq!(settlement.rejoin_generation, fence.generation);
+    assert_eq!(settlement.source, fence.source);
+    assert_eq!(
+        settlement.disposition,
+        Some(TaskResultSettlementDisposition::ModelDelivered)
+    );
+
+    // Hold the second child in its provider so Stop, not normal completion, wins.
+    let (child_entered, hold_child) = provider.hold_next_turn();
+    let cancellable = runtime
+        .schedule_child_agent_task(
+            "upgrade cancellation".into(),
+            "Hold this child until Stop".into(),
+            AuthorityClass::OperatorInstruction,
+            ChildAgentWorkspaceMode::Inherit,
+        )
+        .await?;
+    tokio::time::timeout(timeout, child_entered)
+        .await
+        .context("cancellable child never entered its model turn")??;
+    let stopped = tokio::time::timeout(
+        timeout,
+        runtime.stop_task(&cancellable.id, &AuthorityClass::OperatorInstruction),
+    )
+    .await
+    .context("Task Stop did not return")??;
+    assert_eq!(stopped.status, TaskStatus::Cancelled);
+    drop(hold_child);
+    assert_eq!(
+        runtime.task_status_snapshot(&cancellable.id).await?.status,
+        TaskStatus::Cancelled
+    );
+    host.runtime_db().transaction(|tx| {
+        ensure_retired_task_tables_absent(tx)?;
+        let sequence = tx.query_row(
+            "SELECT effect_seq FROM task_stop_effects WHERE task_id=?1",
+            [&cancellable.id],
+            |row| row.get::<_, u64>(0),
+        )?;
+        let limit = request().byte_limit;
+        let prepared = load_task_stop_by_sequence_tx(tx, &scope, sequence, limit, &ledger)?;
+        let original = prepared
+            .records
+            .first()
+            .context("missing original Stop effect")?;
+        assert_eq!(original.intent.signal, TaskStopSignal::Abort);
+        validate_original_task_stop_receipt_tx(tx, original, limit, &ledger)?;
+        Ok(())
+    })?;
+    host.shutdown().await
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+type UpgradedTaskTurnGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<Option<String>>,
+);
+
+#[cfg(holon_lib_test_shard = "b")]
+#[derive(Default)]
+struct UpgradedTaskProvider {
+    next_turn: std::sync::Mutex<Option<UpgradedTaskTurnGate>>,
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+impl UpgradedTaskProvider {
+    fn hold_next_turn(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<Option<String>>,
+    ) {
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        assert!(self
+            .next_turn
+            .lock()
+            .unwrap()
+            .replace((entered, held))
+            .is_none());
+        (observed, release)
+    }
+}
+
+#[cfg(holon_lib_test_shard = "b")]
+#[async_trait::async_trait]
+impl crate::provider::AgentProvider for UpgradedTaskProvider {
+    async fn complete_turn(
+        &self,
+        request: crate::provider::ProviderTurnRequest,
+    ) -> Result<crate::provider::ProviderTurnResponse> {
+        use crate::provider::{ModelBlock, ModelToolCallKind};
+
+        let gate = self.next_turn.lock().unwrap().take();
+        let task_result_wait = if let Some((entered, held)) = gate {
+            let _ = entered.send(());
+            held.await.ok().flatten()
+        } else {
+            None
+        };
+        if task_result_wait.is_some() {
+            assert!(request.tools.iter().any(|tool| tool.name == "WaitFor"));
+        }
+        let mut response = crate::provider::AgentProvider::complete_turn(
+            &crate::provider::StubProvider::new("upgrade result"),
+            request,
+        )
+        .await?;
+        if let Some(task_id) = task_result_wait {
+            response.blocks = vec![ModelBlock::ToolUse {
+                id: "upgrade-wait-for-delegation".into(),
+                name: "WaitFor".into(),
+                input: serde_json::json!({
+                    "wake": "task_result",
+                    "resource": task_id,
+                    "reason": "Wait for the upgraded delegation to finish",
+                    "delivery": "silent",
+                }),
+                kind: ModelToolCallKind::Function,
+                provider_data: None,
+            }];
+        }
+        Ok(response)
+    }
 }
 
 #[cfg(holon_lib_test_shard = "b")]
@@ -291,17 +607,29 @@ fn original_v81_cutover_freezes_terminal128_and_never_adopts_later_or_new_incarn
 
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
-fn final_alias_failure_rolls_back_original_task_and_metadata() -> Result<()> {
+fn final_publication_failure_rolls_back_original_task_and_metadata() -> Result<()> {
     let (_dir, db) = fresh()?;
-    db.transaction(|tx|{
-        tx.execute_batch("CREATE TRIGGER fail_task_alias BEFORE INSERT ON task_domain_records BEGIN SELECT RAISE(ABORT,'task alias fault'); END;")?;
+    let birth_floor = |tx: &Transaction<'_>| -> Result<Option<i64>> {
+        Ok(tx.query_row(
+            "SELECT last_value FROM runtime_sequences WHERE domain='task_birth' AND scope_key=?1",
+            [format!("{}:{}", scope().identity_incarnation, scope().agent_id)],
+            |r| r.get(0),
+        ).optional()?)
+    };
+    db.transaction(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER fail_task_publication
+             BEFORE UPDATE OF task_publication_revision ON tasks
+             WHEN NEW.task_id='must-rollback'
+             BEGIN SELECT RAISE(ABORT,'task publication fault'); END;",
+        )?;
         Ok(())
     })?;
-    let before = db.transaction(|tx| Ok(current_coverage(tx, &scope())?))?;
+    let before = db.transaction(|tx| Ok((current_coverage(tx, &scope())?, birth_floor(tx)?)))?;
     let error = db
         .transaction(|tx| write_task(tx, &task("must-rollback", TaskStatus::Running)))
         .unwrap_err();
-    assert!(format!("{error:#}").contains("task alias fault"));
+    assert!(format!("{error:#}").contains("task publication fault"));
     db.transaction(|tx| {
         assert_eq!(
             tx.query_row(
@@ -311,7 +639,7 @@ fn final_alias_failure_rolls_back_original_task_and_metadata() -> Result<()> {
             )?,
             0
         );
-        assert_eq!(current_coverage(tx, &scope())?, before);
+        assert_eq!((current_coverage(tx, &scope())?, birth_floor(tx)?), before);
         Ok(())
     })
 }
@@ -369,44 +697,58 @@ fn explicit_absence_is_not_unknown_and_pruned_id_cannot_be_revived() -> Result<(
 
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
-fn same_millis_canonical_change_advances_locator_and_raw_backwrite_is_rejected() -> Result<()> {
+fn same_millis_canonical_change_advances_locator_and_fences_stale_writer() -> Result<()> {
     let (_dir, db) = fresh()?;
-    let mut value = task("same-millis", TaskStatus::Running);
-    let first = db.transaction(|tx| write_task(tx, &value))?;
-    let old = first
+    let original = task("same-millis", TaskStatus::Running);
+    let key = TaskKey::new(TaskFamily::Task, &original.id);
+    let keys = BTreeSet::from([key.clone()]);
+    let first = db.transaction(|tx| write_task(tx, &original))?;
+    let stale = db.transaction(|tx| prepare_task_write_tx(tx, &scope(), &keys))?;
+    let old = &first
         .delta
         .records
         .iter()
-        .find(|x| x.locator.key.id == value.id)
+        .find(|x| x.locator.key == key)
         .unwrap()
-        .locator
-        .clone();
+        .locator;
+    let mut value = original.clone();
     value.summary = Some("changed without changing timestamp".into());
     let next = db.transaction(|tx| write_task(tx, &value))?;
-    let actual = next
+    let actual = &next
         .delta
         .records
         .iter()
-        .find(|x| x.locator.key.id == value.id)
-        .unwrap();
-    assert!(actual.locator.revision > old.revision);
-    assert_ne!(actual.locator.content_digest, old.content_digest);
-    assert_eq!(value.updated_at, at());
-    db.transaction(|tx| {
-        // Unrefreshed writer preparation still detects canonical drift before domain reload.
-        tx.execute(
-            "UPDATE tasks SET summary='foreign restore',payload_json=json_set(payload_json,'$.summary','foreign restore') WHERE task_id=?1",
-            [&value.id],
-        )?;
-        assert!(
-            prepare_task_write_tx(
+        .find(|x| x.locator.key == key)
+        .unwrap()
+        .locator;
+    assert!(actual.revision > old.revision);
+
+    let error = db
+        .transaction(|tx| {
+            assert!(repositories::upsert_task_tx(tx, &original)?);
+            register_task_writes_tx(
                 tx,
-                &scope(),
-                &BTreeSet::from([TaskKey::new(TaskFamily::Task, &value.id)]),
+                &stale,
+                &keys,
+                &AgentState::new("task-agent"),
+                &request(),
             )
-            .is_err()
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Task finalizer base changed"));
+
+    db.transaction(|tx| {
+        assert_eq!(
+            publication(tx, &scope(), &key)?,
+            Some(TaskPublication {
+                revision: actual.revision,
+                availability: TaskAvailability::Present,
+            })
         );
-        prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
+        assert_eq!(
+            stored_on(tx, &scope().agent_id, &key)?.unwrap().fact,
+            CanonicalTaskFact::Task(value.clone())
+        );
         Ok(())
     })
 }
@@ -415,11 +757,13 @@ fn same_millis_canonical_change_advances_locator_and_raw_backwrite_is_rejected()
 #[test]
 fn final_combined_body_metadata_above_legacy_hint_commits_canonical_and_coverage() -> Result<()> {
     let (_dir, db) = fresh()?;
-    let before = db.transaction(|tx| current_coverage(tx, &scope()))?;
-    let value = task("budget-rollback", TaskStatus::Running);
-    db.transaction(|tx| {
-        let keys = BTreeSet::from([TaskKey::new(TaskFamily::Task, &value.id)]);
-        let proof = prepare_task_write_tx(tx, &scope(), &keys)?;
+    let scope = scope();
+    let before = db.transaction(|tx| Ok(current_coverage(tx, &scope)?.unwrap().revision))?;
+    let value = task("above-legacy-hint", TaskStatus::Running);
+    let key = TaskKey::new(TaskFamily::Task, &value.id);
+    let keys = BTreeSet::from([key.clone()]);
+    let facts = db.transaction(|tx| {
+        let proof = prepare_task_write_tx(tx, &scope, &keys)?;
         repositories::upsert_task_tx(tx, &value)?;
         let mut tiny = request();
         tiny.byte_limit = 64;
@@ -427,22 +771,29 @@ fn final_combined_body_metadata_above_legacy_hint_commits_canonical_and_coverage
     })?;
     db.transaction(|tx| {
         assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM tasks WHERE task_id=?1",
-                [&value.id],
-                |r| r.get::<_, i64>(0)
-            )?,
-            1
+            stored_on(tx, &scope.agent_id, &key)?.unwrap().fact,
+            CanonicalTaskFact::Task(value.clone())
         );
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM task_domain_records WHERE record_id=?1",
-                [&value.id],
-                |r| r.get::<_, i64>(0)
-            )?,
-            1
-        );
-        assert_ne!(current_coverage(tx, &scope())?, before);
+        let (owner, incarnation, revision) = tx.query_row(
+            "SELECT owner_agent_id, identity_incarnation, task_publication_revision
+             FROM tasks WHERE task_id=?1",
+            [&value.id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, u64>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(owner.as_str(), scope.agent_id.as_str());
+        assert_eq!(incarnation, scope.identity_incarnation);
+        assert_eq!(revision, facts.delta.revision);
+        assert!(facts.delta.revision > before);
+        let coverage = current_coverage(tx, &scope)?.unwrap();
+        assert_eq!(coverage.revision, facts.delta.revision);
+        assert!(coverage.active_complete);
+        assert!(coverage.active_task_ids.contains(&value.id));
         Ok(())
     })
 }
@@ -500,50 +851,43 @@ fn full_task_projection_rejects_sql_only_changes_but_keeps_original_slim_semanti
     db.transaction(|tx| {
         let key = TaskKey::new(TaskFamily::Task, &value.id);
         let stored = stored_on(tx, "task-agent", &key)?.unwrap();
-        assert_eq!(stored.fact, CanonicalTaskFact::Task(repositories::slim_task_record_for_payload(&value)));
-        assert!(validate_task_domain_observation_tx(tx, &scope(), current_coverage(tx, &scope())?.unwrap().revision).is_ok());
-        tx.execute("UPDATE tasks SET child_agent_id='foreign-child' WHERE task_id=?1",[&value.id])?;
+        assert_eq!(
+            stored.fact,
+            CanonicalTaskFact::Task(repositories::slim_task_record_for_payload(&value))
+        );
+        assert!(validate_task_domain_observation_tx(
+            tx,
+            &scope(),
+            current_coverage(tx, &scope())?.unwrap().revision
+        )
+        .is_ok());
+        tx.execute(
+            "UPDATE tasks SET child_agent_id='foreign-child' WHERE task_id=?1",
+            [&value.id],
+        )?;
         assert!(stored_on(tx, "task-agent", &key).is_err());
-        tx.execute("UPDATE tasks SET child_agent_id='original-child',last_turn_id='sql-only-corruption' WHERE task_id=?1",[&value.id])?;
-        let actual = stored_on(tx, "task-agent", &key)?.unwrap();
-        assert!(qualification::validate_member(tx, &scope(), None, &key, &actual).is_err());
         Ok(())
     })
 }
 
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
-fn fixed_unmaterialized_task_projection_is_frozen_at_original_upgrade() -> Result<()> {
+fn fixed_task_is_owned_before_first_snapshot_preparation() -> Result<()> {
     let (_dir, db) = legacy(true, |tx| {
         repositories::upsert_task_tx(tx, &task("fixed-task", TaskStatus::Completed))?;
         Ok(())
     })?;
     db.transaction(|tx| {
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM task_domain_records WHERE record_id='fixed-task'",
-                [],
-                |r| r.get::<_, usize>(0)
-            )?,
-            0
-        );
-        // Simulate a conflicting restore after fixed capture, before first preparation.
-        tx.execute(
-            "UPDATE tasks SET correlation_id='late-restore' WHERE task_id='fixed-task'",
-            [],
-        )?;
         let key = TaskKey::new(TaskFamily::Task, "fixed-task");
-        let actual = stored_on(tx, "task-agent", &key)?.unwrap();
-        assert!(qualification::validate_member(
-            tx,
-            &scope(),
-            binding(tx, &scope())?.as_deref(),
-            &key,
-            &actual
-        )
-        .is_err());
-        assert!(prepare_task_write_tx(tx, &scope(), &BTreeSet::from([key])).is_err());
-        prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
+        let original = publication(tx, &scope(), &key)?.unwrap();
+        assert_eq!(original.availability, TaskAvailability::Present);
+        let current =
+            prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
+        let captured = current.resident.capture(&request().capture)?;
+        assert_eq!(
+            captured.lookup(&key)?.unwrap().locator.revision,
+            original.revision
+        );
         Ok(())
     })
 }

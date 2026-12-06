@@ -20,6 +20,9 @@ use crate::sequences::{
     agent_sequence_scope, allocate_runtime_sequence_tx, observe_runtime_sequence_tx,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub const EVIDENCE_PREVIEW_LIMIT: usize = 2048;
 pub const MESSAGE_SEQUENCE_DOMAIN: &str = "message";
 pub const TRANSCRIPT_SEQUENCE_DOMAIN: &str = "transcript";
@@ -647,6 +650,67 @@ impl EvidenceWrites {
     }
 
     pub fn upsert_message_tx(&self, tx: &Transaction<'_>, message: &MessageEnvelope) -> Result<()> {
+        let payload_json = serde_json::to_string(message)?;
+        let content_hash = content_hash(&payload_json);
+        let kind = enum_string(&message.kind)?;
+        let message_seq = message.message_seq.map(|seq| seq as i64);
+        let created_at = timestamp(message.created_at);
+        let existing = tx
+            .query_row(
+                "SELECT (input_evidence_revision > 0) IS TRUE,
+                        payload_json IS ?2,
+                        message_id IS ?1 AND message_seq IS ?3 AND created_at IS ?4
+                            AND kind IS ?5 AND content_hash IS ?6 AND agent_id IS ?7
+                 FROM messages WHERE evidence_id = ?1",
+                params![
+                    message.id,
+                    payload_json,
+                    message_seq,
+                    created_at,
+                    kind,
+                    content_hash,
+                    message.agent_id
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, bool>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional();
+        let existing = match existing {
+            Ok(existing) => existing,
+            Err(error) => {
+                // Pre-ownership databases have no published Message rows.
+                // Preserve the legacy writer path only when the column is absent.
+                let has_ownership_column = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages')
+                                   WHERE name = 'input_evidence_revision')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                if has_ownership_column {
+                    return Err(error.into());
+                }
+                tx.query_row(
+                    "SELECT payload_json IS ?2 FROM messages WHERE evidence_id = ?1",
+                    params![message.id, payload_json],
+                    |row| Ok((false, row.get::<_, bool>(0)?, false)),
+                )
+                .optional()?
+            }
+        };
+        if let Some((true, payload_matches, head_matches)) = existing {
+            anyhow::ensure!(
+                payload_matches && head_matches,
+                "published message is immutable"
+            );
+            // An exact replay leaves both the canonical row and source clocks untouched.
+            return Ok(());
+        }
+        let changed = !matches!(existing, Some((_, true, _)));
         if let Some(message_seq) = message.message_seq {
             observe_runtime_sequence_tx(
                 tx,
@@ -655,17 +719,6 @@ impl EvidenceWrites {
                 message_seq,
             )?;
         }
-        let payload_json = serde_json::to_string(message)?;
-        let existing_payload = tx
-            .query_row(
-                "SELECT payload_json FROM messages WHERE evidence_id = ?1",
-                [&message.id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let changed = existing_payload.as_deref() != Some(payload_json.as_str());
-        let content_hash = content_hash(&payload_json);
-        let kind = enum_string(&message.kind)?;
         let preview = evidence_preview(&message.body);
         tx.execute(
             "INSERT INTO messages (
@@ -690,10 +743,10 @@ impl EvidenceWrites {
                 message.agent_id,
                 message.turn_id,
                 message.id,
-                message.message_seq.map(|seq| seq as i64),
+                message_seq,
                 message.task_id,
                 message.work_item_id,
-                timestamp(message.created_at),
+                created_at,
                 kind,
                 Option::<String>::None,
                 content_hash,

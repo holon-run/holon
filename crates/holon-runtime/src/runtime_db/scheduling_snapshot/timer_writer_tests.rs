@@ -1132,8 +1132,17 @@ fn timer_fire_keeps_actual_wait_source_metadata_and_all_domain_acks_in_one_tx() 
         value.effects.audit_events
     );
     assert_eq!(value.effects.messages[0].id, "qualified-timer-source");
-    let source_headers:usize=db.connection()?.query_row("SELECT COUNT(*) FROM task_message_order_headers WHERE agent_id=?1 AND evidence_id='qualified-timer-source'",[scope().agent_id],|r|r.get(0))?;
-    assert_eq!(source_headers, 1);
+    let (source_body, source_seq): (String, u64) = db.connection()?.query_row(
+        "SELECT payload_json, message_seq FROM messages
+         WHERE agent_id=?1 AND identity_incarnation=?2 AND input_evidence_revision>0
+           AND message_id=evidence_id AND evidence_id='qualified-timer-source'",
+        rusqlite::params![scope().agent_id, scope().identity_incarnation],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let source: MessageEnvelope = serde_json::from_str(&source_body)?;
+    assert_eq!(source, value.effects.messages[0]);
+    assert_eq!(source.message_seq, Some(source_seq));
+    assert_eq!(source.work_item_id.as_deref(), Some(work.id.as_str()));
     let (status, pending): (String, usize) = db.transaction(|tx| {
         Ok((
             tx.query_row(

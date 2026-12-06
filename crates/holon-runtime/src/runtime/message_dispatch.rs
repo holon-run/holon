@@ -17,6 +17,19 @@ pub(super) struct MessageDispatchPlan {
     pub(super) task_result_replay: Option<super::scheduler_executor::TaskResultReplayProjection>,
 }
 
+impl MessageDispatchPlan {
+    pub(super) fn task_status_rejection_reason(&self) -> Option<&'static str> {
+        let error = self
+            .task
+            .as_ref()
+            .err()?
+            .downcast_ref::<crate::runtime_error::RuntimeError>()?;
+        let descriptor = error.descriptor();
+        (descriptor.code == status_clock::GENERATION_MISMATCH && !descriptor.retryable)
+            .then_some(status_clock::GENERATION_MISMATCH)
+    }
+}
+
 impl RuntimeHandle {
     #[cfg(test)]
     pub(super) fn build_message_dispatch_plan(

@@ -923,6 +923,24 @@ async fn reply_result_with_binding(
     (terminal, reply_id)
 }
 
+fn replace_message_payload_for_fault(runtime: &RuntimeHandle, message: &MessageEnvelope) {
+    // Published messages cannot be rewritten through the repository. Corrupt
+    // only the canonical payload, leaving its identity and revision unchanged.
+    runtime
+        .runtime_db()
+        .transaction(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE messages SET payload_json = ?2 WHERE message_id = ?1",
+                    rusqlite::params![message.id, serde_json::to_string(message)?],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn assert_recovery_witness_fails_closed(
     runtime: &RuntimeHandle,
     record: &TaskResultSettlementRecord,
@@ -951,14 +969,14 @@ fn assert_recovery_witness_fails_closed(
     ] {
         let mut forged = source.clone();
         forged.source_refs.insert(field.into(), "stale".into());
-        db.messages().upsert(&forged).unwrap();
+        replace_message_payload_for_fault(runtime, &forged);
         assert!(
             !db.task_result_settlements()
                 .reply_source_is_recoverable(record)
                 .unwrap(),
             "{field}"
         );
-        db.messages().upsert(&source).unwrap();
+        replace_message_payload_for_fault(runtime, &source);
     }
     let turn = runtime.storage().read_recent_turns(1).unwrap().remove(0);
     let mut without_snapshot = turn.clone();
@@ -1236,14 +1254,14 @@ async fn admitted_exact_repair_recovers_its_consuming_owner_without_migrating_th
         forged
             .source_refs
             .insert("task_result_identity".into(), "forged".into());
-        runtime.runtime_db().messages().upsert(&forged).unwrap();
+        replace_message_payload_for_fault(runtime, &forged);
         assert!(runtime
             .runtime_db()
             .task_result_settlements()
             .exact_waiter_recovery_continuation(&admitted, runtime.now())
             .unwrap()
             .is_none());
-        runtime.runtime_db().messages().upsert(&source).unwrap();
+        replace_message_payload_for_fault(runtime, &source);
         for fault in crate::runtime::tests::support::PRE_COMMIT_FAULTS {
             let before = harness.snapshot();
             let before_result = latest(runtime, result_id);

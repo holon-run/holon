@@ -16,9 +16,36 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
 }
 
 #[cfg(test)]
+pub(crate) fn rewind_canonical_task_schema_for_test(connection: &Connection) -> Result<()> {
+    let installed: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_prune_tombstones')",
+        [],
+        |r| r.get(0),
+    )?;
+    if installed {
+        connection.execute_batch(
+            "DROP TABLE task_prune_tombstones;
+             DROP INDEX idx_messages_task_output_source;
+             DROP INDEX idx_input_evidence_prune_transcript_turn;
+             ALTER TABLE input_evidence_prune_tombstones DROP COLUMN related_turn_id;
+             DROP INDEX idx_tasks_task_birth;
+             DROP INDEX idx_tasks_task_scope;
+             DROP INDEX idx_task_result_settlements_task_scope;
+             ALTER TABLE tasks DROP COLUMN task_birth_seq;
+             ALTER TABLE tasks DROP COLUMN task_publication_revision;
+             ALTER TABLE tasks DROP COLUMN identity_incarnation;
+             ALTER TABLE task_result_settlements DROP COLUMN task_publication_revision;
+             ALTER TABLE task_result_settlements DROP COLUMN identity_incarnation;",
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn rewind_canonical_input_evidence_schema_for_test(
     connection: &Connection,
 ) -> Result<()> {
+    rewind_canonical_task_schema_for_test(connection)?;
     // Some callers prepare the old cut directly rather than starting from the
     // latest released fixture.
     let installed: bool = connection.query_row(
@@ -157,6 +184,9 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         }
         RuntimeBackfill::CanonicalInputEvidenceOwnership => {
             input_evidence_ownership_upgrade::backfill_tx(transaction)?;
+        }
+        RuntimeBackfill::CanonicalTaskOwnership => {
+            super::task_ownership_upgrade::backfill_tx(transaction)?;
         }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;

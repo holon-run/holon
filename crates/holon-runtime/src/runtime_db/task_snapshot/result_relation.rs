@@ -173,12 +173,23 @@ pub(super) fn observe_task_predicate_tx(
         |bytes, records| material.charge(bytes, records, 8, false),
     )?;
     let key = TaskKey::new(TaskFamily::Task, &result.task_id);
-    let current = alias(tx, scope, &key)?;
-    let fixed = qualification::eligible_digest(tx, seed, &key)?;
-    let fixed_unavailable: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_domain_eligibility WHERE seed_id=?1 AND family='task' AND record_id=?2 AND availability='unavailable')",
-        params![seed,key.id], |r| r.get(0),
-    )?;
+    let current = publication(tx, scope, &key)?;
+    let invalid = |target, reason, predicate: &[u8]| TaskResultDependencyRelation::Invalid {
+        target,
+        reason,
+        predicate_digest: digest(predicate),
+    };
+    if is_pruned_anywhere(tx, &key)? {
+        return Ok((
+            invalid(
+                TaskDependencyTarget::Pruned { task_id: key.id },
+                TaskDependencyInvalidReason::Pruned,
+                b"pruned",
+            ),
+            None,
+            None,
+        ));
+    }
     let size: Option<usize> = tx
         .query_row(
             &format!(
@@ -201,45 +212,7 @@ pub(super) fn observe_task_predicate_tx(
             |r| r.get(0),
         )
         .optional()?;
-    let invalid = |target, reason, predicate: &[u8]| TaskResultDependencyRelation::Invalid {
-        target,
-        reason,
-        predicate_digest: digest(predicate),
-    };
     let Some(raw) = raw else {
-        if let Some(alias) = &current {
-            match alias.availability {
-                TaskAvailability::Present => anyhow::bail!("qualified Result Task body missing"),
-                TaskAvailability::Pruned => {
-                    return Ok((
-                        invalid(
-                            TaskDependencyTarget::Pruned { task_id: key.id },
-                            TaskDependencyInvalidReason::Pruned,
-                            b"own-pruned",
-                        ),
-                        None,
-                        None,
-                    ))
-                }
-                TaskAvailability::Absent => {}
-            }
-        }
-        ensure!(fixed.is_none(), "fixed Result Task canonical body missing");
-        if fixed_unavailable {
-            return Ok((
-                invalid(
-                    TaskDependencyTarget::FixedUnavailable { task_id: key.id },
-                    TaskDependencyInvalidReason::FixedUnavailable,
-                    b"fixed-unavailable",
-                ),
-                None,
-                None,
-            ));
-        }
-        ensure!(
-            !qualification::known_anywhere(tx, &key)?,
-            "known Result Task body missing"
-        );
         return Ok((
             invalid(
                 TaskDependencyTarget::GlobalAbsent { task_id: key.id },
@@ -250,17 +223,6 @@ pub(super) fn observe_task_predicate_tx(
             None,
         ));
     };
-    // Tombstones never become a present relation, even when a raw restore exists.
-    ensure!(
-        !current
-            .as_ref()
-            .is_some_and(|a| a.availability != TaskAvailability::Present),
-        "Result Task alias is absent or pruned but canonical row exists"
-    );
-    ensure!(
-        !fixed_unavailable || fixed.is_some(),
-        "unavailable fixed Result Task appeared later"
-    );
     let (owner, normalized_revision, matches) = evaluate_predicate(&raw, result)?;
     // A qualified member must validate its complete locator even when the
     // current predicate is false. Small tuple observation cannot mask drift.
@@ -271,38 +233,14 @@ pub(super) fn observe_task_predicate_tx(
             task.scope == *scope && task.key == key,
             "prepared Result Task locator scope/key mismatch"
         );
-        let (revision, content, projection) = match &current {
-            Some(alias) => (
-                alias.revision,
-                alias.digest.as_deref(),
-                alias.projection_digest.as_deref(),
+        ensure!(
+            current.is_some_and(
+                |p| p.availability == TaskAvailability::Present && p.revision == task.revision
             ),
-            None => {
-                let (content, projection) = fixed
-                    .as_ref()
-                    .ok_or_else(|| TaskSnapshotError::NeedsPreparation(key.clone()))?;
-                (1, Some(content.as_str()), Some(projection.as_str()))
-            }
-        };
-        if revision != task.revision
-            || content != Some(task.content_digest.as_str())
-            || projection != Some(task.projection_digest.as_str())
-        {
-            if for_load {
-                tracing::debug!(
-                    key = ?key,
-                    "Task result dependency shadow digest drifted from prepared canonical task; trusting canonical row"
-                );
-            } else {
-                return Err(TaskSnapshotError::CanonicalChanged(key.clone()).into());
-            }
-        }
+            TaskSnapshotError::CanonicalChanged(key.clone())
+        );
         Some(task.clone())
-    } else if current
-        .as_ref()
-        .is_some_and(|a| a.availability == TaskAvailability::Present)
-        || fixed.is_some()
-    {
+    } else if current.is_some_and(|p| p.availability == TaskAvailability::Present) {
         let n = checkpoint_material_size_on(tx, &key)?.context("qualified Task disappeared")?;
         observe_material(
             1,

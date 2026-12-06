@@ -5,8 +5,7 @@ use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 pub(in crate::runtime_db) struct TaskInputReadAuthorization<'a, 'tx, 'conn> {
     tx: &'tx Transaction<'conn>,
     scope: &'a InputEvidenceScope,
-    pub(super) seed: Option<String>,
-    pub(super) fixed_inventory: Option<String>,
+    seed: Option<String>,
     pub(super) material: read_preparation::TaskReadMaterial<'a>,
 }
 
@@ -56,33 +55,10 @@ pub(super) fn prepare_task_input_read_base_tx<'a, 'tx, 'conn>(
     let seed_bytes: usize = tx.query_row("SELECT COALESCE(length(CAST(mode AS BLOB)),0)+COALESCE(length(CAST(seed_id AS BLOB)),0) FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation],|row|row.get(0))?;
     material.charge_ids(seed_bytes, 2)?;
     let seed = binding(tx, scope)?;
-    if let Some(seed) = seed.as_deref() {
-        // Full immutable roots are decoded by manifests(). Their integer byte
-        // gate must precede even native JSON node counting.
-        let mut query=tx.prepare("SELECT CASE WHEN c.capture_phase='first_import' THEN length(CAST(i.roots_json AS BLOB)) ELSE length(CAST(s.roots_json AS BLOB)) END+length(CAST(c.capture_phase AS BLOB))+length(CAST(c.metadata_digest AS BLOB)) FROM task_domain_captures c JOIN episode_continuity_seeds s ON s.seed_id=c.seed_id LEFT JOIN episode_continuity_imports i ON i.seed_id=c.seed_id WHERE c.seed_id=?1 ORDER BY c.capture_phase")?;
-        for bytes in query.query_map([seed], |row| row.get::<_, usize>(0))? {
-            material.charge_record_address(0, bytes?)?;
-        }
-        let nodes: usize=tx.query_row("SELECT COALESCE(SUM((SELECT COUNT(*) FROM json_tree(CASE WHEN c.capture_phase='first_import' THEN i.roots_json ELSE s.roots_json END))),0) FROM task_domain_captures c JOIN episode_continuity_seeds s ON s.seed_id=c.seed_id LEFT JOIN episode_continuity_imports i ON i.seed_id=c.seed_id WHERE c.seed_id=?1",[seed],|row|row.get(0))?;
-        material.charge_ids(0, nodes)?;
-    }
-    let manifests = qualification::manifests(tx, seed.as_deref())?;
-    let fixed = manifests
-        .iter()
-        .rev()
-        .find_map(|checkpoint| checkpoint.query_inventory.as_ref());
-    if let Some(fixed) = fixed {
-        ensure!(
-            fixed.agent_id == scope.agent_id,
-            "fixed Task/Input inventory crossed agent"
-        );
-        super::super::episode_snapshot::task_checkpoint::queries::validate(tx, fixed)?;
-    }
     let mut read = TaskInputReadAuthorization {
         tx,
         scope,
         seed,
-        fixed_inventory: fixed.map(|fixed| fixed.id.clone()),
         material,
     };
     read.validate_target(tx, key, task)?;
@@ -120,8 +96,12 @@ impl TaskInputReadAuthorization<'_, '_, '_> {
                 same_owner == Some(true),
                 TaskSnapshotError::ForeignRecord(key.clone())
             );
-            let alias_bytes: usize = tx.query_row("SELECT COALESCE((SELECT length(CAST(availability AS BLOB))+COALESCE(length(CAST(content_digest AS BLOB)),0)+COALESCE(length(CAST(projection_digest AS BLOB)),0) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3),0)",params![scope.agent_id,scope.identity_incarnation,key.id],|row|row.get(0))?;
-            material.charge_relation(alias_bytes)?;
+            ensure!(
+                publication(tx, scope, key)?
+                    .is_some_and(|p| p.availability == TaskAvailability::Present
+                        && p.revision == task.locator.revision),
+                TaskSnapshotError::CanonicalChanged(key.clone())
+            );
             let size = checkpoint_material_size_on(tx, key)?
                 .context("Task output canonical Task missing")?;
             material.charge_record(key, size)?;
@@ -133,8 +113,6 @@ impl TaskInputReadAuthorization<'_, '_, '_> {
                     && stored.fact == task.fact,
                 TaskSnapshotError::CanonicalChanged(key.clone())
             );
-            // A fixed qualified Task can have no current alias. Reuse the ordinary
-            // exact-member check; current tombstones still take precedence over fixed.
             let member_revision = qualification::validate_member(tx, scope, seed, key, &stored)?;
             ensure!(
                 member_revision == task.locator.revision,
@@ -167,9 +145,6 @@ impl TaskInputReadAuthorization<'_, '_, '_> {
     }
     pub(in crate::runtime_db) fn seed(&self) -> Option<&str> {
         self.seed.as_deref()
-    }
-    pub(in crate::runtime_db) fn fixed_inventory(&self) -> Option<&str> {
-        self.fixed_inventory.as_deref()
     }
     pub(in crate::runtime_db) fn charge(&mut self, bytes: usize, records: usize) -> Result<()> {
         self.material.charge_final_metadata(

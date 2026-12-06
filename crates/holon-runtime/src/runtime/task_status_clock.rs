@@ -1,6 +1,5 @@
-//! A restarted producer has no private seal for its old accepted Running input.
-//! This read-only clock proof borrows selected qualified facts; metadata cannot
-//! supply a timestamp or new Task/Message authority.
+//! Running may preserve a Task birth only with an exact expected clock or the
+//! original producer's private seal. Neither is reconstructed on restart.
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
 
@@ -18,6 +17,32 @@ use crate::types::{
     AdmissionContext, MessageDeliverySurface, MessageEnvelope, MessageKind, MessageOrigin,
     TaskKind, TaskRecord, TaskStatus,
 };
+
+pub(super) const GENERATION_MISMATCH: &str = "task_status_generation_mismatch";
+
+fn generation_mismatch() -> RuntimeError {
+    RuntimeError::new(
+        RuntimeErrorDomain::Task,
+        GENERATION_MISMATCH,
+        "Running TaskStatus could not prove the qualified Task generation",
+    )
+    .with_recovery_hint("Check the accepted status message against the original Task birth")
+}
+
+fn parse_expected_clock(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    let value = value.as_str()?;
+    // Chrono's RFC3339 parser can truncate excess fractional digits. The
+    // expected generation must be exact at the stored nanosecond precision.
+    if value
+        .split_once('.')
+        .is_some_and(|(_, fraction)| fraction.bytes().take_while(u8::is_ascii_digit).count() > 9)
+    {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|value| value.with_timezone(&Utc))
+}
 
 /// Only the original private producer registry can mint this transient
 /// association. No caller metadata or bare timestamp constructs it.
@@ -78,6 +103,17 @@ pub(super) fn qualify<'a>(
     {
         return Ok(None);
     }
+    let expected_field = message
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("task_created_at"));
+    // The header supplies only expected equality. Even when a seal exists, a
+    // present but invalid header is not a legacy message.
+    let expected = match expected_field {
+        Some(header) => parse_expected_clock(header),
+        None => seal.map(|seal| seal.0),
+    }
+    .ok_or_else(generation_mismatch)?;
     ensure!(
         tasks.coverage.active_complete,
         TaskReadError::IncompleteActive
@@ -109,31 +145,7 @@ pub(super) fn qualify<'a>(
             && matches!(&source.record, PreparedInputEvidence::Message(actual) if actual == message),
         "Running clock differs from its actual accepted Input Message"
     );
-    // The header supplies only expected equality. Missing legacy headers need
-    // an original frozen association; the time always comes from actual Task.
-    let expected_field = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("task_created_at"));
-    let association = if let Some(expected) = expected_field {
-        expected
-            .as_str()
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.with_timezone(&Utc))
-            == Some(task.created_at)
-    } else {
-        seal.is_some_and(|seal| seal.0 == task.created_at)
-            || tasks.fixed_running_generation_matches(qualified, source)?
-    };
-    ensure!(
-        association,
-        RuntimeError::new(
-            RuntimeErrorDomain::Task,
-            "task_status_generation_mismatch",
-            "Running TaskStatus could not prove the qualified Task generation",
-        )
-        .with_recovery_hint("Check the accepted status message against the original Task birth")
-    );
+    ensure!(expected == task.created_at, generation_mismatch());
     fn field<'a>(
         detail: Option<&'a serde_json::Value>,
         name: &str,

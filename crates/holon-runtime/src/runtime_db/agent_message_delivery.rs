@@ -3281,7 +3281,7 @@ mod tests {
     }
 
     #[test]
-    fn message_wait_binding_advances_canonical_alias_and_keeps_strict_reads() -> Result<()> {
+    fn message_wait_binding_advances_canonical_publication_and_keeps_strict_reads() -> Result<()> {
         let (_dir, db) = runtime_db()?;
         seed_target(&db, AgentStatus::AwakeIdle)?;
         let (task, scope) = seed_message_wait_task(&db)?;
@@ -3345,12 +3345,14 @@ mod tests {
             .commit_delivery_admission(&command, &prepared.record)?;
         assert!(replay.effects.related_task_deltas.is_empty());
         db.transaction(|tx| {
-            tx.execute(
-                "UPDATE tasks SET summary = 'raw drift',
-                 payload_json = json_set(payload_json, '$.summary', 'raw drift')
-                 WHERE task_id = ?1",
-                [&task.id],
-            )?;
+            tx.execute_batch("SAVEPOINT inconsistent_task")?;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE tasks SET summary = 'raw drift' WHERE task_id = ?1",
+                    [&task.id],
+                )?,
+                1
+            );
             let error = tasks::prepare_task_write_tx(
                 tx,
                 &scope,
@@ -3359,13 +3361,13 @@ mod tests {
             .err()
             .unwrap();
             assert!(
-                matches!(
-                    error.downcast_ref::<tasks::TaskSnapshotError>(),
-                    Some(tasks::TaskSnapshotError::CanonicalChanged(_)),
-                ),
+                error
+                    .to_string()
+                    .contains("Task normalized/payload projection mismatch"),
                 "{error:#}"
             );
-            tasks::prepare_task_domain_snapshot_tx(tx, &scope, &request)?.require_current()?;
+            tx.execute_batch("ROLLBACK TO inconsistent_task; RELEASE inconsistent_task")?;
+            tasks::load_task_domain_snapshot_tx(tx, &scope, &request)?.require_current()?;
             Ok(())
         })?;
         Ok(())

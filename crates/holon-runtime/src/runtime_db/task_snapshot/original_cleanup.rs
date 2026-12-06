@@ -207,9 +207,7 @@ pub(crate) fn prepare_original_task_result_cleanup_tx<'tx, 'connection, 'command
         );
     } else {
         ensure!(
-            checkpoint_material_size_on(tx, &result_key)?.is_none()
-                && !qualification::known_anywhere(tx, &result_key)?
-                && !tx.query_row("SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE family='result_settlement' AND record_id=?1)", [&result_key.id], |r|r.get::<_,bool>(0))?,
+            !qualification::known_anywhere(tx, &result_key)?,
             "Task cleanup cannot adopt/revive an existing Result ID"
         );
     }

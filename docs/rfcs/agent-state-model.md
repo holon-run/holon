@@ -189,6 +189,12 @@ This layer answers:
 Task state is runtime-owned. Waiting for a task should be represented as a task
 dependency or wait condition, not as an unstructured `blocked_by` string.
 
+Task output selects sources from published Messages in the same agent
+generation. The recent window includes other published Messages; historical
+lookup considers only existing Task sources. A Message prune tombstone can
+identify an exact address as pruned, but does not keep its place in output
+ordering or retain its former Task association or status.
+
 ### Wait and wake state
 
 Authoritative source: wait condition, waiting intent, timer, task result,

@@ -81,8 +81,7 @@ fn original_task_writes_preserve_sql_only_recovery_bindings_and_complete_fingerp
 }
 
 #[test]
-fn sql_only_recovery_binding_external_changes_reject_prepared_task_reads_and_writes() -> Result<()>
-{
+fn sql_only_recovery_binding_change_rejects_existing_task_write_proof() -> Result<()> {
     for bindings in [
         None,
         Some(["bound-turn", "bound-cause", "bound-correlation"]),
@@ -93,6 +92,7 @@ fn sql_only_recovery_binding_external_changes_reject_prepared_task_reads_and_wri
             write_task(tx, &record, bindings)?;
             let key = TaskKey::new(TaskFamily::Task, &record.id);
             let original = stored_on(tx, &record.agent_id, &key)?.unwrap();
+            let proof = prepare_task_write_tx(tx, &scope(), &BTreeSet::from([key.clone()]))?;
             for (index, column) in ["last_turn_id", "causation_id", "correlation_id"]
                 .iter()
                 .enumerate()
@@ -107,33 +107,33 @@ fn sql_only_recovery_binding_external_changes_reject_prepared_task_reads_and_wri
                     actual.projection_digest, original.projection_digest,
                     "{column}"
                 );
-                let read_result = load_task_domain_snapshot_tx(tx, &scope(), &request());
+                let write_error = proof.validate_task_before_tx(tx, &record.id).unwrap_err();
                 assert!(
-                    !matches!(
-                        read_result
-                            .as_ref()
-                            .err()
-                            .and_then(|e| e.downcast_ref::<TaskSnapshotError>()),
-                        Some(TaskSnapshotError::CanonicalChanged(_))
-                    ),
-                    "{column}: {read_result:?}"
-                );
-                let write_error =
-                    prepare_task_write_tx(tx, &scope(), &BTreeSet::from([key.clone()]))
-                        .err()
-                        .unwrap();
-                assert!(
-                    matches!(
-                        write_error.downcast_ref::<TaskSnapshotError>(),
-                        Some(TaskSnapshotError::CanonicalChanged(changed)) if changed == &key
-                    ),
+                    write_error
+                        .to_string()
+                        .contains("original Task proof changed"),
                     "{column}: {write_error:#}"
                 );
+                // Load-only may require explicit preparation when derived
+                // coverage changes; it no longer checks a shadow fingerprint.
+                match load_task_domain_snapshot_tx(tx, &scope(), &request()) {
+                    Ok(snapshot) => {
+                        snapshot.require_current()?;
+                    }
+                    Err(error) => assert!(
+                        matches!(
+                            error.downcast_ref::<TaskSnapshotError>(),
+                            Some(TaskSnapshotError::CoverageNeedsPreparation)
+                        ),
+                        "{column}: {error:#}"
+                    ),
+                }
                 tx.execute(
                     &format!("UPDATE tasks SET {column}=?2 WHERE task_id=?1"),
                     params![record.id, bindings.map(|values| values[index])],
                 )?;
             }
+            proof.validate_task_before_tx(tx, &record.id)?;
             load_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
             Ok(())
         })?;

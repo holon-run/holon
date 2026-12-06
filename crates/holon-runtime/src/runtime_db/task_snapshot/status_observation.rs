@@ -1,4 +1,4 @@
-//! Selected TaskStatus metadata uses accepted headers, never canonical tails.
+//! Bounded TaskStatus metadata from canonical control and delegation rows.
 use super::*;
 use crate::runtime::input_evidence_budget::serialized_bytes;
 use crate::types::{TaskKind, TaskRecord, TaskStatus};
@@ -29,9 +29,6 @@ pub(super) fn observe_with_reused_heads_tx(
     mut previous: Option<&mut TaskStatusProjectionCoverage>,
     mut charge: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskStatusProjectionCoverage> {
-    let (control_complete, delegation_complete): (bool, bool) = tx.query_row(
-        "SELECT control_observed,delegation_observed FROM task_status_source_inventory WHERE singleton=1 AND sealed=1 AND length(metadata_digest)=64", [], |row| Ok((row.get(0)?,row.get(1)?)),
-    )?;
     let mut coverage = TaskStatusProjectionCoverage::default();
     for record in selected {
         let CanonicalTaskFact::Task(task) = &record.fact else {
@@ -81,8 +78,8 @@ pub(super) fn observe_with_reused_heads_tx(
                 .context("TaskStatus head bytes overflow")?,
             20,
         )?;
-        let worktree = observe_worktree(tx, scope, task, control_complete, &mut charge)?;
-        let delegation = observe_delegation(tx, task, delegation_complete, &mut charge)?;
+        let worktree = observe_worktree(tx, scope, task, &mut charge)?;
+        let delegation = observe_delegation(tx, task, &mut charge)?;
         ensure!(
             coverage
                 .heads
@@ -101,11 +98,23 @@ pub(super) fn observe_with_reused_heads_tx(
     Ok(coverage)
 }
 
+// Project only the cleanup fields. SQLite keeps the unrelated evidence and
+// target bodies out of the Rust preflight and decode paths.
+const CONTROL_CLEANUP_SCOPE: &str = "
+    FROM control_cancellation_obligations c
+    WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.target_identity=?3
+      AND c.target_kind='worktree' AND c.state='completed'";
+
+const CONTROL_CLEANUP_FIELDS: &str = "
+    FROM json_each(c.completion_evidence_json,'$.detail.worktree') e
+    WHERE e.key IN ('cleanup_status','cleanup_reason','cleanup_error','auto_cleaned_up',
+        'changed_files','retained_for_review','actual_branch','branch_cleanup_status',
+        'branch_cleanup_error')";
+
 fn observe_worktree(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     task: &TaskRecord,
-    complete: bool,
     charge: &mut impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskWorktreeObservation> {
     let artifact = task.detail.as_ref().and_then(|v| v.get("worktree"));
@@ -121,10 +130,22 @@ fn observe_worktree(
             fields: BTreeMap::new(),
         });
     }
-    if !complete {
-        return Ok(TaskWorktreeObservation::Unavailable);
-    }
-    let (count,bytes):(usize,usize)=tx.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(target_generation_json AS BLOB))+length(CAST(fields_json AS BLOB))+256),0) FROM task_status_control_sources WHERE agent_id=?1 AND identity_incarnation=?2 AND task_id=?3",params![scope.agent_id,scope.identity_incarnation,task.id],|row|Ok((row.get(0)?,row.get(1)?)))?;
+    // Measure selected values without allocating the projected object. Quote
+    // scalars for their escaped size and allow for keys and punctuation.
+    let (count, bytes): (usize, usize) = tx.query_row(
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM(
+            length(CAST(c.target_generation_json AS BLOB))+258
+            +COALESCE((SELECT SUM(length(CAST(e.key AS BLOB))+4+CASE e.type
+                WHEN 'object' THEN length(CAST(e.value AS BLOB))
+                WHEN 'array' THEN length(CAST(e.value AS BLOB))
+                WHEN 'true' THEN 5 WHEN 'false' THEN 5 WHEN 'null' THEN 5
+                ELSE length(CAST(json_quote(e.value) AS BLOB)) END)
+                {CONTROL_CLEANUP_FIELDS}),0)),0) {CONTROL_CLEANUP_SCOPE}"
+        ),
+        params![scope.agent_id, scope.identity_incarnation, task.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     // The loader's charge_ids owns four copies. Two units cover raw JSON,
     // decoded generation/fields and the merged projection simultaneously.
     charge(
@@ -135,7 +156,18 @@ fn observe_worktree(
             .checked_mul(2)
             .context("TaskStatus cleanup count overflow")?,
     )?;
-    let nodes:usize=tx.query_row("SELECT COALESCE(SUM((SELECT COUNT(*) FROM json_tree(s.target_generation_json))+(SELECT COUNT(*) FROM json_tree(s.fields_json))),0) FROM task_status_control_sources s WHERE agent_id=?1 AND identity_incarnation=?2 AND task_id=?3",params![scope.agent_id,scope.identity_incarnation,task.id],|row|row.get(0))?;
+    let nodes: usize = tx.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(
+            (SELECT COUNT(*) FROM json_tree(c.target_generation_json))
+            +1+COALESCE((SELECT SUM(CASE e.type
+                WHEN 'object' THEN (SELECT COUNT(*) FROM json_tree(e.value))
+                WHEN 'array' THEN (SELECT COUNT(*) FROM json_tree(e.value))
+                ELSE 1 END) {CONTROL_CLEANUP_FIELDS}),0)),0) {CONTROL_CLEANUP_SCOPE}"
+        ),
+        params![scope.agent_id, scope.identity_incarnation, task.id],
+        |r| r.get(0),
+    )?;
     charge(
         0,
         nodes
@@ -149,7 +181,16 @@ fn observe_worktree(
         1,
     )?;
     let created_at = serde_json::to_value(task.created_at)?;
-    let mut query=tx.prepare("SELECT target_generation_json,fields_json FROM task_status_control_sources WHERE agent_id=?1 AND identity_incarnation=?2 AND task_id=?3 ORDER BY updated_at ASC,command_id ASC")?;
+    let mut query = tx.prepare(&format!(
+        "SELECT c.target_generation_json,
+            COALESCE((SELECT json_group_object(e.key, CASE e.type
+                WHEN 'object' THEN json(e.value) WHEN 'array' THEN json(e.value)
+                WHEN 'true' THEN json('true') WHEN 'false' THEN json('false')
+                WHEN 'null' THEN json('null') ELSE e.value END)
+                {CONTROL_CLEANUP_FIELDS}), '{{}}')
+         {CONTROL_CLEANUP_SCOPE}
+         ORDER BY c.updated_at ASC,c.command_id ASC,c.obligation_id ASC"
+    ))?;
     let mut rows = query.query(params![scope.agent_id, scope.identity_incarnation, task.id])?;
     let mut fields = BTreeMap::new();
     let mut read = 0usize;
@@ -187,21 +228,17 @@ fn rejoin_matches(generation: &Value, task: &TaskRecord) -> bool {
 fn observe_delegation(
     tx: &Transaction<'_>,
     task: &TaskRecord,
-    complete: bool,
     charge: &mut impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskDelegationObservation> {
     let Some(child) = child_id(task) else {
         return Ok(TaskDelegationObservation::Observed { latest: None });
     };
-    if !complete {
-        return Ok(TaskDelegationObservation::Unavailable);
-    }
-    let size:Option<usize>=tx.query_row("SELECT length(CAST(delegation_id AS BLOB))+length(CAST(child_agent_id AS BLOB))+length(CAST(parent_work_item_id AS BLOB))+length(CAST(child_work_item_id AS BLOB))+256 FROM task_status_delegation_sources WHERE child_agent_id=?1 ORDER BY updated_at DESC,created_at DESC,delegation_id ASC LIMIT 1",[child],|row|row.get(0)).optional()?;
+    let size:Option<usize>=tx.query_row("SELECT length(CAST(delegation_id AS BLOB))+length(CAST(child_agent_id AS BLOB))+length(CAST(parent_work_item_id AS BLOB))+length(CAST(child_work_item_id AS BLOB))+256 FROM work_item_delegations WHERE child_agent_id=?1 ORDER BY updated_at DESC,created_at DESC,delegation_id ASC LIMIT 1",[child],|row|row.get(0)).optional()?;
     let Some(size) = size else {
         return Ok(TaskDelegationObservation::Observed { latest: None });
     };
     charge(size, 7)?;
-    let latest:TaskDelegationMetadata=tx.query_row("SELECT child_agent_id,parent_work_item_id,child_work_item_id,delegation_id FROM task_status_delegation_sources WHERE child_agent_id=?1 ORDER BY updated_at DESC,created_at DESC,delegation_id ASC LIMIT 1",[child],|row|Ok(TaskDelegationMetadata {child_agent_id:row.get(0)?,parent_work_item_id:row.get(1)?,child_work_item_id:row.get(2)?,delegation_id:row.get(3)?}))?;
+    let latest:TaskDelegationMetadata=tx.query_row("SELECT child_agent_id,parent_work_item_id,child_work_item_id,delegation_id FROM work_item_delegations WHERE child_agent_id=?1 ORDER BY updated_at DESC,created_at DESC,delegation_id ASC LIMIT 1",[child],|row|Ok(TaskDelegationMetadata {child_agent_id:row.get(0)?,parent_work_item_id:row.get(1)?,child_work_item_id:row.get(2)?,delegation_id:row.get(3)?}))?;
     ensure!(
         latest.child_agent_id == child,
         "TaskStatus delegation source crossed original child"
@@ -218,7 +255,6 @@ pub(super) fn delegation_heads_match_tx(
     selected: &[Arc<QualifiedTaskFact>],
     coverage: &TaskStatusProjectionCoverage,
 ) -> Result<bool> {
-    let mut delegation_complete = None;
     for record in selected {
         let CanonicalTaskFact::Task(task) = &record.fact else {
             continue;
@@ -226,33 +262,20 @@ pub(super) fn delegation_heads_match_tx(
         let Some(child) = child_id(task) else {
             continue;
         };
-        let complete = match delegation_complete {
-            Some(value) => value,
-            None => {
-                let value: bool = tx.query_row(
-                    "SELECT delegation_observed FROM task_status_source_inventory WHERE singleton=1 AND sealed=1 AND length(metadata_digest)=64",
-                    [],
-                    |row| row.get(0),
-                )?;
-                delegation_complete = Some(value);
-                value
-            }
-        };
         let head = coverage
             .heads
             .get(&task.id)
             .context("selected Task lacks its status observation")?;
-        let latest = match (&head.delegation, complete) {
-            (TaskDelegationObservation::Unavailable, false) => continue,
-            (TaskDelegationObservation::Observed { latest }, true) => latest.as_ref(),
-            _ => return Ok(false),
+        let latest = match &head.delegation {
+            TaskDelegationObservation::Observed { latest } => latest.as_ref(),
+            TaskDelegationObservation::Unavailable => return Ok(false),
         };
         // Compare inside SQLite: a replacement's strings need not be loaded
         // or admitted to the reader's material budget on the writer.
         let matches: Option<bool> = tx
             .query_row(
                 "SELECT parent_work_item_id IS ?2 AND child_work_item_id IS ?3 AND delegation_id IS ?4
-                 FROM task_status_delegation_sources WHERE child_agent_id=?1
+                 FROM work_item_delegations WHERE child_agent_id=?1
                  ORDER BY updated_at DESC,created_at DESC,delegation_id ASC LIMIT 1",
                 params![
                     child,
@@ -270,7 +293,7 @@ pub(super) fn delegation_heads_match_tx(
     Ok(true)
 }
 
-/// Discovery only. Exact aliases and the current owner still authorize actors.
+/// Discovery only. The canonical publication and current owner still authorize actors.
 pub(in crate::runtime_db) fn sync_child_observers_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -291,11 +314,19 @@ pub(in crate::runtime_db) fn sync_child_observers_tx(
             record.locator.scope == *scope && task.agent_id == scope.agent_id,
             "TaskStatus observer index crossed scope"
         );
-        let changed=tx.execute("INSERT INTO task_status_child_observers(agent_id,identity_incarnation,task_id,child_agent_id,task_revision,content_digest,projection_digest) SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS(SELECT 1 FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3 AND availability='present' AND revision=?5 AND content_digest=?6 AND projection_digest=?7)",params![scope.agent_id,scope.identity_incarnation,task.id,child,record.locator.revision,record.locator.content_digest,record.locator.projection_digest])?;
         ensure!(
-            changed == 1,
-            "TaskStatus child observer lacks its original qualified Task alias"
+            publication(tx, scope, &record.locator.key)?
+                == Some(TaskPublication {
+                    revision: record.locator.revision,
+                    availability: TaskAvailability::Present,
+                }),
+            "TaskStatus child observer lacks its original Task publication"
         );
+        tx.execute(
+            "INSERT INTO task_status_child_observers(agent_id,identity_incarnation,task_id,child_agent_id,task_revision,content_digest,projection_digest)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![scope.agent_id,scope.identity_incarnation,task.id,child,record.locator.revision,record.locator.content_digest,record.locator.projection_digest],
+        )?;
     }
     Ok(())
 }
@@ -332,20 +363,51 @@ mod tests {
             .unwrap())
     }
 
-    #[test]
-    fn selected_status_merges_original_cleanup_and_global_delegation_without_canonical_queries(
+    fn seed_control(
+        tx: &Transaction<'_>,
+        scope: &InputEvidenceScope,
+        task: &TaskRecord,
+        command: &str,
+        fields: Value,
     ) -> Result<()> {
+        let at = repositories::timestamp(task.updated_at);
+        let generation = serde_json::json!({"created_at":task.created_at,
+            "rejoin":task.rejoin_fence().ok(),"artifact":task.detail.as_ref().unwrap()["worktree"]});
+        let evidence = serde_json::json!({
+            "detail":{"worktree":fields,"irrelevant":"unused".repeat(4096)},
+        });
+        tx.execute(
+            "INSERT INTO control_command_receipts VALUES(?1,?2,?3,1,'stop','invocation','command',?4,'{}','{}')",
+            params![scope.agent_id, scope.identity_incarnation, command, at],
+        )?;
+        tx.execute(
+            "INSERT INTO control_cancellation_obligations VALUES(?1,?2,?3,'worktree','worktree',?4,?5,?6,'completed',?6,'{}',?7)",
+            params![scope.agent_id, scope.identity_incarnation, command, task.id, generation.to_string(), at, evidence.to_string()],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn selected_status_reads_canonical_cleanup_and_global_delegation_without_shadows() -> Result<()>
+    {
         let (_home, db) = super::super::tests::fresh()?;
         let scope = super::super::tests::scope();
         let task = db.transaction(selected)?;
         let CanonicalTaskFact::Task(body) = &task.fact else {
             unreachable!()
         };
-        let generation = serde_json::json!({"created_at":body.created_at,"rejoin":body.rejoin_fence().ok(),"artifact":body.detail.as_ref().unwrap()["worktree"]});
         db.transaction(|tx| {
-            for (command,fields) in [("first",serde_json::json!({"cleanup_status":"retained","changed_files":["original.rs"]})),("later",serde_json::json!({"cleanup_reason":"original reason"}))] {
-                tx.execute("INSERT INTO task_status_control_sources VALUES(?1,?2,?3,'worktree',?4,?5,?6,?7)",params![scope.agent_id,scope.identity_incarnation,command,body.id,generation.to_string(),fields.to_string(),repositories::timestamp(body.updated_at)])?;
-            }
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS task_status_control_sources;
+                 DROP TABLE IF EXISTS task_status_delegation_sources;
+                 DROP TABLE IF EXISTS task_status_source_inventory;",
+            )?;
+            seed_control(tx, &scope, body, "first", serde_json::json!({
+                "cleanup_status":"retained","changed_files":["original.rs"],"auto_cleaned_up":false
+            }))?;
+            seed_control(tx, &scope, body, "later", serde_json::json!({
+                "cleanup_reason":"original reason","unrelated_large_field":"unused".repeat(4096)
+            }))?;
             Ok(())
         })?;
         for id in ["z-latest", "a-latest"] {
@@ -356,24 +418,26 @@ mod tests {
                 child_agent_id: "shared-child".into(),
                 child_work_item_id: "child-work".into(),
                 state: WorkItemDelegationState::Open,
-                result_summary: None,
+                result_summary: Some("not a status header".repeat(4096)),
                 created_at: body.created_at,
                 updated_at: body.updated_at,
             };
             db.work_item_delegations().upsert(&record)?;
         }
-        db.transaction(|tx| {
-            tx.execute_batch("ALTER TABLE control_cancellation_obligations RENAME TO status_control_body_forbidden;ALTER TABLE work_item_delegations RENAME TO status_delegation_body_forbidden;")?;
-            Ok(())
-        })?;
         let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
         let request = super::super::tests::request();
         let (coverage, guards) = db.transaction(|tx| {
             let mut material =
                 read_preparation::TaskReadMaterial::new(&scope, &request, Some(&ledger));
             let coverage = observe_tx(tx, &scope, std::slice::from_ref(&task), |bytes, count| {
+                ensure!(bytes < 4096, "unrelated canonical tails were charged");
                 material.charge_ids(bytes, count)
             })?;
+            assert!(delegation_heads_match_tx(
+                tx,
+                std::slice::from_ref(&task),
+                &coverage
+            )?);
             sync_child_observers_tx(tx, &scope, std::slice::from_ref(&task))?;
             Ok((coverage, material.into_guards()))
         })?;
@@ -381,7 +445,7 @@ mod tests {
         let observed = head.overlay(&task)?;
         assert_eq!(
             observed.detail.as_ref().unwrap()["worktree"],
-            serde_json::json!({"path":"/original","branch":"original","cleanup_status":"retained","changed_files":["original.rs"],"cleanup_reason":"original reason"})
+            serde_json::json!({"path":"/original","branch":"original","cleanup_status":"retained","changed_files":["original.rs"],"cleanup_reason":"original reason","auto_cleaned_up":false})
         );
         assert_eq!(
             head.child_supervision(&task)?
@@ -404,10 +468,14 @@ mod tests {
         let CanonicalTaskFact::Task(task) = &record.fact else {
             unreachable!()
         };
-        let generation = serde_json::json!({"created_at":task.created_at,"rejoin":task.rejoin_fence().ok(),"artifact":task.detail.as_ref().unwrap()["worktree"]});
         db.transaction(|tx| {
-            tx.execute("INSERT INTO task_status_control_sources VALUES(?1,?2,'nested','worktree',?3,?4,?5,?6)",params![scope.agent_id,scope.identity_incarnation,task.id,generation.to_string(),serde_json::json!({"changed_files":vec!["file";256]}).to_string(),repositories::timestamp(task.updated_at)])?;
-            Ok(())
+            seed_control(
+                tx,
+                &scope,
+                task,
+                "nested",
+                serde_json::json!({"changed_files":vec!["file";256]}),
+            )
         })?;
         let error = db
             .transaction(|tx| {

@@ -890,6 +890,13 @@ fn mark_input_evidence_pruned(
     agent_id: &str,
     target: &TargetTurn,
 ) -> Result<()> {
+    // Retention leaves a parent relation so Output can find missing children;
+    // privacy deletion erases that relation even when the child body is gone.
+    tx.execute(
+        "UPDATE input_evidence_prune_tombstones SET related_turn_id=NULL
+         WHERE agent_id=?1 AND family='transcript' AND related_turn_id=?2",
+        params![agent_id, target.turn_id],
+    )?;
     for (family, table) in INPUT_EVIDENCE_FAMILIES {
         let sql = format!(
             "INSERT INTO input_evidence_prune_tombstones

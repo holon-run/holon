@@ -1287,8 +1287,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn original_worktree_completion_records_only_cleanup_headers_and_replay_preserves_them() {
-        let f = Fixture::stop(TaskKind::WorktreeSubagentTask);
+    async fn original_worktree_completion_exposes_only_cleanup_fields_and_replay_preserves_them() {
+        let f = Fixture::stop_published(TaskKind::WorktreeSubagentTask).await;
         let target = f
             .db()
             .pending_control_obligations(&f.key.agent_id, f.key.identity_incarnation)
@@ -1302,25 +1302,30 @@ mod tests {
             "cleanup_status":"retained","retained_for_review":true,"auto_cleaned_up":false,
             "changed_files":["src/a.rs"],"cleanup_error":null}}});
         f.db()
-            .complete_control_obligation(&f.key, &target, f.time, evidence)
+            .complete_control_obligation(&f.key, &target, f.time, evidence.clone())
             .unwrap();
-        let read = || {
-            f.db().connection().unwrap().query_row(
-            "SELECT target_generation_json,fields_json FROM task_status_control_sources WHERE agent_id=?1 AND identity_incarnation=?2 AND command_id=?3 AND obligation_id=?4",
-            rusqlite::params![f.key.agent_id,f.key.identity_incarnation,f.key.command_id,target.obligation_id],
-            |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).unwrap()
-        };
+        let read = || f.db().control_obligation(&f.key, &target).unwrap().unwrap();
         let saved = read();
-        assert_eq!(
-            serde_json::from_str::<Value>(&saved.0).unwrap(),
-            target.target_generation
-        );
-        let fields: Value = serde_json::from_str(&saved.1).unwrap();
-        assert_eq!(
-            fields,
+        assert_eq!(saved.target, target);
+        assert_eq!(saved.state, ControlObligationState::Completed);
+        assert_eq!(saved.completion_evidence, Some(evidence));
+
+        let mut expected = original.clone();
+        let worktree = expected.detail.as_mut().unwrap()["worktree"]
+            .as_object_mut()
+            .unwrap();
+        worktree.extend(
             json!({"cleanup_status":"retained","retained_for_review":true,
-            "auto_cleaned_up":false,"changed_files":["src/a.rs"],"cleanup_error":null})
+                "auto_cleaned_up":false,"changed_files":["src/a.rs"],"cleanup_error":null})
+            .as_object()
+            .unwrap()
+            .clone(),
         );
+        let overlay = || {
+            overlay_control_worktree_evidence(f.db(), &original, f.key.identity_incarnation)
+                .unwrap()
+        };
+        assert_eq!(overlay(), expected);
         f.db()
             .complete_control_obligation(
                 &f.key,
@@ -1332,19 +1337,21 @@ mod tests {
         assert_eq!(
             read(),
             saved,
-            "completed replay cannot replace accepted source headers"
+            "completed replay cannot replace accepted original cleanup evidence"
         );
-        let count: u64 = f
+        assert_eq!(overlay(), expected);
+        let completed: u64 = f
             .db()
             .connection()
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM task_status_control_sources",
+                "SELECT COUNT(*) FROM control_cancellation_obligations
+                 WHERE target_kind='worktree' AND state='completed'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(completed, 1);
         assert_eq!(
             f.db().tasks().latest(&f.task.id).unwrap().unwrap(),
             original
@@ -1352,7 +1359,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_header_failure_rolls_back_the_actual_control_completion() {
+    async fn cleanup_observation_failure_rolls_back_the_actual_control_completion() {
         let f = Fixture::stop(TaskKind::WorktreeSubagentTask);
         let target = f
             .db()
@@ -1362,31 +1369,40 @@ mod tests {
             .find(|(_, target)| target.target_kind == ControlCancellationKind::Worktree)
             .unwrap()
             .1;
-        f.db().connection().unwrap().execute_batch(
-            "CREATE TRIGGER fail_control_cleanup_header BEFORE INSERT ON task_status_control_sources BEGIN SELECT RAISE(ABORT,'cleanup metadata failure'); END;").unwrap();
+        let before = f.db().control_obligation(&f.key, &target).unwrap().unwrap();
+        assert_eq!(before.state, ControlObligationState::Pending);
+        assert!(before.completion_evidence.is_none());
+        // Let the real CAS succeed, then perturb its observation so the
+        // post-write check fails and both writes must roll back together.
+        f.db()
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER hide_completed_worktree AFTER UPDATE ON control_cancellation_obligations
+                 WHEN OLD.state='pending' AND NEW.state='completed' AND NEW.target_kind='worktree'
+                 BEGIN
+                     UPDATE control_cancellation_obligations SET state='needs_attention'
+                     WHERE agent_id=NEW.agent_id AND identity_incarnation=NEW.identity_incarnation
+                       AND command_id=NEW.command_id AND obligation_id=NEW.obligation_id;
+                 END;",
+            )
+            .unwrap();
         let error = f
             .db()
             .complete_control_obligation(
                 &f.key,
                 &target,
-                f.time,
+                f.time + chrono::Duration::seconds(1),
                 json!({"detail":{"worktree":{"cleanup_status":"retained"}}}),
             )
             .unwrap_err();
-        assert!(format!("{error:#}").contains("cleanup metadata failure"));
-        let saved = f.db().control_obligation(&f.key, &target).unwrap().unwrap();
-        assert_eq!(saved.state, ControlObligationState::Pending);
-        assert!(saved.completion_evidence.is_none());
-        let count: u64 = f
-            .db()
-            .connection()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM task_status_control_sources",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 0);
+        assert_eq!(
+            error.to_string(),
+            "Control completion omitted its actual cleanup metadata"
+        );
+        assert_eq!(
+            f.db().control_obligation(&f.key, &target).unwrap(),
+            Some(before)
+        );
     }
 }

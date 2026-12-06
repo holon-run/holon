@@ -10,9 +10,8 @@ use crate::{
 
 // The original predicates follow these exact source/Result/attempt edges. This
 // integer-only gate precedes their body reads; it neither adopts nor publishes
-// any of the addressed canonical records. Their existing wait scans remain
-// charged, but only selected claims and reply receipts extend the body frontier.
-// Exact references also charge stale foreign bodies before canonical rejection.
+// any addressed record. Include explicit stale addresses in the charge: some
+// legacy predicates still read their body before ruling them out.
 const MATERIAL: &str = "
 WITH RECURSIVE
 selected AS (
@@ -132,7 +131,7 @@ fn preflight_predicate_tx(
         scope.agent_id,
         source.id,
         source.source_refs.get("task_result_message_id"),
-        identity
+        identity,
     ];
     let (count, bytes): (usize, usize) = tx.query_row(
         &format!("{MATERIAL} SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM bodies"),
@@ -241,27 +240,26 @@ pub(super) fn observe_tx(
         })
         .collect();
     for source_id in &request.capture.recovery_source_ids {
-        // Only a fixed/original ACK header can name a source in this incarnation.
-        const SOURCE: &str = "FROM messages m JOIN task_message_order_headers h
-          ON h.agent_id=m.agent_id AND h.evidence_id=m.evidence_id AND h.message_id=m.message_id
+        const SOURCE: &str = "FROM messages m
           WHERE m.agent_id=?1 AND m.identity_incarnation=?2 AND m.message_id=?3
-            AND h.identity_incarnation=m.identity_incarnation
-            AND h.revision=m.input_evidence_revision
+            AND m.input_evidence_revision>0 AND m.evidence_id=?3
             AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
               WHERE p.agent_id=m.agent_id AND p.identity_incarnation=m.identity_incarnation
                 AND p.family='message' AND p.record_id=m.evidence_id)";
-        let bytes: Option<usize> = tx.query_row(
-            &format!("SELECT length(CAST(m.payload_json AS BLOB))+length(CAST(h.content_digest AS BLOB)) {SOURCE}"),
-            params![scope.agent_id,scope.identity_incarnation,source_id],
-            |row| row.get(0),
-        ).optional()?;
+        let bytes: Option<usize> = tx
+            .query_row(
+                &format!("SELECT length(CAST(m.payload_json AS BLOB)) {SOURCE}"),
+                params![scope.agent_id, scope.identity_incarnation, source_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         // An unavailable selector is not a negative predicate observation.
         // Reject preparation instead of returning incomplete recovery coverage.
         let bytes = bytes
             .ok_or_else(|| TaskReadError::IncompleteRecoverySource(source_id.clone()))
             .with_context(|| {
                 format!(
-                    "Task recovery source {source_id} is missing or unavailable from its original Message ACK/header"
+                    "Task recovery source {source_id} is missing or unavailable in its canonical scope"
                 )
             })?;
         observe_material(1, bytes, Some(request))?;
@@ -277,17 +275,11 @@ pub(super) fn observe_tx(
                 .context("recovery source nodes overflow")?,
             nodes,
         )?;
-        let (raw, digest): (String, String) = tx.query_row(
-            &format!("SELECT m.payload_json,h.content_digest {SOURCE}"),
+        let raw: String = tx.query_row(
+            &format!("SELECT m.payload_json {SOURCE}"),
             params![scope.agent_id, scope.identity_incarnation, source_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
-        if format!("{:x}", Sha256::digest(raw.as_bytes())) != digest {
-            tracing::debug!(
-                source_id = %source_id,
-                "Task recovery source shadow digest drifted from canonical Message payload; trusting canonical row"
-            );
-        }
         let source: MessageEnvelope = serde_json::from_str(&raw)?;
         ensure!(
             source.id == *source_id && source.agent_id == scope.agent_id,

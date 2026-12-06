@@ -260,7 +260,25 @@ async fn revoke_promise(
                 };
                 forged.source_refs.insert(key.into(), "wrong".into());
             }
-            runtime.runtime_db().messages().upsert(&forged).unwrap();
+            // Inject an unproven recovery source, not a malformed evidence
+            // row. Startup must reach the exact-source fence before deciding
+            // whether to retain the promise.
+            runtime
+                .runtime_db()
+                .transaction(|tx| {
+                    let payload = serde_json::to_string(&forged)?;
+                    let hash = crate::runtime_db::evidence::content_hash(&payload);
+                    assert_eq!(
+                        tx.execute(
+                            "UPDATE messages SET payload_json = ?2, content_hash = ?3
+                             WHERE message_id = ?1",
+                            rusqlite::params![forged.id, payload, hash],
+                        )?,
+                        1
+                    );
+                    Ok(())
+                })
+                .unwrap();
         }
         _ => panic!("unknown promise revocation: {revoke}"),
     }

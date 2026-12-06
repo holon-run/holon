@@ -416,17 +416,7 @@ impl StartupTaskMetadataProof<'_, '_, '_> {
                         .revision
                         .checked_add(1)
                         .context("startup Task revision overflow")?;
-                    upsert_alias(
-                        tx,
-                        &scope.scope,
-                        &key,
-                        &Alias {
-                            revision: next,
-                            availability: TaskAvailability::Present,
-                            digest: Some(after.digest()),
-                            projection_digest: Some(after.projection_digest),
-                        },
-                    )?;
+                    publish_owned(tx, &scope.scope, &key, next)?;
                     scope.canonical_changed = true;
                 }
             }

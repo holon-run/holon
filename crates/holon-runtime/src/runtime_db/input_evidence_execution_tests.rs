@@ -141,7 +141,9 @@ fn pruning_a_native_attempt_preserves_the_allocation_ordinal_after_reload() -> R
         [id],
     )?;
     tx.execute(
-        "INSERT INTO input_evidence_prune_tombstones VALUES('agent',1,'attempt',?1,2)",
+        "INSERT INTO input_evidence_prune_tombstones
+           (agent_id,identity_incarnation,family,record_id,prune_revision)
+         VALUES('agent',1,'attempt',?1,2)",
         [id],
     )?;
     let delta = prune_tx(

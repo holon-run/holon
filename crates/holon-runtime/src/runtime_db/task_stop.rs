@@ -20,7 +20,7 @@ use crate::{
             OwnedBytesEstimate,
         },
         resident_input_evidence::InputEvidenceScope,
-        resident_task::{TaskFactLocator, TaskFamily},
+        resident_task::{TaskAvailability, TaskFactLocator, TaskFamily},
     },
     types::{
         AuthorityClass, MessageDeliverySurface, MessageEnvelope, MessageKind, MessageOrigin,
@@ -540,6 +540,11 @@ pub(crate) fn prepare_task_stop_tx<'tx, 'connection>(
         crate::runtime::task_generation::TaskRejoinGeneration::of(before).is_some(),
         "TaskStop original Task has an invalid rejoin generation"
     );
+    ensure!(
+        super::task_snapshot::publication(tx, &intent.task.scope, &intent.task.key)?
+            .is_some_and(|p| p.revision == intent.task.revision && is_present_task(p)),
+        "TaskStop original Task locator changed"
+    );
     let actual = super::task_snapshot::prepare_task_sql_readback_tx(
         tx,
         &intent.task.scope,
@@ -553,21 +558,6 @@ pub(crate) fn prepare_task_stop_tx<'tx, 'connection>(
             && actual.projection_digest == intent.task.projection_digest,
         "TaskStop original canonical Task differs"
     );
-    let alias: Option<(u64, String, Option<String>, Option<String>)> = tx.query_row(
-        "SELECT revision,availability,content_digest,projection_digest FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",
-        params![intent.task.scope.agent_id,intent.task.scope.identity_incarnation,intent.task.key.id],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
-    ).optional()?;
-    ensure!(
-        alias
-            == Some((
-                intent.task.revision,
-                "present".into(),
-                Some(intent.task.content_digest.clone()),
-                Some(intent.task.projection_digest.clone())
-            )),
-        "TaskStop original Task locator changed"
-    );
     Ok(TaskStopWriteProof {
         tx,
         prepared,
@@ -578,6 +568,10 @@ pub(crate) fn prepare_task_stop_tx<'tx, 'connection>(
         _budget: budget,
         _original_budget: actual.budget,
     })
+}
+
+pub(super) fn is_present_task(publication: super::task_snapshot::TaskPublication) -> bool {
+    publication.availability == TaskAvailability::Present
 }
 
 impl TaskStopWriteProof<'_, '_> {

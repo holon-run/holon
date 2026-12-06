@@ -1,3 +1,6 @@
+use super::super::retired_tables_test_support::{
+    drop_retired_task_tables, ensure_retired_task_tables_absent,
+};
 use super::*;
 use crate::{
     domain::execution_protocol::{ExecutionAttempt, ExecutionProtocolCommand},
@@ -18,6 +21,12 @@ use crate::{
         AdmissionContext, AgentStatus, MessageDeliverySurface, QueueEntryRecord, QueueEntryStatus,
     },
 };
+
+fn fresh_without_retired_task_tables() -> Result<(tempfile::TempDir, RuntimeDb)> {
+    let (dir, db) = fresh()?;
+    db.transaction(|tx| drop_retired_task_tables(tx))?;
+    Ok((dir, db))
+}
 
 fn seed(
     db: &RuntimeDb,
@@ -187,6 +196,47 @@ fn seed_with_attempt(
         Ok((domain,result.result_identity))
     })
 }
+
+fn insert_unowned_admitted_result(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    message_id: &str,
+    activation_id: &str,
+) -> Result<TaskKey> {
+    let mut terminal = task(task_id, TaskStatus::Completed);
+    terminal.detail = Some(
+        serde_json::json!({"rejoin_obligation_id":terminal.id,"rejoin_generation":1,"parent_turn_id":"original-parent"}),
+    );
+    let mut message = MessageEnvelope::new(
+        "task-agent",
+        MessageKind::TaskResult,
+        MessageOrigin::Task {
+            task_id: terminal.id.clone(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        Priority::Next,
+        MessageBody::Text {
+            text: "original result".into(),
+        },
+    );
+    message.id = message_id.into();
+    message.task_id = Some(terminal.id.clone());
+    message.created_at = at();
+    terminal.parent_message_id = Some(message.id.clone());
+    let (message, _) = append_message_tx(tx, &message)?;
+    let mut result = TaskResultSettlementRecord::pending(&terminal, &message, at())?
+        .context("pending original Result missing")?;
+    result.state = TaskResultSettlementState::CallerAdmitted;
+    result.activation_id = Some(activation_id.into());
+    result.admitted_at = Some(at());
+    repositories::upsert_task_tx(tx, &terminal)?;
+    upsert_pending_tx(tx, &result)?;
+    Ok(TaskKey::new(
+        TaskFamily::ResultSettlement,
+        &result.result_identity,
+    ))
+}
+
 fn recover(
     db: &RuntimeDb,
     lease: &RuntimeDbLock,
@@ -257,7 +307,7 @@ fn startup_finalization_registers_original_task_result_version() -> Result<()> {
     ] {
         for initially_interrupted in [false, true] {
             for has_coverage in [false, true] {
-                let (dir, db) = fresh()?;
+                let (dir, db) = fresh_without_retired_task_tables()?;
                 let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
                 let (_, id) = seed(&db, &ledger)?;
                 let path = dir.path().join("startup-maintenance.lock");
@@ -267,32 +317,53 @@ fn startup_finalization_registers_original_task_result_version() -> Result<()> {
                 if initially_interrupted {
                     recover(&db, &lease, &path, &guard, &ledger)?;
                 }
+                let key = TaskKey::new(TaskFamily::ResultSettlement, &id);
                 if !has_coverage {
-                    db.connection()?
-                        .execute_batch("DELETE FROM task_domain_current; UPDATE task_domain_records SET revision=1;")?;
+                    db.transaction(|tx| {
+                        // Model owned facts at the initial revision, with no
+                        // persisted coverage row from which to read that revision.
+                        tx.execute("DELETE FROM task_domain_current", [])?;
+                        tx.execute("UPDATE tasks SET task_publication_revision=1 WHERE identity_incarnation IS NOT NULL", [])?;
+                        tx.execute("UPDATE task_result_settlements SET task_publication_revision=1 WHERE identity_incarnation IS NOT NULL", [])?;
+                        Ok(())
+                    })?;
                 }
+                let (prior_result, prior_revision) = db.transaction(|tx| {
+                    Ok((
+                        publication(tx, &scope(), &key)?.context("original Result not owned")?,
+                        current_coverage(tx, &scope())?.map_or(1, |coverage| coverage.revision),
+                    ))
+                })?;
                 attach_terminal_source(&db, kind)?;
                 recover(&db, &lease, &path, &guard, &ledger)?;
                 db.transaction(|tx| {
-                    let key = TaskKey::new(TaskFamily::ResultSettlement, &id);
                     let stored =
                         stored_on(tx, "task-agent", &key)?.context("settled Result missing")?;
                     let CanonicalTaskFact::ResultSettlement(result) = &stored.fact else {
                         unreachable!()
                     };
                     assert_eq!(result.state, TaskResultSettlementState::Settled);
-                    qualification::validate_member(
+                    let revision = qualification::validate_member(
                         tx,
                         &scope(),
                         binding(tx, &scope())?.as_deref(),
                         &key,
                         &stored,
                     )?;
+                    assert_eq!(revision, prior_revision + 1);
+                    assert!(revision > prior_result.revision);
                     prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
                         .require_current()?;
+                    ensure_retired_task_tables_absent(tx)?;
                     Ok(())
                 })?;
                 recover(&db, &lease, &path, &guard, &ledger)?;
+                assert_eq!(
+                    db.transaction(|tx| publication(tx, &scope(), &key))?
+                        .unwrap()
+                        .revision,
+                    prior_revision + 1
+                );
             }
         }
     }
@@ -301,18 +372,23 @@ fn startup_finalization_registers_original_task_result_version() -> Result<()> {
 
 #[test]
 fn startup_finalization_result_ack_failure_rolls_back_original_writes() -> Result<()> {
-    let (dir, db) = fresh()?;
+    let (dir, db) = fresh_without_retired_task_tables()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let (_, id) = seed(&db, &ledger)?;
     attach_terminal_source(&db, crate::types::TurnTerminalKind::Aborted)?;
+    let key = TaskKey::new(TaskFamily::ResultSettlement, &id);
+    let original_queue = current_queue(&db, &ledger)?;
     let original = db.transaction(|tx| {
-        stored_on(
-            tx,
-            "task-agent",
-            &TaskKey::new(TaskFamily::ResultSettlement, &id),
-        )
+        Ok((
+            stored_on(tx, "task-agent", &key)?,
+            publication(tx, &scope(), &key)?,
+        ))
     })?;
-    db.connection()?.execute_batch("CREATE TRIGGER fail_startup_result_ack BEFORE INSERT ON task_domain_records WHEN NEW.family='result_settlement' BEGIN SELECT RAISE(ABORT,'startup Result ACK failed'); END;")?;
+    db.connection()?.execute_batch(
+        "CREATE TRIGGER fail_startup_result_ack BEFORE UPDATE OF task_publication_revision ON task_result_settlements
+         WHEN OLD.state='settled' AND NEW.task_publication_revision IS NOT OLD.task_publication_revision
+         BEGIN SELECT RAISE(ABORT,'startup Result ACK failed'); END;",
+    )?;
     let path = dir.path().join("startup-maintenance.lock");
     let lease = RuntimeDbLock::try_lock(&path)?;
     let handoff = tokio::sync::Mutex::new(());
@@ -323,52 +399,74 @@ fn startup_finalization_result_ack_failure_rolls_back_original_writes() -> Resul
     )
     .contains("startup Result ACK failed"));
     db.transaction(|tx| {
-        assert_eq!(stored_on(tx, "task-agent", &TaskKey::new(TaskFamily::ResultSettlement, &id))?, original);
+        assert_eq!(
+            (stored_on(tx, "task-agent", &key)?, publication(tx, &scope(), &key)?),
+            original
+        );
         assert_eq!(tx.query_row("SELECT lifecycle_state FROM execution_protocol_attempts WHERE attempt_id='activation:message:startup-task-source'", [], |r| r.get::<_,String>(0))?, "open");
         assert_eq!(tx.query_row("SELECT COUNT(*) FROM audit_events WHERE kind='startup_interrupted_attempt_finalized'", [], |r| r.get::<_,u64>(0))?, 0);
         Ok(())
     })?;
-    assert_eq!(current_queue(&db, &ledger)?.0, QueueEntryStatus::Dequeued);
+    assert_eq!(original_queue.0, QueueEntryStatus::Dequeued);
+    assert_eq!(current_queue(&db, &ledger)?, original_queue);
+    db.transaction(|tx| ensure_retired_task_tables_absent(tx))?;
     Ok(())
 }
 
 #[test]
 fn startup_finalization_does_not_adopt_unqualified_result() -> Result<()> {
-    let (dir, db) = fresh()?;
+    let (dir, db) = fresh_without_retired_task_tables()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let (_, id) = seed(&db, &ledger)?;
+    seed(&db, &ledger)?;
     attach_terminal_source(&db, crate::types::TurnTerminalKind::Aborted)?;
-    db.connection()?.execute(
-        "DELETE FROM task_domain_records WHERE family='result_settlement' AND record_id=?1",
-        [&id],
-    )?;
+    let key = db.transaction(|tx| {
+        insert_unowned_admitted_result(
+            tx,
+            "late-startup-task",
+            "late-startup-result",
+            "activation:message:startup-task-source",
+        )
+    })?;
     let path = dir.path().join("startup-maintenance.lock");
     let lease = RuntimeDbLock::try_lock(&path)?;
     let handoff = tokio::sync::Mutex::new(());
     let guard = handoff.try_lock().unwrap();
     recover(&db, &lease, &path, &guard, &ledger)?;
     db.transaction(|tx| {
-        let key = TaskKey::new(TaskFamily::ResultSettlement, &id);
-        assert!(alias(tx, &scope(), &key)?.is_none());
-        assert!(qualification::validate_member(
-            tx,
-            &scope(),
-            None,
-            &key,
-            &stored_on(tx, "task-agent", &key)?.unwrap()
-        )
-        .is_err());
+        let stored = stored_on(tx, "task-agent", &key)?.context("late Result body missing")?;
+        assert!(is_raw_owned_address(tx, "task-agent", &key)?);
+        assert_eq!(publication(tx, &scope(), &key)?, None);
+        let error = qualification::validate_member(tx, &scope(), None, &key, &stored)
+            .expect_err("late Result must stay ineligible");
+        assert!(matches!(
+            error.downcast_ref::<TaskSnapshotError>(),
+            Some(TaskSnapshotError::NeedsPreparation(actual)) if actual == &key
+        ));
+        ensure_retired_task_tables_absent(tx)?;
         Ok(())
     })
 }
 
 #[test]
-fn startup_finalization_rejects_changed_original_result_version() -> Result<()> {
+fn startup_finalization_rejects_inconsistent_canonical_result() -> Result<()> {
     let (dir, db) = fresh()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     seed(&db, &ledger)?;
     attach_terminal_source(&db, crate::types::TurnTerminalKind::Aborted)?;
-    db.connection()?.execute("UPDATE task_result_settlements SET updated_at='2026-10-02T00:00:00.000Z',payload_json=json_set(payload_json,'$.updated_at','2026-10-02T00:00:00Z')", [])?;
+    // Keep the accepted payload so the normalized projection contradicts it.
+    // An internally consistent offline rewrite is not a publication revision.
+    db.transaction(|tx| {
+        drop_retired_task_tables(tx)?;
+        assert_eq!(
+            tx.execute(
+                "UPDATE task_result_settlements SET updated_at='2026-10-02T00:00:00.000Z'
+                 WHERE activation_id='activation:message:startup-task-source'",
+                [],
+            )?,
+            1
+        );
+        Ok(())
+    })?;
     let path = dir.path().join("startup-maintenance.lock");
     let lease = RuntimeDbLock::try_lock(&path)?;
     let handoff = tokio::sync::Mutex::new(());
@@ -377,13 +475,14 @@ fn startup_finalization_rejects_changed_original_result_version() -> Result<()> 
         "{:#}",
         recover(&db, &lease, &path, &guard, &ledger).unwrap_err()
     )
-    .contains("Task canonical body/projection changed"));
+    .contains("Task normalized/payload projection mismatch"));
     assert_eq!(db.connection()?.query_row("SELECT lifecycle_state FROM execution_protocol_attempts WHERE attempt_id='activation:message:startup-task-source'", [], |r| r.get::<_,String>(0))?, "open");
     Ok(())
 }
 
 #[test]
-fn startup_finalization_unbound_result_advances_only_original_fixed_version() -> Result<()> {
+fn startup_finalization_unbound_settles_only_original_result_without_granting_ownership(
+) -> Result<()> {
     use crate::runtime_db::input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("runtime.sqlite");
@@ -392,42 +491,32 @@ fn startup_finalization_unbound_result_advances_only_original_fixed_version() ->
     for migration in MIGRATIONS.iter().filter(|m| m.version <= 89) {
         apply_migration(&mut connection, migration)?;
     }
-    let id;
-    {
+    let (key, unrelated) = {
         let tx = connection.transaction()?;
         upsert_agent_state_tx(&tx, &AgentState::new("task-agent"))?;
-        let mut terminal = task("unbound-startup-task", TaskStatus::Completed);
-        terminal.detail = Some(
-            serde_json::json!({"rejoin_obligation_id":terminal.id,"rejoin_generation":1,"parent_turn_id":"original-parent"}),
-        );
-        let mut message = MessageEnvelope::new(
-            "task-agent",
-            MessageKind::TaskResult,
-            MessageOrigin::Task {
-                task_id: terminal.id.clone(),
-            },
-            AuthorityClass::RuntimeInstruction,
-            Priority::Next,
-            MessageBody::Text {
-                text: "original result".into(),
-            },
-        );
-        message.id = "unbound-startup-result".into();
-        message.task_id = Some(terminal.id.clone());
-        terminal.parent_message_id = Some(message.id.clone());
-        let (message, _) = append_message_tx(&tx, &message)?;
-        let mut result = TaskResultSettlementRecord::pending(&terminal, &message, at())?.unwrap();
-        result.state = TaskResultSettlementState::CallerAdmitted;
-        result.activation_id = Some("unbound-original-activation".into());
-        result.admitted_at = Some(at());
-        id = result.result_identity.clone();
-        repositories::upsert_task_tx(&tx, &terminal)?;
-        upsert_pending_tx(&tx, &result)?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)", [repositories::timestamp(at())])?;
+        let key = insert_unowned_admitted_result(
+            &tx,
+            "unbound-startup-task",
+            "unbound-startup-result",
+            "unbound-original-activation",
+        )?;
+        let unrelated = insert_unowned_admitted_result(
+            &tx,
+            "unbound-unrelated-task",
+            "unbound-unrelated-result",
+            "unbound-unrelated-activation",
+        )?;
+        tx.execute(
+            "INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at)
+             VALUES('context_episode_anchors',1,'complete','db',?1)",
+            [repositories::timestamp(at())],
+        )?;
         tx.commit()?;
-    }
+        (key, unrelated)
+    };
     drop(connection);
     let db = RuntimeDb::open_and_migrate(&path, dir.path().join("runtime.lock"))?;
+    db.transaction(|tx| drop_retired_task_tables(tx))?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let lock_path = dir.path().join("startup-maintenance.lock");
     let lease = RuntimeDbLock::try_lock(&lock_path)?;
@@ -437,6 +526,16 @@ fn startup_finalization_unbound_result_advances_only_original_fixed_version() ->
         ExclusiveStartupInputRecovery::for_pre_activation_host(&db, &lease, &lock_path, &held)?;
     db.transaction(|tx| {
         let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
+        let original = stored_on(tx, "task-agent", &key)?.context("original Result missing")?;
+        let untouched =
+            stored_on(tx, "task-agent", &unrelated)?.context("unrelated Result missing")?;
+        let CanonicalTaskFact::ResultSettlement(original) = original.fact else {
+            unreachable!()
+        };
+        assert_eq!(original.state, TaskResultSettlementState::CallerAdmitted);
+        assert!(is_raw_owned_address(tx, "task-agent", &key)?);
+        let settled_at = at() + Duration::seconds(1);
+        let disposition = results::TaskResultSettlementDisposition::InterruptedReplaySourceFinal;
         let mut metadata = prepare_exclusive_startup_task_metadata_tx(
             tx,
             &cap,
@@ -450,8 +549,8 @@ fn startup_finalization_unbound_result_advances_only_original_fixed_version() ->
                 tx,
                 "task-agent",
                 "unbound-original-activation",
-                results::TaskResultSettlementDisposition::InterruptedReplaySourceFinal,
-                at() + Duration::seconds(1)
+                disposition,
+                settled_at,
             )?,
             1
         );
@@ -461,12 +560,26 @@ fn startup_finalization_unbound_result_advances_only_original_fixed_version() ->
             "temporary Result bodies must release their guards before the next activation"
         );
         metadata.finish(tx, &BTreeMap::new())?;
-        let key = TaskKey::new(TaskFamily::ResultSettlement, &id);
-        let actual = stored_on(tx, "task-agent", &key)?.unwrap();
-        assert_eq!(
-            qualification::eligible_digest(tx, Some(&seed.seed_id), &key)?,
-            Some((actual.digest(), actual.projection_digest))
-        );
+        let actual = stored_on(tx, "task-agent", &key)?.context("settled Result missing")?;
+        let CanonicalTaskFact::ResultSettlement(actual) = actual.fact else {
+            unreachable!()
+        };
+        assert_eq!(actual.state, TaskResultSettlementState::Settled);
+        assert_eq!(actual.source, original.source);
+        assert_eq!(actual.activation_id, original.activation_id);
+        assert_eq!(actual.disposition, Some(disposition));
+        assert_eq!(actual.settled_at, Some(settled_at));
+        assert_eq!(stored_on(tx, "task-agent", &unrelated)?, Some(untouched));
+        for key in [
+            key.clone(),
+            unrelated.clone(),
+            TaskKey::new(TaskFamily::Task, "unbound-startup-task"),
+            TaskKey::new(TaskFamily::Task, "unbound-unrelated-task"),
+        ] {
+            assert!(is_raw_owned_address(tx, "task-agent", &key)?);
+            assert_eq!(publication(tx, &scope(), &key)?, None);
+        }
+        assert_eq!(legacy_seed_recovery_scope_tx(tx, "task-agent")?, seed);
         assert_eq!(
             tx.query_row("SELECT COUNT(*) FROM agent_identities", [], |r| r
                 .get::<_, u64>(0))?,
@@ -477,11 +590,7 @@ fn startup_finalization_unbound_result_advances_only_original_fixed_version() ->
                 .get::<_, u64>(0))?,
             0
         );
-        assert_eq!(
-            tx.query_row("SELECT COUNT(*) FROM task_domain_records", [], |r| r
-                .get::<_, u64>(0))?,
-            0
-        );
+        ensure_retired_task_tables_absent(tx)?;
         Ok(())
     })
 }
@@ -557,13 +666,26 @@ fn exclusive_startup_noncanonical_source_attempt_stays_quarantined() -> Result<(
 #[test]
 fn exclusive_startup_invalidates_only_derived_task_metadata_then_named_prepare_rebuilds(
 ) -> Result<()> {
-    let (dir, db) = fresh()?;
+    let (dir, db) = fresh_without_retired_task_tables()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let (old, id) = seed(&db, &ledger)?;
     assert!(old.coverage().result_metadata[&id].activation_open);
     let original_current = current_queue(&db, &ledger)?;
     assert_eq!(original_current.0, QueueEntryStatus::Dequeued);
-    let aliases=db.transaction(|tx|Ok(tx.query_row("SELECT group_concat(family||record_id||content_digest||projection_digest,'|') FROM task_domain_records ORDER BY family,record_id",[],|r|r.get::<_,String>(0))?))?;
+    let keys = [
+        TaskKey::new(TaskFamily::Task, "startup-metadata-task"),
+        TaskKey::new(TaskFamily::ResultSettlement, &id),
+    ];
+    let original = db.transaction(|tx| {
+        keys.iter()
+            .map(|key| {
+                Ok((
+                    publication(tx, &scope(), key)?,
+                    stored_on(tx, "task-agent", key)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
     let path = dir.path().join("startup-maintenance.lock");
     let lease = RuntimeDbLock::try_lock(&path)?;
     let handoff = tokio::sync::Mutex::new(());
@@ -573,14 +695,33 @@ fn exclusive_startup_invalidates_only_derived_task_metadata_then_named_prepare_r
     assert_eq!(recovered_current.0, QueueEntryStatus::Interrupted);
     assert!(recovered_current.1 > original_current.1);
     db.transaction(|tx| {
-        let coverage=current_coverage(tx,&scope())?.context("metadata missing")?;
-        assert_eq!(coverage.revision,old.coverage().revision+1);
-        assert!(!coverage.active_complete && !coverage.unsettled_complete && !coverage.stop.pending_complete);
+        let coverage = current_coverage(tx, &scope())?.context("metadata missing")?;
+        assert_eq!(coverage.revision, old.coverage().revision + 1);
+        assert!(
+            !coverage.active_complete
+                && !coverage.unsettled_complete
+                && !coverage.stop.pending_complete
+        );
         assert!(coverage.observations.is_empty());
-        assert_eq!(tx.query_row("SELECT group_concat(family||record_id||content_digest||projection_digest,'|') FROM task_domain_records ORDER BY family,record_id",[],|r|r.get::<_,String>(0))?,aliases);
-        assert!(load_task_domain_snapshot_tx(tx,&scope(),&request()).is_err(),"ordinary capture cannot bootstrap an invalidated view");
-        let current=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&request(),&ledger)?.require_current()?.resident;
-        assert_eq!(current.coverage().revision,coverage.revision);
+        for (key, expected) in keys.iter().zip(&original) {
+            assert_eq!(
+                &(
+                    publication(tx, &scope(), key)?,
+                    stored_on(tx, "task-agent", key)?
+                ),
+                expected
+            );
+        }
+        ensure_retired_task_tables_absent(tx)?;
+        assert!(
+            load_task_domain_snapshot_tx(tx, &scope(), &request()).is_err(),
+            "ordinary capture cannot bootstrap an invalidated view"
+        );
+        let current =
+            prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), &request(), &ledger)?
+                .require_current()?
+                .resident;
+        assert_eq!(current.coverage().revision, coverage.revision);
         assert!(!current.coverage().result_metadata[&id].activation_open);
         Ok(())
     })?;

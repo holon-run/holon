@@ -25308,7 +25308,7 @@ mod tests {
             .iter()
             .any(|task| task == &original_task));
         let qualified: bool = host.runtime_db().connection().unwrap().query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3 AND availability='present')",
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND task_id=?3 AND task_publication_revision>0)",
             rusqlite::params![parent_agent_id, original_parent.instance_incarnation(), original_task.id],
             |row| row.get(0),
         ).unwrap();

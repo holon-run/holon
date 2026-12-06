@@ -556,8 +556,10 @@ fn result_successful_empty_returns_have_original_receipts_before_later_rows() ->
         before
     );
     assert!(f.db.connection()?.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE record_id=?1)",
-        [id],
+        "SELECT EXISTS(SELECT 1 FROM task_result_settlements
+         WHERE result_identity=?1 AND agent_id=?2 AND identity_incarnation=?3
+           AND task_publication_revision>0)",
+        params![id, f.scope.agent_id, f.scope.identity_incarnation],
         |r| r.get::<_, bool>(0)
     )?);
     Ok(())
@@ -683,7 +685,10 @@ fn result_finalizer_and_receipt_faults_rollback_actual_row_and_allow_original_re
         let sql = if receipt_fault {
             "CREATE TRIGGER result_fault BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(ABORT,'result-receipt-fault'); END;"
         } else {
-            "CREATE TRIGGER result_fault BEFORE UPDATE ON task_domain_records WHEN OLD.family='result_settlement' BEGIN SELECT RAISE(ABORT,'result-alias-fault'); END;"
+            "CREATE TRIGGER result_fault
+             BEFORE UPDATE OF task_publication_revision ON task_result_settlements
+             WHEN NEW.message_id='result:source'
+             BEGIN SELECT RAISE(ABORT,'result-publication-fault'); END;"
         };
         f.db.connection()?.execute_batch(sql)?;
         let error = execute(&f, &p, &request(), &ledger).unwrap_err();
@@ -691,7 +696,7 @@ fn result_finalizer_and_receipt_faults_rollback_actual_row_and_allow_original_re
             format!("{error:#}").contains(if receipt_fault {
                 "result-receipt-fault"
             } else {
-                "result-alias-fault"
+                "result-publication-fault"
             }),
             "{error:#}"
         );

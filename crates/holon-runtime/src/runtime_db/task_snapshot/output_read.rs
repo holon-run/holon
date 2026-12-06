@@ -29,6 +29,31 @@ pub(crate) struct TaskOutputInputBatch {
     byte_limit: usize,
 }
 
+fn require_output_source(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    source: &TaskOutputSourceHead,
+) -> Result<()> {
+    let message = &source.message;
+    ensure!(
+        message.scope == *scope && message.key.family == Family::Message,
+        "Task output Source crossed its original scope"
+    );
+    // Deletion can remove the only Message row carrying Task association.
+    // Recheck the accepted address itself before reselection can fall back.
+    ensure!(
+        source.availability == TaskOutputSourceAvailability::Present
+            && crate::runtime_db::input_evidence_snapshot::canonical_input::prune_revision_on(
+                tx,
+                scope,
+                &message.key,
+            )?
+            .is_none(),
+        "Task output Source is unavailable"
+    );
+    Ok(())
+}
+
 impl TaskOutputInputBatch {
     pub(crate) fn admitted_material(&self) -> (usize, usize) {
         self.material.admitted_material()
@@ -142,10 +167,7 @@ pub(crate) fn prepare_task_output_input_batch_tx(
         }
         let mut selected = BTreeSet::new();
         if let Some(source) = tasks.output_source(id)? {
-            ensure!(
-                source.availability == TaskOutputSourceAvailability::Present,
-                "Task output Source is unavailable"
-            );
+            require_output_source(tx, &tasks.scope, source)?;
             selected.insert(source.message.key.clone());
             sources.push(&source.message);
         }
@@ -208,6 +230,30 @@ pub(crate) fn prepare_task_output_input_batch_tx(
     }))
 }
 impl<'a, 'tx, 'conn> TaskOutputReadAuthorization<'a, '_, 'tx, 'conn> {
+    /// Mint the parent facet only after the accepted source has been validated.
+    /// The unversioned path requires the exact Task's own canonical edge;
+    /// a replay with changed detail retains only the original qualified path.
+    pub(super) fn for_result_parent<'read>(
+        read: &'read mut super::qualified_input_read::TaskInputReadAuthorization<'a, 'tx, 'conn>,
+        parent: &Key,
+        canonical_parent: Option<&str>,
+    ) -> TaskOutputReadAuthorization<'a, 'read, 'tx, 'conn> {
+        TaskOutputReadAuthorization {
+            read,
+            task: None,
+            roots: (canonical_parent == Some(parent.id.as_str()))
+                .then(|| parent.clone())
+                .into_iter()
+                .collect(),
+            sources: Vec::new(),
+        }
+    }
+
+    pub(in crate::runtime_db) fn charge_result_brief_ids(&mut self, ids: &[String]) -> Result<()> {
+        self.read
+            .charge(read_preparation::encoded_metadata_bytes(&ids)?, ids.len())
+    }
+
     pub(in crate::runtime_db) fn read(
         &mut self,
     ) -> &mut super::qualified_input_read::TaskInputReadAuthorization<'a, 'tx, 'conn> {
@@ -260,6 +306,9 @@ pub(crate) fn prepare_task_output_input_recall_tx(
         request,
         ledger,
     )?;
+    if let Some(source) = source {
+        require_output_source(tx, scope, source)?;
+    }
     let actual_output =
         query_sources::observe_output_heads_tx(tx, scope, &[&task.locator], |bytes, count| {
             read.material.charge_ids(bytes, count)
@@ -272,17 +321,7 @@ pub(crate) fn prepare_task_output_input_recall_tx(
             == source,
         "Task output Source advanced from its original observation"
     );
-    if let Some(source) = source {
-        ensure!(
-            source.availability == TaskOutputSourceAvailability::Present,
-            "Task output Source is unavailable"
-        );
-    }
-    let roots_bytes = read_preparation::encoded_metadata_bytes(&(
-        source,
-        &task.fact,
-        read.fixed_inventory.as_deref(),
-    ))?;
+    let roots_bytes = read_preparation::encoded_metadata_bytes(&(source, &task.fact))?;
     read.material.charge_ids(roots_bytes, 8)?;
     let mut roots = BTreeSet::new();
     roots.extend(source.map(|head| head.message.key.clone()));

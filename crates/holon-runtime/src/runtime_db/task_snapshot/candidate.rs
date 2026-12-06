@@ -6,22 +6,16 @@ use crate::runtime::input_evidence_budget::{BudgetViewGuard, InputEvidenceBudget
 #[error("Task preparation dependency changed: {0}")]
 pub(crate) struct TaskPreparationCandidateStale(pub(crate) &'static str);
 
-/// A selected row retains its family-specific canonical observation. The
-/// original writer checks it without decoding the body; the recorded digests
-/// must still match alias or eligibility.
+/// Capture the reader's canonical revision and exact lifecycle observation.
 pub(super) struct CandidateRecordDependency {
     pub(super) key: TaskKey,
     pub(super) canonical_observation: CanonicalRecordObservation,
-    pub(super) content_digest: String,
-    pub(super) projection_digest: String,
+    pub(super) revision: u64,
 }
 
-/// A negative observation is re-observed by exact indexed lookups only. When
-/// the reader saw an alias it must still be byte-identical; otherwise the key
-/// must still be unknown to canonical, alias, eligibility and fixed inventory.
 pub(super) struct CandidateAbsenceDependency {
     pub(super) key: TaskKey,
-    pub(super) alias: Option<Alias>,
+    pub(super) publication: Option<TaskPublication>,
 }
 
 /// Invalid Result targets need not be selected Task members. Their exact
@@ -30,19 +24,15 @@ pub(super) struct CandidateAbsenceDependency {
 struct CandidateResultTargetDependency {
     key: TaskKey,
     predicate_digest: Option<String>,
-    alias: Option<Alias>,
-    eligibility: Option<(String, String)>,
-    unavailable: bool,
+    publication: Option<TaskPublication>,
     known: bool,
 }
 
 fn result_target_dependency_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    seed: Option<&str>,
     key: TaskKey,
     material: Option<&mut read_preparation::TaskReadMaterial<'_>>,
-    fixed: &qualification::CandidateFixedQualification,
 ) -> Result<CandidateResultTargetDependency> {
     // Task revisions are millisecond timestamps, not unique generations.
     // Re-observe only the exact predicate projection, never the Task body.
@@ -72,13 +62,7 @@ fn result_target_dependency_tx(
         .optional()?;
     Ok(CandidateResultTargetDependency {
         predicate_digest: raw.map(|raw| digest(raw.as_bytes())),
-        alias: alias(tx, scope, &key)?,
-        eligibility: fixed.eligible_digest(tx, seed, &key)?,
-        unavailable: tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_domain_eligibility WHERE seed_id=?1 AND family='task' AND record_id=?2 AND availability='unavailable')",
-            params![seed, key.id],
-            |row| row.get(0),
-        )?,
+        publication: publication(tx, scope, &key)?,
         known: qualification::known_anywhere(tx, &key)?,
         key,
     })
@@ -86,8 +70,6 @@ fn result_target_dependency_tx(
 
 #[derive(Default)]
 pub(super) struct CandidateQualification {
-    pub(super) fixed: qualification::CandidateFixedQualification,
-    pub(super) aliases: Vec<(TaskKey, Alias)>,
     pub(super) records: Vec<Arc<QualifiedTaskFact>>,
     pub(super) present: Vec<CandidateRecordDependency>,
     pub(super) absent: Vec<CandidateAbsenceDependency>,
@@ -110,16 +92,11 @@ pub(in crate::runtime_db) fn qualified_recovery_selectors_tx(
     keys: &BTreeSet<TaskKey>,
     candidate: &TaskPreparationCandidate,
 ) -> Result<BTreeSet<TaskKey>> {
-    candidate
-        .qualification
-        .fixed
-        .validate(tx, candidate.binding.as_deref())?;
-    read_preparation::qualified_task_recovery_selectors_with_fixed_tx(
-        tx,
-        scope,
-        keys,
-        Some(&candidate.qualification.fixed),
-    )
+    ensure!(
+        binding(tx, scope)? == candidate.binding,
+        TaskPreparationCandidateStale("continuity binding")
+    );
+    read_preparation::qualified_task_recovery_selectors_tx(tx, scope, keys)
 }
 
 /// Failed dependency checks and load errors never open this initialization gate.
@@ -132,7 +109,7 @@ pub(crate) fn task_preparation_initialization_required_tx(
         params![scope.agent_id, scope.identity_incarnation],
         |row| row.get(0),
     )?;
-    Ok(!initialized || !query_sources::source_inventory_initialized_tx(tx, scope)?)
+    Ok(!initialized)
 }
 
 /// Bootstrap initializes the domain before Ready publication. No inventory is
@@ -215,10 +192,8 @@ pub(crate) fn prepare_task_candidate_tx(
                 invalid_targets.push(result_target_dependency_tx(
                     tx,
                     scope,
-                    binding.as_deref(),
                     TaskKey::new(TaskFamily::Task, task_id),
                     Some(&mut base_material),
-                    &qualification.fixed,
                 )?);
             }
         }
@@ -298,97 +273,32 @@ fn commit_task_candidate_snapshot_tx(
         seed == candidate.binding,
         TaskPreparationCandidateStale("continuity binding")
     );
-    candidate
-        .qualification
-        .fixed
-        .validate(tx, seed.as_deref())?;
     for dependency in &candidate.qualification.present {
         ensure!(
-            canonical_observation_matches_on(
-                tx,
-                &dependency.key,
-                &dependency.canonical_observation,
-            )?,
+            publication(tx, scope, &dependency.key)?
+                == Some(TaskPublication {
+                    revision: dependency.revision,
+                    availability: TaskAvailability::Present,
+                })
+                && canonical_observation_matches_on(
+                    tx,
+                    &dependency.key,
+                    &dependency.canonical_observation
+                )?,
             TaskPreparationCandidateStale("selected canonical row")
         );
-        match alias(tx, scope, &dependency.key)? {
-            Some(current) => {
-                ensure!(
-                    current.availability == TaskAvailability::Present,
-                    TaskPreparationCandidateStale("selected alias")
-                );
-                if current.digest.as_deref() != Some(dependency.content_digest.as_str())
-                    || current.projection_digest.as_deref()
-                        != Some(dependency.projection_digest.as_str())
-                {
-                    tracing::debug!(
-                        key = ?dependency.key,
-                        "Task candidate shadow alias drifted from canonical observation; refreshing alias"
-                    );
-                }
-            }
-            None => {
-                let expected = candidate.qualification.fixed.eligible_digest(
-                    tx,
-                    seed.as_deref(),
-                    &dependency.key,
-                )?;
-                ensure!(
-                    expected.is_some(),
-                    TaskPreparationCandidateStale("selected eligibility")
-                );
-                if expected.as_ref()
-                    != Some(&(
-                        dependency.content_digest.clone(),
-                        dependency.projection_digest.clone(),
-                    ))
-                {
-                    tracing::debug!(
-                        key = ?dependency.key,
-                        "Task candidate seed eligibility digest drifted from canonical observation; refreshing alias"
-                    );
-                }
-            }
-        }
     }
     for dependency in &candidate.qualification.absent {
-        let (table, id, _) = family_table(dependency.key.family);
-        let exists: bool = tx.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {id}=?1)"),
-            [&dependency.key.id],
-            |row| row.get(0),
-        )?;
         ensure!(
-            !exists,
+            publication(tx, scope, &dependency.key)? == dependency.publication
+                && (dependency.publication.is_some()
+                    || !qualification::known_anywhere(tx, &dependency.key)?),
             TaskPreparationCandidateStale("negative canonical row")
         );
-        match &dependency.alias {
-            Some(value) => ensure!(
-                alias(tx, scope, &dependency.key)?.as_ref() == Some(value),
-                TaskPreparationCandidateStale("negative alias")
-            ),
-            None => ensure!(
-                alias(tx, scope, &dependency.key)?.is_none()
-                    && !qualification::known_anywhere(tx, &dependency.key)?
-                    && candidate
-                        .qualification
-                        .fixed
-                        .eligible_digest(tx, seed.as_deref(), &dependency.key)?
-                        .is_none(),
-                TaskPreparationCandidateStale("negative registration")
-            ),
-        }
     }
     for dependency in &candidate.invalid_targets {
         ensure!(
-            result_target_dependency_tx(
-                tx,
-                scope,
-                seed.as_deref(),
-                dependency.key.clone(),
-                None,
-                &candidate.qualification.fixed
-            )? == *dependency,
+            result_target_dependency_tx(tx, scope, dependency.key.clone(), None,)? == *dependency,
             TaskPreparationCandidateStale("Result target predicate")
         );
     }
@@ -403,10 +313,7 @@ fn commit_task_candidate_snapshot_tx(
     validate_stage.rows(candidate.qualification.records.len());
     drop(validate_stage);
     let mut apply_stage = crate::diagnostics::attribution::TASK_CANDIDATE_APPLY.start();
-    apply_stage.rows(candidate.qualification.aliases.len());
-    for (key, value) in &candidate.qualification.aliases {
-        upsert_alias(tx, scope, key, value)?;
-    }
+    apply_stage.rows(candidate.qualification.records.len());
     sync_child_observers_tx(tx, scope, &candidate.qualification.records)?;
     let coverage = candidate.snapshot.resident.coverage();
     tx.execute(

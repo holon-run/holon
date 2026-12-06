@@ -12,15 +12,6 @@ pub(crate) fn qualified_task_recovery_selectors_tx(
     scope: &InputEvidenceScope,
     keys: &BTreeSet<TaskKey>,
 ) -> Result<BTreeSet<TaskKey>> {
-    qualified_task_recovery_selectors_with_fixed_tx(tx, scope, keys, None)
-}
-
-pub(super) fn qualified_task_recovery_selectors_with_fixed_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    keys: &BTreeSet<TaskKey>,
-    fixed: Option<&qualification::CandidateFixedQualification>,
-) -> Result<BTreeSet<TaskKey>> {
     ensure!(
         scope_facts(tx, scope, true)?.is_some(),
         TaskSnapshotError::RetiredScope
@@ -30,26 +21,17 @@ pub(super) fn qualified_task_recovery_selectors_with_fixed_tx(
         keys.iter().map(|key| key.id.len() + 128).sum(),
         None,
     )?;
-    let seed = binding(tx, scope)?;
+    binding(tx, scope)?;
     let mut qualified = BTreeSet::new();
     for key in keys {
-        match alias(tx, scope, key)? {
+        match publication(tx, scope, key)? {
             Some(value) if value.availability == TaskAvailability::Present => {
                 qualified.insert(key.clone());
             }
             Some(value) if value.availability == TaskAvailability::Pruned => {
                 return Err(TaskSnapshotError::NeedsPreparation(key.clone()).into());
             }
-            Some(_) => {}
-            None => {
-                let eligible = match fixed {
-                    Some(fixed) => fixed.eligible_digest(tx, seed.as_deref(), key)?,
-                    None => qualification::eligible_digest(tx, seed.as_deref(), key)?,
-                };
-                if eligible.is_some() {
-                    qualified.insert(key.clone());
-                }
-            }
+            Some(_) | None => {}
         }
     }
     Ok(qualified)
@@ -361,28 +343,6 @@ impl<'a> TaskReadMaterial<'a> {
 
     pub(super) fn admitted_material(&self) -> (usize, usize) {
         (self.bytes, self.records)
-    }
-    pub(super) fn charge_checkpoint_metadata(
-        &mut self,
-        tx: &Transaction<'_>,
-        seed: Option<&str>,
-    ) -> Result<()> {
-        if self.budget.is_none() {
-            return Ok(());
-        }
-        let Some(seed) = seed else { return Ok(()) };
-        // The fixed loader decodes the enclosing immutable roots once per
-        // capture phase. Account that actual allocation, not just Task IDs.
-        let mut query = tx.prepare(
-            "SELECT CASE WHEN capture_phase='first_import' THEN length(CAST(i.roots_json AS BLOB)) ELSE length(CAST(s.roots_json AS BLOB)) END,CASE WHEN capture_phase='first_import' THEN (SELECT COUNT(*) FROM json_each(i.roots_json,'$.task_domain_checkpoint.record_digests')) ELSE (SELECT COUNT(*) FROM json_each(s.roots_json,'$.task_domain_checkpoint.record_digests')) END FROM task_domain_captures c JOIN episode_continuity_seeds s ON s.seed_id=c.seed_id LEFT JOIN episode_continuity_imports i ON i.seed_id=c.seed_id WHERE c.seed_id=?1 ORDER BY c.capture_phase",
-        )?;
-        for value in query.query_map([seed], |row| {
-            Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?))
-        })? {
-            let (bytes, records) = value?;
-            self.charge(bytes, records.max(1), 4, true)?;
-        }
-        Ok(())
     }
     pub(in crate::runtime_db) fn charge_final_metadata(
         &mut self,

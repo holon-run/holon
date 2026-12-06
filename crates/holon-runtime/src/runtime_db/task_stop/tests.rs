@@ -306,6 +306,27 @@ fn selected_stop_pins_share_allocations_without_retaining_the_inventory() -> Res
 }
 
 #[test]
+fn original_stop_generation_requires_a_published_task_in_its_incarnation() -> Result<()> {
+    let (_dir, db, ledger) = fixture()?;
+    let record = db.transaction(|tx| stop(tx, &ledger, "first", TaskStopSignal::Cancel, true))?;
+    db.transaction(|tx| {
+        assert!(original_task_generation_matches_tx(tx, &record)?);
+        tx.execute(
+            "UPDATE tasks SET identity_incarnation=identity_incarnation+1 WHERE task_id='original-task'",
+            [],
+        )?;
+        assert!(!original_task_generation_matches_tx(tx, &record)?);
+        tx.execute(
+            "UPDATE tasks SET identity_incarnation=NULL,task_publication_revision=NULL,task_birth_seq=NULL
+             WHERE task_id='original-task'",
+            [],
+        )?;
+        assert!(!original_task_generation_matches_tx(tx, &record)?);
+        Ok(())
+    })
+}
+
+#[test]
 fn stale_owned_proof_cannot_authorize_deleted_successor_or_new_deleting_scope() -> Result<()> {
     for (status, incarnation) in [("deleted", 1), ("active", 2), ("deleting", 1)] {
         let (_dir, db, ledger) = fixture()?;
@@ -365,7 +386,7 @@ fn stale_owned_proof_cannot_authorize_deleted_successor_or_new_deleting_scope() 
             assert!(error.to_string().contains(expected), "{error:#}");
             assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_stop_effects",[],|row|row.get::<_,usize>(0))?,0);
             assert_eq!(tx.query_row("SELECT COUNT(*) FROM tasks WHERE task_id='original-task'",[],|row|row.get::<_,usize>(0))?,1);
-            assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_records WHERE record_id='original-task' AND availability='present'",[],|row|row.get::<_,usize>(0))?,1);
+            assert_eq!(tx.query_row("SELECT COUNT(*) FROM tasks WHERE task_id='original-task' AND identity_incarnation=?1 AND task_publication_revision>0",[scope.identity_incarnation],|row|row.get::<_,usize>(0))?,1);
             Ok(())
         })?;
         assert_eq!(ledger.report()?.observed_bytes, 0);

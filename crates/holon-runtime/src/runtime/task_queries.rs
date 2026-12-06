@@ -1026,10 +1026,16 @@ mod birth_session_tests {
             .task_ids()?
             .next()
             .is_none());
+        let mut existing = task("first-session-task");
         runtime
-            .persist_task_transition(&task("first-session-task"), "task_queued")
+            .persist_task_transition(&existing, "task_queued")
             .await?;
         let (_, later) = runtime.begin_task_birth_session().await?;
+        existing.status = TaskStatus::Running;
+        existing.updated_at = chrono::Utc::now();
+        runtime
+            .persist_task_transition(&existing, "task_running")
+            .await?;
         runtime
             .persist_task_transition(&task("later-session-task"), "task_queued")
             .await?;

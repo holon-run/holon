@@ -4767,7 +4767,77 @@ CREATE TABLE acp_model_requests (
         name: "canonical_input_evidence_ownership",
         sql: schema::CANONICAL_INPUT_EVIDENCE_OWNERSHIP_SCHEMA,
     },
+    Migration {
+        version: 131,
+        name: "canonical_task_ownership",
+        sql: CANONICAL_TASK_OWNERSHIP_SCHEMA,
+    },
 ];
+
+const CANONICAL_TASK_OWNERSHIP_SCHEMA: &str = r#"
+ALTER TABLE input_evidence_prune_tombstones ADD COLUMN related_turn_id TEXT
+  CHECK (related_turn_id IS NULL OR family='transcript');
+CREATE INDEX idx_input_evidence_prune_transcript_turn
+  ON input_evidence_prune_tombstones(agent_id, identity_incarnation, related_turn_id, record_id)
+  WHERE family='transcript' AND related_turn_id IS NOT NULL;
+
+CREATE INDEX idx_messages_task_output_source
+  ON messages(agent_id, identity_incarnation,
+    CASE WHEN json_valid(payload_json) THEN
+      CASE WHEN json_extract(payload_json,'$.origin.kind')='task'
+        AND json_type(payload_json,'$.metadata.task_id')='text'
+        THEN json_extract(payload_json,'$.metadata.task_id') END
+    END,
+    (kind='task_result'), message_seq DESC, created_at DESC, message_id DESC, evidence_id ASC)
+  WHERE input_evidence_revision>0 AND CASE WHEN json_valid(payload_json) THEN
+    CASE WHEN json_extract(payload_json,'$.origin.kind')='task'
+      AND json_type(payload_json,'$.metadata.task_id')='text'
+      THEN json_extract(payload_json,'$.metadata.task_id') END
+  END IS NOT NULL;
+
+ALTER TABLE tasks ADD COLUMN identity_incarnation INTEGER
+  CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE tasks ADD COLUMN task_publication_revision INTEGER
+  CHECK ((identity_incarnation IS NULL) = (task_publication_revision IS NULL)
+     AND (task_publication_revision IS NULL OR
+          (typeof(task_publication_revision) = 'integer' AND task_publication_revision > 0)));
+ALTER TABLE tasks ADD COLUMN task_birth_seq INTEGER
+  CHECK (task_birth_seq IS NULL OR
+         (identity_incarnation IS NOT NULL AND typeof(task_birth_seq) = 'integer' AND task_birth_seq > 0));
+CREATE INDEX idx_tasks_task_scope ON tasks(owner_agent_id, identity_incarnation);
+CREATE INDEX idx_tasks_task_birth
+  ON tasks(owner_agent_id, identity_incarnation, task_birth_seq) WHERE task_birth_seq IS NOT NULL;
+
+ALTER TABLE task_result_settlements ADD COLUMN identity_incarnation INTEGER
+  CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE task_result_settlements ADD COLUMN task_publication_revision INTEGER
+  CHECK ((identity_incarnation IS NULL) = (task_publication_revision IS NULL)
+     AND (task_publication_revision IS NULL OR
+          (typeof(task_publication_revision) = 'integer' AND task_publication_revision > 0)));
+CREATE INDEX idx_task_result_settlements_task_scope
+  ON task_result_settlements(agent_id, identity_incarnation);
+
+CREATE TABLE task_prune_tombstones (
+  agent_id TEXT NOT NULL,
+  identity_incarnation INTEGER NOT NULL
+    CHECK (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0),
+  family TEXT NOT NULL CHECK (family IN ('task', 'result_settlement')),
+  record_id TEXT NOT NULL,
+  prune_revision INTEGER NOT NULL
+    CHECK (typeof(prune_revision) = 'integer' AND prune_revision > 0),
+  reply_message_id TEXT,
+  parent_turn_id TEXT,
+  CHECK (family = 'task' OR (reply_message_id IS NULL AND parent_turn_id IS NULL)),
+  PRIMARY KEY (agent_id, identity_incarnation, family, record_id)
+);
+CREATE INDEX idx_task_prune_tombstones_family_record ON task_prune_tombstones(family, record_id);
+CREATE INDEX idx_task_prune_tombstones_reply
+  ON task_prune_tombstones(agent_id, identity_incarnation, reply_message_id)
+  WHERE family = 'task' AND reply_message_id IS NOT NULL;
+CREATE INDEX idx_task_prune_tombstones_parent_turn
+  ON task_prune_tombstones(agent_id, identity_incarnation, parent_turn_id)
+  WHERE family = 'task' AND parent_turn_id IS NOT NULL;
+"#;
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -5057,6 +5127,7 @@ pub enum RuntimeBackfill {
     Scheduling,
     CanonicalCurrentReadOwnership,
     CanonicalInputEvidenceOwnership,
+    CanonicalTaskOwnership,
     DispatchMemory,
 }
 
@@ -5243,6 +5314,7 @@ fn apply_migration_transaction(
         "canonical_input_evidence_ownership" => {
             Some(RuntimeBackfill::CanonicalInputEvidenceOwnership)
         }
+        "canonical_task_ownership" => Some(RuntimeBackfill::CanonicalTaskOwnership),
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };

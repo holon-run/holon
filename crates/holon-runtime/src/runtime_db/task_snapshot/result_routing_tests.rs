@@ -121,20 +121,58 @@ fn qualified_task_real_global_parent_absence_preserves_original_false() -> Resul
     Ok(())
 }
 #[test]
-fn task_result_route_rejects_raw_late_foreign_pruned_and_missing_fixed_parent() -> Result<()> {
-    for mode in ["late", "foreign", "pruned", "missing"] {
-        let (_dir, db, source) = fixture(!matches!(mode, "late" | "foreign"))?;
+fn accepted_result_recalls_late_canonical_parent_without_qualifying_input() -> Result<()> {
+    let (_dir, db, source) = fixture(false)?;
+    db.transaction(|tx| {
+        let mut parent = TurnRecord::new("task-agent", PARENT, 99);
+        parent.created_at = at() + chrono::Duration::days(1);
+        parent.produced_brief_ids = vec![BRIEF.into()];
+        repositories::upsert_turn_record_tx(tx, &parent)?;
+        let mut brief = crate::brief::make_task_result("task-agent", TASK, "late result");
+        brief.id = BRIEF.into();
+        brief.turn_id = Some(PARENT.into());
+        brief.created_at = parent.created_at;
+        evidence::insert_brief_evidence_tx(tx, &brief)?;
+        Ok(())
+    })?;
+    let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
+    let read = acquire(&db, &source, &ledger, &request())?;
+    assert!(read.parent_delivered()?);
+    db.transaction(|tx| {
+        let qualified: u64 = tx.query_row(
+            "SELECT (SELECT COUNT(*) FROM turn_records WHERE turn_id=?1 AND input_evidence_revision IS NOT NULL)
+                  + (SELECT COUNT(*) FROM briefs WHERE evidence_id=?2 AND input_evidence_revision IS NOT NULL)",
+            params![PARENT, BRIEF],
+            |row| row.get(0),
+        )?;
+        assert_eq!(qualified, 0, "Output-only read cannot qualify either body for Input");
+        Ok(())
+    })?;
+    drop(read);
+    assert_eq!(ledger.report()?.observed_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn task_result_route_rejects_foreign_wrong_generation_pruned_and_missing_fixed_parent() -> Result<()>
+{
+    for mode in ["foreign", "wrong_generation", "pruned", "missing", "frozen"] {
+        let (_dir, db, source) = fixture(!matches!(mode, "wrong_generation" | "foreign"))?;
         db.transaction(|tx| {
-            if matches!(mode,"late"|"foreign") {
+            if matches!(mode,"wrong_generation"|"foreign") {
                 let mut parent=TurnRecord::new(if mode=="foreign"{"foreign-agent"}else{"task-agent"},PARENT,1);
                 parent.created_at=at();repositories::upsert_turn_record_tx(tx,&parent)?;
                 if mode=="foreign" {
                     tx.execute("UPDATE turn_records SET payload_json='malformed foreign body' WHERE turn_id=?1",[PARENT])?;
+                } else {
+                    tx.execute("UPDATE turn_records SET identity_incarnation=2,input_evidence_revision=1,payload_json='malformed other generation' WHERE turn_id=?1",[PARENT])?;
                 }
             } else {
                 if mode=="pruned" {
                     crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(tx,&scope(),&[
                         crate::runtime::resident_input_evidence::InputEvidenceKey::new(crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,PARENT)])?;
+                } else if mode=="frozen" {
+                    tx.execute("UPDATE turn_records SET identity_incarnation=NULL,input_evidence_revision=NULL,input_evidence_birth_seq=NULL WHERE turn_id=?1",[PARENT])?;
                 } else {
                     tx.execute("DELETE FROM turn_records WHERE turn_id=?1",[PARENT])?;
                 }
@@ -229,40 +267,46 @@ fn original_qualified_task_changed_to_foreign_rejects_before_malformed_body_deco
 }
 
 #[test]
-fn readonly_task_absence_rejects_unavailable_and_fixed_query_only_addresses() -> Result<()> {
-    for fixed in [false, true] {
-        let (_dir, db) = legacy(true, |tx| {
-            if fixed {
-                repositories::upsert_task_tx(tx, &target())?;
-            }
-            Ok(())
-        })?;
-        let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        db.transaction(|tx| {
-            let load=request();
-            let current=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&load,&ledger)?.require_current()?;
-            let key=TaskKey::new(TaskFamily::Task,TASK);
-            if fixed {
-                // Deliberately restored an incomplete canonical/current subset.
-                // The immutable first-cutover query inventory still knows it.
-                tx.execute("DELETE FROM tasks WHERE task_id=?1",[TASK])?;
-                tx.execute("DELETE FROM task_domain_records WHERE family='task' AND record_id=?1",[TASK])?;
-                tx.execute("DELETE FROM task_domain_eligibility WHERE family='task' AND record_id=?1",[TASK])?;
-                assert!(tx.query_row("SELECT EXISTS(SELECT 1 FROM task_query_fixed_tasks WHERE task_id=?1)",[TASK],|r|r.get::<_,bool>(0))?);
+fn readonly_task_absence_rejects_unqualified_canonical_and_pruned_addresses() -> Result<()> {
+    let (_dir, db) = legacy(true, |_| Ok(()))?;
+    let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
+    db.transaction(|tx| {
+        let scope = scope();
+        let load = request();
+        let current = prepare_task_domain_snapshot_with_budget_tx(tx, &scope, &load, &ledger)?
+            .require_current()?;
+        // The raw row was never published into this generation's current view.
+        repositories::upsert_task_tx(tx, &target())?;
+        tx.execute(
+            "INSERT INTO task_prune_tombstones
+             (agent_id,identity_incarnation,family,record_id,prune_revision)
+             VALUES (?1,?2,'task','pruned-task',1)",
+            params![scope.agent_id, scope.identity_incarnation],
+        )?;
+        for (id, known) in [(TASK, true), ("pruned-task", true), ("absent-task", false)] {
+            let key = TaskKey::new(TaskFamily::Task, id);
+            assert_eq!(qualification::known_anywhere(tx, &key)?, known, "{id}");
+            let read = super::qualified_input_read::prepare_task_input_read_base_tx(
+                tx,
+                &scope,
+                current.facts.state.as_ref().unwrap(),
+                current.resident.coverage().revision,
+                &key,
+                None,
+                None,
+                &load,
+                &ledger,
+            );
+            if known {
+                let error = read.err().context("known Task address became global absence")?;
+                assert!(matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::NeedsPreparation(actual)) if actual==&key),"{error:#}");
             } else {
-                // Explicit restore-negative: an unavailable fixed address is
-                // known even though it never granted a Task body.
-                tx.execute("INSERT INTO task_domain_eligibility(seed_id,capture_phase,family,record_id,availability,content_digest) SELECT seed_id,capture_phase,'task',?1,'unavailable',NULL FROM task_domain_captures LIMIT 1",[TASK])?;
-                assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_eligibility WHERE family='task' AND record_id=?1 AND availability='unavailable'",[TASK],|r|r.get::<_,u64>(0))?,1);
+                read?;
             }
-            assert!(qualification::known_anywhere(tx,&key)?);
-            let error=super::qualified_input_read::prepare_task_input_read_base_tx(tx,&scope(),current.facts.state.as_ref().unwrap(),
-                current.resident.coverage().revision,&key,None,None,&load,&ledger).err().context("known Task address became global absence")?;
-            assert!(matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::NeedsPreparation(actual)) if actual==&key),"{error:#}");
-            Ok(())
-        })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-    }
+        }
+        Ok(())
+    })?;
+    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 

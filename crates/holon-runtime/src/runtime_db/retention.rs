@@ -840,22 +840,29 @@ fn plan_evidence_table(
     let mut delete = tx.prepare(&format!(
         "DELETE FROM {table} WHERE agent_id=?1 AND evidence_id=?2
          RETURNING identity_incarnation,input_evidence_revision,
-                   CASE WHEN ?3 AND identity_incarnation IS NOT NULL THEN payload_json END"
+                   CASE WHEN ?3 AND identity_incarnation IS NOT NULL THEN payload_json END,
+                   CASE WHEN ?4 THEN turn_id END"
     ))?;
     for candidate in &deletions {
         let deleted = delete
             .query_row(
-                params![candidate.agent_id, candidate.id, input_removals.is_some()],
+                params![
+                    candidate.agent_id,
+                    candidate.id,
+                    input_removals.is_some(),
+                    family == InputEvidenceFamily::Transcript
+                ],
                 |row| {
                     Ok((
                         row.get::<_, Option<u64>>(0)?,
                         row.get::<_, Option<u64>>(1)?,
                         row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((incarnation, revision, payload)) = deleted else {
+        let Some((incarnation, revision, payload, related_turn_id)) = deleted else {
             continue;
         };
         // Do not publish tombstones or removals for a row retained by SQL.
@@ -877,14 +884,15 @@ fn plan_evidence_table(
                 .context("retained InputEvidence has invalid revision")?;
             tx.execute(
                 "INSERT INTO input_evidence_prune_tombstones
-                    (agent_id,identity_incarnation,family,record_id,prune_revision)
-                 VALUES(?1,?2,?3,?4,?5)",
+                    (agent_id,identity_incarnation,family,record_id,prune_revision,related_turn_id)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
                     candidate.agent_id,
                     identity_incarnation,
                     family.as_str(),
                     candidate.id,
-                    prune_revision
+                    prune_revision,
+                    related_turn_id
                 ],
             )?;
             if let Some(removals) = input_removals.as_deref_mut() {
@@ -1481,6 +1489,66 @@ mod tests {
         let second = db.run_retention_pass(policy(), now)?;
         assert!(second.transcript_entries.skipped_below_minimum_rows);
         Ok(())
+    }
+
+    #[test]
+    fn transcript_retention_preserves_the_original_optional_turn_relation() -> Result<()> {
+        let (_directory, db) = runtime_db()?;
+        let now = Utc::now();
+        for (id, turn, old) in [
+            ("related", Some("historical-turn"), true),
+            ("unrelated", None, true),
+            ("recent", None, false),
+        ] {
+            let mut entry = TranscriptEntry::new(
+                "agent-a",
+                TranscriptEntryKind::AssistantRound,
+                None,
+                None,
+                serde_json::json!({"text":"not retained in the tombstone"}),
+            );
+            entry.id = id.into();
+            entry.created_at = if old { now - Duration::days(60) } else { now };
+            db.transcript_entries().append(&entry)?;
+            db.connection()?.execute(
+                "UPDATE transcript_entries SET turn_id=?2,identity_incarnation=1,
+                     input_evidence_revision=3 WHERE evidence_id=?1",
+                params![id, turn],
+            )?;
+        }
+
+        assert_eq!(
+            db.commit_retention_pass(policy(), now)?
+                .report
+                .transcript_entries
+                .deleted_rows,
+            2
+        );
+        db.with_read(|connection| {
+            let tombstones = connection
+                .prepare(
+                    "SELECT record_id,prune_revision,related_turn_id
+                     FROM input_evidence_prune_tombstones
+                     WHERE agent_id='agent-a' AND identity_incarnation=1 AND family='transcript'
+                     ORDER BY record_id",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, u64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                tombstones,
+                [
+                    ("related".into(), 4, Some("historical-turn".into())),
+                    ("unrelated".into(), 4, None),
+                ]
+            );
+            Ok(())
+        })
     }
 
     #[test]

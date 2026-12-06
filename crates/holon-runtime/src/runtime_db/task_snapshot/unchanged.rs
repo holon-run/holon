@@ -55,16 +55,26 @@ pub(in crate::runtime_db) fn message_is_unrelated_tx(
         return Ok(false);
     }
     Ok(tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM task_message_order_headers h
-            JOIN messages m ON m.agent_id=h.agent_id AND m.evidence_id=h.evidence_id
-            WHERE h.agent_id=?1 AND h.identity_incarnation=?2 AND h.evidence_id=?3
-              AND h.message_id IS m.message_id AND h.message_seq IS m.message_seq
-              AND h.created_at=m.created_at)
-          AND NOT EXISTS(SELECT 1 FROM task_message_sources
-            WHERE agent_id=?1 AND identity_incarnation=?2 AND source_id=?3)
-          AND NOT EXISTS(SELECT 1 FROM task_result_settlements WHERE message_id=?3)",
-        params![scope.agent_id, scope.identity_incarnation, message.id],
+        &format!(
+            "SELECT EXISTS(
+            SELECT 1 FROM messages m
+            WHERE m.agent_id=?1 AND m.identity_incarnation=?2 AND m.evidence_id=?3
+              AND m.input_evidence_revision>0 AND m.message_id IS ?3 AND m.message_seq IS ?4
+              AND m.created_at=?5 AND ({}) IS NULL
+              AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
+                WHERE p.agent_id=?1 AND p.identity_incarnation=?2
+                  AND p.family='message' AND p.record_id=?3))
+          AND NOT EXISTS(SELECT 1 FROM task_result_settlements
+            WHERE agent_id=?1 AND identity_incarnation=?2 AND message_id=?3)",
+            query_sources::TASK_SOURCE_ID
+        ),
+        params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            message.id,
+            message.message_seq,
+            repositories::timestamp(message.created_at),
+        ],
         |row| row.get(0),
     )?)
 }

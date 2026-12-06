@@ -1382,6 +1382,30 @@ mod context_assignment_tests {
             resolved.root_message.turn_id.as_deref(),
             Some("unstarted-preallocation-hint")
         );
+        // Check the absent assignment before publication, while the Message
+        // fixture can still be edited. Restore it for the captured-path tests.
+        tx.execute_batch("SAVEPOINT missing_assignment").unwrap();
+        let mut matching_hint = source.clone();
+        matching_hint.turn_id = Some(turn.turn_id.clone());
+        crate::runtime_db::evidence::upsert_message_tx(&tx, &matching_hint).unwrap();
+        tx.execute(
+            "DELETE FROM conversation_input_assignments WHERE message_id=?1",
+            [&source.id],
+        )
+        .unwrap();
+        assert!(
+            resolve_for_context_with_sources(
+                &recovery,
+                || inputs.execution_protocol_state("default"),
+                |id| inputs.message_by_id(id),
+                |id| inputs.turn_by_id(id),
+                |id| inputs.assigned_turn_for_message(id)
+            )
+            .is_err(),
+            "matching raw hint hid the missing actual assignment"
+        );
+        tx.execute_batch("ROLLBACK TO missing_assignment; RELEASE missing_assignment")
+            .unwrap();
         tx.commit().unwrap();
         // The loaded resolver consumes canonical rows qualified in one SQLite
         // view. The misleading payload hint remains unchanged for display.
@@ -1548,28 +1572,5 @@ mod context_assignment_tests {
 
         // Admission compatibility is intentionally unchanged in this context slice.
         assert!(resolve(&storage, &recovery, &protocol).is_err());
-        source.turn_id = Some(turn.turn_id.clone());
-        db.transaction(|tx| {
-            crate::runtime_db::evidence::upsert_message_tx(tx, &source)?;
-            tx.execute(
-                "DELETE FROM conversation_input_assignments WHERE message_id=?1",
-                [&source.id],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        let tx = connection.transaction().unwrap();
-        let inputs = ContextDurableRead::new(&tx, "default");
-        assert!(
-            resolve_for_context_with_sources(
-                &recovery,
-                || inputs.execution_protocol_state("default"),
-                |id| inputs.message_by_id(id),
-                |id| inputs.turn_by_id(id),
-                |id| inputs.assigned_turn_for_message(id)
-            )
-            .is_err(),
-            "matching raw hint hid the missing actual assignment"
-        );
     }
 }

@@ -176,6 +176,7 @@ impl PreparedTaskDefer {
             || published.query.birth_after.is_some()
             || !published.query.reply_task_ids.is_empty()
             || !published.query.parent_turn_tasks.is_empty()
+            || !published.query.pruned_parent_turn_tasks.is_empty()
             || published.recovery_at.is_some()
         {
             return Ok(None);
@@ -259,17 +260,7 @@ impl PreparedTaskDefer {
             .checked_add(1)
             .context("Task revision overflow")?;
         let fact = after.qualified(&proof.scope, revision)?;
-        upsert_alias(
-            tx,
-            &proof.scope,
-            &self.key,
-            &Alias {
-                revision,
-                availability: TaskAvailability::Present,
-                digest: Some(fact.locator.content_digest.clone()),
-                projection_digest: Some(fact.locator.projection_digest.clone()),
-            },
-        )?;
+        publish_owned(tx, &proof.scope, &self.key, revision)?;
         self.coverage.revision = revision;
         self.coverage
             .result_metadata
@@ -325,11 +316,13 @@ fn prepare(
     let mut before = BTreeMap::new();
     for key in keys {
         ensure!(!key.id.is_empty(), "empty Task write target");
-        let a = alias(tx, scope, key)?;
         ensure!(
-            !a.as_ref()
-                .is_some_and(|x| x.availability == TaskAvailability::Pruned),
+            !is_pruned_anywhere(tx, key)?,
             "Task writer cannot revive pruned ID"
+        );
+        ensure!(
+            publication(tx, scope, key)?.is_some() || !canonical_address_exists(tx, key)?,
+            "Task write target belongs to another or unknown generation"
         );
         let stored = stored_on(tx, &scope.agent_id, key)?;
         if let Some(item) = &stored {
@@ -716,26 +709,11 @@ fn register_task_writes_inner(
                 } else {
                     qualification::validate_member(tx, &proof.scope, seed.as_deref(), key, &after)?
                 };
-                upsert_alias(
-                    tx,
-                    &proof.scope,
-                    key,
-                    &Alias {
-                        revision: record_revision,
-                        availability: TaskAvailability::Present,
-                        digest: Some(after.digest()),
-                        projection_digest: Some(after.projection_digest.clone()),
-                    },
-                )?;
-                if let CanonicalTaskFact::Task(task) = &after.fact {
-                    query_relations::register_actual_task_tx(
-                        tx,
-                        &proof.scope,
-                        task,
-                        &after.digest(),
-                        &after.projection_digest,
-                        before.is_none(),
-                    )?;
+                if different {
+                    publish_owned(tx, &proof.scope, key, record_revision)?;
+                }
+                if key.family == TaskFamily::Task && before.is_none() {
+                    query_relations::record_birth_tx(tx, &proof.scope, &key.id)?;
                 }
                 if baseline.is_some() {
                     replacements.insert(
@@ -745,21 +723,15 @@ fn register_task_writes_inner(
                 }
             }
             None => {
-                ensure!(
-                    before.is_some(),
-                    "Task removal has no original canonical body"
-                );
                 changed = true;
-                upsert_alias(
+                publish_pruned(
                     tx,
                     &proof.scope,
                     key,
-                    &Alias {
-                        revision,
-                        availability: TaskAvailability::Pruned,
-                        digest: None,
-                        projection_digest: None,
-                    },
+                    revision,
+                    before
+                        .as_ref()
+                        .context("Task removal has no original canonical body")?,
                 )?;
                 removals.insert(key.clone(), TaskAvailability::Pruned);
                 if baseline.is_some() {

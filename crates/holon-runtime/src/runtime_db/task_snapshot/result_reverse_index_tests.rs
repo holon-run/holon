@@ -13,17 +13,7 @@ use crate::runtime_db::{
 fn read_reverse_ids(connection: &Connection, sql: &str) -> Result<Vec<String>> {
     let mut query = connection.prepare(sql)?;
     let ids = query
-        .query_map(
-            params![
-                "hot",
-                1,
-                "result_settlement",
-                None::<String>,
-                -1,
-                None::<String>
-            ],
-            |row| row.get(0),
-        )?
+        .query_map(params!["hot", 1, "result_settlement", -1], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(ids)
 }
@@ -47,19 +37,14 @@ fn task_result_reverse_index_upgrades_existing_database_and_bounds_both_queries(
         apply_migration(&mut connection, migration)?;
     }
     let tx = connection.transaction()?;
-    for (id, agent, task, availability, time) in [
-        ("r-b", "hot", "task's result", Some("present"), "2026-01-01"),
-        ("r-a", "hot", "task's result", Some("present"), "2026-02-01"),
-        ("r-c", "hot", "task's result", Some("pruned"), "2026-03-01"),
-        ("r-d", "hot", "task's result", None, "2026-04-01"),
-        ("r-e", "hot", "different", Some("present"), "2026-05-01"),
-        (
-            "r-f",
-            "other",
-            "task's result",
-            Some("present"),
-            "2026-06-01",
-        ),
+    for (id, agent, task, time) in [
+        ("r-b", "hot", "task's result", "2026-01-01"),
+        ("r-a", "hot", "task's result", "2026-02-01"),
+        ("r-c", "hot", "task's result", "2026-03-01"),
+        ("r-d", "hot", "task's result", "2026-04-01"),
+        ("r-e", "hot", "different", "2026-05-01"),
+        ("r-f", "other", "task's result", "2026-06-01"),
+        ("r-g", "hot", "task's result", "2026-07-01"),
     ] {
         tx.execute(
             "INSERT INTO task_result_settlements
@@ -68,15 +53,6 @@ fn task_result_reverse_index_upgrades_existing_database_and_bounds_both_queries(
              VALUES (?1,?2,?3,?1,1,'turn','settled','model_delivered',?4,?4,?4,'{}')",
             params![id, agent, task, time],
         )?;
-        if let Some(availability) = availability {
-            let digest = (availability == "present").then_some("digest");
-            tx.execute(
-                "INSERT INTO task_domain_records
-                 (agent_id,identity_incarnation,family,record_id,revision,availability,content_digest,projection_digest)
-                 VALUES (?1,1,'result_settlement',?2,1,?3,?4,?4)",
-                params![agent, id, availability, digest],
-            )?;
-        }
     }
     tx.commit()?;
     let predicate = format!("c.task_id={}", sql_text("task's result"));
@@ -85,33 +61,34 @@ fn task_result_reverse_index_upgrades_existing_database_and_bounds_both_queries(
         current_schema_version(&connection)?,
         index_migration.version - 1
     );
-    let before = read_reverse_ids(&connection, &sql)?;
-    assert_eq!(before, ["r-a", "r-b"]);
     drop(connection);
 
     let db = RuntimeDb::open_and_migrate(&path, path.with_extension("lock"))?;
     let connection = db.connection()?;
     assert!(current_schema_version(&connection)? >= index_migration.version);
-    assert_eq!(read_reverse_ids(&connection, &sql)?, before);
+    // This test checks the bounded scalar lookup. v131 backfill proof and
+    // payload decoding are tested independently.
+    connection.execute_batch(
+        "UPDATE task_result_settlements SET identity_incarnation=1,task_publication_revision=1
+           WHERE result_identity IN ('r-a','r-b','r-c','r-e','r-f');
+         UPDATE task_result_settlements SET identity_incarnation=2,task_publication_revision=1
+           WHERE result_identity='r-g';
+         INSERT INTO task_prune_tombstones
+           (agent_id,identity_incarnation,family,record_id,prune_revision)
+         VALUES ('hot',1,'result_settlement','r-c',2);",
+    )?;
+    assert_eq!(read_reverse_ids(&connection, &sql)?, ["r-a", "r-b"]);
     let count_sql = format!(
         "SELECT COUNT(*),COALESCE(SUM(length(CAST(result_identity AS BLOB))+128),0) FROM ({sql})"
     );
     for query in [&sql, &count_sql] {
         let plan = connection
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))?
-            .query_map(
-                params![
-                    "hot",
-                    1,
-                    "result_settlement",
-                    None::<String>,
-                    -1,
-                    None::<String>
-                ],
-                |row| row.get::<_, String>(3),
-            )?
+            .query_map(params!["hot", 1, "result_settlement", -1], |row| {
+                row.get::<_, String>(3)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert!(plan.iter().any(|step| step.contains("USING COVERING INDEX idx_task_result_settlements_agent_task_identity (agent_id=? AND task_id=?)")), "{plan:?}");
+        assert!(plan.iter().any(|step| step.contains("USING INDEX idx_task_result_settlements_agent_task_identity (agent_id=? AND task_id=?)")), "{plan:?}");
         assert!(
             !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "{plan:?}"

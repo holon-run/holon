@@ -1,18 +1,15 @@
 //! Receipt/current recovery adds finite cross-domain observations to the normal
 //! Task candidate. The original writer never rebuilds the Task/Stop domain.
 use super::*;
-use crate::runtime_db::episode_snapshot::task_checkpoint::TaskContinuityCheckpoint;
-
 pub(in crate::runtime_db) struct TaskRecoveryQualification {
-    fixed: Vec<TaskContinuityCheckpoint>,
-    source_complete: bool,
+    running_frontier: Vec<running_sources::RunningFrontierRow>,
     _guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 pub(in crate::runtime_db) fn prepare_recovery_task_qualification_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    candidate: &TaskPreparationCandidate,
+    _candidate: &TaskPreparationCandidate,
     request: &TaskDomainLoadRequest,
     budget: &InputEvidenceBudgetLedger,
 ) -> Result<TaskRecoveryQualification> {
@@ -24,11 +21,9 @@ pub(in crate::runtime_db) fn prepare_recovery_task_qualification_tx(
         "Task receipt recovery reader gate: scheduler recovery sources require frozen Wait/replay qualification"
     );
     let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(budget));
-    material.charge_checkpoint_metadata(tx, candidate.binding.as_deref())?;
-    let fixed = qualification::manifests(tx, candidate.binding.as_deref())?;
+    let running_frontier = running_sources::prepare_frontier_tx(tx, scope, &mut material)?;
     Ok(TaskRecoveryQualification {
-        fixed,
-        source_complete: query_sources::source_inventory_complete_tx(tx, scope)?,
+        running_frontier,
         _guards: material.into_guards(),
     })
 }
@@ -58,24 +53,13 @@ pub(in crate::runtime_db) fn commit_recovery_task_candidate_tx(
         .filter(|record| record.locator.key.family == TaskFamily::Task)
         .map(|record| &record.locator)
         .collect::<Vec<_>>();
+    let output = query_sources::observe_output_heads_tx(tx, scope, &tasks, |bytes, count| {
+        material.charge_ids(bytes, count)
+    })?;
     ensure!(
-        query_sources::source_inventory_complete_tx(tx, scope)? == qualification.source_complete,
-        TaskPreparationCandidateStale("recovery output inventory")
+        output == coverage.output,
+        TaskPreparationCandidateStale("recovery output heads")
     );
-    if qualification.source_complete {
-        let output = query_sources::observe_output_heads_tx(tx, scope, &tasks, |bytes, count| {
-            material.charge_ids(bytes, count)
-        })?;
-        ensure!(
-            output == coverage.output,
-            TaskPreparationCandidateStale("recovery output heads")
-        );
-    } else {
-        ensure!(
-            coverage.output == TaskOutputCoverage::default(),
-            TaskPreparationCandidateStale("recovery unavailable historical output")
-        );
-    }
     let status = status_observation::observe_tx(tx, scope, selected, |bytes, count| {
         material.charge_ids(bytes, count)
     })?;
@@ -83,15 +67,8 @@ pub(in crate::runtime_db) fn commit_recovery_task_candidate_tx(
         status == coverage.status,
         TaskPreparationCandidateStale("recovery status heads")
     );
-    let running = running_sources::observe_tx(
-        tx,
-        scope,
-        candidate.binding.as_deref(),
-        &qualification.fixed,
-        |bytes, count| material.charge_ids(bytes, count),
-    )?;
     ensure!(
-        running == coverage.running,
+        running_sources::frontier_matches_tx(tx, scope, &qualification.running_frontier)?,
         TaskPreparationCandidateStale("recovery legacy Running sources")
     );
     let query = query_relations::observe_tx(tx, scope, &request.query, &mut material)?;

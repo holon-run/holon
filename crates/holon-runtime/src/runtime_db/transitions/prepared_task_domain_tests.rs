@@ -482,7 +482,9 @@ fn creator_finalizer_failure_rolls_back_origin_task_and_receipt() -> Result<()> 
     let id = "command:creator-atomic-api";
     let prepared = original_command_creation(&f, id)?;
     f.db.connection()?.execute_batch(
-        "CREATE TRIGGER fail_creator_task_alias BEFORE INSERT ON task_domain_records
+        "CREATE TRIGGER fail_creator_task_publication
+         BEFORE UPDATE OF task_publication_revision ON tasks
+         WHEN NEW.task_id='command:creator-atomic-api'
          BEGIN SELECT RAISE(ABORT,'creator-finalizer-fault'); END;",
     )?;
     let before = f.receipt_count()?;
@@ -501,7 +503,7 @@ fn creator_finalizer_failure_rolls_back_origin_task_and_receipt() -> Result<()> 
     assert_eq!(f.receipt_count()?, before);
     assert_eq!(ledger.report()?.observed_bytes, 0);
     f.db.connection()?
-        .execute_batch("DROP TRIGGER fail_creator_task_alias")?;
+        .execute_batch("DROP TRIGGER fail_creator_task_publication")?;
     assert!(matches!(
         execute(&f, &prepared, &load_request(), &ledger)?,
         InputMutationExecution::Committed { .. }
@@ -577,24 +579,35 @@ fn original_task_whole_ack_installs_exact_fact_and_noop_replays_without_latest()
 fn task_finalizer_fault_rolls_back_business_qualification_and_whole_receipt() -> Result<()> {
     let f = initialized_task_fixture()?;
     let ledger = ledger()?;
-    let p = freeze(
-        &f,
-        "task:alias-fault",
-        command(&f, "task:alias-fault", TaskStatus::Running),
+    let id = "task:publication-fault";
+    let p = freeze(&f, id, command(&f, id, TaskStatus::Running))?;
+    f.db.connection()?.execute_batch(
+        "CREATE TRIGGER fail_task_publication
+         BEFORE UPDATE OF task_publication_revision ON tasks
+         WHEN NEW.task_id='task:publication-fault'
+         BEGIN SELECT RAISE(ABORT,'task-finalizer-fault'); END;",
     )?;
-    f.db.connection()?.execute_batch("CREATE TRIGGER fail_task_alias BEFORE INSERT ON task_domain_records BEGIN SELECT RAISE(ABORT,'task-finalizer-fault'); END;")?;
+    let qualification = || -> Result<(u64, String)> {
+        Ok(f.db.connection()?.query_row(
+            "SELECT revision, coverage_json FROM task_domain_current
+             WHERE agent_id=?1 AND identity_incarnation=?2",
+            params![f.scope.agent_id, f.scope.identity_incarnation],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    let before_qualification = qualification()?;
     let before = f.receipt_count()?;
     let error = execute(&f, &p, &load_request(), &ledger).unwrap_err();
     assert!(
         format!("{error:#}").contains("task-finalizer-fault"),
         "{error:#}"
     );
-    assert!(f.db.tasks().latest("task:alias-fault")?.is_none());
-    assert_eq!(aliases(&f, "task:alias-fault")?, 0);
+    assert!(f.db.tasks().latest(id)?.is_none());
+    assert_eq!(qualification()?, before_qualification);
     assert_eq!(f.receipt_count()?, before);
     assert_eq!(ledger.report()?.observed_bytes, 0);
     f.db.connection()?
-        .execute_batch("DROP TRIGGER fail_task_alias")?;
+        .execute_batch("DROP TRIGGER fail_task_publication")?;
     assert!(matches!(
         execute(&f, &p, &load_request(), &ledger)?,
         InputMutationExecution::Committed { .. }

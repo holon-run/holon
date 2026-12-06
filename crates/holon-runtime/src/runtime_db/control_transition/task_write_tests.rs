@@ -379,11 +379,18 @@ fn control_task_alias_fault_rolls_back_task_result_queue_state_and_receipt() -> 
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     let old = seed_task(&f, &running(&f, "rollback-task"), true, &ledger)?;
     let command = f.command(ControlAction::Stop);
-    f.db.connection()?.execute_batch("CREATE TRIGGER fail_control_task_alias BEFORE INSERT ON task_domain_records WHEN NEW.record_id='rollback-task' BEGIN SELECT RAISE(ABORT,'Control Task alias fault'); END;")?;
-    assert!(f
+    // Task publication now advances the canonical Task row, after the business writes.
+    f.db.connection()?.execute_batch(
+        "CREATE TRIGGER fail_control_task_publication
+         BEFORE UPDATE OF task_publication_revision ON tasks
+         WHEN NEW.task_id='rollback-task'
+         BEGIN SELECT RAISE(ABORT,'Control Task publication fault'); END;",
+    )?;
+    let error = f
         .db
         .commit_control_with_domain_requests(&command, &work_request(), &task_request(), &ledger)
-        .is_err());
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Control Task publication fault"));
     f.db.transaction(|tx| {
         assert_eq!(f.db_state(tx)?, command.expected.state);
         assert_eq!(
@@ -410,10 +417,14 @@ fn control_task_alias_fault_rolls_back_task_result_queue_state_and_receipt() -> 
                 "{table}"
             );
         }
+        let fresh = tasks::load_task_domain_snapshot_tx(tx, &scope(&f), &task_request())?
+            .require_current()?
+            .resident;
+        assert_eq!(fresh.coverage(), old.coverage());
         Ok(())
     })?;
     f.db.connection()?
-        .execute_batch("DROP TRIGGER fail_control_task_alias")?;
+        .execute_batch("DROP TRIGGER fail_control_task_publication")?;
     let (_, delta) = applied(&f, &command, &ledger)?;
     assert_eq!(
         delta
@@ -703,7 +714,10 @@ fn control_task_result_source_failure_rolls_back_original_ack_and_single_finaliz
     let old = seed_task(&f, &running(&f, "source-fault-task"), true, &ledger)?;
     let command = f.command(ControlAction::Stop);
     f.db.connection()?.execute_batch(
-        "CREATE TRIGGER fail_control_result_source BEFORE INSERT ON task_message_order_headers          WHEN NEW.evidence_id='result:source-fault-task'          BEGIN SELECT RAISE(ABORT,'original Control Result source fault'); END;",
+        "CREATE TRIGGER fail_control_result_source
+         BEFORE UPDATE OF input_evidence_revision ON messages
+         WHEN NEW.evidence_id='result:source-fault-task'
+         BEGIN SELECT RAISE(ABORT,'original Control Result source fault'); END;",
     )?;
     let error = f
         .db
@@ -726,8 +740,8 @@ fn control_task_result_source_failure_rolls_back_original_ack_and_single_finaliz
             "task_result_settlements",
             "control_command_receipts",
             "control_cancellation_obligations",
-            "task_message_order_headers",
-            "task_message_sources",
+            "input_query_birth_members",
+            "input_query_birth_cursors",
         ] {
             assert_eq!(
                 tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row
@@ -742,7 +756,24 @@ fn control_task_result_source_failure_rolls_back_original_ack_and_single_finaliz
         assert_eq!(fresh.coverage(), old.coverage());
         Ok(())
     })?;
-    drop(old);
+    f.db.connection()?
+        .execute_batch("DROP TRIGGER fail_control_result_source")?;
+    let (_, delta) = applied(&f, &command, &ledger)?;
+    assert_eq!(delta.result_messages.len(), 1);
+    assert_eq!(delta.result_messages[0].id, "result:source-fault-task");
+    let task_delta = delta
+        .transition
+        .effects
+        .task_delta
+        .as_ref()
+        .context("Control Task finalizer omitted")?;
+    assert_eq!(task_delta.revision, old.coverage().revision + 1);
+    assert!(f.db.connection()?.query_row(
+        "SELECT input_evidence_revision > 0 FROM messages WHERE evidence_id=?1",
+        [&delta.result_messages[0].id],
+        |row| row.get::<_, bool>(0),
+    )?);
+    drop((delta, old));
     assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

@@ -242,7 +242,8 @@ impl TaskOutputInputRecall {
 }
 
 /// Historical v88 backfill only. Online recall uses the canonical relation.
-pub(super) fn register_current_input_relation_tx(
+// v88 migration only.
+fn register_current_input_relation_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     key: &Key,
@@ -327,11 +328,15 @@ pub(in crate::runtime_db) fn prepare_authorized_task_output_domain_tx(
 
     let scope = authorization.scope().clone();
     let roots = authorization.roots().clone();
-    let mut pending: VecDeque<_> = roots.iter().cloned().map(|key| (key, 0usize)).collect();
+    let mut pending: VecDeque<_> = roots
+        .iter()
+        .cloned()
+        .map(|key| (key, 0usize, Some(OutputEdge::Owned)))
+        .collect();
     let mut records = BTreeMap::<Key, Arc<QualifiedInputEvidence>>::new();
     let mut assignments = BTreeMap::new();
     let mut transcripts = BTreeMap::new();
-    while let Some((key, depth)) = pending.pop_front() {
+    while let Some((key, depth, edge)) = pending.pop_front() {
         if records.contains_key(&key) {
             continue;
         }
@@ -339,14 +344,9 @@ pub(in crate::runtime_db) fn prepare_authorized_task_output_domain_tx(
             depth <= MAX_DEPTH,
             InputEvidenceSnapshotError::ResourceExhausted("Task output owning closure depth")
         );
-        let (record, fingerprint, fixed) = read_authorized_task_input_with_fingerprint_tx(
-            tx,
-            authorization.read(),
-            &key,
-            false,
-            false,
-        )?
-        .context("Output owning body disappeared")?;
+        let (record, fingerprint) =
+            read_task_output_member_tx(tx, authorization, &key, false, false, edge.as_ref())?
+                .context("Output owning body disappeared")?;
         for source in authorization.sources(&key) {
             ensure!(
                 record.locator.scope == source.scope
@@ -354,41 +354,48 @@ pub(in crate::runtime_db) fn prepare_authorized_task_output_domain_tx(
                     && record.locator.revision == source.revision,
                 "Output Source locator differs from its original accepted version"
             );
-            if fixed {
-                ensure!(
-                    record.locator.content_digest == source.content_digest,
-                    "Output Source digest differs from its fixed accepted version"
-                );
-            } else if record.locator.content_digest != source.content_digest {
+            if record.locator.content_digest != source.content_digest {
                 observed_projection_drift(&key.id);
             }
         }
-        let mut refs = record.references();
+        let mut refs: BTreeMap<_, _> = record
+            .references()
+            .into_iter()
+            .map(|key| (key, None))
+            .collect();
         if let PreparedInputEvidence::Message(message) = &record.record {
             if let Some(turn) = &fingerprint.related_turn_id {
-                refs.insert(Key::new(Family::Turn, turn));
+                refs.insert(
+                    Key::new(Family::Turn, turn),
+                    Some(OutputEdge::AssignedTurn(message.id.clone())),
+                );
             }
             if let Some(work) = &message.work_item_id {
                 let key = Key::new(Family::WorkExecution, work);
-                if observed_related_key(tx, authorization.read(), &key, fixed)? {
-                    refs.insert(key);
+                if observed_related_key(tx, &scope, &key)?
+                    || unversioned_output_address_tx(tx, authorization, &key)?
+                {
+                    refs.insert(key, Some(OutputEdge::Owned));
                 }
             }
             assignments.insert(message.id.clone(), fingerprint.related_turn_id.clone());
         }
         if let PreparedInputEvidence::Turn(turn) = &record.record {
-            let keys = output_turn_transcripts(tx, authorization.read(), &turn.turn_id, fixed)?;
-            refs.extend(keys.iter().cloned());
+            let keys = output_turn_transcripts(tx, authorization, &turn.turn_id)?;
+            refs.extend(
+                keys.iter()
+                    .cloned()
+                    .map(|key| (key, Some(OutputEdge::Owned))),
+            );
+            refs.extend(
+                turn.produced_brief_ids
+                    .iter()
+                    .map(|id| (Key::new(Family::Brief, id), Some(OutputEdge::Owned))),
+            );
             transcripts.insert(turn.turn_id.clone(), keys);
         }
-        for child in refs {
-            if fixed {
-                ensure!(
-                    observed_related_key(tx, authorization.read(), &child, true)?,
-                    InputEvidenceSnapshotError::NeedsPreparation(child.id.clone())
-                );
-            }
-            pending.push_back((child, depth + 1));
+        for (child, edge) in refs {
+            pending.push_back((child, depth + 1, edge));
         }
         records.insert(key, record);
     }
@@ -430,49 +437,210 @@ pub(in crate::runtime_db) fn read_authorized_task_input_tx(
         key,
         allow_global_absent,
         true,
+        None,
     )
-    .map(|record| record.map(|(record, _, _)| record))
+    .map(|record| record.map(|(record, _)| record))
 }
 
-/// Finite read-only qualification shared by Output and the accepted TaskResult route.
-/// The caller selects the closed owning edges; this helper grants no writer aliases.
+enum OutputEdge {
+    Owned,
+    AssignedTurn(String),
+}
+
+fn read_task_output_member_tx(
+    tx: &Transaction<'_>,
+    authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
+    key: &Key,
+    allow_global_absent: bool,
+    count_nodes: bool,
+    edge: Option<&OutputEdge>,
+) -> Result<Option<(Arc<QualifiedInputEvidence>, Fingerprint)>> {
+    authorization.read().validates_tx(tx)?;
+    let unversioned = if edge.is_some()
+        && canonical_input::revision_on(tx, authorization.scope(), key)?.is_none()
+        && canonical_input::prune_revision_on(tx, authorization.scope(), key)?.is_none()
+    {
+        ensure!(
+            !blocked_unversioned_output_address_tx(tx, authorization, key)?,
+            InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+        );
+        let unversioned = unversioned_output_address_tx(tx, authorization, key)?;
+        if unversioned && key.family == Family::WorkExecution {
+            // The execution row alone does not establish Work ownership.
+            // Require the independent canonical Work address, not a retired
+            // Task inventory fingerprint or an unbound historical Work row.
+            let scope = authorization.scope();
+            let owner: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_items
+                    WHERE work_item_id=?1 AND agent_id=?2 AND identity_incarnation=?3
+                      AND work_publication_revision>0)
+                 AND NOT EXISTS(SELECT 1 FROM work_prune_tombstones
+                    WHERE family='work' AND record_id=?1)",
+                params![key.id, scope.agent_id, scope.identity_incarnation],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                owner,
+                InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+            );
+        }
+        unversioned
+    } else {
+        false
+    };
+    read_authorized_task_input_with_fingerprint_tx(
+        tx,
+        authorization.read(),
+        key,
+        allow_global_absent,
+        count_nodes,
+        edge.filter(|_| unversioned),
+    )
+}
+
+// An unbound canonical row has no generation tag. An exact owning edge,
+// together with the live registry's first incarnation, disambiguates it;
+// an identical agent ID in a successor cannot prove its ownership.
+fn unversioned_output_address_tx(
+    tx: &Transaction<'_>,
+    authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
+    key: &Key,
+) -> Result<bool> {
+    authorization.read().validates_tx(tx)?;
+    let scope = authorization.scope();
+    if scope.identity_incarnation != 1
+        || !matches!(
+            key.family,
+            Family::Message
+                | Family::Turn
+                | Family::Brief
+                | Family::Transcript
+                | Family::WorkExecution
+        )
+    {
+        return Ok(false);
+    }
+    let (table, id) = table(key.family);
+    let live = if key.family == Family::Turn {
+        "AND content_deleted_at IS NULL"
+    } else {
+        ""
+    };
+    Ok(tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {table}
+          WHERE {id}=?1 AND agent_id=?2 AND identity_incarnation IS NULL
+            AND input_evidence_revision IS NULL {live})"
+        ),
+        params![key.id, scope.agent_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn blocked_unversioned_output_address_tx(
+    tx: &Transaction<'_>,
+    authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
+    key: &Key,
+) -> Result<bool> {
+    let scope = authorization.scope().clone();
+    let seed = authorization.read().seed();
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM input_evidence_current
+            WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4)
+         OR EXISTS(SELECT 1 FROM input_evidence_seed_membership
+            WHERE seed_id=?5 AND family=?3 AND record_id=?4)",
+        params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            key.family.as_str(),
+            key.id,
+            seed
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+pub(in crate::runtime_db) fn read_authorized_result_parent_members_tx(
+    tx: &Transaction<'_>,
+    authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
+    parent_key: &Key,
+) -> Result<(
+    Option<Arc<QualifiedInputEvidence>>,
+    Vec<Arc<QualifiedInputEvidence>>,
+)> {
+    let edge = authorization
+        .roots()
+        .contains(parent_key)
+        .then_some(OutputEdge::Owned);
+    let parent =
+        read_task_output_member_tx(tx, authorization, parent_key, true, true, edge.as_ref())?
+            .map(|(record, _)| record);
+    let mut briefs = Vec::new();
+    if let Some(record) = &parent {
+        let PreparedInputEvidence::Turn(turn) = &record.record else {
+            anyhow::bail!("TaskResult parent family differs")
+        };
+        ensure!(
+            turn.agent_id == authorization.scope().agent_id && turn.turn_id == parent_key.id,
+            "TaskResult parent normalized identity differs"
+        );
+        authorization.charge_result_brief_ids(&turn.produced_brief_ids)?;
+        for id in &turn.produced_brief_ids {
+            if let Some((brief, _)) = read_task_output_member_tx(
+                tx,
+                authorization,
+                &Key::new(Family::Brief, id),
+                true,
+                true,
+                edge.as_ref(),
+            )? {
+                let PreparedInputEvidence::Brief(value) = &brief.record else {
+                    anyhow::bail!("TaskResult produced Brief family differs")
+                };
+                ensure!(
+                    value.agent_id == authorization.scope().agent_id && value.id == *id,
+                    "TaskResult produced Brief identity differs"
+                );
+                briefs.push(brief);
+            }
+        }
+    }
+    Ok((parent, briefs))
+}
+
+/// Only an Output facet can supply an unversioned owning edge.
 fn read_authorized_task_input_with_fingerprint_tx(
     tx: &Transaction<'_>,
     authorization: &mut TaskInputReadAuthorization<'_, '_, '_>,
     key: &Key,
     allow_global_absent: bool,
     count_nodes: bool,
-) -> Result<Option<(Arc<QualifiedInputEvidence>, Fingerprint, bool)>> {
+    unversioned: Option<&OutputEdge>,
+) -> Result<Option<(Arc<QualifiedInputEvidence>, Fingerprint)>> {
     authorization.validates_tx(tx)?;
     let scope = authorization.scope().clone();
-    charge_input_key(tx, authorization, key)?;
-    let revision = canonical_input::revision_on(tx, &scope, key)?;
     ensure!(
-        revision != Some(0),
-        "invalid canonical InputEvidence revision"
-    );
-    let pruned = canonical_input::prune_revision_on(tx, &scope, key)?.is_some();
-    ensure!(
-        !pruned,
+        canonical_input::prune_revision_on(tx, &scope, key)?.is_none(),
         InputEvidenceSnapshotError::NeedsPreparation(format!(
             "pruned {}:{}",
             key.family.as_str(),
             key.id
         ))
     );
-    let fixed = if revision.is_none() {
-        fixed_input_fingerprint(tx, authorization, key)?
-    } else {
-        None
-    };
-    if revision.is_none() && fixed.is_none() {
+    charge_input_key(tx, authorization, key, unversioned.is_some())?;
+    let revision = canonical_input::revision_on(tx, &scope, key)?;
+    ensure!(
+        revision != Some(0),
+        "invalid canonical InputEvidence revision"
+    );
+    let Some(revision) = revision.or_else(|| unversioned.map(|_| 1)) else {
         // Raw/foreign bodies may deny absence, but never confer ownership.
         ensure!(
             allow_global_absent && !canonical_input::known_on(tx, key)?,
             InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
         );
         return Ok(None);
-    }
+    };
     let fingerprint =
         fingerprint_on(tx, &scope.agent_id, key)?.context("Output owning metadata disappeared")?;
     let payload = if key.family == Family::ToolExecution {
@@ -489,43 +657,11 @@ fn read_authorized_task_input_with_fingerprint_tx(
                 .context("Output Tool needs its normalized canonical hash")?,
         )?,
     };
-    let is_fixed = fixed.is_some();
-    if let Some((mut fixed, fixed_message_digest)) = fixed {
-        let expected = match fixed.content_hash.as_deref() {
-            Some(hash) => Some(normalized_payload_digest(hash)?),
-            None => fixed.frozen_payload_digest.clone(),
-        };
+    if validate_canonical_payload_digest(key, &fingerprint, &digest).is_err() {
         ensure!(
-            expected.as_deref() == Some(digest.as_str())
-                && (key.family != Family::Message
-                    || fixed_message_digest.as_deref() == Some(digest.as_str())),
-            InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
+            unversioned.is_none(),
+            "Unversioned Output canonical hash differs"
         );
-        // v113 changed the WorkExecution projection without rewriting its body.
-        // The sealed Task proof still carries the old marker and exact digest.
-        if key.family == Family::WorkExecution
-            && fixed
-                .revision_marker
-                .strip_suffix(":needs_repair")
-                .is_some_and(|prefix| {
-                    fingerprint.revision_marker.strip_suffix(":paused") == Some(prefix)
-                })
-            && payload.as_deref().is_some_and(|raw| {
-                holon_storage::execution::is_v113_work_item_payload(
-                    raw,
-                    &fingerprint.revision_marker,
-                )
-            })
-        {
-            fixed
-                .revision_marker
-                .clone_from(&fingerprint.revision_marker);
-        }
-        ensure!(
-            fixed.same_metadata(&fingerprint),
-            InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
-        );
-    } else if validate_canonical_payload_digest(key, &fingerprint, &digest).is_err() {
         observed_projection_drift(&key.id);
     }
     if count_nodes {
@@ -537,19 +673,27 @@ fn read_authorized_task_input_with_fingerprint_tx(
         .as_ref()
         .map(|payload| decode_canonical_on(tx, &scope.agent_id, key, payload))
         .transpose()?;
+    if let Some(OutputEdge::AssignedTurn(source)) = unversioned {
+        ensure!(
+            matches!(&canonical, Some(CanonicalInputEvidence::Turn(turn))
+                if turn.input_message_ids.iter().any(|id| id == source)
+                    || turn.trigger.as_ref().and_then(|trigger| trigger.message_id.as_ref()) == Some(source)),
+            "Unversioned Output Turn does not own its assigned source"
+        );
+    }
     let attempt_proof = match canonical.as_ref() {
         Some(CanonicalInputEvidence::Attempt(attempt)) => {
             let mut turns = BTreeSet::new();
             if let Some(turn) = attempt.turn_id.as_deref() {
                 let key = Key::new(Family::Turn, turn);
-                if observed_related_key(tx, authorization, &key, is_fixed)? {
+                if observed_related_key(tx, &scope, &key)? {
                     turns.insert(key);
                 }
             }
             // A started Attempt without a usable hint can still own the
             // Turn assigned to its source. Claim-only predecessors must not
             // acquire their successor's later assignment.
-            if !is_fixed && turns.is_empty() && attempt.run_id.is_some() {
+            if turns.is_empty() && attempt.run_id.is_some() {
                 if let Some(source) = attempt.source_message_id.as_deref() {
                     if let Some(turn) = output_assigned_turn(tx, authorization, source)? {
                         turns.insert(turn);
@@ -561,67 +705,28 @@ fn read_authorized_task_input_with_fingerprint_tx(
         _ => None,
     };
     let record = prepare_record_on(tx, &scope.agent_id, key, canonical)?;
+    // Qualification checks normalized Transcript linkage too. Keep this
+    // diagnostic at the Task Output boundary, before building a resident fact.
+    if let PreparedInputEvidence::Transcript(entry) = &record {
+        ensure!(
+            entry
+                .data
+                .get("turn_id")
+                .and_then(serde_json::Value::as_str)
+                == fingerprint.related_turn_id.as_deref(),
+            "Output Transcript relation differs from its canonical accepted version"
+        );
+    }
     let record = Arc::new(qualified(
         &scope,
         key.clone(),
-        revision.unwrap_or(1),
+        revision,
         digest,
         fingerprint.clone(),
         record,
         attempt_proof,
     )?);
-    Ok(Some((record, fingerprint, is_fixed)))
-}
-
-// Task-only fixed members were intentionally outside the generic InputEvidence
-// windows. Their original proof permits selected recall, never Input ownership.
-const FIXED_INPUT: &str = "
-    SELECT fingerprint_json, NULL AS message_digest FROM task_query_fixed_input_members
-      WHERE inventory_id=?1 AND family=?2 AND record_id=?3
-    UNION ALL SELECT fingerprint_json,content_digest FROM task_query_fixed_messages
-      WHERE inventory_id=?1 AND ?2='message' AND evidence_id=?3";
-
-fn fixed_input_fingerprint(
-    tx: &Transaction<'_>,
-    authorization: &mut TaskInputReadAuthorization<'_, '_, '_>,
-    key: &Key,
-) -> Result<Option<(Fingerprint, Option<String>)>> {
-    let Some(inventory) = authorization.seed().and(authorization.fixed_inventory()) else {
-        return Ok(None);
-    };
-    let scope = authorization.scope();
-    let Some(bytes): Option<usize> = tx
-        .query_row(
-            &format!("SELECT length(CAST(fingerprint_json AS BLOB))+COALESCE(length(CAST(message_digest AS BLOB)),0) FROM ({FIXED_INPUT})"),
-            params![inventory, key.family.as_str(), key.id],
-            |row| row.get(0),
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let (table, id) = table(key.family);
-    let available: bool = tx.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM {table}
-          WHERE agent_id=?4 AND {id}=?3 AND identity_incarnation IS NULL)
-          AND NOT EXISTS(SELECT 1 FROM task_output_fixed_input_prunes
-          WHERE inventory_id=?1 AND family=?2 AND record_id=?3)"
-        ),
-        params![inventory, key.family.as_str(), key.id, scope.agent_id],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        available,
-        InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
-    );
-    authorization.charge(bytes, 1)?;
-    let (raw, digest): (String, Option<String>) = tx.query_row(
-        FIXED_INPUT,
-        params![authorization.fixed_inventory(), key.family.as_str(), key.id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    Ok(Some((serde_json::from_str(&raw)?, digest)))
+    Ok(Some((record, fingerprint)))
 }
 
 /// Charge material before loading canonical bodies or projection strings.
@@ -630,6 +735,7 @@ fn charge_input_key(
     tx: &Transaction<'_>,
     authorization: &mut TaskInputReadAuthorization<'_, '_, '_>,
     key: &Key,
+    unversioned: bool,
 ) -> Result<()> {
     let scope = authorization.scope();
     let (table, id) = table(key.family);
@@ -643,7 +749,7 @@ fn charge_input_key(
         Family::Outcome => "length(CAST(attempt_id AS BLOB))",
         Family::WorkExecution => "length(CAST(lifecycle_state AS BLOB))",
     };
-    let current: usize = tx.query_row(&format!("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST({id} AS BLOB))+{projection} FROM {table} WHERE agent_id=?1 AND {id}=?2),0)"),params![scope.agent_id,key.id],|row|row.get(0))?;
+    let current: usize = tx.query_row(&format!("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST({id} AS BLOB))+{projection} FROM {table} WHERE agent_id=?1 AND {id}=?2 AND (identity_incarnation=?3 OR (?4 AND identity_incarnation IS NULL))),0)"),params![scope.agent_id,key.id,scope.identity_incarnation,unversioned],|row|row.get(0))?;
     authorization.charge_body(
         current
             .checked_add(key.id.len() + 512)
@@ -653,46 +759,34 @@ fn charge_input_key(
 }
 fn output_turn_transcripts(
     tx: &Transaction<'_>,
-    authorization: &mut TaskInputReadAuthorization<'_, '_, '_>,
+    authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
     turn: &str,
-    fixed: bool,
 ) -> Result<BTreeSet<Key>> {
     let scope = authorization.scope();
     let sql = "SELECT t.evidence_id AS record_id FROM transcript_entries t
-        WHERE NOT ?5 AND t.agent_id=?1 AND t.identity_incarnation=?2 AND t.turn_id=?3
+        WHERE t.agent_id=?1 AND t.identity_incarnation=?2 AND t.turn_id=?3
           AND t.input_evidence_revision>0
           AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
             WHERE p.agent_id=t.agent_id AND p.identity_incarnation=t.identity_incarnation
               AND p.family='transcript' AND p.record_id=t.evidence_id)
-        UNION SELECT f.record_id FROM task_query_fixed_input_members f
-          WHERE f.inventory_id=?4 AND f.family='transcript' AND f.related_turn_id=?3
-            AND (?5 OR NOT EXISTS(SELECT 1 FROM transcript_entries t
-              WHERE t.agent_id=?1 AND t.evidence_id=f.record_id
-                AND t.identity_incarnation=?2 AND t.input_evidence_revision>1))";
+        UNION ALL
+        SELECT t.evidence_id FROM transcript_entries t
+        WHERE t.agent_id=?1 AND ?2=1 AND t.identity_incarnation IS NULL AND t.turn_id=?3
+        UNION SELECT p.record_id FROM input_evidence_prune_tombstones p
+        WHERE p.agent_id=?1 AND p.identity_incarnation=?2
+          AND p.family='transcript' AND p.related_turn_id=?3";
     let (count, bytes): (usize, usize) = tx.query_row(
         &format!(
             "SELECT COUNT(*),COALESCE(SUM(length(CAST(record_id AS BLOB))+128),0) FROM ({sql})"
         ),
-        params![
-            scope.agent_id,
-            scope.identity_incarnation,
-            turn,
-            authorization.fixed_inventory(),
-            fixed,
-        ],
+        params![scope.agent_id, scope.identity_incarnation, turn],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    authorization.charge(bytes, count)?;
+    authorization.read().charge(bytes, count)?;
     let scope = authorization.scope();
     let mut query = tx.prepare(&format!("{sql} ORDER BY record_id"))?;
     let rows = query.query_map(
-        params![
-            scope.agent_id,
-            scope.identity_incarnation,
-            turn,
-            authorization.fixed_inventory(),
-            fixed,
-        ],
+        params![scope.agent_id, scope.identity_incarnation, turn],
         |row| row.get::<_, String>(0),
     )?;
     let keys = rows
@@ -742,28 +836,11 @@ fn output_assigned_turn(
 
 fn observed_related_key(
     tx: &Transaction<'_>,
-    authorization: &TaskInputReadAuthorization<'_, '_, '_>,
+    scope: &InputEvidenceScope,
     key: &Key,
-    fixed: bool,
 ) -> Result<bool> {
-    let scope = authorization.scope();
-    // Optional edges of a fixed body must also be in the original inventory.
-    // Every selected key is then independently qualified.
-    if !fixed
-        && (canonical_input::revision_on(tx, scope, key)?.is_some()
-            || canonical_input::prune_revision_on(tx, scope, key)?.is_some())
-    {
-        return Ok(true);
-    }
-    let Some(inventory) = authorization.seed().and(authorization.fixed_inventory()) else {
-        return Ok(false);
-    };
-    tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM ({FIXED_INPUT}))"),
-        params![inventory, key.family.as_str(), key.id],
-        |row| row.get(0),
-    )
-    .map_err(Into::into)
+    Ok(canonical_input::revision_on(tx, scope, key)?.is_some()
+        || canonical_input::prune_revision_on(tx, scope, key)?.is_some())
 }
 
 /// Denial-only cache observation, minted by the original actual prune actor.
@@ -789,37 +866,12 @@ pub(super) fn register_pruned_focused_input_tx(
     scope: &InputEvidenceScope,
     key: &Key,
 ) -> Result<Option<OutputRecallInvalidation>> {
-    // This table exists only after the approved Task88 fixed actor. D4-only
-    // schemas retain their original behavior, with no historical raw scan.
-    let ready:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_output_fixed_input_prunes')",[],|row|row.get(0))?;
-    if !ready {
-        let migrations: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')", [], |row|row.get(0))?;
-        if migrations {
-            let installed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
-                [super::super::task_snapshot::TASK_DOMAIN_VERSION],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                !installed,
-                "installed Task domain lost its focused Input prune companion"
-            );
-        }
-        return Ok(None);
-    }
-    let actual: bool = tx.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM {} WHERE agent_id=?1 AND {}=?2)",
-            table(key.family).0,
-            table(key.family).1
-        ),
-        params![scope.agent_id, key.id],
-        |row| row.get(0),
-    )?;
-    ensure!(!actual, "focused prune still has its canonical body");
-    tx.execute("INSERT INTO task_output_fixed_input_prunes(inventory_id,family,record_id,fingerprint_json,content_digest) SELECT f.inventory_id,f.family,f.record_id,f.fingerprint_json,NULL FROM task_query_fixed_input_members f JOIN task_query_fixed_manifests m ON m.inventory_id=f.inventory_id WHERE m.agent_id=?1 AND m.sealed=1 AND f.family=?2 AND f.record_id=?3 UNION ALL SELECT f.inventory_id,'message',f.evidence_id,f.fingerprint_json,f.content_digest FROM task_query_fixed_messages f JOIN task_query_fixed_manifests m ON m.inventory_id=f.inventory_id WHERE m.agent_id=?1 AND m.sealed=1 AND ?2='message' AND f.evidence_id=?3 ON CONFLICT(inventory_id,family,record_id) DO NOTHING",params![scope.agent_id,key.family.as_str(),key.id])?;
-    let observed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM task_output_fixed_input_prunes p JOIN task_query_fixed_manifests m ON m.inventory_id=p.inventory_id WHERE m.agent_id=?1 AND p.family=?2 AND p.record_id=?3)",params![scope.agent_id,key.family.as_str(),key.id],|row|row.get(0))?;
-    Ok(observed.then(|| OutputRecallInvalidation {
+    ensure!(
+        canonical_input::prune_revision_on(tx, scope, key)?.is_some()
+            && canonical_input::revision_on(tx, scope, key)?.is_none(),
+        "Output recall invalidation requires a canonical InputEvidence tombstone"
+    );
+    Ok(Some(OutputRecallInvalidation {
         scope: scope.clone(),
     }))
 }

@@ -333,14 +333,56 @@ fn invalid_only_does_not_mask_qualified_task_corruption() -> Result<()> {
     })?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
-        tx.execute("UPDATE tasks SET summary='changed outside qualified writer',payload_json=json_set(payload_json,'$.summary','changed outside qualified writer') WHERE task_id=?1",[&expected.id])?;
-        let estimate=crate::runtime_db::task_result_settlement::settle_invalid_only_material_estimate_tx(tx,"task-agent",&result.message_id)?;
-        let guard=ledger.register_owned_bytes(&scope(),InputMemoryCategory::Candidate,OwnedBytesEstimate{payload_bytes:u64::try_from(estimate.payload_bytes)?,metadata_estimate_bytes:u64::try_from(estimate.metadata_estimate_bytes)?})?;
-        let prepared=crate::runtime_db::task_result_settlement::select_settle_invalid_only_tx(tx,"task-agent",&result.message_id,at(),TaskResultWriteLimits::default())?.materialize(TaskResultWriteLimits::default())?;
-        let error=prepare_original_result_predicate_tx(tx,&scope(),&prepared,&request(),&ledger,None).err().context("qualified corruption must remain strict")?;
-        assert!(matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::CanonicalChanged(key)) if key.id==expected.id), "{error:#}");
-        assert_eq!(result_for_message_on(tx,&result.message_id)?,Some(result.clone()));
-        drop(prepared);drop(guard);assert_eq!(ledger.report()?.observed_bytes,0);
+        // A contradictory canonical projection remains corruption without a
+        // digest from the retired Task shadow records.
+        tx.execute(
+            "UPDATE tasks SET summary='changed outside qualified writer' WHERE task_id=?1",
+            [&expected.id],
+        )?;
+        let estimate =
+            crate::runtime_db::task_result_settlement::settle_invalid_only_material_estimate_tx(
+                tx,
+                "task-agent",
+                &result.message_id,
+            )?;
+        let guard = ledger.register_owned_bytes(
+            &scope(),
+            InputMemoryCategory::Candidate,
+            OwnedBytesEstimate {
+                payload_bytes: u64::try_from(estimate.payload_bytes)?,
+                metadata_estimate_bytes: u64::try_from(estimate.metadata_estimate_bytes)?,
+            },
+        )?;
+        let prepared = crate::runtime_db::task_result_settlement::select_settle_invalid_only_tx(
+            tx,
+            "task-agent",
+            &result.message_id,
+            at(),
+            TaskResultWriteLimits::default(),
+        )?
+        .materialize(TaskResultWriteLimits::default())?;
+        let error = prepare_original_result_predicate_tx(
+            tx,
+            &scope(),
+            &prepared,
+            &request(),
+            &ledger,
+            None,
+        )
+        .err()
+        .context("qualified corruption must remain strict")?;
+        assert!(
+            format!("{error:#}").contains("Task normalized/payload projection mismatch")
+                && format!("{error:#}").contains(&expected.id),
+            "{error:#}"
+        );
+        assert_eq!(
+            result_for_message_on(tx, &result.message_id)?,
+            Some(result.clone())
+        );
+        drop(prepared);
+        drop(guard);
+        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     })
 }

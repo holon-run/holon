@@ -12,12 +12,33 @@ struct SelectedPredicate {
     result_projection: String,
     result_revision: Option<u64>,
     result_bytes: usize,
-    result_alias_bytes: usize,
-    task_alias_bytes: usize,
+    task_address: TaskPredicateAddress,
     task_raw: Option<String>,
     qualified_task: Option<TaskFactLocator>,
     task_bytes: Option<usize>,
     matches: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct TaskPredicateAddress {
+    // The business tuple alone is not a generation fence.
+    canonical: Option<(Option<u64>, Option<u64>)>,
+    pruned: bool,
+}
+
+impl TaskPredicateAddress {
+    fn observe(tx: &Transaction<'_>, key: &TaskKey) -> Result<Self> {
+        Ok(Self {
+            canonical: tx
+                .query_row(
+                    "SELECT identity_incarnation,task_publication_revision FROM tasks WHERE task_id=?1",
+                    [&key.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?,
+            pruned: is_pruned_anywhere(tx, key)?,
+        })
+    }
 }
 /// Neither Clone nor caller-constructible. It observes the original predicate;
 /// Task/Result write qualification and the whole receipt remain separate proofs.
@@ -47,17 +68,6 @@ fn scope_material_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result
     tx.query_row(
         "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(mode AS BLOB))+COALESCE(length(CAST(seed_id AS BLOB)),0) FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1),0)",
         params![scope.agent_id,scope.identity_incarnation], |row| row.get(0),
-    ).map_err(Into::into)
-}
-fn alias_material_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    key: &TaskKey,
-) -> Result<usize> {
-    tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(availability AS BLOB))+COALESCE(length(CAST(content_digest AS BLOB)),0)+COALESCE(length(CAST(projection_digest AS BLOB)),0) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4),0)",
-        params![scope.agent_id,scope.identity_incarnation,family_name(key.family),key.id],
-        |row| row.get(0),
     ).map_err(Into::into)
 }
 fn typed_digest(value: &TaskResultSettlementRecord) -> Result<String> {
@@ -99,28 +109,28 @@ pub(crate) fn prepare_original_result_predicate_tx<'tx, 'connection>(
             "TaskResult predicate scope mismatch"
         );
         let key = TaskKey::new(TaskFamily::ResultSettlement, &record.result_identity);
+        material.charge_relation(std::mem::size_of::<TaskPublication>())?;
+        let current = publication(tx, scope, &key)?;
+        ensure!(
+            match current {
+                Some(publication) => publication.availability == TaskAvailability::Present,
+                // Raw cleanup may keep its business outcome without joining D4.
+                None => is_raw_owned_address(tx, &scope.agent_id, &key)?,
+            },
+            "original predicate cannot borrow a foreign-generation or pruned Result"
+        );
         let bytes = checkpoint_material_size_on(tx, &key)?.context("selected Result missing")?;
         material.charge_record(&key, bytes)?;
         let task_key = TaskKey::new(TaskFamily::Task, &record.task_id);
-        let result_alias_bytes = alias_material_tx(tx, scope, &key)?;
-        let task_alias_bytes = alias_material_tx(tx, scope, &task_key)?;
-        material.charge_relation(result_alias_bytes)?;
-        material.charge_relation(task_alias_bytes)?;
+        material.charge_relation(std::mem::size_of::<TaskPredicateAddress>())?;
+        let task_address = TaskPredicateAddress::observe(tx, &task_key)?;
         let stored = stored_on(tx, &scope.agent_id, &key)?.context("selected Result missing")?;
         ensure!(
             stored.payload == raw
                 && stored.fact == CanonicalTaskFact::ResultSettlement(record.clone()),
             "TaskResult original predicate selection changed"
         );
-        let current = alias(tx, scope, &key)?;
-        ensure!(
-            !current
-                .as_ref()
-                .is_some_and(|a| a.availability != TaskAvailability::Present),
-            "original predicate cannot revive absent or pruned Result"
-        );
-        let fixed = qualification::eligible_digest(tx, seed.as_deref(), &key)?;
-        let result_revision = if current.is_some() || fixed.is_some() {
+        let result_revision = if current.is_some() {
             Some(qualification::validate_member(
                 tx,
                 scope,
@@ -129,12 +139,6 @@ pub(crate) fn prepare_original_result_predicate_tx<'tx, 'connection>(
                 &stored,
             )?)
         } else {
-            // Raw legacy cleanup may keep its business outcome without becoming
-            // a member. It still cannot borrow a different incarnation's member.
-            ensure!(
-                !qualification::known_anywhere(tx, &key)?,
-                "unqualified Result belongs to another scope"
-            );
             None
         };
         let (relation, task_raw, qualified_task) = result_relation::observe_task_predicate_tx(
@@ -164,8 +168,7 @@ pub(crate) fn prepare_original_result_predicate_tx<'tx, 'connection>(
             result_projection: stored.projection_digest,
             result_revision,
             result_bytes: bytes,
-            result_alias_bytes,
-            task_alias_bytes,
+            task_address,
             task_raw,
             qualified_task,
             task_bytes,
@@ -220,6 +223,23 @@ impl OriginalResultPredicateProof<'_, '_> {
                 "TaskResult original predicate selection changed"
             );
             let key = TaskKey::new(TaskFamily::ResultSettlement, &record.result_identity);
+            let current = publication(tx, &self.scope, &key)?;
+            ensure!(
+                match row.result_revision {
+                    Some(revision) => current.is_some_and(|publication| {
+                        publication.availability == TaskAvailability::Present
+                            && publication.revision == revision
+                    }),
+                    None =>
+                        current.is_none() && is_raw_owned_address(tx, &self.scope.agent_id, &key)?,
+                },
+                "TaskResult predicate qualification changed"
+            );
+            let task_key = TaskKey::new(TaskFamily::Task, &row.task_id);
+            ensure!(
+                TaskPredicateAddress::observe(tx, &task_key)? == row.task_address,
+                "Task predicate canonical address changed after preparation"
+            );
             ensure!(
                 checkpoint_material_size_on(tx, &key)?.is_some_and(|n| n <= row.result_bytes),
                 "TaskResult predicate material changed"
@@ -233,12 +253,6 @@ impl OriginalResultPredicateProof<'_, '_> {
                     && actual.projection_digest == row.result_projection,
                 "TaskResult original predicate selection changed"
             );
-            let task_key = TaskKey::new(TaskFamily::Task, &row.task_id);
-            ensure!(
-                alias_material_tx(tx, &self.scope, &key)? <= row.result_alias_bytes
-                    && alias_material_tx(tx, &self.scope, &task_key)? <= row.task_alias_bytes,
-                "TaskResult predicate qualification material changed"
-            );
             if let Some(revision) = row.result_revision {
                 ensure!(
                     qualification::validate_member(
@@ -250,40 +264,37 @@ impl OriginalResultPredicateProof<'_, '_> {
                     )? == revision,
                     "TaskResult predicate qualification changed"
                 );
-            } else {
+            }
+            if !row.task_address.pruned {
+                let size: Option<usize> = tx
+                    .query_row(
+                        &format!(
+                            "SELECT length(CAST({} AS BLOB)) FROM tasks WHERE task_id=?1",
+                            result_relation::TASK_PREDICATE_SQL
+                        ),
+                        [&row.task_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
                 ensure!(
-                    !qualification::known_anywhere(tx, &key)?,
-                    "raw Result qualification changed"
+                    size == row.task_raw.as_ref().map(String::len),
+                    "Task predicate changed after preparation"
+                );
+                let raw: Option<String> = tx
+                    .query_row(
+                        &format!(
+                            "SELECT {} FROM tasks WHERE task_id=?1",
+                            result_relation::TASK_PREDICATE_SQL
+                        ),
+                        [&row.task_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                ensure!(
+                    raw == row.task_raw,
+                    "Task predicate changed after preparation"
                 );
             }
-            let size: Option<usize> = tx
-                .query_row(
-                    &format!(
-                        "SELECT length(CAST({} AS BLOB)) FROM tasks WHERE task_id=?1",
-                        result_relation::TASK_PREDICATE_SQL
-                    ),
-                    [&row.task_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            ensure!(
-                size == row.task_raw.as_ref().map(String::len),
-                "Task predicate changed after preparation"
-            );
-            let raw: Option<String> = tx
-                .query_row(
-                    &format!(
-                        "SELECT {} FROM tasks WHERE task_id=?1",
-                        result_relation::TASK_PREDICATE_SQL
-                    ),
-                    [&row.task_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            ensure!(
-                raw == row.task_raw,
-                "Task predicate changed after preparation"
-            );
             if let Some(locator) = &row.qualified_task {
                 ensure!(
                     checkpoint_material_size_on(tx, &locator.key)?

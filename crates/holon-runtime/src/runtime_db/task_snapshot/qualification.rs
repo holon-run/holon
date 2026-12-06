@@ -36,6 +36,16 @@ pub(in crate::runtime_db) fn capture_task_domain_seed_if_ready_tx(
     seed: &str,
     phase: &str,
 ) -> Result<()> {
+    // Before v131 this is called by historical import/replay. A current
+    // runtime never needs to inspect or populate the retired captures.
+    let canonical: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=131)",
+        [],
+        |r| r.get(0),
+    )?;
+    if canonical {
+        return Ok(());
+    }
     let ready:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_domain_captures')",[],|r|r.get(0))?;
     if ready {
         capture_seed(tx, seed, phase)?;
@@ -86,6 +96,7 @@ fn capture_seed(tx: &Transaction<'_>, seed: &str, phase: &str) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
 pub(super) fn manifests(
     tx: &Transaction<'_>,
     seed: Option<&str>,
@@ -118,110 +129,19 @@ pub(super) fn manifests(
         })
         .collect()
 }
+#[cfg(test)]
 pub(super) fn eligible_digest(
     tx: &Transaction<'_>,
     seed: Option<&str>,
     key: &TaskKey,
 ) -> Result<Option<(String, String)>> {
-    let Some(seed) = seed else { return Ok(None) };
-    if let Some(current) = seed_maintenance::current_seed_digest_tx(tx, seed, key)? {
-        return Ok(Some(current));
-    }
-    if let Some(fixed) = fixed_eligible_digest(tx, seed, key)? {
-        return Ok(Some(fixed));
-    }
-    for checkpoint in manifests(tx, Some(seed))?.into_iter().rev() {
-        if let Some(inventory) = checkpoint.query_inventory {
-            return task_checkpoint::queries::fact_digest(tx, &inventory, key);
-        }
-    }
-    Ok(None)
-}
-
-/// Reader-owned fixed inventory authority. The original writer compares only
-/// the bounded capture markers and exact inventory/member metadata, not roots.
-#[derive(Default)]
-pub(super) struct CandidateFixedQualification {
-    captures: Vec<(String, String)>,
-    inventory: Option<task_checkpoint::queries::TaskQueryInventory>,
-}
-
-impl CandidateFixedQualification {
-    pub(super) fn prepare(
-        tx: &Transaction<'_>,
-        seed: Option<&str>,
-        fixed: &[TaskContinuityCheckpoint],
-    ) -> Result<Self> {
-        let Some(seed) = seed else {
-            return Ok(Self::default());
-        };
-        let captures = Self::captures(tx, seed)?;
-        Ok(Self {
-            captures,
-            inventory: fixed
-                .iter()
-                .rev()
-                .find_map(|fixed| fixed.query_inventory.clone()),
-        })
-    }
-
-    fn captures(tx: &Transaction<'_>, seed: &str) -> Result<Vec<(String, String)>> {
-        let count: usize = tx.query_row(
-            "SELECT COUNT(*) FROM task_domain_captures WHERE seed_id=?1",
-            [seed],
-            |row| row.get(0),
-        )?;
-        ensure!(count <= 3, "fixed Task capture phase count changed");
-        let malformed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_domain_captures WHERE seed_id=?1 AND (capture_phase NOT IN ('upgrade','legacy_import','first_import') OR COALESCE(length(CAST(metadata_digest AS BLOB))!=64,1)))",
-            [seed], |row| row.get(0),
-        )?;
-        ensure!(!malformed, "fixed Task capture metadata changed");
-        let mut query = tx.prepare_cached(
-            "SELECT capture_phase,metadata_digest FROM task_domain_captures WHERE seed_id=?1 ORDER BY capture_phase",
-        )?;
-        let rows = query
-            .query_map([seed], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub(super) fn validate(&self, tx: &Transaction<'_>, seed: Option<&str>) -> Result<()> {
-        let actual = match seed {
-            Some(seed) => Self::captures(tx, seed)?,
-            None => Vec::new(),
-        };
-        ensure!(
-            actual == self.captures,
-            super::candidate::TaskPreparationCandidateStale("fixed capture metadata")
-        );
-        if let Some(inventory) = &self.inventory {
-            task_checkpoint::queries::validate(tx, inventory)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn eligible_digest(
-        &self,
-        tx: &Transaction<'_>,
-        seed: Option<&str>,
-        key: &TaskKey,
-    ) -> Result<Option<(String, String)>> {
-        let Some(seed) = seed else { return Ok(None) };
-        if let Some(current) = seed_maintenance::current_seed_digest_tx(tx, seed, key)? {
-            return Ok(Some(current));
-        }
-        if let Some(fixed) = fixed_eligible_digest(tx, seed, key)? {
-            return Ok(Some(fixed));
-        }
-        match &self.inventory {
-            Some(inventory) => task_checkpoint::queries::fact_digest(tx, inventory, key),
-            None => Ok(None),
-        }
+    match seed {
+        Some(seed) => fixed_eligible_digest(tx, seed, key),
+        None => Ok(None),
     }
 }
-/// SQL byte lengths precede either digest String allocation, including damaged
-/// present rows. Unavailable membership remains distinct from malformed present.
+
+#[cfg(test)]
 pub(super) fn fixed_eligible_digest(
     tx: &Transaction<'_>,
     seed: &str,
@@ -249,64 +169,21 @@ pub(super) fn fixed_eligible_digest(
     Ok(Some(pair))
 }
 pub(super) fn known_anywhere(tx: &Transaction<'_>, key: &TaskKey) -> Result<bool> {
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE family=?1 AND record_id=?2 AND availability!='absent' UNION ALL SELECT 1 FROM task_domain_eligibility WHERE family=?1 AND record_id=?2 UNION ALL SELECT 1 FROM task_query_fixed_tasks WHERE ?1='task' AND task_id=?2 UNION ALL SELECT 1 FROM task_query_fixed_results WHERE ?1='result_settlement' AND result_identity=?2)",params![family_name(key.family),key.id],|r|r.get(0)).map_err(Into::into)
+    Ok(canonical_address_exists(tx, key)? || is_pruned_anywhere(tx, key)?)
 }
+
 pub(super) fn validate_member(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    seed: Option<&str>,
+    _seed: Option<&str>,
     key: &TaskKey,
     stored: &StoredTask,
 ) -> Result<u64> {
-    if let Some(alias) = alias(tx, scope, key)? {
-        ensure!(
-            alias.availability == TaskAvailability::Present,
-            "Task alias is absent or pruned"
-        );
-        if alias.digest.as_deref() != Some(stored.digest().as_str())
-            || alias.projection_digest.as_deref() != Some(stored.projection_digest.as_str())
-        {
-            return Err(TaskSnapshotError::CanonicalChanged(key.clone()).into());
-        }
-        return Ok(alias.revision);
-    }
-    let expected = eligible_digest(tx, seed, key)?
-        .ok_or_else(|| TaskSnapshotError::NeedsPreparation(key.clone()))?;
-    if expected != (stored.digest(), stored.projection_digest.clone()) {
-        return Err(TaskSnapshotError::CanonicalChanged(key.clone()).into());
-    }
-    Ok(1)
+    ensure!(&stored.fact.key() == key, "Task canonical key mismatch");
+    publication(tx, scope, key)?
+        .filter(|value| value.availability == TaskAvailability::Present)
+        .map(|value| value.revision)
+        .ok_or_else(|| TaskSnapshotError::NeedsPreparation(key.clone()).into())
 }
 
-pub(super) fn validate_member_for_load(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    seed: Option<&str>,
-    key: &TaskKey,
-    stored: &StoredTask,
-) -> Result<u64> {
-    if let Some(alias) = alias(tx, scope, key)? {
-        ensure!(
-            alias.availability == TaskAvailability::Present,
-            "Task alias is absent or pruned"
-        );
-        if alias.digest.as_deref() != Some(stored.digest().as_str())
-            || alias.projection_digest.as_deref() != Some(stored.projection_digest.as_str())
-        {
-            tracing::debug!(
-                key = ?key,
-                "Task shadow alias drifted from canonical payload; trusting canonical row"
-            );
-        }
-        return Ok(alias.revision);
-    }
-    let expected = eligible_digest(tx, seed, key)?
-        .ok_or_else(|| TaskSnapshotError::NeedsPreparation(key.clone()))?;
-    if expected != (stored.digest(), stored.projection_digest.clone()) {
-        tracing::debug!(
-            key = ?key,
-            "Task seed eligibility digest drifted from canonical payload; trusting canonical row"
-        );
-    }
-    Ok(1)
-}
+pub(super) use validate_member as validate_member_for_load;

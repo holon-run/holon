@@ -414,6 +414,95 @@ fn delete_turn_removes_exclusive_content_and_is_idempotent() -> Result<()> {
 }
 
 #[test]
+fn delete_turn_keeps_canonical_message_prune_revision() -> Result<()> {
+    let (_dir, db) = database()?;
+    seed_agent_state(&db)?;
+    seed_turn(&db, "turn-erased", 1)?;
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE messages SET identity_incarnation=1, input_evidence_revision=3
+             WHERE evidence_id='m-turn-erased'",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    delete_turn_content(&db, "agent-a", "turn-erased", None, Utc::now())?.expect("deletes");
+
+    db.with_read(|connection| {
+        assert_eq!(
+            connection.query_row(
+                "SELECT prune_revision FROM input_evidence_prune_tombstones
+                 WHERE agent_id='agent-a' AND identity_incarnation=1
+                   AND family='message' AND record_id='m-turn-erased'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+            4
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn delete_turn_erases_existing_and_new_transcript_prune_relations() -> Result<()> {
+    let (_dir, db) = database()?;
+    seed_agent_state(&db)?;
+    seed_turn(&db, "turn-erased", 1)?;
+    seed_turn(&db, "turn-kept", 2)?;
+    db.transaction(|tx| {
+        tx.execute(
+            "INSERT INTO transcript_entries
+               (evidence_id,agent_id,turn_id,created_at,kind,payload_json,
+                identity_incarnation,input_evidence_revision)
+             VALUES ('live','agent-a','turn-erased',?1,'assistant_round','{}',1,3)",
+            [TIME],
+        )?;
+        tx.execute_batch(
+            "INSERT INTO input_evidence_prune_tombstones
+               (agent_id,identity_incarnation,family,record_id,prune_revision,related_turn_id)
+             VALUES ('agent-a',1,'transcript','retained-erased',2,'turn-erased'),
+                    ('agent-a',1,'transcript','retained-kept',2,'turn-kept'),
+                    ('agent-b',1,'transcript','foreign',2,'turn-erased');",
+        )?;
+        Ok(())
+    })?;
+
+    delete_turn_content(&db, "agent-a", "turn-erased", None, Utc::now())?.expect("deletes");
+
+    db.with_read(|connection| {
+        let tombstones = connection
+            .prepare(
+                "SELECT record_id,prune_revision,related_turn_id FROM input_evidence_prune_tombstones
+                 WHERE family='transcript' ORDER BY record_id",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            tombstones,
+            [
+                ("foreign".into(), 2, Some("turn-erased".into())),
+                ("live".into(), 4, None),
+                ("retained-erased".into(), 2, None),
+                ("retained-kept".into(), 2, Some("turn-kept".into())),
+            ]
+        );
+        assert!(!connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transcript_entries WHERE evidence_id='live')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        Ok(())
+    })
+}
+
+#[test]
 fn delete_turn_rejects_active_and_shared_content() -> Result<()> {
     let (_dir, db) = database()?;
     seed_agent_state(&db)?;

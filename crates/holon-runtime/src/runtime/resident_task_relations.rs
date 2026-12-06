@@ -11,6 +11,8 @@ pub(crate) struct TaskQueryCoverage {
     pub reply_task_ids: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub parent_turn_tasks: BTreeMap<String, BTreeMap<String, TaskParentTurnHeader>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pruned_parent_turn_tasks: BTreeMap<String, BTreeSet<String>>,
 }
 /// Accepted status metadata only; this locator never grants Task/Input bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,11 +42,19 @@ impl TaskQueryCoverage {
                     )
                     .context("parent Turn Task header count overflow")
                 })?;
+        let pruned_records = self.pruned_parent_turn_tasks.values().try_fold(
+            self.pruned_parent_turn_tasks.len(),
+            |n, ids| {
+                n.checked_add(ids.len())
+                    .context("pruned parent Turn Task count overflow")
+            },
+        )?;
         self.reply_task_ids.values().try_fold(
             self.born_task_seqs
                 .len()
                 .checked_add(self.reply_task_ids.len())
                 .and_then(|n| n.checked_add(relation_records))
+                .and_then(|n| n.checked_add(pruned_records))
                 .context("Task query metadata count overflow")?,
             |n, ids| {
                 n.checked_add(ids.len())
@@ -84,6 +94,19 @@ impl TaskQueryCoverage {
                     "parent Turn Task header differs"
                 );
             }
+        }
+        for (turn, ids) in &self.pruned_parent_turn_tasks {
+            let headers = self
+                .parent_turn_tasks
+                .get(turn)
+                .ok_or(TaskReadError::IncompleteQuery)?;
+            ensure!(
+                !ids.is_empty()
+                    && ids
+                        .iter()
+                        .all(|id| !id.is_empty() && !headers.contains_key(id)),
+                "pruned parent Turn Task marker differs"
+            );
         }
         for id in self.all_selected_task_ids() {
             ensure!(
@@ -182,6 +205,15 @@ impl CapturedTasks {
             .parent_turn_tasks
             .get(turn)
             .ok_or(TaskReadError::IncompleteQuery)?;
+        if let Some(id) = self
+            .coverage
+            .query
+            .pruned_parent_turn_tasks
+            .get(turn)
+            .and_then(BTreeSet::first)
+        {
+            return Err(TaskReadError::UnavailableQuery(TaskKey::new(TaskFamily::Task, id)).into());
+        }
         for (id, header) in headers {
             ensure!(
                 header.task.scope == self.scope

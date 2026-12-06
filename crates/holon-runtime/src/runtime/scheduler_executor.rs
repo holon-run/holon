@@ -2502,6 +2502,15 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 && captured_tasks.scope.agent_id == message.agent_id,
             "canonical activation captured scopes differ"
         );
+        if message.kind == MessageKind::TaskStatus {
+            if let Some(reason) = dispatch_plan.task_status_rejection_reason() {
+                return Ok(CanonicalClaimOutcome::RejectQueued {
+                    scenario_class:
+                        crate::domain::scheduler::SchedulerScenarioClass::ReducerOnlyCandidates,
+                    reason,
+                });
+            }
+        }
         if message.kind == MessageKind::TaskResult
             && scheduler::matching_wait_conditions(projection, message).is_empty()
             && captured_tasks.coverage.result_metadata.values().any(|record| {
