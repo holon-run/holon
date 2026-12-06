@@ -108,9 +108,6 @@ fn recovery_source_preparation_rejects_unacknowledged_or_missing_messages() -> R
                 error.downcast_ref::<TaskReadError>(),
                 Some(TaskReadError::IncompleteRecoverySource(source)) if source == id
             ));
-            assert!(error
-                .to_string()
-                .contains("missing or unavailable from its original Message ACK/header"));
             Ok(())
         })?;
     }

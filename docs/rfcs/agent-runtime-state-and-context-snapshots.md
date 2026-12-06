@@ -238,6 +238,22 @@ incarnation. `scheduling_domain_current` retains the per-scope publication
 revision and coverage; historical manifests and alias rows are upgrade evidence,
 not inputs to online reads, writes, or startup recovery.
 
+Tasks and result settlements keep membership on their canonical rows, scoped
+to the owning identity incarnation. Task publication revision and bounded
+coverage remain per scope. The v131 migration reads legacy Task shadow tables
+once; steady-state access and startup recovery do not depend on them.
+
+An authorized Task Output or accepted TaskResult read may follow exact
+canonical relationships to historical source rows that have no canonical
+InputEvidence publication or frozen version. This recall is read-only and
+never qualifies those rows for general InputEvidence access. Prune evidence
+wins over recall. A verified sealed source gap makes Output unavailable for
+that scope, not an observed empty window.
+
+After Message evidence is published, the shared writer accepts only an exact
+replay of its canonical head and payload. Publishing a new Task status requires
+a new Message ID and its own evidence acknowledgment.
+
 Storage reads and writes Dispatch Memory checkpoints on the caller's SQLite
 view, including the metadata used before decoding. Runtime owns the budget
 guards and validates the original Turn, Work writes, and Episode Memory

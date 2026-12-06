@@ -227,7 +227,8 @@ fn current_valid_task_source_is_strict_while_malformed_pair_reaches_authority() 
         .unwrap();
     assert!(
         matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::NeedsPreparation(key))
-        if key == &TaskKey::new(TaskFamily::Task,"raw-current"))
+        if key == &TaskKey::new(TaskFamily::Task,"raw-current")),
+        "{error:#}"
     );
 
     let (_malformed_dir, malformed_db, mut malformed_state, malformed_budget) = fixture()?;

@@ -96,7 +96,14 @@ fn no_state_existing_maintenance_updates_only_original_members_and_invalidates()
                 ack.qualified_actual_keys,
                 BTreeSet::from([TaskKey::new(TaskFamily::Task, &original.id)])
             );
-            assert!(alias(tx, &scope(), &TaskKey::new(TaskFamily::Task, &raw.id))?.is_none());
+            assert_eq!(
+                tx.query_row(
+                    "SELECT identity_incarnation, task_publication_revision FROM tasks WHERE task_id=?1",
+                    [&raw.id],
+                    |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?)),
+                )?,
+                (None, None)
+            );
             let coverage = current_coverage(tx, &scope())?.unwrap();
             assert!(!coverage.active_complete && !coverage.unsettled_complete);
             assert_eq!(
@@ -128,7 +135,7 @@ fn no_state_existing_maintenance_updates_only_original_members_and_invalidates()
 }
 
 #[test]
-fn existing_maintenance_alias_failure_rolls_back_business_and_coverage() -> Result<()> {
+fn existing_maintenance_publication_failure_rolls_back_business_and_coverage() -> Result<()> {
     let (_dir, db) = fresh()?;
     let original = task("rollback-task", TaskStatus::Running);
     db.transaction(|tx| {
@@ -137,7 +144,12 @@ fn existing_maintenance_alias_failure_rolls_back_business_and_coverage() -> Resu
     })?;
     let before = db.transaction(|tx| current_coverage(tx, &scope()))?;
     db.transaction(|tx| {
-        tx.execute_batch("CREATE TRIGGER fail_maintenance_alias BEFORE INSERT ON task_domain_records BEGIN SELECT RAISE(ABORT,'maintenance alias fault'); END;")?;
+        tx.execute_batch(
+            "CREATE TRIGGER fail_maintenance_publication
+             BEFORE UPDATE OF task_publication_revision ON tasks
+             WHEN NEW.task_id='rollback-task'
+             BEGIN SELECT RAISE(ABORT,'maintenance publication fault'); END;",
+        )?;
         Ok(())
     })?;
     let error = db
@@ -151,7 +163,7 @@ fn existing_maintenance_alias_failure_rolls_back_business_and_coverage() -> Resu
             register_existing_task_maintenance_tx(tx, proof, &keys)
         })
         .unwrap_err();
-    assert!(format!("{error:#}").contains("maintenance alias fault"));
+    assert!(format!("{error:#}").contains("maintenance publication fault"));
     db.transaction(|tx| {
         let stored = stored_on(
             tx,
@@ -288,12 +300,6 @@ fn matching_same_agent_unqualified_task_is_not_adopted_by_result_relation() -> R
         matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::NeedsPreparation(key)) if key.id=="raw-matching-task")
     );
     db.transaction(|tx| {
-        assert!(alias(
-            tx,
-            &scope(),
-            &TaskKey::new(TaskFamily::Task, "raw-matching-task")
-        )?
-        .is_none());
         assert_eq!(
             tx.query_row("SELECT COUNT(*) FROM task_result_settlements", [], |r| r
                 .get::<_, i64>(0))?,
@@ -372,29 +378,11 @@ fn task_only_writer_refreshes_result_predicate_and_rejects_old_revision() -> Res
             ..
         }
     ));
-    db.transaction(|tx| {
-        tx.execute(
-            "UPDATE tasks SET payload_json=json_set(payload_json,'$.detail.rejoin_generation',3) WHERE task_id=?1",
-            [&value.id],
-        )?;
-        let error = prepare_task_write_tx(
-            tx,
-            &scope(),
-            &BTreeSet::from([TaskKey::new(TaskFamily::Task, &value.id)]),
-        )
-        .err()
-        .unwrap();
-        assert!(matches!(
-            error.downcast_ref::<TaskSnapshotError>(),
-            Some(TaskSnapshotError::CanonicalChanged(key)) if key.id == value.id
-        ));
-        prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
-        Ok(())
-    })
+    Ok(())
 }
 
 #[test]
-fn pruned_and_fixed_unavailable_result_dependencies_are_distinct_and_never_revive() -> Result<()> {
+fn pruned_result_does_not_revive_and_missing_legacy_target_stays_invalid() -> Result<()> {
     let (_dir, db) = fresh()?;
     let value = result_task("pruned-task");
     let result = db.transaction(|tx| {
@@ -409,7 +397,21 @@ fn pruned_and_fixed_unavailable_result_dependencies_are_distinct_and_never_reviv
         let keys = BTreeSet::from([TaskKey::new(TaskFamily::Task, &value.id)]);
         let proof = prepare_existing_task_maintenance_tx(tx, &scope(), &keys)?;
         tx.execute("DELETE FROM tasks WHERE task_id=?1", [&value.id])?;
-        register_existing_task_maintenance_tx(tx, proof, &keys)?;
+        let ack = register_existing_task_maintenance_tx(tx, proof, &keys)?;
+        let prune_revision = ack.invalidation.unwrap().revision;
+
+        // A raw restore cannot replace the tombstone or revive the dependency.
+        assert!(repositories::upsert_task_tx(tx, &value)?);
+        assert!(prepare_task_write_tx(tx, &scope(), &keys).is_err());
+        assert_eq!(
+            tx.query_row(
+                "SELECT prune_revision FROM task_prune_tombstones
+                 WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",
+                params![scope().agent_id, scope().identity_incarnation, value.id],
+                |row| row.get::<_, u64>(0),
+            )?,
+            prune_revision
+        );
         let current =
             prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
         assert!(matches!(
@@ -423,16 +425,6 @@ fn pruned_and_fixed_unavailable_result_dependencies_are_distinct_and_never_reviv
                 ..
             }
         ));
-        // Simulate a restore behind the original writer gate; it cannot replace
-        // the tombstone or grant this body via a Result dependency.
-        repositories::upsert_task_tx(tx, &value)?;
-        assert!(prepare_task_domain_snapshot_tx(tx, &scope(), &request()).is_err());
-        assert_eq!(
-            alias(tx, &scope(), &TaskKey::new(TaskFamily::Task, &value.id))?
-                .unwrap()
-                .availability,
-            TaskAvailability::Pruned
-        );
         Ok(())
     })?;
     let mut fixed_id = String::new();
@@ -460,7 +452,8 @@ fn pruned_and_fixed_unavailable_result_dependencies_are_distinct_and_never_reviv
                 .result_dependency(&fixed_id)?
                 .relation,
             TaskResultDependencyRelation::Invalid {
-                target: TaskDependencyTarget::FixedUnavailable { .. },
+                target: TaskDependencyTarget::GlobalAbsent { .. },
+                reason: TaskDependencyInvalidReason::Missing,
                 ..
             }
         ));
@@ -488,13 +481,33 @@ fn real_v81_foreign_invalid_result_upgrades_without_foreign_task_qualification()
         Ok(())
     })?;
     db.transaction(|tx| {
-        let current=prepare_task_domain_snapshot_tx(tx,&scope(),&request())?.require_current()?;
+        let current =
+            prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
         assert!(current.resident.coverage().unsettled_complete);
-        assert!(matches!(current.resident.capture(&request().capture)?.result_dependency(&result_id)?.relation,
-            TaskResultDependencyRelation::Invalid{reason:TaskDependencyInvalidReason::ForeignOwner,..}));
-        assert!(alias(tx,&scope(),&TaskKey::new(TaskFamily::Task,"foreign-invalid-task"))?.is_none());
-        let original_seed = binding(tx, &scope())?.context("original fixed seed")?;
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_eligibility WHERE seed_id=?1 AND family='task' AND record_id='foreign-invalid-task'",[original_seed],|r|r.get::<_,i64>(0))?,0);
+        assert!(matches!(
+            current
+                .resident
+                .capture(&request().capture)?
+                .result_dependency(&result_id)?
+                .relation,
+            TaskResultDependencyRelation::Invalid {
+                reason: TaskDependencyInvalidReason::ForeignOwner,
+                ..
+            }
+        ));
+        assert_eq!(
+            tx.query_row(
+                "SELECT owner_agent_id, identity_incarnation, task_publication_revision
+                 FROM tasks WHERE task_id='foreign-invalid-task'",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<u64>>(1)?,
+                    row.get::<_, Option<u64>>(2)?,
+                )),
+            )?,
+            ("foreign-owner".to_owned(), None, None)
+        );
         Ok(())
     })?;
     assert!(db

@@ -1468,8 +1468,8 @@ async fn startup_recovery_retained_task_result_obeys_exact_rejoin_wait_and_revis
         let waits_before = fixture.runtime.storage().latest_wait_conditions().unwrap();
         finish_claimed_test_run(&fixture.runtime).await;
         if matches!(case, "wrong-owner" | "wrong-rejoin") {
-            // The post-qualification raw corruption must not become a Ready
-            // runtime. Inspect the actual cold ACK before testing that boundary.
+            // Inspect the cold ACK before testing that a newly opened runtime
+            // cannot resume the corrupt result.
             let db = fixture.runtime.inner.runtime_db.clone();
             let storage = fixture.runtime.storage().clone();
             let provider = fixture.runtime.inner.base_provider.clone();
@@ -1527,44 +1527,41 @@ async fn startup_recovery_retained_task_result_obeys_exact_rejoin_wait_and_revis
                 "{case}"
             );
 
-            use crate::{
-                runtime::resident_task::{TaskFamily, TaskKey},
-                runtime_db::task_snapshot::TaskSnapshotError,
-            };
-            let key = TaskKey::new(TaskFamily::Task, &task_id);
-            match (
-                case,
-                RuntimeHandle::new_with_clock(
-                    "default",
-                    fixture._dir.path().to_path_buf(),
-                    fixture._workspace.path().to_path_buf(),
-                    "http://127.0.0.1:7878".into(),
-                    provider.clone(),
-                    "default".into(),
-                    context,
-                    clock,
-                ),
-            ) {
-                ("wrong-owner", Err(error)) => {
-                    assert!(
-                        matches!(
-                            error.downcast_ref::<TaskSnapshotError>(),
-                            Some(TaskSnapshotError::ForeignRecord(actual)) if actual == &key
-                        ),
-                        "{case}: unexpected bootstrap failure: {error:#}"
-                    );
-                }
-                ("wrong-owner", Ok(_)) => {
-                    panic!("{case}: foreign Task became a Ready runtime");
-                }
-                ("wrong-rejoin", Ok(restarted)) => {
-                    restarted.await_initial_resources().await;
-                }
-                ("wrong-rejoin", Err(error)) => {
-                    panic!("{case}: canonical Task edit failed to boot: {error:#}");
-                }
-                _ => unreachable!(),
+            let restarted = RuntimeHandle::new_with_clock(
+                "default",
+                fixture._dir.path().to_path_buf(),
+                fixture._workspace.path().to_path_buf(),
+                "http://127.0.0.1:7878".into(),
+                provider.clone(),
+                "default".into(),
+                context,
+                clock,
+            )
+            .unwrap_or_else(|error| {
+                panic!("{case}: canonical Task edit failed to boot: {error:#}")
+            });
+            restarted.await_initial_resources().await;
+            if case == "wrong-owner" {
+                // Canonical owner selection excludes the foreign Task at bootstrap.
+                // Even an explicit local lookup must not adopt it.
+                assert!(
+                    restarted.task_status_snapshot(&task_id).await.is_err(),
+                    "{case}: foreign Task exposed through TaskStatus"
+                );
+                assert_eq!(
+                    db.tasks().latest(&task_id).unwrap().unwrap().agent_id,
+                    "another-owner"
+                );
             }
+            assert_eq!(
+                restarted
+                    .recover_scheduler_bootstrap_claims()
+                    .await
+                    .unwrap(),
+                0,
+                "{case}"
+            );
+            drop(restarted);
             assert_eq!(
                 db.queue_entries().latest(&fixture.result.id).unwrap(),
                 Some(queue.clone()),
@@ -23140,7 +23137,27 @@ async fn task_status_routes_only_through_task_state_reduction() {
     )
     .unwrap();
 
-    let message = MessageEnvelope::new(
+    let task_created_at = Utc::now();
+    runtime
+        .persist_task_transition(
+            &TaskRecord {
+                id: "task-1".into(),
+                agent_id: "default".into(),
+                kind: TaskKind::ChildAgentTask,
+                status: TaskStatus::Running,
+                created_at: task_created_at,
+                updated_at: task_created_at,
+                parent_message_id: None,
+                work_item_id: None,
+                summary: None,
+                detail: Some(serde_json::json!({ "wait_policy": "blocking" })),
+                recovery: None,
+            },
+            "runtime_state_task_fixture",
+        )
+        .await
+        .unwrap();
+    let mut message = MessageEnvelope::new(
         "default",
         MessageKind::TaskStatus,
         MessageOrigin::Task {
@@ -23151,12 +23168,17 @@ async fn task_status_routes_only_through_task_state_reduction() {
         MessageBody::Text {
             text: "task running".into(),
         },
+    )
+    .with_admission(
+        MessageDeliverySurface::TaskRejoin,
+        AdmissionContext::RuntimeOwned,
     );
-    let mut message = message;
+    message.task_id = Some("task-1".into());
     message.metadata = Some(serde_json::json!({
         "task_id": "task-1",
         "task_kind": "child_agent_task",
         "task_status": "running",
+        "task_created_at": task_created_at,
         "task_summary": "task running",
         "task_detail": { "wait_policy": "blocking" },
     }));
@@ -23169,7 +23191,10 @@ async fn task_status_routes_only_through_task_state_reduction() {
 
     assert_eq!(provider.call_count().await, 0);
     let tasks = runtime.latest_task_records().await.unwrap();
-    assert!(tasks.iter().any(|task| task.id == "task-1"));
+    let task = tasks.iter().find(|task| task.id == "task-1").unwrap();
+    assert_eq!(task.created_at, task_created_at);
+    assert_eq!(task.status, TaskStatus::Running);
+    assert_eq!(task.summary.as_deref(), Some("task running"));
     let events = runtime.storage().read_recent_events(10).unwrap();
     assert!(events
         .iter()

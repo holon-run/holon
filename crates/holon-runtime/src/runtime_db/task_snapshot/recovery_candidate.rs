@@ -1,10 +1,8 @@
 //! Receipt/current recovery adds finite cross-domain observations to the normal
 //! Task candidate. The original writer never rebuilds the Task/Stop domain.
 use super::*;
-use crate::runtime_db::episode_snapshot::task_checkpoint::TaskContinuityCheckpoint;
-
 pub(in crate::runtime_db) struct TaskRecoveryQualification {
-    fixed: Vec<TaskContinuityCheckpoint>,
+    running_frontier: Vec<running_sources::RunningFrontierRow>,
     source_complete: bool,
     _guards: Vec<Arc<BudgetViewGuard>>,
 }
@@ -12,7 +10,7 @@ pub(in crate::runtime_db) struct TaskRecoveryQualification {
 pub(in crate::runtime_db) fn prepare_recovery_task_qualification_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    candidate: &TaskPreparationCandidate,
+    _candidate: &TaskPreparationCandidate,
     request: &TaskDomainLoadRequest,
     budget: &InputEvidenceBudgetLedger,
 ) -> Result<TaskRecoveryQualification> {
@@ -24,10 +22,9 @@ pub(in crate::runtime_db) fn prepare_recovery_task_qualification_tx(
         "Task receipt recovery reader gate: scheduler recovery sources require frozen Wait/replay qualification"
     );
     let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(budget));
-    material.charge_checkpoint_metadata(tx, candidate.binding.as_deref())?;
-    let fixed = qualification::manifests(tx, candidate.binding.as_deref())?;
+    let running_frontier = running_sources::prepare_frontier_tx(tx, scope, &mut material)?;
     Ok(TaskRecoveryQualification {
-        fixed,
+        running_frontier,
         source_complete: query_sources::source_inventory_complete_tx(tx, scope)?,
         _guards: material.into_guards(),
     })
@@ -83,15 +80,8 @@ pub(in crate::runtime_db) fn commit_recovery_task_candidate_tx(
         status == coverage.status,
         TaskPreparationCandidateStale("recovery status heads")
     );
-    let running = running_sources::observe_tx(
-        tx,
-        scope,
-        candidate.binding.as_deref(),
-        &qualification.fixed,
-        |bytes, count| material.charge_ids(bytes, count),
-    )?;
     ensure!(
-        running == coverage.running,
+        running_sources::frontier_matches_tx(tx, scope, &qualification.running_frontier)?,
         TaskPreparationCandidateStale("recovery legacy Running sources")
     );
     let query = query_relations::observe_tx(tx, scope, &request.query, &mut material)?;

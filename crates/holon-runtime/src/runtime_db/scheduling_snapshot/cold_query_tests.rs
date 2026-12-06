@@ -15,8 +15,16 @@ fn legacy_complete_empty_no_state_summary_requires_all_original_domain_proofs() 
     assert!(db.agent_states().latest(&scope().agent_id)?.is_none());
     drop(read);
     assert_eq!(budget.report()?.observed_bytes, 0);
-    db.connection()?
-        .execute("DELETE FROM task_domain_captures", [])?;
+    // Remove only the Task proof from the adopted seed; the other domain proofs stay intact.
+    let updated = db.connection()?.execute(
+        "UPDATE episode_continuity_seeds
+         SET roots_json=json_remove(roots_json,'$.task_domain_checkpoint')
+         WHERE seed_id=(SELECT seed_id FROM agent_episode_continuity
+                        WHERE agent_id=?1 AND identity_incarnation=?2)
+           AND json_type(roots_json,'$.task_domain_checkpoint.record_digests')='object'",
+        params![scope().agent_id, scope().identity_incarnation],
+    )?;
+    assert_eq!(updated, 1);
     let error = db
         .transaction(|tx| crate::runtime_db::cold_summary::prepare_tx(tx, &scope(), &budget))
         .err()
@@ -40,8 +48,8 @@ fn no_state_summary_rejects_pruned_or_foreign_incarnation_members_as_metadata() 
     // A leftover domain member is not absence, even when its body has been
     // pruned or it belongs to a different incarnation of this Agent ID.
     db.connection()?.execute(
-        "INSERT INTO task_domain_records(agent_id,identity_incarnation,family,record_id,revision,availability)
-         VALUES(?1,?2,'task','old-pruned-task',1,'pruned')",
+        "INSERT INTO task_prune_tombstones(agent_id,identity_incarnation,family,record_id,prune_revision)
+         VALUES(?1,?2,'task','old-pruned-task',1)",
         params![scope().agent_id, scope().identity_incarnation + 1],
     )?;
     let error = db
@@ -49,7 +57,7 @@ fn no_state_summary_rejects_pruned_or_foreign_incarnation_members_as_metadata() 
         .err()
         .context("foreign pruned membership must refuse NoState")?;
     assert!(
-        format!("{error:#}").contains("unproved task_domain_records members"),
+        format!("{error:#}").contains("unproved task_prune_tombstones members"),
         "{error:#}"
     );
     assert!(db.agent_states().latest(&scope().agent_id)?.is_none());

@@ -157,17 +157,18 @@ pub(crate) fn prepare_existing_task_maintenance_tx<'tx, 'connection>(
     let mut before = BTreeMap::new();
     for key in keys {
         ensure!(!key.id.is_empty(), "empty Task maintenance target");
-        let a = alias(tx, scope, key)?;
         ensure!(
-            !a.as_ref()
-                .is_some_and(|a| a.availability == TaskAvailability::Pruned),
+            !is_pruned_anywhere(tx, key)?,
             "Task maintenance cannot revive pruned ID"
         );
-        let fixed = qualification::eligible_digest(tx, seed.as_deref(), key)?;
-        let qualified = a
-            .as_ref()
-            .is_some_and(|a| a.availability == TaskAvailability::Present)
-            || (a.is_none() && fixed.is_some());
+        let qualified = publication(tx, scope, key)?
+            .is_some_and(|p| p.availability == TaskAvailability::Present);
+        ensure!(
+            qualified
+                || !canonical_address_exists(tx, key)?
+                || is_raw_owned_address(tx, &scope.agent_id, key)?,
+            "Task maintenance crossed generation"
+        );
         let stored = stored_on(tx, &scope.agent_id, key)?;
         if qualified {
             let item = stored
@@ -246,38 +247,33 @@ pub(super) fn register_with_derived_tx(
         if !before.qualified {
             continue;
         }
-        let value = match after.as_ref() {
-            Some(after) => Alias {
+        if after.is_some() {
+            publish_owned(tx, &proof.scope, key, revision)?;
+        } else {
+            publish_pruned(
+                tx,
+                &proof.scope,
+                key,
                 revision,
-                availability: TaskAvailability::Present,
-                digest: Some(after.digest()),
-                projection_digest: Some(after.projection_digest.clone()),
-            },
-            None => Alias {
-                revision,
-                availability: TaskAvailability::Pruned,
-                digest: None,
-                projection_digest: None,
-            },
-        };
-        upsert_alias(tx, &proof.scope, key, &value)?;
-        if let Some(after) = after.as_ref() {
-            if let CanonicalTaskFact::Task(task) = &after.fact {
-                query_relations::register_actual_task_tx(
-                    tx,
-                    &proof.scope,
-                    task,
-                    &after.digest(),
-                    &after.projection_digest,
-                    false,
-                )?;
-            }
+                before
+                    .before
+                    .as_ref()
+                    .context("Task prune lacks an original body")?,
+            )?;
         }
         ack.qualified_actual_keys.insert(key.clone());
     }
     // Task-only writes can change a Result predicate, including raw old Tasks.
     // A sparse ACK deliberately discards all completeness/negative observations.
-    loader::persist_coverage(tx, &proof.scope, &writes::empty_coverage(revision))?;
+    let mut sparse = writes::empty_coverage(revision);
+    if let Some(previous) = loader::current_coverage(tx, &proof.scope)? {
+        // Maintenance cannot create a Task. Keep only the existing active
+        // RunOnce interval so the next ordinary preparation can reobserve it.
+        sparse.query.birth_cursor = previous.query.birth_cursor;
+        sparse.query.birth_after = previous.query.birth_after;
+        sparse.query.born_task_seqs = previous.query.born_task_seqs;
+    }
+    loader::persist_coverage(tx, &proof.scope, &sparse)?;
     ack.invalidation = Some(TaskScopeInvalidation {
         base_revision: proof.base_revision,
         revision,

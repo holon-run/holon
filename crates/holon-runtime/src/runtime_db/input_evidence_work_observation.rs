@@ -245,8 +245,12 @@ mod tests {
             ExecutionWorkPresence::Present
         );
         assert!(canonical_observation(&tx, &other_scope, "work")?.is_none());
-        tx.execute_batch("DELETE FROM execution_protocol_work_items;
-                          INSERT INTO input_evidence_prune_tombstones VALUES('agent',1,'work_execution','work',2);")?;
+        tx.execute_batch(
+            "DELETE FROM execution_protocol_work_items;
+                          INSERT INTO input_evidence_prune_tombstones
+                            (agent_id,identity_incarnation,family,record_id,prune_revision)
+                          VALUES('agent',1,'work_execution','work',2);",
+        )?;
         let delta = prune_tx(&tx, &scope, &[key])?;
         assert_eq!(delta["work"].presence, ExecutionWorkPresence::Pruned);
         assert_eq!(delta["work"].revision, 2);

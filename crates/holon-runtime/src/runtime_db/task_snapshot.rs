@@ -91,6 +91,8 @@ pub(in crate::runtime_db) use status_upgrade::capture_status_sources_upgrade_tx;
 mod projection_tests;
 pub(in crate::runtime_db) mod read_preparation;
 mod result_relation;
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "b")))]
+pub(crate) mod retired_tables_test_support;
 mod seed_maintenance;
 mod startup_metadata;
 mod stop_observation;
@@ -263,6 +265,7 @@ impl StoredTask {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 struct Alias {
     revision: u64,
     availability: TaskAvailability,
@@ -284,6 +287,171 @@ fn family_table(x: TaskFamily) -> (&'static str, &'static str, &'static str) {
         TaskFamily::ResultSettlement => ("task_result_settlements", "result_identity", "agent_id"),
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime_db) struct TaskPublication {
+    pub(in crate::runtime_db) revision: u64,
+    pub(in crate::runtime_db) availability: TaskAvailability,
+}
+
+pub(in crate::runtime_db) fn publication(
+    connection: &Connection,
+    scope: &InputEvidenceScope,
+    key: &TaskKey,
+) -> Result<Option<TaskPublication>> {
+    let pruned = connection
+        .query_row(
+            "SELECT prune_revision FROM task_prune_tombstones
+             WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",
+            params![
+                scope.agent_id,
+                scope.identity_incarnation,
+                family_name(key.family),
+                key.id
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(revision) = pruned {
+        return Ok(Some(TaskPublication {
+            revision,
+            availability: TaskAvailability::Pruned,
+        }));
+    }
+
+    let (table, id, owner) = family_table(key.family);
+    // Historic/pruned addresses are not reusable even if a stray canonical
+    // body exists under a different owner or generation.
+    let revision = connection
+        .query_row(
+            &format!(
+                "SELECT task_publication_revision FROM {table}
+                 WHERE {id}=?1 AND {owner}=?2 AND identity_incarnation=?3
+                   AND NOT EXISTS (SELECT 1 FROM task_prune_tombstones p
+                       WHERE p.family=?4 AND p.record_id=?1)"
+            ),
+            params![
+                key.id,
+                scope.agent_id,
+                scope.identity_incarnation,
+                family_name(key.family)
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(revision.map(|revision| TaskPublication {
+        revision,
+        availability: TaskAvailability::Present,
+    }))
+}
+
+pub(in crate::runtime_db) fn is_pruned_anywhere(
+    connection: &Connection,
+    key: &TaskKey,
+) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_prune_tombstones WHERE family=?1 AND record_id=?2)",
+        params![family_name(key.family), key.id],
+        |r| r.get(0),
+    )?)
+}
+
+fn canonical_address_exists(connection: &Connection, key: &TaskKey) -> Result<bool> {
+    let (table, id, _) = family_table(key.family);
+    Ok(connection.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {id}=?1)"),
+        [&key.id],
+        |r| r.get(0),
+    )?)
+}
+
+fn is_raw_owned_address(connection: &Connection, agent: &str, key: &TaskKey) -> Result<bool> {
+    let (table, id, owner) = family_table(key.family);
+    Ok(!is_pruned_anywhere(connection, key)?
+        && connection.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} WHERE {id}=?1 AND {owner}=?2
+                    AND identity_incarnation IS NULL)"
+            ),
+            params![key.id, agent],
+            |r| r.get(0),
+        )?)
+}
+
+fn publish_owned(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &TaskKey,
+    revision: u64,
+) -> Result<()> {
+    ensure!(
+        !is_pruned_anywhere(tx, key)?,
+        "Task write resurrected a pruned ID"
+    );
+    let (table, id, owner) = family_table(key.family);
+    let affected = tx.execute(
+        &format!(
+            "UPDATE {table} SET identity_incarnation=?3, task_publication_revision=?4
+             WHERE {id}=?1 AND {owner}=?2
+               AND (identity_incarnation IS NULL OR identity_incarnation=?3)"
+        ),
+        params![key.id, scope.agent_id, scope.identity_incarnation, revision],
+    )?;
+    ensure!(
+        affected == 1,
+        "Task publication did not match its canonical owner"
+    );
+    Ok(())
+}
+
+fn publish_pruned(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &TaskKey,
+    revision: u64,
+    before: &StoredTask,
+) -> Result<()> {
+    ensure!(
+        !canonical_address_exists(tx, key)? && !is_pruned_anywhere(tx, key)?,
+        "Task prune requires a deleted canonical address"
+    );
+    let (reply, parent) = match &before.fact {
+        CanonicalTaskFact::Task(task) => {
+            let detail_key = |key| {
+                task.detail
+                    .as_ref()
+                    .and_then(|detail| detail.get(key))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+            };
+            let reply = if task.kind == crate::types::TaskKind::AgentMessageWait
+                && task.status == crate::types::TaskStatus::Completed
+            {
+                detail_key("message_id")
+            } else {
+                None
+            };
+            (reply, detail_key("parent_turn_id"))
+        }
+        _ => (None, None),
+    };
+    tx.execute(
+        "INSERT INTO task_prune_tombstones
+             (agent_id,identity_incarnation,family,record_id,prune_revision,
+              reply_message_id,parent_turn_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            scope.agent_id,
+            scope.identity_incarnation,
+            family_name(key.family),
+            key.id,
+            revision,
+            reply,
+            parent,
+        ],
+    )?;
+    Ok(())
+}
+#[cfg(test)]
 fn availability_name(x: TaskAvailability) -> &'static str {
     match x {
         TaskAvailability::Present => "present",
@@ -291,6 +459,7 @@ fn availability_name(x: TaskAvailability) -> &'static str {
         TaskAvailability::Pruned => "pruned",
     }
 }
+#[cfg(test)]
 fn parse_availability(x: &str) -> Result<TaskAvailability> {
     match x {
         "present" => Ok(TaskAvailability::Present),
@@ -365,6 +534,7 @@ fn binding(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<St
     }
     Ok(seed)
 }
+#[cfg(test)]
 fn alias(tx: &Transaction<'_>, scope: &InputEvidenceScope, key: &TaskKey) -> Result<Option<Alias>> {
     let row:Option<(u64,String,Option<String>,Option<String>)>=tx.query_row("SELECT revision,availability,content_digest,projection_digest FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4",params![scope.agent_id,scope.identity_incarnation,family_name(key.family),key.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
     row.map(|(revision, availability, digest, projection_digest)| {
@@ -377,6 +547,7 @@ fn alias(tx: &Transaction<'_>, scope: &InputEvidenceScope, key: &TaskKey) -> Res
     })
     .transpose()
 }
+#[cfg(test)]
 fn upsert_alias(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -600,6 +771,14 @@ pub(crate) fn qualified_task_source_matches_tx(
         fact.locator.key.family == TaskFamily::Task,
         "Task source loan has another family"
     );
+    if publication(tx, scope, &fact.locator.key)?
+        != Some(TaskPublication {
+            revision: fact.locator.revision,
+            availability: TaskAvailability::Present,
+        })
+    {
+        return Ok(false);
+    }
     let sql = format!(
         "SELECT payload_json, {} FROM tasks WHERE task_id=?1 AND owner_agent_id=?2",
         projection_sql(tx, TaskFamily::Task)?,

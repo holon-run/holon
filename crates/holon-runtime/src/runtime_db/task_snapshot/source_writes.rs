@@ -109,13 +109,18 @@ pub(crate) fn register_task_source_metadata_tx(
                 && coverage.observations.get(&task.key) == Some(&TaskAvailability::Present),
             "Task source head lacks original Task observation"
         );
-        let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3 AND availability='present' AND revision=?4 AND content_digest=?5 AND projection_digest=?6)",params![scope.agent_id,scope.identity_incarnation,task.key.id,task.revision,task.content_digest,task.projection_digest],|row|row.get(0))?;
-        ensure!(exact, "Task source head has a changed qualified Task alias");
+        ensure!(
+            publication(tx, scope, &task.key)?.is_some_and(|publication| {
+                publication.availability == TaskAvailability::Present
+                    && publication.revision == task.revision
+            }),
+            "Task source head has a changed canonical Task publication"
+        );
     }
     let output = query_sources::observe_output_heads_tx(tx, scope, &tasks, |bytes, count| {
         material.charge_ids(bytes, count)
     })?;
-    if output == coverage.output {
+    if output == coverage.output && input.output_recall_invalidation.is_none() {
         return Ok(None);
     }
     coverage.output = output;

@@ -4767,7 +4767,134 @@ CREATE TABLE acp_model_requests (
         name: "canonical_input_evidence_ownership",
         sql: schema::CANONICAL_INPUT_EVIDENCE_OWNERSHIP_SCHEMA,
     },
+    Migration {
+        version: 131,
+        name: "canonical_task_ownership",
+        sql: CANONICAL_TASK_OWNERSHIP_SCHEMA,
+    },
 ];
+
+const CANONICAL_TASK_OWNERSHIP_SCHEMA: &str = r#"
+ALTER TABLE input_evidence_prune_tombstones ADD COLUMN related_turn_id TEXT
+  CHECK (related_turn_id IS NULL OR family='transcript');
+CREATE INDEX idx_input_evidence_prune_transcript_turn
+  ON input_evidence_prune_tombstones(agent_id, identity_incarnation, related_turn_id, record_id)
+  WHERE family='transcript' AND related_turn_id IS NOT NULL;
+
+ALTER TABLE tasks ADD COLUMN identity_incarnation INTEGER
+  CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE tasks ADD COLUMN task_publication_revision INTEGER
+  CHECK ((identity_incarnation IS NULL) = (task_publication_revision IS NULL)
+     AND (task_publication_revision IS NULL OR
+          (typeof(task_publication_revision) = 'integer' AND task_publication_revision > 0)));
+ALTER TABLE tasks ADD COLUMN task_birth_seq INTEGER
+  CHECK (task_birth_seq IS NULL OR
+         (identity_incarnation IS NOT NULL AND typeof(task_birth_seq) = 'integer' AND task_birth_seq > 0));
+CREATE INDEX idx_tasks_task_scope ON tasks(owner_agent_id, identity_incarnation);
+CREATE INDEX idx_tasks_task_birth
+  ON tasks(owner_agent_id, identity_incarnation, task_birth_seq) WHERE task_birth_seq IS NOT NULL;
+
+ALTER TABLE task_result_settlements ADD COLUMN identity_incarnation INTEGER
+  CHECK (identity_incarnation IS NULL OR (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0));
+ALTER TABLE task_result_settlements ADD COLUMN task_publication_revision INTEGER
+  CHECK ((identity_incarnation IS NULL) = (task_publication_revision IS NULL)
+     AND (task_publication_revision IS NULL OR
+          (typeof(task_publication_revision) = 'integer' AND task_publication_revision > 0)));
+CREATE INDEX idx_task_result_settlements_task_scope
+  ON task_result_settlements(agent_id, identity_incarnation);
+
+CREATE TABLE task_prune_tombstones (
+  agent_id TEXT NOT NULL,
+  identity_incarnation INTEGER NOT NULL
+    CHECK (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0),
+  family TEXT NOT NULL CHECK (family IN ('task', 'result_settlement')),
+  record_id TEXT NOT NULL,
+  prune_revision INTEGER NOT NULL
+    CHECK (typeof(prune_revision) = 'integer' AND prune_revision > 0),
+  reply_message_id TEXT,
+  parent_turn_id TEXT,
+  CHECK (family = 'task' OR (reply_message_id IS NULL AND parent_turn_id IS NULL)),
+  PRIMARY KEY (agent_id, identity_incarnation, family, record_id)
+);
+CREATE INDEX idx_task_prune_tombstones_family_record ON task_prune_tombstones(family, record_id);
+CREATE INDEX idx_task_prune_tombstones_reply
+  ON task_prune_tombstones(agent_id, identity_incarnation, reply_message_id)
+  WHERE family = 'task' AND reply_message_id IS NOT NULL;
+CREATE INDEX idx_task_prune_tombstones_parent_turn
+  ON task_prune_tombstones(agent_id, identity_incarnation, parent_turn_id)
+  WHERE family = 'task' AND parent_turn_id IS NOT NULL;
+
+-- A verified absence of the historical Message namespace, not an inventory.
+CREATE TABLE task_output_source_gaps (
+  agent_id TEXT NOT NULL,
+  identity_incarnation INTEGER NOT NULL
+    CHECK (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0),
+  family TEXT NOT NULL CHECK (family = 'message'),
+  reason TEXT NOT NULL CHECK (reason = 'sealed_unobserved'),
+  PRIMARY KEY (agent_id, identity_incarnation, family)
+) WITHOUT ROWID;
+
+CREATE TABLE task_output_message_prune_tombstones (
+  agent_id TEXT NOT NULL,
+  identity_incarnation INTEGER NOT NULL
+    CHECK (typeof(identity_incarnation) = 'integer' AND identity_incarnation > 0),
+  record_id TEXT NOT NULL,
+  prune_revision INTEGER NOT NULL
+    CHECK (typeof(prune_revision) = 'integer' AND prune_revision > 0),
+  message_id TEXT,
+  message_seq INTEGER CHECK (message_seq IS NULL OR typeof(message_seq) = 'integer'),
+  created_at TEXT,
+  task_id TEXT,
+  is_result INTEGER CHECK (is_result IS NULL OR is_result IN (0, 1)),
+  message_status TEXT CHECK (message_status IS NULL OR message_status IN
+    ('queued','running','cancelling','completed','failed','cancelled','interrupted')),
+  PRIMARY KEY (agent_id, identity_incarnation, record_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_task_output_message_prunes_task
+  ON task_output_message_prune_tombstones(agent_id, identity_incarnation, task_id, is_result);
+
+-- Retention inserts the generic tombstone before removing the Message.
+-- Capture only that address's ordering and Task source metadata, not its body.
+CREATE TRIGGER capture_task_output_message_prune
+AFTER INSERT ON input_evidence_prune_tombstones
+WHEN NEW.family = 'message'
+BEGIN
+  INSERT INTO task_output_message_prune_tombstones (
+    agent_id, identity_incarnation, record_id, prune_revision,
+    message_id, message_seq, created_at, task_id, is_result, message_status
+  )
+  SELECT NEW.agent_id, NEW.identity_incarnation, NEW.record_id, NEW.prune_revision,
+         h.message_id, h.message_seq, h.created_at, h.task_id, h.is_result,
+         CASE WHEN h.task_id IS NOT NULL THEN
+           CASE WHEN h.status IN ('running','cancelling','completed','failed','cancelled','interrupted')
+             THEN h.status ELSE 'queued' END
+         END
+  FROM (
+    SELECT m.message_id, m.message_seq, m.created_at, m.kind = 'task_result' AS is_result,
+           CASE WHEN json_valid(m.payload_json) THEN
+             CASE WHEN json_extract(m.payload_json,'$.origin.kind') = 'task'
+               AND json_type(m.payload_json,'$.metadata.task_id') = 'text'
+               THEN json_extract(m.payload_json,'$.metadata.task_id') END
+           END AS task_id,
+           COALESCE(CASE WHEN json_valid(m.payload_json) THEN
+             CASE WHEN json_type(m.payload_json,'$.metadata.task_status') = 'text'
+               THEN json_extract(m.payload_json,'$.metadata.task_status') END
+           END, CASE m.kind WHEN 'task_status' THEN 'running' WHEN 'task_result' THEN 'completed' END) AS status
+    FROM messages m
+    WHERE m.agent_id = NEW.agent_id AND m.identity_incarnation = NEW.identity_incarnation
+      AND m.evidence_id = NEW.record_id AND m.input_evidence_revision > 0
+  ) AS h
+  WHERE true
+  ON CONFLICT(agent_id, identity_incarnation, record_id) DO UPDATE SET
+    prune_revision = excluded.prune_revision,
+    message_id = excluded.message_id,
+    message_seq = excluded.message_seq,
+    created_at = excluded.created_at,
+    task_id = excluded.task_id,
+    is_result = excluded.is_result,
+    message_status = excluded.message_status;
+END;
+"#;
 
 pub fn ensure_migration_table(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -5057,6 +5184,7 @@ pub enum RuntimeBackfill {
     Scheduling,
     CanonicalCurrentReadOwnership,
     CanonicalInputEvidenceOwnership,
+    CanonicalTaskOwnership,
     DispatchMemory,
 }
 
@@ -5243,6 +5371,7 @@ fn apply_migration_transaction(
         "canonical_input_evidence_ownership" => {
             Some(RuntimeBackfill::CanonicalInputEvidenceOwnership)
         }
+        "canonical_task_ownership" => Some(RuntimeBackfill::CanonicalTaskOwnership),
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };

@@ -128,47 +128,25 @@ pub(crate) fn prepare_task_result_parent_read_tx(
     source_proof
         .context("TaskResult parent requires original accepted source proof")?
         .validate_canonical_source(&source)?;
-    let mut parent = None;
-    let mut briefs = Vec::new();
-    if let Some(id) = parent_id(candidate) {
-        parent = super::super::input_evidence_snapshot::read_authorized_task_input_tx(
-            tx,
+    let (parent, briefs) = if let Some(id) = parent_id(candidate) {
+        let canonical_parent = current_task.and_then(|fact| match &fact.fact {
+            CanonicalTaskFact::Task(task) => parent_id(task),
+            _ => None,
+        });
+        let key = Key::new(Family::Turn, id);
+        let mut output = output_read::TaskOutputReadAuthorization::for_result_parent(
             &mut read,
-            &Key::new(Family::Turn, id),
-            true,
-        )?;
-        if let Some(parent) = &parent {
-            let PreparedInputEvidence::Turn(turn) = &parent.record else {
-                anyhow::bail!("TaskResult parent family differs")
-            };
-            ensure!(
-                turn.agent_id == scope.agent_id && turn.turn_id == id,
-                "TaskResult parent normalized identity differs"
-            );
-            read.material.charge_ids(
-                read_preparation::encoded_metadata_bytes(&turn.produced_brief_ids)?,
-                turn.produced_brief_ids.len(),
-            )?;
-            for id in &turn.produced_brief_ids {
-                let brief = super::super::input_evidence_snapshot::read_authorized_task_input_tx(
-                    tx,
-                    &mut read,
-                    &Key::new(Family::Brief, id),
-                    true,
-                )?;
-                if let Some(brief) = brief {
-                    let PreparedInputEvidence::Brief(value) = &brief.record else {
-                        anyhow::bail!("TaskResult produced Brief family differs")
-                    };
-                    ensure!(
-                        value.agent_id == scope.agent_id && value.id == *id,
-                        "TaskResult produced Brief identity differs"
-                    );
-                    briefs.push(brief);
-                }
-            }
-        }
-    }
+            &key,
+            canonical_parent,
+        );
+        super::super::input_evidence_snapshot::read_authorized_result_parent_members_tx(
+            tx,
+            &mut output,
+            &key,
+        )?
+    } else {
+        (None, Vec::new())
+    };
     let result = TaskResultParentRead {
         source,
         parent,

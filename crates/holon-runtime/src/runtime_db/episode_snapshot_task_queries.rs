@@ -1,4 +1,5 @@
-//! Original fixed query members live durably; no resident all-history map.
+//! Historical migration collectors for original fixed Task query members.
+//! Current reads use canonically owned rows, not these inventories.
 use super::*;
 use crate::types::{MessageKind, MessageOrigin, TaskKind, TaskStatus};
 

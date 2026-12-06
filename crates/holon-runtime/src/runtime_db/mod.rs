@@ -83,6 +83,7 @@ pub(crate) mod child_task_terminal;
 pub(crate) mod command_task_creation;
 pub(crate) mod command_task_terminal;
 pub(crate) mod scheduling_snapshot;
+mod task_ownership_upgrade;
 pub(crate) mod task_recovery;
 #[doc(hidden)]
 pub mod task_snapshot;

@@ -1,4 +1,4 @@
-use super::qualification::{eligible_digest, manifests, validate_member_for_load};
+use super::qualification::validate_member_for_load;
 use super::*;
 use crate::runtime_db::task_result_settlement::{
     TaskResultSettlementRecord, TaskResultSettlementState,
@@ -321,12 +321,6 @@ fn load_selected_with_scope_material(
     if mode == TaskLoadMode::Publish {
         query_sources::initialize_fresh_source_inventory_tx(tx, scope)?;
     }
-    material.charge_checkpoint_metadata(tx, seed.as_deref())?;
-    let fixed = manifests(tx, seed.as_deref())?;
-    if let Some(qualification) = qualification.as_deref_mut() {
-        qualification.fixed =
-            qualification::CandidateFixedQualification::prepare(tx, seed.as_deref(), &fixed)?;
-    }
     let mut previous = material.read_current_metadata(tx)?;
     let revision = previous.as_ref().map_or(1, |c| c.revision);
     // Named reads never publish coverage; only load their requested namespaces.
@@ -375,16 +369,8 @@ fn load_selected_with_scope_material(
         None,
         material,
     )?;
-    let mut exhaustive = terminal.len() <= request.capture.terminal_limit;
+    let exhaustive = terminal.len() <= request.capture.terminal_limit;
     terminal.truncate(request.capture.terminal_limit);
-    // A truncated fixed historical namespace cannot be upgraded to global exhaustive.
-    exhaustive &= fixed
-        .iter()
-        .filter_map(|m| m.terminal.as_ref())
-        .all(|w| w.is_exhaustive);
-    if mode == TaskLoadMode::Publish {
-        query_relations::initialize_tx(tx, scope, &fixed)?;
-    }
     let query_coverage = query_relations::observe_tx(tx, scope, &request.query, &mut material)?;
     let mut keys = request.capture.required_keys.clone();
     keys.extend(
@@ -413,13 +399,19 @@ fn load_selected_with_scope_material(
         if observations.contains_key(&key) {
             continue;
         }
-        let size = checkpoint_material_size_on(tx, &key)?;
-        body_bytes = body_bytes
-            .checked_add(size.unwrap_or_default())
-            .context("Task material bytes overflow")?;
-        observe_material(keys.len(), body_bytes, Some(request))?;
-        material.charge_record(&key, size.unwrap_or_default())?;
-        let item = stored_on(tx, &scope.agent_id, &key)?;
+        let observed = publication(tx, scope, &key)?;
+        let item = if observed.is_some_and(|p| p.availability == TaskAvailability::Present) {
+            let size = checkpoint_material_size_on(tx, &key)?.context("qualified Task missing")?;
+            body_bytes = body_bytes
+                .checked_add(size)
+                .context("Task material bytes overflow")?;
+            observe_material(keys.len(), body_bytes, Some(request))?;
+            material.charge_record(&key, size)?;
+            Some(stored_on(tx, &scope.agent_id, &key)?.context("qualified Task body missing")?)
+        } else {
+            material.charge_record(&key, 0)?;
+            None
+        };
         match item {
             Some(item) => {
                 validate_member_for_load(tx, scope, seed.as_deref(), &key, &item)?;
@@ -467,10 +459,7 @@ fn load_selected_with_scope_material(
                         &format!("c.task_id={}", sql_text(&key.id)),
                         None,
                         request,
-                        fixed
-                            .iter()
-                            .rev()
-                            .find_map(|checkpoint| checkpoint.query_inventory.as_ref()),
+                        None,
                         material,
                     )? {
                         let related = TaskKey::new(TaskFamily::ResultSettlement, id);
@@ -487,18 +476,17 @@ fn load_selected_with_scope_material(
                 stored.insert(key, item);
             }
             None => {
-                if let Some(a) = alias(tx, scope, &key)? {
-                    ensure!(
-                        a.availability != TaskAvailability::Present,
-                        "qualified Task canonical body missing"
-                    );
-                    observations.insert(key, a.availability);
+                if let Some(current) = observed {
+                    observations.insert(key, current.availability);
                 } else {
-                    ensure!(
-                        !qualification::known_anywhere(tx, &key)?
-                            && eligible_digest(tx, seed.as_deref(), &key)?.is_none(),
-                        "known Task body missing"
-                    );
+                    if qualification::known_anywhere(tx, &key)? {
+                        // Keep the preparation diagnostic for an unpublished local
+                        // row without reading its body or granting it a generation.
+                        if is_raw_owned_address(tx, &scope.agent_id, &key)? {
+                            return Err(TaskSnapshotError::NeedsPreparation(key).into());
+                        }
+                        anyhow::bail!("Task address is not owned by this scope");
+                    }
                     observations.insert(key, TaskAvailability::Absent);
                 }
             }
@@ -629,28 +617,14 @@ fn load_selected_with_scope_material(
     let mut records = Vec::new();
     for (key, item) in &stored {
         let r = validate_member_for_load(tx, scope, seed.as_deref(), key, item)?;
-        let content_digest = item.digest();
-        let value = Alias {
-            revision: r,
-            availability: TaskAvailability::Present,
-            digest: Some(content_digest.clone()),
-            projection_digest: Some(item.projection_digest.clone()),
-        };
         records.push(item.qualified(scope, r)?);
-        if mode == TaskLoadMode::Publish {
-            upsert_alias(tx, scope, key, &value)?;
-        }
         if let Some(qualification) = qualification.as_deref_mut() {
-            qualification.aliases.push((key.clone(), value));
-            // Record the family's canonical dependency in this reader view.
-            // Writer revalidation never acquires the canonical body.
             qualification
                 .present
                 .push(super::candidate::CandidateRecordDependency {
                     canonical_observation: canonical_observation_on(tx, key, material)?
                         .context("qualified Task canonical row disappeared")?,
-                    content_digest,
-                    projection_digest: item.projection_digest.clone(),
+                    revision: r,
                     key: key.clone(),
                 });
         }
@@ -661,7 +635,7 @@ fn load_selected_with_scope_material(
     // The ordinary current policy owns bounded heads/window metadata for
     // every selected Task. Body acquisition remains a separate Input request.
     if mode == TaskLoadMode::Publish {
-        query_sources::initialize_source_inventory_tx(tx, scope, seed.as_deref(), &fixed)?;
+        query_sources::initialize_source_inventory_tx(tx, scope, seed.as_deref(), &[])?;
     }
     if query_sources::source_inventory_complete_tx(tx, scope)? {
         material.charge_ids(
@@ -682,7 +656,7 @@ fn load_selected_with_scope_material(
             })?;
     }
     coverage.running =
-        running_sources::observe_tx(tx, scope, seed.as_deref(), &fixed, |bytes, count| {
+        running_sources::observe_tx(tx, scope, seed.as_deref(), &[], |bytes, count| {
             material.charge_ids(bytes, count)
         })?;
     coverage.status = status_observation::observe_with_reused_heads_tx(
@@ -708,34 +682,15 @@ fn load_selected_with_scope_material(
             return Err(TaskSnapshotError::CoverageNeedsPreparation.into());
         }
     }
-    // Explicit absence is acquired only after global canonical + every-scope membership checks.
-    if mode == TaskLoadMode::Publish || qualification.is_some() {
+    if let Some(qualification) = qualification.as_deref_mut() {
         for (key, availability) in &coverage.observations {
-            if *availability == TaskAvailability::Present {
-                continue;
-            }
-            let existing = alias(tx, scope, key)?;
-            if let Some(qualification) = qualification.as_deref_mut() {
+            if *availability != TaskAvailability::Present {
                 qualification
                     .absent
                     .push(super::candidate::CandidateAbsenceDependency {
                         key: key.clone(),
-                        alias: existing.clone(),
+                        publication: publication(tx, scope, key)?,
                     });
-            }
-            if existing.is_none() {
-                let value = Alias {
-                    revision,
-                    availability: *availability,
-                    digest: None,
-                    projection_digest: None,
-                };
-                if mode == TaskLoadMode::Publish {
-                    upsert_alias(tx, scope, key, &value)?;
-                }
-                if let Some(qualification) = qualification.as_deref_mut() {
-                    qualification.aliases.push((key.clone(), value));
-                }
             }
         }
     }
@@ -826,40 +781,32 @@ fn namespace_ids_sql(family: TaskFamily, predicate: &str, limit: Option<usize>) 
     } else {
         format!("c.{id} ASC")
     };
-    format!("SELECT c.{id} FROM {table} c WHERE c.{owner}=?1 AND ({predicate}) AND NOT EXISTS(SELECT 1 FROM task_domain_records r WHERE r.agent_id=?1 AND r.identity_incarnation=?2 AND r.family=?3 AND r.record_id=c.{id} AND r.availability!='present') AND (EXISTS(SELECT 1 FROM task_domain_records r WHERE r.agent_id=?1 AND r.identity_incarnation=?2 AND r.family=?3 AND r.record_id=c.{id} AND r.availability='present') OR EXISTS(SELECT 1 FROM task_domain_eligibility e WHERE e.seed_id=?4 AND e.family=?3 AND e.record_id=c.{id} AND e.availability='present') OR EXISTS(SELECT 1 FROM task_query_fixed_results q WHERE q.inventory_id=?6 AND q.result_identity=c.{id})) ORDER BY {order} LIMIT ?5")
+    format!("SELECT c.{id} FROM {table} c WHERE c.{owner}=?1
+        AND c.identity_incarnation=?2 AND ({predicate})
+        AND NOT EXISTS (SELECT 1 FROM task_prune_tombstones p WHERE p.family=?3 AND p.record_id=c.{id})
+        ORDER BY {order} LIMIT ?4")
 }
 pub(super) fn namespace_ids(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    seed: Option<&str>,
+    _seed: Option<&str>,
     family: TaskFamily,
     predicate: &str,
     limit: Option<usize>,
     request: &TaskDomainLoadRequest,
-    query_inventory: Option<
+    _query_inventory: Option<
         &super::super::episode_snapshot::task_checkpoint::queries::TaskQueryInventory,
     >,
     material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<Vec<String>> {
     let (_, id, _) = family_table(family);
-    if let Some(inventory) = query_inventory {
-        ensure!(
-            family == TaskFamily::ResultSettlement && inventory.agent_id == scope.agent_id,
-            "fixed Result reverse index crossed scope/family"
-        );
-        super::super::episode_snapshot::task_checkpoint::queries::validate(tx, inventory)?;
-    }
     let sql = namespace_ids_sql(family, predicate, limit);
     let query_limit = limit.map(i64::try_from).transpose()?.unwrap_or(-1);
-    let query_family = family_name(family);
-    let query_inventory_id = query_inventory.map(|inventory| inventory.id.as_str());
     let query_values = params![
         scope.agent_id,
         scope.identity_incarnation,
-        query_family,
-        seed,
-        query_limit,
-        query_inventory_id
+        family_name(family),
+        query_limit
     ];
     let (count, bytes): (usize, usize) = tx.query_row(
         &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST({id} AS BLOB))+128),0) FROM ({sql})"),
@@ -871,17 +818,7 @@ pub(super) fn namespace_ids(
     let mut q = tx.prepare(&sql)?;
     let mut out = Vec::with_capacity(count);
     let mut bytes = 0usize;
-    for row in q.query_map(
-        params![
-            scope.agent_id,
-            scope.identity_incarnation,
-            family_name(family),
-            seed,
-            limit.map(i64::try_from).transpose()?.unwrap_or(-1),
-            query_inventory.map(|inventory| inventory.id.as_str()),
-        ],
-        |r| r.get::<_, String>(0),
-    )? {
+    for row in q.query_map(query_values, |r| r.get::<_, String>(0))? {
         let id = row?;
         bytes = bytes
             .checked_add(id.len() + 128)

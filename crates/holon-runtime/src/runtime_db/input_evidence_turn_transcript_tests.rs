@@ -104,12 +104,15 @@ fn turn_transcript_lookup_uses_canonical_scope_and_bounds_history_scans() -> Res
            ('other-incarnation','agent-a','target','2026-10-01','assistant_round','{}',2,1),
            ('other-agent','agent-b','target','2026-10-01','assistant_round','{}',1,1),
            ('unowned','agent-a','target','2026-10-01','assistant_round','{}',NULL,NULL);
+         INSERT INTO input_evidence_prune_tombstones(
+           agent_id,identity_incarnation,family,record_id,prune_revision,related_turn_id
+         ) SELECT agent_id,identity_incarnation,'transcript',evidence_id,
+                  input_evidence_revision+1,turn_id
+             FROM transcript_entries WHERE evidence_id='pruned';
          DELETE FROM transcript_entries WHERE evidence_id='pruned';
          INSERT INTO input_evidence_prune_tombstones(
            agent_id,identity_incarnation,family,record_id,prune_revision
-         ) VALUES
-           ('agent-a',1,'transcript','pruned',2),
-           ('agent-a',1,'transcript','other-incarnation',2);",
+         ) VALUES ('agent-a',1,'transcript','other-incarnation',2);",
     )?;
     let select = |connection: &mut Connection,
                   scope: &InputEvidenceScope,

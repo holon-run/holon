@@ -181,10 +181,37 @@ fn parent_turn_scalar_budget_precedes_header_decode_and_native_coverage_gate() -
     let (_home, db) = fresh()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     db.transaction(|tx| {
-        tx.execute("INSERT INTO task_query_task_members(agent_id,identity_incarnation,task_id,content_digest,projection_digest,created_at,parent_turn_id,task_status,header_digest) VALUES(?1,1,?2,?3,?3,0,'observed-parent','not-a-status',?3)",params![scope().agent_id,"x".repeat(65536),"a".repeat(64)])?;
-        let mut small=load(&["observed-parent"]);small.byte_limit=4096;
-        let error=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&small,&ledger).unwrap_err();
-        assert!(!matches!(error.downcast_ref::<TaskSnapshotError>(),Some(TaskSnapshotError::ResourceExhausted(_))));
+        let scope = scope();
+        actual(
+            tx,
+            &[parent_task("budget-member", TaskStatus::Completed)],
+            &load(&["observed-parent"]),
+        )?;
+        tx.execute(
+            "UPDATE tasks SET status='not-a-status', payload_json=json_set(payload_json,'$.summary',?1)
+             WHERE task_id='budget-member'",
+            ["x".repeat(65536)],
+        )?;
+        tx.execute(
+            "INSERT INTO task_prune_tombstones
+                (agent_id,identity_incarnation,family,record_id,prune_revision,parent_turn_id)
+             VALUES(?1,1,'task',?2,1,'pruned-parent')",
+            params![scope.agent_id, "y".repeat(65536)],
+        )?;
+        let requested = load(&["observed-parent"]);
+        let mut material =
+            read_preparation::TaskReadMaterial::new(&scope, &requested, Some(&ledger));
+        let error =
+            query_relations::observe_tx(tx, &scope, &requested.query, &mut material).unwrap_err();
+        assert!(error.to_string().contains("not-a-status"));
+        assert!(material.material_estimate().bytes >= 65536);
+
+        let requested = load(&["pruned-parent"]);
+        let mut material =
+            read_preparation::TaskReadMaterial::new(&scope, &requested, Some(&ledger));
+        let coverage = query_relations::observe_tx(tx, &scope, &requested.query, &mut material)?;
+        assert_eq!(coverage.pruned_parent_turn_tasks["pruned-parent"].len(), 1);
+        assert!(material.material_estimate().bytes >= 65536);
         Ok(())
     })?;
     assert_eq!(ledger.report()?.observed_bytes, 0);

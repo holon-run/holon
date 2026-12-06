@@ -115,8 +115,11 @@ pub(in crate::runtime_db) fn read_status_metadata_using_material_tx(
         if *availability != TaskAvailability::Present {
             continue;
         }
-        let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4 AND availability='present')",params![scope.agent_id,scope.identity_incarnation,family_name(key.family),key.id],|r|r.get(0))?;
-        ensure!(exact, "Status recovery original Task alias disappeared");
+        ensure!(
+            publication(tx, scope, key)?
+                .is_some_and(|p| p.availability == TaskAvailability::Present),
+            "Status recovery original Task publication disappeared"
+        );
     }
     Ok(CommittedTaskDelta {
         scope: scope.clone(),

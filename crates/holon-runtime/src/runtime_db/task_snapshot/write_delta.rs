@@ -6,7 +6,6 @@ use crate::runtime_db::task_result_settlement::TaskResultSettlementState;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 #[path = "write_delta_tests.rs"]
 mod tests;
-use qualification::{eligible_digest, manifests};
 
 pub(super) fn finish_snapshot_tx(
     tx: &Transaction<'_>,
@@ -38,9 +37,6 @@ pub(super) fn finish_snapshot_tx(
         .context("Task incremental finalizer scope retired")?;
     let seed = binding(tx, scope)?;
     query_sources::initialize_fresh_source_inventory_tx(tx, scope)?;
-    material.charge_checkpoint_metadata(tx, seed.as_deref())?;
-    let fixed = manifests(tx, seed.as_deref())?;
-    query_relations::initialize_tx(tx, scope, &fixed)?;
 
     // These complete sets change only through this transaction's declared W1
     // writes. No canonical active/unsettled namespace is decoded a second time.
@@ -108,11 +104,7 @@ pub(super) fn finish_snapshot_tx(
         None,
         material,
     )?;
-    let exhaustive = terminal.len() <= request.capture.terminal_limit
-        && fixed
-            .iter()
-            .filter_map(|m| m.terminal.as_ref())
-            .all(|w| w.is_exhaustive);
+    let exhaustive = terminal.len() <= request.capture.terminal_limit;
     terminal.truncate(request.capture.terminal_limit);
     let query = query_relations::observe_tx(tx, scope, &request.query, material)?;
     let mut keys = request.capture.required_keys.clone();
@@ -152,38 +144,23 @@ pub(super) fn finish_snapshot_tx(
         }
         let record = match available.remove(&key) {
             Some(record) => Some(record),
-            None => {
-                let size = checkpoint_material_size_on(tx, &key)?.unwrap_or_default();
-                material.charge_record(&key, size)?;
-                match stored_on(tx, &scope.agent_id, &key)? {
-                    Some(stored) => {
-                        let revision = qualification::validate_member(
-                            tx,
-                            scope,
-                            seed.as_deref(),
-                            &key,
-                            &stored,
-                        )?;
-                        let record = stored.qualified(scope, revision)?;
-                        upsert_alias(
-                            tx,
-                            scope,
-                            &key,
-                            &Alias {
-                                revision,
-                                availability: TaskAvailability::Present,
-                                digest: Some(record.locator.content_digest.clone()),
-                                projection_digest: Some(record.locator.projection_digest.clone()),
-                            },
-                        )?;
-                        Some(record)
-                    }
-                    None => None,
+            None => match publication(tx, scope, &key)? {
+                Some(value) if value.availability == TaskAvailability::Present => {
+                    let size =
+                        checkpoint_material_size_on(tx, &key)?.context("qualified Task missing")?;
+                    material.charge_record(&key, size)?;
+                    let stored = stored_on(tx, &scope.agent_id, &key)?
+                        .context("qualified Task body missing")?;
+                    Some(stored.qualified(scope, value.revision)?)
                 }
-            }
+                _ => {
+                    material.charge_record(&key, 0)?;
+                    None
+                }
+            },
         };
         let Some(record) = record else {
-            let availability = match alias(tx, scope, &key)? {
+            let availability = match publication(tx, scope, &key)? {
                 Some(alias) => {
                     ensure!(
                         alias.availability != TaskAvailability::Present,
@@ -193,8 +170,7 @@ pub(super) fn finish_snapshot_tx(
                 }
                 None => {
                     ensure!(
-                        !qualification::known_anywhere(tx, &key)?
-                            && eligible_digest(tx, seed.as_deref(), &key)?.is_none(),
+                        !qualification::known_anywhere(tx, &key)?,
                         "known Task body missing"
                     );
                     TaskAvailability::Absent
@@ -226,10 +202,7 @@ pub(super) fn finish_snapshot_tx(
                         &format!("c.task_id='{}'", key.id.replace('\'', "''")),
                         None,
                         request,
-                        fixed
-                            .iter()
-                            .rev()
-                            .find_map(|checkpoint| checkpoint.query_inventory.as_ref()),
+                        None,
                         material,
                     )?,
                 };
@@ -321,7 +294,6 @@ pub(super) fn finish_snapshot_tx(
         tx,
         proof,
         request,
-        &fixed,
         records,
         coverage,
         facts,
@@ -453,7 +425,6 @@ fn finish_companions_tx(
     tx: &Transaction<'_>,
     proof: &TaskWriteProof,
     request: &TaskDomainLoadRequest,
-    fixed: &[crate::runtime_db::episode_snapshot::task_checkpoint::TaskContinuityCheckpoint],
     records: Vec<Arc<QualifiedTaskFact>>,
     mut coverage: TaskCoverage,
     facts: ContextScopeFacts,
@@ -465,28 +436,10 @@ fn finish_companions_tx(
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
 ) -> Result<TaskBootstrapSnapshot> {
     let scope = proof.scope();
-    for record in &records {
-        upsert_alias(
-            tx,
-            scope,
-            &record.locator.key,
-            &Alias {
-                revision: record.locator.revision,
-                availability: TaskAvailability::Present,
-                digest: Some(record.locator.content_digest.clone()),
-                projection_digest: Some(record.locator.projection_digest.clone()),
-            },
-        )?;
-    }
     let (stop, stop_records) =
         stop_observation::observe_with_result(tx, scope, &records, material, inserted, result)?;
     coverage.stop = stop;
-    query_sources::initialize_source_inventory_tx(
-        tx,
-        scope,
-        binding(tx, scope)?.as_deref(),
-        fixed,
-    )?;
+    query_sources::initialize_source_inventory_tx(tx, scope, binding(tx, scope)?.as_deref(), &[])?;
     if query_sources::source_inventory_complete_tx(tx, scope)? {
         material.charge_ids(
             records
@@ -509,7 +462,7 @@ fn finish_companions_tx(
         tx,
         scope,
         binding(tx, scope)?.as_deref(),
-        fixed,
+        &[],
         |bytes, count| material.charge_ids(bytes, count),
     )?;
     coverage.status = status_observation::observe_with_reused_heads_tx(
@@ -524,28 +477,6 @@ fn finish_companions_tx(
     if !request.capture.recovery_source_ids.is_empty() {
         coverage.recovery_at = request.recovery_at;
     }
-    for (key, availability) in &coverage.observations {
-        if *availability != TaskAvailability::Present && alias(tx, scope, key)?.is_none() {
-            upsert_alias(
-                tx,
-                scope,
-                key,
-                &Alias {
-                    revision: coverage.revision,
-                    availability: *availability,
-                    digest: None,
-                    projection_digest: None,
-                },
-            )?;
-        }
-    }
-    let bytes = read_preparation::encoded_metadata_bytes(&coverage)?;
-    observe_material(
-        coverage.observations.len() + input_roots.len() + work_roots.len(),
-        bytes,
-        Some(request),
-    )?;
-    material.charge_final_metadata(bytes, coverage.owned_metadata_record_count()?)?;
     sync_child_observers_tx(tx, scope, &records)?;
     let resident = ResidentTaskDomain::bootstrap_with_stops(
         scope.clone(),

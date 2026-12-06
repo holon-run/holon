@@ -904,7 +904,9 @@ mod tests {
             "CREATE TABLE turn_records(agent_id TEXT,turn_id TEXT,identity_incarnation INTEGER,input_evidence_revision INTEGER);
              CREATE TABLE input_evidence_prune_tombstones(agent_id TEXT,identity_incarnation INTEGER,family TEXT,record_id TEXT,prune_revision INTEGER);
              INSERT INTO turn_records VALUES('agent','turn',1,5);
-             INSERT INTO input_evidence_prune_tombstones VALUES('agent',1,'turn','pruned',6);",
+             INSERT INTO input_evidence_prune_tombstones
+               (agent_id,identity_incarnation,family,record_id,prune_revision)
+             VALUES('agent',1,'turn','pruned',6);",
         )?;
         let first = InputEvidenceScope {
             agent_id: "agent".into(),

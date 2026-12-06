@@ -47,12 +47,9 @@ pub(crate) fn prepare_original_task_stop_worktree_tx(
     let Some(target) = original.intent.worktree.as_ref() else {
         return Ok(None);
     };
-    let same_owner: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id=?1 AND owner_agent_id=?2)",
-        params![original.intent.task.key.id, scope.agent_id],
-        |r| r.get(0),
-    )?;
-    if !same_owner {
+    if !task_snapshot::publication(tx, scope, &original.intent.task.key)?
+        .is_some_and(super::is_present_task)
+    {
         return Ok(None);
     }
     let Some(child_target) = original.intent.child.as_ref() else {
@@ -74,12 +71,6 @@ pub(crate) fn prepare_original_task_stop_worktree_tx(
     if original.intent.validate_original(&task.task).is_err() {
         return Ok(None);
     }
-    let qualified:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3 AND availability='present' AND content_digest=?4 AND projection_digest=?5)",
-        params![scope.agent_id,scope.identity_incarnation,original.intent.task.key.id,task.content_digest,task.projection_digest],|r|r.get(0))?;
-    ensure!(
-        qualified,
-        "TaskStop worktree current Task qualification differs"
-    );
     let Some(metadata) = task.task.detail.as_ref().and_then(|v| v.get("worktree")) else {
         return Ok(None);
     };

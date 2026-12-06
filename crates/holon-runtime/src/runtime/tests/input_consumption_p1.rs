@@ -5702,10 +5702,20 @@ async fn p1_changed_or_invalid_receiver_binding_never_falls_back_to_sender() {
         .unwrap()
         .unwrap();
     message.work_item_id = Some("invalid-receiver-owner".into());
+    // Simulate post-claim on-disk corruption, not a legal published Message rewrite.
     target
         .inner
         .runtime_db
-        .transaction(|tx| crate::runtime_db::evidence::insert_message_evidence_tx(tx, &message))
+        .transaction(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE messages SET payload_json = ?1 WHERE evidence_id = ?2",
+                    rusqlite::params![serde_json::to_string(&message)?, second],
+                )?,
+                1
+            );
+            Ok(())
+        })
         .unwrap();
     let outcome = try_process_scheduled(&target, scheduled).await;
     if outcome.is_ok() {

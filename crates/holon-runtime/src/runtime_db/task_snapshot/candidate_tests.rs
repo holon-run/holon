@@ -245,22 +245,33 @@ fn seed_missing_result_target(db: &RuntimeDb, id: &str) -> Result<String> {
 }
 
 #[test]
-fn result_candidate_commits_without_a_canonical_revision_column() -> Result<()> {
+fn result_candidate_commits_with_canonical_ownership_and_without_aliases() -> Result<()> {
     let (_dir, db) = fresh()?;
     let result_id = seed_missing_result_target(&db, "positive-result-candidate")?;
     let key = TaskKey::new(TaskFamily::ResultSettlement, &result_id);
     let budget = ledger()?;
+    let read_ownership = |tx: &Transaction<'_>| -> Result<(u64, u64)> {
+        Ok(tx.query_row(
+            "SELECT identity_incarnation, task_publication_revision
+             FROM task_result_settlements WHERE result_identity=?1 AND agent_id=?2",
+            params![result_id, scope().agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    let original_ownership = db.transaction(|tx| {
+        tx.execute("DROP TABLE task_domain_records", [])?;
+        read_ownership(tx)
+    })?;
+    assert_eq!(original_ownership.0, scope().identity_incarnation);
+    assert!(original_ownership.1 > 0);
     let candidate = candidate_for(&db, &budget, &[key.clone()])?;
     let resident = db.transaction_once(|tx| commit_task_candidate_tx(tx, &scope(), candidate))?;
     assert_eq!(
         resident.coverage().observations.get(&key),
         Some(&TaskAvailability::Present)
     );
-    db.transaction(|tx| {
-        let saved = alias(tx, &scope(), &key)?.context("Result alias missing")?;
-        assert_eq!(saved.availability, TaskAvailability::Present);
-        Ok(())
-    })
+    assert_eq!(db.transaction(read_ownership)?, original_ownership);
+    Ok(())
 }
 
 #[test]
@@ -659,10 +670,14 @@ fn canonical_drift_between_reader_and_writer_fails_closed() -> Result<()> {
 }
 
 #[test]
-fn negative_observations_commit_explicit_absence_aliases() -> Result<()> {
+fn negative_observations_preserve_absence_without_creating_a_tombstone() -> Result<()> {
     let (_dir, db) = fresh()?;
     let budget = ledger()?;
     let absent = TaskKey::new(TaskFamily::Task, "absent-negative");
+    db.transaction(|tx| {
+        tx.execute("DROP TABLE task_domain_records", [])?;
+        Ok(())
+    })?;
     let candidate = candidate_for(&db, &budget, &[absent.clone()])?;
     let resident = db.transaction_once(|tx| commit_task_candidate_tx(tx, &scope(), candidate))?;
     let availability = resident
@@ -670,11 +685,15 @@ fn negative_observations_commit_explicit_absence_aliases() -> Result<()> {
         .observations
         .get(&absent)
         .context("absent key missing from candidate coverage")?;
-    assert_ne!(availability, &TaskAvailability::Present);
+    assert_eq!(availability, &TaskAvailability::Absent);
     db.transaction(|tx| {
-        let saved = alias(tx, &scope(), &absent)?.context("explicit absence alias missing")?;
-        assert_ne!(saved.availability, TaskAvailability::Present);
-        assert!(saved.digest.is_none());
+        let fabricated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id=?1)
+                    OR EXISTS(SELECT 1 FROM task_prune_tombstones WHERE record_id=?1)",
+            [&absent.id],
+            |r| r.get(0),
+        )?;
+        assert!(!fabricated);
         Ok(())
     })
 }
@@ -683,6 +702,10 @@ fn negative_observations_commit_explicit_absence_aliases() -> Result<()> {
 fn unrelated_agent_writes_do_not_invalidate_a_candidate() -> Result<()> {
     let (_dir, db) = fresh()?;
     seed_owner_task(&db, "candidate-owner")?;
+    db.transaction(|tx| {
+        tx.execute("DROP TABLE task_domain_records", [])?;
+        Ok(())
+    })?;
     let budget = ledger()?;
     let key = TaskKey::new(TaskFamily::Task, "candidate-owner");
     let candidate = candidate_for(&db, &budget, &[key.clone()])?;
@@ -710,11 +733,7 @@ fn unrelated_agent_writes_do_not_invalidate_a_candidate() -> Result<()> {
         resident.coverage().observations.get(&key),
         Some(&TaskAvailability::Present)
     );
-    db.transaction(|tx| {
-        let saved = alias(tx, &scope(), &key)?.context("positive alias missing")?;
-        assert_eq!(saved.availability, TaskAvailability::Present);
-        Ok(())
-    })
+    Ok(())
 }
 
 #[test]
@@ -742,19 +761,11 @@ fn cold_domain_requires_bootstrap_instead_of_named_writer_fallback() -> Result<(
 }
 
 #[test]
-fn cold_initialization_gate_requires_both_coverage_and_source_inventory() -> Result<()> {
+fn cold_initialization_gate_requires_coverage_not_retired_source_inventory() -> Result<()> {
     let (_dir, db) = fresh()?;
     db.transaction(|tx| {
         assert!(!task_preparation_initialization_required_tx(tx, &scope())?);
-        tx.execute(
-            "DELETE FROM task_message_source_inventory WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope().agent_id, scope().identity_incarnation],
-        )?;
-        assert!(task_preparation_initialization_required_tx(tx, &scope())?);
-        tx.execute(
-            "INSERT INTO task_message_source_inventory(agent_id,identity_incarnation,origin,seed_id) VALUES(?1,?2,'fresh_empty',NULL)",
-            params![scope().agent_id, scope().identity_incarnation],
-        )?;
+        tx.execute("DROP TABLE task_message_source_inventory", [])?;
         assert!(!task_preparation_initialization_required_tx(tx, &scope())?);
         tx.execute(
             "DELETE FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",

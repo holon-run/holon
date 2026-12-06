@@ -890,6 +890,13 @@ fn mark_input_evidence_pruned(
     agent_id: &str,
     target: &TargetTurn,
 ) -> Result<()> {
+    // Retention leaves a parent relation so Output can find missing children;
+    // privacy deletion erases that relation even when the child body is gone.
+    tx.execute(
+        "UPDATE input_evidence_prune_tombstones SET related_turn_id=NULL
+         WHERE agent_id=?1 AND family='transcript' AND related_turn_id=?2",
+        params![agent_id, target.turn_id],
+    )?;
     for (family, table) in INPUT_EVIDENCE_FAMILIES {
         let sql = format!(
             "INSERT INTO input_evidence_prune_tombstones
@@ -901,6 +908,20 @@ fn mark_input_evidence_pruned(
         );
         tx.execute(&sql, params![agent_id, target.turn_id, family])?;
     }
+    // Unlike retention, a privacy deletion must not keep Message ordering or
+    // Task headers. Also remove fixed-only companions before losing the address
+    // of an erased legacy Message that has no recorded generation.
+    tx.execute(
+        "DELETE FROM task_output_message_prune_tombstones
+         WHERE (agent_id, identity_incarnation, record_id) IN (
+             SELECT p.agent_id, p.identity_incarnation, p.record_id
+             FROM messages m JOIN task_output_message_prune_tombstones p
+               ON p.agent_id=m.agent_id AND p.record_id=m.evidence_id
+               AND (m.identity_incarnation IS NULL OR p.identity_incarnation=m.identity_incarnation)
+             WHERE m.agent_id=?1 AND m.turn_id=?2
+         )",
+        params![agent_id, target.turn_id],
+    )?;
     tx.execute(
         "INSERT INTO input_evidence_prune_tombstones
             (agent_id,identity_incarnation,family,record_id,prune_revision)

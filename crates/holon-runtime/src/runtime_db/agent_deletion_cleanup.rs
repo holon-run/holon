@@ -96,6 +96,8 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("current_read_revisions", "agent_id"),
     ("current_read_prune_tombstones", "agent_id"),
     ("input_evidence_prune_tombstones", "agent_id"),
+    ("task_output_message_prune_tombstones", "agent_id"),
+    ("task_output_source_gaps", "agent_id"),
     ("input_query_birth_members", "agent_id"),
     ("input_query_birth_cursors", "agent_id"),
     ("input_evidence_execution_current_sources", "agent_id"),
@@ -107,6 +109,7 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("work_domain_wait_edges", "agent_id"),
     ("work_domain_current", "agent_id"),
     ("task_domain_records", "agent_id"),
+    ("task_prune_tombstones", "agent_id"),
     ("task_domain_current", "agent_id"),
     ("task_domain_import_inventory", "agent_id"),
     ("task_message_sources", "agent_id"),
@@ -212,10 +215,6 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
 // Export and purge must use exactly the same selectors.
 const DEPENDENT_TABLES: &[(&str, &str)] = &[
     (
-        "runtime_sequences",
-        "domain = 'input_evidence_birth' AND substr(scope_key, instr(scope_key, ':') + 1) = ?1",
-    ),
-    (
         "memory_documents_fts",
         "document_key IN (SELECT document_key FROM memory_documents WHERE agent_id = ?1)",
     ),
@@ -277,6 +276,11 @@ const RECEIPT_OWNER: &str = concat!(
 // Private dependent projections, child-before-source for both archive/purge.
 // Original seed ownership, not today's binding, owns legacy/unbound captures.
 const DOMAIN_DEPENDENT_TABLES: &[(&str, &str)] = &[
+    (
+        "runtime_sequences",
+        "domain IN ('input_evidence_birth', 'task_birth')
+         AND substr(scope_key, instr(scope_key, ':') + 1) = ?1",
+    ),
     ("input_evidence_eligibility", SEED_OWNER),
     ("input_evidence_execution_seed_sources", SEED_OWNER),
     ("input_evidence_execution_seed_source_recovery", SEED_OWNER),
@@ -2065,14 +2069,37 @@ mod tests {
     }
 
     #[test]
-    fn scheduling_prune_tombstones_are_private_history() -> Result<()> {
+    fn scheduling_and_task_prune_tombstones_are_private_history() -> Result<()> {
         let (_dir, db) = fixture()?;
-        let insert = "INSERT INTO scheduling_prune_tombstones
-                      (agent_id, identity_incarnation, family, record_id, prune_revision)
-                      VALUES (?1, 1, 'timer', 'shared-id', ?2)";
+        let domains = [
+            ("scheduling_prune_tombstones", "timer"),
+            ("task_prune_tombstones", "result_settlement"),
+        ];
         db.transaction(|tx| {
-            tx.execute(insert, params!["a", 7])?;
-            tx.execute(insert, params!["b", 9])?;
+            for (table, family) in domains {
+                let insert = format!(
+                    "INSERT INTO {table}
+                     (agent_id, identity_incarnation, family, record_id, prune_revision)
+                     VALUES (?1, 1, ?2, 'shared-id', ?3)"
+                );
+                tx.execute(&insert, params!["a", family, 7])?;
+                tx.execute(&insert, params!["b", family, 9])?;
+            }
+            tx.execute_batch(
+                "INSERT INTO task_output_message_prune_tombstones
+                    (agent_id,identity_incarnation,record_id,prune_revision,task_id)
+                 VALUES('a',1,'shared-id',7,'private-task'),
+                       ('b',1,'shared-id',9,'unrelated-task');
+                 INSERT INTO task_prune_tombstones
+                    (agent_id,identity_incarnation,family,record_id,prune_revision,
+                     reply_message_id,parent_turn_id)
+                 VALUES('a',1,'task','relation-a',7,'private-reply','private-parent'),
+                       ('b',1,'task','relation-b',9,'unrelated-reply','unrelated-parent');
+                 INSERT INTO task_output_source_gaps
+                    (agent_id,identity_incarnation,family,reason)
+                 VALUES('a',1,'message','sealed_unobserved'),
+                       ('b',1,'message','sealed_unobserved');",
+            )?;
             Ok(())
         })?;
 
@@ -2080,14 +2107,55 @@ mod tests {
         settle_execution(&db, "a", 1, Utc::now())?;
         let before = private_rows(&db, "a")?;
         let archive = export_private_history(&db, "a", 1)?;
+        for (table, family) in domains {
+            if table == "task_prune_tombstones" {
+                let rows = archive["tables"][table].as_array().unwrap();
+                assert_eq!(rows.len(), 2);
+                assert!(rows.contains(&serde_json::json!({
+                    "agent_id": "a", "identity_incarnation": 1, "family": family,
+                    "record_id": "shared-id", "prune_revision": 7,
+                    "reply_message_id": null, "parent_turn_id": null,
+                })));
+                assert!(rows.contains(&serde_json::json!({
+                    "agent_id": "a", "identity_incarnation": 1, "family": "task",
+                    "record_id": "relation-a", "prune_revision": 7,
+                    "reply_message_id": "private-reply", "parent_turn_id": "private-parent",
+                })));
+                continue;
+            }
+            assert_eq!(
+                archive["tables"][table],
+                serde_json::json!([{
+                    "agent_id": "a",
+                    "identity_incarnation": 1,
+                    "family": family,
+                    "record_id": "shared-id",
+                    "prune_revision": 7,
+                }])
+            );
+        }
         assert_eq!(
-            archive["tables"]["scheduling_prune_tombstones"],
+            archive["tables"]["task_output_message_prune_tombstones"],
             serde_json::json!([{
                 "agent_id": "a",
                 "identity_incarnation": 1,
-                "family": "timer",
                 "record_id": "shared-id",
                 "prune_revision": 7,
+                "message_id": null,
+                "message_seq": null,
+                "created_at": null,
+                "task_id": "private-task",
+                "is_result": null,
+                "message_status": null,
+            }])
+        );
+        assert_eq!(
+            archive["tables"]["task_output_source_gaps"],
+            serde_json::json!([{
+                "agent_id": "a",
+                "identity_incarnation": 1,
+                "family": "message",
+                "reason": "sealed_unobserved",
             }])
         );
         assert_eq!(before, private_rows(&db, "a")?);
@@ -2095,20 +2163,97 @@ mod tests {
         purge_private_history(&db, "a", 1, Utc::now())?;
         assert_private_history_cleared(&db, "a")?;
         db.transaction(|tx| {
-            let remaining: (String, i64) = tx.query_row(
-                "SELECT agent_id, prune_revision FROM scheduling_prune_tombstones
-                 WHERE family = 'timer' AND record_id = 'shared-id'",
+            for (table, family) in domains {
+                let remaining: (String, i64) = tx.query_row(
+                    &format!(
+                        "SELECT agent_id, prune_revision FROM {table}
+                              WHERE family = ?1 AND record_id = 'shared-id'"
+                    ),
+                    [family],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(remaining, ("b".to_owned(), 9));
+            }
+            let remaining: String = tx.query_row(
+                "SELECT task_id FROM task_output_message_prune_tombstones
+                 WHERE record_id='shared-id'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(remaining, "unrelated-task");
+            let remaining: String =
+                tx.query_row("SELECT agent_id FROM task_output_source_gaps", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(remaining, "b");
+            let remaining: (String, String) = tx.query_row(
+                "SELECT reply_message_id,parent_turn_id FROM task_prune_tombstones
+                 WHERE family='task' AND record_id='relation-b'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(remaining, ("b".to_owned(), 9));
-            tx.execute(insert, params!["a", 7])?;
+            assert_eq!(
+                remaining,
+                ("unrelated-reply".into(), "unrelated-parent".into())
+            );
+            tx.execute(
+                "INSERT INTO task_prune_tombstones
+                 (agent_id,identity_incarnation,family,record_id,prune_revision)
+                 VALUES('a',1,'task','leftover',7)",
+                [],
+            )?;
             Ok(())
         })?;
         let error = assert_private_history_cleared(&db, "a").unwrap_err();
         assert!(error
             .to_string()
-            .contains("private history remains in scheduling_prune_tombstones"));
+            .contains("private history remains in task_prune_tombstones"));
+        Ok(())
+    }
+
+    #[test]
+    fn task_birth_sequences_are_private_history_across_incarnations() -> Result<()> {
+        let (_dir, db) = fixture()?;
+        db.transaction(|tx| {
+            tx.execute_batch(
+                "INSERT INTO runtime_sequences (domain,scope_key,last_value) VALUES
+                   ('task_birth','1:a',3),('task_birth','2:a',7),('task_birth','1:b',5),
+                   ('task_birth','1:tenant:a',11),('other','1:a',13);",
+            )?;
+            Ok(())
+        })?;
+        fence(&db)?;
+        settle_execution(&db, "a", 1, Utc::now())?;
+        let archive = export_private_history(&db, "a", 1)?;
+        let rows = archive["tables"]["runtime_sequences"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (scope, value) in [("1:a", 3), ("2:a", 7)] {
+            assert!(rows.iter().any(|row| row
+                == &serde_json::json!({
+                    "domain": "task_birth", "scope_key": scope, "last_value": value
+                })));
+        }
+        purge_private_history(&db, "a", 1, Utc::now())?;
+        assert_private_history_cleared(&db, "a")?;
+        db.transaction(|tx| {
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM runtime_sequences
+                 WHERE (domain='task_birth' AND scope_key IN ('1:b','1:tenant:a'))
+                    OR (domain='other' AND scope_key='1:a')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(remaining, 3);
+            tx.execute(
+                "INSERT INTO runtime_sequences VALUES('task_birth','2:a',7)",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let error = assert_private_history_cleared(&db, "a").unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("private history remains in runtime_sequences"));
         Ok(())
     }
 
@@ -2477,9 +2622,9 @@ mod tests {
                 )?;
                 tx.execute(
                     "INSERT INTO input_evidence_prune_tombstones
-                     (agent_id,identity_incarnation,family,record_id,prune_revision)
-                     VALUES (?1,1,'transcript',?2,3)",
-                    params![agent, format!("pruned-transcript-{agent}")],
+                     (agent_id,identity_incarnation,family,record_id,prune_revision,related_turn_id)
+                     VALUES (?1,1,'transcript',?2,3,?3)",
+                    params![agent, format!("pruned-transcript-{agent}"), format!("turn-{agent}")],
                 )?;
                 tx.execute(
                     "INSERT INTO runtime_sequences (domain,scope_key,last_value)
@@ -2530,7 +2675,7 @@ mod tests {
             exported["input_evidence_prune_tombstones"],
             serde_json::json!([{
                 "agent_id": "a", "identity_incarnation": 1, "family": "transcript",
-                "record_id": "pruned-transcript-a", "prune_revision": 3
+                "record_id": "pruned-transcript-a", "prune_revision": 3, "related_turn_id": "turn-a"
             }])
         );
         assert_eq!(exported["runtime_sequences"][0]["scope_key"], "1:a");

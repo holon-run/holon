@@ -2643,7 +2643,7 @@ fn install_provider_lineage_with_legacy_outcome(
     tx: &Transaction<'_>,
     legacy_outcome: bool,
 ) -> Result<MessageEnvelope> {
-    install_provider_lineage_chain(tx, 2, legacy_outcome, 0)
+    install_provider_lineage_chain(tx, 2, legacy_outcome, 0, None)
 }
 
 fn install_provider_lineage_chain(
@@ -2651,6 +2651,7 @@ fn install_provider_lineage_chain(
     hops: usize,
     legacy_outcome: bool,
     terminal_mismatches: usize,
+    last_source_ref: Option<&str>,
 ) -> Result<MessageEnvelope> {
     use crate::domain::execution_protocol::*;
     let mut first = message("lineage-original");
@@ -2668,6 +2669,11 @@ fn install_provider_lineage_chain(
         if index > hops - terminal_mismatches {
             recovery.metadata.as_mut().context("fixture metadata")?["provider_recovery"]
                 ["source_terminal_kind"] = serde_json::json!("provider_failed_needs_recovery");
+        }
+        if let Some(source_ref) = last_source_ref.filter(|_| index == hops) {
+            recovery
+                .source_refs
+                .insert("source_message_id".into(), source_ref.into());
         }
         chain.push(recovery);
     }
@@ -2890,7 +2896,7 @@ fn provider_lineage_terminal_mismatch_uses_the_proven_durable_turn() -> Result<(
 #[test]
 fn provider_lineage_depth_65_keeps_the_qualified_prefix_on_cold_reads() -> Result<()> {
     let (_directory, db) = fresh()?;
-    let latest = db.transaction(|tx| install_provider_lineage_chain(tx, 65, false, 8))?;
+    let latest = db.transaction(|tx| install_provider_lineage_chain(tx, 65, false, 8, None))?;
     let mut wanted = provider_lineage_request(&latest);
     wanted.record_limit = 512;
     wanted.byte_limit = 4 * 1024 * 1024;
@@ -3190,21 +3196,9 @@ fn multihop_provider_lineage_requires_actual_assignment_and_does_not_adopt_old_b
 
 #[test]
 fn malformed_provider_lineage_provenance_never_names_hydration_roots() -> Result<()> {
-    let (_directory, db, mut latest) = provider_lineage_fixture()?;
-    latest.source_refs.insert(
-        "source_message_id".into(),
-        "unqualified-unrelated-history".into(),
-    );
-    db.transaction(|tx| {
-        // Keep canonical normalized fields/hash/revisions valid; only provider
-        // provenance is malformed, so hydration must not follow the forged ref.
-        crate::runtime_db::evidence::upsert_message_tx(tx, &latest)?;
-        register_committed_input_evidence_tx(
-            tx,
-            &scope(),
-            &[CanonicalInputEvidence::Message(latest.clone())],
-        )?;
-        Ok(())
+    let (_directory, db) = fresh()?;
+    let latest = db.transaction(|tx| {
+        install_provider_lineage_chain(tx, 2, false, 0, Some("unqualified-unrelated-history"))
     })?;
     let snapshot = current(db.transaction(|tx| {
         prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&latest))

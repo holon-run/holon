@@ -14,6 +14,8 @@ SELECT
     (SELECT COUNT(*) FROM json_each(coverage_json,'$.query.reply_task_ids')) +
     COALESCE((SELECT SUM(json_array_length(value)) FROM json_each(coverage_json,'$.query.reply_task_ids')),0) +
     CASE WHEN EXISTS(SELECT 1 FROM json_each(coverage_json,'$.query.parent_turn_tasks')) THEN (SELECT COUNT(*)-1 FROM json_tree(coverage_json,'$.query.parent_turn_tasks')) ELSE 0 END +
+    (SELECT COUNT(*) FROM json_each(coverage_json,'$.query.pruned_parent_turn_tasks')) +
+    COALESCE((SELECT SUM(json_array_length(value)) FROM json_each(coverage_json,'$.query.pruned_parent_turn_tasks')),0) +
     CASE WHEN EXISTS(SELECT 1 FROM json_each(coverage_json,'$.status.heads')) THEN (SELECT COUNT(*) FROM json_tree(coverage_json,'$.status')) ELSE 0 END +
     (SELECT COUNT(*) FROM json_each(coverage_json,'$.output.heads')) +
     COALESCE(json_array_length(coverage_json,'$.output.window.message_ids'),0) +

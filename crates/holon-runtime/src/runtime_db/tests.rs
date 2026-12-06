@@ -2838,8 +2838,8 @@ INSERT INTO storage_domains (
 );
 "#,
             )?;
-            // Materialize the foundation, evidence and Work/Scheduling tables recorded below.
-            for version in [1, 2, 4, 5, 6, 8, 12] {
+            // Materialize the already-recorded DDL used by later migrations.
+            for version in [1, 2, 3, 4, 5, 6, 8, 9, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()
@@ -4544,8 +4544,8 @@ INSERT INTO queue_entries (
   );
 "#,
             )?;
-            // Materialize the foundation, evidence and Work/Scheduling tables recorded below.
-            for version in [1, 2, 4, 5, 6, 8, 12] {
+            // Materialize the already-recorded DDL used by later migrations.
+            for version in [1, 2, 3, 4, 5, 6, 8, 9, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()
@@ -5129,8 +5129,8 @@ CREATE TABLE working_memory_deltas (
         {
             let connection = open_connection(&db_path)?;
             ensure_migration_table(&connection)?;
-            // Materialize the foundation, evidence and Work/Scheduling tables recorded below.
-            for version in [1, 2, 4, 5, 6, 8, 12] {
+            // Materialize the already-recorded DDL used by later migrations.
+            for version in [1, 2, 3, 4, 5, 6, 8, 9, 12] {
                 connection.execute_batch(
                     MIGRATIONS
                         .iter()

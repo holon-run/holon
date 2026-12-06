@@ -66,7 +66,6 @@ pub(in crate::runtime_db) fn refresh_task_status_metadata_using_material_tx(
             "TaskStatus metadata actor selected a foreign scope or family"
         );
         material.charge_record(&record.locator.key, record.resident_bytes)?;
-        record.validate(scope)?;
         let head = coverage
             .status
             .heads
@@ -82,10 +81,9 @@ pub(in crate::runtime_db) fn refresh_task_status_metadata_using_material_tx(
             seen.insert(record.locator.key.id.as_str()),
             "TaskStatus metadata actor selected a duplicate Task"
         );
-        let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3 AND availability='present' AND revision=?4 AND content_digest=?5 AND projection_digest=?6)",params![scope.agent_id,scope.identity_incarnation,record.locator.key.id,record.locator.revision,record.locator.content_digest,record.locator.projection_digest],|row|row.get(0))?;
         ensure!(
-            exact,
-            "TaskStatus metadata actor original Task alias changed"
+            qualified_task_source_matches_tx(tx, scope, record)?,
+            "TaskStatus metadata actor original Task publication changed"
         );
     }
     let observed = status_observation::observe_tx(tx, scope, selected, |bytes, count| {

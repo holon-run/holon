@@ -142,6 +142,28 @@ fn legacy_reader_fixture(
                 // Restore the schema after the frozen inventory records the
                 // gap but before later ownership migrations require the table.
                 conn.execute_batch("ALTER TABLE fixture_messages RENAME TO messages")?;
+                for migration in MIGRATIONS.iter().filter(|m| (95..131).contains(&m.version)) {
+                    apply_migration(conn, migration)?;
+                }
+                // Recreate the marker written by pre-v131 Task initialization.
+                // There are no historical Message members to copy.
+                assert_eq!(
+                    conn.execute(
+                        "INSERT INTO task_message_source_inventory
+                            (agent_id,identity_incarnation,origin,seed_id,query_inventory_id)
+                         SELECT b.agent_id,b.identity_incarnation,'fixed',b.seed_id,m.inventory_id
+                         FROM agent_episode_continuity b
+                         JOIN episode_continuity_seeds s ON s.seed_id=b.seed_id
+                         JOIN task_query_fixed_manifests m ON m.agent_id=b.agent_id
+                           AND m.inventory_id=json_extract(s.roots_json,
+                             '$.task_domain_checkpoint.query_inventory.id')
+                         WHERE b.agent_id='task-agent' AND b.identity_incarnation=1
+                           AND m.sealed=1 AND m.message_observed=0 AND m.message_count=0",
+                        [],
+                    )?,
+                    1,
+                    "the pre-v131 fixture must have a bound sealed gap"
+                );
             }
             Ok(())
         },
@@ -184,6 +206,10 @@ fn commit_without_history(
             | AuthAction::Read {
                 table_name: "task_stop_effects",
                 column_name: "prepared_json" | "intent_json" | "ack_task_json" | "progress_json",
+            }
+            | AuthAction::Read {
+                table_name: "task_domain_captures",
+                ..
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
@@ -245,9 +271,11 @@ fn receipt_reader_candidate_legacy_inventory_only_member_uses_exact_metadata() -
 }
 
 #[test]
-fn receipt_reader_candidate_rejects_fixed_capture_marker_drift() -> Result<()> {
-    let (_home, db, budget) = legacy_reader_fixture(false, 0)?;
-    let request = fixtures::request();
+fn receipt_reader_candidate_commits_without_retired_fixed_capture_marker() -> Result<()> {
+    let (_home, db, budget) = legacy_reader_fixture(false, 1)?;
+    let key = TaskKey::new(TaskFamily::Task, "legacy-000");
+    let mut request = fixtures::request();
+    request.capture.required_keys.insert(key.clone());
     let candidate = db.read_for_preparation(|tx| {
         prepare_task_recovery_candidate_tx(
             tx,
@@ -262,23 +290,101 @@ fn receipt_reader_candidate_rejects_fixed_capture_marker_drift() -> Result<()> {
         )
     })?;
     db.transaction(|tx| {
-        tx.execute(
-            "UPDATE task_domain_captures SET metadata_digest=?1",
-            ["0".repeat(64)],
-        )?;
+        assert!(
+            tx.execute(
+                "UPDATE task_domain_captures SET metadata_digest=?1",
+                ["0".repeat(64)],
+            )? > 0
+        );
         Ok(())
     })?;
-    let error = commit_without_history(&db, &request.capture, candidate, &budget)
-        .err()
-        .context("changed fixed capture marker accepted")?;
-    assert!(
-        error
-            .downcast_ref::<TaskPreparationCandidateStale>()
-            .is_some(),
-        "{error:#}"
-    );
+    let prepared = commit_without_history(&db, &request.capture, candidate, &budget)?;
+    assert!(prepared
+        .resident
+        .capture(&request.capture)?
+        .lookup(&key)?
+        .is_some());
+    drop(prepared);
     assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
+}
+
+#[test]
+fn v131_reads_legacy_fixed_unavailable_coverage_without_retired_tables() -> Result<()> {
+    use crate::runtime::resident_task::{
+        TaskDependencyInvalidReason, TaskDependencyTarget, TaskResultDependencyRelation,
+    };
+
+    let scope = fixtures::scope();
+    let (_home, db) = fixtures::legacy_fixture(
+        true,
+        |_| Ok(()),
+        |conn| {
+            for migration in MIGRATIONS.iter().filter(|m| (90..131).contains(&m.version)) {
+                apply_migration(conn, migration)?;
+            }
+            // Use the pre-v131 wire tags, not serialization of the current
+            // Rust enums, so removing those tags would break this test.
+            let coverage = serde_json::json!({
+                "revision": 7,
+                "active_complete": false,
+                "unsettled_complete": false,
+                "active_task_ids": [],
+                "unsettled_result_ids": [],
+                "task_metadata": {},
+                "result_metadata": {},
+                "result_dependencies": {
+                    "legacy-result": {
+                        "result": {
+                            "scope": scope,
+                            "key": {"family": "result_settlement", "id": "legacy-result"},
+                            "revision": 1,
+                            "content_digest": "fixture",
+                            "projection_digest": "fixture"
+                        },
+                        "relation": {
+                            "relation": "invalid",
+                            "target": {"availability": "fixed_unavailable", "task_id": "legacy-task"},
+                            "reason": "fixed_unavailable",
+                            "predicate_digest": "fixture"
+                        }
+                    }
+                },
+                "task_result_ids": {},
+                "activation_result_ids": {},
+                "reply_result_ids": {},
+                "required_keys": [],
+                "observations": [],
+                "terminal": {"limit": 1, "keys": [], "is_exhaustive": false}
+            });
+            conn.execute(
+                "INSERT INTO task_domain_current
+                   (agent_id,identity_incarnation,revision,coverage_json) VALUES(?1,?2,7,?3)",
+                params![
+                    scope.agent_id,
+                    scope.identity_incarnation,
+                    coverage.to_string()
+                ],
+            )?;
+            Ok(())
+        },
+    )?;
+    crate::runtime_db::task_snapshot::retired_tables_test_support::drop_retired_task_tables(
+        &db.connection()?,
+    )?;
+    db.transaction(|tx| {
+        let coverage = loader::current_coverage(tx, &scope)?.expect("v130 coverage survives v131");
+        assert_eq!(coverage.revision, 7);
+        assert!(matches!(
+            &coverage.result_dependencies["legacy-result"].relation,
+            TaskResultDependencyRelation::Invalid {
+                target: TaskDependencyTarget::FixedUnavailable { task_id },
+                reason: TaskDependencyInvalidReason::FixedUnavailable,
+                ..
+            } if task_id == "legacy-task"
+        ));
+        Ok(())
+    })
 }
 
 #[test]
@@ -286,14 +392,15 @@ fn receipt_reader_candidate_sealed_unavailable_output_inventory_is_not_cold() ->
     let (_home, db, budget) = legacy_reader_fixture(true, 1)?;
     let request = fixtures::request();
     db.transaction(|tx| {
-        assert!(query_sources::source_inventory_initialized_tx(
-            tx,
-            &fixtures::scope()
-        )?);
         assert!(!query_sources::source_inventory_complete_tx(
             tx,
             &fixtures::scope()
         )?);
+        assert!(query_sources::source_inventory_initialized_tx(
+            tx,
+            &fixtures::scope()
+        )?);
+        // A verified gap denies Output, not initialization of the Task scope.
         assert!(!task_preparation_initialization_required_tx(
             tx,
             &fixtures::scope()
@@ -314,14 +421,18 @@ fn receipt_reader_candidate_sealed_unavailable_output_inventory_is_not_cold() ->
         )
     })?;
     let prepared = commit_without_history(&db, &request.capture, candidate, &budget)?;
+    let captured = prepared.resident.capture(&request.capture)?;
+    let error = captured
+        .output_source("legacy-000")
+        .expect_err("unavailable historical Output must not become an observed empty result");
     assert!(
-        prepared
-            .resident
-            .capture(&request.capture)?
-            .output_source("legacy-000")
-            .is_err(),
-        "unavailable historical Output must not become an observed empty result"
+        matches!(
+            error.downcast_ref::<crate::runtime::resident_task::TaskReadError>(),
+            Some(crate::runtime::resident_task::TaskReadError::IncompleteOutput)
+        ),
+        "{error:#}"
     );
+    drop(captured);
     drop(prepared);
     assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())

@@ -1,4 +1,7 @@
 use super::super::loader::current_coverage;
+use super::super::retired_tables_test_support::{
+    drop_retired_task_tables, ensure_retired_task_tables_absent,
+};
 use super::*;
 use crate::runtime_db::{
     input_evidence_snapshot::legacy_recovery::{
@@ -118,6 +121,7 @@ fn deleting_admitted_task_first_result_and_sparse_ack_share_original_transaction
     let (_dir, db) = fresh()?;
     let before = admitted("cleanup-first");
     db.transaction(|tx| {
+        drop_retired_task_tables(tx)?;
         write_task(tx, &before)?;
         let (identity, job, created) = repositories::ensure_agent_deletion_at_tx(
             tx,
@@ -142,13 +146,17 @@ fn deleting_admitted_task_first_result_and_sparse_ack_share_original_transaction
         Ok(())
     })?;
     let (terminal, message, result) = original_result(&before)?;
+    let result_key = TaskKey::new(TaskFamily::ResultSettlement, &result.result_identity);
     let bundle = cleanup_bundle(&terminal, &message, &result, "original-cleanup-first")?;
     db.transaction(|tx| {
         assert!(lookup_input_mutation_receipt_tx(tx, bundle.descriptor())?.is_none());
+        assert!(publication(tx, &scope(), &result_key)?.is_none());
+        assert!(!canonical_address_exists(tx, &result_key)?);
         let keys = BTreeSet::from([
             TaskKey::new(TaskFamily::Task, &before.id),
-            TaskKey::new(TaskFamily::ResultSettlement, &result.result_identity),
+            result_key.clone(),
         ]);
+        let before_coverage = current_coverage(tx, &scope())?.unwrap();
         let pending =
             prepare_upsert_pending_tx(tx, &terminal, &result, TaskResultWriteLimits::default())?;
         assert!(original_task_result_cleanup_material_tx(tx, &scope(), &keys, &pending)?.bytes > 0);
@@ -181,14 +189,9 @@ fn deleting_admitted_task_first_result_and_sparse_ack_share_original_transaction
         );
         let sparse = register_original_task_result_cleanup_tx(tx, proof, &keys)?;
         assert_eq!(sparse.qualified_actual_keys, keys);
-        assert!(sparse.invalidation.is_some());
-        assert!(!current_coverage(tx, &scope())?.unwrap().unsettled_complete);
-        assert!(alias(
-            tx,
-            &scope(),
-            &TaskKey::new(TaskFamily::ResultSettlement, &result.result_identity)
-        )?
-        .is_some_and(|a| a.availability == TaskAvailability::Present));
+        let invalidation = sparse.invalidation.context("missing sparse invalidation")?;
+        assert_eq!(invalidation.base_revision, before_coverage.revision);
+        assert_eq!(invalidation.revision, before_coverage.revision + 1);
         assert_eq!(
             tx.query_row(
                 "SELECT COUNT(*) FROM agent_states WHERE agent_id=?1",
@@ -199,10 +202,18 @@ fn deleting_admitted_task_first_result_and_sparse_ack_share_original_transaction
         );
         original_receipt(tx, &bundle)
     })?;
-    assert!(db.transaction(|tx| Ok(
-        lookup_input_mutation_receipt_tx(tx, bundle.descriptor())?.is_some()
-    ))?);
     db.transaction(|tx| {
+        assert!(lookup_input_mutation_receipt_tx(tx, bundle.descriptor())?.is_some());
+        let coverage = current_coverage(tx, &scope())?.unwrap();
+        assert!(publication(tx, &scope(), &result_key)?.is_some_and(|p| {
+            p.revision == coverage.revision && p.availability == TaskAvailability::Present
+        }));
+        assert_eq!(
+            stored_on(tx, &scope().agent_id, &result_key)?.unwrap().fact,
+            CanonicalTaskFact::ResultSettlement(result.clone())
+        );
+        assert!(!coverage.unsettled_complete);
+        ensure_retired_task_tables_absent(tx)?;
         let mut other = scope();
         other.identity_incarnation += 1;
         assert!(prepare_existing_task_maintenance_tx(
@@ -327,24 +338,31 @@ fn derived_result_rejects_new_task_changed_generation_arbitrary_id_and_raw_colli
 }
 
 #[test]
-fn derived_result_pruned_body_cannot_be_recreated_and_alias_fault_rolls_back_all() -> Result<()> {
+fn derived_result_pruned_body_cannot_be_recreated_and_publication_fault_rolls_back_all(
+) -> Result<()> {
     let (_dir, db) = fresh()?;
     let before = admitted("cleanup-rollback");
-    db.transaction(|tx| {
+    let task_key = TaskKey::new(TaskFamily::Task, &before.id);
+    let before_coverage = db.transaction(|tx| {
+        drop_retired_task_tables(tx)?;
         write_task(tx, &before)?;
         let mut id = identity();
         id.status = AgentRegistryStatus::Deleting;
-        upsert_agent_identity_tx(tx, &id)
+        upsert_agent_identity_tx(tx, &id)?;
+        current_coverage(tx, &scope())
     })?;
     let (terminal, message, result) = original_result(&before)?;
     let bundle = cleanup_bundle(&terminal, &message, &result, "cleanup-rollback")?;
-    db.connection()?.execute_batch("CREATE TRIGGER fail_cleanup_alias BEFORE INSERT ON task_domain_records WHEN NEW.family='result_settlement' BEGIN SELECT RAISE(ABORT,'cleanup alias failed'); END;")?;
+    let result_key = TaskKey::new(TaskFamily::ResultSettlement, &result.result_identity);
+    db.connection()?.execute_batch(
+        "CREATE TRIGGER fail_cleanup_publication
+         BEFORE UPDATE OF identity_incarnation ON task_result_settlements
+         WHEN NEW.identity_incarnation IS NOT NULL
+         BEGIN SELECT RAISE(ABORT,'cleanup publication failed'); END;",
+    )?;
     let error = db
         .transaction(|tx| {
-            let keys = BTreeSet::from([
-                TaskKey::new(TaskFamily::Task, &before.id),
-                TaskKey::new(TaskFamily::ResultSettlement, &result.result_identity),
-            ]);
+            let keys = BTreeSet::from([task_key.clone(), result_key.clone()]);
             let pending = prepare_upsert_pending_tx(tx, &terminal, &result, Default::default())?;
             let proof = prepare_original_task_result_cleanup_tx(
                 tx,
@@ -354,28 +372,24 @@ fn derived_result_pruned_body_cannot_be_recreated_and_alias_fault_rolls_back_all
             )?;
             append_message_tx(tx, &message)?;
             repositories::upsert_task_tx(tx, &terminal)?;
-            pending.execute_original_task_cleanup(&proof)?;
+            let ack = pending.execute_original_task_cleanup(&proof)?;
+            assert_eq!(
+                ack.actual_result_ids,
+                BTreeSet::from([result.result_identity.clone()])
+            );
             register_original_task_result_cleanup_tx(tx, proof, &keys)?;
             original_receipt(tx, &bundle)
         })
         .unwrap_err();
-    assert!(format!("{error:#}").contains("cleanup alias failed"));
+    assert!(format!("{error:#}").contains("cleanup publication failed"));
     db.transaction(|tx| {
         assert_eq!(
-            stored_on(
-                tx,
-                &scope().agent_id,
-                &TaskKey::new(TaskFamily::Task, &before.id)
-            )?
-            .unwrap()
-            .fact,
+            stored_on(tx, &scope().agent_id, &task_key)?.unwrap().fact,
             CanonicalTaskFact::Task(before.clone())
         );
-        assert!(checkpoint_material_size_on(
-            tx,
-            &TaskKey::new(TaskFamily::ResultSettlement, &result.result_identity)
-        )?
-        .is_none());
+        assert!(!canonical_address_exists(tx, &result_key)?);
+        assert!(publication(tx, &scope(), &result_key)?.is_none());
+        assert_eq!(current_coverage(tx, &scope())?, before_coverage);
         assert_eq!(
             tx.query_row(
                 "SELECT COUNT(*) FROM messages WHERE message_id=?1",
@@ -388,10 +402,8 @@ fn derived_result_pruned_body_cannot_be_recreated_and_alias_fault_rolls_back_all
         Ok(())
     })?;
     db.connection()?
-        .execute_batch("DROP TRIGGER fail_cleanup_alias")?;
+        .execute_batch("DROP TRIGGER fail_cleanup_publication")?;
     db.transaction(|tx| {
-        let task_key = TaskKey::new(TaskFamily::Task, &before.id);
-        let result_key = TaskKey::new(TaskFamily::ResultSettlement, &result.result_identity);
         let keys = BTreeSet::from([task_key.clone(), result_key.clone()]);
         let pending = prepare_upsert_pending_tx(tx, &terminal, &result, Default::default())?;
         let proof = prepare_original_task_result_cleanup_tx(
@@ -413,18 +425,25 @@ fn derived_result_pruned_body_cannot_be_recreated_and_alias_fault_rolls_back_all
             [&result.result_identity],
         )?;
         register_existing_task_maintenance_tx(tx, prune, &BTreeSet::from([result_key.clone()]))?;
-        assert!(alias(tx, &scope(), &result_key)?
-            .is_some_and(|a| a.availability == TaskAvailability::Pruned));
+        assert!(publication(tx, &scope(), &result_key)?
+            .is_some_and(|p| p.availability == TaskAvailability::Pruned));
+        assert!(!canonical_address_exists(tx, &result_key)?);
         let pending = prepare_upsert_pending_tx(tx, &terminal, &result, Default::default())?;
-        let existing =
-            prepare_existing_task_maintenance_tx(tx, &scope(), &BTreeSet::from([task_key]))?;
-        assert!(prepare_original_task_result_cleanup_tx(
+        let existing = prepare_existing_task_maintenance_tx(
+            tx,
+            &scope(),
+            &BTreeSet::from([task_key.clone()]),
+        )?;
+        let error = prepare_original_task_result_cleanup_tx(
             tx,
             existing,
             OriginalTaskResultCleanupSource::Task(bundle.original_task_cleanup()?),
-            &pending
+            &pending,
         )
-        .is_err());
+        .err()
+        .context("pruned Result accepted as a first Result")?;
+        assert!(format!("{error:#}").contains("cannot adopt/revive an existing Result ID"));
+        ensure_retired_task_tables_absent(tx)?;
         Ok(())
     })
 }
@@ -446,11 +465,24 @@ fn unbound_fixture() -> Result<(tempfile::TempDir, RuntimeDb)> {
     }
     drop(connection);
     let db = RuntimeDb::open_and_migrate(&path, dir.path().join("runtime.lock"))?;
+    db.transaction(|tx| drop_retired_task_tables(tx))?;
     Ok((dir, db))
 }
+
+fn assert_unbound_task(tx: &Transaction<'_>, expected: &TaskRecord) -> Result<()> {
+    let key = TaskKey::new(TaskFamily::Task, &expected.id);
+    assert_eq!(
+        stored_on(tx, &expected.agent_id, &key)?.unwrap().fact,
+        CanonicalTaskFact::Task(expected.clone())
+    );
+    assert!(is_raw_owned_address(tx, &expected.agent_id, &key)?);
+    assert!(publication(tx, &scope(), &key)?.is_none());
+    assert!(current_coverage(tx, &scope())?.is_none());
+    ensure_retired_task_tables_absent(tx)
+}
+
 #[test]
-fn exclusive_fixed_unbound_task_update_survives_original_binding_without_late_adoption(
-) -> Result<()> {
+fn exclusive_unbound_task_update_does_not_grant_identity_or_publication() -> Result<()> {
     let (_dir, db) = unbound_fixture()?;
     let lease = RuntimeDbLock::lock(db.lock_path())?;
     let handoff = tokio::sync::Mutex::new(());
@@ -465,62 +497,39 @@ fn exclusive_fixed_unbound_task_update_survives_original_binding_without_late_ad
     let mut terminal = admitted("unbound-original");
     terminal.status = TaskStatus::Interrupted;
     terminal.updated_at = at() + Duration::seconds(1);
-    let seed=db.transaction(|tx|{
-        let seed=legacy_seed_recovery_scope_tx(tx,"task-agent")?;
-        let original=qualification::eligible_digest(tx,Some(&seed.seed_id),&key)?.unwrap();
-        let keys=BTreeSet::from([key.clone()]);assert!(unbound_task_maintenance_material_tx(tx,&seed,&keys)?.bytes>0);
-        let proof=prepare_unbound_task_maintenance_tx(tx,&cap,&seed,&keys)?;
-        repositories::upsert_task_tx(tx,&terminal)?;
-        let ack=register_unbound_task_maintenance_tx(tx,proof,&keys)?;assert_eq!(ack.actual_fixed_keys,keys);
-        assert_eq!(ack.seed,seed);
-        let immutable:(String,String)=tx.query_row("SELECT content_digest,projection_digest FROM task_domain_eligibility WHERE seed_id=?1 AND family='task' AND record_id=?2 LIMIT 1",params![seed.seed_id,key.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        assert_eq!(immutable,original);
-        repositories::upsert_task_tx(tx,&admitted("late-unqualified"))?;
-        assert!(prepare_unbound_task_maintenance_tx(tx,&cap,&seed,&BTreeSet::from([TaskKey::new(TaskFamily::Task,"late-unqualified")])).is_err());
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM agent_identities",[],|r|r.get::<_,i64>(0))?,0);
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_current",[],|r|r.get::<_,i64>(0))?,0);
+    let seed = db.transaction(|tx| {
+        let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
+        let keys = BTreeSet::from([key.clone()]);
+        assert!(unbound_task_maintenance_material_tx(tx, &seed, &keys)?.bytes > 0);
+        let proof = prepare_unbound_task_maintenance_tx(tx, &cap, &seed, &keys)?;
+        assert!(repositories::upsert_task_tx(tx, &terminal)?);
+        let ack = register_unbound_task_maintenance_tx(tx, proof, &keys)?;
+        assert_eq!(ack.actual_fixed_keys, keys);
+        assert_eq!(ack.seed, seed);
         Ok(seed)
     })?;
+    let registry = db.agent_identities();
+    assert!(registry.latest("task-agent")?.is_none());
+    let error = registry
+        .reject_unowned_direct_access("task-agent")
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("agent_orphan_records"));
+    let error = registry
+        .create_with_relations(&identity(), &Default::default())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("agent_orphan_records"));
     db.transaction(|tx| {
-        assert!(
-            crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(
-                tx,
-                &identity(),
-                at() + Duration::seconds(2)
-            )?
-        );
-        upsert_agent_identity_tx(tx, &identity())?;
-        let snapshot =
-            prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
-        assert_eq!(
-            snapshot
-                .resident
-                .capture(&request().capture)?
-                .lookup(&key)?
-                .unwrap()
-                .fact,
-            CanonicalTaskFact::Task(terminal.clone())
-        );
-        assert!(prepare_unbound_task_maintenance_tx(
-            tx,
-            &cap,
-            &seed,
-            &BTreeSet::from([key.clone()])
-        )
-        .is_err());
-        let late = TaskKey::new(TaskFamily::Task, "late-unqualified");
-        assert!(alias(tx, &scope(), &late)?.is_none());
-        let mut wrong = scope();
-        wrong.identity_incarnation += 1;
+        assert_eq!(legacy_seed_recovery_scope_tx(tx, "task-agent")?, seed);
+        assert_unbound_task(tx, &terminal)?;
         assert!(matches!(
-            prepare_task_domain_snapshot_tx(tx, &wrong, &request())?,
+            prepare_task_domain_snapshot_tx(tx, &scope(), &request())?,
             TaskBootstrapSnapshot::Retired { .. }
         ));
         Ok(())
     })
 }
 #[test]
-fn exclusive_unbound_wrong_database_and_overlay_fault_never_leave_business_half_commit(
+fn exclusive_unbound_wrong_database_and_finalizer_fault_never_leave_business_half_commit(
 ) -> Result<()> {
     let (_dir, db) = unbound_fixture()?;
     let (_other_dir, other) = unbound_fixture()?;
@@ -533,12 +542,22 @@ fn exclusive_unbound_wrong_database_and_overlay_fault_never_leave_business_half_
         db.lock_path(),
         &guard,
     )?;
-    other.transaction(|tx| {
-        assert!(cap.validate_transaction(tx).is_err());
-        Ok(())
-    })?;
-    db.connection()?.execute_batch("CREATE TRIGGER fail_seed_overlay BEFORE INSERT ON task_domain_seed_recovery_current BEGIN SELECT RAISE(ABORT,'seed overlay failed'); END;")?;
     let key = TaskKey::new(TaskFamily::Task, "unbound-original");
+    other.transaction(|tx| {
+        let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
+        let keys = BTreeSet::from([key.clone()]);
+        let error = prepare_unbound_task_maintenance_tx(tx, &cap, &seed, &keys)
+            .err()
+            .context("unbound proof accepted another database")?;
+        assert!(format!("{error:#}").contains("capability transaction database mismatch"));
+        assert_unbound_task(tx, &admitted(&key.id))
+    })?;
+    db.connection()?.execute_batch(
+        "CREATE TRIGGER corrupt_unbound_finalizer_body
+         AFTER UPDATE OF payload_json ON tasks
+         WHEN NEW.task_id='unbound-original' AND NEW.payload_json != '{'
+         BEGIN UPDATE tasks SET payload_json='{' WHERE task_id=NEW.task_id; END;",
+    )?;
     let error = db
         .transaction(|tx| {
             let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
@@ -547,26 +566,15 @@ fn exclusive_unbound_wrong_database_and_overlay_fault_never_leave_business_half_
             let mut terminal = admitted("unbound-original");
             terminal.status = TaskStatus::Interrupted;
             terminal.updated_at = at() + Duration::seconds(1);
-            repositories::upsert_task_tx(tx, &terminal)?;
+            assert!(repositories::upsert_task_tx(tx, &terminal)?);
             register_unbound_task_maintenance_tx(tx, proof, &keys).map(|_| ())
         })
         .unwrap_err();
-    assert!(format!("{error:#}").contains("seed overlay failed"));
-    db.transaction(|tx| {
-        assert_eq!(
-            stored_on(tx, "task-agent", &key)?.unwrap().fact,
-            CanonicalTaskFact::Task(admitted("unbound-original"))
-        );
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM task_domain_seed_recovery_current",
-                [],
-                |r| r.get::<_, i64>(0)
-            )?,
-            0
-        );
-        Ok(())
-    })
+    assert!(
+        error.downcast_ref::<serde_json::Error>().is_some(),
+        "{error:#}"
+    );
+    db.transaction(|tx| assert_unbound_task(tx, &admitted(&key.id)))
 }
 
 #[test]
@@ -651,6 +659,7 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
     // producer must still respect the durable fence when no Result existed yet.
     let (terminal, message, result) = original_result(&admitted("fenced-late-result"))?;
     db.transaction(|tx| {
+        drop_retired_task_tables(tx)?;
         write_task(tx, &terminal)?;
         let mut id = identity();
         let revision = id.revision;
@@ -687,12 +696,20 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
     let bundle = cleanup_bundle(&terminal, &message, &result, "parent-fenced-late-result")?;
     let task_key = TaskKey::new(TaskFamily::Task, &terminal.id);
     let result_key = TaskKey::new(TaskFamily::ResultSettlement, &result.result_identity);
-    let before = db.transaction(|tx| Ok((
-        current_coverage(tx, &scope())?,
-        tx.query_row("SELECT payload_json FROM agent_states WHERE agent_id=?1", [&scope().agent_id], |r| r.get::<_,String>(0))?,
-        tx.query_row("SELECT json_array(revision,availability,content_digest,projection_digest) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",params![scope().agent_id,scope().identity_incarnation,terminal.id],|r|r.get::<_,String>(0))?,
-        tx.query_row("SELECT COUNT(*) FROM audit_events", [], |r|r.get::<_,i64>(0))?,
-    )))?;
+    let before = db.transaction(|tx| {
+        Ok((
+            current_coverage(tx, &scope())?,
+            tx.query_row(
+                "SELECT payload_json FROM agent_states WHERE agent_id=?1",
+                [&scope().agent_id],
+                |r| r.get::<_, String>(0),
+            )?,
+            publication(tx, &scope(), &task_key)?.context("missing original Task publication")?,
+            tx.query_row("SELECT COUNT(*) FROM audit_events", [], |r| {
+                r.get::<_, i64>(0)
+            })?,
+        ))
+    })?;
     let error = db
         .transaction(|tx| {
             let keys = BTreeSet::from([task_key.clone(), result_key.clone()]);
@@ -714,18 +731,45 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
         .unwrap_err();
     assert!(format!("{error:#}").contains("agent_cleanup_fenced"));
     db.transaction(|tx| {
-        assert_eq!(stored_on(tx,&scope().agent_id,&task_key)?.unwrap().fact,
-            CanonicalTaskFact::Task(terminal.clone()));
-        assert!(checkpoint_material_size_on(tx,&result_key)?.is_none());
-        assert!(alias(tx,&scope(),&result_key)?.is_none());
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM messages WHERE message_id=?1",[&message.id],|r|r.get::<_,i64>(0))?,0);
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM queue_entries WHERE message_id=?1",[&message.id],|r|r.get::<_,i64>(0))?,0);
-        assert_eq!(current_coverage(tx,&scope())?,before.0);
-        assert_eq!(tx.query_row("SELECT payload_json FROM agent_states WHERE agent_id=?1",[&scope().agent_id],|r|r.get::<_,String>(0))?,before.1);
-        assert_eq!(tx.query_row("SELECT json_array(revision,availability,content_digest,projection_digest) FROM task_domain_records WHERE agent_id=?1 AND identity_incarnation=?2 AND family='task' AND record_id=?3",params![scope().agent_id,scope().identity_incarnation,terminal.id],|r|r.get::<_,String>(0))?,before.2);
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM audit_events",[],|r|r.get::<_,i64>(0))?,before.3);
-        assert!(lookup_input_mutation_receipt_tx(tx,bundle.descriptor())?.is_none());
-        Ok(())
+        assert_eq!(
+            stored_on(tx, &scope().agent_id, &task_key)?.unwrap().fact,
+            CanonicalTaskFact::Task(terminal.clone())
+        );
+        assert!(!canonical_address_exists(tx, &result_key)?);
+        assert!(publication(tx, &scope(), &result_key)?.is_none());
+        assert_eq!(
+            tx.query_row(
+                "SELECT COUNT(*) FROM messages WHERE message_id=?1",
+                [&message.id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT COUNT(*) FROM queue_entries WHERE message_id=?1",
+                [&message.id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        assert_eq!(current_coverage(tx, &scope())?, before.0);
+        assert_eq!(
+            tx.query_row(
+                "SELECT payload_json FROM agent_states WHERE agent_id=?1",
+                [&scope().agent_id],
+                |r| r.get::<_, String>(0)
+            )?,
+            before.1
+        );
+        assert_eq!(publication(tx, &scope(), &task_key)?, Some(before.2));
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM audit_events", [], |r| r
+                .get::<_, i64>(0))?,
+            before.3
+        );
+        assert!(lookup_input_mutation_receipt_tx(tx, bundle.descriptor())?.is_none());
+        ensure_retired_task_tables_absent(tx)
     })
 }
 
@@ -782,7 +826,8 @@ fn fixed_task_digest_length_gate_precedes_string_decode_and_releases_candidate_g
 }
 
 #[test]
-fn unbound_finalizer_checks_fixed_digest_before_decode_and_rolls_back_actual_task() -> Result<()> {
+fn unbound_finalizer_rejects_different_or_late_candidates_and_rolls_back_actual_task() -> Result<()>
+{
     let (_dir, db) = unbound_fixture()?;
     let lease = RuntimeDbLock::lock(db.lock_path())?;
     let handoff = tokio::sync::Mutex::new(());
@@ -798,28 +843,44 @@ fn unbound_finalizer_checks_fixed_digest_before_decode_and_rolls_back_actual_tas
     let mut terminal = admitted(&key.id);
     terminal.status = TaskStatus::Interrupted;
     terminal.updated_at = at() + Duration::seconds(1);
-    let error=db.transaction(|tx| {
-        let seed=legacy_seed_recovery_scope_tx(tx,"task-agent")?;
-        let proof=prepare_unbound_task_maintenance_tx(tx,&cap,&seed,&keys)?;
-        repositories::upsert_task_tx(tx,&terminal)?;
-        // Damage only the fixed-origin column after preproof, exercising the
-        // finalizer's direct fixed read, rather than just its prepare fallback.
-        tx.execute("UPDATE task_domain_eligibility SET projection_digest=CAST(zeroblob(8388608) AS TEXT) WHERE seed_id=?1 AND family='task' AND record_id=?2",params![seed.seed_id,key.id])?;
-        register_unbound_task_maintenance_tx(tx,proof,&keys).map(|_|())
-    }).unwrap_err();
-    assert!(format!("{error:#}").contains("fixed Task eligibility digest length changed"));
+    let other = admitted("other-unbound");
     db.transaction(|tx| {
-        assert_eq!(stored_on(tx,"task-agent",&key)?.unwrap().fact,CanonicalTaskFact::Task(admitted(&key.id)));
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_seed_recovery_current",[],|r|r.get::<_,i64>(0))?,0);
-        let seed=legacy_seed_recovery_scope_tx(tx,"task-agent")?;
-        assert!(qualification::fixed_eligible_digest(tx,&seed.seed_id,&key)?.is_some());
-        tx.execute("UPDATE task_domain_eligibility SET content_digest=?3 WHERE seed_id=?1 AND family='task' AND record_id=?2",params![seed.seed_id,key.id,"z".repeat(64)])?;
-        let error=qualified_unbound_task_maintenance_keys_tx(tx,&cap,&seed,&keys).unwrap_err();
-        assert!(format!("{error:#}").contains("invalid fixed Task eligibility digest"));
-        tx.execute("UPDATE task_domain_captures SET metadata_digest=CAST(zeroblob(8388608) AS TEXT) WHERE seed_id=?1",[&seed.seed_id])?;
-        let error=prepare_unbound_task_maintenance_tx(tx,&cap,&seed,&keys).err()
-            .context("damaged checkpoint digest accepted")?;
-        assert!(format!("{error:#}").contains("fixed Task checkpoint digest length changed"));
+        assert!(repositories::upsert_task_tx(tx, &other)?);
         Ok(())
-    })
+    })?;
+    for (candidate, exists_before) in [
+        (TaskKey::new(TaskFamily::Task, &other.id), true),
+        (TaskKey::new(TaskFamily::Task, "late-unqualified"), false),
+    ] {
+        let error = db
+            .transaction(|tx| {
+                let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
+                let candidates = BTreeSet::from([key.clone(), candidate.clone()]);
+                let available =
+                    qualified_unbound_task_maintenance_keys_tx(tx, &cap, &seed, &candidates)?;
+                assert_eq!(available.contains(&candidate), exists_before);
+                let proof = prepare_unbound_task_maintenance_tx(tx, &cap, &seed, &keys)?;
+                assert!(repositories::upsert_task_tx(tx, &terminal)?);
+                if exists_before {
+                    let mut changed_other = other.clone();
+                    changed_other.status = terminal.status.clone();
+                    changed_other.updated_at = terminal.updated_at;
+                    assert!(repositories::upsert_task_tx(tx, &changed_other)?);
+                } else {
+                    assert!(repositories::upsert_task_tx(tx, &admitted(&candidate.id))?);
+                }
+                assert!(is_raw_owned_address(tx, &seed.agent_id, &candidate)?);
+                register_unbound_task_maintenance_tx(tx, proof, &candidates).map(|_| ())
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("actual writes exceed fixed pre-SQL footprint"));
+        db.transaction(|tx| {
+            assert_unbound_task(tx, &admitted(&key.id))?;
+            assert_unbound_task(tx, &other)?;
+            assert_eq!(canonical_address_exists(tx, &candidate)?, exists_before);
+            assert!(publication(tx, &scope(), &candidate)?.is_none());
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

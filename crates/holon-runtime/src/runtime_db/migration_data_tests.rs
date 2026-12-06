@@ -50,6 +50,12 @@ fn canonical(connection: &Connection) -> Result<Vec<Vec<Vec<Value>>>> {
                     "evidence_id,agent_id,turn_id,message_id,message_seq,task_id,work_item_id,
                      created_at,kind,content_ref,content_hash,preview,payload_json"
                 }
+                "tasks" => {
+                    "task_id,owner_agent_id,parent_agent_id,child_agent_id,kind,status,
+                     summary,input_target,wait_policy,output_path,result_summary,exit_status,
+                     terminal_reentry,revision,created_at,updated_at,completed_at,last_turn_id,
+                     last_message_id,causation_id,correlation_id,payload_json"
+                }
                 "task_result_settlements" => {
                     "result_identity,agent_id,task_id,message_id,work_item_id,
                      rejoin_generation,parent_turn_id,state,activation_id,disposition,

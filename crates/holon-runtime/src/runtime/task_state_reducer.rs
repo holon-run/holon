@@ -2693,10 +2693,11 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
             // Original Input preparation rejects absent/replaced/deleted owners.
-            // A current Deleting owner still needs its original qualified Task
-            // maintenance body before deriving a first terminal Result.
+            // A current Deleting owner may derive a first terminal Result
+            // only from an original qualified Task. Removing the canonical
+            // row also removes its publication.
             let expected = if replacement == Some((Deleting, 1)) {
-                "qualified Task maintenance body missing"
+                "Task cleanup has no original qualified Task"
             } else {
                 "original input recovery requires its current non-deleted incarnation"
             };

@@ -39,7 +39,7 @@ mod task_output;
 pub(in crate::runtime_db) use task_output::{
     capture_fixed_task_output_inputs_on, initialize_output_input_relations_tx,
     prepare_authorized_task_output_domain_tx, prepare_authorized_task_output_inputs_tx,
-    read_authorized_task_input_tx,
+    read_authorized_result_parent_members_tx, read_authorized_task_input_tx,
 };
 pub(crate) use task_output::{
     OutputRecallInvalidation, TaskOutputInputRecall, TaskOutputRecallMaterial,
@@ -3778,22 +3778,35 @@ pub(crate) fn prune_input_evidence_for_test_tx(
             .checked_add(1)
             .context("prune revision overflow")?;
         let (table, id) = table(key.family);
-        let payload: String = tx.query_row(
-            &format!("DELETE FROM {table} WHERE agent_id=?1 AND identity_incarnation=?2 AND {id}=?3 RETURNING payload_json"),
-            params![scope.agent_id, scope.identity_incarnation, key.id],
-            |row| row.get(0),
-        )?;
+        let related_turn_id: Option<String> = if key.family == Family::Transcript {
+            tx.query_row(
+                "SELECT turn_id FROM transcript_entries
+                 WHERE agent_id=?1 AND identity_incarnation=?2 AND evidence_id=?3",
+                params![scope.agent_id, scope.identity_incarnation, key.id],
+                |row| row.get(0),
+            )?
+        } else {
+            None
+        };
+        // The canonical Message tombstone captures its order and Task
+        // association while the Message still exists in this transaction.
         tx.execute(
             "INSERT INTO input_evidence_prune_tombstones
-                (agent_id,identity_incarnation,family,record_id,prune_revision)
-             VALUES(?1,?2,?3,?4,?5)",
+                (agent_id,identity_incarnation,family,record_id,prune_revision,related_turn_id)
+             VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 scope.agent_id,
                 scope.identity_incarnation,
                 key.family.as_str(),
                 key.id,
-                revision
+                revision,
+                related_turn_id
             ],
+        )?;
+        let payload: String = tx.query_row(
+            &format!("DELETE FROM {table} WHERE agent_id=?1 AND identity_incarnation=?2 AND {id}=?3 RETURNING payload_json"),
+            params![scope.agent_id, scope.identity_incarnation, key.id],
+            |row| row.get(0),
         )?;
         removals.push(CommittedEvidenceRemoval {
             scope: scope.clone(),

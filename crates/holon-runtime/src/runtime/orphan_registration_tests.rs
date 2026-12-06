@@ -39,7 +39,11 @@ fn rows_on(connection: &Connection, statement: &str) -> Result<Vec<Vec<Value>>> 
 const ORIGINAL_ROWS: &[&str] = &[
     "SELECT work_item_id, agent_id, state, objective, revision, created_at, updated_at, payload_json
        FROM work_items ORDER BY work_item_id",
-    "SELECT * FROM tasks ORDER BY task_id",
+    // Task ownership adds columns; compare the exact v123 history projection.
+    "SELECT task_id, owner_agent_id, parent_agent_id, child_agent_id, kind, status, summary,
+       input_target, wait_policy, output_path, result_summary, exit_status, terminal_reentry,
+       revision, created_at, updated_at, completed_at, last_turn_id, last_message_id, causation_id,
+       correlation_id, payload_json FROM tasks ORDER BY task_id",
     // v130 adds InputEvidence ownership columns to briefs; this preserved-
     // history snapshot pins the pre-upgrade columns instead of SELECT *.
     "SELECT evidence_id, agent_id, turn_id, message_id, task_id, work_item_id, created_at,

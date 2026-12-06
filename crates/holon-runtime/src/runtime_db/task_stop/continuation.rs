@@ -331,8 +331,14 @@ fn validate_actual_result_ack_tx(
                 "Stop Result lacks actual qualified Message/Queue ACK"
             );
             if let Some(expected) = expected {
-                let associated:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM task_result_settlements WHERE result_identity=?1 AND agent_id=?2 AND task_id=?3 AND message_id=?4 AND rejoin_generation=?5)",
-                    params![expected.result_identity,record.intent.task.scope.agent_id,record.ack_task.id,message_id,expected.rejoin_generation],|r|r.get(0))?;
+                // In Current mode this check precedes Task publication; the
+                // receipt insertion below requires the final published row.
+                let associated:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM task_result_settlements r
+                    WHERE r.result_identity=?1 AND r.agent_id=?2 AND r.task_id=?3 AND r.message_id=?4
+                    AND r.rejoin_generation=?5 AND (r.identity_incarnation IS NULL OR r.identity_incarnation=?6)
+                    AND NOT EXISTS(SELECT 1 FROM task_prune_tombstones p
+                        WHERE p.family='result_settlement' AND p.record_id=r.result_identity))",
+                    params![expected.result_identity,record.intent.task.scope.agent_id,record.ack_task.id,message_id,expected.rejoin_generation,record.intent.task.scope.identity_incarnation],|r|r.get(0))?;
                 ensure!(
                     associated,
                     "Stop Result lacks actual original settlement ACK"
@@ -373,14 +379,13 @@ pub(crate) fn original_task_generation_matches_tx(
     tx: &Transaction<'_>,
     record: &TaskStopRecord,
 ) -> Result<bool> {
-    let owner: Option<String> = tx
-        .query_row(
-            "SELECT owner_agent_id FROM tasks WHERE task_id=?1",
-            [&record.ack_task.id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if owner.as_deref() != Some(record.intent.task.scope.agent_id.as_str()) {
+    if !super::super::task_snapshot::publication(
+        tx,
+        &record.intent.task.scope,
+        &record.intent.task.key,
+    )?
+    .is_some_and(super::is_present_task)
+    {
         return Ok(false);
     }
     let kind = serde_json::to_value(record.intent.kind)?;
@@ -474,8 +479,26 @@ pub(super) fn validate_result_phase_insert_tx(
         result_identity,
     } = &result.outcome
     {
-        let actual:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM task_stop_effects s JOIN messages m ON m.evidence_id=json_extract(s.intent_json,'$.result.message.id') JOIN queue_entries q ON q.message_id=m.evidence_id AND q.agent_id=m.agent_id WHERE s.effect_seq=?1 AND m.agent_id=s.agent_id AND m.evidence_id=?2 AND m.message_seq=?3 AND q.status='queued' AND (?4 IS NULL OR EXISTS(SELECT 1 FROM task_result_settlements r WHERE r.message_id=m.evidence_id AND r.result_identity=?4 AND r.agent_id=s.agent_id AND r.task_id=s.task_id)))",
-            params![ack.binding.effect_seq,message_id,message_seq,result_identity],|r|r.get(0))?;
+        let actual: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_stop_effects s
+            JOIN messages m ON m.evidence_id=json_extract(s.intent_json,'$.result.message.id')
+            JOIN queue_entries q ON q.message_id=m.evidence_id AND q.agent_id=m.agent_id
+            WHERE s.effect_seq=?1 AND m.agent_id=s.agent_id AND m.evidence_id=?2
+            AND m.message_seq=?3 AND q.status='queued'
+            AND (?4 IS NULL OR EXISTS(SELECT 1 FROM task_result_settlements r
+                WHERE r.message_id=m.evidence_id AND r.result_identity=?4 AND r.agent_id=s.agent_id
+                AND r.task_id=s.task_id AND r.identity_incarnation=s.identity_incarnation
+                AND r.task_publication_revision>0 AND NOT EXISTS(
+                    SELECT 1 FROM task_prune_tombstones p
+                    WHERE p.family='result_settlement' AND p.record_id=r.result_identity))) )",
+            params![
+                ack.binding.effect_seq,
+                message_id,
+                message_seq,
+                result_identity
+            ],
+            |r| r.get(0),
+        )?;
         ensure!(
             actual,
             "Stop Result receipt omitted actual Message/Queue/settlement ACK"

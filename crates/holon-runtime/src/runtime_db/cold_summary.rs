@@ -245,9 +245,8 @@ fn prove_empty_summary_domains(tx: &Transaction<'_>, scope: &InputEvidenceScope)
         ("execution_protocol_outcomes", "agent_id"),
         ("execution_protocol_work_items", "agent_id"),
         ("work_prune_tombstones", "agent_id"),
-        ("task_domain_records", "agent_id"),
+        ("task_prune_tombstones", "agent_id"),
         ("input_evidence_prune_tombstones", "agent_id"),
-        ("task_domain_import_inventory", "agent_id"),
     ] {
         let nonempty: bool = tx.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}=?1)"),
@@ -269,8 +268,12 @@ fn prove_empty_summary_domains(tx: &Transaction<'_>, scope: &InputEvidenceScope)
           AND NOT EXISTS(SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id=c.seed_id
               AND (json_type(i.roots_json,'$.work_domain_checkpoint.record_digests') IS NOT 'object'
                    OR EXISTS(SELECT 1 FROM json_each(i.roots_json,'$.work_domain_checkpoint.record_digests'))))
-          AND EXISTS(SELECT 1 FROM task_domain_captures t WHERE t.seed_id=c.seed_id)
-          AND NOT EXISTS(SELECT 1 FROM task_domain_eligibility t WHERE t.seed_id=c.seed_id)
+          AND EXISTS(SELECT 1 FROM episode_continuity_seeds s WHERE s.seed_id=c.seed_id
+              AND json_type(s.roots_json,'$.task_domain_checkpoint.record_digests')='object'
+              AND NOT EXISTS(SELECT 1 FROM json_each(s.roots_json,'$.task_domain_checkpoint.record_digests')))
+          AND NOT EXISTS(SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id=c.seed_id
+              AND (json_type(i.roots_json,'$.task_domain_checkpoint.record_digests') IS NOT 'object'
+                   OR EXISTS(SELECT 1 FROM json_each(i.roots_json,'$.task_domain_checkpoint.record_digests'))))
           AND NOT EXISTS(SELECT 1 FROM episode_continuity_members e WHERE e.seed_id=c.seed_id))))",
         params![scope.agent_id, scope.identity_incarnation],
         |row| row.get(0),

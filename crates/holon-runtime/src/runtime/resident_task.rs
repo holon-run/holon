@@ -133,6 +133,8 @@ pub(crate) enum TaskDependencyTarget {
     Pruned {
         task_id: String,
     },
+    // Kept to decode pre-v131 task_domain_current coverage. New observations
+    // use GlobalAbsent when the canonical Task address does not exist.
     FixedUnavailable {
         task_id: String,
     },
