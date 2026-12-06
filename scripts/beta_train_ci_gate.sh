@@ -8,9 +8,12 @@
 #   notice=<notice text for an inherited success, empty otherwise>
 #   passed=<clause for the "Preflight passed" line>
 #
-# Fail-closed contract: the candidate head passes only when its own main CI run
-# is green, or when there is provably no CI run for it because the whole window
-# since the last green main CI touches nothing that ci.yml's push paths cover.
+# Fail-closed contract: the candidate head passes only when its own main push CI
+# run is green, or when there is provably no push CI run for it because the
+# whole window since the last green main push CI touches nothing that ci.yml's
+# push paths cover. Schedule-only coverage (the iOS daemon/simulator/UI tier,
+# for example) ships in no release artifact, so its failures are tracked as
+# issues instead of gating the train.
 # attest/tag/Release handoff are outside this script's scope.
 #
 # Drift guard: this reads ci.yml's on.push.paths at runtime instead of keeping a
@@ -63,8 +66,12 @@ pattern_to_regex() { # github path filter -> extended regex
   printf '%s$' "$out"
 }
 
+# Release gating reads the push CI run for the candidate head only. The daily
+# schedule re-runs the same matrix plus the iOS daemon/simulator/UI tier, which
+# no release artifact ships; a stuck iOS sweep or shard timeout there is
+# recorded as an issue and must not block the beta train.
 runs="$(gh run list --repo "$repo" --workflow CI --branch main --commit "$sha" \
-  --limit 1 --json status,conclusion)" || runs=""
+  --event push --limit 1 --json status,conclusion)" || runs=""
 if [ -z "$runs" ]; then
   skip missing "main CI lookup for ${sha} failed; failing closed without a release"
 fi
@@ -94,7 +101,7 @@ if [ "$kind" = "run" ]; then
 fi
 
 # No run at all: the only permissive branch is a provable docs-only window.
-green_sha="$(gh run list --repo "$repo" --workflow CI --branch main --status success \
+green_sha="$(gh run list --repo "$repo" --workflow CI --branch main --event push --status success \
   --limit 1 --json headSha --jq '.[0].headSha // empty')" || green_sha=""
 if [ -z "$green_sha" ]; then
   skip missing "main CI missing on ${sha} and no green CI on main to inherit"

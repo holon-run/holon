@@ -3,10 +3,11 @@
 ## Choice
 
 `beta-train.yml` Preflight no longer reads a single `conclusion` value. It calls
-`scripts/beta_train_ci_gate.sh`, which classifies the candidate head's main CI as
-`success` / `pending` / `blocked` / `missing` from the run's `status` first, and
-allows exactly one permissive `missing` branch: the head has no CI run because
-every file changed since the last green main CI is outside `ci.yml`'s
+`scripts/beta_train_ci_gate.sh`, which classifies the candidate head's main push
+CI as `success` / `pending` / `blocked` / `missing` from the run's `status`
+first, and allows exactly one permissive `missing` branch: the head has no push
+CI run because every file changed since the last green main push CI is outside
+`ci.yml`'s
 `on.push.paths`. Everything else skips, and the gate reads that whitelist from
 `ci.yml` at runtime instead of keeping a second copy.
 
