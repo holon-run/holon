@@ -156,6 +156,21 @@ Before architecture or roadmap work, review the relevant current RFCs under
 `docs/rfcs/` and the current GitHub issues. Do not treat archived docs as the
 current source of truth.
 
+## Testing Standards
+
+- Test a behavior that a caller relies on. A broken implementation should fail
+  the test; a different correct implementation should pass it unchanged.
+- Use the cheapest layer that can observe the failure: unit tests for rules and
+  transitions, contract/integration tests for real boundaries, and end-to-end
+  tests for wiring that lower layers cannot prove. Reproduce regressions at
+  the lowest layer that still exposes the original failure.
+- Derive expected results from examples, contracts, or invariants, not a second
+  copy of the implementation. Extend an existing case if it protects the same
+  risk; a behavior-preserving refactor need not add a test.
+- Before removing a case, name the surviving check for its risk or the decision
+  retiring that behavior. Use the [testing guide](docs/testing/README.md) to
+  review one group at a time; there is no test-count or deletion quota.
+
 ## Commit & Pull Request Guidelines
 
 - Use clear conventional commit prefixes: `feat:`, `fix:`, `docs:`, `refactor:`,
