@@ -36,7 +36,6 @@ pub(super) fn finish_snapshot_tx(
     let facts = scope_facts(tx, scope, proof.original_recovery)?
         .context("Task incremental finalizer scope retired")?;
     let seed = binding(tx, scope)?;
-    query_sources::initialize_fresh_source_inventory_tx(tx, scope)?;
 
     // These complete sets change only through this transaction's declared W1
     // writes. No canonical active/unsettled namespace is decoded a second time.
@@ -439,25 +438,22 @@ fn finish_companions_tx(
     let (stop, stop_records) =
         stop_observation::observe_with_result(tx, scope, &records, material, inserted, result)?;
     coverage.stop = stop;
-    query_sources::initialize_source_inventory_tx(tx, scope, binding(tx, scope)?.as_deref(), &[])?;
-    if query_sources::source_inventory_complete_tx(tx, scope)? {
-        material.charge_ids(
-            records
-                .len()
-                .checked_mul(std::mem::size_of::<&TaskFactLocator>())
-                .context("Task output selector slots overflow")?,
-            records.len(),
-        )?;
-        let locators = records
-            .iter()
-            .filter(|record| record.locator.key.family == TaskFamily::Task)
-            .map(|record| &record.locator)
-            .collect::<Vec<_>>();
-        coverage.output =
-            query_sources::observe_output_heads_tx(tx, scope, &locators, |bytes, count| {
-                material.charge_ids(bytes, count)
-            })?;
-    }
+    material.charge_ids(
+        records
+            .len()
+            .checked_mul(std::mem::size_of::<&TaskFactLocator>())
+            .context("Task output selector slots overflow")?,
+        records.len(),
+    )?;
+    let locators = records
+        .iter()
+        .filter(|record| record.locator.key.family == TaskFamily::Task)
+        .map(|record| &record.locator)
+        .collect::<Vec<_>>();
+    coverage.output =
+        query_sources::observe_output_heads_tx(tx, scope, &locators, |bytes, count| {
+            material.charge_ids(bytes, count)
+        })?;
     coverage.running = running_sources::observe_tx(
         tx,
         scope,

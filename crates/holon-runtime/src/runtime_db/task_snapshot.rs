@@ -75,7 +75,6 @@ pub(in crate::runtime_db) mod status_metadata;
 mod status_metadata_recovery;
 mod status_observation;
 mod status_upgrade;
-pub(in crate::runtime_db) use query_sources::register_message_source_tx;
 pub(crate) use source_writes::register_task_source_metadata_tx;
 pub(in crate::runtime_db) use status_control_source::register_control_worktree_completion_tx;
 pub(in crate::runtime_db) use status_delegation_source::register_delegation_write_tx;
@@ -181,8 +180,6 @@ pub enum TaskSnapshotError {
     RetiredScope,
     #[error("Task legacy import is not sealed")]
     LegacyImportPending,
-    #[error("Task output sources require original qualified preparation")]
-    OutputSourcesIncomplete,
     #[error("Task domain revision mismatch: expected {expected}, actual {actual:?}")]
     RevisionMismatch { expected: u64, actual: Option<u64> },
     #[error("Task domain ResourceExhausted: {0}")]

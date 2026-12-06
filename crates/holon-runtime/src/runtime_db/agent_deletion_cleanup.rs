@@ -96,8 +96,6 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("current_read_revisions", "agent_id"),
     ("current_read_prune_tombstones", "agent_id"),
     ("input_evidence_prune_tombstones", "agent_id"),
-    ("task_output_message_prune_tombstones", "agent_id"),
-    ("task_output_source_gaps", "agent_id"),
     ("input_query_birth_members", "agent_id"),
     ("input_query_birth_cursors", "agent_id"),
     ("input_evidence_execution_current_sources", "agent_id"),
@@ -2086,19 +2084,11 @@ mod tests {
                 tx.execute(&insert, params!["b", family, 9])?;
             }
             tx.execute_batch(
-                "INSERT INTO task_output_message_prune_tombstones
-                    (agent_id,identity_incarnation,record_id,prune_revision,task_id)
-                 VALUES('a',1,'shared-id',7,'private-task'),
-                       ('b',1,'shared-id',9,'unrelated-task');
-                 INSERT INTO task_prune_tombstones
+                "INSERT INTO task_prune_tombstones
                     (agent_id,identity_incarnation,family,record_id,prune_revision,
                      reply_message_id,parent_turn_id)
                  VALUES('a',1,'task','relation-a',7,'private-reply','private-parent'),
-                       ('b',1,'task','relation-b',9,'unrelated-reply','unrelated-parent');
-                 INSERT INTO task_output_source_gaps
-                    (agent_id,identity_incarnation,family,reason)
-                 VALUES('a',1,'message','sealed_unobserved'),
-                       ('b',1,'message','sealed_unobserved');",
+                       ('b',1,'task','relation-b',9,'unrelated-reply','unrelated-parent');",
             )?;
             Ok(())
         })?;
@@ -2134,30 +2124,6 @@ mod tests {
                 }])
             );
         }
-        assert_eq!(
-            archive["tables"]["task_output_message_prune_tombstones"],
-            serde_json::json!([{
-                "agent_id": "a",
-                "identity_incarnation": 1,
-                "record_id": "shared-id",
-                "prune_revision": 7,
-                "message_id": null,
-                "message_seq": null,
-                "created_at": null,
-                "task_id": "private-task",
-                "is_result": null,
-                "message_status": null,
-            }])
-        );
-        assert_eq!(
-            archive["tables"]["task_output_source_gaps"],
-            serde_json::json!([{
-                "agent_id": "a",
-                "identity_incarnation": 1,
-                "family": "message",
-                "reason": "sealed_unobserved",
-            }])
-        );
         assert_eq!(before, private_rows(&db, "a")?);
 
         purge_private_history(&db, "a", 1, Utc::now())?;
@@ -2174,18 +2140,6 @@ mod tests {
                 )?;
                 assert_eq!(remaining, ("b".to_owned(), 9));
             }
-            let remaining: String = tx.query_row(
-                "SELECT task_id FROM task_output_message_prune_tombstones
-                 WHERE record_id='shared-id'",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(remaining, "unrelated-task");
-            let remaining: String =
-                tx.query_row("SELECT agent_id FROM task_output_source_gaps", [], |row| {
-                    row.get(0)
-                })?;
-            assert_eq!(remaining, "b");
             let remaining: (String, String) = tx.query_row(
                 "SELECT reply_message_id,parent_turn_id FROM task_prune_tombstones
                  WHERE family='task' AND record_id='relation-b'",

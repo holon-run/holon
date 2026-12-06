@@ -548,9 +548,7 @@ fn blocked_unversioned_output_address_tx(
         "SELECT EXISTS(SELECT 1 FROM input_evidence_current
             WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4)
          OR EXISTS(SELECT 1 FROM input_evidence_seed_membership
-            WHERE seed_id=?5 AND family=?3 AND record_id=?4)
-         OR (?3='message' AND EXISTS(SELECT 1 FROM task_output_message_prune_tombstones
-            WHERE agent_id=?1 AND identity_incarnation=?2 AND record_id=?4))",
+            WHERE seed_id=?5 AND family=?3 AND record_id=?4)",
         params![
             scope.agent_id,
             scope.identity_incarnation,

@@ -1133,9 +1133,6 @@ fn register_committed_input_evidence_inner_tx(
     let mut turn_transcript_keys = BTreeMap::new();
     let mut message_turn_keys = BTreeMap::new();
     for record in final_records.values() {
-        if !replay_append {
-            super::task_snapshot::register_message_source_tx(tx, record)?;
-        }
         if let PreparedInputEvidence::Message(message) = &record.record {
             message_turn_keys.insert(
                 message.id.clone(),

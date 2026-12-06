@@ -3,7 +3,6 @@
 use super::*;
 pub(in crate::runtime_db) struct TaskRecoveryQualification {
     running_frontier: Vec<running_sources::RunningFrontierRow>,
-    source_complete: bool,
     _guards: Vec<Arc<BudgetViewGuard>>,
 }
 
@@ -25,7 +24,6 @@ pub(in crate::runtime_db) fn prepare_recovery_task_qualification_tx(
     let running_frontier = running_sources::prepare_frontier_tx(tx, scope, &mut material)?;
     Ok(TaskRecoveryQualification {
         running_frontier,
-        source_complete: query_sources::source_inventory_complete_tx(tx, scope)?,
         _guards: material.into_guards(),
     })
 }
@@ -55,24 +53,13 @@ pub(in crate::runtime_db) fn commit_recovery_task_candidate_tx(
         .filter(|record| record.locator.key.family == TaskFamily::Task)
         .map(|record| &record.locator)
         .collect::<Vec<_>>();
+    let output = query_sources::observe_output_heads_tx(tx, scope, &tasks, |bytes, count| {
+        material.charge_ids(bytes, count)
+    })?;
     ensure!(
-        query_sources::source_inventory_complete_tx(tx, scope)? == qualification.source_complete,
-        TaskPreparationCandidateStale("recovery output inventory")
+        output == coverage.output,
+        TaskPreparationCandidateStale("recovery output heads")
     );
-    if qualification.source_complete {
-        let output = query_sources::observe_output_heads_tx(tx, scope, &tasks, |bytes, count| {
-            material.charge_ids(bytes, count)
-        })?;
-        ensure!(
-            output == coverage.output,
-            TaskPreparationCandidateStale("recovery output heads")
-        );
-    } else {
-        ensure!(
-            coverage.output == TaskOutputCoverage::default(),
-            TaskPreparationCandidateStale("recovery unavailable historical output")
-        );
-    }
     let status = status_observation::observe_tx(tx, scope, selected, |bytes, count| {
         material.charge_ids(bytes, count)
     })?;

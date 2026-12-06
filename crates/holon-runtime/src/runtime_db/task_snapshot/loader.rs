@@ -318,9 +318,6 @@ fn load_selected_with_scope_material(
     );
     observe_material(0, 0, Some(request))?;
     let seed = binding(tx, scope)?;
-    if mode == TaskLoadMode::Publish {
-        query_sources::initialize_fresh_source_inventory_tx(tx, scope)?;
-    }
     let mut previous = material.read_current_metadata(tx)?;
     let revision = previous.as_ref().map_or(1, |c| c.revision);
     // Named reads never publish coverage; only load their requested namespaces.
@@ -646,27 +643,22 @@ fn load_selected_with_scope_material(
     coverage.stop = stop_coverage;
     // The ordinary current policy owns bounded heads/window metadata for
     // every selected Task. Body acquisition remains a separate Input request.
-    if mode == TaskLoadMode::Publish {
-        query_sources::initialize_source_inventory_tx(tx, scope, seed.as_deref(), &[])?;
-    }
-    if query_sources::source_inventory_complete_tx(tx, scope)? {
-        material.charge_ids(
-            records
-                .len()
-                .checked_mul(std::mem::size_of::<&TaskFactLocator>())
-                .context("Task output selector slots overflow")?,
-            records.len(),
-        )?;
-        let task_locators = records
-            .iter()
-            .filter(|record| record.locator.key.family == TaskFamily::Task)
-            .map(|record| &record.locator)
-            .collect::<Vec<_>>();
-        coverage.output =
-            query_sources::observe_output_heads_tx(tx, scope, &task_locators, |bytes, count| {
-                material.charge_ids(bytes, count)
-            })?;
-    }
+    material.charge_ids(
+        records
+            .len()
+            .checked_mul(std::mem::size_of::<&TaskFactLocator>())
+            .context("Task output selector slots overflow")?,
+        records.len(),
+    )?;
+    let task_locators = records
+        .iter()
+        .filter(|record| record.locator.key.family == TaskFamily::Task)
+        .map(|record| &record.locator)
+        .collect::<Vec<_>>();
+    coverage.output =
+        query_sources::observe_output_heads_tx(tx, scope, &task_locators, |bytes, count| {
+            material.charge_ids(bytes, count)
+        })?;
     coverage.running =
         running_sources::observe_tx(tx, scope, seed.as_deref(), &[], |bytes, count| {
             material.charge_ids(bytes, count)

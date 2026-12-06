@@ -958,7 +958,7 @@ fn accepted_output_rejects_canonical_message_and_brief_tombstones() -> Result<()
 }
 
 #[test]
-fn fixed_source_actual_prune_keeps_accepted_head_unavailable_after_raw_restore() -> Result<()> {
+fn fixed_source_actual_prune_removes_output_head_and_excludes_raw_restore() -> Result<()> {
     let (_home, db) = legacy(true, |tx| historical_source(tx, None))?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
@@ -966,6 +966,7 @@ fn fixed_source_actual_prune_keeps_accepted_head_unavailable_after_raw_restore()
         let current=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),&request(&ledger)?.load,&ledger)?.require_current()?;
         let capture=current.resident.capture_query(&request(&ledger)?.query)?;
         let fact=capture.lookup(&TaskKey::new(TaskFamily::Task,TASK))?.unwrap();
+        assert!(current.resident.coverage().output.heads[TASK].source.is_some());
         tx.execute_batch("CREATE TEMP TABLE original_readonly_source AS SELECT * FROM messages WHERE evidence_id='focused-output-source'")?;
         let delta=prune_input_evidence_for_test_tx(tx,&scope(),&[InputEvidenceKey::new(InputEvidenceFamily::Message,SOURCE)])?;
         assert!(delta.output_recall_invalidation.is_some());
@@ -973,14 +974,12 @@ fn fixed_source_actual_prune_keeps_accepted_head_unavailable_after_raw_restore()
         let (task_delta,_material)=register_task_source_metadata_tx(tx,&scope(),&delta,&request(&ledger)?.load,&ledger,None)?.context("actual focused prune did not refresh the same Task domain")?;
         assert_eq!(task_delta.base_revision,current.resident.coverage().revision);
         assert_eq!(task_delta.revision,task_delta.base_revision+1);
-        assert_eq!(task_delta.coverage.output.heads[TASK].source.as_ref().unwrap().availability,TaskOutputSourceAvailability::Pruned);
+        assert!(task_delta.coverage.output.heads[TASK].source.is_none());
         let installed=current.resident.with_committed(&task_delta)?;
         assert_eq!(installed.coverage().revision,task_delta.revision);
-        let head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator],|_,_|Ok(()))?;
-        assert_eq!(head.heads[TASK].source.as_ref().unwrap().availability,TaskOutputSourceAvailability::Pruned);
         tx.execute("INSERT INTO messages SELECT * FROM original_readonly_source",[])?;
         let head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator],|_,_|Ok(()))?;
-        assert_eq!(head.heads[TASK].source.as_ref().unwrap().availability,TaskOutputSourceAvailability::Pruned,"unacknowledged identical raw restore cannot reenter the old accepted Source");
+        assert!(head.heads[TASK].source.is_none(),"a raw restore must not put a pruned Message back in output ordering");
         assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",[],|row|row.get::<_,u64>(0))?,0);
         Ok(())
     })?;

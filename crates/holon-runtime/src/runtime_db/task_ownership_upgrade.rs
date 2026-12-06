@@ -61,14 +61,8 @@ impl Family {
 struct Counts {
     tombstones: usize,
     incomplete_task_relation_prunes: usize,
-    permanent_message_prunes: usize,
-    fixed_message_prunes: usize,
-    incomplete_message_prunes: usize,
-    unbound_fixed_message_prunes: usize,
     transcript_prune_relations: usize,
     incomplete_transcript_prune_relations: usize,
-    source_gap_tombstones: usize,
-    skipped_source_gap_scopes: usize,
     current: usize,
     fixed: usize,
     blocked: usize,
@@ -105,7 +99,6 @@ fn historical<T>(result: Result<T>, skipped: &mut usize) -> Result<Option<T>> {
 pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
     let mut counts = Counts::default();
     backfill_tombstones(tx, &mut counts)?;
-    backfill_message_prunes(tx, &mut counts)?;
     let has_scoped_transcript_relations: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master
           WHERE type='table' AND name='task_output_current_input_relations')",
@@ -145,26 +138,11 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
             "skipped missing or invalid historical Task ownership or birth records"
         );
     }
-    if counts.incomplete_message_prunes + counts.unbound_fixed_message_prunes > 0 {
-        tracing::warn!(
-            schema_version = 131,
-            incomplete_message_prunes = counts.incomplete_message_prunes,
-            unbound_fixed_message_prunes = counts.unbound_fixed_message_prunes,
-            "missing historical Task Output message prune evidence"
-        );
-    }
     if counts.incomplete_transcript_prune_relations > 0 {
         tracing::warn!(
             schema_version = 131,
             incomplete_transcript_prune_relations = counts.incomplete_transcript_prune_relations,
             "historical Transcript prunes without a verified parent Turn"
-        );
-    }
-    if counts.skipped_source_gap_scopes > 0 {
-        tracing::warn!(
-            schema_version = 131,
-            skipped_source_gap_scopes = counts.skipped_source_gap_scopes,
-            "skipped unverifiable historical Task Output source-gap scopes"
         );
     }
     if counts.incomplete_task_relation_prunes > 0 {
@@ -232,83 +210,6 @@ fn backfill_fixed_transcript_prunes(
         ),
         params![scope.agent, scope.incarnation, inventory.id],
     )?)
-}
-
-fn backfill_message_prunes(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
-    // Keep an incomplete row if the address is known. In particular, a Task
-    // source without a header must not look like a known-older source.
-    counts.permanent_message_prunes = tx.execute(
-        "INSERT INTO task_output_message_prune_tombstones (
-            agent_id,identity_incarnation,record_id,prune_revision,
-            message_id,message_seq,created_at,task_id,is_result,message_status)
-         SELECT p.agent_id,p.identity_incarnation,p.record_id,p.prune_revision,
-                CASE WHEN typeof(h.message_id)='text' THEN h.message_id END,
-                CASE WHEN typeof(h.message_seq)='integer' THEN h.message_seq END,
-                CASE WHEN typeof(h.created_at)='text' AND h.created_at<>''
-                      AND typeof(h.message_id) IN ('null','text')
-                      AND typeof(h.message_seq) IN ('null','integer') THEN h.created_at END,
-                s.task_id,s.is_result,s.message_status
-         FROM input_evidence_prune_tombstones p
-         LEFT JOIN task_message_order_headers h ON h.agent_id=p.agent_id
-           AND h.identity_incarnation=p.identity_incarnation AND h.evidence_id=p.record_id
-         LEFT JOIN task_message_sources s ON s.agent_id=p.agent_id
-           AND s.identity_incarnation=p.identity_incarnation AND s.source_id=p.record_id
-         WHERE p.family='message'",
-        [],
-    )?;
-
-    // Fixed Task locators used the same revision 1 as fixed InputEvidence.
-    // The address comes from the source inventory, not merely the agent on
-    // the manifest. The immutable member supplies the original, not latest,
-    // order and task role. A matching original locator can still identify a
-    // Task when its fixed member is missing, but cannot supply the ordering.
-    const FIXED_SOURCE: &str = "
-         FROM task_output_fixed_input_prunes p
-         LEFT JOIN task_query_fixed_manifests m
-           ON m.inventory_id=p.inventory_id AND m.sealed=1
-         LEFT JOIN task_message_source_inventory i ON i.query_inventory_id=m.inventory_id
-           AND i.agent_id=m.agent_id AND i.origin='fixed'
-           AND typeof(i.identity_incarnation)='integer' AND i.identity_incarnation>0";
-    counts.fixed_message_prunes = tx.execute(
-        &format!(
-            "INSERT INTO task_output_message_prune_tombstones (
-                agent_id,identity_incarnation,record_id,prune_revision,
-                message_id,message_seq,created_at,task_id,is_result,message_status)
-             SELECT i.agent_id,i.identity_incarnation,p.record_id,1,
-                    CASE WHEN typeof(f.message_id)='text' THEN f.message_id END,
-                    CASE WHEN typeof(f.message_seq)='integer' THEN f.message_seq END,
-                    CASE WHEN typeof(f.created_at)='text' AND f.created_at<>''
-                          AND typeof(f.message_id) IN ('null','text')
-                          AND typeof(f.message_seq) IN ('null','integer') THEN f.created_at END,
-                    CASE WHEN f.evidence_id IS NOT NULL THEN f.source_task_id ELSE s.task_id END,
-                    CASE WHEN f.evidence_id IS NOT NULL THEN f.is_result ELSE s.is_result END,
-                    CASE WHEN f.evidence_id IS NOT NULL THEN f.message_status ELSE s.message_status END
-             {FIXED_SOURCE}
-             LEFT JOIN task_query_fixed_messages f ON f.inventory_id=p.inventory_id
-               AND f.evidence_id=p.record_id AND f.content_digest=p.content_digest
-             LEFT JOIN task_message_sources s ON f.evidence_id IS NULL AND s.agent_id=i.agent_id
-               AND s.identity_incarnation=i.identity_incarnation AND s.source_id=p.record_id
-               AND CASE WHEN json_valid(s.source_locator_json) THEN
-                   json_extract(s.source_locator_json,'$.revision')=1
-                   AND json_extract(s.source_locator_json,'$.content_digest')=p.content_digest
-                   END
-             WHERE p.family='message' AND i.agent_id IS NOT NULL
-             ON CONFLICT(agent_id,identity_incarnation,record_id) DO NOTHING"
-        ),
-        [],
-    )?;
-    // The permanent row was inserted first and wins even if incomplete.
-    counts.incomplete_message_prunes = tx.query_row(
-        "SELECT COUNT(*) FROM task_output_message_prune_tombstones WHERE created_at IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    counts.unbound_fixed_message_prunes = tx.query_row(
-        &format!("SELECT COUNT(*) {FIXED_SOURCE} WHERE p.family='message' AND i.agent_id IS NULL"),
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(())
 }
 
 fn backfill_birth_cursors(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
@@ -525,32 +426,18 @@ fn backfill_bound_scopes(
         )
         .optional()?;
     let mut query = tx.prepare(
-        "WITH scopes AS (
-           SELECT agent_id,identity_incarnation FROM agent_episode_continuity WHERE policy_version=1
-           UNION
-           SELECT agent_id,identity_incarnation FROM task_message_source_inventory WHERE origin='fixed'
-         )
-         SELECT s.agent_id,s.identity_incarnation,b.mode,b.seed_id,i.payload_json,
-                m.agent_id IS NOT NULL,m.seed_id,m.query_inventory_id
-         FROM scopes s
-         JOIN agent_identities i ON i.agent_id=s.agent_id AND i.status IN ('active','deleting')
-         LEFT JOIN agent_episode_continuity b ON b.agent_id=s.agent_id
-           AND b.identity_incarnation=s.identity_incarnation AND b.policy_version=1
-         LEFT JOIN task_message_source_inventory m ON m.agent_id=s.agent_id
-           AND m.identity_incarnation=s.identity_incarnation AND m.origin='fixed'
-         ORDER BY s.agent_id,s.identity_incarnation",
+        "SELECT b.agent_id,b.identity_incarnation,b.mode,b.seed_id,i.payload_json
+         FROM agent_episode_continuity b
+         JOIN agent_identities i ON i.agent_id=b.agent_id AND i.status IN ('active','deleting')
+         WHERE b.policy_version=1
+         ORDER BY b.agent_id,b.identity_incarnation",
     )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
-        let has_fixed_source: bool = row.get(5)?;
         let scope = match historical(bound_scope(row), &mut counts.skipped_seeds)? {
             Some(Some(scope)) => scope,
             // Stale generations are neither evidence nor damaged current scopes.
-            Some(None) => continue,
-            None => {
-                counts.skipped_source_gap_scopes += usize::from(has_fixed_source);
-                continue;
-            }
+            Some(None) | None => continue,
         };
         // A positive domain record is durable scope evidence in its own
         // right. Damage to a seed must not suppress a later committed write.
@@ -568,17 +455,6 @@ fn backfill_bound_scopes(
                         has_scoped_transcript_relations,
                     )?;
                 }
-                if has_fixed_source {
-                    let proof = source_gap(row, seed, inventory.as_ref());
-                    if historical(proof, &mut counts.skipped_source_gap_scopes)? == Some(true) {
-                        counts.source_gap_tombstones += tx.execute(
-                            "INSERT INTO task_output_source_gaps
-                               (agent_id,identity_incarnation,family,reason)
-                             VALUES (?1,?2,'message','sealed_unobserved')",
-                            params![scope.agent, scope.incarnation],
-                        )?;
-                    }
-                }
                 for ((family, id), pair) in fixed {
                     if blocked(tx, &scope, family, &id, true)? {
                         counts.blocked += 1;
@@ -593,32 +469,10 @@ fn backfill_bound_scopes(
                         counts.fixed += bind(tx, &scope, family, &id, revision)?;
                     }
                 }
-            } else {
-                counts.skipped_source_gap_scopes += usize::from(has_fixed_source);
             }
-        } else {
-            // A fixed source marker cannot be vouched for by a fresh binding.
-            counts.skipped_source_gap_scopes += usize::from(has_fixed_source);
         }
     }
     Ok(())
-}
-
-fn source_gap(row: &Row<'_>, seed: &str, inventory: Option<&Inventory>) -> Result<bool> {
-    let inventory = inventory.context("fixed Message source has no checkpoint inventory")?;
-    ensure!(
-        row.get::<_, Option<String>>(6)?.as_deref() == Some(seed)
-            && row.get::<_, Option<String>>(7)?.as_deref() == Some(inventory.id.as_str()),
-        "fixed Message source does not match the bound seed and inventory"
-    );
-    if inventory.message_table_observed {
-        return Ok(false);
-    }
-    ensure!(
-        inventory.message_count == 0,
-        "unobserved historical Message inventory contains members"
-    );
-    Ok(true)
 }
 
 type Pair = (String, String);

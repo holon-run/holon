@@ -109,7 +109,7 @@ pub(crate) fn task_preparation_initialization_required_tx(
         params![scope.agent_id, scope.identity_incarnation],
         |row| row.get(0),
     )?;
-    Ok(!initialized || !query_sources::source_inventory_initialized_tx(tx, scope)?)
+    Ok(!initialized)
 }
 
 /// Bootstrap initializes the domain before Ready publication. No inventory is

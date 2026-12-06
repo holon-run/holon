@@ -60,13 +60,13 @@ pub(in crate::runtime_db) fn message_is_unrelated_tx(
             SELECT 1 FROM messages m
             WHERE m.agent_id=?1 AND m.identity_incarnation=?2 AND m.evidence_id=?3
               AND m.input_evidence_revision>0 AND m.message_id IS ?3 AND m.message_seq IS ?4
-              AND m.created_at=?5 AND ({}) IS NOT TRUE
+              AND m.created_at=?5 AND ({}) IS NULL
               AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
                 WHERE p.agent_id=?1 AND p.identity_incarnation=?2
                   AND p.family='message' AND p.record_id=?3))
           AND NOT EXISTS(SELECT 1 FROM task_result_settlements
             WHERE agent_id=?1 AND identity_incarnation=?2 AND message_id=?3)",
-            query_sources::MESSAGE_HAS_TASK_SOURCE
+            query_sources::TASK_SOURCE_ID
         ),
         params![
             scope.agent_id,

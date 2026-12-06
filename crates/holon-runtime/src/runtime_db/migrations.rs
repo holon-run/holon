@@ -24,10 +24,8 @@ pub(crate) fn rewind_canonical_task_schema_for_test(connection: &Connection) -> 
     )?;
     if installed {
         connection.execute_batch(
-            "DROP TRIGGER IF EXISTS capture_task_output_message_prune;
-             DROP TABLE IF EXISTS task_output_message_prune_tombstones;
-             DROP TABLE IF EXISTS task_output_source_gaps;
-             DROP TABLE task_prune_tombstones;
+            "DROP TABLE task_prune_tombstones;
+             DROP INDEX idx_messages_task_output_source;
              DROP INDEX idx_input_evidence_prune_transcript_turn;
              ALTER TABLE input_evidence_prune_tombstones DROP COLUMN related_turn_id;
              DROP INDEX idx_tasks_task_birth;

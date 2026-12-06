@@ -414,32 +414,15 @@ fn delete_turn_removes_exclusive_content_and_is_idempotent() -> Result<()> {
 }
 
 #[test]
-fn delete_turn_keeps_permanent_message_prune_without_task_output_metadata() -> Result<()> {
+fn delete_turn_keeps_canonical_message_prune_revision() -> Result<()> {
     let (_dir, db) = database()?;
     seed_agent_state(&db)?;
     seed_turn(&db, "turn-erased", 1)?;
-    seed_turn(&db, "turn-kept", 2)?;
     db.transaction(|tx| {
         tx.execute(
-            "UPDATE messages SET identity_incarnation=1, input_evidence_revision=3,
-                    message_seq=13, payload_json=?1
+            "UPDATE messages SET identity_incarnation=1, input_evidence_revision=3
              WHERE evidence_id='m-turn-erased'",
-            [r#"{"origin":{"kind":"task"},"metadata":{"task_id":"task-private"}}"#],
-        )?;
-        tx.execute(
-            "INSERT INTO messages
-                (evidence_id, agent_id, turn_id, message_id, created_at, kind, payload_json)
-             VALUES ('m-fixed-only','agent-a','turn-erased','m-fixed-only',?1,'task_status','{}')",
-            [TIME],
-        )?;
-        tx.execute(
-            "INSERT INTO task_output_message_prune_tombstones
-                (agent_id,identity_incarnation,record_id,prune_revision,created_at,task_id)
-             VALUES ('agent-a',1,'m-turn-erased',1,?1,'task-fixed'),
-                    ('agent-a',1,'m-fixed-only',1,?1,'task-legacy'),
-                    ('agent-a',1,'m-turn-kept',1,?1,'task-kept'),
-                    ('agent-b',1,'m-turn-erased',1,?1,'task-foreign')",
-            [TIME],
+            [],
         )?;
         Ok(())
     })?;
@@ -457,11 +440,6 @@ fn delete_turn_keeps_permanent_message_prune_without_task_output_metadata() -> R
             )?,
             4
         );
-        let remaining = connection
-            .prepare("SELECT task_id FROM task_output_message_prune_tombstones ORDER BY agent_id")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(remaining, ["task-kept", "task-foreign"]);
         Ok(())
     })
 }

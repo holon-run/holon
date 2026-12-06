@@ -120,54 +120,16 @@ fn fresh_and_legacy_bootstrap_initialize_before_receipt_reader_admission() -> Re
 }
 
 fn legacy_reader_fixture(
-    missing_messages: bool,
     terminal_count: usize,
 ) -> Result<(tempfile::TempDir, RuntimeDb, InputEvidenceBudgetLedger)> {
-    let (home, db) = fixtures::legacy_fixture(
-        true,
-        |tx| {
-            for index in 0..terminal_count {
-                let mut task = fixtures::task(&format!("legacy-{index:03}"), TaskStatus::Completed);
-                task.updated_at -= chrono::Duration::seconds(index as i64);
-                repositories::upsert_task_tx(tx, &task)?;
-            }
-            Ok(())
-        },
-        |conn| {
-            if missing_messages {
-                conn.execute_batch("ALTER TABLE messages RENAME TO fixture_messages")?;
-                for migration in MIGRATIONS.iter().filter(|m| (90..=94).contains(&m.version)) {
-                    apply_migration(conn, migration)?;
-                }
-                // Restore the schema after the frozen inventory records the
-                // gap but before later ownership migrations require the table.
-                conn.execute_batch("ALTER TABLE fixture_messages RENAME TO messages")?;
-                for migration in MIGRATIONS.iter().filter(|m| (95..131).contains(&m.version)) {
-                    apply_migration(conn, migration)?;
-                }
-                // Recreate the marker written by pre-v131 Task initialization.
-                // There are no historical Message members to copy.
-                assert_eq!(
-                    conn.execute(
-                        "INSERT INTO task_message_source_inventory
-                            (agent_id,identity_incarnation,origin,seed_id,query_inventory_id)
-                         SELECT b.agent_id,b.identity_incarnation,'fixed',b.seed_id,m.inventory_id
-                         FROM agent_episode_continuity b
-                         JOIN episode_continuity_seeds s ON s.seed_id=b.seed_id
-                         JOIN task_query_fixed_manifests m ON m.agent_id=b.agent_id
-                           AND m.inventory_id=json_extract(s.roots_json,
-                             '$.task_domain_checkpoint.query_inventory.id')
-                         WHERE b.agent_id='task-agent' AND b.identity_incarnation=1
-                           AND m.sealed=1 AND m.message_observed=0 AND m.message_count=0",
-                        [],
-                    )?,
-                    1,
-                    "the pre-v131 fixture must have a bound sealed gap"
-                );
-            }
-            Ok(())
-        },
-    )?;
+    let (home, db) = fixtures::legacy(true, |tx| {
+        for index in 0..terminal_count {
+            let mut task = fixtures::task(&format!("legacy-{index:03}"), TaskStatus::Completed);
+            task.updated_at -= chrono::Duration::seconds(index as i64);
+            repositories::upsert_task_tx(tx, &task)?;
+        }
+        Ok(())
+    })?;
     let budget = InputEvidenceBudgetLedger::new(Default::default())?;
     let request = fixtures::request();
     db.transaction(|tx| {
@@ -232,7 +194,7 @@ fn commit_without_history(
 
 #[test]
 fn receipt_reader_candidate_legacy_inventory_only_member_uses_exact_metadata() -> Result<()> {
-    let (_home, db, budget) = legacy_reader_fixture(false, 130)?;
+    let (_home, db, budget) = legacy_reader_fixture(130)?;
     let key = TaskKey::new(TaskFamily::Task, "legacy-129");
     db.transaction(|tx| {
         assert!(alias(tx, &fixtures::scope(), &key)?.is_none());
@@ -272,7 +234,7 @@ fn receipt_reader_candidate_legacy_inventory_only_member_uses_exact_metadata() -
 
 #[test]
 fn receipt_reader_candidate_commits_without_retired_fixed_capture_marker() -> Result<()> {
-    let (_home, db, budget) = legacy_reader_fixture(false, 1)?;
+    let (_home, db, budget) = legacy_reader_fixture(1)?;
     let key = TaskKey::new(TaskFamily::Task, "legacy-000");
     let mut request = fixtures::request();
     request.capture.required_keys.insert(key.clone());
@@ -385,57 +347,6 @@ fn v131_reads_legacy_fixed_unavailable_coverage_without_retired_tables() -> Resu
         ));
         Ok(())
     })
-}
-
-#[test]
-fn receipt_reader_candidate_sealed_unavailable_output_inventory_is_not_cold() -> Result<()> {
-    let (_home, db, budget) = legacy_reader_fixture(true, 1)?;
-    let request = fixtures::request();
-    db.transaction(|tx| {
-        assert!(!query_sources::source_inventory_complete_tx(
-            tx,
-            &fixtures::scope()
-        )?);
-        assert!(query_sources::source_inventory_initialized_tx(
-            tx,
-            &fixtures::scope()
-        )?);
-        // A verified gap denies Output, not initialization of the Task scope.
-        assert!(!task_preparation_initialization_required_tx(
-            tx,
-            &fixtures::scope()
-        )?);
-        Ok(())
-    })?;
-    let candidate = db.read_for_preparation(|tx| {
-        prepare_task_recovery_candidate_tx(
-            tx,
-            &fixtures::scope(),
-            &AgentState::new("task-agent"),
-            &request.capture,
-            &[],
-            request.record_limit,
-            request.byte_limit,
-            &budget,
-            None,
-        )
-    })?;
-    let prepared = commit_without_history(&db, &request.capture, candidate, &budget)?;
-    let captured = prepared.resident.capture(&request.capture)?;
-    let error = captured
-        .output_source("legacy-000")
-        .expect_err("unavailable historical Output must not become an observed empty result");
-    assert!(
-        matches!(
-            error.downcast_ref::<crate::runtime::resident_task::TaskReadError>(),
-            Some(crate::runtime::resident_task::TaskReadError::IncompleteOutput)
-        ),
-        "{error:#}"
-    );
-    drop(captured);
-    drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
-    Ok(())
 }
 
 #[test]
