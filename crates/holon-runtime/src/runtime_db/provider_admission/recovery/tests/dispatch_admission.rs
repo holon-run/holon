@@ -56,11 +56,15 @@ fn snapshot(db: &RuntimeDb, scopes: &[ProviderAdmissionScope]) -> Result<Vec<Sco
         scopes
             .iter()
             .map(|scope| {
+                let table = match scope.kind() {
+                    ScopeKind::Transport => "provider_transport_incidents",
+                    ScopeKind::Quota => "provider_quota_incidents",
+                    kind => anyhow::bail!("unexpected admission scope in fixture: {kind:?}"),
+                };
                 Ok(connection.query_row(
                     &format!(
                         "SELECT revision, consecutive_failures, probe_token, probe_lease_until
-                         FROM {} WHERE identity_key = ?1",
-                        scope.table()
+                         FROM {table} WHERE identity_key = ?1",
                     ),
                     [scope.key()],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -122,6 +126,7 @@ fn admission_after_probe_expiry_charges_a_fresh_probe_atomically() -> Result<()>
     let scopes = [transport("expired-probe")];
     let due = incident(&db, &scopes[0])?;
     let old = reserve_at(&db, &scopes, due)?;
+    let before = snapshot(&db, &scopes)?;
     let later = due + Duration::minutes(2);
     let ProviderRecoveryDispatchAdmission::Charged { lease, dispatch } =
         admit(&db, &episode, &scopes, "fresh-request", &attempt, later)?
@@ -129,7 +134,7 @@ fn admission_after_probe_expiry_charges_a_fresh_probe_atomically() -> Result<()>
         anyhow::bail!("an expired probe should be re-admitted atomically");
     };
     assert!(lease.is_probe());
-    assert_ne!(lease.scopes[0].probe_token, old.scopes[0].probe_token);
+    assert_ne!(snapshot(&db, &scopes)?[0].2, before[0].2);
     assert!(db.validate_provider_admission(&lease, later)?);
     db.release_provider_admission(&old)?;
     assert_eq!(db.record_provider_admission_success(&old, later)?, 0);
