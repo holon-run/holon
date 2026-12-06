@@ -11,6 +11,9 @@
 //!   committing pages and checkpoints atomically into `inbox.db`.
 
 pub mod credentials;
+mod images;
+mod prompt;
+pub mod schema;
 pub mod subscriptions;
 pub mod tools;
 
@@ -299,6 +302,25 @@ pub(crate) fn load_effective_mcp_config(host: &RuntimeHost) -> Result<McpConfigF
 }
 
 impl RuntimeHost {
+    pub(crate) fn mcp_prompt_usage(
+        &self,
+        agent_id: &str,
+        agent_home: &std::path::Path,
+        available_tools: &[crate::tool::ToolSpec],
+    ) -> Option<String> {
+        let config = load_effective_mcp_config(self).unwrap_or_default();
+        let has_shell = available_tools
+            .iter()
+            .any(|tool| tool.name == "ExecCommand");
+        prompt::render(
+            &self.config().home_dir,
+            agent_home,
+            agent_id,
+            &config,
+            has_shell,
+        )
+    }
+
     pub fn mcp_list_installations(
         &self,
         agent_id: &str,
@@ -321,7 +343,12 @@ impl RuntimeHost {
         tool_name: &str,
         arguments: Option<Value>,
     ) -> Result<McpToolCallOutcome, McpHostError> {
-        tools::call_tool(self, agent_id, installation_id, tool_name, arguments).await
+        crate::ids::validate_agent_id_format(agent_id)
+            .map_err(|error| McpHostError::InvalidArguments(error.to_string()))?;
+        let mut outcome =
+            tools::call_tool(self, agent_id, installation_id, tool_name, arguments).await?;
+        images::save_image_content(&self.agent_data_dir(agent_id), &mut outcome.content)?;
+        Ok(outcome)
     }
 
     pub async fn mcp_add_subscription(

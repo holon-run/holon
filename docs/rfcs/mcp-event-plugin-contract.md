@@ -226,7 +226,8 @@ merges or closes) must not leak zombie pollers:
 Both inbound subscription management and on-demand plugin tool invocation run
 through `holon` CLI -> `RuntimeHost` without requiring an external `uxc` binary
 and without adding standing model tools (`prompt_topology_inventory.json`
-remains unchanged until explicit agent-facing docs rollout):
+only shifts its embedded doc char counts; the model tool inventory stays
+unchanged):
 
 - **Inbound event subscriptions (`holon inbox sub`)**:
   - `holon inbox sub add <event_name> [--installation <id>] [--arg key=value]... [--args-json <json>] [--policy coalesced|quiet] [--quiet-window-ms <ms>] [--max-hold-ms <ms>] [--retire-on-terminal <true|false>] [--ttl <dur>] [--agent <id>]`
@@ -241,7 +242,7 @@ remains unchanged until explicit agent-facing docs rollout):
 - **On-demand context & outbound reply tools (`holon mcp`)**:
   - `holon mcp tools <installation_id> [--agent <id>]` — lists granted tools and
     input schemas on the plugin installation.
-  - `holon mcp call <installation_id> <tool_name> [--arg key=value]... [--args-json <json>] [--agent <id>]` —
+  - `holon mcp call <installation_id> <tool_name> [--arg key=value]... [--args-json <json>] [--args-stdin] [--agent <id>]` —
     executes `McpClient::call_tool` inside `RuntimeHost` using the installation's
     bound `$HOLON_HOME/credentials.json` profile after verifying the caller's
     grant.
@@ -249,6 +250,48 @@ remains unchanged until explicit agent-facing docs rollout):
 Under `HOLON_CALLER_*` / `x-holon-caller-agent-id`, an agent subprocess may
 manage subscriptions and invoke plugin tools **only** for `self` and only within
 operator-granted installations (fail closed).
+
+---
+
+## Local Schema Materialization & Granted Prompt Catalog (`#4914`)
+
+Public tool and event declarations are materialized once per installation under
+`$HOLON_HOME/mcp/<installation_id>/` (`manifest.json`, `index.md`,
+`tools/<safe_name>.json`, `events/<safe_name>.json`). Unsafe or colliding names
+map to `<slug>-<8hex>.json`; replacement is an atomic staged-directory swap
+under a cache write lock; no credential, URL, or environment material ever
+enters a snapshot. `manifest.json` records `events_state = complete |
+not_enumerated`:
+
+- `holon config mcp add` saves the installation, then attempts one sync;
+  failure is non-fatal and never rolls the config write back.
+  `holon config mcp sync [<installation_id>]` reconnects explicitly **outside
+  the runtime session pool** and enumerates `events/list` when the server
+  declares the capability; `holon config mcp remove` deletes the cache
+  directory.
+- Runtime self-heal maintains **tools only** and never opens extra connections
+  for events. Pooled sessions refresh through the pool (so `list_changed`
+  invalidation applies, compared by digest); non-pooled calls materialize only
+  when `manifest.json` is missing. Both preserve a previously materialized
+  events section and its state.
+
+Agents consume schemas through files, not through the prompt. The
+`mcp_usage_contract` section (`PromptStability::AgentScoped`) is injected only
+for agents holding at least one enabled grant when `ExecCommand` is available,
+is pruned to the agent's grants, inlines entries at `<= 10` visible tools, and
+folds larger sets into an index reference. With `tools = ["*"]` the global
+`index.md` is referenced only when every materialized event is also granted (no
+materialized events counts as satisfied); otherwise the host writes a pruned
+`$AGENT_HOME/.holon/mcp/<id>/index.md` whose schema links still point at the
+global JSON. Shrunk grants remove stale scoped indexes, and unenumerated events
+are listed by granted name with a `holon config mcp sync` hint instead of a
+fabricated schema path. Prompt rebuilds are byte-stable: no timestamps and no
+connectivity state.
+
+`holon mcp call --args-stdin` reads one JSON object from stdin (mutually
+exclusive with `--arg`/`--args-json`), and returned base64 `image` blocks are
+decoded into `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` and replaced with
+`{ type, mime_type, byte_len, saved_path }` references.
 
 ---
 
@@ -281,3 +324,5 @@ operator-granted installations (fail closed).
 | **Atomic `poll` page + checkpoint** | `poll_events_once` commits all page entries and `remote_checkpoint` in one `inbox.db` transaction; simulated storage failure or quota backpressure leaves `remote_checkpoint` unchanged for clean retry; `truncated = true` sets `gap_detected = 1`. |
 | **Wake-gate hints & terminal auto-retire** | `_meta` `record_only` / `windowed` / `immediate` drive `inbox_agent_state` watermarks without overriding `Quiet` policy or owner scope; `lifecycle.terminal == true` commits the final event, wakes/matches once, and stops further polling. |
 | **Clean child lifecycle & credential safety** | Removing a `Stdio` subscription or shutting down `RuntimeHost` closes and reaps child processes within `McpTimeouts::close`; `McpError` and binding `last_error` never leak credential secrets or raw auth headers. |
+| **Local schema materialization** | `config mcp add/sync` produce `manifest.json`, `index.md`, and per-entry JSON with sanitized names and zero secret material; `remove` deletes the cache; sync failures never roll back the config write. |
+| **Granted prompt catalog** | Ungranted agents get no `mcp_usage_contract`; granted agents see only granted entries, inline `<= 10` tools, folded indexes (pruned scoped index for partial event grants), byte-stable rebuilds, and sync hints instead of fabricated paths for unenumerated events. |

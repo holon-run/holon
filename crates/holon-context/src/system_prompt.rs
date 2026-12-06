@@ -132,6 +132,10 @@ fn skills_usage_contract_section(skills: &SkillsRuntimeView) -> Option<PromptSec
     ))
 }
 
+pub fn mcp_usage_contract_section(content: String) -> PromptSection {
+    section("mcp_usage_contract", PromptStability::AgentScoped, content)
+}
+
 fn agent_agents_md_section(source: Option<&AgentsMdSource>) -> Option<PromptSection> {
     source.map(|source| {
         section(

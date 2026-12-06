@@ -8609,7 +8609,7 @@ async fn handle_config_command(command: ConfigCommands) -> Result<()> {
         ConfigCommands::Unset { key } => config_unset_command(key).await,
         ConfigCommands::Providers { command } => handle_config_providers_command(command).await,
         ConfigCommands::Credentials { command } => config_credentials::handle(command).await,
-        ConfigCommands::Mcp { command } => config_mcp::handle(command),
+        ConfigCommands::Mcp { command } => config_mcp::handle(command).await,
         ConfigCommands::Models { command } => handle_config_models_command(command).await,
         ConfigCommands::ModelProviders { command } => {
             handle_config_model_providers_command(command).await

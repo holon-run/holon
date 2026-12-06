@@ -898,6 +898,10 @@ impl RuntimeHandle {
         let (prompt_tools, apply_patch_surface) =
             tools.ok_or_else(|| anyhow!("admission snapshot has no execution tool selection"))?;
         let agent_home = self.agent_home();
+        let mcp_usage =
+            self.inner.host_bridge.as_ref().and_then(|host| {
+                host.mcp_prompt_usage(&identity.agent_id, &agent_home, &prompt_tools)
+            });
         let mut prompt = build_effective_prompt_from_context_snapshot(
             &snapshot,
             &snapshot.execution().execution_root,
@@ -909,6 +913,7 @@ impl RuntimeHandle {
             ToolPromptContext {
                 apply_patch_surface: Some(apply_patch_surface),
             },
+            mcp_usage,
         )?
         .with_media_tool_defaults(&prompt_tools);
         prompt._resource_read_material = Some(material);

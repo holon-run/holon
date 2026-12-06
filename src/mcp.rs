@@ -3,6 +3,7 @@ use holon::{
     cli::McpCommands, client::LocalClient, config::AppConfig, types::ids::validate_agent_id_format,
 };
 use serde_json::{json, Map, Value};
+use std::io::{self, Read};
 use url::Url;
 
 pub(super) async fn handle(config: AppConfig, command: McpCommands) -> Result<()> {
@@ -43,17 +44,22 @@ pub(super) async fn handle(config: AppConfig, command: McpCommands) -> Result<()
             tool_name,
             args,
             args_json,
+            args_stdin,
             ..
         } => {
             validate_segment(&installation_id, "installation ID")?;
             if tool_name.trim().is_empty() {
                 bail!("tool_name must not be empty");
             }
-            let arguments = parse_key_value_and_json_args(&args, args_json.as_deref())?;
+            let arguments = if args_stdin {
+                read_stdin_arguments(io::stdin().lock())?
+            } else {
+                parse_key_value_and_json_args(&args, args_json.as_deref())?
+            };
             url.path_segments_mut()
                 .map_err(|_| anyhow!("failed to construct mcp tool call path"))?
                 .extend([&installation_id, "tools", "call"]);
-            let body = if arguments.is_empty() && args_json.is_none() {
+            let body = if arguments.is_empty() && args_json.is_none() && !args_stdin {
                 json!({ "tool_name": tool_name })
             } else {
                 json!({ "tool_name": tool_name, "arguments": Value::Object(arguments) })
@@ -62,6 +68,15 @@ pub(super) async fn handle(config: AppConfig, command: McpCommands) -> Result<()
         }
     };
     super::print_json(&response)
+}
+
+fn read_stdin_arguments(reader: impl Read) -> Result<Map<String, Value>> {
+    let value: Value = serde_json::from_reader(reader)
+        .map_err(|err| anyhow!("invalid --args-stdin payload: {err}"))?;
+    match value {
+        Value::Object(arguments) => Ok(arguments),
+        _ => bail!("--args-stdin must be a JSON object"),
+    }
 }
 
 pub(super) fn validate_segment(value: &str, label: &str) -> Result<()> {
@@ -107,4 +122,21 @@ pub(super) fn parse_key_value_and_json_args(
         map.insert(key.to_string(), value);
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdin_preserves_literal_multiline_and_nested_arguments() {
+        let input = br#"{"text":"quote: \"\n$VAR","nested":{"items":[1,true]}}"#;
+        let arguments = read_stdin_arguments(input.as_slice()).unwrap();
+        assert_eq!(arguments["text"], "quote: \"\n$VAR");
+        assert_eq!(arguments["nested"], json!({ "items": [1, true] }));
+        assert!(read_stdin_arguments(b"{}".as_slice()).unwrap().is_empty());
+        for invalid in [b"[]".as_slice(), b"null", b"", b"{}{}"] {
+            assert!(read_stdin_arguments(invalid).is_err());
+        }
+    }
 }

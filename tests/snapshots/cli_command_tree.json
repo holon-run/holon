@@ -961,6 +961,13 @@
         "required": false
       },
       {
+        "long": "description",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "env",
         "short": null,
         "default_value": null,
@@ -1136,6 +1143,19 @@
         "value_name": "INSTALLATION_ID",
         "index": null,
         "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.mcp.sync",
+    "positionals": [
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": false
       }
     ],
     "flags": [],
@@ -2975,6 +2995,16 @@
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       }
     ],
