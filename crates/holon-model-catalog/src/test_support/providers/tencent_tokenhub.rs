@@ -57,7 +57,6 @@ const TENCENT_TOKENHUB_CHAT_ONLY_MODEL_IDS: &[&str] = &[
 // several models and marks GLM-5.2 as compatibility mode.
 #[cfg(test)]
 const TENCENT_TOKENHUB_RESPONSES_MODEL_IDS: &[&str] = &[
-    "hy4-preview",
     "hy3",
     "hy4",
     "hy4-flash",
@@ -99,7 +98,6 @@ fn reviewed_chat_capabilities(id: &str) -> (bool, bool) {
         id,
         "hy4"
             | "hy4-flash"
-            | "hy4-preview"
             | "deepseek/deepseek-flash"
             | "deepseek-v4-flash-202605"
             | "deepseek/deepseek-v4-flash-0731"
@@ -145,7 +143,7 @@ fn reviewed_chat_policy(id: &str) -> BuiltInModelRoutePolicy {
         _ => (None, None),
     };
     let effort: &[&str] = match id {
-        "hy4" | "hy4-flash" | "hy4-preview" => &["high", "no_think"],
+        "hy4" | "hy4-flash" => &["high", "no_think"],
         "hy3" => &["low", "high", "no_think"],
         "deepseek-v4-pro" => &["low", "high", "max", "none"],
         "deepseek-v4.1-flash"
@@ -422,7 +420,7 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
 #[test]
 fn tokenhub_responses_routes_follow_the_independent_protocol_matrix() {
     let catalog = BuiltInModelCatalog::from_legacy_definitions();
-    assert_eq!(TENCENT_TOKENHUB_RESPONSES_MODEL_IDS.len(), 28);
+    assert_eq!(TENCENT_TOKENHUB_RESPONSES_MODEL_IDS.len(), 27);
     for id in TENCENT_TOKENHUB_MODELS
         .iter()
         .map(|model| model.0)
@@ -668,9 +666,6 @@ fn tokenhub_hy4_routes_preserve_independently_reviewed_protocol_capabilities() {
                 assert!(policy.reasoning_effort_options.is_empty());
                 assert!(policy.validate_reasoning_effort("no_think").is_err());
             }
-            let preview =
-                ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/hy4-preview")).unwrap();
-            assert!(catalog.get_route(&preview).is_some());
         }
     }
 }
@@ -682,7 +677,6 @@ fn tokenhub_chat_effort_updates_are_exact_model_and_protocol_scoped() {
         BuiltInModelCatalog::new(),
     ] {
         for (id, expected) in [
-            ("hy4-preview", vec!["high", "no_think"]),
             ("hy3", vec!["low", "high", "no_think"]),
             ("deepseek-v4-pro", vec!["low", "high", "max", "none"]),
             ("deepseek-v4.1-flash", vec!["low", "high", "max"]),
@@ -745,7 +739,6 @@ fn tokenhub_reviewed_chat_capabilities_and_effort_preserve_unknown_fields() {
         }
     }
     for (id, expected) in [
-        ("hy4-preview", vec!["high", "no_think"]),
         ("hy3", vec!["low", "high", "no_think"]),
         ("deepseek-v4.1-flash", vec!["low", "high", "max"]),
         ("deepseek-v4.1-flash-1017", vec!["low", "high", "max"]),

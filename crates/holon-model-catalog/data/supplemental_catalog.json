@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "upstream_revision": "f87bdb61077f48726f92d2cabc25ac4e8ad5659534a66493a5a21f3e52c6ad0c",
+  "upstream_revision": "2153a0df4ae27801735d999e8246e68d2cafb18b8705c23d83c2ade35f636197",
   "adapter_version": "0.64.0 (26c99bf34)",
   "models": [
     {
@@ -351,6 +351,33 @@
       "source": "models_dev_supplement"
     },
     {
+        "model_ref": "dashscope/qwen4-35b-a3b",
+        "display_name": "Qwen4 35B-A3B",
+        "description": "Qwen4 open-weight sparse MoE model (35B total, 3B active) with vision, tool calling, and reasoning",
+        "context_window_tokens": 1000000,
+        "effective_context_window_percent": 95,
+        "auto_compact_token_limit": 950000,
+        "default_max_output_tokens": 131072,
+        "max_output_tokens_upper_limit": 262144,
+        "default_verbosity": null,
+        "tool_output_truncation_estimated_tokens": 2500,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "reasoning_effort_options": [
+          "none",
+          "low",
+          "high",
+          "xhigh"
+        ],
+        "source": "models_dev_supplement"
+      },
+      {
       "model_ref": "deepseek/deepseek-v4-flash-vision-exp",
       "display_name": "DeepSeek V4 Flash Vision Exp",
       "description": "October 17 update of DeepSeek V4.1 Flash with improved reasoning, coding, agentic tasks, and visual understanding",
