@@ -798,8 +798,6 @@ class DockerE2ERunnerTests(unittest.TestCase):
             nightly.index("Run deterministic scheduler matrix"),
             nightly.index("Prepare provider configuration"),
         )
-        self.assertIn("if: steps.provider-env.outcome == 'success'", nightly)
-        self.assertIn("continue-on-error: true", nightly)
         for workflow in (ci, nightly, release):
             self.assertIn("scheduler-live-canary-report.json", workflow)
             self.assertIn("behavioral_variances", workflow)
@@ -809,13 +807,6 @@ class DockerE2ERunnerTests(unittest.TestCase):
             self.assertIn("--config-file", workflow)
         self.assertIn("name: scheduler-live-canary", ci)
         self.assertIn("name: scheduler-e2e-nightly", nightly)
-        self.assertIn("Detect scheduler code changes", nightly)
-        self.assertIn("needs.changes.outputs.should-run == 'true'", nightly)
-        self.assertIn("Unable to detect scheduler code changes", nightly)
-        self.assertIn("comparison.data.truncation === true", nightly)
-        self.assertIn("files.length >= 300", nightly)
-        self.assertIn("Require dispatched live canary success", nightly)
-        self.assertIn('test "${LIVE_CANARY_OUTCOME}" = success', nightly)
         self.assertIn("HOLON_E2E_PROVIDER_CONFIG_FILE:", nightly)
         self.assertNotIn("HOLON_E2E_CONFIG_FILE:", nightly)
         for workflow in (ci, nightly, release):
@@ -831,6 +822,44 @@ class DockerE2ERunnerTests(unittest.TestCase):
         for job_env in (nightly_job_env, release_job_env):
             self.assertNotIn("HOLON_E2E_PROVIDER_ENV_FILE", job_env)
             self.assertNotIn("HOLON_E2E_PROVIDER_CONFIG_FILE", job_env)
+
+    def test_nightly_live_canary_fails_closed_for_all_events(self) -> None:
+        nightly = (ROOT / ".github/workflows/e2e-scheduler-nightly.yml").read_text()
+
+        def step(name: str) -> str:
+            return nightly.split(f"      - name: {name}\n", 1)[1].split(
+                "\n      - ", 1
+            )[0]
+
+        job = nightly.split("  nightly:\n", 1)[1].split("    steps:\n", 1)[0]
+        self.assertNotRegex(job, r"(?m)^    (if|needs):")
+        prepare = step("Prepare provider configuration")
+        canary = step("Run scheduler live canary")
+        gate = step("Require live canary success")
+        for required_step in (prepare, canary, gate):
+            self.assertNotIn("continue-on-error:", required_step)
+        self.assertIn("if: vars.HOLON_E2E_LIVE_CANARY != 'off'", prepare)
+        self.assertIn("if: steps.provider-env.outcome == 'success'", canary)
+        self.assertIn("        if: ${{ !cancelled() }}\n", gate)
+        self.assertIn(
+            'if [ "${PROVIDER_ENV_OUTCOME}" != success ] || '
+            '[ "${LIVE_CANARY_OUTCOME}" != success ]; then',
+            gate,
+        )
+        self.assertIn(
+            'if [ "${PRE_GATE_JOB_STATUS}" = success ]; then\n'
+            '              echo "disabled-only=true" >> "${GITHUB_OUTPUT}"',
+            gate,
+        )
+
+        notify = step("Create issue on failure")
+        self.assertIn(
+            "if: failure() && steps.live-canary-gate.outputs.disabled-only != 'true'",
+            notify,
+        )
+        self.assertIn('labels: ["e2e-failure", "scheduler"]', notify)
+        self.assertIn("} catch (labelError) {", notify)
+        self.assertIn("await github.rest.issues.create(issueParams);", notify)
 
     def test_release_workflow_fails_closed_for_previous_release_inputs(self) -> None:
         release = (ROOT / ".github/workflows/release-e2e.yml").read_text()

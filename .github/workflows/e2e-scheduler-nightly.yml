@@ -13,110 +13,14 @@ on:
         required: false
 
 permissions:
-  actions: read
   contents: read
   issues: write
 
 jobs:
-  changes:
-    name: Detect scheduler code changes
-    runs-on: ubuntu-latest
-    outputs:
-      should-run: ${{ steps.detect.outputs.should-run }}
-    steps:
-      - name: Compare with previous scheduled run
-        id: detect
-        uses: actions/github-script@v7
-        with:
-          script: |
-            if (context.eventName !== "schedule") {
-              core.setOutput("should-run", "true");
-              core.summary.addRaw("Manual dispatch: running scheduler E2E.\n");
-              await core.summary.write();
-              return;
-            }
-            try {
-              const runs = await github.paginate(
-                github.rest.actions.listWorkflowRuns,
-                {
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  workflow_id: "e2e-scheduler-nightly.yml",
-                  event: "schedule",
-                  per_page: 100,
-                }
-              );
-              const previous = runs.find(
-                run => run.id !== context.runId && run.status === "completed"
-              );
-              if (!previous) {
-                core.setOutput("should-run", "true");
-                core.summary.addRaw("No previous scheduled run: running scheduler E2E.\n");
-                await core.summary.write();
-                return;
-              }
-              if (previous.head_sha === context.sha) {
-                core.setOutput("should-run", "false");
-                core.summary.addRaw(
-                  `No commits since scheduled run ${previous.id}; skipping scheduler E2E.\n`
-                );
-                await core.summary.write();
-                return;
-              }
-              const comparison = await github.rest.repos.compareCommitsWithBasehead({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                basehead: `${previous.head_sha}...${context.sha}`,
-                per_page: 100,
-              });
-              const files = comparison.data.files || [];
-              const truncated =
-                comparison.data.truncation === true || files.length >= 300;
-              const exact = new Set([
-                ".dockerignore",
-                "Cargo.toml",
-                "Cargo.lock",
-                "Dockerfile",
-                "Makefile",
-                "build.rs",
-                "scripts/docker-e2e.py",
-                ".github/workflows/e2e-scheduler-nightly.yml",
-                ".github/workflows/release-e2e.yml",
-              ]);
-              const prefixes = [
-                "src/",
-                "tests/",
-                "agent_templates/",
-                "builtin_templates/",
-                "scripts/docker_e2e/",
-              ];
-              const changed = files.filter(
-                file => exact.has(file.filename)
-                  || prefixes.some(prefix => file.filename.startsWith(prefix))
-              );
-              const shouldRun = truncated || changed.length > 0;
-              core.setOutput("should-run", shouldRun ? "true" : "false");
-              core.summary.addRaw(
-                truncated
-                  ? `Commit comparison since run ${previous.id} was truncated; running E2E.\n`
-                  : shouldRun
-                  ? `Scheduler-relevant changes found since run ${previous.id}; running E2E.\n`
-                  : `Only non-code changes found since run ${previous.id}; skipping E2E.\n`
-              );
-              await core.summary.write();
-            } catch (error) {
-              core.warning(`Unable to detect scheduler code changes: ${error.message}`);
-              core.setOutput("should-run", "true");
-              core.summary.addRaw(
-                "Unable to detect scheduler code changes; running E2E.\n"
-              );
-              await core.summary.write();
-            }
-
+  # Beta preflight trusts the run conclusion; skipping the entire job on
+  # unchanged commits would allow a green run with no live canary evidence.
   nightly:
     name: Scheduler E2E Nightly
-    needs: changes
-    if: needs.changes.outputs.should-run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -153,13 +57,16 @@ jobs:
 
       - name: Prepare provider configuration
         id: provider-env
-        continue-on-error: true
+        if: vars.HOLON_E2E_LIVE_CANARY != 'off'
         env:
           HOLON_E2E_PROVIDER_ENV_FILE: /tmp/holon-e2e.env
           HOLON_E2E_PROVIDER_CONFIG_FILE: /tmp/holon-e2e-config.json
         run: |
           set -euo pipefail
-          test -n "${HOLON_E2E_CREDENTIAL}"
+          if [ -z "${HOLON_E2E_CREDENTIAL}" ]; then
+            echo "::error::Scheduler live canary provider credential is not configured."
+            exit 1
+          fi
           [[ "${HOLON_E2E_CREDENTIAL_ENV}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
           umask 077
           printf '%s=%s\n' \
@@ -175,7 +82,6 @@ jobs:
       - name: Run scheduler live canary
         id: live-canary
         if: steps.provider-env.outcome == 'success'
-        continue-on-error: true
         env:
           HOLON_E2E_PROVIDER_ENV_FILE: /tmp/holon-e2e.env
         run: |
@@ -197,30 +103,41 @@ jobs:
 
       - name: Publish run summary
         if: always()
+        env:
+          CANARY_DISABLED: ${{ vars.HOLON_E2E_LIVE_CANARY == 'off' }}
+          PROVIDER_ENV_OUTCOME: ${{ steps.provider-env.outcome }}
+          LIVE_CANARY_OUTCOME: ${{ steps.live-canary.outcome }}
         run: |
           python3 - <<'PY'
           import json, os
           from pathlib import Path
-          required = json.loads(
-              Path("target/docker-e2e/scheduler-required/summary.json").read_text()
-          )
+          required_path = Path("target/docker-e2e/scheduler-required/summary.json")
+          required = json.loads(required_path.read_text()) if required_path.is_file() else {}
           canary_path = Path(
               "target/docker-e2e/scheduler-live-canary/"
               "scheduler-live-canary-report.json"
           )
           canary = json.loads(canary_path.read_text()) if canary_path.is_file() else None
+          if os.environ["CANARY_DISABLED"] == "true":
+              live_status = "canary skipped: disabled by configuration"
+          elif os.environ["PROVIDER_ENV_OUTCOME"] == "failure":
+              live_status = "failed: provider configuration"
+          elif os.environ["LIVE_CANARY_OUTCOME"] != "success":
+              live_status = os.environ["LIVE_CANARY_OUTCOME"] or "missing"
+          else:
+              live_status = canary["status"] if canary else "missing report"
           lines = [
               "# Scheduler E2E Nightly",
               "",
-              f"- Deterministic gate: **{required['status']}**",
-              f"- Live canary: **{canary['status'] if canary else 'missing'}**",
+              f"- Deterministic gate: **{required.get('status', 'missing')}**",
+              f"- Live canary: **{live_status}**",
               f"- Live model: `{canary['model_route'] if canary else 'unknown'}`",
               f"- Live provider retries: `{canary['provider_retries'] if canary else 'unknown'}`",
               "",
               "| Deterministic case | Result | Duration |",
               "| --- | --- | ---: |",
           ]
-          for case in required["case_results"]:
+          for case in required.get("case_results", []):
               lines.append(
                   f"| `{case['id']}` | {case['status']} | {case['duration_seconds']}s |"
               )
@@ -233,15 +150,6 @@ jobs:
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(lines) + "\n")
           PY
 
-      - name: Require dispatched live canary success
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          PROVIDER_ENV_OUTCOME: ${{ steps.provider-env.outcome }}
-          LIVE_CANARY_OUTCOME: ${{ steps.live-canary.outcome }}
-        run: |
-          test "${PROVIDER_ENV_OUTCOME}" = success
-          test "${LIVE_CANARY_OUTCOME}" = success
-
       - name: Upload scheduler evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -251,8 +159,31 @@ jobs:
             target/docker-e2e/scheduler-required
             target/docker-e2e/scheduler-live-canary
 
+      - name: Require live canary success
+        id: live-canary-gate
+        if: ${{ !cancelled() }}
+        env:
+          CANARY_DISABLED: ${{ vars.HOLON_E2E_LIVE_CANARY == 'off' }}
+          PRE_GATE_JOB_STATUS: ${{ job.status }}
+          PROVIDER_ENV_OUTCOME: ${{ steps.provider-env.outcome }}
+          LIVE_CANARY_OUTCOME: ${{ steps.live-canary.outcome }}
+        run: |
+          if [ "${CANARY_DISABLED}" = true ]; then
+            # Only silence notification if disabling the canary caused the
+            # sole failure; report unrelated failures (including evidence).
+            if [ "${PRE_GATE_JOB_STATUS}" = success ]; then
+              echo "disabled-only=true" >> "${GITHUB_OUTPUT}"
+            fi
+            echo "::error::canary skipped: disabled by configuration"
+            exit 1
+          fi
+          if [ "${PROVIDER_ENV_OUTCOME}" != success ] || [ "${LIVE_CANARY_OUTCOME}" != success ]; then
+            echo "::error::Live canary gate failed (provider-env: ${PROVIDER_ENV_OUTCOME:-missing}, canary: ${LIVE_CANARY_OUTCOME:-missing})."
+            exit 1
+          fi
+
       - name: Create issue on failure
-        if: failure()
+        if: failure() && steps.live-canary-gate.outputs.disabled-only != 'true'
         uses: actions/github-script@v7
         with:
           script: |
