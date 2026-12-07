@@ -3986,27 +3986,6 @@
       "source": "conservative_builtin"
     },
     {
-      "model_ref": "opencode-go/hy4-preview",
-      "display_name": "hy4-preview",
-      "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": null,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": false,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
       "model_ref": "opencode-go/iceman-contributor-free",
       "display_name": "iceman-contributor-free",
       "description": "OpenCode Go model with a reviewed translated text route; membership, native limits, and capabilities follow the official listing at runtime. This entry only registers the reviewed translation opt-in.",
@@ -10063,29 +10042,6 @@
       }
     },
     {
-      "route_ref": "opencode-go@default/hy4-preview",
-      "policy": {
-        "cache_capabilities": {
-          "cache_control": false
-        },
-        "display_name": null,
-        "description": "OpenCode Go translated text route; capacity, vision, reasoning controls, and explicit cache support are unconfirmed.",
-        "context_window_tokens": null,
-        "effective_context_window_percent": null,
-        "auto_compact_token_limit": null,
-        "default_max_output_tokens": null,
-        "default_verbosity": null,
-        "capabilities": {
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": false,
-          "interactive_exec": false
-        },
-        "reasoning_effort_options": []
-      }
-    },
-    {
       "route_ref": "opencode-go@default/iceman-contributor-free",
       "policy": {
         "cache_capabilities": {
@@ -10652,27 +10608,6 @@
         "default_verbosity": null,
         "capabilities": {
           "agent_turn": false,
-          "parallel_tool_calls": false,
-          "image_generation": false,
-          "interactive_exec": false
-        },
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "opencode-go@messages/hy4-preview",
-      "policy": {
-        "cache_capabilities": {
-          "cache_control": false
-        },
-        "display_name": null,
-        "description": "OpenCode Go Messages route; reasoning, vision, and effort facts follow the trusted listing once discovery confirms the registered base. Capacity, explicit cache support, and other controls remain unconfirmed.",
-        "context_window_tokens": null,
-        "effective_context_window_percent": null,
-        "auto_compact_token_limit": null,
-        "default_max_output_tokens": null,
-        "default_verbosity": null,
-        "capabilities": {
           "parallel_tool_calls": false,
           "image_generation": false,
           "interactive_exec": false
@@ -15229,10 +15164,6 @@
     {
       "model_ref": "opencode-go/hy4-flash",
       "route_ref": "opencode-go@default/hy4-flash"
-    },
-    {
-      "model_ref": "opencode-go/hy4-preview",
-      "route_ref": "opencode-go@default/hy4-preview"
     },
     {
       "model_ref": "opencode-go/iceman-contributor-free",
