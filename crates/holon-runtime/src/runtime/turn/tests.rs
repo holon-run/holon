@@ -689,52 +689,6 @@ fn provider_recovery_delay_is_bounded_exponential_and_lineage_seeded() {
 }
 
 #[test]
-fn context_management_eligibility_keeps_recent_and_excludes_risky_results() {
-    let tool_names = [
-        "ExecCommand",
-        "ApplyPatch",
-        "ExecCommand",
-        "SearchText",
-        "ReadFile",
-        "ExecCommand",
-    ];
-    let conversation = vec![
-        ConversationMessage::AssistantBlocks(
-            tool_names
-                .iter()
-                .enumerate()
-                .map(|(index, name)| ModelBlock::ToolUse {
-                    id: format!("call_{index}"),
-                    name: (*name).to_string(),
-                    input: serde_json::json!({}),
-                    kind: crate::provider::ModelToolCallKind::Function,
-                    provider_data: None,
-                })
-                .collect(),
-        ),
-        ConversationMessage::UserToolResults(
-            tool_names
-                .iter()
-                .enumerate()
-                .map(|(index, _)| ToolResultBlock {
-                    tool_use_id: format!("call_{index}"),
-                    content: format!("result-{index}"),
-                    is_error: index == 2,
-                    error: None,
-                })
-                .collect(),
-        ),
-    ];
-
-    let stats = estimate_context_management_eligible_tool_results(&conversation, 3);
-
-    assert_eq!(stats.eligible_tool_result_count, 1);
-    assert_eq!(stats.eligible_tool_result_bytes, "result-0".len());
-    assert_eq!(stats.excluded_tool_result_count, 2);
-    assert_eq!(stats.retained_recent_tool_result_count, 3);
-}
-
-#[test]
 fn checkpoint_state_can_resume_from_structured_terminal_checkpoint() {
     let terminal = TurnTerminalRecord {
         turn_id: "test-turn".into(),

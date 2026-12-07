@@ -208,6 +208,12 @@ BuiltContext    = project(ContextSnapshot, TokenBudget)
 ProviderInput   = render(BuiltContext, ProviderFormat)
 ```
 
+The runtime retains the acquired snapshot and its resource guards.
+`holon-context` projects the captured history, assembles the rendered prompt,
+and builds the initial and continuation provider requests. Markdown attachment
+selection calls the runtime's scoped reader for file access and resource
+accounting.
+
 - Projection preserves admitted input watermarks, required predecessor turns,
   execution ownership, provenance, and `authority_class` boundaries. A model
   summary or tool output never elevates untrusted content to operator authority.

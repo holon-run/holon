@@ -379,9 +379,9 @@ impl RuntimeHandle {
         ))
         .await?;
         let mut request = ProviderTurnRequest::plain(
-            effective_prompt.rendered_system_prompt,
+            effective_prompt.rendered.rendered_system_prompt,
             vec![ConversationMessage::UserText(
-                effective_prompt.rendered_context_attachment,
+                effective_prompt.rendered.rendered_context_attachment,
             )],
             vec![],
         );

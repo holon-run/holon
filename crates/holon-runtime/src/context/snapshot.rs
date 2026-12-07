@@ -419,22 +419,7 @@ pub(crate) struct PendingTaskResult {
     pub reply: Option<super::inputs::ContextHistoryMessage>,
 }
 
-/// Frozen acquisition policy, selected before opening the SQLite view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ContextHistoryPreparation {
-    pub selector: crate::projection_eval::HistorySelector,
-    pub work_item_scoped_window: Option<usize>,
-    pub window_source: &'static str,
-}
-impl Default for ContextHistoryPreparation {
-    fn default() -> Self {
-        Self {
-            selector: crate::projection_eval::HistorySelector::RecentTurns,
-            work_item_scoped_window: None,
-            window_source: "context_config",
-        }
-    }
-}
+pub(crate) use holon_context::history_reprojection::ContextHistoryPreparation;
 
 #[derive(Debug, Clone)]
 pub(super) struct PreparedScopedHistory {

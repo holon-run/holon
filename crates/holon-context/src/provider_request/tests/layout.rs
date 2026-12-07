@@ -1,5 +1,5 @@
 use super::*;
-use holon_context::{render_sections, section, PromptLayout};
+use crate::{render_sections, section, PromptLayout};
 
 fn shared(name: &'static str, content: &str) -> PromptSection {
     let mut value = section(name, PromptStability::Stable, content.into());

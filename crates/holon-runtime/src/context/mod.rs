@@ -38,12 +38,12 @@ use std::path::Path;
 
 use crate::runtime::input_consumption::projection::ProjectionView;
 use crate::runtime_db::task_result_settlement::TaskResultSettlementRecord;
+use render::task_results::TaskResultProjection;
 pub(crate) use render::task_results::{
     pending_task_results_preview_bytes, pending_task_results_preview_measure,
     render_pending_task_result_previews, PendingTaskResultPreview,
     PENDING_TASK_RESULT_PREVIEW_LINES,
 };
-use render::task_results::{TaskResultHeader, TaskResultProjection};
 
 use anyhow::Result;
 #[cfg(test)]
@@ -102,16 +102,7 @@ pub(crate) struct RecentTurnsReprojection {
     snapshot_id: u64,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum WorkItemScopedReprojection {
-    NoCurrentWorkItem,
-    NoOwnedTurnRecords,
-    Rendered {
-        section: PromptSection,
-        evidence: Vec<ProjectionEvidenceRef>,
-        turns_loaded: usize,
-    },
-}
+pub(crate) use holon_context::history_reprojection::HistoryReprojection;
 
 impl RecentTurnsReprojection {
     pub(crate) fn snapshot_id(&self) -> u64 {
@@ -135,20 +126,28 @@ impl RecentTurnsReprojection {
     }
 
     pub(crate) fn select_scoped(&self, window: usize) -> Result<Self> {
-        let scope = self.prepared_scoped.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("work-item history requires explicit snapshot preparation")
-        })?;
-        anyhow::ensure!(
-            scope.window_limit == window,
-            "work-item history policy change requires explicit snapshot preparation"
-        );
+        let history = holon_context::history_reprojection::prepared_history_window(
+            self.prepared_scoped
+                .as_ref()
+                .map(|scope| (scope.window_limit, &scope.history)),
+            window,
+        )?;
         let mut selected = self.clone();
-        selected.history = scope.history.clone();
+        selected.history = history.clone();
         Ok(selected)
     }
 
-    pub(crate) fn agent_evidence(&self) -> Vec<ProjectionEvidenceRef> {
-        self.agent_evidence.clone()
+    pub(crate) fn captured(&self) -> holon_context::history_reprojection::CapturedReprojection<'_> {
+        holon_context::history_reprojection::CapturedReprojection {
+            recent: self.agent_history.captured(),
+            scoped: self
+                .prepared_scoped
+                .as_ref()
+                .map(|scope| (scope.window_limit, scope.history.captured())),
+            recent_evidence: &self.agent_evidence,
+            current_message: &self.current_message,
+            current_work_item: self.current_work_item.as_ref(),
+        }
     }
 
     pub(crate) fn turn_count(&self) -> usize {
@@ -168,29 +167,20 @@ pub(crate) fn reproject_recent_turns(
     )
 }
 
+#[cfg(test)]
+pub(crate) use holon_context::history_reprojection::HistoryReprojection as WorkItemScopedReprojection;
+
+#[cfg(test)]
 pub(crate) fn reproject_work_item_scoped_with_limit(
     reprojection: &RecentTurnsReprojection,
     budget: usize,
     window_limit: usize,
 ) -> Result<WorkItemScopedReprojection> {
-    let Some(work_item) = reprojection.current_work_item.as_ref() else {
-        return Ok(WorkItemScopedReprojection::NoCurrentWorkItem);
-    };
-    let selected = reprojection.select_scoped(window_limit)?;
-    Ok(holon_context::assembly::reproject_work_item_history(
-        selected.history.captured(),
-        &reprojection.current_message,
-        work_item,
+    reprojection.captured().project(
+        holon_context::projection_eval::HistorySelector::WorkItemScoped,
         budget,
+        window_limit,
     )
-    .map_or(
-        WorkItemScopedReprojection::NoOwnedTurnRecords,
-        |projection| WorkItemScopedReprojection::Rendered {
-            section: projection.section,
-            evidence: projection.evidence,
-            turns_loaded: projection.turns_loaded,
-        },
-    ))
 }
 
 pub fn build_context(
@@ -543,46 +533,11 @@ fn render_pending_task_results_excluding(
     )
 }
 
-pub(crate) fn pending_task_result_preview(
-    record: &TaskResultSettlementRecord,
-    message: Option<&MessageEnvelope>,
-    reply: Option<&MessageEnvelope>,
-) -> PendingTaskResultPreview {
-    pending_task_result_preview_with_projections(
-        record,
-        message,
-        reply,
-        record.source_projection.as_ref(),
-        record.reply_projection.as_ref(),
-    )
-}
-
-pub(crate) fn pending_task_result_preview_with_projections(
-    record: &TaskResultSettlementRecord,
-    message: Option<&MessageEnvelope>,
-    reply: Option<&MessageEnvelope>,
-    source_projection: Option<&crate::types::IdleInputBatchItem>,
-    reply_projection: Option<&crate::types::IdleInputBatchItem>,
-) -> PendingTaskResultPreview {
-    render::task_results::pending_task_result_preview(
-        task_result_header(record),
-        message,
-        reply,
-        source_projection,
-        reply_projection,
-    )
-}
-
-fn task_result_header(record: &TaskResultSettlementRecord) -> TaskResultHeader<'_> {
-    TaskResultHeader {
-        result_identity: &record.result_identity,
-        task_id: &record.task_id,
-        task_status: &record.task_status,
-        work_item_id: record.work_item_id.as_deref(),
-        source: &record.source,
-        rejoin_generation: record.rejoin_generation,
-    }
-}
+use render::task_results::task_result_header;
+pub(crate) use render::task_results::{
+    pending_settlement_preview as pending_task_result_preview,
+    pending_settlement_preview_with_projections as pending_task_result_preview_with_projections,
+};
 
 pub(crate) fn pending_task_results_preview_measure_with_projection_views<'a>(
     pending: impl Iterator<Item = &'a PendingTaskResultPreview> + Clone,

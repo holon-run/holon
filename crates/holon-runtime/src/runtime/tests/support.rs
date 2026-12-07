@@ -497,28 +497,30 @@ pub(crate) fn test_effective_prompt() -> EffectivePrompt {
         },
         loaded_agents_md: LoadedAgentsMd::default().into(),
         loaded_agent_memory: LoadedAgentMemory::default().into(),
-        cache_identity: crate::prompt::PromptCacheIdentity {
-            agent_id: "default".into(),
-            prompt_cache_key: "default".into(),
-            context_fingerprint: "fingerprint-default".into(),
-            compression_epoch: 0,
-        },
-        system_sections: vec![],
-        context_sections: vec![],
-        rendered_system_prompt: "system".into(),
-        rendered_context_attachment: "context".into(),
-        projection_owner: crate::projection_eval::ProjectionOwner::AgentLifecycle {
-            agent_id: "default".into(),
-        },
-        projection_binding: None,
-        projection_turn_id: None,
-        projection_evidence: Default::default(),
-        context_plan_evidence: Default::default(),
         recent_turns_reprojection: None,
         frozen_history_policy: crate::context::ContextHistoryPreparation::default(),
         frozen_projection_budget: None,
         frozen_recent_message_limit: None,
         _resource_read_material: None,
+        rendered: holon_context::effective_prompt::RenderedPrompt {
+            cache_identity: crate::prompt::PromptCacheIdentity {
+                agent_id: "default".into(),
+                prompt_cache_key: "default".into(),
+                context_fingerprint: "fingerprint-default".into(),
+                compression_epoch: 0,
+            },
+            system_sections: vec![],
+            context_sections: vec![],
+            rendered_system_prompt: "system".into(),
+            rendered_context_attachment: "context".into(),
+            projection_owner: crate::projection_eval::ProjectionOwner::AgentLifecycle {
+                agent_id: "default".into(),
+            },
+            projection_binding: None,
+            projection_turn_id: None,
+            projection_evidence: Default::default(),
+            context_plan_evidence: Default::default(),
+        },
     }
 }
 

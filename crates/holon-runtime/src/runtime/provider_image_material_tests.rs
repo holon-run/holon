@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     config::StateMemoryLimits,
+    prompt::{PromptSection, PromptStability},
     runtime::{
         input_evidence_budget::InputEvidenceBudgetLedger,
         resident_input_evidence::InputEvidenceScope, tests::support::StubProvider,

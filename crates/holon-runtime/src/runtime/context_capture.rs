@@ -3423,7 +3423,7 @@ mod resource_read_tests {
                 AuthorityClass::OperatorInstruction,
             )
         };
-        let initial = preview().await?.rendered_context_attachment;
+        let initial = preview().await?.rendered.rendered_context_attachment;
         assert!(initial.contains("LEGACY_DELIVERY_FROM_DISK"));
         assert!(initial.contains("WORK_FALLBACK_WITHOUT_DELIVERY"));
 
@@ -3441,13 +3441,13 @@ mod resource_read_tests {
             )?;
             Ok(())
         })?;
-        let warm = warm?.rendered_context_attachment;
+        let warm = warm?.rendered.rendered_context_attachment;
         assert!(warm.contains("LEGACY_DELIVERY_FROM_DISK"));
         assert!(warm.contains("WORK_FALLBACK_WITHOUT_DELIVERY"));
 
         summary.text = "LEGACY_DELIVERY_AFTER_REPOSITORY_WRITE".into();
         db.evidence().append_delivery_summary(&summary)?;
-        let updated = preview().await?.rendered_context_attachment;
+        let updated = preview().await?.rendered.rendered_context_attachment;
         assert!(updated.contains("LEGACY_DELIVERY_AFTER_REPOSITORY_WRITE"));
         assert!(!updated.contains("LEGACY_DELIVERY_FROM_DISK"));
         host.shutdown().await?;
@@ -3562,7 +3562,7 @@ mod resource_read_tests {
         std::fs::write(&product, "PRODUCT_A_DESCRIPTION")?;
         let preview =
             || runtime.preview_prompt("inspect skills".into(), AuthorityClass::OperatorInstruction);
-        let initial = preview().await?.rendered_context_attachment;
+        let initial = preview().await?.rendered.rendered_context_attachment;
         assert!(initial.contains("Discovered skills catalog"));
         assert!(initial.contains("PRODUCT_A_DESCRIPTION"));
         assert!(initial.contains(product.to_str().unwrap()));
@@ -3588,7 +3588,7 @@ mod resource_read_tests {
         });
         mutation.persist_state(&runtime.inner.storage).await?;
         drop(mutation);
-        let active = preview().await?.rendered_context_attachment;
+        let active = preview().await?.rendered.rendered_context_attachment;
         assert!(active.contains("Active skills ("));
         assert!(active.contains(&skill.skill_id));
 
@@ -3596,7 +3596,7 @@ mod resource_read_tests {
         std::fs::create_dir_all(curated.parent().unwrap())?;
         std::fs::write(&curated, "CURATED_DESCRIPTION")?;
         runtime.refresh_context_resources().await?;
-        let hidden = preview().await?.rendered_context_attachment;
+        let hidden = preview().await?.rendered.rendered_context_attachment;
         assert!(hidden.contains("CURATED_DESCRIPTION"));
         for omitted in [
             "product-a",
@@ -3614,7 +3614,7 @@ mod resource_read_tests {
 
         std::fs::remove_file(curated)?;
         runtime.refresh_context_resources().await?;
-        let restored = preview().await?.rendered_context_attachment;
+        let restored = preview().await?.rendered.rendered_context_attachment;
         assert!(restored.contains("PRODUCT_A_DESCRIPTION"));
         assert!(restored.contains(&skill.skill_id));
         assert!(!restored.contains("CURATED_DESCRIPTION"));

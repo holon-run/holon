@@ -1,5 +1,6 @@
 //! Formatting and exact capacity trials for admitted terminal Task results.
 
+use holon_domain::task_result_settlement::TaskResultSettlementRecord;
 use std::{collections::BTreeSet, fmt};
 
 use holon_domain::{
@@ -422,6 +423,47 @@ fn pending_task_result_preview_entries_measure<'a>(
     ) {
         Ok(()) => (text.0, text.1),
         Err(_) => (usize::MAX, usize::MAX),
+    }
+}
+
+pub fn pending_settlement_preview(
+    record: &TaskResultSettlementRecord,
+    message: Option<&MessageEnvelope>,
+    reply: Option<&MessageEnvelope>,
+) -> PendingTaskResultPreview {
+    pending_settlement_preview_with_projections(
+        record,
+        message,
+        reply,
+        record.source_projection.as_ref(),
+        record.reply_projection.as_ref(),
+    )
+}
+
+pub fn pending_settlement_preview_with_projections(
+    record: &TaskResultSettlementRecord,
+    message: Option<&MessageEnvelope>,
+    reply: Option<&MessageEnvelope>,
+    source_projection: Option<&IdleInputBatchItem>,
+    reply_projection: Option<&IdleInputBatchItem>,
+) -> PendingTaskResultPreview {
+    pending_task_result_preview(
+        task_result_header(record),
+        message,
+        reply,
+        source_projection,
+        reply_projection,
+    )
+}
+
+pub fn task_result_header(record: &TaskResultSettlementRecord) -> TaskResultHeader<'_> {
+    TaskResultHeader {
+        result_identity: &record.result_identity,
+        task_id: &record.task_id,
+        task_status: &record.task_status,
+        work_item_id: record.work_item_id.as_deref(),
+        source: &record.source,
+        rejoin_generation: record.rejoin_generation,
     }
 }
 
