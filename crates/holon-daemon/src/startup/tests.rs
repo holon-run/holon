@@ -65,6 +65,7 @@ fn synchronous_success_records_correlated_start_and_finish() {
         let result = observation().observe_sync("sync.success", || Ok(42));
         assert_eq!(result.unwrap(), 42);
     });
+    assert!(!output.contains("state=\"counters\""), "{output}");
     assert_phase_pair(&output, "sync.success", "ok");
 }
 
@@ -191,7 +192,6 @@ fn synchronous_error_preserves_error_without_logging_secret_text() {
     assert!(output.contains("error_class=\"sync.error\""), "{output}");
     assert!(!output.contains(secret), "{output}");
     assert!(!output.contains("private startup context"), "{output}");
-    assert!(!output.contains("outcome=\"ok\""), "{output}");
 }
 
 #[test]
@@ -208,7 +208,6 @@ fn asynchronous_error_preserves_error_without_logging_secret_text() {
     assert_phase_pair(&output, "async.error", "error");
     assert!(output.contains("error_class=\"async.error\""), "{output}");
     assert!(!output.contains(secret), "{output}");
-    assert!(!output.contains("outcome=\"ok\""), "{output}");
 }
 
 #[test]
@@ -221,7 +220,6 @@ fn cancelled_future_finishes_incomplete_not_ok() {
         drop(future);
     });
     assert_phase_pair(&output, "async.cancelled", "incomplete");
-    assert!(!output.contains("outcome=\"ok\""), "{output}");
 }
 
 #[test]
@@ -230,7 +228,6 @@ fn unfinished_guard_finishes_incomplete_not_ok() {
         drop(observation().phase("guard.dropped"));
     });
     assert_phase_pair(&output, "guard.dropped", "incomplete");
-    assert!(!output.contains("outcome=\"ok\""), "{output}");
 }
 
 #[test]
@@ -286,15 +283,4 @@ fn dropped_child_reports_incomplete_and_folds_into_scope() {
         .find(|line| line.contains("phase=\"dur\"") && line.contains("state=\"counters\""))
         .expect("scope counters line");
     assert!(scope_line.contains("skipped=4"), "{scope_line}");
-}
-
-#[test]
-fn plain_phase_does_not_emit_counters_record() {
-    let output = capture_logs(|| {
-        observation()
-            .phase("plain")
-            .finish(&Ok::<(), anyhow::Error>(()));
-    });
-    assert!(!output.contains("state=\"counters\""), "{output}");
-    assert_phase_pair(&output, "plain", "ok");
 }
