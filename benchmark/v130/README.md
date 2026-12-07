@@ -142,3 +142,43 @@ does not populate interrupted execution attempts, outcomes, or work
 executions. A near-zero recovery-outcome phase on this fixture therefore
 does not bound that phase's cost on other databases. Evidence of a hot
 phase is not evidence that a specific query or content check dominates it.
+
+## Initial study for #4954 (December 7, 2026 UTC)
+
+The [study receipt](study-4954.json) records the exact three binary SHAs,
+fixture hashes, both runs, per-round measurements, and complete-sample
+aggregates (`[median, min, max]` in milliseconds). `null` means not
+observed. The two runs are reported separately; the second run is not
+a replacement for missing samples in the first.
+
+- **Primary (9/36 ready):** all three binaries finished one round in
+  each 10k tier and in the balanced 1M tier. The unmodified 1M
+  concentrated round hit the 600 s round deadline; startup was not
+  observed ready for at least 597.322 s after the start boundary, and
+  there was no v130 completion signal. The other 26 rounds did not run.
+- **Repeat (16/27 ready):** only the three tiers that completed once in
+  the primary run were scheduled. There are two ready samples per
+  binary in each 10k tier, and two raw, one timing-only and one candidate
+  sample in the balanced 1M tier. Its second timing-only round stopped
+  at the sampled active free-space floor after at least 79.877 s without
+  observing ready; ten rounds did not run. The guard checks exact bytes
+  even when both displayed values round to `279.4GiB`; the reported
+  minimum only includes successful checks. This is a filesystem-wide
+  growth guard, not a measurement of Holon's disk use alone.
+
+Across the *completed* instrumented balanced 1M samples, scope backfill
+took 79.897–80.693 s of 84.681–85.272 s for v130 through commit.
+Backup generation (including fsync) took 4.552–5.253 s, validation
+11.292–11.966 s, and total backup 16.211–16.818 s. In the primary candidate
+round, the scope heartbeats at 25, 50 and 75 s recorded 367,250, 642,920
+and 918,590 processed and validated rows, all with `committed=false`.
+The phase ended at 32 scopes and 980,160 rows; only the successful v130
+migration completion reported `committed=true`.
+
+The repeated 10k observations vary by up to about one 100 ms probe
+interval within one binary and tier. The instrumented 1M repeat cells
+each have just one complete observation, so their within-version
+spread is unknown. The raw/timing-only contrast does not establish a
+material timing effect, and neither run establishes a speedup or an
+overhead bound. The concentrated 1M tier, the required repetitions, and
+performance on real homes remain unmeasured.
