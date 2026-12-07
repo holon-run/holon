@@ -105,4 +105,6 @@ http_async_tests!(
     control_runtime_readiness_is_open_over_unix_socket_when_auth_required,
     control_agent_delete_fails_closed_when_home_is_symlink,
     control_agent_create_returns_deletion_incomplete_until_job_completes,
+    real_daemon_offline_non_default_constructor_quarantine_keeps_serving,
+    real_daemon_offline_default_constructor_quarantine_keeps_serving,
 );

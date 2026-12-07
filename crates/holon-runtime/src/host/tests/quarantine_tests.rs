@@ -194,6 +194,389 @@ async fn provider_recovery_constructor_quarantine_retries_the_real_startup_path(
 }
 
 #[tokio::test]
+async fn strict_input_reference_missing_quarantines_one_agent_and_retries_after_repair(
+) -> anyhow::Result<()> {
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime_db::{
+        evidence::append_message_tx,
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
+        repositories::upsert_turn_record_tx,
+    };
+    use crate::types::{
+        AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+        TurnRecord, TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+    };
+
+    let (_home, host) = canonical_test_host();
+    let isolated = "b-missing-strict-reference";
+    for id in ["a-healthy", isolated] {
+        seed_observed_startup_owner(&host, id).await;
+    }
+    let incarnation = host.active_agent_identity(isolated)?.incarnation;
+    let scope = InputEvidenceScope {
+        agent_id: isolated.into(),
+        identity_incarnation: incarnation,
+    };
+    let source = MessageEnvelope::new(
+        isolated,
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "original input".into(),
+        },
+    );
+    let turn_id = "turn-strict-reference-missing";
+    // Seed a completed turn whose completion input strictly references the
+    // source message, then corrupt the canonical row with no tombstone:
+    // persistent agent-local data loss (#4976).
+    host.runtime_db().transaction(|tx| {
+        let (source, _) = append_message_tx(tx, &source)?;
+        let mut turn = TurnRecord::new(isolated, turn_id, 1);
+        turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+        turn.input_message_ids = vec![source.id.clone()];
+        turn.terminal = Some(TurnTerminalSummary {
+            kind: TurnTerminalKind::Completed,
+            reason: None,
+            no_brief_reason: None,
+            completed_at: chrono::Utc::now(),
+            duration_ms: 1,
+        });
+        upsert_turn_record_tx(tx, &turn)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope,
+            &[
+                CanonicalInputEvidence::Message(source),
+                CanonicalInputEvidence::Turn(turn),
+            ],
+        )?;
+        Ok(())
+    })?;
+    host.runtime_db().connection()?.execute(
+        "DELETE FROM messages WHERE agent_id=?1 AND evidence_id=?2",
+        rusqlite::params![isolated, source.id],
+    )?;
+
+    let host = restart_fixture_host(host).await;
+    let observation = StartupObservation::with_id("startup_strict_reference_missing".into());
+    host.begin_quarantine_report(&observation).await;
+    let tracker = crate::daemon::RuntimeStartupProgressTracker::starting_at(
+        crate::daemon::RuntimeStartupPhase::Reconciling,
+    );
+    host.install_startup_progress_tracker(tracker.clone());
+    let (_, dispatch) = host.recover_startup_deferred_observed(&observation).await?;
+    // The bulkhead isolates only the corrupt agent; startup continues.
+    assert!(host.try_get_loaded_runtime("a-healthy").await.is_some());
+    assert!(host.try_get_loaded_runtime(isolated).await.is_none());
+    assert!(host.agent_is_quarantined(isolated, incarnation).await);
+    assert_eq!(
+        tracker.snapshot().progress.quarantined,
+        1,
+        "{:?}",
+        tracker.snapshot()
+    );
+    // The persisted v2 summary, the control status snapshot, and the
+    // startup progress counter agree on the same isolation.
+    let report = || serde_json::to_value(read_quarantine_report(host.config().as_ref())).unwrap();
+    assert_eq!(report()["summary"]["version"], 2);
+    assert_eq!(
+        report()["summary"]["current"]["entries"][0]["agent_id"],
+        isolated
+    );
+    assert_eq!(
+        report()["summary"]["current"]["entries"][0]["reason"],
+        "bootstrap_state_inconsistent"
+    );
+    assert_eq!(
+        report()["summary"]["current"]["entries"][0]["detail_code"],
+        "input_evidence_reference_missing"
+    );
+    let (agents, omitted) = host.quarantined_agent_activity().await;
+    assert_eq!(omitted, 0);
+    assert_eq!(agents.len(), host.quarantined_agent_count().await);
+    assert_eq!(
+        agents.as_slice(),
+        [holon_client::wire::RuntimeActivityQuarantinedAgent {
+            agent_id: isolated.into(),
+            stage: holon_client::wire::RuntimeActivityQuarantineStage::StorageConstructor,
+            reason: holon_client::wire::RuntimeActivityQuarantineReason::BootstrapStateInconsistent,
+            detail_code: Some(
+                holon_client::wire::RuntimeActivityQuarantineDetailCode::InputEvidenceReferenceMissing
+            ),
+        }]
+    );
+    // Repair the persistent inconsistency, then retry through the explicit
+    // operator path; the retry reads real evidence, not a bypass.
+    host.runtime_db().transaction(|tx| {
+        let (repaired, _) = append_message_tx(tx, &source)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope,
+            &[CanonicalInputEvidence::Message(repaired)],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(
+        host.retry_constructor_quarantine(isolated).await?,
+        incarnation
+    );
+    assert!(!host.agent_is_quarantined(isolated, incarnation).await);
+    assert!(host.try_get_loaded_runtime(isolated).await.is_some());
+    assert_eq!(
+        report()["summary"]["current"]["entries"],
+        serde_json::json!([])
+    );
+    dispatch.release();
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertified_constructor_preparation_failure_stays_fatal() -> anyhow::Result<()> {
+    let (_home, host) = canonical_test_host();
+    for id in ["a-healthy", "b-uncertified"] {
+        seed_observed_startup_owner(&host, id).await;
+    }
+    let host = restart_fixture_host(host).await;
+    let incarnation = host.active_agent_identity("b-uncertified")?.incarnation;
+    host.inner.test_constructor_outcomes.lock().unwrap().insert(
+        "b-uncertified".into(),
+        crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
+            "unattributed preparation requirement".into(),
+        )
+        .into(),
+    );
+    let observation = StartupObservation::with_id("startup_uncertified_fatal".into());
+    host.begin_quarantine_report(&observation).await;
+    let result = host.recover_startup_observed(&observation).await;
+    // A preparation requirement without a certified agent-local claim is
+    // not eligible for the bulkhead: the failure stays fatal and takes the
+    // whole startup down with it (#4976).
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        !host
+            .agent_is_quarantined("b-uncertified", incarnation)
+            .await
+    );
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_server_default_constructor_deferral_requires_every_proof() -> anyhow::Result<()> {
+    use crate::runtime::AgentRecoveryConstructorQuarantine;
+    use crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource;
+    use crate::runtime_db::persistence::{
+        mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase,
+    };
+
+    let (_home, host) = canonical_test_host();
+    let default = host.config().default_agent_id.clone();
+    let active = host.active_agent_identity(&default)?;
+    let claim = |agent_id: &str, kind| {
+        anyhow::Error::new(AgentRecoveryConstructorQuarantine {
+            agent_id: agent_id.into(),
+            incarnation: active.incarnation,
+            kind,
+        })
+    };
+    let strict = ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing;
+    let rolled_back = |error| {
+        mark_persistence_failure(
+            error,
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Callback,
+            None,
+        )
+    };
+    let certified = rolled_back(claim(&default, strict));
+    let indeterminate = mark_persistence_failure(
+        claim(&default, strict),
+        PersistenceCertainty::Indeterminate,
+        PersistenceFailurePhase::Commit,
+        None,
+    );
+    assert!(
+        RuntimeHost::deferrable_default_constructor_failure(&default, &certified, || Ok(Some(
+            active.clone()
+        )),)
+        .is_some()
+    );
+
+    let mut different_incarnation = active.clone();
+    different_incarnation.incarnation += 1;
+    let mut deleting = active.clone();
+    deleting.status = AgentRegistryStatus::Deleting;
+    for (label, error, readback) in [
+        (
+            "incarnation changed",
+            &certified,
+            Ok(Some(different_incarnation)),
+        ),
+        ("not active", &certified, Ok(Some(deleting))),
+        ("identity missing", &certified, Ok(None)),
+        (
+            "identity read failed",
+            &certified,
+            Err(anyhow!("read failed")),
+        ),
+    ] {
+        assert!(
+            RuntimeHost::deferrable_default_constructor_failure(&default, error, || readback)
+                .is_none(),
+            "{label} must remain fatal",
+        );
+    }
+
+    let uncertified = rolled_back(anyhow!("unattributed constructor failure"));
+    let fallback = rolled_back(claim("fallback", strict));
+    let untagged = claim(&default, strict);
+    let provider_recovery = rolled_back(claim(
+        &default,
+        ConstructorQuarantineSource::ProviderRecoverySourceUnproven,
+    ));
+    for (label, error) in [
+        ("uncertified", &uncertified),
+        ("not the configured default", &fallback),
+        ("uncertain commit", &indeterminate),
+        ("no rollback proof", &untagged),
+        ("provider recovery", &provider_recovery),
+    ] {
+        assert!(
+            RuntimeHost::deferrable_default_constructor_failure(&default, error, || {
+                panic!("{label} must fail before reading identity")
+            })
+            .is_none(),
+            "{label} must remain fatal",
+        );
+    }
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_reference_missing_on_default_agent_keeps_daemon_serving() -> anyhow::Result<()> {
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime_db::{
+        evidence::append_message_tx,
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
+        repositories::upsert_turn_record_tx,
+    };
+    use crate::types::{
+        AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+        TurnRecord, TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+    };
+
+    let (_home, host) = canonical_test_host();
+    let isolated = host.config().default_agent_id.clone();
+    seed_observed_startup_owner(&host, "a-healthy").await;
+    seed_observed_startup_owner(&host, &isolated).await;
+    let incarnation = host.active_agent_identity(&isolated)?.incarnation;
+    let scope = InputEvidenceScope {
+        agent_id: isolated.clone(),
+        identity_incarnation: incarnation,
+    };
+    let source = MessageEnvelope::new(
+        isolated.clone(),
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "original input".into(),
+        },
+    );
+    let turn_id = "turn-strict-reference-default";
+    host.runtime_db().transaction(|tx| {
+        let (source, _) = append_message_tx(tx, &source)?;
+        let mut turn = TurnRecord::new(&isolated, turn_id, 1);
+        turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+        turn.input_message_ids = vec![source.id.clone()];
+        turn.terminal = Some(TurnTerminalSummary {
+            kind: TurnTerminalKind::Completed,
+            reason: None,
+            no_brief_reason: None,
+            completed_at: chrono::Utc::now(),
+            duration_ms: 1,
+        });
+        upsert_turn_record_tx(tx, &turn)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope,
+            &[
+                CanonicalInputEvidence::Message(source),
+                CanonicalInputEvidence::Turn(turn),
+            ],
+        )?;
+        Ok(())
+    })?;
+    host.runtime_db().connection()?.execute(
+        "DELETE FROM messages WHERE agent_id=?1 AND evidence_id=?2",
+        rusqlite::params![isolated, source.id],
+    )?;
+
+    let config = host.config().as_ref().clone();
+    host.shutdown().await?;
+    drop(host);
+    {
+        // Offline preparation must reject the very same certified failure,
+        // even though daemon startup may defer it to default_activation.
+        let lease =
+            crate::runtime_db::RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+        let error = RuntimeHost::prepare_runtime_storage_with_maintenance_lease(&config, &lease)
+            .expect_err("strict preparation must not defer constructor isolation");
+        let failure = error
+            .downcast_ref::<crate::runtime::AgentRecoveryConstructorQuarantine>()
+            .expect("strict preparation must return the certified constructor failure");
+        assert_eq!(failure.agent_id, isolated);
+        assert_eq!(failure.incarnation, incarnation);
+        assert_eq!(
+            failure.kind,
+            crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing,
+        );
+        assert_eq!(
+            crate::runtime_db::persistence_certainty(&error),
+            Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted),
+        );
+    }
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+    let observation = StartupObservation::with_id("startup_default_strict_reference".into());
+    host.begin_quarantine_report(&observation).await;
+    let (_, dispatch) = host.recover_startup_deferred_observed(&observation).await?;
+    // Unified default-agent semantics (#4976): a certified C-class failure
+    // isolates the default agent too; the daemon and healthy peers keep
+    // serving instead of taking the whole node down.
+    assert!(host.try_get_loaded_runtime("a-healthy").await.is_some());
+    assert!(host.try_get_loaded_runtime(&isolated).await.is_none());
+    assert!(host.agent_is_quarantined(&isolated, incarnation).await);
+    let (agents, omitted) = host.quarantined_agent_activity().await;
+    assert_eq!(omitted, 0);
+    assert_eq!(agents.as_slice().len(), 1);
+    assert_eq!(agents[0].agent_id, isolated);
+    assert_eq!(
+        agents[0].reason,
+        holon_client::wire::RuntimeActivityQuarantineReason::BootstrapStateInconsistent
+    );
+    assert_eq!(
+        agents[0].detail_code,
+        Some(
+            holon_client::wire::RuntimeActivityQuarantineDetailCode::InputEvidenceReferenceMissing
+        )
+    );
+    dispatch.release();
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> anyhow::Result<()> {
     const CHILD_TEST: &str = "HOLON_PROVIDER_RECOVERY_STARTUP_CHILD_TEST";
     let thread = std::thread::current();
@@ -639,6 +1022,7 @@ async fn quarantine_retries_only_on_demand_and_serializes_concurrent_requests() 
             generation,
             crate::daemon::QuarantineStage::StorageConstructor,
             crate::daemon::QuarantineReason::ProjectionChanged,
+            None,
             tokio::time::Instant::now() - Duration::from_secs(15),
         );
     }

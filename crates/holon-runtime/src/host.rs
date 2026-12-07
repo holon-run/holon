@@ -1357,6 +1357,22 @@ impl RuntimeHost {
         config: &AppConfig,
         lease: &crate::runtime_db::RuntimeDbLock,
     ) -> Result<()> {
+        Self::prepare_runtime_storage_inner(config, lease, None)
+    }
+
+    pub(crate) fn prepare_runtime_storage_for_daemon_startup_with_maintenance_lease(
+        config: &AppConfig,
+        lease: &crate::runtime_db::RuntimeDbLock,
+        startup: &crate::startup::StartupObservation,
+    ) -> Result<()> {
+        Self::prepare_runtime_storage_inner(config, lease, Some(startup))
+    }
+
+    fn prepare_runtime_storage_inner(
+        config: &AppConfig,
+        lease: &crate::runtime_db::RuntimeDbLock,
+        startup: Option<&crate::startup::StartupObservation>,
+    ) -> Result<()> {
         anyhow::ensure!(
             lease.path() == config.runtime_db_maintenance_lock_path(),
             "runtime maintenance lease path mismatch"
@@ -1375,12 +1391,58 @@ impl RuntimeHost {
             tracing::info!("skipping pre-server runtime preparation: no default agent configured");
             return Ok(());
         };
-        RuntimeHandle::prepare_runtime_storage(
+        let result = RuntimeHandle::prepare_runtime_storage(
             agent_id.clone(),
             config.agent_root_dir().join(&agent_id),
             InitialWorkspaceBinding::Detached,
-            runtime_db,
-        )
+            runtime_db.clone(),
+        );
+        if let (Some(startup), Err(error)) = (startup, &result) {
+            if let Some(failure) = Self::deferrable_default_constructor_failure(
+                &config.default_agent_id,
+                error,
+                || {
+                    runtime_db
+                        .agent_identities()
+                        .latest_for_mutation(&config.default_agent_id)
+                },
+            ) {
+                // Only default_activation may re-check and record the isolation.
+                tracing::warn!(
+                    target: "holon::daemon::lifecycle",
+                    startup_id = %startup.startup_id,
+                    agent_id = %failure.agent_id,
+                    incarnation = failure.incarnation,
+                    detail_code = "input_evidence_reference_missing",
+                    "deferred to default_activation"
+                );
+                return Ok(());
+            }
+        }
+        result
+    }
+
+    fn deferrable_default_constructor_failure<'a>(
+        configured_default: &str,
+        error: &'a anyhow::Error,
+        read_identity: impl FnOnce() -> Result<Option<AgentIdentityRecord>>,
+    ) -> Option<&'a crate::runtime::AgentRecoveryConstructorQuarantine> {
+        use crate::runtime_db::{
+            input_evidence_snapshot::ConstructorQuarantineSource, persistence_certainty,
+            PersistenceCertainty,
+        };
+        let failure = error.downcast_ref::<crate::runtime::AgentRecoveryConstructorQuarantine>()?;
+        if failure.kind != ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing
+            || failure.agent_id != configured_default
+            || persistence_certainty(error) != Some(PersistenceCertainty::DefinitelyNotCommitted)
+        {
+            return None;
+        }
+        let identity = read_identity().ok()??;
+        (identity.agent_id == configured_default
+            && identity.status == AgentRegistryStatus::Active
+            && identity.incarnation == failure.incarnation)
+            .then_some(failure)
     }
 
     pub fn new(config: AppConfig) -> Result<Self> {
@@ -6112,6 +6174,25 @@ impl RuntimeHost {
         self.inner.runtimes.read().await.quarantines.count()
     }
 
+    /// Live quarantined agents in this boot's in-memory generation, from
+    /// one snapshot read: sorted by agent_id, bounded like the persisted
+    /// quarantine report, with the omitted remainder reported alongside so
+    /// `quarantined_agent_count == quarantined_agents.len()` stays
+    /// explainable (#4711, #4976). Never an admission input.
+    pub async fn quarantined_agent_activity(
+        &self,
+    ) -> (
+        Vec<holon_client::wire::RuntimeActivityQuarantinedAgent>,
+        usize,
+    ) {
+        self.inner
+            .runtimes
+            .read()
+            .await
+            .quarantines
+            .activity_wire_snapshot()
+    }
+
     /// Operator-scoped explicit resolution for a stopped deletion job.
     ///
     /// Only a `NeedsAttention` job is resolvable. Abandoning returns the
@@ -8291,8 +8372,20 @@ impl RuntimeHost {
                             failure.agent_id == agent_id
                                 && failure.incarnation == identity.incarnation
                         })
-                        .map(|_| {
-                            crate::daemon::QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
+                        .map(|failure| {
+                            use crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource;
+                            match failure.kind {
+                                ConstructorQuarantineSource::ProviderRecoverySourceUnproven => (
+                                    crate::daemon::QuarantineReason::CurrentProviderRecoveryEvidenceUnproven,
+                                    None,
+                                ),
+                                ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing => (
+                                    crate::daemon::QuarantineReason::BootstrapStateInconsistent,
+                                    Some(
+                                        holon_daemon::quarantine::QuarantineDetailCode::InputEvidenceReferenceMissing,
+                                    ),
+                                ),
+                            }
                         });
                     #[cfg(any(
                         all(test, holon_lib_test_shard = "d"),
@@ -8305,9 +8398,9 @@ impl RuntimeHost {
                                 failure.agent_id == agent_id
                                     && failure.incarnation == identity.incarnation
                             })
-                            .map(|_| crate::daemon::QuarantineReason::ProjectionChanged)
+                            .map(|_| (crate::daemon::QuarantineReason::ProjectionChanged, None))
                     });
-                    if let Some(local_reason) = local_reason {
+                    if let Some((local_reason, detail_code)) = local_reason {
                         registry.next_generation = registry.next_generation.saturating_add(1);
                         let failure = registry.quarantines.record(
                             agent_id,
@@ -8315,6 +8408,7 @@ impl RuntimeHost {
                             generation,
                             crate::daemon::QuarantineStage::StorageConstructor,
                             local_reason,
+                            detail_code,
                             tokio::time::Instant::now(),
                         );
                         tracing::warn!(
@@ -33326,7 +33420,16 @@ mod tests {
 
     async fn seed_observed_startup_owner(host: &RuntimeHost, agent_id: &str) {
         host.create_named_agent(agent_id, None).await.unwrap();
-        let runtime = host.try_get_loaded_runtime(agent_id).await.unwrap();
+        // `create_named_agent` only bootstraps newly created agents; an
+        // existing identity (the default agent in `canonical_test_host`)
+        // needs an explicit activation before the fixture can seed state.
+        let runtime = match host.try_get_loaded_runtime(agent_id).await {
+            Some(runtime) => runtime,
+            None => host
+                .activate_agent(agent_id, RuntimeActivationReason::AgentLifecycle)
+                .await
+                .unwrap(),
+        };
         crate::runtime::tests::support::persist_timer_creation_for_restart(
             &runtime,
             &startup_timer_fixture(
