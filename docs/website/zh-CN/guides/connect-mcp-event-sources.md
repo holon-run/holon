@@ -105,8 +105,8 @@ holon config mcp show team-events
 
 ```json
 {
-  "mcp": {
-    "installations": {
+  "connectors": {
+    "instances": {
       "team-events": {
         "enabled": true,
         "transport": "streamable_http",
@@ -146,10 +146,10 @@ holon config mcp sync
 
 ## 2. 为 Agent 授予受限权限
 
-仅注册 installation 不会自动向任何 Agent 开放访问。使用 `holon config mcp grant` 授权给指定 Agent（或用 `'*'` 表示全部 Agent），至少传一个 `--tool` 或 `--event`：
+仅注册 installation 不会自动向任何 Agent 开放访问。使用 `holon config connector bind` 授权给指定 Agent（或用 `'*'` 表示全部 Agent），用 `--tool` 指定暴露的工具、用 `--event` 绑定事件；两者均不传时会暴露全部工具：
 
 ```bash
-holon config mcp grant main team-events \
+holon config connector bind --agent main --connector team-events \
   --tool lookup_item \
   --event example.events \
   --allow-arg repo=example/project
@@ -158,7 +158,7 @@ holon config mcp grant main team-events \
 如需限制事件的投递模式，在 `--event` 之后加 `--delivery poll` 或 `--delivery stream`：
 
 ```bash
-holon config mcp grant main team-events \
+holon config connector bind --agent main --connector team-events \
   --event example.events \
   --allow-arg repo=example/project \
   --delivery poll
@@ -280,18 +280,18 @@ printf '{"repo":"example/project","include_history":true}\n' | \
 
   移除操作会递增 binding 的 `generation`、取消已就绪的等待声明、将 binding 标记为 `revoked`，并停止后台 worker（回收对应的 `stdio` 子进程），确保迟到事件不会再次写入。删除 Agent 时，系统会自动取消该 Agent 名下所有活跃的 MCP 订阅 worker。
 
-- **撤销部分或全部 grant（`config mcp revoke`）：** 从精确的 `(agent, installation)` grant 中移除指定工具或事件；不带 `--tool`/`--event` 调用时会删除整个精确 grant：
+- **撤销部分或全部 grant（`config connector unbind`）：** 从精确的 `(agent, installation)` grant 中移除指定工具或事件；不带 `--tool`/`--event` 调用时会删除整个精确 grant：
 
   ```bash
   # 移除指定工具或事件：
-  holon config mcp revoke main team-events --tool lookup_item --event example.events
+  holon config connector unbind --agent main --connector team-events --tool lookup_item --event example.events
   # 清空所有工具但保留事件：
-  holon config mcp revoke main team-events --tool '*'
+  holon config connector unbind --agent main --connector team-events --tool '*'
   # 删除整个精确 grant：
-  holon config mcp revoke main team-events
+  holon config connector unbind --agent main --connector team-events
   ```
 
-  如果另一个 grant 仍覆盖你正在撤销的权限（例如通配 grant），`revoke` 会失败且不写入；请先清空或收窄更宽的 grant。受影响的订阅会停止，恢复访问后需要重新添加。
+  如果另一个 grant 仍覆盖你正在撤销的权限（例如通配 grant），`unbind` 会失败且不写入；请先清空或收窄更宽的 grant。受影响的订阅会停止，恢复访问后需要重新添加。
 
 - **停用 installation（`config mcp disable`）：** 阻止所有订阅与工具调用，同时保留定义和 grant，之后可以重新启用（`holon config mcp enable` 会先校验定义）：
 
@@ -307,7 +307,7 @@ printf '{"repo":"example/project","include_history":true}\n' | \
 
 ## 安全边界
 
-- **由操作者掌管的注册表与凭据：** 只有操作者能定义 installation（`mcp.installations`）、grant（`mcp.grants`）以及凭据 profile（`$HOLON_HOME/credentials.json`）。Agent 无法自行指定任意可执行路径、HTTP URL 或凭据 profile 名称。
+- **由操作者掌管的注册表与凭据：** 只有操作者能定义 installation（`connectors.instances`）、grant（`connectors.bindings`）以及凭据 profile（`$HOLON_HOME/credentials.json`）。Agent 无法自行指定任意可执行路径、HTTP URL 或凭据 profile 名称。
 - **Agent 隔离：** Agent 子进程（`HOLON_CALLER_*`）只能查看或管理自己的订阅，并只能调用授予自身的工具。跨 Agent 访问返回 `403 agent_scope_denied`；缺少 grant 时 fail-closed 返回 `403 mcp_grant_denied` 或 `404 source_unavailable`。
 - **宿主侧凭据实体化：** 凭据模板展开与 OAuth token 刷新都在 runtime 宿主进程内部完成，刷新后的 OAuth 状态会原子写回 `$HOLON_HOME/credentials.json`。Agent 的 shell 环境始终接触不到原始密钥。
 - **按 grant 裁剪的提示词目录与 schema 缓存：** 注入 Agent 提示词的 MCP 目录会按该 Agent 已启用的 grant 裁剪；`$HOLON_HOME/mcp/<installation-id>/` 下的物化文件只包含公开的工具与事件 schema，不会包含凭据或密钥。

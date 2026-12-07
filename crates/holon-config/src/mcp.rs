@@ -1,7 +1,7 @@
 //! Connector installation registry and per-agent operator grant configuration.
 //!
-//! Connector installations and grants live in Holon's configuration
-//! (`$HOLON_HOME/config.toml`), while secrets live in `$HOLON_HOME/credentials.json`.
+//! Connector instances and bindings live in Holon's configuration
+//! (`$HOLON_HOME/config.json`), while secrets live in `$HOLON_HOME/credentials.json`.
 //! Agents never supply executable paths, HTTP URLs, or credential profile names.
 
 use super::*;
@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 use url::Url;
 
-mod grant_edit;
+mod binding_edit;
 
 pub const DEFAULT_MCP_MIN_POLL_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_MCP_CONNECT_TIMEOUT_MS: u64 = 30_000;
@@ -25,17 +25,17 @@ fn default_true() -> bool {
 #[serde(try_from = "UnvalidatedConnectorConfigFile")]
 pub struct ConnectorConfigFile {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub installations: BTreeMap<String, ConnectorInstallationConfigFile>,
+    pub instances: BTreeMap<String, ConnectorInstanceConfigFile>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub grants: Vec<ConnectorAgentGrantConfigFile>,
+    pub bindings: Vec<ConnectorBindingConfigFile>,
 }
 
 #[derive(Deserialize)]
 struct UnvalidatedConnectorConfigFile {
-    #[serde(default)]
-    installations: BTreeMap<String, ConnectorInstallationConfigFile>,
-    #[serde(default)]
-    grants: Vec<ConnectorAgentGrantConfigFile>,
+    #[serde(default, alias = "installations")]
+    instances: BTreeMap<String, ConnectorInstanceConfigFile>,
+    #[serde(default, alias = "grants")]
+    bindings: Vec<ConnectorBindingConfigFile>,
 }
 
 impl TryFrom<UnvalidatedConnectorConfigFile> for ConnectorConfigFile {
@@ -43,39 +43,34 @@ impl TryFrom<UnvalidatedConnectorConfigFile> for ConnectorConfigFile {
 
     fn try_from(raw: UnvalidatedConnectorConfigFile) -> Result<Self> {
         let config = Self {
-            installations: raw.installations,
-            grants: raw.grants,
+            instances: raw.instances,
+            bindings: raw.bindings,
         };
         config.validate()?;
         Ok(config)
     }
 }
 
-pub type McpConfigFile = ConnectorConfigFile;
-pub type McpInstallationConfigFile = ConnectorInstallationConfigFile;
-pub type McpTransportConfigFile = ConnectorTransportConfigFile;
-pub type McpAgentGrantConfigFile = ConnectorAgentGrantConfigFile;
-
 impl ConnectorConfigFile {
     pub fn is_empty(&self) -> bool {
-        self.installations.is_empty() && self.grants.is_empty()
+        self.instances.is_empty() && self.bindings.is_empty()
     }
 
-    /// Validate the complete registry after editing, including grants that
+    /// Validate the complete registry after editing, including bindings that
     /// may have been affected by replacing an installation's transport.
     pub fn validate(&self) -> Result<()> {
-        for (connector_id, installation) in &self.installations {
+        for (connector_id, installation) in &self.instances {
             installation.validate(connector_id)?;
         }
-        for grant in &self.grants {
+        for grant in &self.bindings {
             if !grant.events.is_empty()
                 && self
-                    .installations
+                    .instances
                     .get(&grant.connector_id)
                     .is_some_and(|cfg| !cfg.transport.is_mcp())
             {
                 bail!(
-                    "connector '{}' does not support event grants (MCP only)",
+                    "connector '{}' does not support event bindings (MCP only)",
                     grant.connector_id
                 );
             }
@@ -84,22 +79,22 @@ impl ConnectorConfigFile {
     }
 
     /// Resolve a single granted installation and the delivery modes admitted
-    /// by its grants for `agent_id` and the supplied arguments.
+    /// by its bindings for `agent_id` and the supplied arguments.
     ///
     /// Enforces deterministic binding:
-    /// - 0 matching granted installations -> `SourceUnavailable`
-    /// - >1 matching granted installations when `installation_id` is omitted -> `AmbiguousSource`
+    /// - 0 matching granted instances -> `SourceUnavailable`
+    /// - >1 matching granted instances when `installation_id` is omitted -> `AmbiguousSource`
     /// - constrained `allowed_arguments` missing or mismatched -> `GrantDenied`
-    pub fn resolve_event_grant<'a>(
+    pub fn resolve_event_binding<'a>(
         &'a self,
         agent_id: &str,
         installation_id: Option<&str>,
         event_name: &str,
         arguments: &serde_json::Map<String, Value>,
-    ) -> std::result::Result<ResolvedMcpEventGrant<'a>, McpGrantError> {
+    ) -> std::result::Result<ResolvedMcpEventBinding<'a>, McpBindingError> {
         let event_name = event_name.trim();
         if event_name.is_empty() {
-            return Err(McpGrantError::GrantDenied(
+            return Err(McpBindingError::GrantDenied(
                 "event_name must not be empty".to_string(),
             ));
         }
@@ -107,21 +102,21 @@ impl ConnectorConfigFile {
         if let Some(explicit_id) = installation_id {
             let explicit_id = explicit_id.trim();
             let Some(installation) = self
-                .installations
+                .instances
                 .get(explicit_id)
                 .filter(|cfg| cfg.enabled && cfg.transport.is_mcp())
             else {
-                return Err(McpGrantError::SourceUnavailable(format!(
+                return Err(McpBindingError::SourceUnavailable(format!(
                     "MCP installation '{explicit_id}' is not configured, disabled, or not an MCP connector"
                 )));
             };
-            let matching_grants: Vec<&McpEventGrantConfigFile> = self
-                .grants_for_agent_installation(agent_id, explicit_id)
+            let matching_grants: Vec<&McpEventBindingConfigFile> = self
+                .bindings_for_agent_instance(agent_id, explicit_id)
                 .flat_map(|grant| grant.events.iter())
                 .filter(|ev| ev.event_name == event_name)
                 .collect();
             if matching_grants.is_empty() {
-                return Err(McpGrantError::SourceUnavailable(format!(
+                return Err(McpBindingError::SourceUnavailable(format!(
                     "agent '{agent_id}' is not granted event '{event_name}' on installation '{explicit_id}'"
                 )));
             }
@@ -130,7 +125,7 @@ impl ConnectorConfigFile {
                 .filter(|grant| grant.admits_arguments(arguments))
                 .peekable();
             if matching_arguments.peek().is_none() {
-                return Err(McpGrantError::GrantDenied(format!(
+                return Err(McpBindingError::GrantDenied(format!(
                     "subscription arguments for '{event_name}' on '{explicit_id}' are outside operator grant"
                 )));
             }
@@ -140,7 +135,7 @@ impl ConnectorConfigFile {
                 poll |= grant.allows_delivery("poll");
                 stream |= grant.allows_delivery("stream");
             }
-            return Ok(ResolvedMcpEventGrant {
+            return Ok(ResolvedMcpEventBinding {
                 installation_id: explicit_id.to_string(),
                 installation,
                 poll,
@@ -149,9 +144,9 @@ impl ConnectorConfigFile {
         }
 
         let mut candidate_ids = BTreeSet::new();
-        for grant in self.grants.iter().filter(|g| g.matches_agent(agent_id)) {
+        for grant in self.bindings.iter().filter(|g| g.matches_agent(agent_id)) {
             if !self
-                .installations
+                .instances
                 .get(&grant.connector_id)
                 .is_some_and(|cfg| cfg.enabled && cfg.transport.is_mcp())
             {
@@ -163,14 +158,14 @@ impl ConnectorConfigFile {
         }
 
         match candidate_ids.len() {
-            0 => Err(McpGrantError::SourceUnavailable(format!(
+            0 => Err(McpBindingError::SourceUnavailable(format!(
                 "no granted MCP installation offers event '{event_name}' for agent '{agent_id}'"
             ))),
             1 => {
                 let only_id = candidate_ids.into_iter().next().unwrap();
-                self.resolve_event_grant(agent_id, Some(&only_id), event_name, arguments)
+                self.resolve_event_binding(agent_id, Some(&only_id), event_name, arguments)
             }
-            _ => Err(McpGrantError::AmbiguousSource {
+            _ => Err(McpBindingError::AmbiguousSource {
                 event_name: event_name.to_string(),
                 candidates: candidate_ids.into_iter().collect(),
             }),
@@ -179,25 +174,25 @@ impl ConnectorConfigFile {
 
     /// Resolve an operator-granted installation and check whether `tool_name`
     /// is granted for `agent_id`.
-    pub fn resolve_tool_grant<'a>(
+    pub fn resolve_tool_binding<'a>(
         &'a self,
         agent_id: &str,
         installation_id: &str,
         tool_name: &str,
-    ) -> std::result::Result<&'a ConnectorInstallationConfigFile, McpGrantError> {
+    ) -> std::result::Result<&'a ConnectorInstanceConfigFile, McpBindingError> {
         let installation_id = installation_id.trim();
         let tool_name = tool_name.trim();
         let Some(installation) = self
-            .installations
+            .instances
             .get(installation_id)
             .filter(|cfg| cfg.enabled)
         else {
-            return Err(McpGrantError::SourceUnavailable(format!(
+            return Err(McpBindingError::SourceUnavailable(format!(
                 "MCP installation '{installation_id}' is not configured or disabled"
             )));
         };
         let granted = self
-            .grants_for_agent_installation(agent_id, installation_id)
+            .bindings_for_agent_instance(agent_id, installation_id)
             .any(|grant| {
                 grant
                     .tools
@@ -205,7 +200,7 @@ impl ConnectorConfigFile {
                     .any(|allowed| allowed == "*" || allowed == tool_name)
             });
         if !granted {
-            return Err(McpGrantError::GrantDenied(format!(
+            return Err(McpBindingError::GrantDenied(format!(
                 "agent '{agent_id}' is not granted tool '{tool_name}' on installation '{installation_id}'"
             )));
         }
@@ -214,31 +209,28 @@ impl ConnectorConfigFile {
 
     /// Return the granted installation and the filter of allowed tool names for
     /// `agent_id`. `None` filter means the operator explicitly granted `"*"`.
-    pub fn resolve_tool_list_grant<'a>(
+    pub fn resolve_tool_list_binding<'a>(
         &'a self,
         agent_id: &str,
         installation_id: &str,
     ) -> std::result::Result<
-        (
-            &'a ConnectorInstallationConfigFile,
-            Option<BTreeSet<String>>,
-        ),
-        McpGrantError,
+        (&'a ConnectorInstanceConfigFile, Option<BTreeSet<String>>),
+        McpBindingError,
     > {
         let installation_id = installation_id.trim();
         let Some(installation) = self
-            .installations
+            .instances
             .get(installation_id)
             .filter(|cfg| cfg.enabled)
         else {
-            return Err(McpGrantError::SourceUnavailable(format!(
+            return Err(McpBindingError::SourceUnavailable(format!(
                 "MCP installation '{installation_id}' is not configured or disabled"
             )));
         };
         let mut any_grant = false;
         let mut wildcard = false;
         let mut allowed = BTreeSet::new();
-        for grant in self.grants_for_agent_installation(agent_id, installation_id) {
+        for grant in self.bindings_for_agent_instance(agent_id, installation_id) {
             if !grant.tools.is_empty() {
                 any_grant = true;
             }
@@ -251,19 +243,19 @@ impl ConnectorConfigFile {
             }
         }
         if !any_grant {
-            return Err(McpGrantError::GrantDenied(format!(
-                "agent '{agent_id}' has no tool grants on installation '{installation_id}'"
+            return Err(McpBindingError::GrantDenied(format!(
+                "agent '{agent_id}' has no tool bindings on installation '{installation_id}'"
             )));
         }
         Ok((installation, if wildcard { None } else { Some(allowed) }))
     }
 
-    /// List enabled installations for which `agent_id` has at least one event or tool grant.
-    pub fn list_granted_installations(&self, agent_id: &str) -> Vec<GrantedMcpInstallationSummary> {
-        let mut by_id: BTreeMap<String, GrantedMcpInstallationSummary> = BTreeMap::new();
-        for grant in self.grants.iter().filter(|g| g.matches_agent(agent_id)) {
+    /// List enabled instances for which `agent_id` has at least one event or tool grant.
+    pub fn list_bound_instances(&self, agent_id: &str) -> Vec<BoundMcpInstanceSummary> {
+        let mut by_id: BTreeMap<String, BoundMcpInstanceSummary> = BTreeMap::new();
+        for grant in self.bindings.iter().filter(|g| g.matches_agent(agent_id)) {
             let Some(installation) = self
-                .installations
+                .instances
                 .get(&grant.connector_id)
                 .filter(|cfg| cfg.enabled)
             else {
@@ -274,7 +266,7 @@ impl ConnectorConfigFile {
                 continue;
             }
             let entry = by_id.entry(grant.connector_id.clone()).or_insert_with(|| {
-                GrantedMcpInstallationSummary {
+                BoundMcpInstanceSummary {
                     installation_id: grant.connector_id.clone(),
                     transport: installation.transport.kind_str().to_string(),
                     has_credential_profile: installation.credential_profile.is_some(),
@@ -298,15 +290,15 @@ impl ConnectorConfigFile {
         by_id.into_values().collect()
     }
 
-    fn grants_for_agent_installation<'a, 'b>(
+    fn bindings_for_agent_instance<'a, 'b>(
         &'a self,
         agent_id: &'b str,
         installation_id: &'b str,
-    ) -> impl Iterator<Item = &'a ConnectorAgentGrantConfigFile> + 'b
+    ) -> impl Iterator<Item = &'a ConnectorBindingConfigFile> + 'b
     where
         'a: 'b,
     {
-        self.grants
+        self.bindings
             .iter()
             .filter(move |g| g.connector_id == installation_id && g.matches_agent(agent_id))
     }
@@ -330,7 +322,7 @@ impl McpSessionScope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ConnectorInstallationConfigFile {
+pub struct ConnectorInstanceConfigFile {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,7 +359,7 @@ pub struct ConnectorInstallationConfigFile {
     pub exclusive_keys: Vec<String>,
 }
 
-impl ConnectorInstallationConfigFile {
+impl ConnectorInstanceConfigFile {
     pub fn validate(&self, installation_id: &str) -> Result<()> {
         let trimmed = installation_id.trim();
         if trimmed.is_empty()
@@ -571,25 +563,25 @@ impl ConnectorTransportConfigFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ConnectorAgentGrantConfigFile {
+pub struct ConnectorBindingConfigFile {
     /// Exact agent ID, or `"*"` for an explicit operator-wide grant.
     pub agent_id: String,
     #[serde(alias = "installation_id")]
     pub connector_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub events: Vec<McpEventGrantConfigFile>,
+    pub events: Vec<McpEventBindingConfigFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
 }
 
-impl ConnectorAgentGrantConfigFile {
+impl ConnectorBindingConfigFile {
     pub fn matches_agent(&self, agent_id: &str) -> bool {
         self.agent_id == "*" || self.agent_id == agent_id
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct McpEventGrantConfigFile {
+pub struct McpEventBindingConfigFile {
     pub event_name: String,
     /// Required exact argument constraints. Every constrained key must be
     /// present and equal in the subscription arguments; omitted keys or
@@ -601,7 +593,7 @@ pub struct McpEventGrantConfigFile {
     pub allowed_delivery: Vec<String>,
 }
 
-impl McpEventGrantConfigFile {
+impl McpEventBindingConfigFile {
     pub fn admits_arguments(&self, supplied: &serde_json::Map<String, Value>) -> bool {
         for (key, expected) in &self.allowed_arguments {
             let Some(actual) = supplied.get(key) else {
@@ -624,14 +616,14 @@ impl McpEventGrantConfigFile {
 }
 
 #[derive(Debug, Clone)]
-pub struct ResolvedMcpEventGrant<'a> {
+pub struct ResolvedMcpEventBinding<'a> {
     pub installation_id: String,
-    pub installation: &'a ConnectorInstallationConfigFile,
+    pub installation: &'a ConnectorInstanceConfigFile,
     poll: bool,
     stream: bool,
 }
 
-impl ResolvedMcpEventGrant<'_> {
+impl ResolvedMcpEventBinding<'_> {
     pub fn allows_delivery(&self, mode: &str) -> bool {
         match mode {
             "poll" => self.poll,
@@ -642,7 +634,7 @@ impl ResolvedMcpEventGrant<'_> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-pub struct GrantedMcpInstallationSummary {
+pub struct BoundMcpInstanceSummary {
     pub installation_id: String,
     pub transport: String,
     pub has_credential_profile: bool,
@@ -651,10 +643,10 @@ pub struct GrantedMcpInstallationSummary {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum McpGrantError {
+pub enum McpBindingError {
     #[error("{0}")]
     SourceUnavailable(String),
-    #[error("multiple MCP installations match event '{event_name}': {candidates:?}")]
+    #[error("multiple MCP instances match event '{event_name}': {candidates:?}")]
     AmbiguousSource {
         event_name: String,
         candidates: Vec<String>,
@@ -725,19 +717,19 @@ tools = ["list"]
         assert_eq!(from_toml.connectors, from_json.connectors);
         assert!(from_toml
             .connectors
-            .resolve_tool_grant("reader", "demo", "list")
+            .resolve_tool_binding("reader", "demo", "list")
             .is_ok());
         assert!(from_toml
             .connectors
-            .resolve_tool_grant("other", "demo", "list")
+            .resolve_tool_binding("other", "demo", "list")
             .is_err());
         let json = serde_json::to_value(&from_json).unwrap();
         assert!(json.get("mcp").is_none());
-        let grant = &json["connectors"]["grants"][0];
-        assert_eq!(grant["connector_id"], "demo");
-        assert!(grant.get("installation_id").is_none());
+        let binding = &json["connectors"]["bindings"][0];
+        assert_eq!(binding["connector_id"], "demo");
+        assert!(binding.get("installation_id").is_none());
         let toml = toml::to_string(&from_toml).unwrap();
-        assert!(toml.contains("[connectors.installations.demo]"));
+        assert!(toml.contains("[connectors.instances.demo]"));
         assert!(toml.contains("connector_id = \"demo\""));
         assert!(!toml.contains("installation_id"));
     }
@@ -787,9 +779,9 @@ tools = ["list"]
 
     fn sample_config() -> ConnectorConfigFile {
         let mut cfg = ConnectorConfigFile::default();
-        cfg.installations.insert(
+        cfg.instances.insert(
             "github-work".into(),
-            ConnectorInstallationConfigFile {
+            ConnectorInstanceConfigFile {
                 enabled: true,
                 description: None,
                 transport: ConnectorTransportConfigFile::StreamableHttp {
@@ -806,9 +798,9 @@ tools = ["list"]
                 exclusive_keys: Vec::new(),
             },
         );
-        cfg.installations.insert(
+        cfg.instances.insert(
             "github-personal".into(),
-            ConnectorInstallationConfigFile {
+            ConnectorInstanceConfigFile {
                 enabled: true,
                 description: None,
                 transport: ConnectorTransportConfigFile::Stdio {
@@ -826,20 +818,20 @@ tools = ["list"]
                 exclusive_keys: Vec::new(),
             },
         );
-        cfg.grants.push(ConnectorAgentGrantConfigFile {
+        cfg.bindings.push(ConnectorBindingConfigFile {
             agent_id: "agent-1".into(),
             connector_id: "github-work".into(),
-            events: vec![McpEventGrantConfigFile {
+            events: vec![McpEventBindingConfigFile {
                 event_name: "github.repo.events".into(),
                 allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),
                 allowed_delivery: vec!["poll".into()],
             }],
             tools: vec!["get_pr".into()],
         });
-        cfg.grants.push(ConnectorAgentGrantConfigFile {
+        cfg.bindings.push(ConnectorBindingConfigFile {
             agent_id: "agent-1".into(),
             connector_id: "github-personal".into(),
-            events: vec![McpEventGrantConfigFile {
+            events: vec![McpEventBindingConfigFile {
                 event_name: "github.repo.events".into(),
                 allowed_arguments: BTreeMap::from([("repo".into(), json!("me/personal"))]),
                 allowed_delivery: Vec::new(),
@@ -857,18 +849,18 @@ tools = ["list"]
             .unwrap()
             .clone();
         let err = cfg
-            .resolve_event_grant("agent-1", None, "github.repo.events", &args)
+            .resolve_event_binding("agent-1", None, "github.repo.events", &args)
             .unwrap_err();
         assert_eq!(
             err,
-            McpGrantError::AmbiguousSource {
+            McpBindingError::AmbiguousSource {
                 event_name: "github.repo.events".into(),
                 candidates: vec!["github-personal".into(), "github-work".into()],
             }
         );
 
         let resolved = cfg
-            .resolve_event_grant("agent-1", Some("github-work"), "github.repo.events", &args)
+            .resolve_event_binding("agent-1", Some("github-work"), "github.repo.events", &args)
             .expect("explicit installation binds");
         assert_eq!(resolved.installation_id, "github-work");
     }
@@ -880,7 +872,7 @@ tools = ["list"]
         let agent_id = "agent-1";
         let installation_id = "github-work";
         let exact = cfg
-            .grants
+            .bindings
             .iter_mut()
             .find(|grant| grant.agent_id == agent_id && grant.connector_id == installation_id)
             .unwrap();
@@ -890,13 +882,13 @@ tools = ["list"]
         wildcard.events[0].allowed_arguments =
             BTreeMap::from([("repo".into(), json!("other/repo"))]);
         wildcard.events[0].allowed_delivery = vec!["stream".into()];
-        cfg.grants.push(wildcard);
+        cfg.bindings.push(wildcard);
 
         let args = json!({ "repo": "holon-run/holon" });
         for matching_wildcard in [false, true] {
             if matching_wildcard {
                 let wildcard = cfg
-                    .grants
+                    .bindings
                     .iter_mut()
                     .find(|grant| grant.agent_id == "*")
                     .unwrap();
@@ -904,7 +896,7 @@ tools = ["list"]
             }
             for _ in 0..2 {
                 let resolved = cfg
-                    .resolve_event_grant(
+                    .resolve_event_binding(
                         agent_id,
                         Some(installation_id),
                         event_name,
@@ -913,7 +905,7 @@ tools = ["list"]
                     .unwrap();
                 assert!(resolved.allows_delivery("poll"));
                 assert_eq!(resolved.allows_delivery("stream"), matching_wildcard);
-                cfg.grants.reverse();
+                cfg.bindings.reverse();
             }
         }
     }
@@ -927,14 +919,14 @@ tools = ["list"]
             json!({}),
         ] {
             let err = cfg
-                .resolve_event_grant(
+                .resolve_event_binding(
                     "agent-1",
                     Some("github-work"),
                     "github.repo.events",
                     bad.as_object().unwrap(),
                 )
                 .unwrap_err();
-            assert!(matches!(err, McpGrantError::GrantDenied(_)));
+            assert!(matches!(err, McpBindingError::GrantDenied(_)));
         }
     }
 
@@ -942,15 +934,15 @@ tools = ["list"]
     fn tool_grant_is_fail_closed() {
         let cfg = sample_config();
         assert!(cfg
-            .resolve_tool_grant("agent-1", "github-work", "get_pr")
+            .resolve_tool_binding("agent-1", "github-work", "get_pr")
             .is_ok());
         assert!(matches!(
-            cfg.resolve_tool_grant("agent-1", "github-work", "delete_repo"),
-            Err(McpGrantError::GrantDenied(_))
+            cfg.resolve_tool_binding("agent-1", "github-work", "delete_repo"),
+            Err(McpBindingError::GrantDenied(_))
         ));
         assert!(matches!(
-            cfg.resolve_tool_grant("agent-2", "github-work", "get_pr"),
-            Err(McpGrantError::GrantDenied(_))
+            cfg.resolve_tool_binding("agent-2", "github-work", "get_pr"),
+            Err(McpBindingError::GrantDenied(_))
         ));
     }
 
@@ -973,7 +965,7 @@ tools = ["list"]
             "transport": "stdio",
             "program": "/usr/local/bin/playwright-mcp"
         });
-        let parsed: ConnectorInstallationConfigFile = serde_json::from_value(raw).unwrap();
+        let parsed: ConnectorInstanceConfigFile = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.idle_ttl_secs(), 0);
         assert_eq!(parsed.session_scope(), McpSessionScope::PerAgent);
         assert!(parsed.exclusive_keys.is_empty());
@@ -986,7 +978,7 @@ tools = ["list"]
             "session_scope": "shared",
             "exclusive_keys": ["chrome-profile:/tmp/profile-a"]
         });
-        let pooled: ConnectorInstallationConfigFile = serde_json::from_value(pooled_raw).unwrap();
+        let pooled: ConnectorInstanceConfigFile = serde_json::from_value(pooled_raw).unwrap();
         assert_eq!(pooled.idle_ttl_secs(), 300);
         assert_eq!(pooled.session_scope(), McpSessionScope::Shared);
         assert_eq!(pooled.exclusive_keys, vec!["chrome-profile:/tmp/profile-a"]);

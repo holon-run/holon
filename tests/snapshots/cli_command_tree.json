@@ -648,33 +648,7 @@
     "aliases": []
   },
   {
-    "path": "config.connector.disable",
-    "positionals": [
-      {
-        "name": "connector_id",
-        "value_name": "CONNECTOR_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.connector.enable",
-    "positionals": [
-      {
-        "name": "connector_id",
-        "value_name": "CONNECTOR_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.connector.grant",
+    "path": "config.connector.bind",
     "positionals": [
       {
         "name": "agent_id",
@@ -739,6 +713,32 @@
     "aliases": []
   },
   {
+    "path": "config.connector.disable",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.enable",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
     "path": "config.connector.list",
     "positionals": [],
     "flags": [],
@@ -758,7 +758,33 @@
     "aliases": []
   },
   {
-    "path": "config.connector.revoke",
+    "path": "config.connector.show",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.sync",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.unbind",
     "positionals": [
       {
         "name": "agent_id",
@@ -803,32 +829,6 @@
         "required": false
       }
     ],
-    "aliases": []
-  },
-  {
-    "path": "config.connector.show",
-    "positionals": [
-      {
-        "name": "connector_id",
-        "value_name": "CONNECTOR_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.connector.sync",
-    "positionals": [
-      {
-        "name": "connector_id",
-        "value_name": "CONNECTOR_ID",
-        "index": null,
-        "required": false
-      }
-    ],
-    "flags": [],
     "aliases": []
   },
   {

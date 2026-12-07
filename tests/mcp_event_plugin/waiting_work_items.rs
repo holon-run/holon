@@ -71,12 +71,12 @@ async fn subscription_wakes_waiting_work_items(reasons: &'static [&'static str])
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.connectors.installations.insert(
+    config.stored_config.connectors.instances.insert(
         "github-work".into(),
-        McpInstallationConfigFile {
+        ConnectorInstanceConfigFile {
             enabled: true,
             description: None,
-            transport: McpTransportConfigFile::StreamableHttp {
+            transport: ConnectorTransportConfigFile::StreamableHttp {
                 url: format!("{mcp_base}/mcp"),
             },
             credential_profile: None,
@@ -93,11 +93,11 @@ async fn subscription_wakes_waiting_work_items(reasons: &'static [&'static str])
     config
         .stored_config
         .connectors
-        .grants
-        .push(McpAgentGrantConfigFile {
+        .bindings
+        .push(ConnectorBindingConfigFile {
             agent_id: "default".into(),
             connector_id: "github-work".into(),
-            events: vec![McpEventGrantConfigFile {
+            events: vec![McpEventBindingConfigFile {
                 event_name: "github.pr.checks".into(),
                 allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),
                 allowed_delivery: vec!["poll".into()],

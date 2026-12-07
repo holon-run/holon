@@ -519,14 +519,14 @@ holon config mcp add team-events \
   --credential team-mcp \
   --description "团队事件源"
 holon config mcp sync team-events
-holon config mcp grant main team-events \
+holon config connector bind --agent main --connector team-events \
   --tool lookup_item \
   --event example.events \
   --allow-arg repo=example/project
 holon config mcp show team-events
 holon config mcp disable team-events
 holon config mcp enable team-events
-holon config mcp revoke main team-events --tool lookup_item
+holon config connector unbind --agent main --connector team-events --tool lookup_item
 holon config mcp remove team-events
 ```
 

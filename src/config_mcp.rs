@@ -1,13 +1,14 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
-    cli::{ConfigConnectorCommands, ConnectorSessionScope},
+    cli::{ConfigConnectorCommands, ConnectorBindingTarget, ConnectorSessionScope},
     config::{
         credential_store_path, load_credential_store_at, load_persisted_config_at,
         normalize_credential_profile_id, validate_http_connector_credential_profile,
-        McpAgentGrantConfigFile, McpConfigFile, McpEventGrantConfigFile, McpInstallationConfigFile,
-        McpSessionScope, McpTransportConfigFile, PersistedConfigTransaction,
+        ConnectorBindingConfigFile, ConnectorConfigFile, ConnectorInstanceConfigFile,
+        ConnectorTransportConfigFile, McpEventBindingConfigFile, McpSessionScope,
+        PersistedConfigTransaction,
     },
-    mcp::schema,
+    mcp::{invalidate_scoped_indexes, schema},
     types::ids::validate_agent_id_format,
 };
 use serde_json::{json, Value};
@@ -16,7 +17,7 @@ use std::path::Path;
 
 pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
     if super::cli_invocation_context()?.is_some() {
-        bail!("holon config mcp is a local operator-only command");
+        bail!("holon config connector is a local operator-only command");
     }
     let path = super::config_file_path();
     let home = path
@@ -25,27 +26,27 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
     let response = match command {
         ConfigConnectorCommands::List => {
             let mcp = load_persisted_config_at(&path)?.connectors;
-            let installations: Vec<_> = mcp
-                .installations
+            let instances: Vec<_> = mcp
+                .instances
                 .iter()
                 .map(|(id, installation)| installation_summary(id, installation))
                 .collect();
-            json!({ "installations": installations })
+            json!({ "instances": instances })
         }
         ConfigConnectorCommands::Show {
             connector_id: installation_id,
         } => {
             let mcp = load_persisted_config_at(&path)?.connectors;
             let installation = get_installation(&mcp, &installation_id)?;
-            let grants: Vec<_> = mcp
-                .grants
+            let bindings: Vec<_> = mcp
+                .bindings
                 .iter()
                 .filter(|grant| grant.connector_id == installation_id)
                 .map(grant_summary)
                 .collect();
             json!({
-                "installation": installation_summary(&installation_id, installation),
-                "grants": grants,
+                "instance": installation_summary(&installation_id, installation),
+                "bindings": bindings,
             })
         }
         ConfigConnectorCommands::Sync {
@@ -61,7 +62,7 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
                     vec![(id, installation)]
                 }
                 None => mcp
-                    .installations
+                    .instances
                     .iter()
                     .filter(|(_, installation)| installation.enabled)
                     .map(|(id, installation)| (id.as_str(), installation))
@@ -81,7 +82,7 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
                 };
                 rows.push(row);
             }
-            json!({ "installations": rows })
+            json!({ "instances": rows })
         }
         command => {
             let addition = match &command {
@@ -97,6 +98,16 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
                 } => Some(installation_id.clone()),
                 _ => None,
             };
+            let invalidation = match &command {
+                ConfigConnectorCommands::Unbind { target, .. } => {
+                    let (agent, id) = binding_target(target)?;
+                    Some((agent.to_owned(), id.to_owned()))
+                }
+                ConfigConnectorCommands::Remove { connector_id } => {
+                    Some(("*".to_owned(), connector_id.clone()))
+                }
+                _ => None,
+            };
             let transaction = PersistedConfigTransaction::begin(&path)?;
             let mut config = transaction.load()?;
             let response = edit(home, &mut config.connectors, command)?;
@@ -106,12 +117,17 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
                 schema::remove_installation_cache(home, &id)?;
             }
             drop(transaction);
+            if let Some((agent, id)) = invalidation {
+                if let Err(error) = invalidate_scoped_indexes(home, &agent, &id) {
+                    eprintln!("warning: configuration saved; scoped connector index cleanup failed: {error}");
+                }
+            }
             if let Some((id, installation)) = addition
                 .as_deref()
                 .and_then(|id| {
                     config
                         .connectors
-                        .installations
+                        .instances
                         .get(id)
                         .map(|config| (id, config))
                 })
@@ -129,7 +145,27 @@ pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
     super::print_json(&response)
 }
 
-fn edit(home: &Path, mcp: &mut McpConfigFile, command: ConfigConnectorCommands) -> Result<Value> {
+fn binding_target(target: &ConnectorBindingTarget) -> Result<(&str, &str)> {
+    match (
+        target.agent.as_deref(),
+        target.connector.as_deref(),
+        target.agent_id.as_deref(),
+        target.installation_id.as_deref(),
+    ) {
+        (Some(agent), Some(id), None, None) | (None, None, Some(agent), Some(id)) => {
+            Ok((agent, id))
+        }
+        _ => bail!(
+            "specify --agent and --connector together, or use both legacy positional arguments"
+        ),
+    }
+}
+
+fn edit(
+    home: &Path,
+    mcp: &mut ConnectorConfigFile,
+    command: ConfigConnectorCommands,
+) -> Result<Value> {
     match command {
         ConfigConnectorCommands::Add {
             connector_id: installation_id,
@@ -156,26 +192,28 @@ fn edit(home: &Path, mcp: &mut McpConfigFile, command: ConfigConnectorCommands) 
             super::mcp::validate_segment(&installation_id, "installation ID")?;
             let transport = match (mcp_stdio, mcp_http, openapi, graphql, jsonrpc) {
                 (Some(program), None, None, None, None) => {
-                    McpTransportConfigFile::Stdio { program, args }
+                    ConnectorTransportConfigFile::Stdio { program, args }
                 }
                 (None, Some(url), None, None, None) => {
-                    McpTransportConfigFile::StreamableHttp { url }
+                    ConnectorTransportConfigFile::StreamableHttp { url }
                 }
-                (None, None, Some(url), None, None) => McpTransportConfigFile::Openapi {
+                (None, None, Some(url), None, None) => ConnectorTransportConfigFile::Openapi {
                     url,
                     schema_url,
                     headers: parse_pairs(&headers, "--header", str::to_owned)?,
                 },
-                (None, None, None, Some(url), None) => McpTransportConfigFile::Graphql { url },
+                (None, None, None, Some(url), None) => {
+                    ConnectorTransportConfigFile::Graphql { url }
+                }
                 (None, None, None, None, Some(url)) => {
-                    McpTransportConfigFile::Jsonrpc { url, schema_url }
+                    ConnectorTransportConfigFile::Jsonrpc { url, schema_url }
                 }
                 _ => bail!("specify exactly one connector transport"),
             };
-            let installation = McpInstallationConfigFile {
+            let installation = ConnectorInstanceConfigFile {
                 enabled: !disabled
                     && mcp
-                        .installations
+                        .instances
                         .get(&installation_id)
                         .is_none_or(|old| old.enabled),
                 description,
@@ -199,7 +237,7 @@ fn edit(home: &Path, mcp: &mut McpConfigFile, command: ConfigConnectorCommands) 
             installation.validate(&installation_id)?;
             validate_credential_binding(home, &installation)?;
             let response = installation_summary(&installation_id, &installation);
-            mcp.installations.insert(installation_id, installation);
+            mcp.instances.insert(installation_id, installation);
             Ok(response)
         }
         ConfigConnectorCommands::Enable {
@@ -212,28 +250,25 @@ fn edit(home: &Path, mcp: &mut McpConfigFile, command: ConfigConnectorCommands) 
             connector_id: installation_id,
         } => {
             get_installation(mcp, &installation_id)?;
-            mcp.installations.remove(&installation_id);
-            let before = mcp.grants.len();
-            mcp.grants
+            mcp.instances.remove(&installation_id);
+            let before = mcp.bindings.len();
+            mcp.bindings
                 .retain(|grant| grant.connector_id != installation_id);
             Ok(json!({
                 "installation_id": installation_id,
                 "removed": true,
-                "removed_grants": before - mcp.grants.len(),
+                "removed_bindings": before - mcp.bindings.len(),
             }))
         }
-        ConfigConnectorCommands::Grant {
+        ConfigConnectorCommands::Bind {
             target,
             tools,
             events,
             allow_args,
             delivery,
         } => {
-            let (agent_id, installation_id) = match (target.agent, target.connector, target.agent_id, target.installation_id) {
-                (Some(agent), Some(id), None, None) | (None, None, Some(agent), Some(id)) => (agent, id),
-                _ => bail!("specify --agent and --connector together, or use both legacy positional arguments"),
-            };
-            validate_agent_selector(&agent_id)?;
+            let (agent_id, installation_id) = binding_target(&target)?;
+            validate_agent_selector(agent_id)?;
             if events.is_empty() && (!allow_args.is_empty() || !delivery.is_empty()) {
                 bail!("--allow-arg and --delivery require --event");
             }
@@ -245,30 +280,32 @@ fn edit(home: &Path, mcp: &mut McpConfigFile, command: ConfigConnectorCommands) 
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let grants: Vec<_> = events
+            let tools = if tools.is_empty() && events.is_empty() {
+                vec!["*".to_owned()]
+            } else {
+                tools
+            };
+            let event_bindings: Vec<_> = events
                 .into_iter()
-                .map(|event_name| McpEventGrantConfigFile {
+                .map(|event_name| McpEventBindingConfigFile {
                     event_name,
                     allowed_arguments: allowed_arguments.clone(),
                     allowed_delivery: allowed_delivery.clone(),
                 })
                 .collect();
-            validate_credential_binding(home, get_installation(mcp, &installation_id)?)?;
-            mcp.upsert_grant(&agent_id, &installation_id, &tools, &grants)?;
-            Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "granted": true }))
+            validate_credential_binding(home, get_installation(mcp, installation_id)?)?;
+            mcp.upsert_binding(agent_id, installation_id, &tools, &event_bindings)?;
+            Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "bound": true }))
         }
-        ConfigConnectorCommands::Revoke {
+        ConfigConnectorCommands::Unbind {
             target,
             tools,
             events,
         } => {
-            let (agent_id, installation_id) = match (target.agent, target.connector, target.agent_id, target.installation_id) {
-                (Some(agent), Some(id), None, None) | (None, None, Some(agent), Some(id)) => (agent, id),
-                _ => bail!("specify --agent and --connector together, or use both legacy positional arguments"),
-            };
-            validate_agent_selector(&agent_id)?;
-            mcp.revoke_grant(&agent_id, &installation_id, &tools, &events)?;
-            Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "revoked": true }))
+            let (agent_id, installation_id) = binding_target(&target)?;
+            validate_agent_selector(agent_id)?;
+            mcp.remove_binding(agent_id, installation_id, &tools, &events)?;
+            Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "unbound": true }))
         }
         ConfigConnectorCommands::List
         | ConfigConnectorCommands::Show { .. }
@@ -278,7 +315,7 @@ fn edit(home: &Path, mcp: &mut McpConfigFile, command: ConfigConnectorCommands) 
 
 fn validate_credential_binding(
     home: &Path,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
 ) -> Result<()> {
     if installation.transport.is_mcp() {
         return Ok(());
@@ -295,24 +332,27 @@ fn validate_credential_binding(
     validate_http_connector_credential_profile(profile)
 }
 
-fn get_installation<'a>(mcp: &'a McpConfigFile, id: &str) -> Result<&'a McpInstallationConfigFile> {
+fn get_installation<'a>(
+    mcp: &'a ConnectorConfigFile,
+    id: &str,
+) -> Result<&'a ConnectorInstanceConfigFile> {
     super::mcp::validate_segment(id, "installation ID")?;
-    mcp.installations
+    mcp.instances
         .get(id)
         .ok_or_else(|| anyhow!("unknown MCP installation '{id}'"))
 }
 
-fn set_enabled(mcp: &mut McpConfigFile, id: &str, enabled: bool) -> Result<Value> {
+fn set_enabled(mcp: &mut ConnectorConfigFile, id: &str, enabled: bool) -> Result<Value> {
     let old = get_installation(mcp, id)?;
     if enabled {
         old.validate(id)?;
     }
-    let installation = mcp.installations.get_mut(id).unwrap();
+    let installation = mcp.instances.get_mut(id).unwrap();
     installation.enabled = enabled;
     Ok(installation_summary(id, installation))
 }
 
-fn installation_summary(id: &str, installation: &McpInstallationConfigFile) -> Value {
+fn installation_summary(id: &str, installation: &ConnectorInstanceConfigFile) -> Value {
     json!({
         "installation_id": id,
         "enabled": installation.enabled,
@@ -327,7 +367,7 @@ fn installation_summary(id: &str, installation: &McpInstallationConfigFile) -> V
     })
 }
 
-fn grant_summary(grant: &McpAgentGrantConfigFile) -> Value {
+fn grant_summary(grant: &ConnectorBindingConfigFile) -> Value {
     let events: Vec<_> = grant
         .events
         .iter()
@@ -390,7 +430,7 @@ mod tests {
     #[test]
     fn openapi_add_rejects_reserved_static_header_names_without_echoing_values() -> Result<()> {
         let home = tempfile::tempdir()?;
-        let mut config = McpConfigFile::default();
+        let mut config = ConnectorConfigFile::default();
         let error = edit(
             home.path(),
             &mut config,
@@ -408,7 +448,7 @@ mod tests {
         assert!(error.contains("hOsT"));
         assert!(error.contains("reserved"));
         assert!(!error.contains("fixture-value"));
-        assert!(config.installations.is_empty());
+        assert!(config.instances.is_empty());
         Ok(())
     }
 
@@ -419,7 +459,7 @@ mod tests {
         let mut profile =
             CredentialProfileFile::new(CredentialKind::BearerToken, "test-secret".into());
         for transport in ["--openapi", "--graphql", "--jsonrpc"] {
-            let mut config = McpConfigFile::default();
+            let mut config = ConnectorConfigFile::default();
             let add = [
                 "add",
                 "service",
@@ -429,7 +469,7 @@ mod tests {
                 "test",
             ];
             let grant = [
-                "grant",
+                "bind",
                 "--agent",
                 "agent-a",
                 "--connector",
@@ -449,7 +489,7 @@ mod tests {
             for value in ["test-secret", "test-template", "x-test-header"] {
                 assert!(!error.contains(value));
             }
-            assert!(config.installations.is_empty());
+            assert!(config.instances.is_empty());
 
             // An operator can add a valid profile, then rotate it before granting.
             let templates = std::mem::take(&mut profile.headers);
@@ -464,10 +504,10 @@ mod tests {
             for value in ["test-secret", "test-template", "x-test-header"] {
                 assert!(!error.contains(value));
             }
-            assert!(config.grants.is_empty());
+            assert!(config.bindings.is_empty());
         }
 
-        let mut config = McpConfigFile::default();
+        let mut config = ConnectorConfigFile::default();
         let add = [
             "add",
             "service",
@@ -477,7 +517,7 @@ mod tests {
             "test",
         ];
         let grant = [
-            "grant",
+            "bind",
             "--agent",
             "agent-a",
             "--connector",
@@ -487,7 +527,7 @@ mod tests {
         ];
         edit(home.path(), &mut config, command(&add))?;
         edit(home.path(), &mut config, command(&grant))?;
-        assert_eq!(config.grants.len(), 1);
+        assert_eq!(config.bindings.len(), 1);
         Ok(())
     }
 }

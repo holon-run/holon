@@ -84,16 +84,16 @@ holon (v0.61.0)
 │   │       ├── complete Complete a headless PKCE OAuth login session
 │   │       ├── refresh  Refresh an OAuth credential profile
 │   │       └── logout   Remove a local OAuth profile and pending login sessions
-│   ├── mcp     MCP plugin host configuration
-│   │   ├── add     Register or replace an MCP installation
-│   │   ├── sync    Materialize public MCP tool and event schemas
-│   │   ├── list    List configured MCP installations
-│   │   ├── show    Show an MCP installation and its grants
-│   │   ├── enable  Enable an MCP installation
-│   │   ├── disable Disable an MCP installation
-│   │   ├── remove  Remove an MCP installation, its grants, and schema cache
-│   │   ├── grant   Grant an agent access to MCP tools or events
-│   │   └── revoke  Revoke MCP tool or event grants from an agent
+│   ├── connector  Manage connector instances and bindings (alias: mcp)
+│   │   ├── add     Register or replace a connector instance
+│   │   ├── sync    Materialize public tool and event schemas
+│   │   ├── list    List configured connector instances
+│   │   ├── show    Show a connector instance and its bindings
+│   │   ├── enable  Enable a connector instance
+│   │   ├── disable Disable a connector instance
+│   │   ├── remove  Remove a connector instance, its bindings, and schema cache
+│   │   ├── bind    Bind an instance to an agent, optionally limiting exposure
+│   │   └── unbind  Remove all or part of an agent's binding
 │   ├── models  Model catalog and discovery
 │   │   ├── list    List available models
 │   │   └── refresh Refresh discovered models for a provider
@@ -163,10 +163,10 @@ holon (v0.61.0)
 │       ├── list    List MCP event subscriptions for this agent
 │       ├── status  Show status and health for one MCP event subscription
 │       └── remove  Remove an MCP event subscription
-├── mcp          Discover and invoke host-managed MCP plugin tools
-│   ├── list     List granted MCP plugin installations for an agent
-│   ├── tools    List granted tools on an MCP plugin installation
-│   └── call     Invoke a granted tool on an MCP plugin installation through the runtime host
+├── connector    Discover and invoke host-managed connector tools (alias: mcp)
+│   ├── list     List connector instances bound to an agent
+│   ├── tools    List exposed tools on a bound connector
+│   └── call     Invoke an exposed tool through the runtime host
 ├── skills         Manage skills
 │   ├── catalog    List Skill Library catalog
 │   ├── add        Add a skill to the library
@@ -536,7 +536,7 @@ holon config providers list      # All registered providers (configuration plane
 holon config model-providers list # Resolved providers with availability and media capability
 holon config models list         # Ready selectable models (--all shows the full catalog)
 holon config credentials list    # Stored credential profiles
-holon config mcp list            # Configured MCP plugin installations
+holon config connector list      # Configured connector instances
 ```
 
 Stable script-facing JSON contracts currently cover `holon config schema`,
@@ -604,25 +604,26 @@ holon config mcp add team-events \
   --credential team-mcp \
   --description "Team event source"
 holon config mcp sync team-events
-holon config mcp grant main team-events \
+holon config connector bind --agent main --connector team-events \
   --tool lookup_item \
   --event example.events \
   --allow-arg repo=example/project
 holon config mcp show team-events
 holon config mcp disable team-events
 holon config mcp enable team-events
-holon config mcp revoke main team-events --tool lookup_item
+holon config connector unbind --agent main --connector team-events --tool lookup_item
 holon config mcp remove team-events
 ```
 
-All `config mcp` commands are local operator-only and refuse to run from an
-agent CLI context. `add` accepts either `--stdio <PROGRAM>` (with optional
-`--arg` and `--env KEY=TEMPLATE`) or `--http <URL>`, writes config
+All `config connector` commands are local operator-only and refuse to run from an
+agent CLI context. `config mcp` is an alias. For MCP, `add` accepts either
+`--stdio <PROGRAM>` (with optional `--arg` and `--env KEY=TEMPLATE`) or
+`--http <URL>`, writes config
 transactionally, and attempts one schema sync into
 `$HOLON_HOME/mcp/<installation-id>/` (a sync failure warns without rolling back
 the write); re-running `add` replaces the stored definition while keeping the
-`enabled` flag and existing grants. `sync` without an ID syncs all enabled
-installations, and `remove` deletes the installation, its grants, and its
+`enabled` flag and existing bindings. `sync` without an ID syncs all enabled
+instances, and `remove` deletes the instance, its bindings, and its
 schema cache. See [Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md)
 and [MCP Plugin Host](./configuration.md#mcp-plugin-host) for full workflow and
 configuration details.
@@ -788,22 +789,20 @@ and `holon inbox ack`. `sub remove <BINDING_ID>` fences the binding generation
 and cancels armed wait claims before stopping the worker so late events cannot
 be re-admitted after shutdown.
 
-### MCP plugin tools
+### Connector tools
 
 ```bash
-holon mcp list [--agent ID]
-holon mcp tools <INSTALLATION_ID> [--agent ID]
-holon mcp call <INSTALLATION_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--args-stdin] [--agent ID]
+holon connector list [--agent ID]
+holon connector tools <CONNECTOR_ID> [--agent ID]
+holon connector call <CONNECTOR_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--args-stdin] [--agent ID]
 ```
 
-`holon mcp` inspects and invokes operator-granted MCP plugin tools through the
-running Holon runtime host so agent shells never receive raw credentials.
+`holon connector` (alias `holon mcp`) inspects and invokes tools on bound
+instances through the runtime host without handing raw credentials to agent shells.
 
-- `list` returns enabled installations for which the target agent holds at least
-  one event or tool grant.
-- `tools <INSTALLATION_ID>` discovers tools on the installation and returns only
-  those allowed by the agent's `mcp.grants` entry.
-- `call <INSTALLATION_ID> <TOOL_NAME>` executes the granted tool on the host.
+- `list` returns enabled instances bound to the target agent.
+- `tools <CONNECTOR_ID>` lists the tools exposed by the agent's bindings.
+- `call <CONNECTOR_ID> <TOOL_NAME>` executes an exposed tool on the host.
   Each `--arg KEY=VALUE` parses `VALUE` as a JSON literal (number, boolean,
   array, object, or `null`) when valid and otherwise treats it as a plain
   string. `--args-json` must be a JSON object; any `--arg` key overrides the
@@ -816,11 +815,13 @@ types use `.bin`), then replaced in the tool result with
 `{ "type": "image", "mime_type": "...", "byte_len": N, "saved_path": "..." }`.
 Text blocks are returned unchanged.
 
-Only installations and tools granted in `$HOLON_HOME/config.json` are visible or
-callable. Agent subprocesses may target only themselves; cross-agent requests
-fail with `403 agent_scope_denied`, and ungranted installations or tools fail
-with `403 mcp_grant_denied` (or `404 source_unavailable` when an installation is
-missing or disabled). Requires a running runtime.
+Agent subprocesses may target only themselves; cross-agent requests fail with
+`403 agent_scope_denied`. For MCP, an unbound instance or a tool name outside
+the binding is rejected with `403 mcp_grant_denied` (or
+`404 source_unavailable` when the instance is missing or disabled).
+The `connectors.bindings[].tools` list limits catalog exposure and invocation
+by tool name; it is not a parameter-level authorization policy. Requires a
+running runtime.
 
 ### Terminal UI
 

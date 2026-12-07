@@ -819,9 +819,9 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 
 MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/config.json` 顶层的 `mcp` 对象下。该结构未纳入 `holon config schema`；请使用 `holon config mcp`（仅限本地操作者）管理 installation 与 grant。只有在需要配置 CLI 未暴露的会话池字段（`idle_ttl_secs`、`session_scope` 和 `exclusive_keys`）时，才直接编辑 `config.json`。runtime 宿主会在每次新的 MCP 操作（列出 installation、列出或调用工具、添加订阅）时读取已持久化的 `config.json`。已在运行中的订阅 worker 会继续沿用启动时的配置快照，直到重新添加订阅或重启 daemon。完整操作流程见[连接 MCP 事件源与工具](../guides/connect-mcp-event-sources.md)。
 
-### `mcp.installations.<id>`
+### `connectors.instances.<id>`
 
-`mcp.installations` 下的每个键注册一个由操作者管理的 MCP 服务器（installation ID 的 UTF-8 编码长度为 1–128 字节，不得包含空白字符或控制字符，且不能为 `.` 或 `..`）：
+`connectors.instances` 下的每个键注册一个由操作者管理的 MCP 服务器（installation ID 的 UTF-8 编码长度为 1–128 字节，不得包含空白字符或控制字符，且不能为 `.` 或 `..`）：
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -843,14 +843,14 @@ MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/conf
 
 对于 `stdio` 类型的 installation，`env` 的值可以引用从所绑定凭据 profile 解析的占位符：`{{secret}}`、`{{username}}`、`{{password}}`、`{{access_token}}`、`{{refresh_token}}`，或 profile 的 `fields` 映射中存储的任意自定义键 `{{field}}`。模板仅在宿主进程内部展开，若引用的字段缺失或为空则 fail-closed 拒绝；Agent 的 shell 环境永远不会收到原始凭据。对于 `streamable_http` 类型的 installation，HTTP 认证直接从绑定的凭据 profile 提供（bearer token、用户名/密码、自定义渲染请求头或 OAuth 状态）。
 
-### `mcp.grants`
+### `connectors.bindings`
 
-`mcp.grants` 是按 Agent 配置授权条目的数组：
+`connectors.bindings` 是按 Agent 配置授权条目的数组：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `agent_id` | string | 精确的 Agent ID，或用 `"*"` 匹配全部 Agent |
-| `installation_id` | string | 在 `mcp.installations` 下声明的 installation 键名 |
+| `connector_id` | string | 在 `connectors.instances` 下声明的 installation 键名 |
 | `events` | array | 事件 grant 列表；每项包含 `event_name`（string）、可选的 `allowed_arguments`（object）以及可选的 `allowed_delivery`（string list） |
 | `tools` | string_list | 该 installation 上允许调用的工具名称列表，或用 `"*"` 允许服务器暴露的全部工具 |
 
@@ -868,7 +868,7 @@ holon config mcp add team-events \
   --credential team-events \
   --min-poll-interval-ms 2000
 
-holon config mcp grant main team-events \
+holon config connector bind --agent main --connector team-events \
   --tool lookup_item \
   --event example.events \
   --allow-arg repo=example/project
@@ -878,8 +878,8 @@ holon config mcp grant main team-events \
 
 ```json
 {
-  "mcp": {
-    "installations": {
+  "connectors": {
+    "instances": {
       "team-events": {
         "enabled": true,
         "transport": "streamable_http",
@@ -888,10 +888,10 @@ holon config mcp grant main team-events \
         "min_poll_interval_ms": 2000
       }
     },
-    "grants": [
+    "bindings": [
       {
         "agent_id": "main",
-        "installation_id": "team-events",
+        "connector_id": "team-events",
         "events": [
           {
             "event_name": "example.events",
