@@ -62,10 +62,6 @@
         {
           "label": "版本发布",
           "href": "https://github.com/holon-run/holon/releases"
-        },
-        {
-          "label": "京ICP备2026085724号",
-          "href": "https://beian.miit.gov.cn/"
         }
       ]
     }
@@ -132,10 +128,6 @@
     {
       "label": "Releases",
       "href": "https://github.com/holon-run/holon/releases"
-    },
-    {
-      "label": "京ICP备2026085724号",
-      "href": "https://beian.miit.gov.cn/"
     }
   ],
   "socialLinks": [
