@@ -84,6 +84,12 @@ order: 11
 
 ### Provider 配置
 
+Provider 写入沿用 `config set` 的 daemon 探测规则。显式设置 `HOLON_HOME`
+且未设置 `HOLON_HTTP_ADDR` 时，只探测选定的 Unix socket，不探测默认 HTTP
+端口。通过 HTTP 探测时（使用已配置或默认地址，或显式设置 `HOLON_HTTP_ADDR`），
+Provider 写入针对应答 daemon 的配置文件，不要求该路径与 CLI 一致。
+`config providers list` 仍读取 CLI 的本地文件。
+
 `providers set/remove/headers` 与 `credentials set/remove` 在本地守护进程可达时通过 API 写入，stdout 回报 `applied_via: "daemon_api"` 和 `reload_generation`。重载异步执行；移除未持久化的 provider 时返回 `not_configured`，不会安排新重载。守护进程不可达时离线写入，回报 `applied_via: "offline_store"`，不含 `reload_generation`；API 拒绝时不会回退。凭据 API 写入仅使用 Unix socket 或 loopback IP，并要求守护进程使用相同的配置路径。
 
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
@@ -96,6 +102,10 @@ order: 11
 | `holon config providers doctor` | `<PROVIDER>` | none | JSON provider 视图加模型链诊断 | `experimental` | 诊断细节可能变化。 |
 
 ### 凭据配置
+
+使用 daemon 时，`credentials set/remove` 要求 daemon 与 CLI 的配置文件路径一致。
+CLI 只通过 Unix socket 或回环 HTTP 发送凭据材料。
+`credentials import` 仍写入离线存储，不安排热加载。
 
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|

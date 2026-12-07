@@ -150,7 +150,9 @@ Supported live-mutable updates return `accepted_reload_scheduled`: the durable
 generation, but the request does not wait for every loaded runtime to rebuild
 its provider state. Startup-only changes return `accepted_requires_restart`.
 Removing an already absent persisted provider returns `accepted_no_change`
-without scheduling a reload.
+without scheduling a reload. `changed` reflects the accepted write effects, not
+a persisted-value diff: setting an identical provider definition or unsetting
+an absent header on an existing provider can still schedule a reload.
 Unsupported keys are rejected with structured reasons instead of silently
 editing files.
 

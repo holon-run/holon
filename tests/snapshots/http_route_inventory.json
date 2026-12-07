@@ -3801,7 +3801,7 @@
     "tag": "runtime",
     "parameters": [],
     "request_schema": "SetCredentialRequest",
-    "request_strict": false,
+    "request_strict": null,
     "response_content_types": [
       "application/json"
     ],

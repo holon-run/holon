@@ -90,6 +90,13 @@ than requiring a running daemon.
 
 ### Provider configuration
 
+Provider mutations use the same daemon discovery as `config set`. With an
+explicit `HOLON_HOME` and no `HOLON_HTTP_ADDR`, discovery uses only the selected
+Unix socket, not the default HTTP port. When discovery uses HTTP (either a
+configured/default address or an explicit `HOLON_HTTP_ADDR`), provider mutations
+target the responding daemon's config file without requiring it to match the
+CLI's. `config providers list` still reads the CLI's local file.
+
 `providers set/remove/headers` and `credentials set/remove` write through the reachable local daemon and report `applied_via: "daemon_api"` and `reload_generation` in stdout. Reload is asynchronous; removing a provider with no persisted entry returns `not_configured` without scheduling a new reload. When the daemon is unavailable, the commands write offline and report `applied_via: "offline_store"` without `reload_generation`. An API rejection does not trigger an offline write. Credential API writes require a Unix socket or a loopback IP and a daemon using the same config path.
 
 | Command | Args | Options | Output | Initial stability | Notes |
@@ -102,6 +109,11 @@ than requiring a running daemon.
 | `holon config providers doctor` | `<PROVIDER>` | none | JSON provider view plus model-chain diagnostics | `experimental` | Diagnostic details may evolve. |
 
 ### Credential configuration
+
+When using the daemon, `credentials set/remove` require its config path to match
+the CLI's. The CLI sends credential material only over a Unix socket or loopback
+HTTP. `credentials import` still writes to the offline store and does not
+schedule a reload.
 
 | Command | Args | Options | Output | Initial stability | Notes |
 |---|---|---|---|---:|---|
