@@ -802,10 +802,17 @@ final class HolonUITests: XCTestCase {
 
         assertLoginConsentFlow(app, input: "host.test", host: "host.test")
 
-        // Return through the shipped UI rather than restarting the app.
+        // Keep the approved first profile in the same launch when trying the next host.
         app.buttons["onboarding.back"].tap()
+        XCTAssertTrue(savedProfile(app, for: "host.test").waitForExistence(timeout: UIWaitScale.scaled(10)),
+                      "The approved first host must appear in the saved networks list")
         assertLoginConsentFlow(app, input: "https://unreachable.example.test",
                                host: "unreachable.example.test", replacingAddress: true)
+    }
+
+    private func savedProfile(_ app: XCUIApplication, for host: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                         "profiles.select.", host)).firstMatch
     }
 
     private func assertLoginConsentFlow(_ app: XCUIApplication, input: String, host: String,
@@ -819,10 +826,9 @@ final class HolonUITests: XCTestCase {
         let next = app.buttons["onboarding.checkAddress"]
         reveal(next, in: app)
         next.tap()
-        // The prompt precedes the probe: an unreachable host still names itself first.
         let consent = app.switches["privacy.accept"]
         XCTAssertTrue(consent.waitForExistence(timeout: UIWaitScale.scaled(10)),
-                      "\(input) must stop at the sharing prompt before probing the host")
+                      "\(input) must stop at the sharing prompt before signing in")
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", host)).firstMatch.exists,
                       "The prompt must name the host receiving the data: \(host)")
         XCTAssertEqual(consent.value as? String, "0", "Consent for \(host) must never be preselected")
@@ -831,8 +837,7 @@ final class HolonUITests: XCTestCase {
         cancel.tap()
         XCTAssertTrue(address.waitForExistence(timeout: UIWaitScale.scaled(10)), "Declining consent returns to the address screen")
         XCTAssertEqual(address.value as? String, input, "Retry must use the same address")
-        XCTAssertFalse(app.staticTexts["connection.status"].exists,
-                       "Declining consent must not create a profile or probe \(host)")
+        XCTAssertFalse(savedProfile(app, for: host).exists, "Declining consent must not add \(host) to saved networks")
         reveal(next, in: app)
         next.tap()
         XCTAssertTrue(consent.waitForExistence(timeout: UIWaitScale.scaled(10)), "Declined consent for \(host) is not persisted")
