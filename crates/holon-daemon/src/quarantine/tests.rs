@@ -103,6 +103,65 @@ fn detail_code_counts_against_the_entry_byte_budget() {
 }
 
 #[test]
+fn legacy_v1_entry_near_the_cap_survives_revalidation_and_keeps_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(FILE_NAME);
+
+    // Build the v1 entry independently of the current serializer: adding
+    // `,"detail_code":null` during revalidation would exceed the cap (#4976).
+    let mut entry_value = serde_json::json!({
+        "agent_id": "",
+        "incarnation": 1,
+        "generation": 3,
+        "stage": "storage_constructor",
+        "reason": "projection_changed",
+        "failed_at": "2026-01-01T00:00:00Z",
+    });
+    let agent_id = "a".repeat(MAX_ENTRY_BYTES - serde_json::to_vec(&entry_value)?.len());
+    entry_value["agent_id"] = serde_json::json!(agent_id);
+    assert_eq!(serde_json::to_vec(&entry_value)?.len(), MAX_ENTRY_BYTES);
+
+    let legacy = serde_json::json!({
+        "version": 1,
+        "current": {
+            "startup_id": "startup_v1_near_cap",
+            "started_at": Utc::now().to_rfc3339(),
+            "entries": [entry_value],
+            "omitted_entries": 0,
+        },
+        "history": [],
+    });
+    std::fs::write(&path, serde_json::to_vec(&legacy)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let report = read_summary(&path).expect("near-cap v1 summary must stay readable");
+    assert_eq!(report.version, 1);
+    let legacy_entry = &report.current.entries[0];
+    assert_eq!(legacy_entry.agent_id, agent_id);
+    assert_eq!(legacy_entry.detail_code, None);
+    assert!(legacy_entry.valid());
+    assert!(serde_json::to_value(legacy_entry)?
+        .get("detail_code")
+        .is_none());
+
+    // Persisting on top of the legacy file keeps its current boot in
+    // history instead of discarding it after a failed revalidation.
+    persist_quarantine_boot(
+        dir.path(),
+        QuarantineBoot::new("startup_after_v1", Utc::now(), std::iter::empty()),
+    )?;
+    let report = read_summary(&path).unwrap();
+    assert_eq!(report.version, 2);
+    assert_eq!(report.history.len(), 1);
+    assert_eq!(report.history[0].startup_id, "startup_v1_near_cap");
+    assert_eq!(report.history[0].entries[0].agent_id, agent_id);
+    Ok(())
+}
+
+#[test]
 fn quarantine_report_replaces_current_and_keeps_bounded_boot_history() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join(FILE_NAME);

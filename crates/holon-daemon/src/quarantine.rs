@@ -83,7 +83,9 @@ pub struct QuarantineEntry {
     pub stage: QuarantineStage,
     pub reason: QuarantineReason,
     /// Optional fixed detail; absent when the reason has no finer code.
-    #[serde(default)]
+    /// Skipping `None` keeps revalidated v1 entries at their original byte
+    /// length instead of growing past the 512-byte cap (#4976).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_code: Option<QuarantineDetailCode>,
     pub failed_at: DateTime<Utc>,
 }
