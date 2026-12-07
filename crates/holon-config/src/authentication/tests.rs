@@ -1,54 +1,54 @@
 use super::*;
 
 #[test]
-fn oidc_configuration_requires_https() {
-    let config = OidcProviderConfig {
-        issuer_url: "http://issuer.example".into(),
-        client_id: "holon".into(),
-        client_secret_env: None,
-        redirect_uri: None,
-    };
-    assert!(config.validate().is_err());
-}
-
-#[test]
-fn localhost_redirect_must_use_http() {
-    let mut config = OidcProviderConfig {
-        issuer_url: "https://issuer.example".into(),
-        client_id: "client".into(),
-        client_secret_env: None,
-        redirect_uri: Some("ftp://localhost/callback".into()),
-    };
-    assert!(config.validate().is_err());
-
-    config.redirect_uri = Some("http://localhost/callback".into());
-    assert!(config.validate().is_ok());
-}
-
-#[test]
-fn loopback_ip_redirect_may_use_http() {
-    let mut config = OidcProviderConfig {
-        issuer_url: "https://issuer.example".into(),
-        client_id: "client".into(),
-        client_secret_env: None,
-        redirect_uri: Some("http://127.0.0.1:7879/callback".into()),
-    };
-    assert!(config.validate().is_ok());
-
-    config.redirect_uri = Some("http://[::1]:7879/callback".into());
-    assert!(config.validate().is_ok());
-
-    config.redirect_uri = Some("http://192.168.1.5:7879/callback".into());
-    assert!(config.validate().is_err());
-
-    config.redirect_uri = Some("ftp://127.0.0.1:7879/callback".into());
-    assert!(config.validate().is_err());
-}
-
-#[test]
-fn local_auth_is_default_and_valid() {
-    assert_eq!(AuthConfig::default().mode, AuthenticationMode::Local);
-    assert!(AuthConfig::default().validate().is_ok());
+fn oidc_provider_config_validates_issuer_and_redirect_url_schemes() {
+    for (case, issuer_url, redirect_uri, expected_ok) in [
+        ("http_issuer_rejected", "http://issuer.example", None, false),
+        (
+            "ftp_localhost_redirect_rejected",
+            "https://issuer.example",
+            Some("ftp://localhost/callback"),
+            false,
+        ),
+        (
+            "http_localhost_redirect_allowed",
+            "https://issuer.example",
+            Some("http://localhost/callback"),
+            true,
+        ),
+        (
+            "http_ipv4_loopback_redirect_allowed",
+            "https://issuer.example",
+            Some("http://127.0.0.1:7879/callback"),
+            true,
+        ),
+        (
+            "http_ipv6_loopback_redirect_allowed",
+            "https://issuer.example",
+            Some("http://[::1]:7879/callback"),
+            true,
+        ),
+        (
+            "http_non_loopback_ip_redirect_rejected",
+            "https://issuer.example",
+            Some("http://192.168.1.5:7879/callback"),
+            false,
+        ),
+        (
+            "ftp_loopback_ip_redirect_rejected",
+            "https://issuer.example",
+            Some("ftp://127.0.0.1:7879/callback"),
+            false,
+        ),
+    ] {
+        let config = OidcProviderConfig {
+            issuer_url: issuer_url.into(),
+            client_id: "client".into(),
+            client_secret_env: None,
+            redirect_uri: redirect_uri.map(Into::into),
+        };
+        assert_eq!(config.validate().is_ok(), expected_ok, "case={case}");
+    }
 }
 
 fn oidc_section() -> crate::OidcConfigFile {
@@ -92,7 +92,10 @@ fn validate_auth_candidate_rejects_partial_local_oidc_states() {
 }
 
 #[test]
-fn validate_auth_candidate_accepts_whole_section_states() {
+fn auth_config_defaults_to_local_and_accepts_complete_section_states() {
+    assert_eq!(AuthConfig::default().mode, AuthenticationMode::Local);
+    assert!(AuthConfig::default().validate().is_ok());
+
     let mut file = crate::AuthConfigFile::default();
     assert!(validate_auth_candidate(&file).is_ok());
 

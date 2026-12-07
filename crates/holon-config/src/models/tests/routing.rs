@@ -775,90 +775,12 @@ fn discovery_cache_keeps_sibling_endpoint_models_separate() {
     );
 }
 
+/// Regression for #4788: discovery coverage is evaluated per route provider
+/// rather than per sub-endpoint, so `opencode-go@default` and `StaticOnly`
+/// `opencode-go@messages` cache entries both survive when enabled and drop
+/// together when the main entry opts out.
 #[test]
-fn disabled_discovery_drops_cached_endpoint_models() {
-    let mut fixture = catalog_fixture("opencode-go/kimi-k3.1-pro", &[]);
-    let opencode = ProviderId::parse("opencode-go").unwrap();
-    let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
-    fixture
-        .providers
-        .insert(opencode.clone(), built_ins.get(&opencode).unwrap().clone());
-    let model_ref = ModelRef::parse("opencode-go/kimi-k3.1-pro").unwrap();
-    fixture.model_discovery_cache.providers.insert(
-        holon_provider::model_discovery::ModelDiscoveryCacheKey::new(
-            opencode.clone(),
-            ProviderEndpointId::default_endpoint(),
-        ),
-        ProviderModelDiscoveryCache {
-            provider: opencode.clone(),
-            fetched_at: "2026-01-01T00:00:00Z".parse().unwrap(),
-            source_url: Some("https://opencode.example/v1/models".into()),
-            response_hash: Some("sha256:test".into()),
-            models: vec![BuiltInModelMetadata {
-                model_ref,
-                display_name: "Remote".into(),
-                description: "Remote discovered model.".into(),
-                context_window_tokens: Some(424_242),
-                effective_context_window_percent: 95,
-                auto_compact_token_limit: None,
-                default_max_output_tokens: None,
-                max_output_tokens_upper_limit: None,
-                default_verbosity: None,
-                tool_output_truncation_estimated_tokens: None,
-                capabilities: Default::default(),
-                reasoning_effort_options: Vec::new(),
-                source: ModelMetadataSource::RemoteDiscovered,
-                endpoint: None,
-            }],
-        },
-    );
-    let context = test_context();
-    let route = route_ref("opencode-go@default/kimi-k3.1-pro");
-    let enabled = RuntimeModelCatalog::from_config(&fixture);
-    assert_eq!(
-        enabled
-            .resolved_model_policy_for_route(&context, &route)
-            .context_window_tokens,
-        Some(424_242),
-        "an enabled endpoint serves its cached discovery metadata"
-    );
-
-    fixture.stored_config.providers.insert(
-        opencode,
-        ProviderConfigFile {
-            endpoints: [(
-                ProviderEndpointId::default_endpoint(),
-                ProviderEndpointConfigFile {
-                    discovery: Some(ProviderDiscoveryConfig::disabled()),
-                    ..Default::default()
-                },
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        },
-    );
-    let disabled = RuntimeModelCatalog::from_config(&fixture);
-    assert_ne!(
-        disabled
-            .resolved_model_policy_for_route(&context, &route)
-            .context_window_tokens,
-        Some(424_242),
-        "`disabled` must hide models cached before the opt-out"
-    );
-}
-
-/// Regression for #4788: the runtime catalog dropped every discovery cache
-/// entry attributed to a `StaticOnly` protocol sub-endpoint because coverage
-/// was evaluated per endpoint. Discovery is executed by the route provider on
-/// its main entry, so coverage is a route-provider-level property: the
-/// `opencode-go@messages` cache entries survive when `opencode-go@default`
-/// supports discovery.
-#[test]
-fn route_provider_discovery_covers_protocol_sub_endpoint_cache_entries() {
-    // The real builtin registry registers both `opencode-go` (main entry,
-    // `StaticAndDiscovery`) and `opencode-go-messages` (protocol sub-endpoint,
-    // `StaticOnly`).
+fn route_provider_discovery_covers_and_disables_default_and_sub_endpoint_cache_entries() {
     let mut fixture = catalog_fixture("opencode-go/qwen4-max", &[]);
     let opencode = ProviderId::parse("opencode-go").unwrap();
     let sub_endpoint = ProviderId::parse("opencode-go-messages").unwrap();
@@ -868,10 +790,8 @@ fn route_provider_discovery_covers_protocol_sub_endpoint_cache_entries() {
             .providers
             .insert(provider.clone(), built_ins.get(provider).unwrap().clone());
     }
-    // A listing fetched by the main entry; the decoder attributes models to
-    // their protocol endpoints (`endpoint: Some("messages")`).
     let messages = ProviderEndpointId::parse("messages").unwrap();
-    let models = [
+    let mut models: Vec<BuiltInModelMetadata> = [
         ("qwen4-max", 1_000_000usize, 262_144u32),
         ("claude-haiku-5-5", 1_000_000, 128_000),
         ("kimi-k3.1-pro", 262_144, 65_536),
@@ -897,6 +817,22 @@ fn route_provider_discovery_covers_protocol_sub_endpoint_cache_entries() {
         endpoint: Some(messages.clone()),
     })
     .collect();
+    models.push(BuiltInModelMetadata {
+        model_ref: ModelRef::new(opencode.clone(), "kimi-k3.1-pro"),
+        display_name: "Remote".into(),
+        description: "Remote discovered default-endpoint model.".into(),
+        context_window_tokens: Some(424_242),
+        effective_context_window_percent: 95,
+        auto_compact_token_limit: None,
+        default_max_output_tokens: None,
+        max_output_tokens_upper_limit: None,
+        default_verbosity: None,
+        tool_output_truncation_estimated_tokens: None,
+        capabilities: Default::default(),
+        reasoning_effort_options: Vec::new(),
+        source: ModelMetadataSource::RemoteDiscovered,
+        endpoint: None,
+    });
     fixture.model_discovery_cache.providers.insert(
         holon_provider::model_discovery::ModelDiscoveryCacheKey::new(
             opencode.clone(),
@@ -913,6 +849,14 @@ fn route_provider_discovery_covers_protocol_sub_endpoint_cache_entries() {
 
     let catalog = RuntimeModelCatalog::from_config(&fixture);
     let context = test_context();
+    let default_route = route_ref("opencode-go@default/kimi-k3.1-pro");
+    assert_eq!(
+        catalog
+            .resolved_model_policy_for_route(&context, &default_route)
+            .context_window_tokens,
+        Some(424_242),
+        "an enabled endpoint serves its cached discovery metadata"
+    );
     let messages_entries = catalog
         .discovered_models
         .keys()
@@ -935,8 +879,7 @@ fn route_provider_discovery_covers_protocol_sub_endpoint_cache_entries() {
     assert_eq!(haiku.context_window_tokens, Some(1_000_000));
     assert_eq!(haiku.max_output_tokens_upper_limit, Some(128_000));
 
-    // The opt-out is route-provider level too: disabling discovery on the
-    // main entry must also drop the sub-endpoint's cache entries.
+    // Disabling discovery on the main entry drops both default and sub-endpoint cache entries.
     fixture.stored_config.providers.insert(
         opencode.clone(),
         ProviderConfigFile {
@@ -953,6 +896,13 @@ fn route_provider_discovery_covers_protocol_sub_endpoint_cache_entries() {
         },
     );
     let disabled = RuntimeModelCatalog::from_config(&fixture);
+    assert_ne!(
+        disabled
+            .resolved_model_policy_for_route(&context, &default_route)
+            .context_window_tokens,
+        Some(424_242),
+        "`disabled` must hide default-endpoint models cached before the opt-out"
+    );
     let remaining = disabled
         .discovered_models
         .keys()
@@ -964,33 +914,28 @@ fn route_provider_discovery_covers_protocol_sub_endpoint_cache_entries() {
     );
 }
 
-fn vllm_provider_id() -> ProviderId {
-    ProviderId::parse("vllm").unwrap()
-}
-
-/// A cache entry of the shape recorded when an unrelated service answers on a
-/// credential-free built-in provider's default port.
-fn fixture_with_polluted_credential_free_cache() -> CatalogFixture {
+fn fixture_with_polluted_cache(provider: &str, source_url: &str, model: &str) -> CatalogFixture {
     let mut fixture = catalog_fixture("openai@default/gpt-5.4", &[]);
-    let vllm = vllm_provider_id();
+    let provider_id = ProviderId::parse(provider).unwrap();
     let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
-    fixture
-        .providers
-        .insert(vllm.clone(), built_ins.get(&vllm).unwrap().clone());
+    fixture.providers.insert(
+        provider_id.clone(),
+        built_ins.get(&provider_id).unwrap().clone(),
+    );
     fixture.model_discovery_cache.providers.insert(
         holon_provider::model_discovery::ModelDiscoveryCacheKey::new(
-            vllm.clone(),
+            provider_id.clone(),
             ProviderEndpointId::default_endpoint(),
         ),
         ProviderModelDiscoveryCache {
-            provider: vllm,
+            provider: provider_id,
             fetched_at: "2026-01-01T00:00:00Z".parse().unwrap(),
-            source_url: Some("http://127.0.0.1:8000/v1/models".into()),
+            source_url: Some(source_url.into()),
             response_hash: Some("sha256:test".into()),
             models: vec![BuiltInModelMetadata {
-                model_ref: ModelRef::parse("vllm/edge0-model").unwrap(),
+                model_ref: ModelRef::parse(&format!("{provider}/{model}")).unwrap(),
                 display_name: "Edge0".into(),
-                description: "Recorded from a non-vllm service on the same port.".into(),
+                description: format!("Recorded from a non-{provider} service on the same port."),
                 context_window_tokens: Some(424_242),
                 effective_context_window_percent: 95,
                 auto_compact_token_limit: None,
@@ -1009,208 +954,134 @@ fn fixture_with_polluted_credential_free_cache() -> CatalogFixture {
 }
 
 #[test]
-fn credential_free_provider_cached_models_require_explicit_config() {
-    let route = route_ref("vllm@default/edge0-model");
-
-    let mut fixture = fixture_with_polluted_credential_free_cache();
-    let unconfigured_config = fixture.model_catalog_config();
-    assert!(
-        !unconfigured_config.provider_auto_discovery_allowed(
-            unconfigured_config
-                .providers
-                .get(&vllm_provider_id())
-                .unwrap()
+fn loopback_and_credential_free_providers_require_explicit_discovery_opt_in_or_refresh() {
+    for (case, provider, url, expected_auth_kind, transport, base_url) in [
+        (
+            "credential_free_vllm",
+            "vllm",
+            "http://127.0.0.1:8000/v1/models",
+            CredentialKind::None,
+            ProviderTransportKind::OpenAiChatCompletions,
+            "http://127.0.0.1:8000/v1",
         ),
-        "automatic refresh must skip a credential-free built-in the user never opted into"
-    );
-    let blocked = RuntimeModelCatalog::from_config(&fixture);
-    assert!(
-        !blocked.discovered_models.contains_key(&route),
-        "an unconfigured, unreferenced credential-free built-in must not load a polluted cache entry"
-    );
+        (
+            "optional_key_magpie",
+            "magpie",
+            "http://127.0.0.1:3425/v1/models",
+            CredentialKind::ApiKey,
+            ProviderTransportKind::AnthropicMessages,
+            "http://127.0.0.1:3425",
+        ),
+    ] {
+        let provider_id = ProviderId::parse(provider).unwrap();
+        let route = route_ref(&format!("{provider}@default/edge0-model"));
+        let mut fixture = fixture_with_polluted_cache(provider, url, "edge0-model");
+        assert_eq!(
+            fixture.providers[&provider_id].auth.kind, expected_auth_kind,
+            "case={case}"
+        );
 
-    fixture.stored_config.providers.insert(
-        vllm_provider_id(),
-        ProviderConfigFile {
-            transport: ProviderTransportKind::OpenAiChatCompletions,
-            base_url: "http://127.0.0.1:8000/v1".into(),
-            ..Default::default()
-        },
-    );
-    let configured_config = fixture.model_catalog_config();
-    assert!(
-        configured_config.provider_auto_discovery_allowed(
+        let unconfigured_config = fixture.model_catalog_config();
+        assert!(
+            !unconfigured_config
+                .provider_auto_discovery_allowed(&unconfigured_config.providers[&provider_id]),
+            "case={case}: unconfigured provider must not auto-discover"
+        );
+        let blocked = RuntimeModelCatalog::from_config(&fixture);
+        assert!(
+            !blocked.discovered_models.contains_key(&route),
+            "case={case}: unconfigured provider must not load polluted cache"
+        );
+
+        // Foreground explicit refresh serves discovered models without persisted config.
+        let refreshed = RuntimeModelCatalog::from_config_with_explicit_refreshes(
+            &fixture,
+            &HashSet::from([provider_id.clone()]),
+        );
+        assert!(
+            refreshed.discovered_models.contains_key(&route),
+            "case={case}: explicit refresh must keep discovered models"
+        );
+
+        // Declaring providers.<id> opts into automatic discovery and restores cached models.
+        fixture.stored_config.providers.insert(
+            provider_id.clone(),
+            ProviderConfigFile {
+                transport,
+                base_url: base_url.into(),
+                ..Default::default()
+            },
+        );
+        let configured_config = fixture.model_catalog_config();
+        assert!(
             configured_config
-                .providers
-                .get(&vllm_provider_id())
-                .unwrap()
-        ),
-        "declaring providers.vllm must opt the provider into automatic discovery"
-    );
-    let configured = RuntimeModelCatalog::from_config(&fixture);
-    assert!(
-        configured.discovered_models.contains_key(&route),
-        "declaring providers.vllm must restore cached discovery models"
-    );
+                .provider_auto_discovery_allowed(&configured_config.providers[&provider_id]),
+            "case={case}: declared provider must allow automatic discovery"
+        );
+        let configured = RuntimeModelCatalog::from_config(&fixture);
+        assert!(
+            configured.discovered_models.contains_key(&route),
+            "case={case}: declared provider must restore cached models"
+        );
+    }
 }
 
 #[test]
-fn credential_free_provider_cached_models_load_when_a_model_route_references_them() {
-    let route = route_ref("vllm@default/edge0-model");
-    let assert_loaded = |fixture: CatalogFixture| {
+fn credential_free_and_optional_key_cached_models_load_when_referenced_by_model_config() {
+    let assert_loaded = |case: &str, fixture: CatalogFixture, route: &ModelRouteRef| {
         let catalog = RuntimeModelCatalog::from_config(&fixture);
         assert!(
-            catalog.discovered_models.contains_key(&route),
-            "a configured model reference must opt the credential-free provider into discovery"
+            catalog.discovered_models.contains_key(route),
+            "case={case}: configured model reference must opt provider into discovery"
         );
     };
 
-    let mut default_referenced = fixture_with_polluted_credential_free_cache();
-    default_referenced.default_model = route.clone();
-    assert_loaded(default_referenced);
+    let vllm_route = route_ref("vllm@default/edge0-model");
+    let new_vllm =
+        || fixture_with_polluted_cache("vllm", "http://127.0.0.1:8000/v1/models", "edge0-model");
 
-    let mut fallback_referenced = fixture_with_polluted_credential_free_cache();
-    fallback_referenced.fallback_models = vec![route.clone()];
-    assert_loaded(fallback_referenced);
+    let mut default_referenced = new_vllm();
+    default_referenced.default_model = vllm_route.clone();
+    assert_loaded("vllm_default_model", default_referenced, &vllm_route);
 
-    let mut vision_referenced = fixture_with_polluted_credential_free_cache();
-    vision_referenced.vision_model = Some(route.clone());
-    assert_loaded(vision_referenced);
+    let mut fallback_referenced = new_vllm();
+    fallback_referenced.fallback_models = vec![vllm_route.clone()];
+    assert_loaded("vllm_fallback_models", fallback_referenced, &vllm_route);
 
-    let mut image_generation_referenced = fixture_with_polluted_credential_free_cache();
-    image_generation_referenced.image_generation_model = Some(route.clone());
-    assert_loaded(image_generation_referenced);
+    let mut vision_referenced = new_vllm();
+    vision_referenced.vision_model = Some(vllm_route.clone());
+    assert_loaded("vllm_vision_model", vision_referenced, &vllm_route);
 
-    let mut vision_candidate_referenced = fixture_with_polluted_credential_free_cache();
-    vision_candidate_referenced.vision_candidate_models = vec![route.clone()];
-    assert_loaded(vision_candidate_referenced);
+    let mut image_generation_referenced = new_vllm();
+    image_generation_referenced.image_generation_model = Some(vllm_route.clone());
+    assert_loaded(
+        "vllm_image_generation_model",
+        image_generation_referenced,
+        &vllm_route,
+    );
 
-    let mut model_override_referenced = fixture_with_polluted_credential_free_cache();
+    let mut vision_candidate_referenced = new_vllm();
+    vision_candidate_referenced.vision_candidate_models = vec![vllm_route.clone()];
+    assert_loaded(
+        "vllm_vision_candidate_models",
+        vision_candidate_referenced,
+        &vllm_route,
+    );
+
+    let mut model_override_referenced = new_vllm();
     model_override_referenced.validated_model_overrides.insert(
         ModelRef::parse("vllm/edge0-model").unwrap(),
         ModelRuntimeOverride::default(),
     );
-    assert_loaded(model_override_referenced);
-}
-
-#[test]
-fn explicitly_refreshed_credential_free_provider_keeps_its_discovered_models() {
-    let route = route_ref("vllm@default/edge0-model");
-    let fixture = fixture_with_polluted_credential_free_cache();
-    let vllm = vllm_provider_id();
-
-    // An explicit refresh is a foreground operator action, so the refreshed
-    // provider keeps serving what it just discovered.
-    let refreshed = RuntimeModelCatalog::from_config_with_explicit_refreshes(
-        &fixture,
-        &HashSet::from([vllm.clone()]),
-    );
-    assert!(
-        refreshed.discovered_models.contains_key(&route),
-        "an explicitly refreshed credential-free provider must serve its discovered models"
+    assert_loaded(
+        "vllm_model_override",
+        model_override_referenced,
+        &vllm_route,
     );
 
-    // Without that opt-in the same cache entry stays out of the catalog.
-    let blocked = RuntimeModelCatalog::from_config(&fixture);
-    assert!(
-        !blocked.discovered_models.contains_key(&route),
-        "an unconfigured, unreferenced credential-free built-in must not load a polluted cache entry"
-    );
-}
-
-fn magpie_provider_id() -> ProviderId {
-    ProviderId::parse("magpie").unwrap()
-}
-
-/// A cache entry of the shape recorded when an unrelated service answers on
-/// magpie's default loopback port.
-fn fixture_with_polluted_magpie_cache() -> CatalogFixture {
-    let mut fixture = catalog_fixture("openai@default/gpt-5.4", &[]);
-    let magpie = magpie_provider_id();
-    let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
-    fixture
-        .providers
-        .insert(magpie.clone(), built_ins.get(&magpie).unwrap().clone());
-    fixture.model_discovery_cache.providers.insert(
-        holon_provider::model_discovery::ModelDiscoveryCacheKey::new(
-            magpie.clone(),
-            ProviderEndpointId::default_endpoint(),
-        ),
-        ProviderModelDiscoveryCache {
-            provider: magpie,
-            fetched_at: "2026-01-01T00:00:00Z".parse().unwrap(),
-            source_url: Some("http://127.0.0.1:3425/v1/models".into()),
-            response_hash: Some("sha256:test".into()),
-            models: vec![BuiltInModelMetadata {
-                model_ref: ModelRef::parse("magpie/edge0-model").unwrap(),
-                display_name: "Edge0".into(),
-                description: "Recorded from a non-magpie service on the same port.".into(),
-                context_window_tokens: Some(424_242),
-                effective_context_window_percent: 95,
-                auto_compact_token_limit: None,
-                default_max_output_tokens: None,
-                max_output_tokens_upper_limit: None,
-                default_verbosity: None,
-                tool_output_truncation_estimated_tokens: None,
-                capabilities: Default::default(),
-                reasoning_effort_options: Vec::new(),
-                source: ModelMetadataSource::RemoteDiscovered,
-                endpoint: None,
-            }],
-        },
-    );
-    fixture
-}
-
-#[test]
-fn magpie_optional_credential_still_requires_explicit_discovery_opt_in() {
-    let route = route_ref("magpie@default/edge0-model");
-    let magpie = magpie_provider_id();
-
-    let mut fixture = fixture_with_polluted_magpie_cache();
-    let provider = fixture.providers.get(&magpie).unwrap().clone();
-    assert_eq!(
-        provider.auth.kind,
-        CredentialKind::ApiKey,
-        "magpie advertises an optional API key, so it is not a credential-free provider"
-    );
-    let unconfigured_config = fixture.model_catalog_config();
-    assert!(
-        !unconfigured_config
-            .provider_auto_discovery_allowed(fixture.providers.get(&magpie).unwrap()),
-        "an optional credential must not opt magpie into probing its loopback port"
-    );
-    let blocked = RuntimeModelCatalog::from_config(&fixture);
-    assert!(
-        !blocked.discovered_models.contains_key(&route),
-        "an unconfigured, unreferenced magpie must not load a polluted cache entry"
-    );
-
-    fixture.stored_config.providers.insert(
-        magpie.clone(),
-        ProviderConfigFile {
-            transport: ProviderTransportKind::AnthropicMessages,
-            base_url: "http://127.0.0.1:3425".into(),
-            ..Default::default()
-        },
-    );
-    let configured_config = fixture.model_catalog_config();
-    assert!(
-        configured_config.provider_auto_discovery_allowed(fixture.providers.get(&magpie).unwrap()),
-        "declaring providers.magpie must opt magpie into automatic discovery"
-    );
-    let configured = RuntimeModelCatalog::from_config(&fixture);
-    assert!(
-        configured.discovered_models.contains_key(&route),
-        "declaring providers.magpie must restore cached discovery models"
-    );
-
-    let mut referenced = fixture_with_polluted_magpie_cache();
-    referenced.default_model = route.clone();
-    assert!(
-        RuntimeModelCatalog::from_config(&referenced)
-            .discovered_models
-            .contains_key(&route),
-        "a configured model reference must opt magpie into discovery"
-    );
+    let magpie_route = route_ref("magpie@default/edge0-model");
+    let mut magpie_referenced =
+        fixture_with_polluted_cache("magpie", "http://127.0.0.1:3425/v1/models", "edge0-model");
+    magpie_referenced.default_model = magpie_route.clone();
+    assert_loaded("magpie_default_model", magpie_referenced, &magpie_route);
 }
