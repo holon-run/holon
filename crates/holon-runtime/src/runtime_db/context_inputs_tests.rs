@@ -4,6 +4,7 @@ use super::*;
 mod scope_read_tests;
 
 use chrono::{TimeZone, Utc};
+use holon_storage::workspace_context::WorkspaceContext;
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::json;
@@ -22,10 +23,10 @@ use crate::{
     system::WorkspaceProjectionKind,
     types::{
         AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility, AuthorityClass, BriefKind,
-        CallbackDeliveryMode, ExternalTriggerScope, ExternalTriggerStatus, MessageBody,
-        MessageKind, MessageOrigin, Priority, TaskKind, TaskStatus, ToolExecutionStatus,
-        TranscriptEntryKind, WaitConditionKind, WaitConditionStatus, WorkItemContinuationFrame,
-        WorkItemState,
+        CallbackDeliveryMode, ExecutionRootEntry, ExternalTriggerScope, ExternalTriggerStatus,
+        MessageBody, MessageKind, MessageOrigin, Priority, TaskKind, TaskStatus,
+        ToolExecutionStatus, TranscriptEntryKind, WaitConditionKind, WaitConditionStatus,
+        WorkItemContinuationFrame, WorkItemState, WorkspaceEntry,
     },
 };
 
@@ -33,85 +34,6 @@ fn at(index: i64) -> chrono::DateTime<Utc> {
     Utc.timestamp_opt(1_700_000_000 + index, 0)
         .single()
         .unwrap()
-}
-
-#[test]
-fn completion_legacy_selection_matches_original_order_and_ignores_unselected_bodies() -> Result<()>
-{
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-    };
-    let (_dir, db) = fixture()?;
-    for (agent, work, id, text, time) in [
-        ("agent-a", "selected", "tie-a", "lower tie", 20),
-        ("agent-a", "selected", "tie-z", "canonical winner", 20),
-        ("agent-a", "selected", "newest-empty", "", 30),
-        ("agent-b", "selected", "foreign", "foreign", 40),
-        ("agent-a", "other", "unselected", "unselected", 50),
-    ] {
-        let mut record = DeliverySummaryRecord::new(agent, work, text, None, None);
-        record.id = id.into();
-        record.created_at = at(time);
-        if work == "other" {
-            record.text = "unselected".repeat(128 * 1024);
-        }
-        db.evidence().append_delivery_summary(&record)?;
-    }
-    let mut connection = db.connection()?;
-    let tx = connection.transaction()?;
-    let read = ContextDurableRead::new(&tx, "agent-a");
-    let ids = BTreeSet::from(["selected".into(), "absent".into()]);
-    let mut original = std::collections::BTreeMap::new();
-    for summary in read.delivery_summaries(usize::MAX)?.into_iter().rev() {
-        if ids.contains(&summary.work_item_id) && !summary.text.is_empty() {
-            original
-                .entry(summary.work_item_id.clone())
-                .or_insert(summary);
-        }
-    }
-    // Selection uses the canonical indexed column, not JSON extraction over
-    // unrelated history. Even SQLite need not parse that history's body.
-    tx.execute(
-        "UPDATE delivery_summaries SET payload_json='not-json' WHERE evidence_id='unselected'",
-        [],
-    )?;
-    let old_selector_error = tx
-        .query_row(
-            "SELECT evidence_id FROM delivery_summaries
-             WHERE agent_id=?1 AND json_extract(payload_json,'$.work_item_id')=?2
-             ORDER BY created_at DESC,evidence_id DESC LIMIT 1",
-            params!["agent-a", "selected"],
-            |row| row.get::<_, String>(0),
-        )
-        .unwrap_err();
-    assert!(
-        old_selector_error.to_string().contains("malformed JSON"),
-        "{old_selector_error}"
-    );
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let phase = ResourceReadMaterial::with_test_limits(
-        &ledger,
-        &InputEvidenceScope {
-            agent_id: "agent-a".into(),
-            identity_incarnation: 1,
-        },
-        256 * 1024,
-        8192,
-    )?;
-    let selected = {
-        let _active = phase.enter();
-        read.completion_delivery_summaries(ids.iter().map(String::as_str))?
-    };
-    phase.finish()?;
-    assert_eq!(selected.len(), 1);
-    same(selected[0].clone(), original.remove("selected").unwrap());
-    assert_eq!(selected[0].text, "canonical winner");
-    Ok(())
 }
 
 #[test]
@@ -490,36 +412,6 @@ fn transaction_inputs_preserve_existing_query_order_selection_and_wait_filter() 
         db.agent_states().latest("agent-a")?.as_ref(),
     );
     assert!(facts.control_revision.is_some());
-    let workspace_ids = [
-        "workspace-1".into(),
-        "unknown-workspace".into(),
-        "workspace-0".into(),
-        "workspace-1".into(),
-    ];
-    same(
-        read.workspace_entries(&workspace_ids, Some("unattached-workspace"))?,
-        db.workspace_entries().latest_all()?,
-    );
-    same(
-        read.workspace_entries(&[], Some("workspace-1"))?,
-        read.workspace_entries(&workspace_ids[..1], Some("workspace-0"))?,
-    );
-    assert!(read.workspace_entries(&[], None)?.is_empty());
-    assert!(read
-        .workspace_entries(&workspace_ids[1..2], None)?
-        .is_empty());
-    assert!(read.execution_roots_for_workspaces(&[])?.is_empty());
-    let expected_roots = workspace_ids
-        .iter()
-        .map(|id| db.execution_root_entries().active_for_workspace(id))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    same(
-        read.execution_roots_for_workspaces(&workspace_ids)?,
-        expected_roots,
-    );
     let anchors = read.anchor_messages()?;
     same(
         anchors.clone(),
@@ -702,11 +594,10 @@ fn transaction_inputs_keep_all_families_on_the_first_read_view() -> Result<()> {
         .any(|wait| wait.id == "agent-a-wait-live"));
     assert_eq!(read.work_queue()?.current.unwrap().id, work.id);
     assert!(read.brief_by_id("late-brief")?.is_none());
-    assert!(read
-        .workspace_entries(&[], Some("late-workspace"))?
-        .is_empty());
-    assert!(!read
-        .execution_roots_for_workspaces(&["workspace-0".into()])?
+    let workspace = WorkspaceContext::load(&tx)?;
+    assert!(workspace.entry("late-workspace")?.is_none());
+    assert!(!workspace
+        .roots("workspace-0")?
         .iter()
         .any(|root| root.execution_root_id == "late-root"));
     drop(read);
@@ -725,55 +616,13 @@ fn transaction_inputs_keep_all_families_on_the_first_read_view() -> Result<()> {
         .any(|wait| wait.id == "agent-a-wait-live"));
     assert!(next.work_queue()?.current.is_none());
     same(next.brief_by_id("late-brief")?, Some(late_brief));
-    same(
-        next.workspace_entries(&[], Some("late-workspace"))?,
-        vec![late_workspace],
-    );
-    assert!(next
-        .execution_roots_for_workspaces(&["workspace-0".into()])?
+    let workspace = WorkspaceContext::load(&tx)?;
+    same(workspace.entry("late-workspace")?, Some(&late_workspace));
+    assert!(workspace
+        .roots("workspace-0")?
         .iter()
         .any(|root| root.execution_root_id == "late-root"));
     Ok(())
-}
-
-#[test]
-fn transaction_workspace_reads_isolate_unselected_rows_and_validate_selected_projections(
-) -> Result<()> {
-    let (_dir, db) = fixture()?;
-    db.transaction(|tx| {
-        tx.execute(
-            "UPDATE workspace_entries SET payload_json='invalid' WHERE workspace_id='workspace-0'",
-            [],
-        )?;
-        let read = ContextDurableRead::new(tx, "agent-a");
-        let attached = ["workspace-1".into()];
-        assert_eq!(read.workspace_entries(&attached, None)?[0].workspace_id, "workspace-1");
-        assert!(read.workspace_entries(&[], Some("workspace-0")).is_err());
-
-        tx.execute(
-            "UPDATE workspace_entries SET payload_json=json_set(payload_json,'$.workspace_id','workspace-0')
-             WHERE workspace_id='workspace-1'",
-            [],
-        )?;
-        assert_eq!(
-            read.workspace_entries(&attached, None).unwrap_err().to_string(),
-            "context workspace projection mismatch"
-        );
-
-        assert_eq!(
-            tx.execute(
-                "UPDATE execution_root_entries SET payload_json=json_set(payload_json,'$.workspace_id','workspace-0')
-                 WHERE execution_root_id='workspace-1-root-0'",
-                [],
-            )?,
-            1
-        );
-        assert_eq!(
-            read.execution_roots_for_workspaces(&attached).unwrap_err().to_string(),
-            "context execution root workspace projection mismatch"
-        );
-        Ok(())
-    })
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Domain repository implementations and their transaction helpers.
 
 pub(crate) use holon_storage::workspace_context::{
-    decode_execution_root_entry_payload, decode_workspace_entry_payload,
+    active_execution_roots_on, decode_execution_root_entry_payload, workspace_entries_on,
 };
 
 pub(crate) use holon_storage::agent_registry::{
@@ -9,6 +9,11 @@ pub(crate) use holon_storage::agent_registry::{
 };
 pub(crate) use holon_storage::codec::{enum_string, timestamp};
 pub(crate) use holon_storage::codec::{parse_optional_timestamp, parse_timestamp};
+pub(crate) use holon_storage::evidence::{
+    context_anchor_messages_on, context_message_by_id_on, context_recent_transcript_on,
+    context_transcript_by_id_on, context_transcript_for_turns_on, decode_message_payload,
+    decode_transcript_entry_payload, latest_trusted_operator_on,
+};
 pub(crate) use holon_storage::wait::{decode_wait_condition_row, wait_condition_decode_error};
 
 pub(crate) use holon_storage::task::upsert_task_tx;
@@ -25,14 +30,18 @@ pub(crate) use holon_storage::task::{
 };
 
 pub(crate) use holon_storage::work_item::{
-    decode_work_item_payload, insert_new_work_item_tx, update_expected_work_item_tx,
+    context_work_item_by_id_on, context_work_items_by_ids_on, decode_work_item_payload,
+    insert_new_work_item_tx, update_expected_work_item_tx,
 };
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 pub(crate) use holon_storage::task::slim_task_detail_value;
-pub(crate) use holon_storage::turn::decode_turn_record_payload;
 #[cfg(test)]
 pub(crate) use holon_storage::turn::validate_turn_record_identity;
+pub(crate) use holon_storage::turn::{
+    context_owner_turns_on, context_recent_turns_on, context_turn_by_id_on,
+    decode_turn_record_payload,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -860,13 +869,12 @@ impl WorkspaceEntryRepository<'_> {
 
     pub fn latest_all(&self) -> Result<Vec<WorkspaceEntry>> {
         self.db
-            .with_read(|connection| context_workspace_entries_on(&connection))
+            .with_read(|connection| workspace_entries_on(&connection))
     }
 
     #[cfg(all(test, holon_lib_test_shard = "b"))]
     pub(crate) fn latest_all_for_preparation(&self) -> Result<Vec<WorkspaceEntry>> {
-        self.db
-            .read_for_preparation(|tx| context_workspace_entries_on(tx))
+        self.db.read_for_preparation(|tx| workspace_entries_on(tx))
     }
 }
 
@@ -991,7 +999,7 @@ impl ExecutionRootEntryRepository<'_> {
     /// Return all non-removed entries for a workspace.
     pub fn active_for_workspace(&self, workspace_id: &str) -> Result<Vec<ExecutionRootEntry>> {
         self.db
-            .with_read(|connection| context_execution_roots_on(&connection, workspace_id))
+            .with_read(|connection| active_execution_roots_on(&connection, workspace_id))
     }
 
     /// Return all entries, including removed tombstones, in stable order.
@@ -8596,45 +8604,6 @@ fn timer_list_on(
     Ok(records)
 }
 
-pub(crate) fn decode_message_payload(payload: &str) -> Result<MessageEnvelope> {
-    serde_json::from_str(payload).context("decoding message payload from runtime db")
-}
-
-pub(crate) fn decode_transcript_entry_payload(payload: &str) -> Result<TranscriptEntry> {
-    serde_json::from_str(payload).context("decoding transcript entry payload from runtime db")
-}
-
-// Same-query readers for one context acquisition transaction.
-pub(crate) fn context_workspace_entries_on(
-    connection: &rusqlite::Connection,
-) -> Result<Vec<WorkspaceEntry>> {
-    let mut statement = connection.prepare(
-        "SELECT payload_json
-         FROM workspace_entries
-         ORDER BY updated_at DESC, created_at DESC, workspace_id ASC",
-    )?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    let mut records: Vec<_> = rows
-        .map(|row| decode_workspace_entry_payload(&row?))
-        .collect::<Result<_>>()?;
-    records.reverse();
-    Ok(records)
-}
-
-pub(crate) fn context_execution_roots_on(
-    connection: &rusqlite::Connection,
-    workspace_id: &str,
-) -> Result<Vec<ExecutionRootEntry>> {
-    let mut statement = connection.prepare(
-        "SELECT payload_json FROM execution_root_entries
-             WHERE workspace_id = ?1 AND removed_at IS NULL
-             ORDER BY created_at ASC",
-    )?;
-    let rows = statement.query_map([workspace_id], |row| row.get::<_, String>(0))?;
-    rows.map(|row| decode_execution_root_entry_payload(&row?))
-        .collect()
-}
-
 pub(crate) fn context_open_work_items_on(
     connection: &rusqlite::Connection,
     agent_id: &str,
@@ -8881,282 +8850,6 @@ pub(crate) fn context_active_waits_on(
     active_wait_records(&mut statement, [agent_id])
 }
 
-pub(crate) fn context_turn_by_id_on(
-    connection: &rusqlite::Connection,
-    agent_id: Option<&str>,
-    turn_id: &str,
-) -> Result<Option<TurnRecord>> {
-    let payload = if let Some(agent_id) = agent_id {
-        connection
-            .query_row(
-                "SELECT payload_json
-                 FROM turn_records
-                 WHERE agent_id = ?1 AND turn_id = ?2
-                 LIMIT 1",
-                params![agent_id, turn_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-    } else {
-        connection
-            .query_row(
-                "SELECT payload_json
-                 FROM turn_records
-                 WHERE turn_id = ?1
-                 LIMIT 1",
-                [turn_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-    };
-    payload
-        .map(|payload| decode_turn_record_payload(&payload))
-        .transpose()
-}
-
-pub(crate) fn context_recent_turns_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-    limit: usize,
-) -> Result<Vec<TurnRecord>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut statement = connection.prepare(
-        "SELECT payload_json
-         FROM turn_records
-         WHERE agent_id = ?1
-         ORDER BY turn_index DESC, created_at DESC, turn_id ASC
-         LIMIT ?2",
-    )?;
-    let rows = statement.query_map(params![agent_id, limit], |row| row.get::<_, String>(0))?;
-    let mut records = rows
-        .map(|row| decode_turn_record_payload(&row?))
-        .collect::<Result<Vec<_>>>()?;
-    records.reverse();
-    Ok(records)
-}
-
-pub(crate) fn context_owner_turns_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-    owner: &crate::types::TurnOwner,
-    limit: usize,
-) -> Result<Vec<TurnRecord>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let (owner_kind, owner_id) = owner.index_parts();
-    let mut statement = connection.prepare(
-        "SELECT payload_json
-         FROM turn_records
-         WHERE agent_id = ?1
-           AND owner_kind = ?2
-           AND owner_id IS ?3
-         ORDER BY turn_index DESC, created_at DESC, turn_id ASC
-         LIMIT ?4",
-    )?;
-    let rows = statement.query_map(params![agent_id, owner_kind, owner_id, limit], |row| {
-        row.get::<_, String>(0)
-    })?;
-    let mut records = rows
-        .map(|row| decode_turn_record_payload(&row?))
-        .collect::<Result<Vec<_>>>()?;
-    records.reverse();
-    Ok(records)
-}
-
-fn latest_trusted_operator_on(
-    connection: &rusqlite::Connection,
-    agent_id: Option<&str>,
-) -> Result<Option<MessageEnvelope>> {
-    let payload = if let Some(agent_id) = agent_id {
-        connection
-                .query_row(
-                    "SELECT payload_json
-                     FROM messages
-                     WHERE agent_id = ?1
-                       AND message_seq IS NOT NULL
-                       AND (
-                         json_extract(payload_json, '$.authority_class') IN ('operator_instruction', 'trusted_operator')
-                         OR (
-                           json_extract(payload_json, '$.authority_class') IS NULL
-                           AND json_extract(payload_json, '$.trust') IN ('operator_instruction', 'trusted_operator')
-                         )
-                       )
-                       AND json_extract(payload_json, '$.origin.kind') = 'operator'
-                     ORDER BY message_seq DESC, created_at DESC, message_id DESC
-                     LIMIT 1",
-                    [agent_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-    } else {
-        connection
-                .query_row(
-                    "SELECT payload_json
-                     FROM messages
-                     WHERE message_seq IS NOT NULL
-                       AND (
-                         json_extract(payload_json, '$.authority_class') IN ('operator_instruction', 'trusted_operator')
-                         OR (
-                           json_extract(payload_json, '$.authority_class') IS NULL
-                           AND json_extract(payload_json, '$.trust') IN ('operator_instruction', 'trusted_operator')
-                         )
-                       )
-                       AND json_extract(payload_json, '$.origin.kind') = 'operator'
-                     ORDER BY message_seq DESC, created_at DESC, message_id DESC
-                     LIMIT 1",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-    };
-    payload
-        .map(|payload| decode_message_payload(&payload))
-        .transpose()
-}
-
-pub(crate) fn context_anchor_messages_on(
-    connection: &rusqlite::Connection,
-    agent_id: Option<&str>,
-) -> Result<Vec<MessageEnvelope>> {
-    Ok(latest_trusted_operator_on(connection, agent_id)?
-        .into_iter()
-        .collect())
-}
-
-pub(crate) fn context_message_by_id_on(
-    connection: &rusqlite::Connection,
-    agent_id: Option<&str>,
-    message_id: &str,
-) -> Result<Option<MessageEnvelope>> {
-    let payload = if let Some(agent_id) = agent_id {
-        connection
-            .query_row(
-                "SELECT payload_json
-                 FROM messages
-                 WHERE agent_id = ?1 AND message_id = ?2
-                 LIMIT 1",
-                params![agent_id, message_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-    } else {
-        connection
-            .query_row(
-                "SELECT payload_json
-                 FROM messages
-                 WHERE message_id = ?1
-                 LIMIT 1",
-                [message_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-    };
-    payload
-        .map(|payload| decode_message_payload(&payload))
-        .transpose()
-}
-
-pub(crate) fn context_recent_transcript_on(
-    connection: &rusqlite::Connection,
-    agent_id: Option<&str>,
-    limit: usize,
-) -> Result<Vec<TranscriptEntry>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut records = if let Some(agent_id) = agent_id {
-        let mut statement = connection.prepare(
-            "SELECT payload_json
-             FROM transcript_entries
-             WHERE agent_id = ?1
-             ORDER BY COALESCE(transcript_seq, 9223372036854775807) DESC, created_at DESC, evidence_id ASC
-             LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![agent_id, limit], |row| row.get::<_, String>(0))?;
-        rows.map(|row| decode_transcript_entry_payload(&row?))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        let mut statement = connection.prepare(
-            "SELECT payload_json
-             FROM transcript_entries
-             ORDER BY COALESCE(transcript_seq, 9223372036854775807) DESC, created_at DESC, evidence_id ASC
-             LIMIT ?1",
-        )?;
-        let rows = statement.query_map([limit], |row| row.get::<_, String>(0))?;
-        rows.map(|row| decode_transcript_entry_payload(&row?))
-            .collect::<Result<Vec<_>>>()?
-    };
-    records.reverse();
-    Ok(records)
-}
-
-pub(crate) fn context_transcript_for_turns_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-    turn_ids: &[String],
-) -> Result<Vec<TranscriptEntry>> {
-    if turn_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = std::iter::repeat_n("?", turn_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut statement = connection.prepare(&format!(
-        "SELECT payload_json
-         FROM transcript_entries
-         WHERE agent_id = ?
-           AND turn_id IN ({placeholders})
-         ORDER BY COALESCE(transcript_seq, 9223372036854775807) ASC,
-                  created_at ASC,
-                  evidence_id ASC"
-    ))?;
-    let rows = statement.query_map(
-        params_from_iter(std::iter::once(agent_id).chain(turn_ids.iter().map(String::as_str))),
-        |row| row.get::<_, String>(0),
-    )?;
-    rows.map(|row| decode_transcript_entry_payload(&row?))
-        .collect()
-}
-
-pub(crate) fn context_transcript_by_id_on(
-    connection: &rusqlite::Connection,
-    agent_id: Option<&str>,
-    entry_id: &str,
-) -> Result<Option<TranscriptEntry>> {
-    let payload: Option<String> = if let Some(agent_id) = agent_id {
-        connection
-            .query_row(
-                "SELECT payload_json
-                 FROM transcript_entries
-                 WHERE agent_id = ?1 AND evidence_id = ?2
-                 LIMIT 1",
-                params![agent_id, entry_id],
-                |row| row.get(0),
-            )
-            .optional()?
-    } else {
-        connection
-            .query_row(
-                "SELECT payload_json
-                 FROM transcript_entries
-                 WHERE evidence_id = ?1
-                 LIMIT 1",
-                [entry_id],
-                |row| row.get(0),
-            )
-            .optional()?
-    };
-    payload
-        .map(|payload| decode_transcript_entry_payload(&payload))
-        .transpose()
-}
-
 pub(crate) fn context_recent_evidence_on(
     connection: &rusqlite::Connection,
     kind: EvidenceKind,
@@ -9250,46 +8943,6 @@ pub(crate) fn audit_event_records(
         reserve_source_vec_slot(&mut records)?;
         crate::diagnostics::resource_io::admit_json_payload(payload)?;
         records.push(serde_json::from_str(payload)?);
-    }
-    Ok(records)
-}
-
-pub(crate) fn context_work_item_by_id_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-    work_item_id: &str,
-) -> Result<Option<WorkItemRecord>> {
-    connection
-        .query_row(
-            "SELECT payload_json FROM work_items WHERE agent_id = ?1 AND work_item_id = ?2",
-            params![agent_id, work_item_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|payload| decode_work_item_payload(&payload))
-        .transpose()
-}
-
-pub(crate) fn context_work_items_by_ids_on(
-    connection: &rusqlite::Connection,
-    agent_id: &str,
-    ids: &[String],
-) -> Result<Vec<WorkItemRecord>> {
-    let mut records = Vec::new();
-    for chunk in ids.chunks(128) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("SELECT payload_json FROM work_items WHERE agent_id = ? AND work_item_id IN ({placeholders})");
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(
-            params_from_iter(std::iter::once(agent_id).chain(chunk.iter().map(String::as_str))),
-            |row| row.get::<_, String>(0),
-        )?;
-        records.extend(
-            rows.map(|row| decode_work_item_payload(&row?))
-                .collect::<Result<Vec<_>>>()?,
-        );
     }
     Ok(records)
 }

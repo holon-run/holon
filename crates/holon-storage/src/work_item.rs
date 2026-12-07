@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use holon_domain::{WorkItemRecord, WorkItemState};
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
 
 use crate::codec::{enum_string, timestamp};
 use crate::RuntimeStateTransitionConflict;
@@ -288,6 +288,46 @@ fn work_import_projection_equal_tx(tx: &Transaction<'_>, record: &WorkItemRecord
         record.recheck_consumed_at.map(timestamp)
     ]);
     Ok(serde_json::from_str::<serde_json::Value>(&actual)? == expected)
+}
+
+pub fn context_work_item_by_id_on(
+    connection: &Connection,
+    agent_id: &str,
+    work_item_id: &str,
+) -> Result<Option<WorkItemRecord>> {
+    connection
+        .query_row(
+            "SELECT payload_json FROM work_items WHERE agent_id = ?1 AND work_item_id = ?2",
+            params![agent_id, work_item_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|payload| decode_work_item_payload(&payload))
+        .transpose()
+}
+
+pub fn context_work_items_by_ids_on(
+    connection: &Connection,
+    agent_id: &str,
+    ids: &[String],
+) -> Result<Vec<WorkItemRecord>> {
+    let mut records = Vec::new();
+    for chunk in ids.chunks(128) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT payload_json FROM work_items WHERE agent_id = ? AND work_item_id IN ({placeholders})");
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(
+            params_from_iter(std::iter::once(agent_id).chain(chunk.iter().map(String::as_str))),
+            |row| row.get::<_, String>(0),
+        )?;
+        records.extend(
+            rows.map(|row| decode_work_item_payload(&row?))
+                .collect::<Result<Vec<_>>>()?,
+        );
+    }
+    Ok(records)
 }
 
 pub fn decode_work_item_payload(payload: &str) -> Result<WorkItemRecord> {

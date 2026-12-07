@@ -153,6 +153,34 @@ fn load_roots(
     Ok(roots)
 }
 
+pub fn workspace_entries_on(connection: &Connection) -> Result<Vec<WorkspaceEntry>> {
+    let mut statement = connection.prepare(
+        "SELECT payload_json
+         FROM workspace_entries
+         ORDER BY updated_at DESC, created_at DESC, workspace_id ASC",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut records: Vec<_> = rows
+        .map(|row| decode_workspace_entry_payload(&row?))
+        .collect::<Result<_>>()?;
+    records.reverse();
+    Ok(records)
+}
+
+pub fn active_execution_roots_on(
+    connection: &Connection,
+    workspace_id: &str,
+) -> Result<Vec<ExecutionRootEntry>> {
+    let mut statement = connection.prepare(
+        "SELECT payload_json FROM execution_root_entries
+             WHERE workspace_id = ?1 AND removed_at IS NULL
+             ORDER BY created_at ASC",
+    )?;
+    let rows = statement.query_map([workspace_id], |row| row.get::<_, String>(0))?;
+    rows.map(|row| decode_execution_root_entry_payload(&row?))
+        .collect()
+}
+
 pub fn decode_workspace_entry_payload(payload: &str) -> Result<WorkspaceEntry> {
     serde_json::from_str(payload).context("decoding workspace entry payload from runtime db")
 }
