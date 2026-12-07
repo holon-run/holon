@@ -37,7 +37,6 @@ const HTTP_READ_BLOCK_BUDGET: Duration = Duration::from_secs(10);
 mod activity;
 mod events;
 mod index_outbox;
-mod memory;
 pub(crate) mod read_models;
 mod recovery;
 mod sqlite_only;
