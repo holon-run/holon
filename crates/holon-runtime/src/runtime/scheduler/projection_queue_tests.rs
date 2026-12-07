@@ -56,49 +56,94 @@ fn presence_projection(
     projection
 }
 
+#[derive(Clone, Copy)]
+enum ReactivationSource {
+    Current,
+    Queue(usize),
+}
+
+type ReactivationChoice = Option<(ReactivationSource, WorkReactivationMode)>;
+type CurrentCase = (
+    Option<WorkItemSchedulingState>,
+    ReactivationChoice,
+    ReactivationChoice,
+);
+
+const CURRENT: ReactivationChoice = Some((
+    ReactivationSource::Current,
+    WorkReactivationMode::ContinueActive,
+));
+const QUEUE_HEAD: ReactivationChoice = Some((
+    ReactivationSource::Queue(0),
+    WorkReactivationMode::ActivateQueued,
+));
+// Each row names the expected choice with an empty and with a populated queue.
+const NO_CURRENT: CurrentCase = (None, None, QUEUE_HEAD);
+const RUNNABLE_CURRENT: CurrentCase = (Some(WorkItemSchedulingState::Runnable), CURRENT, CURRENT);
+const WAITING_CURRENT: CurrentCase = (
+    Some(WorkItemSchedulingState::WaitingOperator),
+    None,
+    QUEUE_HEAD,
+);
+const BLOCKED_CURRENT: CurrentCase = (Some(WorkItemSchedulingState::Blocked), None, QUEUE_HEAD);
+
+// None denies reactivation; Some contains the generation returned when authorized.
+const AUTHORITY_CASES: [(u8, Option<Option<u64>>); 4] = [
+    (0, Some(None)),     // legacy, no canonical state
+    (1, None),           // missing canonical record
+    (2, Some(Some(17))), // matching revision
+    (3, None),           // stale revision
+];
+
+fn expected_reactivation(
+    projection: &SchedulerProjection,
+    choice: ReactivationChoice,
+    generation: Option<Option<u64>>,
+) -> Option<(&WorkItemRecord, WorkReactivationMode, Option<u64>)> {
+    let ((source, mode), generation) = choice.zip(generation)?;
+    let record = match source {
+        ReactivationSource::Current => projection.current_work_item.as_ref().unwrap(),
+        ReactivationSource::Queue(index) => projection
+            .queued_runnable_work_items
+            .iter()
+            .nth(index)
+            .unwrap(),
+    };
+    Some((record, mode, generation))
+}
+
 #[test]
 fn borrowed_reactivation_presence_matches_signal_and_retains_original_records() {
-    for current in [
-        None,
-        Some(WorkItemSchedulingState::Runnable),
-        Some(WorkItemSchedulingState::WaitingOperator),
-        Some(WorkItemSchedulingState::Blocked),
+    for (current, empty_queue, populated_queue) in [
+        NO_CURRENT,
+        RUNNABLE_CURRENT,
+        WAITING_CURRENT,
+        BLOCKED_CURRENT,
     ] {
-        for queued in [0, 1, 2] {
-            for authority in 0..4 {
+        for (queued, choice) in [(0, empty_queue), (1, populated_queue), (2, populated_queue)] {
+            for (authority, generation) in AUTHORITY_CASES {
                 let projection = presence_projection(current, queued, authority);
                 let original = projection.clone();
-                let expected = (current == Some(WorkItemSchedulingState::Runnable) || queued > 0)
-                    && matches!(authority, 0 | 2);
+                let expected = expected_reactivation(&projection, choice, generation);
+                let with_generation = projection.work_reactivation_work_item_with_generation();
                 let borrowed = projection.work_reactivation_work_item();
-                let selected = select_autonomous_continuation(&projection);
-                let expected_selection = selected.as_ref().and_then(|selected| {
-                    resolve_autonomous_continuation_work_item(&projection, selected)
-                });
                 assert_eq!(
-                    projection.work_reactivation_work_item_with_generation(),
-                    expected_selection,
+                    with_generation, expected,
+                    "current={current:?}, queued={queued}, authority={authority}",
                 );
+                assert_eq!(borrowed, expected.map(|(source, mode, _)| (source, mode)));
                 let signal = projection.work_reactivation_signal();
-                assert_eq!(borrowed.is_some(), expected);
-                assert_eq!(signal.is_some(), expected);
-                if let (Some((record, mode)), Some(signal)) = (borrowed, signal) {
-                    assert_eq!(record.id, signal.work_item_id);
-                    assert_eq!(record.state, signal.state);
+                assert_eq!(signal.is_some(), expected.is_some());
+                if let Some((source, mode, _)) = expected {
+                    let signal = signal.unwrap();
+                    assert_eq!(source.id, signal.work_item_id);
+                    assert_eq!(source.state, signal.state);
                     assert_eq!(mode, signal.reactivation_mode);
-                    let source = match mode {
-                        WorkReactivationMode::ContinueActive => {
-                            projection.current_work_item.as_ref().unwrap()
-                        }
-                        WorkReactivationMode::ActivateQueued => projection
-                            .queued_runnable_work_items
-                            .iter()
-                            .find(|source| source.id == record.id)
-                            .unwrap(),
-                    };
-                    assert!(std::ptr::eq(record, source));
-                    assert_eq!(record.id.as_ptr(), source.id.as_ptr());
-                    assert_eq!(record.id.capacity(), source.id.capacity());
+                    for record in [with_generation.unwrap().0, borrowed.unwrap().0] {
+                        assert!(std::ptr::eq(record, source));
+                        assert_eq!(record.id.as_ptr(), source.id.as_ptr());
+                        assert_eq!(record.id.capacity(), source.id.capacity());
+                    }
                 }
                 assert_eq!(projection, original);
             }
@@ -125,16 +170,16 @@ fn borrowed_baseline_selection_needs_no_owned_material_allowance() -> Result<()>
     let (bytes, records) = header.finish()?;
     drop(header);
     let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, bytes, records)?;
-    for current in [None, Some(WorkItemSchedulingState::Runnable)] {
-        for authority in 0..4 {
+    for (current, _, choice) in [NO_CURRENT, RUNNABLE_CURRENT] {
+        for (authority, generation) in AUTHORITY_CASES {
             let projection = presence_projection(current, 3, authority);
-            let selected = select_autonomous_continuation(&projection);
-            let expected = selected.as_ref().and_then(|selected| {
-                resolve_autonomous_continuation_work_item(&projection, selected)
-            });
+            let expected = expected_reactivation(&projection, choice, generation);
             let actual =
                 phase.read(|| Ok(projection.work_reactivation_work_item_with_generation()))?;
-            assert_eq!(actual, expected);
+            assert_eq!(
+                actual, expected,
+                "current={current:?}, authority={authority}"
+            );
             assert_eq!(phase.finish()?, (bytes, records));
             if let (Some((actual, _, _)), Some((expected, _, _))) = (actual, expected) {
                 assert!(std::ptr::eq(actual, expected));
@@ -148,28 +193,25 @@ fn borrowed_baseline_selection_needs_no_owned_material_allowance() -> Result<()>
 
 #[test]
 fn borrowed_reactivation_presence_preserves_wait_guard_and_replay_priority() {
-    for current in [
-        None,
-        Some(WorkItemSchedulingState::Runnable),
-        Some(WorkItemSchedulingState::WaitingOperator),
-    ] {
-        for queued in [0, 2] {
-            for authority in 0..4 {
-                for replay in [false, true] {
+    for (current, empty_queue, populated_queue) in [NO_CURRENT, RUNNABLE_CURRENT, WAITING_CURRENT] {
+        for (queued, choice) in [(0, empty_queue), (2, populated_queue)] {
+            for (authority, generation) in AUTHORITY_CASES {
+                let wait_without_replay = choice.zip(generation).is_none().then_some((
+                    SchedulerDecisionKind::WaitForExternalChange,
+                    "active_agent_waiting_intents",
+                ));
+                for (replay, expected) in [(false, wait_without_replay), (true, None)] {
                     let mut projection = presence_projection(current, queued, authority);
                     projection.has_interrupted_replay = replay;
                     projection.active_waiting_intents = 1;
                     projection.active_agent_waiting_intents = 1;
                     projection.active_timers = 1;
-                    let expected_runnable = (current == Some(WorkItemSchedulingState::Runnable)
-                        || queued > 0)
-                        && matches!(authority, 0 | 2);
                     let decision = super::super::wait_decision_for_projection(&projection);
-                    assert_eq!(decision.is_none(), replay || expected_runnable);
-                    if let Some(decision) = decision {
-                        assert_eq!(decision.kind, SchedulerDecisionKind::WaitForExternalChange);
-                        assert_eq!(decision.reason, "active_agent_waiting_intents");
-                    }
+                    assert_eq!(
+                        decision.as_ref().map(|decision| (decision.kind.clone(), decision.reason.as_str())),
+                        expected,
+                        "current={current:?}, queued={queued}, authority={authority}, replay={replay}",
+                    );
                 }
             }
         }
