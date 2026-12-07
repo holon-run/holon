@@ -158,15 +158,12 @@ fn rejects_decode(host: &RuntimeHost, state_gate: bool) -> Result<()> {
 }
 
 #[tokio::test]
-async fn identity_decode_rejects_bytes_and_records_before_allocation() -> Result<()> {
+async fn decode_gates_reject_bytes_and_records_before_allocation() -> Result<()> {
     let (_home, host) = fixture().await?;
-    rejects_decode(&host, false)
-}
-
-#[tokio::test]
-async fn state_decode_rejects_bytes_and_records_before_allocation() -> Result<()> {
-    let (_home, host) = fixture().await?;
-    rejects_decode(&host, true)
+    for state_gate in [false, true] {
+        rejects_decode(&host, state_gate)?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

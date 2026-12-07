@@ -218,16 +218,12 @@ fn rejects_host_gate(host: &RuntimeHost, index: usize) -> Result<()> {
 }
 
 #[tokio::test]
-async fn roster_identity_decode_rejects_bytes_and_records_before_allocation() -> Result<()> {
+async fn roster_decode_gates_reject_bytes_and_records_before_allocation() -> Result<()> {
     let (_home, host) = fixture().await?;
-    rejects_host_gate(&host, 0)?;
-    rejects_host_gate(&host, 1)
-}
-
-#[tokio::test]
-async fn roster_state_decode_rejects_bytes_and_records_before_allocation() -> Result<()> {
-    let (_home, host) = fixture().await?;
-    rejects_host_gate(&host, 2)
+    for gate in 0..=2 {
+        rejects_host_gate(&host, gate)?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
