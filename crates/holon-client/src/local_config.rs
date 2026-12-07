@@ -3,12 +3,13 @@
 use std::{ffi::OsStr, io};
 
 use super::{
-    anyhow, ConnectionConfig, Context, DeserializeOwned, LocalClient, LocalHttpError, RequestSpec,
-    Result, TUI_LOCAL_NETWORK_POLICY,
+    anyhow, ConnectionConfig, Context, DeserializeOwned, HttpMethod, LocalClient, LocalHttpError,
+    RequestSpec, Result, TUI_LOCAL_NETWORK_POLICY,
 };
 use crate::wire::{
     ModelConfigMigrationReport, ModelConfigMigrationRequest, RuntimeConfigReadResponse,
-    RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse,
+    RuntimeConfigUpdateRequest, RuntimeConfigUpdateResponse, RuntimeCredentialMutationResponse,
+    SetRuntimeCredentialRequest,
 };
 
 const CONFIG_PATH: &str = "/api/control/runtime/config";
@@ -108,6 +109,67 @@ impl LocalConfigClient {
             RequestSpec::post_json(MIGRATE_PATH, &ModelConfigMigrationRequest { write })?,
         )
         .await
+    }
+
+    pub async fn set_runtime_credential(
+        &self,
+        profile: &str,
+        profile_request: &SetRuntimeCredentialRequest,
+    ) -> Result<RuntimeCredentialMutationResponse> {
+        self.request(
+            "credential set",
+            RequestSpec {
+                method: HttpMethod::Put,
+                path: self.credential_path(profile)?,
+                body: Some(
+                    serde_json::to_vec(profile_request)
+                        .map_err(|_| anyhow!("could not encode credential request"))?,
+                ),
+            },
+        )
+        .await
+    }
+
+    pub async fn remove_runtime_credential(
+        &self,
+        profile: &str,
+    ) -> Result<RuntimeCredentialMutationResponse> {
+        self.request(
+            "credential remove",
+            RequestSpec {
+                method: HttpMethod::Delete,
+                path: self.credential_path(profile)?,
+                body: None,
+            },
+        )
+        .await
+    }
+
+    fn credential_path(&self, profile: &str) -> Result<String> {
+        if self.transport == Transport::Http {
+            let url = url::Url::parse(&format!("http://{}", self.client.config.http_addr))?;
+            if !match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            } {
+                return Err(anyhow!(
+                    "credential mutations require a Unix socket or loopback IP address"
+                ));
+            }
+        }
+        let profile = holon_config::normalize_credential_profile_id(profile)?;
+        // Encode the whole id as one path segment, including literal slashes.
+        // HTTP URL parsers normalize dot segments even when percent-encoded.
+        if self.transport == Transport::Http && matches!(profile.as_str(), "." | "..") {
+            return Err(anyhow!("dot-segment credential ids require a Unix socket"));
+        }
+        let mut path = String::from("/api/control/runtime/credentials/");
+        for byte in profile.bytes() {
+            use std::fmt::Write as _;
+            write!(path, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+        Ok(path)
     }
 
     async fn request<T: DeserializeOwned>(&self, action: &str, request: RequestSpec) -> Result<T> {

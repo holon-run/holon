@@ -1482,6 +1482,7 @@ impl LocalClient {
         let mut builder = match request.method {
             HttpMethod::Get => self.http.get(self.http_url_for(&request.path)),
             HttpMethod::Post => self.http.post(self.http_url_for(&request.path)),
+            HttpMethod::Put => self.http.put(self.http_url_for(&request.path)),
             HttpMethod::Delete => self.http.delete(self.http_url_for(&request.path)),
             HttpMethod::Patch => self.http.patch(self.http_url_for(&request.path)),
         };
@@ -1537,6 +1538,7 @@ impl LocalClient {
         let method = match request.method {
             HttpMethod::Get => "GET",
             HttpMethod::Post => "POST",
+            HttpMethod::Put => "PUT",
             HttpMethod::Delete => "DELETE",
             HttpMethod::Patch => "PATCH",
         };
@@ -1735,6 +1737,7 @@ impl RequestSpec {
 enum HttpMethod {
     Get,
     Post,
+    Put,
     Delete,
     Patch,
 }

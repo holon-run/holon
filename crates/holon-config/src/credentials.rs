@@ -65,6 +65,32 @@ pub fn write_credential_profile_at(
     })
 }
 
+/// Validate explicit fields and canonicalize header names before storing a
+/// profile supplied by the CLI or runtime credential API.
+pub fn normalize_credential_profile_fields(
+    mut entry: CredentialProfileFile,
+) -> Result<CredentialProfileFile> {
+    if entry.fields.keys().any(|key| {
+        key.is_empty()
+            || key.chars().any(|c| c.is_control() || c.is_whitespace())
+            || key.contains(['{', '}'])
+    }) {
+        return Err(anyhow!("invalid credential field name"));
+    }
+    let mut headers = BTreeMap::new();
+    for (name, value) in entry.headers {
+        let name = http::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| anyhow!("invalid credential header name"))?;
+        http::header::HeaderValue::from_str(&value)
+            .map_err(|_| anyhow!("invalid credential header template"))?;
+        if headers.insert(name.as_str().to_string(), value).is_some() {
+            return Err(anyhow!("duplicate credential header name"));
+        }
+    }
+    entry.headers = headers;
+    Ok(entry)
+}
+
 pub fn remove_credential_profile_at(path: &Path, profile: &str) -> Result<CredentialProfileStatus> {
     let profile = normalize_credential_profile_id(profile)?;
     let _lock = CredentialStoreLock::acquire_blocking(path, CREDENTIAL_STORE_LOCK_TIMEOUT)?;

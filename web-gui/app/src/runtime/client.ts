@@ -489,7 +489,7 @@ interface RuntimeProviderDiscoveryDto {
 
 interface RuntimeConfigUpdateResultDto {
   key?: string;
-  effect?: "accepted_requires_restart" | "accepted_reload_scheduled" | "rejected";
+  effect?: NonNullable<RuntimeConfigState["results"]>[number]["effect"];
   reason?: string;
 }
 

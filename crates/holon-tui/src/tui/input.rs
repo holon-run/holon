@@ -2494,6 +2494,10 @@ fn onboarding_runtime_config_status(
             "Onboarding set runtime default model to {model} via daemon config; reload scheduled: {}",
             result.reason
         ),
+        holon_client::wire::RuntimeConfigUpdateEffect::AcceptedNoChange => format!(
+            "Onboarding did not change runtime default model via daemon config: {}",
+            result.reason
+        ),
         holon_client::wire::RuntimeConfigUpdateEffect::Rejected => format!(
             "Onboarding daemon config update rejected for model.default: {}",
             result.reason

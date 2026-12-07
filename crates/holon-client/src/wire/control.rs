@@ -368,6 +368,36 @@ pub struct RuntimeConfigUpdateEntry {
     pub unset: bool,
 }
 
+/// Modify only the explicit headers of one provider or endpoint.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeProviderHeaderUpdate {
+    Set(Vec<String>),
+    Unset(Vec<String>),
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct SetRuntimeCredentialRequest {
+    pub kind: String,
+    #[serde(default)]
+    pub material: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RuntimeCredentialMutationResponse {
+    pub ok: bool,
+    pub profile: holon_config::CredentialProfileStatus,
+    pub reload_generation: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct RuntimeConfigUpdateResponse {
     pub ok: bool,
@@ -420,6 +450,7 @@ pub struct RuntimeConfigUpdateResult {
 pub enum RuntimeConfigUpdateEffect {
     AcceptedRequiresRestart,
     AcceptedReloadScheduled,
+    AcceptedNoChange,
     Rejected,
 }
 

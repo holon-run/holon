@@ -1380,6 +1380,292 @@ fn config_set_prefers_running_daemon_runtime_config_api() {
 }
 
 #[test]
+fn dedicated_provider_writes_reload_atomically_when_daemon_is_running() {
+    let _guard = serve_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let cache = json!({
+        "providers": {"reload-probe": {
+            "provider": "reload-probe",
+            "fetched_at": chrono::Utc::now(),
+            "models": [{
+                "model_ref": "reload-probe/probe-model",
+                "display_name": "Probe model",
+                "description": "Fixture",
+                "source": "remote_discovered"
+            }]
+        }}
+    });
+    std::fs::write(
+        home.path().join("model-discovery-cache.json"),
+        serde_json::to_vec(&cache).unwrap(),
+    )
+    .unwrap();
+    let (serve, addr) = spawn_local_serve(&home);
+    let runtime = read_runtime_config(&addr);
+    let previous = runtime["reload"]["requested_generation"].as_u64().unwrap();
+    let env = [("HOLON_HTTP_ADDR", addr.as_str())];
+    // An explicit HTTP endpoint selects the daemon's config, not the CLI home.
+    let cli_home = tempfile::tempdir().unwrap();
+    let set = run_json_with_env(
+        &cli_home,
+        &[
+            "config",
+            "providers",
+            "set",
+            "reload-probe",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ],
+        &env,
+    );
+    assert_eq!(set["provider"]["id"], "reload-probe");
+    assert!(!cli_home.path().join("config.json").exists());
+    let configured = wait_for_dedicated_config_reload(&addr, &set, previous);
+    assert!(runtime_provider(&configured, "reload-probe").is_some());
+    let models = read_config_test_api(&addr, "/api/models");
+    assert!(models["available_models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|model| model["model_ref"] == "reload-probe/probe-model"));
+    let generation = set["reload_generation"].as_u64().unwrap();
+
+    let header = run_json_with_env(
+        &home,
+        &[
+            "config",
+            "providers",
+            "headers",
+            "set",
+            "reload-probe",
+            "--endpoint",
+            "default",
+            "--header",
+            "X-Probe=redacted-value",
+        ],
+        &env,
+    );
+    assert_eq!(header["header_names"], json!(["x-probe"]));
+    assert!(!header.to_string().contains("redacted-value"));
+    wait_for_dedicated_config_reload(&addr, &header, generation);
+    let unset = run_json_with_env(
+        &home,
+        &[
+            "config",
+            "providers",
+            "headers",
+            "unset",
+            "reload-probe",
+            "--endpoint",
+            "default",
+            "--name",
+            "X-Probe",
+        ],
+        &env,
+    );
+    assert_eq!(unset["status"], "unset");
+    wait_for_dedicated_config_reload(&addr, &unset, header["reload_generation"].as_u64().unwrap());
+
+    let config_file = home.path().join("config.json");
+    let before = std::fs::read(&config_file).unwrap();
+    let rejected = isolated_holon_command(&home)
+        .env("HOLON_HTTP_ADDR", &addr)
+        .args([
+            "config",
+            "providers",
+            "set",
+            "partially-invalid",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "not-a-url",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("daemon rejected"));
+    assert_eq!(std::fs::read(&config_file).unwrap(), before);
+    assert_eq!(
+        read_runtime_config(&addr)["reload"]["requested_generation"],
+        unset["reload_generation"]
+    );
+
+    let removed = run_json_with_env(
+        &home,
+        &["config", "providers", "remove", "reload-probe"],
+        &env,
+    );
+    assert_eq!(removed["status"], "removed");
+    let runtime = wait_for_dedicated_config_reload(
+        &addr,
+        &removed,
+        unset["reload_generation"].as_u64().unwrap(),
+    );
+    assert!(runtime_provider(&runtime, "reload-probe").is_none());
+    let missing = run_json_with_env(
+        &home,
+        &["config", "providers", "remove", "reload-probe"],
+        &env,
+    );
+    assert_eq!(missing["status"], "not_configured");
+    assert_eq!(missing["applied_via"], "daemon_api");
+    assert_eq!(missing["reload_generation"], removed["reload_generation"]);
+
+    drop(serve);
+    // Keep targeting the same endpoint after it has shut down.
+    let offline = run_json_with_env(
+        &home,
+        &[
+            "config",
+            "providers",
+            "set",
+            "reload-probe",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ],
+        &env,
+    );
+    assert_eq!(offline["applied_via"], "offline_store");
+    assert!(offline.get("reload_generation").is_none());
+}
+
+#[test]
+fn dedicated_credential_writes_reload_without_exposing_material() {
+    let _guard = serve_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let profile = "example/profile %";
+    run_json(
+        &home,
+        &[
+            "config",
+            "providers",
+            "set",
+            "credential-probe",
+            "--transport",
+            "openai_chat_completions",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--credential-source",
+            "auth_profile",
+            "--credential-kind",
+            "api_key",
+            "--credential-profile",
+            profile,
+        ],
+    );
+    let (_serve, addr) = spawn_local_serve(&home);
+    let runtime = read_runtime_config(&addr);
+    assert_eq!(
+        runtime_provider(&runtime, "credential-probe").unwrap()["credential_configured"],
+        false
+    );
+    let env = [("HOLON_HTTP_ADDR", addr.as_str())];
+    let secret = "synthetic-credential-fixture";
+    let set = run_json_with_env(
+        &home,
+        &[
+            "config",
+            "credentials",
+            "set",
+            profile,
+            "--kind",
+            "api_key",
+            "--material",
+            secret,
+            "--field",
+            "extra=synthetic-field-fixture",
+        ],
+        &env,
+    );
+    assert_eq!(
+        set["credential"],
+        json!({"profile": profile, "kind": "api_key", "configured": true})
+    );
+    assert!(!set.to_string().contains(secret));
+    assert!(!set.to_string().contains("synthetic-field-fixture"));
+    let updated = wait_for_dedicated_config_reload(
+        &addr,
+        &set,
+        runtime["reload"]["requested_generation"].as_u64().unwrap(),
+    );
+    assert_eq!(
+        runtime_provider(&updated, "credential-probe").unwrap()["credential_configured"],
+        true
+    );
+    assert!(!updated.to_string().contains(secret));
+
+    let removed = run_json_with_env(&home, &["config", "credentials", "remove", profile], &env);
+    assert_eq!(removed["credential"]["configured"], false);
+    let updated = wait_for_dedicated_config_reload(
+        &addr,
+        &removed,
+        set["reload_generation"].as_u64().unwrap(),
+    );
+    assert_eq!(
+        runtime_provider(&updated, "credential-probe").unwrap()["credential_configured"],
+        false
+    );
+}
+
+fn read_config_test_api(addr: &str, path: &str) -> Value {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}{path}"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+
+fn read_runtime_config(addr: &str) -> Value {
+    read_config_test_api(addr, "/api/control/runtime/config")
+}
+
+fn runtime_provider<'a>(runtime: &'a Value, id: &str) -> Option<&'a Value> {
+    runtime["runtime_surface"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == id)
+}
+
+fn wait_for_dedicated_config_reload(addr: &str, result: &Value, previous: u64) -> Value {
+    assert_eq!(result["applied_via"], "daemon_api");
+    let generation = result["reload_generation"].as_u64().unwrap();
+    assert_eq!(
+        generation,
+        previous + 1,
+        "one mutation schedules one reload"
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let runtime = read_runtime_config(addr);
+        assert_ne!(
+            runtime["reload"]["state"], "failed",
+            "{}",
+            runtime["reload"]
+        );
+        if runtime["reload"]["completed_generation"].as_u64().unwrap() >= generation {
+            return runtime;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reload {generation} did not complete"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn config_set_surfaces_daemon_rejection_reason() {
     let _serve_guard = serve_test_lock()
         .lock()

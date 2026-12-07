@@ -20,6 +20,7 @@ use crate::http::{
     SessionResponse, TailscaleServeStatus, UpdateWorkItemRequest,
     CONVERSATION_SHADOW_DEFAULT_LIMIT,
 };
+use holon_client::wire::SetRuntimeCredentialRequest;
 use holon_server::openapi::{
     component_schema, component_schema_with_refs, error_response_schema, ConversationShadowLimits,
 };
@@ -869,7 +870,6 @@ fn component_schemas() -> Map<String, Value> {
         "AbortCurrentRunRequest",
         "OperatorTransportBindingRequest",
         "OperatorIngressRequest",
-        "SetCredentialRequest",
         "DebugPromptRequest",
         "ControlWakeRequest",
         "RemoveSkillRequest",
@@ -883,6 +883,10 @@ fn component_schemas() -> Map<String, Value> {
     ] {
         schemas.insert(name.into(), request_schema.clone());
     }
+    schemas.insert(
+        "SetCredentialRequest".into(),
+        component_schema::<SetRuntimeCredentialRequest>(),
+    );
     schemas.insert("SetAgentAcpModelRequest".into(), json!({
         "oneOf": [
             {"type": "object", "properties": {"action": {"type": "string", "enum": ["set"]}, "model_id": {"type": "string", "minLength": 1}}, "required": ["action", "model_id"], "additionalProperties": false},

@@ -18,7 +18,8 @@ use clap::Parser;
 use clap::ValueEnum;
 use holon::{
     client::{
-        local_config::LocalConfigClient, normalize_control_base_url, LocalClient, LocalHttpError,
+        local_config::LocalConfigClient, normalize_control_base_url,
+        wire::RuntimeProviderHeaderUpdate, LocalClient, LocalHttpError,
     },
     config::{
         built_in_provider_default_config, config_schema, credential_store_path, default_holon_home,
@@ -9085,6 +9086,43 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
                     ))
                 })
                 .transpose()?;
+            if let Some((client, _)) = local_runtime_config().await? {
+                let key = match endpoint.as_ref() {
+                    Some(endpoint) => format!(
+                        "providers.{}.endpoints.{}.headers",
+                        provider.as_str(),
+                        endpoint.as_str()
+                    ),
+                    None => format!("providers.{}.headers", provider.as_str()),
+                };
+                let update = if unset {
+                    RuntimeProviderHeaderUpdate::Unset(entries.clone())
+                } else {
+                    RuntimeProviderHeaderUpdate::Set(entries.clone())
+                };
+                let response =
+                    apply_provider_update(&client, key, Some(serde_json::to_value(update)?))
+                        .await?;
+                let mut names: Vec<_> = entries
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .split('=')
+                            .next()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                    })
+                    .collect();
+                names.sort();
+                return print_json(&serde_json::json!({
+                    "applied_via": "daemon_api",
+                    "reload_generation": response.reload.requested_generation,
+                    "provider": provider.as_str(),
+                    "endpoint": endpoint.as_ref().map(ProviderEndpointId::as_str),
+                    "header_names": names,
+                    "status": if unset { "unset" } else { "set" },
+                }));
+            }
             let path = config_file_path();
             let transaction = PersistedConfigTransaction::begin(&path)?;
             let mut config = transaction.load()?;
@@ -9168,15 +9206,35 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
                 endpoints: BTreeMap::new(),
                 plans: BTreeMap::new(),
             };
-            validate_provider_config(&id, &provider_config)?;
+            // Replace the same whole definition as the offline command, in
+            // one PATCH; omitted fields must not survive as stale overrides.
+            let (generation, effective_home) =
+                if let Some((client, daemon)) = local_runtime_config().await? {
+                    let home = daemon
+                        .config_file_path
+                        .parent()
+                        .context("local daemon did not report a configuration directory")?
+                        .to_owned();
+                    let response = apply_provider_update(
+                        &client,
+                        format!("providers.{}", id.as_str()),
+                        Some(serde_json::to_value(provider_config)?),
+                    )
+                    .await?;
+                    (Some(response.reload.requested_generation), Some(home))
+                } else {
+                    validate_provider_config(&id, &provider_config)?;
+                    let path = config_file_path();
+                    let transaction = PersistedConfigTransaction::begin(&path)?;
+                    let mut config = transaction.load()?;
+                    config.providers.insert(id.clone(), provider_config);
+                    transaction.save(&config)?;
+                    (None, None)
+                };
 
-            let path = config_file_path();
-            let transaction = PersistedConfigTransaction::begin(&path)?;
-            let mut config = transaction.load()?;
-            config.providers.insert(id.clone(), provider_config);
-            transaction.save(&config)?;
-
-            let effective = AppConfig::load_for_config_inspection()?;
+            // Reload is asynchronous; use the persisted definition to keep
+            // the same provider and discovery views as the offline command.
+            let effective = AppConfig::load_with_home_for_config_inspection(effective_home)?;
             let provider = effective.providers.get(&id).with_context(|| {
                 format!("provider {} was saved but did not resolve", id.as_str())
             })?;
@@ -9190,12 +9248,17 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
             let refresh_command = discovery
                 .supports_auto_refresh
                 .then(|| format!("holon config models refresh --provider {}", id.as_str()));
-            print_json(&serde_json::json!({
+            let mut result = serde_json::json!({
                 "applied_via": "offline_store",
                 "provider": provider_config_view(&effective, provider),
                 "model_discovery": discovery,
                 "next_step": refresh_command,
-            }))
+            });
+            if let Some(generation) = generation {
+                result["applied_via"] = serde_json::json!("daemon_api");
+                result["reload_generation"] = serde_json::json!(generation);
+            }
+            print_json(&result)
         }
         ConfigProviderCommands::Get { provider } => {
             let id = ProviderId::parse(&provider)?;
@@ -9214,6 +9277,17 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
         }
         ConfigProviderCommands::Remove { provider } => {
             let id = ProviderId::parse(&provider)?;
+            if let Some((client, _)) = local_runtime_config().await? {
+                let response =
+                    apply_provider_update(&client, format!("providers.{}", id.as_str()), None)
+                        .await?;
+                return print_json(&serde_json::json!({
+                    "applied_via": "daemon_api",
+                    "reload_generation": response.reload.requested_generation,
+                    "provider": id.as_str(),
+                    "status": if response.changed { "removed" } else { "not_configured" },
+                }));
+            }
             let path = config_file_path();
             let transaction = PersistedConfigTransaction::begin(&path)?;
             let mut config = transaction.load()?;
@@ -9249,6 +9323,22 @@ async fn handle_config_providers_command(command: ConfigProviderCommands) -> Res
             }))
         }
     }
+}
+
+async fn apply_provider_update(
+    client: &LocalConfigClient,
+    key: String,
+    value: Option<serde_json::Value>,
+) -> Result<http::RuntimeConfigUpdateResponse> {
+    apply_runtime_config_update(
+        client,
+        http::RuntimeConfigUpdateEntry {
+            key,
+            unset: value.is_none(),
+            value,
+        },
+    )
+    .await
 }
 
 fn warn_legacy_acp_config(path: &std::path::Path) {

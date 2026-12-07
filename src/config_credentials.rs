@@ -1,9 +1,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use holon::{
     cli::ConfigCredentialCommands,
+    client::{local_config::LocalConfigClient, wire::SetRuntimeCredentialRequest},
     config::{
-        list_credential_profiles_at, remove_credential_profile_at, set_credential_profile_at,
-        write_credential_profile_at, CredentialKind, CredentialProfileFile,
+        list_credential_profiles_at, normalize_credential_profile_fields,
+        remove_credential_profile_at, set_credential_profile_at, write_credential_profile_at,
+        CredentialKind, CredentialProfileFile,
     },
 };
 use serde::Deserialize;
@@ -70,6 +72,26 @@ pub(super) async fn handle(command: ConfigCredentialCommands) -> Result<()> {
                 }
             };
             let entry = build_profile(kind, input)?;
+            if let Some(client) = local_credential_client().await? {
+                let response = client
+                    .set_runtime_credential(
+                        &profile,
+                        &SetRuntimeCredentialRequest {
+                            kind: kind.as_str().into(),
+                            material: entry.material,
+                            username: entry.username,
+                            password: entry.password,
+                            fields: entry.fields,
+                            headers: entry.headers,
+                        },
+                    )
+                    .await?;
+                return super::print_json(&json!({
+                    "applied_via": "daemon_api",
+                    "credential": response.profile,
+                    "reload_generation": response.reload_generation,
+                }));
+            }
             write_credential_profile_at(&path, &profile, entry)?
         }
         ConfigCredentialCommands::Import {
@@ -111,10 +133,28 @@ pub(super) async fn handle(command: ConfigCredentialCommands) -> Result<()> {
             return super::print_json(&serde_json::to_value(list_credential_profiles_at(&path)?)?);
         }
         ConfigCredentialCommands::Remove { profile } => {
+            if let Some(client) = local_credential_client().await? {
+                let response = client.remove_runtime_credential(&profile).await?;
+                return super::print_json(&json!({
+                    "applied_via": "daemon_api",
+                    "credential": response.profile,
+                    "reload_generation": response.reload_generation,
+                }));
+            }
             remove_credential_profile_at(&path, &profile)?
         }
     };
     super::print_json(&json!({ "applied_via": "offline_store", "credential": status }))
+}
+
+async fn local_credential_client() -> Result<Option<LocalConfigClient>> {
+    let Some((client, daemon)) = super::local_runtime_config().await? else {
+        return Ok(None);
+    };
+    if daemon.config_file_path != super::config_file_path() {
+        bail!("local daemon configuration path does not match the selected credential store");
+    }
+    Ok(Some(client))
 }
 
 fn read_profile_json(reader: impl std::io::Read) -> Result<ProfileInput> {
@@ -154,33 +194,13 @@ fn key_value_pairs(values: Vec<String>, flag: &str) -> Result<BTreeMap<String, S
 fn build_profile(kind: CredentialKind, mut input: ProfileInput) -> Result<CredentialProfileFile> {
     let mut material = input.material.take().unwrap_or_default();
     super::trim_trailing_newlines(&mut material);
-    if input.fields.keys().any(|key| {
-        key.is_empty()
-            || key.chars().any(|c| c.is_control() || c.is_whitespace())
-            || key.contains(['{', '}'])
-    }) {
-        bail!("invalid credential field name");
-    }
-    let mut normalized_headers = BTreeMap::new();
-    for (name, value) in input.headers {
-        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| anyhow!("invalid credential header name"))?;
-        reqwest::header::HeaderValue::from_str(&value)
-            .map_err(|_| anyhow!("invalid credential header template"))?;
-        if normalized_headers
-            .insert(name.as_str().to_string(), value)
-            .is_some()
-        {
-            bail!("duplicate credential header name");
-        }
-    }
-    Ok(CredentialProfileFile {
+    normalize_credential_profile_fields(CredentialProfileFile {
         kind,
         material,
         username: input.username,
         password: input.password,
         fields: input.fields,
-        headers: normalized_headers,
+        headers: input.headers,
         oauth: None,
     })
 }
