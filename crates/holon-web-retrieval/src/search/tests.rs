@@ -580,133 +580,134 @@ async fn fallback_mode_tries_explicit_order_until_success() {
 }
 
 #[test]
-fn provider_order_deduplicates_explicit_auto_order() {
-    let config = test_search_config(
-        vec![(
-            "good",
-            test_provider(WebProviderKind::Searxng, "https://good.example"),
-        )],
-        vec![" good ", "bad", "good", "", " bad "],
-        WebSearchMode::Fallback,
-    );
-
-    assert_eq!(provider_order("auto", &config), vec!["good", "bad"]);
-}
-
-#[test]
-fn provider_order_defaults_to_configured_providers() {
-    let config = test_search_config(
-        vec![
-            (
-                "zeta",
-                test_provider(WebProviderKind::Searxng, "https://zeta.example"),
+fn provider_order_resolves_auto_precedence_and_exclusions() {
+    let cases = [
+        (
+            "deduplicates explicit auto order",
+            test_search_config(
+                vec![(
+                    "good",
+                    test_provider(WebProviderKind::Searxng, "https://good.example"),
+                )],
+                vec![" good ", "bad", "good", "", " bad "],
+                WebSearchMode::Fallback,
             ),
-            (
-                "alpha",
-                test_provider(WebProviderKind::Searxng, "https://alpha.example"),
+            vec!["good", "bad"],
+        ),
+        (
+            "defaults to configured providers",
+            test_search_config(
+                vec![
+                    (
+                        "zeta",
+                        test_provider(WebProviderKind::Searxng, "https://zeta.example"),
+                    ),
+                    (
+                        "alpha",
+                        test_provider(WebProviderKind::Searxng, "https://alpha.example"),
+                    ),
+                ],
+                vec![],
+                WebSearchMode::Fallback,
             ),
-        ],
-        vec![],
-        WebSearchMode::Fallback,
-    );
-
-    assert_eq!(
-        provider_order("auto", &config),
-        vec!["alpha", "zeta", FIRECRAWL_PROVIDER_ID]
-    );
-}
-
-#[test]
-fn provider_order_defaults_skip_unsupported_configured_providers() {
-    let config = test_search_config(
-        vec![
-            (
-                "future",
-                test_provider(WebProviderKind::GeminiNative, "https://future.example"),
+            vec!["alpha", "zeta", FIRECRAWL_PROVIDER_ID],
+        ),
+        (
+            "skips unsupported configured providers",
+            test_search_config(
+                vec![
+                    (
+                        "future",
+                        test_provider(WebProviderKind::GeminiNative, "https://future.example"),
+                    ),
+                    (
+                        "native",
+                        test_provider(WebProviderKind::OpenAiNative, "https://native.example"),
+                    ),
+                    (
+                        "searx",
+                        test_provider(WebProviderKind::Searxng, "https://searx.example"),
+                    ),
+                ],
+                vec![],
+                WebSearchMode::Fallback,
             ),
-            (
-                "native",
-                test_provider(WebProviderKind::OpenAiNative, "https://native.example"),
+            vec!["searx", FIRECRAWL_PROVIDER_ID, KEENABLE_PROVIDER_ID],
+        ),
+        (
+            "orders configured providers by capability priority",
+            test_search_config(
+                vec![
+                    (
+                        "searx",
+                        test_provider(WebProviderKind::Searxng, "https://searx.example"),
+                    ),
+                    (
+                        "exa",
+                        test_provider(WebProviderKind::Exa, "https://exa.example"),
+                    ),
+                    (
+                        "brave",
+                        test_provider(WebProviderKind::Brave, "https://brave.example"),
+                    ),
+                    (
+                        "tavily",
+                        test_provider(WebProviderKind::Tavily, "https://tavily.example"),
+                    ),
+                ],
+                vec![],
+                WebSearchMode::Fallback,
             ),
-            (
-                "searx",
-                test_provider(WebProviderKind::Searxng, "https://searx.example"),
+            vec!["brave", "tavily", "exa"],
+        ),
+        (
+            "defaults to keyless builtin chain",
+            test_search_config(vec![], vec![], WebSearchMode::Fallback),
+            vec![
+                FIRECRAWL_PROVIDER_ID,
+                KEENABLE_PROVIDER_ID,
+                DUCKDUCKGO_PROVIDER_ID,
+            ],
+        ),
+        (
+            "builtin chain skips already configured ids",
+            test_search_config(
+                vec![(
+                    FIRECRAWL_PROVIDER_ID,
+                    test_provider(WebProviderKind::Firecrawl, "https://firecrawl.example"),
+                )],
+                vec![],
+                WebSearchMode::Fallback,
             ),
-        ],
-        vec![],
-        WebSearchMode::Fallback,
-    );
-
-    assert_eq!(
-        provider_order("auto", &config),
-        vec!["searx", FIRECRAWL_PROVIDER_ID, KEENABLE_PROVIDER_ID]
-    );
-}
-
-#[test]
-fn provider_order_defaults_to_capability_priority() {
-    let config = test_search_config(
-        vec![
-            (
-                "searx",
-                test_provider(WebProviderKind::Searxng, "https://searx.example"),
+            vec![
+                FIRECRAWL_PROVIDER_ID,
+                KEENABLE_PROVIDER_ID,
+                DUCKDUCKGO_PROVIDER_ID,
+            ],
+        ),
+        (
+            "explicit auto list excludes native providers",
+            test_search_config(
+                vec![
+                    (
+                        "openai-search",
+                        native_provider_config(Some("openai@default/gpt-test")),
+                    ),
+                    (
+                        "duck",
+                        test_provider(WebProviderKind::DuckDuckGo, "https://example.test"),
+                    ),
+                ],
+                vec!["openai-search", "duck"],
+                WebSearchMode::Fallback,
             ),
-            (
-                "exa",
-                test_provider(WebProviderKind::Exa, "https://exa.example"),
-            ),
-            (
-                "brave",
-                test_provider(WebProviderKind::Brave, "https://brave.example"),
-            ),
-            (
-                "tavily",
-                test_provider(WebProviderKind::Tavily, "https://tavily.example"),
-            ),
-        ],
-        vec![],
-        WebSearchMode::Fallback,
-    );
+            vec!["duck"],
+        ),
+    ];
 
-    assert_eq!(
-        provider_order("auto", &config),
-        vec!["brave", "tavily", "exa"]
-    );
-}
-
-#[test]
-fn provider_order_defaults_to_keyless_builtin_chain() {
-    let config = test_search_config(vec![], vec![], WebSearchMode::Fallback);
-
-    assert_eq!(
-        provider_order("auto", &config),
-        vec![
-            FIRECRAWL_PROVIDER_ID,
-            KEENABLE_PROVIDER_ID,
-            DUCKDUCKGO_PROVIDER_ID
-        ]
-    );
-}
-
-#[test]
-fn provider_order_builtin_chain_skips_configured_ids() {
-    let config = test_search_config(
-        vec![(
-            FIRECRAWL_PROVIDER_ID,
-            test_provider(WebProviderKind::Firecrawl, "https://firecrawl.example"),
-        )],
-        vec![],
-        WebSearchMode::Fallback,
-    );
-
-    assert_eq!(
-        provider_order("auto", &config),
-        vec![
-            FIRECRAWL_PROVIDER_ID,
-            KEENABLE_PROVIDER_ID,
-            DUCKDUCKGO_PROVIDER_ID
-        ]
-    );
+    for (label, config, expected) in cases {
+        assert_eq!(provider_order("auto", &config), expected, "case={label}");
+    }
 }
 
 #[test]
@@ -915,60 +916,30 @@ async fn command_provider_exit_failure_is_structured_tool_error() {
 }
 
 #[tokio::test]
-async fn command_provider_invalid_json_keeps_command_attempt() {
-    let provider = command_test_provider(vec!["printf".into(), "not-json".into()]);
+async fn command_provider_parse_failures_keep_command_attempt() {
+    for (label, arg) in [
+        ("invalid json", "not-json"),
+        ("invalid utf8", "\\377"),
+        ("mapping failure", r#"[{"title":"No URL"}]"#),
+    ] {
+        let argv = vec!["printf".to_string(), arg.to_string()];
+        let provider = command_test_provider(argv.clone());
 
-    let err = command_search(crate::test_tool_error, "holon", 3, "cmd", &provider)
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
+        let err = command_search(crate::test_tool_error, "holon", 3, "cmd", &provider)
+            .await
+            .unwrap_err();
+        let tool_error = crate::test_tool_error(&err);
 
-    assert_eq!(tool_error.kind, "parse_failed");
-    let details = tool_error.details.as_ref().unwrap();
-    assert_eq!(details["provider"], json!("cmd"));
-    assert_eq!(
-        details["command"]["argv_template"],
-        json!(["printf", "not-json"])
-    );
-    assert_eq!(details["command"]["exit_status"], json!(0));
-}
-
-#[tokio::test]
-async fn command_provider_invalid_utf8_keeps_command_attempt() {
-    let provider = command_test_provider(vec!["printf".into(), "\\377".into()]);
-
-    let err = command_search(crate::test_tool_error, "holon", 3, "cmd", &provider)
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-
-    assert_eq!(tool_error.kind, "parse_failed");
-    let details = tool_error.details.as_ref().unwrap();
-    assert_eq!(details["provider"], json!("cmd"));
-    assert_eq!(
-        details["command"]["argv_template"],
-        json!(["printf", "\\377"])
-    );
-    assert_eq!(details["command"]["exit_status"], json!(0));
-}
-
-#[tokio::test]
-async fn command_provider_mapping_failure_keeps_command_attempt() {
-    let provider = command_test_provider(vec!["printf".into(), r#"[{"title":"No URL"}]"#.into()]);
-
-    let err = command_search(crate::test_tool_error, "holon", 3, "cmd", &provider)
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-
-    assert_eq!(tool_error.kind, "parse_failed");
-    let details = tool_error.details.as_ref().unwrap();
-    assert_eq!(details["provider"], json!("cmd"));
-    assert_eq!(
-        details["command"]["argv_template"],
-        json!(["printf", r#"[{"title":"No URL"}]"#])
-    );
-    assert_eq!(details["command"]["exit_status"], json!(0));
+        assert_eq!(tool_error.kind, "parse_failed", "case={label}");
+        let details = tool_error.details.as_ref().unwrap();
+        assert_eq!(details["provider"], json!("cmd"), "case={label}");
+        assert_eq!(
+            details["command"]["argv_template"],
+            json!(argv),
+            "case={label}"
+        );
+        assert_eq!(details["command"]["exit_status"], json!(0), "case={label}");
+    }
 }
 
 #[test]
@@ -1004,6 +975,15 @@ fn command_result_mapping_reads_nested_paths() {
 // ---------------------------------------------------------------------------
 // Integration tests against mock HTTP servers for API-backed providers
 // ---------------------------------------------------------------------------
+
+async fn mock_http_server(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    format!("http://{addr}")
+}
 
 fn test_provider(kind: WebProviderKind, base_url: &str) -> WebProviderConfig {
     WebProviderConfig {
@@ -1093,12 +1073,7 @@ async fn searxng_mock_response_base_url(
             async move { (status, [(CONTENT_TYPE, content_type)], body) }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    format!("http://{}", addr)
+    mock_http_server(router).await
 }
 
 async fn search_mock_searxng(base_url: &str) -> Result<WebSearchResponse> {
@@ -1245,12 +1220,7 @@ async fn searxng_search_sends_language_and_region_as_locale_param() {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{addr}");
+    let base_url = mock_http_server(router).await;
     let config = test_search_config(
         vec![(
             "local_searxng",
@@ -1497,12 +1467,7 @@ async fn brave_search_integration_success() {
         "/res/v1/web/search",
         axum::routing::get(|| async { axum::Json(brave_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::Brave, &base_url);
     let results = brave_search(
@@ -1541,12 +1506,7 @@ async fn brave_search_sends_language_and_region_as_search_lang_country() {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{addr}");
+    let base_url = mock_http_server(router).await;
     let provider = test_provider(WebProviderKind::Brave, &base_url);
 
     let results = brave_search(
@@ -1623,22 +1583,13 @@ fn google_test_provider(base_url: &str) -> WebProviderConfig {
     provider
 }
 
-async fn google_mock_server(router: axum::Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    format!("http://{}", addr)
-}
-
 #[tokio::test]
 async fn google_search_integration_success() {
     let router = axum::Router::new().route(
         "/",
         axum::routing::get(|| async { axum::Json(google_results_json()) }),
     );
-    let base_url = google_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
 
     let provider = google_test_provider(&base_url);
     let results = google_search(
@@ -1671,7 +1622,7 @@ async fn google_search_returns_empty_when_items_missing() {
             axum::Json(serde_json::json!({ "searchInformation": { "totalResults": "0" } }))
         }),
     );
-    let base_url = google_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
 
     let provider = google_test_provider(&base_url);
     let results = google_search(
@@ -1722,7 +1673,7 @@ async fn google_search_http_errors_are_redacted() {
                 (status, "private response: test-key-123 response-secret")
             }),
         );
-        let base_url = google_mock_server(router).await;
+        let base_url = mock_http_server(router).await;
         let provider = google_test_provider(&base_url);
         let error = google_search(
             "test",
@@ -1759,7 +1710,7 @@ async fn google_search_sends_engine_id_and_caps_num() {
             }
         }),
     );
-    let base_url = google_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
 
     let provider = google_test_provider(&base_url);
     let results = google_search(
@@ -1785,7 +1736,7 @@ async fn google_search_sends_engine_id_and_caps_num() {
 }
 
 #[tokio::test]
-async fn google_search_sends_language_and_region_as_hl_gl() {
+async fn google_search_encodes_language_and_region_as_hl_gl() {
     let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let captured = queries.clone();
     let router = axum::Router::new().route(
@@ -1801,75 +1752,17 @@ async fn google_search_sends_language_and_region_as_hl_gl() {
             }
         }),
     );
-    let base_url = google_mock_server(router).await;
-
+    let base_url = mock_http_server(router).await;
     let provider = google_test_provider(&base_url);
-    let results = google_search(
-        "test",
-        5,
-        Some("zh"),
-        Some("cn"),
-        "google_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(results.len(), 2);
-    {
-        let captured = queries.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        assert!(captured[0].contains("hl=zh"));
-        assert!(captured[0].contains("gl=cn"));
-    }
 
-    // Absent hints must not append empty hl/gl parameters.
-    let results = google_search(
-        "test",
-        5,
-        None,
-        None,
-        "google_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(results.len(), 2);
-    let captured = queries.lock().unwrap();
-    assert_eq!(captured.len(), 2);
-    assert!(!captured[1].contains("hl="));
-    assert!(!captured[1].contains("gl="));
-}
-
-#[tokio::test]
-async fn google_search_hl_gl_single_sided_trimmed_and_encoded() {
-    let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured = queries.clone();
-    let router = axum::Router::new().route(
-        "/",
-        axum::routing::get(move |uri: axum::http::Uri| {
-            let captured = captured.clone();
-            async move {
-                captured
-                    .lock()
-                    .unwrap()
-                    .push(uri.query().unwrap_or_default().to_string());
-                axum::Json(google_results_json())
-            }
-        }),
-    );
-    let base_url = google_mock_server(router).await;
-
-    let provider = google_test_provider(&base_url);
-    for (language, region) in [
-        // Language-only maps to hl; region stays absent.
-        (Some(" fr "), None),
-        // Region-only maps to gl; language stays absent.
-        (None, Some(" de ")),
-        // Values are URL-encoded when appended.
-        (Some("en US"), Some("x&y")),
-    ] {
+    let cases = [
+        ("both language and region", Some("zh"), Some("cn")),
+        ("both absent", None, None),
+        ("language-only trimmed", Some(" fr "), None),
+        ("region-only trimmed", None, Some(" de ")),
+        ("url-encoded values", Some("en US"), Some("x&y")),
+    ];
+    for (label, language, region) in cases {
         let results = google_search(
             "test",
             5,
@@ -1881,17 +1774,16 @@ async fn google_search_hl_gl_single_sided_trimmed_and_encoded() {
         )
         .await
         .unwrap();
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 2, "case={label}");
     }
 
     let captured = queries.lock().unwrap();
-    assert_eq!(captured.len(), 3);
-    assert!(captured[0].contains("hl=fr"));
-    assert!(!captured[0].contains("gl="));
-    assert!(!captured[1].contains("hl="));
-    assert!(captured[1].contains("gl=de"));
-    assert!(captured[2].contains("hl=en+US"));
-    assert!(captured[2].contains("gl=x%26y"));
+    assert_eq!(captured.len(), 5);
+    assert!(captured[0].contains("hl=zh") && captured[0].contains("gl=cn"));
+    assert!(!captured[1].contains("hl=") && !captured[1].contains("gl="));
+    assert!(captured[2].contains("hl=fr") && !captured[2].contains("gl="));
+    assert!(!captured[3].contains("hl=") && captured[3].contains("gl=de"));
+    assert!(captured[4].contains("hl=en+US") && captured[4].contains("gl=x%26y"));
 }
 
 #[tokio::test]
@@ -1904,12 +1796,7 @@ async fn brave_search_decodes_gzip_json_response() {
             async move { gzip_response(body, "application/json") }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::Brave, &base_url);
     let results = brave_search(
@@ -1937,17 +1824,13 @@ async fn search_response_limit_applies_after_gzip_decode() {
             async move { gzip_response(body, "text/plain") }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
+    let base_url = mock_http_server(router).await;
 
     let response = Client::builder()
         .timeout(timeout(&test_fetch_config()))
         .build()
         .unwrap()
-        .get(format!("http://{addr}/search"))
+        .get(format!("{base_url}/search"))
         .send()
         .await
         .unwrap();
@@ -1994,7 +1877,7 @@ async fn deepseek_search_request_mapping_and_limit() {
             },
         ),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let provider = test_provider(WebProviderKind::DeepSeek, &base_url);
     let results = deepseek_search(
         "搜索🦀",
@@ -2024,15 +1907,6 @@ async fn deepseek_search_request_mapping_and_limit() {
     assert_eq!(results[1].snippet.as_deref(), Some("Fallback"));
 }
 
-async fn deepseek_mock_server(router: axum::Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
 #[tokio::test]
 async fn deepseek_search_count_is_capped() {
     let router = axum::Router::new().route(
@@ -2050,7 +1924,7 @@ async fn deepseek_search_count_is_capped() {
             }))
         }),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let provider = test_provider(WebProviderKind::DeepSeek, &base_url);
     let results = deepseek_search("test", 99, "deepseek_test", &provider, &test_fetch_config())
         .await
@@ -2068,7 +1942,7 @@ async fn deepseek_search_empty_results_succeeds() {
         "/v1/tools/search",
         axum::routing::post(|| async { axum::Json(empty_results_json()) }),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let config = test_search_config(
         vec![(
             "deepseek_test",
@@ -2113,7 +1987,7 @@ async fn deepseek_search_http_errors_are_redacted() {
                 (status, "private response: test-key-123 response-secret")
             }),
         );
-        let base_url = deepseek_mock_server(router).await;
+        let base_url = mock_http_server(router).await;
         let provider = test_provider(WebProviderKind::DeepSeek, &base_url);
         let error = deepseek_search("test", 5, "deepseek_test", &provider, &test_fetch_config())
             .await
@@ -2137,7 +2011,7 @@ async fn deepseek_search_invalid_payloads_are_redacted() {
             "/v1/tools/search",
             axum::routing::post(move || async move { body }),
         );
-        let base_url = deepseek_mock_server(router).await;
+        let base_url = mock_http_server(router).await;
         let provider = test_provider(WebProviderKind::DeepSeek, &base_url);
         let error = deepseek_search("test", 5, "deepseek_test", &provider, &test_fetch_config())
             .await
@@ -2171,7 +2045,7 @@ async fn deepseek_search_unicode_query_boundaries() {
             axum::Json(empty_results_json())
         }),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let provider = test_provider(WebProviderKind::DeepSeek, &base_url);
     for query in ["🦀".to_string(), "🦀".repeat(128), "a".repeat(128)] {
         assert!(
@@ -2210,7 +2084,7 @@ async fn deepseek_search_response_byte_limit() {
         "/v1/tools/search",
         axum::routing::post(|| async { "x".repeat(SEARCH_RESPONSE_BYTES + 1) }),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let provider = test_provider(WebProviderKind::DeepSeek, &base_url);
     let error = deepseek_search("test", 5, "deepseek_test", &provider, &test_fetch_config())
         .await
@@ -2226,7 +2100,7 @@ async fn station_error_fixture(status: axum::http::StatusCode, body: Value) -> S
             async move { (status, axum::Json(body)) }
         }),
     );
-    deepseek_mock_server(router).await
+    mock_http_server(router).await
 }
 
 #[tokio::test]
@@ -2259,7 +2133,7 @@ async fn zai_search_request_mapping_and_result_normalization() {
             },
         ),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let provider = test_provider(WebProviderKind::Zai, &format!("{base_url}/api"));
     let results = zai_search("搜索🦀", 2, "zai_test", &provider, &test_fetch_config())
         .await
@@ -2308,7 +2182,7 @@ async fn bigmodel_search_request_mapping_uses_station_engine_and_count() {
             },
         ),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let mut provider = test_provider(WebProviderKind::BigModel, &format!("{base_url}/api"));
     provider.engine_id = Some("search_std".into());
     let results = bigmodel_search("test", 99, "bigmodel_test", &provider, &test_fetch_config())
@@ -2328,7 +2202,7 @@ async fn bigmodel_search_defaults_to_search_pro_engine() {
             axum::Json(json!({"search_result": []}))
         }),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let provider = test_provider(WebProviderKind::BigModel, &format!("{base_url}/api"));
     let results = bigmodel_search("test", 5, "bigmodel_test", &provider, &test_fetch_config())
         .await
@@ -2562,7 +2436,7 @@ async fn derived_zai_and_bigmodel_stay_out_of_default_order_and_never_cross_fall
             }
         }),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
 
     let mut zai = test_provider(WebProviderKind::Zai, &format!("{base_url}/api"));
     zai.api_key = "zai-key".into();
@@ -2613,12 +2487,7 @@ async fn tavily_search_integration_success() {
         "/search",
         axum::routing::post(|| async { axum::Json(tavily_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::Tavily, &base_url);
     let results = tavily_search("test", 5, "tavily_test", &provider, &test_fetch_config())
@@ -2649,12 +2518,7 @@ async fn keenable_search_integration_success() {
             }))
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::Keenable, &base_url);
     let results = keenable_search("test", 5, "keenable_test", &provider, &test_fetch_config())
@@ -2699,12 +2563,7 @@ async fn searchapi_search_integration_success() {
             },
         ),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::SearchApi, &base_url);
     let results = searchapi_search(
@@ -2752,12 +2611,7 @@ async fn searchapi_search_sends_language_and_region_as_hl_gl_and_caps_num() {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{addr}/");
+    let base_url = format!("{}/", mock_http_server(router).await);
     let provider = test_provider(WebProviderKind::SearchApi, &base_url);
 
     let results = searchapi_search(
@@ -2822,12 +2676,7 @@ async fn searchapi_search_no_results_is_empty() {
         "/api/v1/search",
         axum::routing::get(|| async { axum::Json(empty_searchapi_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::SearchApi, &base_url);
     let results = searchapi_search(
@@ -2845,104 +2694,6 @@ async fn searchapi_search_no_results_is_empty() {
 }
 
 #[tokio::test]
-async fn searchapi_search_http_401_is_error() {
-    let router = axum::Router::new().route(
-        "/api/v1/search",
-        axum::routing::get(|| async {
-            (
-                axum::http::StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({ "error": "Invalid API key." })),
-            )
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::SearchApi, &base_url);
-    let err = searchapi_search(
-        "test",
-        5,
-        None,
-        None,
-        "searchapi_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "provider_unavailable");
-    assert!(
-        format!("{err}").contains("HTTP 401"),
-        "expected HTTP 401 error, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn searchapi_search_http_429_is_error() {
-    let router = axum::Router::new().route(
-        "/api/v1/search",
-        axum::routing::get(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::SearchApi, &base_url);
-    let err = searchapi_search(
-        "test",
-        5,
-        None,
-        None,
-        "searchapi_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "rate_limited");
-}
-
-#[tokio::test]
-async fn searchapi_search_missing_api_key_is_error() {
-    let provider = WebProviderConfig {
-        kind: WebProviderKind::SearchApi,
-        base_url: Some("http://localhost:1".to_string()),
-        engine_id: None,
-        api_key: String::new(),
-        model_route: None,
-        command: None,
-        output: None,
-        limits: Default::default(),
-    };
-    let err = searchapi_search(
-        "test",
-        5,
-        None,
-        None,
-        "searchapi_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "provider_unavailable");
-    assert!(
-        format!("{err}").contains("API key"),
-        "expected API key error, got: {err}"
-    );
-}
-
-#[tokio::test]
 async fn tapline_search_integration_success() {
     let router = axum::Router::new().route(
         "/v1/brave-search/search",
@@ -2956,12 +2707,7 @@ async fn tapline_search_integration_success() {
             },
         ),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{addr}/");
+    let base_url = format!("{}/", mock_http_server(router).await);
 
     let provider = test_provider(WebProviderKind::Tapline, &base_url);
     let results = tapline_search(
@@ -3001,112 +2747,12 @@ async fn tapline_search_integration_success() {
 }
 
 #[tokio::test]
-async fn tapline_search_empty_results_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/brave-search/search",
-        axum::routing::get(|| async { axum::Json(serde_json::json!({ "results": [] })) }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Tapline, &base_url);
-    let err = tapline_search("test", 5, "tapline_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "parse_failed");
-}
-
-#[tokio::test]
-async fn tapline_search_http_401_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/brave-search/search",
-        axum::routing::get(|| async {
-            (
-                axum::http::StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({ "detail": "Invalid API key" })),
-            )
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Tapline, &base_url);
-    let err = tapline_search("test", 5, "tapline_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "provider_unavailable");
-    assert!(
-        format!("{err}").contains("HTTP 401"),
-        "expected HTTP 401 error, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn tapline_search_http_429_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/brave-search/search",
-        axum::routing::get(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Tapline, &base_url);
-    let err = tapline_search("test", 5, "tapline_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "rate_limited");
-}
-
-#[tokio::test]
-async fn tapline_search_missing_api_key_is_error() {
-    let provider = WebProviderConfig {
-        kind: WebProviderKind::Tapline,
-        base_url: Some("http://localhost:1".to_string()),
-        engine_id: None,
-        api_key: String::new(),
-        model_route: None,
-        command: None,
-        output: None,
-        limits: Default::default(),
-    };
-    let err = tapline_search("test", 5, "tapline_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "provider_unavailable");
-    assert!(
-        format!("{err}").contains("API key"),
-        "expected API key error, got: {err}"
-    );
-}
-
-#[tokio::test]
 async fn exa_search_integration_success() {
     let router = axum::Router::new().route(
         "/search",
         axum::routing::post(|| async { axum::Json(exa_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::Exa, &base_url);
     let results = exa_search("test", 5, "exa_test", &provider, &test_fetch_config())
@@ -3128,12 +2774,7 @@ async fn perplexity_search_integration_success() {
         "/chat/completions",
         axum::routing::post(|| async { axum::Json(perplexity_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::Perplexity, &base_url);
     let results = perplexity_search(
@@ -3161,12 +2802,7 @@ async fn firecrawl_search_integration_success() {
         "/v1/search",
         axum::routing::post(|| async { axum::Json(firecrawl_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::Firecrawl, &base_url);
     let results = firecrawl_search("test", 5, "firecrawl_test", &provider, &test_fetch_config())
@@ -3178,217 +2814,6 @@ async fn firecrawl_search_integration_success() {
         results[1].snippet.as_deref(),
         Some("Firecrawl API documentation")
     );
-}
-
-#[tokio::test]
-async fn perplexity_search_empty_results_is_error() {
-    let router = axum::Router::new().route(
-        "/chat/completions",
-        axum::routing::post(|| async { axum::Json(empty_results_json()) }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Perplexity, &base_url);
-    let err = perplexity_search(
-        "test",
-        5,
-        "perplexity_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("no parseable search results"));
-}
-
-#[tokio::test]
-async fn perplexity_search_invalid_json_is_error() {
-    let router = axum::Router::new().route(
-        "/chat/completions",
-        axum::routing::post(|| async { "not json" }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Perplexity, &base_url);
-    let err = perplexity_search(
-        "test",
-        5,
-        "perplexity_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("invalid JSON"));
-}
-
-#[tokio::test]
-async fn perplexity_search_http_401_is_error() {
-    let router = axum::Router::new().route(
-        "/chat/completions",
-        axum::routing::post(|| async { axum::http::StatusCode::UNAUTHORIZED }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Perplexity, &base_url);
-    let err = perplexity_search(
-        "test",
-        5,
-        "perplexity_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("HTTP 401"));
-}
-
-#[tokio::test]
-async fn perplexity_search_http_429_is_error() {
-    let router = axum::Router::new().route(
-        "/chat/completions",
-        axum::routing::post(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Perplexity, &base_url);
-    let err = perplexity_search(
-        "test",
-        5,
-        "perplexity_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "rate_limited");
-}
-
-#[tokio::test]
-async fn perplexity_search_missing_api_key_is_error() {
-    let provider = WebProviderConfig {
-        kind: WebProviderKind::Perplexity,
-        base_url: Some("http://localhost:1".to_string()),
-        engine_id: None,
-        api_key: String::new(),
-        model_route: None,
-        command: None,
-        output: None,
-        limits: Default::default(),
-    };
-
-    let err = perplexity_search(
-        "test",
-        5,
-        "perplexity_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "provider_unavailable");
-    assert!(err.to_string().contains("API key"));
-}
-
-#[tokio::test]
-async fn firecrawl_search_empty_results_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/search",
-        axum::routing::post(|| async { axum::Json(empty_results_json()) }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Firecrawl, &base_url);
-    let err = firecrawl_search("test", 5, "firecrawl_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("no parseable search results"));
-}
-
-#[tokio::test]
-async fn firecrawl_search_invalid_json_is_error() {
-    let router =
-        axum::Router::new().route("/v1/search", axum::routing::post(|| async { "not json" }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Firecrawl, &base_url);
-    let err = firecrawl_search("test", 5, "firecrawl_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("invalid JSON"));
-}
-
-#[tokio::test]
-async fn firecrawl_search_http_401_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/search",
-        axum::routing::post(|| async { axum::http::StatusCode::UNAUTHORIZED }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Firecrawl, &base_url);
-    let err = firecrawl_search("test", 5, "firecrawl_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("HTTP 401"));
-}
-
-#[tokio::test]
-async fn firecrawl_search_http_429_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/search",
-        axum::routing::post(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Firecrawl, &base_url);
-    let err = firecrawl_search("test", 5, "firecrawl_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "rate_limited");
 }
 
 #[test]
@@ -3419,149 +2844,14 @@ async fn firecrawl_search_keyless_without_api_key_uses_free_tier() {
         "/v1/search",
         axum::routing::post(|| async { axum::Json(firecrawl_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
-    let provider = WebProviderConfig {
-        kind: WebProviderKind::Firecrawl,
-        base_url: Some(base_url),
-        engine_id: None,
-        api_key: String::new(),
-        model_route: None,
-        command: None,
-        output: None,
-        limits: Default::default(),
-    };
+    let mut provider = test_provider(WebProviderKind::Firecrawl, &base_url);
+    provider.api_key.clear();
     let results = firecrawl_search("test", 5, "firecrawl_test", &provider, &test_fetch_config())
         .await
         .unwrap();
     assert_eq!(results.len(), 2);
-}
-
-#[tokio::test]
-async fn brave_search_empty_results_is_error() {
-    let router = axum::Router::new().route(
-        "/res/v1/web/search",
-        axum::routing::get(|| async { axum::Json(empty_brave_results_json()) }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Brave, &base_url);
-    let err = brave_search(
-        "test",
-        5,
-        None,
-        None,
-        "brave_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        format!("{err}").contains("no parseable search results"),
-        "expected empty results error, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn brave_search_http_401_is_error() {
-    let router = axum::Router::new().route(
-        "/res/v1/web/search",
-        axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Brave, &base_url);
-    let err = brave_search(
-        "test",
-        5,
-        None,
-        None,
-        "brave_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        format!("{err}").contains("HTTP 401"),
-        "expected HTTP 401 error, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn brave_search_http_429_is_error() {
-    let router = axum::Router::new().route(
-        "/res/v1/web/search",
-        axum::routing::get(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Brave, &base_url);
-    let err = brave_search(
-        "test",
-        5,
-        None,
-        None,
-        "brave_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "rate_limited");
-}
-
-#[tokio::test]
-async fn brave_search_missing_api_key_is_error() {
-    let provider = WebProviderConfig {
-        kind: WebProviderKind::Brave,
-        base_url: Some("http://localhost:1".to_string()),
-        engine_id: None,
-        api_key: String::new(),
-        model_route: None,
-        command: None,
-        output: None,
-        limits: Default::default(),
-    };
-    let err = brave_search(
-        "test",
-        5,
-        None,
-        None,
-        "brave_test",
-        &provider,
-        &test_fetch_config(),
-    )
-    .await
-    .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "provider_unavailable");
-    assert!(
-        format!("{err}").contains("API key"),
-        "expected API key error, got: {err}"
-    );
 }
 
 #[tokio::test]
@@ -3570,12 +2860,7 @@ async fn tencent_cloud_wsa_search_integration_success() {
         "/SearchPro",
         axum::routing::post(|| async { axum::Json(tencent_cloud_wsa_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::TencentCloudWsa, &base_url);
     let results =
@@ -3602,107 +2887,12 @@ async fn tencent_cloud_wsa_search_integration_success() {
 }
 
 #[tokio::test]
-async fn tencent_cloud_wsa_search_empty_results_is_error() {
-    let router = axum::Router::new().route(
-        "/SearchPro",
-        axum::routing::post(|| async { axum::Json(empty_tencent_cloud_wsa_results_json()) }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::TencentCloudWsa, &base_url);
-    let err = tencent_cloud_wsa_search("test", 5, "tencent_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err}").contains("no parseable search results"),
-        "expected empty results error, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn tencent_cloud_wsa_search_http_401_is_error() {
-    let router = axum::Router::new().route(
-        "/SearchPro",
-        axum::routing::post(|| async { axum::http::StatusCode::UNAUTHORIZED }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::TencentCloudWsa, &base_url);
-    let err = tencent_cloud_wsa_search("test", 5, "tencent_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err}").contains("HTTP 401"),
-        "expected HTTP 401 error, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn tencent_cloud_wsa_search_http_429_is_error() {
-    let router = axum::Router::new().route(
-        "/SearchPro",
-        axum::routing::post(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::TencentCloudWsa, &base_url);
-    let err = tencent_cloud_wsa_search("test", 5, "tencent_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "rate_limited");
-}
-
-#[tokio::test]
-async fn tencent_cloud_wsa_search_missing_api_key_is_error() {
-    let provider = WebProviderConfig {
-        kind: WebProviderKind::TencentCloudWsa,
-        base_url: Some("http://localhost:1".to_string()),
-        engine_id: None,
-        api_key: String::new(),
-        model_route: None,
-        command: None,
-        output: None,
-        limits: Default::default(),
-    };
-    let err = tencent_cloud_wsa_search("test", 5, "tencent_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "provider_unavailable");
-    assert!(
-        format!("{err}").contains("API key"),
-        "expected API key error, got: {err}"
-    );
-}
-
-#[tokio::test]
 async fn bocha_search_integration_success() {
     let router = axum::Router::new().route(
         "/v1/web-search",
         axum::routing::post(|| async { axum::Json(bocha_results_json()) }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+    let base_url = mock_http_server(router).await;
 
     let provider = test_provider(WebProviderKind::Bocha, &base_url);
     let results = bocha_search("test", 5, "bocha_test", &provider, &test_fetch_config())
@@ -3717,137 +2907,262 @@ async fn bocha_search_integration_success() {
     assert_eq!(results[1].language.as_deref(), Some("zh"));
 }
 
-#[tokio::test]
-async fn bocha_search_empty_results_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/web-search",
-        axum::routing::post(|| async { axum::Json(empty_bocha_results_json()) }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Bocha, &base_url);
-    let err = bocha_search("test", 5, "bocha_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err}").contains("no parseable search results"),
-        "expected empty results error, got: {err}"
-    );
+async fn call_http_search_provider(provider: &WebProviderConfig) -> Result<Vec<WebSearchResult>> {
+    let fetch_config = test_fetch_config();
+    match provider.kind {
+        WebProviderKind::SearchApi => {
+            searchapi_search(
+                "test",
+                5,
+                None,
+                None,
+                "searchapi_test",
+                provider,
+                &fetch_config,
+            )
+            .await
+        }
+        WebProviderKind::Tapline => {
+            tapline_search("test", 5, "tapline_test", provider, &fetch_config).await
+        }
+        WebProviderKind::Perplexity => {
+            perplexity_search("test", 5, "perplexity_test", provider, &fetch_config).await
+        }
+        WebProviderKind::Firecrawl => {
+            firecrawl_search("test", 5, "firecrawl_test", provider, &fetch_config).await
+        }
+        WebProviderKind::Brave => {
+            brave_search("test", 5, None, None, "brave_test", provider, &fetch_config).await
+        }
+        WebProviderKind::TencentCloudWsa => {
+            tencent_cloud_wsa_search("test", 5, "tencent_test", provider, &fetch_config).await
+        }
+        WebProviderKind::Bocha => {
+            bocha_search("test", 5, "bocha_test", provider, &fetch_config).await
+        }
+        WebProviderKind::Tavily => {
+            tavily_search("test", 5, "tavily_test", provider, &fetch_config).await
+        }
+        WebProviderKind::Exa => exa_search("test", 5, "exa_test", provider, &fetch_config).await,
+        other => unreachable!("unexpected provider kind: {other:?}"),
+    }
 }
 
-#[tokio::test]
-async fn bocha_search_http_401_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/web-search",
-        axum::routing::post(|| async { axum::http::StatusCode::UNAUTHORIZED }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Bocha, &base_url);
-    let err = bocha_search("test", 5, "bocha_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err}").contains("HTTP 401"),
-        "expected HTTP 401 error, got: {err}"
-    );
-}
-
-#[tokio::test]
-async fn bocha_search_http_429_is_error() {
-    let router = axum::Router::new().route(
-        "/v1/web-search",
-        axum::routing::post(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Bocha, &base_url);
-    let err = bocha_search("test", 5, "bocha_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "rate_limited");
-}
-
-#[tokio::test]
-async fn bocha_search_missing_api_key_is_error() {
-    let provider = WebProviderConfig {
-        kind: WebProviderKind::Bocha,
-        base_url: Some("http://localhost:1".to_string()),
-        engine_id: None,
-        api_key: String::new(),
-        model_route: None,
-        command: None,
-        output: None,
-        limits: Default::default(),
+fn provider_error_router(
+    path: &str,
+    is_get: bool,
+    status: StatusCode,
+    body: String,
+) -> axum::Router {
+    let handler = move || {
+        let body = body.clone();
+        async move { (status, body) }
     };
-    let err = bocha_search("test", 5, "bocha_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    let tool_error = crate::test_tool_error(&err);
-    assert_eq!(tool_error.kind, "provider_unavailable");
-    assert!(
-        format!("{err}").contains("API key"),
-        "expected API key error, got: {err}"
-    );
+    if is_get {
+        axum::Router::new().route(path, axum::routing::get(handler))
+    } else {
+        axum::Router::new().route(path, axum::routing::post(handler))
+    }
 }
 
 #[tokio::test]
-async fn tavily_search_invalid_json_is_error() {
-    let router = axum::Router::new().route("/search", axum::routing::post(|| async { "not json" }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
-
-    let provider = test_provider(WebProviderKind::Tavily, &base_url);
-    let err = tavily_search("test", 5, "tavily_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err}").contains("invalid JSON"),
-        "expected invalid JSON error, got: {err}"
-    );
+async fn api_key_providers_reject_missing_api_key() {
+    for (label, kind) in [
+        ("searchapi", WebProviderKind::SearchApi),
+        ("tapline", WebProviderKind::Tapline),
+        ("perplexity", WebProviderKind::Perplexity),
+        ("brave", WebProviderKind::Brave),
+        ("tencent_cloud_wsa", WebProviderKind::TencentCloudWsa),
+        ("bocha", WebProviderKind::Bocha),
+    ] {
+        let mut provider = test_provider(kind, "http://localhost:1");
+        provider.api_key.clear();
+        let err = call_http_search_provider(&provider).await.unwrap_err();
+        let tool_error = crate::test_tool_error(&err);
+        assert_eq!(tool_error.kind, "provider_unavailable", "case={label}");
+        assert!(
+            format!("{err}").contains("API key"),
+            "case={label}: expected API key error, got: {err}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn exa_search_empty_results_is_error() {
-    let router = axum::Router::new().route(
-        "/search",
-        axum::routing::post(|| async { axum::Json(empty_results_json()) }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    let base_url = format!("http://{}", addr);
+async fn http_search_providers_classify_401_and_429_errors() {
+    let providers = [
+        (
+            "searchapi",
+            WebProviderKind::SearchApi,
+            "/api/v1/search",
+            true,
+        ),
+        (
+            "tapline",
+            WebProviderKind::Tapline,
+            "/v1/brave-search/search",
+            true,
+        ),
+        (
+            "perplexity",
+            WebProviderKind::Perplexity,
+            "/chat/completions",
+            false,
+        ),
+        ("firecrawl", WebProviderKind::Firecrawl, "/v1/search", false),
+        ("brave", WebProviderKind::Brave, "/res/v1/web/search", true),
+        (
+            "tencent_cloud_wsa",
+            WebProviderKind::TencentCloudWsa,
+            "/SearchPro",
+            false,
+        ),
+        ("bocha", WebProviderKind::Bocha, "/v1/web-search", false),
+    ];
 
-    let provider = test_provider(WebProviderKind::Exa, &base_url);
-    let err = exa_search("test", 5, "exa_test", &provider, &test_fetch_config())
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err}").contains("no parseable search results"),
-        "expected empty results error, got: {err}"
-    );
+    for (label, kind, path, is_get) in providers {
+        let unauthorized_url = mock_http_server(provider_error_router(
+            path,
+            is_get,
+            StatusCode::UNAUTHORIZED,
+            r#"{"error":"Invalid API key"}"#.into(),
+        ))
+        .await;
+        let err = call_http_search_provider(&test_provider(kind, &unauthorized_url))
+            .await
+            .unwrap_err();
+        let tool_error = crate::test_tool_error(&err);
+        assert_eq!(
+            tool_error.kind, "provider_unavailable",
+            "case={label}/http_401"
+        );
+        assert!(
+            format!("{err}").contains("HTTP 401"),
+            "case={label}/http_401: got {err}"
+        );
+
+        let rate_limited_url = mock_http_server(provider_error_router(
+            path,
+            is_get,
+            StatusCode::TOO_MANY_REQUESTS,
+            String::new(),
+        ))
+        .await;
+        let err = call_http_search_provider(&test_provider(kind, &rate_limited_url))
+            .await
+            .unwrap_err();
+        let tool_error = crate::test_tool_error(&err);
+        assert_eq!(tool_error.kind, "rate_limited", "case={label}/http_429");
+    }
+}
+
+#[tokio::test]
+async fn http_search_providers_reject_empty_or_invalid_json_responses() {
+    let cases = [
+        (
+            "tapline/empty",
+            WebProviderKind::Tapline,
+            "/v1/brave-search/search",
+            true,
+            json!({ "results": [] }).to_string(),
+            "parse_failed",
+            "no parseable search results",
+        ),
+        (
+            "perplexity/empty",
+            WebProviderKind::Perplexity,
+            "/chat/completions",
+            false,
+            empty_results_json().to_string(),
+            "parse_failed",
+            "no parseable search results",
+        ),
+        (
+            "perplexity/invalid_json",
+            WebProviderKind::Perplexity,
+            "/chat/completions",
+            false,
+            "not json".to_string(),
+            "parse_failed",
+            "invalid JSON",
+        ),
+        (
+            "firecrawl/empty",
+            WebProviderKind::Firecrawl,
+            "/v1/search",
+            false,
+            empty_results_json().to_string(),
+            "parse_failed",
+            "no parseable search results",
+        ),
+        (
+            "firecrawl/invalid_json",
+            WebProviderKind::Firecrawl,
+            "/v1/search",
+            false,
+            "not json".to_string(),
+            "parse_failed",
+            "invalid JSON",
+        ),
+        (
+            "brave/empty",
+            WebProviderKind::Brave,
+            "/res/v1/web/search",
+            true,
+            empty_brave_results_json().to_string(),
+            "parse_failed",
+            "no parseable search results",
+        ),
+        (
+            "tencent_cloud_wsa/empty",
+            WebProviderKind::TencentCloudWsa,
+            "/SearchPro",
+            false,
+            empty_tencent_cloud_wsa_results_json().to_string(),
+            "parse_failed",
+            "no parseable search results",
+        ),
+        (
+            "bocha/empty",
+            WebProviderKind::Bocha,
+            "/v1/web-search",
+            false,
+            empty_bocha_results_json().to_string(),
+            "parse_failed",
+            "no parseable search results",
+        ),
+        (
+            "tavily/invalid_json",
+            WebProviderKind::Tavily,
+            "/search",
+            false,
+            "not json".to_string(),
+            "parse_failed",
+            "invalid JSON",
+        ),
+        (
+            "exa/empty",
+            WebProviderKind::Exa,
+            "/search",
+            false,
+            empty_results_json().to_string(),
+            "parse_failed",
+            "no parseable search results",
+        ),
+    ];
+
+    for (label, kind, path, is_get, body, expected_kind, expected_substring) in cases {
+        let base_url =
+            mock_http_server(provider_error_router(path, is_get, StatusCode::OK, body)).await;
+        let err = call_http_search_provider(&test_provider(kind, &base_url))
+            .await
+            .unwrap_err();
+        let tool_error = crate::test_tool_error(&err);
+        assert_eq!(tool_error.kind, expected_kind, "case={label}");
+        assert!(
+            format!("{err}").contains(expected_substring),
+            "case={label}: expected `{expected_substring}`, got: {err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4189,75 +3504,66 @@ async fn native_provider_without_attached_runtime_fails() {
 }
 
 #[tokio::test]
-async fn explicit_native_provider_dispatches_and_maps_results() {
-    let config = test_search_config(
-        vec![(
+async fn explicit_native_providers_dispatch_and_map_results() {
+    let cases = [
+        (
+            "openai_native",
+            WebProviderKind::OpenAiNative,
             "openai-search",
-            native_provider_config(Some("openai@default/gpt-test")),
-        )],
-        vec![],
-        WebSearchMode::Fallback,
-    );
-    let dispatcher = RecordingNativeDispatcher::ok(vec![
-        native_search_result("https://example.test/first"),
-        native_search_result("https://example.test/second"),
-    ]);
-    let response = super::search_with_native(
-        test_tool_error,
-        routing_request(Some("openai-search")),
-        &config,
-        Some(&dispatcher),
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.provider, "openai-search");
-    assert_eq!(response.results.len(), 2);
-    assert_eq!(response.results[0].url, "https://example.test/first");
-    assert_eq!(response.provider_attempts.len(), 1);
-    assert_eq!(
-        response.provider_attempts[0].status,
-        WebSearchProviderAttemptStatus::Success
-    );
-    assert_eq!(response.winning_provider.as_deref(), Some("openai-search"));
-    assert_eq!(
-        dispatcher.dispatched(),
-        vec!["openai-search|openai@default/gpt-test|fixture query|2".to_string()]
-    );
-}
+            "openai@default/gpt-test",
+            "https://example.test/first",
+            "https://example.test/second",
+        ),
+        (
+            "gemini_native",
+            WebProviderKind::GeminiNative,
+            "gemini-search",
+            "gemini@default/gemini-test",
+            "https://example.test/gemini-first",
+            "https://example.test/gemini-second",
+        ),
+    ];
 
-#[tokio::test]
-async fn explicit_gemini_native_provider_dispatches_and_maps_results() {
-    let mut provider = native_provider_config(Some("gemini@default/gemini-test"));
-    provider.kind = WebProviderKind::GeminiNative;
-    let config = test_search_config(
-        vec![("gemini-search", provider)],
-        vec![],
-        WebSearchMode::Fallback,
-    );
-    let dispatcher = RecordingNativeDispatcher::ok(vec![
-        native_search_result("https://example.test/gemini-first"),
-        native_search_result("https://example.test/gemini-second"),
-    ]);
-    let response = super::search_with_native(
-        test_tool_error,
-        routing_request(Some("gemini-search")),
-        &config,
-        Some(&dispatcher),
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.provider, "gemini-search");
-    assert_eq!(response.results.len(), 2);
-    assert_eq!(response.results[0].url, "https://example.test/gemini-first");
-    assert_eq!(
-        response.provider_attempts[0].status,
-        WebSearchProviderAttemptStatus::Success
-    );
-    assert_eq!(response.winning_provider.as_deref(), Some("gemini-search"));
-    assert_eq!(
-        dispatcher.dispatched(),
-        vec!["gemini-search|gemini@default/gemini-test|fixture query|2".to_string()]
-    );
+    for (label, kind, provider_id, route, first_url, second_url) in cases {
+        let mut provider = native_provider_config(Some(route));
+        provider.kind = kind;
+        let config = test_search_config(
+            vec![(provider_id, provider)],
+            vec![],
+            WebSearchMode::Fallback,
+        );
+        let dispatcher = RecordingNativeDispatcher::ok(vec![
+            native_search_result(first_url),
+            native_search_result(second_url),
+        ]);
+        let response = super::search_with_native(
+            test_tool_error,
+            routing_request(Some(provider_id)),
+            &config,
+            Some(&dispatcher),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.provider, provider_id, "case={label}");
+        assert_eq!(response.results.len(), 2, "case={label}");
+        assert_eq!(response.results[0].url, first_url, "case={label}");
+        assert_eq!(response.provider_attempts.len(), 1, "case={label}");
+        assert_eq!(
+            response.provider_attempts[0].status,
+            WebSearchProviderAttemptStatus::Success,
+            "case={label}"
+        );
+        assert_eq!(
+            response.winning_provider.as_deref(),
+            Some(provider_id),
+            "case={label}"
+        );
+        assert_eq!(
+            dispatcher.dispatched(),
+            vec![format!("{provider_id}|{route}|fixture query|2")],
+            "case={label}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4285,25 +3591,6 @@ async fn native_search_not_executed_fails_without_fallback() {
     let tool_error = test_tool_error(&error);
     assert_eq!(tool_error.kind, "search_not_executed");
     assert_eq!(dispatcher.dispatched().len(), 1);
-}
-
-#[test]
-fn provider_order_auto_excludes_native_providers() {
-    let config = test_search_config(
-        vec![
-            (
-                "openai-search",
-                native_provider_config(Some("openai@default/gpt-test")),
-            ),
-            (
-                "duck",
-                test_provider(WebProviderKind::DuckDuckGo, "https://example.test"),
-            ),
-        ],
-        vec!["openai-search", "duck"],
-        WebSearchMode::Fallback,
-    );
-    assert_eq!(provider_order("auto", &config), vec!["duck".to_string()]);
 }
 
 #[tokio::test]
@@ -4368,7 +3655,7 @@ async fn derived_provider_stays_out_of_default_order_and_dispatches_only_by_name
             }
         }),
     );
-    let base_url = deepseek_mock_server(router).await;
+    let base_url = mock_http_server(router).await;
     let mut config = test_search_config(
         vec![(
             "deepseek",
