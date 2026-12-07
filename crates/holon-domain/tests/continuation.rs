@@ -15,283 +15,233 @@ fn waiting(reason: WaitingReason) -> ClosureDecision {
     }
 }
 
-#[test]
-fn closure_task_label_without_exact_wait_requests_result_reentry() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingTaskResult),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::TaskResult,
-            contentful: true,
-            task_result_outcome: Some(TaskResultOutcome::Succeeded),
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-    assert_eq!(resolution.class, ContinuationClass::TaskResultReentry);
-    assert!(resolution.model_reentry);
-    assert!(!resolution.matched_waiting_reason);
+fn completed(posture: RuntimePosture) -> ClosureDecision {
+    ClosureDecision {
+        outcome: ClosureOutcome::Completed,
+        waiting_reason: None,
+        work_signal: None,
+        runtime_posture: posture,
+        evidence: vec![],
+    }
 }
 
-#[test]
-fn non_terminal_task_result_does_not_resume_expected_wait() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingTaskResult),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::TaskResult,
-            contentful: true,
-            task_result_outcome: None,
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-
-    assert_eq!(resolution.class, ContinuationClass::LivenessOnly);
-    assert!(!resolution.model_reentry);
-    assert!(!resolution.matched_waiting_reason);
-    assert!(resolution
-        .evidence
-        .iter()
-        .any(|entry| entry == "does_not_satisfy_waiting_reason"));
+fn trigger(kind: ContinuationTriggerKind, contentful: bool) -> ContinuationTrigger {
+    ContinuationTrigger {
+        kind,
+        contentful,
+        task_result_outcome: None,
+        wake_hint_source: None,
+        task_work_item_id: None,
+        exact_task_wait: false,
+        exact_wait_recheck: false,
+    }
 }
 
-#[test]
-fn terminal_task_result_for_captured_owner_does_not_satisfy_closure_wait() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingTaskResult),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::TaskResult,
-            contentful: true,
-            task_result_outcome: Some(TaskResultOutcome::Succeeded),
-            wake_hint_source: None,
-            task_work_item_id: Some("other-work".into()),
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-
-    assert_eq!(resolution.class, ContinuationClass::TaskResultReentry);
-    assert!(resolution.model_reentry);
-    assert!(!resolution.matched_waiting_reason);
-}
-
-#[test]
-fn wake_hint_system_tick_is_liveness_only() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingExternalChange),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::SystemTick,
-            contentful: false,
-            task_result_outcome: None,
-            wake_hint_source: Some("callback".into()),
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-    assert_eq!(resolution.class, ContinuationClass::LivenessOnly);
-    assert!(!resolution.model_reentry);
-}
-
-#[test]
-fn contentful_system_tick_resumes_external_wait_recheck() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingExternalChange),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::SystemTick,
-            contentful: true,
-            task_result_outcome: None,
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-
-    assert_eq!(resolution.class, ContinuationClass::ResumeExpectedWait);
-    assert!(resolution.model_reentry);
-    assert!(resolution.matched_waiting_reason);
-}
-
-#[test]
-fn operator_input_overrides_waiting_task_result() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingTaskResult),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::OperatorInput,
-            contentful: true,
-            task_result_outcome: None,
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-    assert_eq!(resolution.class, ContinuationClass::ResumeOverride);
-    assert!(resolution.model_reentry);
-}
-
-#[test]
-fn empty_external_event_without_wait_is_liveness_only() {
-    let resolution = resolve_continuation(
-        &ClosureDecision {
-            outcome: ClosureOutcome::Completed,
-            waiting_reason: None,
-            work_signal: None,
-            runtime_posture: RuntimePosture::Awake,
-            evidence: vec![],
-        },
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::ExternalEvent,
-            contentful: false,
-            task_result_outcome: None,
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-    assert_eq!(resolution.class, ContinuationClass::LivenessOnly);
-    assert!(!resolution.model_reentry);
-}
-
-#[test]
-fn unbound_terminal_task_results_reenter_without_prior_wait() {
-    for outcome in [
-        TaskResultOutcome::Succeeded,
-        TaskResultOutcome::Failed,
-        TaskResultOutcome::Cancelled,
-        TaskResultOutcome::Interrupted,
-    ] {
-        let resolution = resolve_continuation(
-            &ClosureDecision {
-                outcome: ClosureOutcome::Completed,
-                waiting_reason: None,
-                work_signal: None,
-                runtime_posture: RuntimePosture::Awake,
-                evidence: vec![],
-            },
-            &ContinuationTrigger {
-                kind: ContinuationTriggerKind::TaskResult,
-                contentful: true,
-                task_result_outcome: Some(outcome),
-                wake_hint_source: None,
-                task_work_item_id: None,
-                exact_task_wait: false,
-                exact_wait_recheck: false,
-            },
-        );
-        assert_eq!(resolution.class, ContinuationClass::TaskResultReentry);
-        assert!(resolution.model_reentry);
+fn task_result_trigger(
+    outcome: Option<TaskResultOutcome>,
+    exact_task_wait: bool,
+    task_work_item_id: Option<&str>,
+) -> ContinuationTrigger {
+    ContinuationTrigger {
+        task_result_outcome: outcome,
+        task_work_item_id: task_work_item_id.map(str::to_owned),
+        exact_task_wait,
+        ..trigger(ContinuationTriggerKind::TaskResult, true)
     }
 }
 
 #[test]
-fn unbound_terminal_task_result_reenters_from_sleeping_posture() {
-    let resolution = resolve_continuation(
-        &ClosureDecision {
-            outcome: ClosureOutcome::Completed,
-            waiting_reason: None,
-            work_signal: None,
-            runtime_posture: RuntimePosture::Sleeping,
-            evidence: vec![],
+fn resolve_continuation_waiting_closure_matrix() {
+    struct Case {
+        name: &'static str,
+        waiting_reason: WaitingReason,
+        trigger: ContinuationTrigger,
+        class: ContinuationClass,
+        model_reentry: bool,
+        matched_waiting_reason: bool,
+        required_evidence: &'static [&'static str],
+    }
+
+    let cases = [
+        Case {
+            name: "task_result_without_exact_wait_on_task_wait",
+            waiting_reason: WaitingReason::AwaitingTaskResult,
+            trigger: task_result_trigger(Some(TaskResultOutcome::Succeeded), false, None),
+            class: ContinuationClass::TaskResultReentry,
+            model_reentry: true,
+            matched_waiting_reason: false,
+            required_evidence: &["does_not_satisfy_waiting_reason"],
         },
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::TaskResult,
-            contentful: true,
-            task_result_outcome: Some(TaskResultOutcome::Succeeded),
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
+        Case {
+            name: "task_result_with_captured_owner_without_exact_wait",
+            waiting_reason: WaitingReason::AwaitingTaskResult,
+            trigger: task_result_trigger(
+                Some(TaskResultOutcome::Succeeded),
+                false,
+                Some("other-work"),
+            ),
+            class: ContinuationClass::TaskResultReentry,
+            model_reentry: true,
+            matched_waiting_reason: false,
+            required_evidence: &["does_not_satisfy_waiting_reason"],
         },
-    );
-    assert_eq!(resolution.class, ContinuationClass::TaskResultReentry);
-    assert!(resolution.model_reentry);
+        Case {
+            name: "task_result_without_exact_wait_on_external_wait",
+            waiting_reason: WaitingReason::AwaitingExternalChange,
+            trigger: task_result_trigger(Some(TaskResultOutcome::Succeeded), false, None),
+            class: ContinuationClass::TaskResultReentry,
+            model_reentry: true,
+            matched_waiting_reason: false,
+            required_evidence: &["does_not_satisfy_waiting_reason"],
+        },
+        Case {
+            name: "task_result_without_exact_wait_on_operator_wait",
+            waiting_reason: WaitingReason::AwaitingOperatorInput,
+            trigger: task_result_trigger(Some(TaskResultOutcome::Succeeded), false, None),
+            class: ContinuationClass::TaskResultReentry,
+            model_reentry: true,
+            matched_waiting_reason: false,
+            required_evidence: &["does_not_satisfy_waiting_reason"],
+        },
+        Case {
+            name: "exact_task_wait_overrides_polluted_operator_wait",
+            waiting_reason: WaitingReason::AwaitingOperatorInput,
+            trigger: task_result_trigger(Some(TaskResultOutcome::Succeeded), true, None),
+            class: ContinuationClass::ResumeExpectedWait,
+            model_reentry: true,
+            matched_waiting_reason: true,
+            required_evidence: &["exact_task_wait"],
+        },
+        Case {
+            name: "non_terminal_task_result_stays_liveness_only",
+            waiting_reason: WaitingReason::AwaitingTaskResult,
+            trigger: task_result_trigger(None, false, None),
+            class: ContinuationClass::LivenessOnly,
+            model_reentry: false,
+            matched_waiting_reason: false,
+            required_evidence: &["does_not_satisfy_waiting_reason"],
+        },
+        Case {
+            name: "non_contentful_wake_hint_system_tick_is_liveness_only",
+            waiting_reason: WaitingReason::AwaitingExternalChange,
+            trigger: ContinuationTrigger {
+                wake_hint_source: Some("callback".into()),
+                ..trigger(ContinuationTriggerKind::SystemTick, false)
+            },
+            class: ContinuationClass::LivenessOnly,
+            model_reentry: false,
+            matched_waiting_reason: true,
+            required_evidence: &["wake_hint_source=callback"],
+        },
+        Case {
+            name: "contentful_system_tick_resumes_external_wait",
+            waiting_reason: WaitingReason::AwaitingExternalChange,
+            trigger: trigger(ContinuationTriggerKind::SystemTick, true),
+            class: ContinuationClass::ResumeExpectedWait,
+            model_reentry: true,
+            matched_waiting_reason: true,
+            required_evidence: &["matches_waiting_reason"],
+        },
+        Case {
+            name: "operator_input_overrides_waiting_task_result",
+            waiting_reason: WaitingReason::AwaitingTaskResult,
+            trigger: trigger(ContinuationTriggerKind::OperatorInput, true),
+            class: ContinuationClass::ResumeOverride,
+            model_reentry: true,
+            matched_waiting_reason: false,
+            required_evidence: &["resume_authorization=override"],
+        },
+        Case {
+            name: "empty_external_event_on_external_wait_is_liveness_only",
+            waiting_reason: WaitingReason::AwaitingExternalChange,
+            trigger: trigger(ContinuationTriggerKind::ExternalEvent, false),
+            class: ContinuationClass::LivenessOnly,
+            model_reentry: false,
+            matched_waiting_reason: true,
+            required_evidence: &["matches_waiting_reason"],
+        },
+        Case {
+            name: "mismatched_timer_trigger_stays_liveness_only",
+            waiting_reason: WaitingReason::AwaitingTaskResult,
+            trigger: trigger(ContinuationTriggerKind::TimerFire, true),
+            class: ContinuationClass::LivenessOnly,
+            model_reentry: false,
+            matched_waiting_reason: false,
+            required_evidence: &["does_not_satisfy_waiting_reason"],
+        },
+    ];
+
+    for case in cases {
+        let resolution = resolve_continuation(&waiting(case.waiting_reason), &case.trigger);
+        assert_eq!(resolution.class, case.class, "case={}", case.name);
+        assert_eq!(
+            resolution.model_reentry, case.model_reentry,
+            "case={}",
+            case.name
+        );
+        assert_eq!(
+            resolution.matched_waiting_reason, case.matched_waiting_reason,
+            "case={}",
+            case.name
+        );
+        for expected in case.required_evidence {
+            assert!(
+                resolution.evidence.iter().any(|entry| entry == expected),
+                "case={} missing evidence {expected:?} in {:?}",
+                case.name,
+                resolution.evidence
+            );
+        }
+    }
 }
 
 #[test]
-fn terminal_task_result_reentry_does_not_satisfy_external_wait() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingExternalChange),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::TaskResult,
-            contentful: true,
-            task_result_outcome: Some(TaskResultOutcome::Succeeded),
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
+fn resolve_continuation_completed_closure_matrix() {
+    let empty_external = resolve_continuation(
+        &completed(RuntimePosture::Awake),
+        &trigger(ContinuationTriggerKind::ExternalEvent, false),
     );
-    assert_eq!(resolution.class, ContinuationClass::TaskResultReentry);
-    assert!(resolution.model_reentry);
-    assert!(!resolution.matched_waiting_reason);
-}
+    assert_eq!(empty_external.class, ContinuationClass::LivenessOnly);
+    assert!(!empty_external.model_reentry);
 
-#[test]
-fn terminal_task_result_reentry_does_not_satisfy_operator_wait() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingOperatorInput),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::TaskResult,
-            contentful: true,
-            task_result_outcome: Some(TaskResultOutcome::Succeeded),
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-    assert_eq!(resolution.class, ContinuationClass::TaskResultReentry);
-    assert!(resolution.model_reentry);
-    assert!(!resolution.matched_waiting_reason);
-}
-
-#[test]
-fn empty_external_event_waiting_for_external_change_is_liveness_only() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingExternalChange),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::ExternalEvent,
-            contentful: false,
-            task_result_outcome: None,
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-    assert_eq!(resolution.class, ContinuationClass::LivenessOnly);
-    assert!(!resolution.model_reentry);
-    assert!(resolution.matched_waiting_reason);
-}
-
-#[test]
-fn mismatched_timer_trigger_stays_liveness_only() {
-    let resolution = resolve_continuation(
-        &waiting(WaitingReason::AwaitingTaskResult),
-        &ContinuationTrigger {
-            kind: ContinuationTriggerKind::TimerFire,
-            contentful: true,
-            task_result_outcome: None,
-            wake_hint_source: None,
-            task_work_item_id: None,
-            exact_task_wait: false,
-            exact_wait_recheck: false,
-        },
-    );
-
-    assert_eq!(resolution.class, ContinuationClass::LivenessOnly);
-    assert!(!resolution.model_reentry);
-    assert!(!resolution.matched_waiting_reason);
-    assert!(resolution
-        .evidence
-        .iter()
-        .any(|entry| entry == "does_not_satisfy_waiting_reason"));
+    for (case, posture, outcome) in [
+        (
+            "awake_succeeded",
+            RuntimePosture::Awake,
+            TaskResultOutcome::Succeeded,
+        ),
+        (
+            "awake_failed",
+            RuntimePosture::Awake,
+            TaskResultOutcome::Failed,
+        ),
+        (
+            "awake_cancelled",
+            RuntimePosture::Awake,
+            TaskResultOutcome::Cancelled,
+        ),
+        (
+            "awake_interrupted",
+            RuntimePosture::Awake,
+            TaskResultOutcome::Interrupted,
+        ),
+        (
+            "sleeping_succeeded",
+            RuntimePosture::Sleeping,
+            TaskResultOutcome::Succeeded,
+        ),
+    ] {
+        let resolution = resolve_continuation(
+            &completed(posture),
+            &task_result_trigger(Some(outcome), false, None),
+        );
+        assert_eq!(
+            resolution.class,
+            ContinuationClass::TaskResultReentry,
+            "case={case}"
+        );
+        assert!(resolution.model_reentry, "case={case}");
+    }
 }
 
 fn wake_hint_system_tick(reason: &str, body: Option<serde_json::Value>) -> MessageEnvelope {
@@ -317,61 +267,18 @@ fn wake_hint_system_tick(reason: &str, body: Option<serde_json::Value>) -> Messa
 }
 
 #[test]
-fn wake_hint_with_reason_only_is_contentful() {
-    let message = wake_hint_system_tick("scheduler drill system wake", None);
-    assert!(
-        ContinuationTrigger::from_message(&message, None)
-            .unwrap()
-            .contentful
-    );
-}
-
-#[test]
-fn wake_hint_with_empty_reason_and_no_body_is_not_contentful() {
-    let message = wake_hint_system_tick("", None);
-    assert!(
-        !ContinuationTrigger::from_message(&message, None)
-            .unwrap()
-            .contentful
-    );
-}
-
-#[test]
-fn exact_task_wait_overrides_polluted_closure_for_terminal_task_result() {
-    let trigger = ContinuationTrigger {
-        kind: ContinuationTriggerKind::TaskResult,
-        contentful: true,
-        task_result_outcome: Some(TaskResultOutcome::Succeeded),
-        wake_hint_source: None,
-        task_work_item_id: None,
-        exact_task_wait: true,
-        exact_wait_recheck: false,
-    };
-    let resolution = resolve_continuation(&waiting(WaitingReason::AwaitingOperatorInput), &trigger);
-    assert!(resolution.model_reentry);
-    assert_eq!(resolution.class, ContinuationClass::ResumeExpectedWait);
-    assert!(resolution
-        .evidence
-        .iter()
-        .any(|entry| entry == "exact_task_wait"));
-}
-
-#[test]
-fn polluted_closure_without_exact_task_wait_requests_result_reentry_only() {
-    let trigger = ContinuationTrigger {
-        kind: ContinuationTriggerKind::TaskResult,
-        contentful: true,
-        task_result_outcome: Some(TaskResultOutcome::Succeeded),
-        wake_hint_source: None,
-        task_work_item_id: None,
-        exact_task_wait: false,
-        exact_wait_recheck: false,
-    };
-    let resolution = resolve_continuation(&waiting(WaitingReason::AwaitingOperatorInput), &trigger);
-    assert!(resolution.model_reentry);
-    assert_eq!(resolution.class, ContinuationClass::TaskResultReentry);
-    assert!(resolution
-        .evidence
-        .iter()
-        .any(|entry| entry == "does_not_satisfy_waiting_reason"));
+fn wake_hint_system_tick_contentfulness_uses_reason_when_body_is_absent() {
+    for (case, reason, body, expected) in [
+        ("reason_only", "scheduler drill system wake", None, true),
+        ("empty_reason_without_body", "", None, false),
+    ] {
+        let message = wake_hint_system_tick(reason, body);
+        assert_eq!(
+            ContinuationTrigger::from_message(&message, None)
+                .unwrap()
+                .contentful,
+            expected,
+            "case={case}"
+        );
+    }
 }

@@ -698,29 +698,57 @@ mod tests {
     }
 
     #[test]
-    fn failure_from_the_current_generation_is_not_a_previous_run() {
-        let summary = failure(Some(4242), started_at() + Duration::seconds(30));
-        assert!(!summary.is_from_previous_daemon_run(Some(4242), Some(started_at())));
-    }
-
-    #[test]
-    fn failure_from_another_pid_is_a_previous_run() {
-        let summary = failure(Some(1111), started_at() - Duration::seconds(30));
-        assert!(summary.is_from_previous_daemon_run(Some(4242), Some(started_at())));
-    }
-
-    #[test]
-    fn legacy_failure_without_pid_falls_back_to_the_start_time() {
-        let before = failure(None, started_at() - Duration::seconds(1));
-        assert!(before.is_from_previous_daemon_run(Some(4242), Some(started_at())));
-        let after = failure(None, started_at() + Duration::seconds(1));
-        assert!(!after.is_from_previous_daemon_run(Some(4242), Some(started_at())));
-    }
-
-    #[test]
-    fn any_retained_failure_is_a_previous_run_when_no_daemon_runs() {
-        let summary = failure(Some(4242), Utc::now());
-        assert!(summary.is_from_previous_daemon_run(None, None));
+    fn is_from_previous_daemon_run_classifies_pid_and_timestamp_cases() {
+        let start = started_at();
+        for (case, daemon_pid, occurred_at, current_pid, current_started_at, expected) in [
+            (
+                "current_generation_pid",
+                Some(4242),
+                start + Duration::seconds(30),
+                Some(4242),
+                Some(start),
+                false,
+            ),
+            (
+                "other_daemon_pid",
+                Some(1111),
+                start - Duration::seconds(30),
+                Some(4242),
+                Some(start),
+                true,
+            ),
+            (
+                "legacy_without_pid_before_start",
+                None,
+                start - Duration::seconds(1),
+                Some(4242),
+                Some(start),
+                true,
+            ),
+            (
+                "legacy_without_pid_after_start",
+                None,
+                start + Duration::seconds(1),
+                Some(4242),
+                Some(start),
+                false,
+            ),
+            (
+                "no_daemon_running",
+                Some(4242),
+                start + Duration::seconds(30),
+                None,
+                None,
+                true,
+            ),
+        ] {
+            let summary = failure(daemon_pid, occurred_at);
+            assert_eq!(
+                summary.is_from_previous_daemon_run(current_pid, current_started_at),
+                expected,
+                "case={case}"
+            );
+        }
     }
 
     #[test]

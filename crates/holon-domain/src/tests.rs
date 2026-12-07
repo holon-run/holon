@@ -95,20 +95,17 @@ fn execution_admission_provenance_reads_legacy_compat_history() {
 }
 
 #[test]
-fn operator_origin_reads_ledger_entries_without_display_name() {
-    let origin: MessageOrigin =
+fn operator_origin_preserves_display_name_and_reads_legacy_shape() {
+    let legacy: MessageOrigin =
         serde_json::from_str(r#"{"kind":"operator","actor_id":"control"}"#).unwrap();
     assert_eq!(
-        origin,
+        legacy,
         MessageOrigin::Operator {
             actor_id: Some("control".into()),
             actor_display_name: None,
         }
     );
-}
 
-#[test]
-fn operator_origin_display_name_round_trips() {
     let origin = MessageOrigin::Operator {
         actor_id: Some("oidc-user-one".into()),
         actor_display_name: Some("Alice".into()),
@@ -122,12 +119,19 @@ fn operator_origin_display_name_round_trips() {
             "actor_display_name": "Alice",
         })
     );
-    let decoded: MessageOrigin = serde_json::from_value(value).unwrap();
-    assert_eq!(decoded, origin);
+    assert_eq!(
+        serde_json::from_value::<MessageOrigin>(value).unwrap(),
+        origin
+    );
 }
 
 #[test]
-fn agent_invocation_context_requires_caller_when_any_field_is_present() {
+fn agent_invocation_context_from_fields_contract() {
+    assert_eq!(
+        AgentInvocationContext::from_fields(None, None, None, None, None, None, false).unwrap(),
+        None
+    );
+
     let error = AgentInvocationContext::from_fields(
         None,
         None,
@@ -139,10 +143,7 @@ fn agent_invocation_context_requires_caller_when_any_field_is_present() {
     )
     .unwrap_err();
     assert!(error.contains(HOLON_CALLER_AGENT_ID_ENV));
-}
 
-#[test]
-fn agent_invocation_context_parses_declared_fields_and_authority_aliases() {
     let context = AgentInvocationContext::from_fields(
         Some("agent-a".into()),
         Some("task-1".into()),
@@ -166,14 +167,6 @@ fn agent_invocation_context_parses_declared_fields_and_authority_aliases() {
     assert_eq!(
         context.inherited_authority_class,
         Some(AuthorityClass::IntegrationSignal)
-    );
-}
-
-#[test]
-fn context_free_agent_invocation_context_is_operator_mode() {
-    assert_eq!(
-        AgentInvocationContext::from_fields(None, None, None, None, None, None, false).unwrap(),
-        None
     );
 }
 
@@ -357,7 +350,7 @@ fn agents_md_duplicate_status_round_trips_without_content() {
 }
 
 #[test]
-fn new_messages_carry_authority_class() {
+fn message_envelope_authority_class_wire_and_legacy_trust_compat() {
     let message = MessageEnvelope::new(
         "default",
         MessageKind::OperatorPrompt,
@@ -371,35 +364,56 @@ fn new_messages_carry_authority_class() {
             text: "ship it".into(),
         },
     );
+    assert_eq!(
+        serde_json::to_value(&message).unwrap()["authority_class"],
+        "operator_instruction"
+    );
 
-    assert_eq!(message.authority_class, AuthorityClass::OperatorInstruction);
-    let serialized = serde_json::to_value(&message).unwrap();
-    assert_eq!(serialized["authority_class"], "operator_instruction");
-}
-
-#[test]
-fn legacy_messages_without_authority_class_deserialize_from_trust_alias() {
-    let legacy = serde_json::json!({
+    let legacy: MessageEnvelope = serde_json::from_value(serde_json::json!({
         "id": "msg-legacy",
         "agent_id": "default",
         "created_at": "2026-04-22T00:00:00Z",
         "kind": "system_tick",
-        "origin": {
-            "kind": "system",
-            "subsystem": "runtime"
-        },
+        "origin": { "kind": "system", "subsystem": "runtime" },
         "trust": "trusted_system",
         "priority": "normal",
-        "body": {
-            "type": "text",
-            "text": "resume"
-        }
+        "body": { "type": "text", "text": "resume" }
+    }))
+    .unwrap();
+    assert_eq!(legacy.authority_class, AuthorityClass::RuntimeInstruction);
+    assert_eq!(legacy.trace_context, None);
+
+    // Distinct legacy `trust` and explicit `authority_class` values prove
+    // `authority_class` takes precedence rather than falling back to `trust`.
+    let dual: MessageEnvelope = serde_json::from_value(serde_json::json!({
+        "id": "msg-dual",
+        "agent_id": "default",
+        "created_at": "2026-05-27T11:11:59Z",
+        "kind": "operator_prompt",
+        "origin": { "kind": "operator", "actor_id": "control" },
+        "trust": "trusted_system",
+        "authority_class": "operator_instruction",
+        "priority": "interject",
+        "body": { "type": "text", "text": "hello" }
+    }))
+    .unwrap();
+    assert_eq!(dual.authority_class, AuthorityClass::OperatorInstruction);
+
+    let helper_field = serde_json::json!({
+        "id": "msg-helper-field",
+        "agent_id": "default",
+        "created_at": "2026-05-27T11:11:59Z",
+        "kind": "system_tick",
+        "origin": { "kind": "system", "subsystem": "runtime" },
+        "legacy_trust": "trusted_system",
+        "priority": "normal",
+        "body": { "type": "text", "text": "hello" }
     });
-
-    let message: MessageEnvelope = serde_json::from_value(legacy).unwrap();
-
-    assert_eq!(message.authority_class, AuthorityClass::RuntimeInstruction);
-    assert_eq!(message.trace_context, None);
+    let err = serde_json::from_value::<MessageEnvelope>(helper_field).unwrap_err();
+    assert!(
+        err.to_string().contains("authority_class"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -428,58 +442,6 @@ fn message_trace_context_round_trips_without_changing_legacy_shape() {
     let decoded: MessageEnvelope = serde_json::from_value(serialized).unwrap();
 
     assert_eq!(decoded.trace_context, message.trace_context);
-}
-
-#[test]
-fn message_with_both_trust_and_authority_class_deserializes_authority_class_first() {
-    // When both "trust" and "authority_class" exist, the explicit
-    // authority_class field takes precedence.
-    let dual = serde_json::json!({
-        "id": "msg-dual",
-        "agent_id": "default",
-        "created_at": "2026-05-27T11:11:59Z",
-        "kind": "operator_prompt",
-        "origin": {
-            "kind": "operator",
-            "actor_id": "control"
-        },
-        "trust": "trusted_operator",
-        "authority_class": "operator_instruction",
-        "priority": "interject",
-        "body": {
-            "type": "text",
-            "text": "hello"
-        }
-    });
-
-    let message: MessageEnvelope = serde_json::from_value(dual).unwrap();
-    assert_eq!(message.authority_class, AuthorityClass::OperatorInstruction);
-}
-
-#[test]
-fn legacy_trust_helper_field_is_not_wire_compatible() {
-    let helper_field = serde_json::json!({
-        "id": "msg-helper-field",
-        "agent_id": "default",
-        "created_at": "2026-05-27T11:11:59Z",
-        "kind": "system_tick",
-        "origin": {
-            "kind": "system",
-            "subsystem": "runtime"
-        },
-        "legacy_trust": "trusted_system",
-        "priority": "normal",
-        "body": {
-            "type": "text",
-            "text": "hello"
-        }
-    });
-
-    let err = serde_json::from_value::<MessageEnvelope>(helper_field).unwrap_err();
-    assert!(
-        err.to_string().contains("authority_class"),
-        "unexpected error: {err}"
-    );
 }
 
 #[test]
@@ -995,42 +957,45 @@ fn legacy_agent_message_count_is_ignored_by_state_comparison() {
 }
 
 #[test]
-fn legacy_persistent_identity_maps_to_self_owned_public_named() {
-    let legacy = serde_json::json!({
-        "agent_id": "default",
-        "kind": "default",
-        "visibility": "public",
-        "durability": "persistent",
-        "status": "active",
-        "created_at": "2026-04-22T00:00:00Z",
-        "updated_at": "2026-04-22T00:00:00Z"
-    });
-    let record: AgentIdentityRecord = serde_json::from_value(legacy).unwrap();
-    let view = AgentIdentityView::from_record(&record, "default");
-
-    assert_eq!(view.ownership, AgentOwnership::SelfOwned);
-    assert_eq!(view.profile_preset, AgentProfilePreset::PublicNamed);
-    assert!(record.durability.is_some());
-}
-
-#[test]
-fn legacy_ephemeral_child_identity_maps_to_parent_supervised_private_child() {
-    let legacy = serde_json::json!({
-        "agent_id": "tmp_child_demo",
-        "kind": "child",
-        "visibility": "private",
-        "durability": "ephemeral",
-        "status": "active",
-        "parent_agent_id": "default",
-        "delegated_from_task_id": "task-1",
-        "created_at": "2026-04-22T00:00:00Z",
-        "updated_at": "2026-04-22T00:00:00Z"
-    });
-    let record: AgentIdentityRecord = serde_json::from_value(legacy).unwrap();
-    let view = AgentIdentityView::from_record(&record, "default");
-
-    assert_eq!(view.ownership, AgentOwnership::ParentSupervised);
-    assert_eq!(view.profile_preset, AgentProfilePreset::PrivateChild);
+fn legacy_agent_identity_records_map_ownership_and_preset() {
+    for (case, legacy, expected_ownership, expected_preset) in [
+        (
+            "persistent_default",
+            serde_json::json!({
+                "agent_id": "default",
+                "kind": "default",
+                "visibility": "public",
+                "durability": "persistent",
+                "status": "active",
+                "created_at": "2026-04-22T00:00:00Z",
+                "updated_at": "2026-04-22T00:00:00Z"
+            }),
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+        ),
+        (
+            "ephemeral_child",
+            serde_json::json!({
+                "agent_id": "tmp_child_demo",
+                "kind": "child",
+                "visibility": "private",
+                "durability": "ephemeral",
+                "status": "active",
+                "parent_agent_id": "default",
+                "delegated_from_task_id": "task-1",
+                "created_at": "2026-04-22T00:00:00Z",
+                "updated_at": "2026-04-22T00:00:00Z"
+            }),
+            AgentOwnership::ParentSupervised,
+            AgentProfilePreset::PrivateChild,
+        ),
+    ] {
+        let record: AgentIdentityRecord = serde_json::from_value(legacy).unwrap();
+        let view = AgentIdentityView::from_record(&record, "default");
+        assert_eq!(view.ownership, expected_ownership, "case={case}");
+        assert_eq!(view.profile_preset, expected_preset, "case={case}");
+        assert!(record.durability.is_some(), "case={case}");
+    }
 }
 
 #[test]
@@ -1053,27 +1018,64 @@ fn identity_view_preserves_lineage_separately_from_supervision() {
 }
 
 #[test]
-fn private_child_disables_agent_creation_and_authority_expansion_families() {
-    assert!(!AgentProfilePreset::PrivateChild
-        .allows_tool_capability_family(ToolCapabilityFamily::AgentCreation));
-    assert!(!AgentProfilePreset::PrivateChild
-        .allows_tool_capability_family(ToolCapabilityFamily::AuthorityExpanding));
-    assert!(AgentProfilePreset::PrivateChild
-        .allows_tool_capability_family(ToolCapabilityFamily::LocalEnvironment));
-    assert!(AgentProfilePreset::PrivateChild
-        .allows_tool_capability_family(ToolCapabilityFamily::ExternalTrigger));
-}
-
-#[test]
-fn public_named_keeps_operator_notification_policy_owned_by_runtime() {
-    for family in [
-        ToolCapabilityFamily::CoreAgent,
-        ToolCapabilityFamily::LocalEnvironment,
-        ToolCapabilityFamily::AgentCreation,
-        ToolCapabilityFamily::AuthorityExpanding,
-        ToolCapabilityFamily::ExternalTrigger,
+fn agent_profile_preset_tool_capability_family_matrix() {
+    for (preset, family, allowed) in [
+        (
+            AgentProfilePreset::PrivateChild,
+            ToolCapabilityFamily::CoreAgent,
+            true,
+        ),
+        (
+            AgentProfilePreset::PrivateChild,
+            ToolCapabilityFamily::LocalEnvironment,
+            true,
+        ),
+        (
+            AgentProfilePreset::PrivateChild,
+            ToolCapabilityFamily::ExternalTrigger,
+            true,
+        ),
+        (
+            AgentProfilePreset::PrivateChild,
+            ToolCapabilityFamily::AgentCreation,
+            false,
+        ),
+        (
+            AgentProfilePreset::PrivateChild,
+            ToolCapabilityFamily::AuthorityExpanding,
+            false,
+        ),
+        (
+            AgentProfilePreset::PublicNamed,
+            ToolCapabilityFamily::CoreAgent,
+            true,
+        ),
+        (
+            AgentProfilePreset::PublicNamed,
+            ToolCapabilityFamily::LocalEnvironment,
+            true,
+        ),
+        (
+            AgentProfilePreset::PublicNamed,
+            ToolCapabilityFamily::AgentCreation,
+            true,
+        ),
+        (
+            AgentProfilePreset::PublicNamed,
+            ToolCapabilityFamily::AuthorityExpanding,
+            true,
+        ),
+        (
+            AgentProfilePreset::PublicNamed,
+            ToolCapabilityFamily::ExternalTrigger,
+            true,
+        ),
     ] {
-        assert!(AgentProfilePreset::PublicNamed.allows_tool_capability_family(family));
+        assert_eq!(
+            preset.allows_tool_capability_family(family),
+            allowed,
+            "preset={preset:?} family={family:?}"
+        );
     }
 }
 
@@ -1292,8 +1294,10 @@ fn tool_execution_audit_event_references_canonical_record_without_output() {
 }
 
 #[test]
-fn provider_surface_marks_only_internal_protocol_sub_endpoints() {
-    use crate::model_values::{provider_definitions, ProviderMaterializer, ProviderSurface};
+fn provider_surface_separates_internal_sub_endpoints_from_primary_billing_variants() {
+    use crate::model_values::{
+        provider_definition, provider_definitions, ProviderMaterializer, ProviderSurface,
+    };
 
     let sub_endpoints: Vec<_> = provider_definitions()
         .iter()
@@ -1320,11 +1324,6 @@ fn provider_surface_marks_only_internal_protocol_sub_endpoints() {
         .map(|definition| definition.legacy_provider)
         .collect();
     assert_eq!(alias_only, vec!["volcengine-image-openai"]);
-}
-
-#[test]
-fn provider_surface_keeps_billing_and_plan_variants_primary() {
-    use crate::model_values::{provider_definition, ProviderSurface};
 
     for id in [
         "dashscope-token-plan",

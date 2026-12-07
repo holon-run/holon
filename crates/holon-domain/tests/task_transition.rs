@@ -22,34 +22,39 @@ fn task(status: TaskStatus) -> TaskRecord {
 }
 
 #[test]
-fn stale_non_terminal_updates_are_ignored_after_terminal_status_exists() {
-    let latest = task(TaskStatus::Completed);
-    let stale = task(TaskStatus::Running);
-    assert!(should_ignore_task_update(Some(&latest), &stale));
-}
-
-#[test]
-fn conflicting_terminal_updates_are_ignored_after_terminal_status_exists() {
-    let latest = task(TaskStatus::Completed);
-    let late_terminal = task(TaskStatus::Failed);
-    assert!(should_ignore_task_update(Some(&latest), &late_terminal));
-}
-
-#[test]
-fn repeated_same_terminal_updates_are_preserved_for_result_events() {
-    let latest = task(TaskStatus::Failed);
-    let repeated_terminal = task(TaskStatus::Failed);
-    assert!(!should_ignore_task_update(
-        Some(&latest),
-        &repeated_terminal
-    ));
-}
-
-#[test]
-fn stale_running_update_is_ignored_after_cancelling() {
-    let latest = task(TaskStatus::Cancelling);
-    let stale = task(TaskStatus::Running);
-    assert!(should_ignore_task_update(Some(&latest), &stale));
+fn should_ignore_task_update_rejects_regressions_and_terminal_conflicts() {
+    for (case, latest, incoming, ignored) in [
+        (
+            "non_terminal_after_terminal",
+            TaskStatus::Completed,
+            TaskStatus::Running,
+            true,
+        ),
+        (
+            "conflicting_terminal_after_terminal",
+            TaskStatus::Completed,
+            TaskStatus::Failed,
+            true,
+        ),
+        (
+            "repeated_same_terminal_preserved",
+            TaskStatus::Failed,
+            TaskStatus::Failed,
+            false,
+        ),
+        (
+            "running_after_cancelling",
+            TaskStatus::Cancelling,
+            TaskStatus::Running,
+            true,
+        ),
+    ] {
+        assert_eq!(
+            should_ignore_task_update(Some(&task(latest)), &task(incoming)),
+            ignored,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
