@@ -787,7 +787,8 @@
   min-width: 0;
 }
 .workspace-page .settings-card { grid-template-columns: minmax(0, 1fr); padding: 0 0 24px; gap: 16px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; min-width: 0; }
-.workspace-page .settings-card-head button { border-radius: 8px; background: var(--surface); }
+.workspace-page .settings-card-head button { border-radius: 8px; }
+.workspace-page .settings-card-head button:not(.bg-accent) { background: var(--surface); }
 .workspace-page .settings-card-head > div { min-width: 0; }
 .workspace-page .settings-dirty-pill {
   display: inline-flex;
@@ -826,6 +827,10 @@
 }
 .workspace-page .provider-directory-status-line.is-configured {
   color: var(--success);
+  font-weight: 560;
+}
+.workspace-page .provider-directory-status-line.is-warning {
+  color: var(--warning);
   font-weight: 560;
 }
 .workspace-page .settings-builtins {
@@ -867,6 +872,9 @@
 .workspace-page .settings-provider-back-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   margin-bottom: -2px;
 }
 .workspace-page .settings-provider-back-bar .provider-back {
@@ -887,6 +895,12 @@
   gap: 12px;
   padding-bottom: 14px;
   border-bottom: 1px solid var(--line);
+}
+.workspace-page .settings-provider-detail-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
 }
 .workspace-page .settings-provider-detail-title {
   display: grid;

@@ -1,0 +1,2 @@
+The SVG files in this directory are sourced from `@lobehub/icons`
+(https://github.com/lobehub/lobe-icons), licensed under the MIT License.
