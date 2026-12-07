@@ -11,35 +11,31 @@ use holon_model_catalog::models_dev::{
 const SAMPLE_SNAPSHOT: &str = include_str!("fixtures/models_dev/sample.json");
 
 #[test]
-fn parse_fixture_snapshot() {
+fn projects_fixture_snapshot_with_default_mappings() {
     let snapshot = parse_snapshot(SAMPLE_SNAPSHOT).expect("parse must succeed");
-    assert!(snapshot.providers.contains_key("openai"));
-    assert!(snapshot.providers.contains_key("anthropic"));
-    assert!(snapshot.providers.contains_key("hpc-ai"));
-    assert!(snapshot.providers.contains_key("zai-org"));
-}
+    for provider in ["openai", "anthropic", "hpc-ai", "zai-org"] {
+        assert!(snapshot.providers.contains_key(provider), "{provider}");
+    }
 
-#[test]
-fn project_fixture_with_default_mappings() {
-    let snapshot = parse_snapshot(SAMPLE_SNAPSHOT).unwrap();
     let result = Projector::new().project(&snapshot).unwrap();
-
     // openai and anthropic are mapped; hpc-ai and zai-org are not.
-    assert!(result.projected.len() >= 3); // 2 openai + 1 anthropic
-    assert_eq!(result.unmapped.len(), 2); // 1 hpc-ai + 1 zai-org
-}
-
-#[test]
-fn projected_model_has_correct_capabilities() {
-    let snapshot = parse_snapshot(SAMPLE_SNAPSHOT).unwrap();
-    let result = Projector::new().project(&snapshot).unwrap();
+    assert!(result.projected.len() >= 3);
+    assert_eq!(result.unmapped.len(), 2);
+    for provider in ["hpc-ai", "zai-org"] {
+        assert!(
+            result
+                .unmapped
+                .iter()
+                .any(|u| u.models_dev_provider_id == provider),
+            "{provider}"
+        );
+    }
 
     let gpt55 = result
         .projected
         .iter()
         .find(|m| m.models_dev_model_id == "gpt-5.5")
         .expect("gpt-5.5 must be projected");
-
     assert!(gpt55.metadata.capabilities.supports_reasoning);
     assert!(gpt55.metadata.capabilities.image_input);
     assert!(!gpt55.metadata.capabilities.image_generation);
@@ -49,40 +45,18 @@ fn projected_model_has_correct_capabilities() {
     );
     assert_eq!(gpt55.metadata.context_window_tokens, Some(1_050_000));
     assert_eq!(gpt55.metadata.default_max_output_tokens, Some(128_000));
-}
-
-#[test]
-fn projected_image_generation_model() {
-    let snapshot = parse_snapshot(SAMPLE_SNAPSHOT).unwrap();
-    let result = Projector::new().project(&snapshot).unwrap();
 
     let gpt4o = result
         .projected
         .iter()
         .find(|m| m.models_dev_model_id == "gpt-4o-mini")
         .expect("gpt-4o-mini must be projected");
-
     assert!(!gpt4o.metadata.capabilities.supports_reasoning);
     assert!(gpt4o.metadata.capabilities.image_generation);
 }
 
 #[test]
-fn unmapped_providers_are_skipped() {
-    let snapshot = parse_snapshot(SAMPLE_SNAPSHOT).unwrap();
-    let result = Projector::new().project(&snapshot).unwrap();
-
-    assert!(result
-        .unmapped
-        .iter()
-        .any(|u| u.models_dev_provider_id == "hpc-ai"));
-    assert!(result
-        .unmapped
-        .iter()
-        .any(|u| u.models_dev_provider_id == "zai-org"));
-}
-
-#[test]
-fn generate_artifact_end_to_end() {
+fn generate_artifact_end_to_end_and_json_roundtrip() {
     let generated = generate_artifact(
         SAMPLE_SNAPSHOT,
         "fixture-rev-001",
@@ -100,17 +74,7 @@ fn generate_artifact_end_to_end() {
     assert!(generated.artifact.routes.is_empty());
     assert!(generated.artifact.aliases.is_empty());
     assert!(generated.artifact.preferred_models.is_empty());
-}
 
-#[test]
-fn artifact_json_roundtrips_through_serde() {
-    let generated = generate_artifact(
-        SAMPLE_SNAPSHOT,
-        "fixture-rev-001",
-        "2026-08-31T00:00:00Z",
-        "test-0.1.0",
-    )
-    .unwrap();
     let serialized = generated.artifact.to_json().unwrap();
     let parsed: ModelsDevArtifact = serde_json::from_str(&serialized).unwrap();
     assert_eq!(parsed, generated.artifact);
@@ -144,42 +108,40 @@ fn artifact_treats_zero_upstream_limits_as_unknown() {
 }
 
 #[test]
-fn schema_drift_unknown_fields_ignored() {
-    let json = r#"{
-        "openai": {
-            "id": "openai",
-            "future_provider_field": "ignored",
-            "models": {
-                "gpt-5.5": {
-                    "id": "gpt-5.5",
-                    "name": "GPT-5.5",
-                    "future_model_field": 42,
-                    "reasoning": true
+fn schema_drift_unknown_fields_ignored_and_missing_fields_stay_false() {
+    let drift = parse_snapshot(
+        r#"{
+            "openai": {
+                "id": "openai",
+                "future_provider_field": "ignored",
+                "models": {
+                    "gpt-5.5": {
+                        "id": "gpt-5.5",
+                        "name": "GPT-5.5",
+                        "future_model_field": 42,
+                        "reasoning": true
+                    }
                 }
             }
-        }
-    }"#;
-    let snapshot = parse_snapshot(json).expect("unknown fields must not break parsing");
-    let result = Projector::new().project(&snapshot).unwrap();
+        }"#,
+    )
+    .expect("unknown fields must not break parsing");
+    let result = Projector::new().project(&drift).unwrap();
     assert_eq!(result.projected.len(), 1);
     assert!(result.projected[0].metadata.capabilities.supports_reasoning);
-}
 
-#[test]
-fn missing_fields_do_not_become_true() {
-    let json = r#"{
-        "openai": {
-            "id": "openai",
-            "models": {
-                "minimal": {
-                    "id": "minimal"
+    let minimal = parse_snapshot(
+        r#"{
+            "openai": {
+                "id": "openai",
+                "models": {
+                    "minimal": { "id": "minimal" }
                 }
             }
-        }
-    }"#;
-    let snapshot = parse_snapshot(json).unwrap();
-    let result = Projector::new().project(&snapshot).unwrap();
-
+        }"#,
+    )
+    .unwrap();
+    let result = Projector::new().project(&minimal).unwrap();
     let model = &result.projected[0].metadata;
     assert!(!model.capabilities.supports_reasoning);
     assert!(!model.capabilities.image_input);

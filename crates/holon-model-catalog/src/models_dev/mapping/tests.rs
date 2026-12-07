@@ -6,6 +6,8 @@ fn parses_anthropic_manifest() {
     let manifest = ProviderMappingManifest::parse(raw).unwrap();
     assert_eq!(manifest.schema_version, 1);
     assert_eq!(manifest.providers.len(), 1);
+    assert!(manifest.find_provider("anthropic").is_some());
+    assert!(manifest.find_provider("openai").is_none());
     let entry = &manifest.providers[0];
     assert_eq!(entry.models_dev_id, "anthropic");
     assert_eq!(entry.holon_provider_id, "anthropic");
@@ -50,96 +52,107 @@ fn parses_deepseek_manifest() {
 }
 
 #[test]
-fn exact_mode_only_matches_exact_ids() {
-    let allow = ModelIdAllow {
-        mode: ModelIdMatchMode::Exact,
-        allow: vec!["claude-sonnet-4-20250514".to_string()],
-    };
-    assert!(is_model_allowed(&allow, "claude-sonnet-4-20250514"));
-    assert!(!is_model_allowed(&allow, "claude-opus-4"));
-    assert!(!is_model_allowed(&allow, "claude-sonnet-4-20250514-v2"));
-}
+fn model_id_allowlist_matching_modes_and_globs() {
+    for (case, mode, allow, candidate, expected) in [
+        (
+            "exact_hit",
+            ModelIdMatchMode::Exact,
+            &["claude-sonnet-4-20250514"][..],
+            "claude-sonnet-4-20250514",
+            true,
+        ),
+        (
+            "exact_miss_other",
+            ModelIdMatchMode::Exact,
+            &["claude-sonnet-4-20250514"][..],
+            "claude-opus-4",
+            false,
+        ),
+        (
+            "exact_miss_suffix",
+            ModelIdMatchMode::Exact,
+            &["claude-sonnet-4-20250514"][..],
+            "claude-sonnet-4-20250514-v2",
+            false,
+        ),
+        (
+            "exact_or_pattern_glob_hit",
+            ModelIdMatchMode::ExactOrPattern,
+            &["claude-*"][..],
+            "claude-sonnet-4-20250514",
+            true,
+        ),
+        (
+            "exact_or_pattern_glob_miss",
+            ModelIdMatchMode::ExactOrPattern,
+            &["claude-*"][..],
+            "gpt-4o",
+            false,
+        ),
+        (
+            "exact_or_pattern_exact_hit",
+            ModelIdMatchMode::ExactOrPattern,
+            &["claude-sonnet-4-20250514"][..],
+            "claude-sonnet-4-20250514",
+            true,
+        ),
+        (
+            "exact_or_pattern_exact_miss",
+            ModelIdMatchMode::ExactOrPattern,
+            &["claude-sonnet-4-20250514"][..],
+            "claude-opus-4",
+            false,
+        ),
+        (
+            "pattern_glob_hit",
+            ModelIdMatchMode::Pattern,
+            &["claude-*"][..],
+            "claude-sonnet-4",
+            true,
+        ),
+        (
+            "pattern_literal_hit",
+            ModelIdMatchMode::Pattern,
+            &["claude-sonnet-4"][..],
+            "claude-sonnet-4",
+            true,
+        ),
+        (
+            "pattern_literal_miss",
+            ModelIdMatchMode::Pattern,
+            &["claude-sonnet-4"][..],
+            "claude-opus-4",
+            false,
+        ),
+        (
+            "empty_allowlist_rejects_all",
+            ModelIdMatchMode::ExactOrPattern,
+            &[][..],
+            "anything",
+            false,
+        ),
+    ] {
+        let rule = ModelIdAllow {
+            mode,
+            allow: allow.iter().map(|s| (*s).to_string()).collect(),
+        };
+        assert_eq!(is_model_allowed(&rule, candidate), expected, "case={case}");
+    }
 
-#[test]
-fn exact_or_pattern_matches_globs() {
-    let allow = ModelIdAllow {
-        mode: ModelIdMatchMode::ExactOrPattern,
-        allow: vec!["claude-*".to_string()],
-    };
-    assert!(is_model_allowed(&allow, "claude-sonnet-4-20250514"));
-    assert!(is_model_allowed(&allow, "claude-opus-4"));
-    assert!(!is_model_allowed(&allow, "gpt-4o"));
-}
-
-#[test]
-fn exact_or_pattern_matches_exact_id() {
-    let allow = ModelIdAllow {
-        mode: ModelIdMatchMode::ExactOrPattern,
-        allow: vec!["claude-sonnet-4-20250514".to_string()],
-    };
-    assert!(is_model_allowed(&allow, "claude-sonnet-4-20250514"));
-    assert!(!is_model_allowed(&allow, "claude-opus-4"));
-}
-
-#[test]
-fn pattern_mode_requires_glob() {
-    let allow = ModelIdAllow {
-        mode: ModelIdMatchMode::Pattern,
-        allow: vec!["claude-*".to_string()],
-    };
-    assert!(is_model_allowed(&allow, "claude-sonnet-4"));
-    // A bare ID without glob is still interpreted as a pattern.
-    // Since "claude-sonnet-4" contains no "*", it matches literally.
-    let allow2 = ModelIdAllow {
-        mode: ModelIdMatchMode::Pattern,
-        allow: vec!["claude-sonnet-4".to_string()],
-    };
-    assert!(is_model_allowed(&allow2, "claude-sonnet-4"));
-    assert!(!is_model_allowed(&allow2, "claude-opus-4"));
-}
-
-#[test]
-fn glob_match_handles_prefix_suffix() {
-    assert!(glob_match("claude-*", "claude-sonnet-4"));
-    assert!(glob_match("claude-*-4", "claude-sonnet-4"));
-    assert!(!glob_match("claude-*-4", "claude-sonnet-3"));
-    assert!(glob_match("*", "anything"));
-    assert!(glob_match("exact", "exact"));
-    assert!(!glob_match("exact", "different"));
-    assert!(glob_match("prefix-*", "prefix-suffix"));
-    assert!(glob_match("*-suffix", "mid-suffix"));
-}
-
-#[test]
-fn empty_allowlist_rejects_all() {
-    let allow = ModelIdAllow {
-        mode: ModelIdMatchMode::ExactOrPattern,
-        allow: vec![],
-    };
-    assert!(!is_model_allowed(&allow, "anything"));
-}
-
-#[test]
-fn manifest_finds_provider_by_models_dev_id() {
-    let manifest = ProviderMappingManifest {
-        schema_version: 1,
-        providers: vec![ProviderMappingEntry {
-            models_dev_id: "anthropic".to_string(),
-            holon_provider_id: "anthropic".to_string(),
-            kind: ProviderKind::Direct,
-            transport: "anthropic_messages".to_string(),
-            route_registration: "anthropic@default".to_string(),
-            model_id: ModelIdAllow {
-                mode: ModelIdMatchMode::ExactOrPattern,
-                allow: vec!["claude-*".to_string()],
-            },
-            capability_ceiling: CapabilityCeiling::default(),
-            limit_ceiling: LimitCeiling::default(),
-            credential_ref: "anthropic".to_string(),
-            enabled: false,
-            provenance: MappingProvenance::default(),
-        }],
-    };
-    assert!(manifest.find_provider("anthropic").is_some());
-    assert!(manifest.find_provider("openai").is_none());
+    for (pattern, candidate, expected) in [
+        ("claude-*", "claude-sonnet-4", true),
+        ("claude-*-4", "claude-sonnet-4", true),
+        ("claude-*-4", "claude-sonnet-3", false),
+        ("*", "anything", true),
+        ("exact", "exact", true),
+        ("exact", "different", false),
+        ("prefix-*", "prefix-suffix", true),
+        ("*-suffix", "mid-suffix", true),
+    ] {
+        assert_eq!(
+            glob_match(pattern, candidate),
+            expected,
+            "pattern={pattern} candidate={candidate}"
+        );
+    }
 }

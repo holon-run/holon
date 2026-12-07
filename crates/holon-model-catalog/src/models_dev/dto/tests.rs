@@ -107,8 +107,10 @@ fn parses_both_interleaved_shapes() {
 }
 
 #[test]
-fn ignores_unknown_fields() {
+fn ignores_unknown_top_level_and_nested_fields() {
     let json = r#"{
+        "schema_version": 2,
+        "generated_at": "2026-08-31T00:00:00Z",
         "test": {
             "id": "test",
             "future_field": "ignored",
@@ -118,20 +120,6 @@ fn ignores_unknown_fields() {
         }
     }"#;
     let snapshot: ModelsDevSnapshot = serde_json::from_str(json).unwrap();
-    assert_eq!(snapshot.providers["test"].models["m"].id, "m");
-}
-
-#[test]
-fn ignores_unknown_top_level_scalar_fields() {
-    let json = r#"{
-        "schema_version": 2,
-        "generated_at": "2026-08-31T00:00:00Z",
-        "test": {
-            "id": "test",
-            "models": {}
-        }
-    }"#;
-    let snapshot: ModelsDevSnapshot = serde_json::from_str(json).unwrap();
     assert_eq!(snapshot.providers.len(), 1);
-    assert_eq!(snapshot.providers["test"].id, "test");
+    assert_eq!(snapshot.providers["test"].models["m"].id, "m");
 }

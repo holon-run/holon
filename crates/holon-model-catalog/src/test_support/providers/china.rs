@@ -2068,7 +2068,7 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
             ],
             393_216,
         ),
-        (&["ernie-5.0-thinking-exp"], 65_536),
+        (&["ernie-5.1", "ernie-5.0-thinking-exp"], 65_536),
         (&["glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.1"], 131_072),
         (
             &[
@@ -2119,29 +2119,6 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
                 assert!(catalog.get_route(&route).is_none(), "{id}@{endpoint}");
             }
         }
-    }
-}
-
-#[test]
-fn qianfan_ernie_abbreviated_context_does_not_keep_conflicting_exact_limits() {
-    let entries = early_entries();
-    let catalog = BuiltInModelCatalog::from_legacy_definitions();
-    for id in ["ernie-5.1"] {
-        let model_ref = ModelRef::new(provider_id("qianfan"), id);
-        let metadata = entries
-            .iter()
-            .find(|entry| entry.model_ref == model_ref)
-            .unwrap();
-        assert_eq!(metadata.context_window_tokens, None, "{id}");
-        assert_eq!(metadata.auto_compact_token_limit, None, "{id}");
-        assert_eq!(metadata.default_max_output_tokens, None, "{id}");
-        assert_eq!(metadata.max_output_tokens_upper_limit, Some(65_536), "{id}");
-        let route = ModelRouteRef::new(
-            model_ref.provider,
-            ProviderEndpointId::default_endpoint(),
-            model_ref.model,
-        );
-        assert!(catalog.get_route(&route).is_some(), "{id}");
     }
 }
 

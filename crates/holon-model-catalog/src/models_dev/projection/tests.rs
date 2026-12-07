@@ -150,12 +150,17 @@ fn openrouter_mistral_large_4_efforts_preserve_endpoint_contract() {
 }
 
 #[test]
-fn projects_mapped_provider() {
+fn projects_mapped_models_capabilities_limits_and_skips_unmapped() {
     let snapshot = sample_snapshot();
     let result = Projector::new().project(&snapshot).unwrap();
 
     assert_eq!(result.projected.len(), 2);
     assert_eq!(result.unmapped.len(), 1);
+    assert_eq!(
+        result.unmapped[0].models_dev_provider_id,
+        "unknown-provider"
+    );
+    assert_eq!(result.unmapped[0].models_dev_model_id, "mystery-model");
 
     let gpt55 = result
         .projected
@@ -165,6 +170,8 @@ fn projects_mapped_provider() {
     assert_eq!(gpt55.metadata.model_ref.as_string(), "openai/gpt-5.5");
     assert_eq!(gpt55.metadata.display_name, "GPT-5.5");
     assert_eq!(gpt55.metadata.context_window_tokens, Some(1_050_000));
+    // 1050000 * 95 / 100 = 997500
+    assert_eq!(gpt55.metadata.auto_compact_token_limit, Some(997_500));
     assert_eq!(gpt55.metadata.default_max_output_tokens, Some(128_000));
     assert_eq!(gpt55.metadata.max_output_tokens_upper_limit, Some(128_000));
     assert!(gpt55.metadata.capabilities.supports_reasoning);
@@ -176,12 +183,6 @@ fn projects_mapped_provider() {
     );
     assert_eq!(gpt55.metadata.source, ModelMetadataSource::RemoteDiscovered);
     assert!(gpt55.metadata.endpoint.is_none());
-}
-
-#[test]
-fn projects_image_generation() {
-    let snapshot = sample_snapshot();
-    let result = Projector::new().project(&snapshot).unwrap();
 
     let gpt4o = result
         .projected
@@ -190,19 +191,6 @@ fn projects_image_generation() {
         .unwrap();
     assert!(gpt4o.metadata.capabilities.image_generation);
     assert!(!gpt4o.metadata.capabilities.supports_reasoning);
-}
-
-#[test]
-fn skips_unmapped_provider() {
-    let snapshot = sample_snapshot();
-    let result = Projector::new().project(&snapshot).unwrap();
-
-    assert_eq!(result.unmapped.len(), 1);
-    assert_eq!(
-        result.unmapped[0].models_dev_provider_id,
-        "unknown-provider"
-    );
-    assert_eq!(result.unmapped[0].models_dev_model_id, "mystery-model");
 }
 
 #[test]
@@ -227,20 +215,6 @@ fn dated_seed_context_does_not_inherit_a_newer_versions_capacity() {
         );
         assert_eq!(metadata.max_output_tokens_upper_limit, Some(256_000));
     }
-}
-
-#[test]
-fn auto_compact_token_limit_derived() {
-    let snapshot = sample_snapshot();
-    let result = Projector::new().project(&snapshot).unwrap();
-
-    let gpt55 = result
-        .projected
-        .iter()
-        .find(|m| m.models_dev_model_id == "gpt-5.5")
-        .unwrap();
-    // 1050000 * 95 / 100 = 997500
-    assert_eq!(gpt55.metadata.auto_compact_token_limit, Some(997_500));
 }
 
 #[test]
