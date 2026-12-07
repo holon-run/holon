@@ -34,6 +34,7 @@ holon-inbox = { version = "0.1.0", path = "../holon-inbox" }
 holon-github = { version = "0.1.0", path = "../holon-github" }
 holon-memory-index = { version = "0.1.0", path = "../holon-memory-index" }
 holon-model-catalog = { version = "0.1.0", path = "../holon-model-catalog" }
+holon-model-routing = { version = "0.1.0", path = "../holon-model-routing" }
 holon-observability = { version = "0.1.0", path = "../holon-observability" }
 holon-provider = { version = "0.1.0", path = "../holon-provider" }
 holon-storage = { version = "0.1.0", path = "../holon-storage" }
@@ -82,6 +83,7 @@ holon-agent-templates = { version = "0.1.0", path = "../holon-agent-templates", 
 holon-memory-index = { version = "0.1.0", path = "../holon-memory-index", features = ["test-support"] }
 holon-tui = { version = "0.1.0", path = "../holon-tui", features = ["test-support"] }
 holon-model-catalog = { version = "0.1.0", path = "../holon-model-catalog", features = ["test-support"] }
+holon-model-routing = { version = "0.1.0", path = "../holon-model-routing", features = ["runtime-tests"] }
 holon-provider = { version = "0.1.0", path = "../holon-provider", features = ["runtime-tests"] }
 holon-storage = { version = "0.1.0", path = "../holon-storage", features = ["test-support"] }
 proptest = "1.6"
