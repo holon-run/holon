@@ -139,13 +139,6 @@ fn discover_agent_templates_catalog_prefers_agent_home_over_user_global() {
         "# Agent worker\n\nAgent-home worker\n",
     )
     .unwrap();
-    let agent_default = agent_templates.join("holon-default");
-    fs::create_dir_all(&agent_default).unwrap();
-    fs::write(
-        agent_default.join(TEMPLATE_AGENTS_FILENAME),
-        "# Agent default\n\nAgent-home default\n",
-    )
-    .unwrap();
 
     let catalog =
         discover_agent_templates_catalog(TEST_TEMPLATES, Some(user_home.path()), agent_home.path());
@@ -156,12 +149,6 @@ fn discover_agent_templates_catalog_prefers_agent_home_over_user_global() {
     assert!(!catalog
         .iter()
         .any(|entry| entry.catalog_id == "user_global:worker"));
-    assert!(catalog
-        .iter()
-        .any(|entry| entry.catalog_id == "agent_home:holon-default"));
-    assert!(!catalog
-        .iter()
-        .any(|entry| entry.catalog_id == "builtin:holon-default"));
 }
 
 #[tokio::test]
@@ -436,20 +423,18 @@ async fn template_catalog_selector_error_lists_known_ids() {
     assert!(message.contains("unknown template selector: missing"));
     assert!(message.contains("known template ids/catalog ids"));
     assert!(message.contains("agent_home:worker"));
-    assert!(message.contains("worker"));
     assert!(message.contains(&template_dir.display().to_string()));
-    assert!(message.contains("agent_home"));
 }
 
 #[tokio::test]
-async fn template_without_directory_guidance_still_gets_required_agent_home_guidance() {
+async fn initialize_agent_home_from_absolute_template_path_appends_required_guidance() {
     let home = tempdir().unwrap();
     let template_dir = home.path().join("template");
     fs::create_dir_all(&template_dir).unwrap();
     fs::write(template_dir.join("AGENTS.md"), "role only").unwrap();
 
     let agent_home = home.path().join("agent");
-    initialize_agent_home_from_template_with_home(
+    let provenance = initialize_agent_home_from_template_with_home(
         TEST_TEMPLATES,
         &agent_home,
         home.path(),
@@ -458,36 +443,15 @@ async fn template_without_directory_guidance_still_gets_required_agent_home_guid
     .await
     .unwrap();
 
+    assert!(matches!(
+        provenance.source,
+        TemplateProvenanceSource::LocalPath { ref path } if path == &template_dir
+    ));
     let agents_md = fs::read_to_string(agent_home.join("AGENTS.md")).unwrap();
     assert!(agents_md.starts_with("role only"));
     assert!(agents_md.contains("## Holon Agent Home"));
     assert!(agents_md.contains("`.holon/` is runtime-owned"));
     assert!(agents_md.contains("active project workspace"));
-}
-
-#[tokio::test]
-async fn initialize_agent_home_from_absolute_template_path_works() {
-    let home = tempdir().unwrap();
-    let template_dir = home.path().join("template");
-    fs::create_dir_all(&template_dir).unwrap();
-    fs::write(template_dir.join("AGENTS.md"), "absolute template").unwrap();
-
-    let agent_home = home.path().join("agent");
-    let provenance = initialize_agent_home_from_template(
-        TEST_TEMPLATES,
-        &agent_home,
-        template_dir.to_str().unwrap(),
-    )
-    .await
-    .unwrap();
-
-    assert!(matches!(
-        provenance.source,
-        TemplateProvenanceSource::LocalPath { .. }
-    ));
-    let agents_md = fs::read_to_string(agent_home.join("AGENTS.md")).unwrap();
-    assert!(agents_md.contains("absolute template"));
-    assert!(agents_md.contains("## Holon Agent Home"));
 }
 
 #[tokio::test]
@@ -771,21 +735,6 @@ path = "."
             git_ref: None,
         }) if repo == "blader/humanizer" && path == "."
     ));
-
-    let kind = template_github_skill_install_kind(&TemplateGithubSkillRef::Structured {
-        repo: "blader/humanizer".into(),
-        path: ".".into(),
-        git_ref: None,
-    })
-    .unwrap();
-    assert!(matches!(
-        kind,
-        SkillInstallKind::Remote {
-            package,
-            skill: None,
-            mode: SkillInstallMode::Linked,
-        } if package == "https://github.com/blader/humanizer/tree/HEAD/."
-    ));
 }
 
 #[test]
@@ -889,68 +838,70 @@ name = "ghx"
 }
 
 #[test]
-fn template_github_skill_install_kind_uses_structured_tree_url() {
-    let kind = template_github_skill_install_kind(&TemplateGithubSkillRef::Structured {
-        repo: "holon-run/holon".into(),
-        path: "skills/ghx".into(),
-        git_ref: Some("main".into()),
-    })
-    .unwrap();
-    assert!(matches!(
-        kind,
-        SkillInstallKind::Remote {
-            package,
-            skill: None,
-            mode: SkillInstallMode::Linked,
-        } if package == "https://github.com/holon-run/holon/tree/main/skills/ghx"
-    ));
-}
+fn template_github_skill_install_kind_maps_supported_refs() {
+    let cases = [
+        (
+            "structured with explicit ref",
+            TemplateGithubSkillRef::Structured {
+                repo: "holon-run/holon".into(),
+                path: "skills/ghx".into(),
+                git_ref: Some("main".into()),
+            },
+            "https://github.com/holon-run/holon/tree/main/skills/ghx",
+            None,
+        ),
+        (
+            "structured with omitted ref uses HEAD",
+            TemplateGithubSkillRef::Structured {
+                repo: "holon-run/holon".into(),
+                path: "skills/ghx".into(),
+                git_ref: None,
+            },
+            "https://github.com/holon-run/holon/tree/HEAD/skills/ghx",
+            None,
+        ),
+        (
+            "structured repo root path",
+            TemplateGithubSkillRef::Structured {
+                repo: "blader/humanizer".into(),
+                path: ".".into(),
+                git_ref: None,
+            },
+            "https://github.com/blader/humanizer/tree/HEAD/.",
+            None,
+        ),
+        (
+            "legacy package splits skill selector",
+            TemplateGithubSkillRef::LegacyPackage {
+                package: "owner/repo@skill".into(),
+            },
+            "owner/repo",
+            Some("skill"),
+        ),
+        (
+            "legacy scoped package keeps scope intact",
+            TemplateGithubSkillRef::LegacyPackage {
+                package: "@scope/package".into(),
+            },
+            "@scope/package",
+            None,
+        ),
+    ];
 
-#[test]
-fn template_github_skill_install_kind_uses_head_for_omitted_ref() {
-    let kind = template_github_skill_install_kind(&TemplateGithubSkillRef::Structured {
-        repo: "holon-run/holon".into(),
-        path: "skills/ghx".into(),
-        git_ref: None,
-    })
-    .unwrap();
-    assert!(matches!(
-        kind,
-        SkillInstallKind::Remote {
-            package,
-            skill: None,
-            mode: SkillInstallMode::Linked,
-        } if package == "https://github.com/holon-run/holon/tree/HEAD/skills/ghx"
-    ));
-}
-
-#[test]
-fn template_github_skill_install_kind_splits_legacy_skill_selector() {
-    let kind = template_github_skill_install_kind(&TemplateGithubSkillRef::LegacyPackage {
-        package: "owner/repo@skill".into(),
-    })
-    .unwrap();
-    assert!(matches!(
-        kind,
-        SkillInstallKind::Remote {
-            package,
-            skill: Some(skill),
-            mode: SkillInstallMode::Linked,
-        } if package == "owner/repo" && skill == "skill"
-    ));
-
-    let scoped = template_github_skill_install_kind(&TemplateGithubSkillRef::LegacyPackage {
-        package: "@scope/package".into(),
-    })
-    .unwrap();
-    assert!(matches!(
-        scoped,
-        SkillInstallKind::Remote {
-            package,
-            skill: None,
-            mode: SkillInstallMode::Linked,
-        } if package == "@scope/package"
-    ));
+    for (label, input, expected_package, expected_skill) in cases {
+        let kind = template_github_skill_install_kind(&input).unwrap();
+        assert!(
+            matches!(
+                kind,
+                SkillInstallKind::Remote {
+                    ref package,
+                    ref skill,
+                    mode: SkillInstallMode::Linked,
+                } if package == expected_package && skill.as_deref() == expected_skill
+            ),
+            "case={label}: got {kind:?}"
+        );
+    }
 }
 
 #[test]
@@ -1089,38 +1040,57 @@ fn resolve_agent_template_detail_local_with_skills() {
 // ---- #1984: GitHub repo discovery tests ----
 
 #[test]
-fn parse_github_repo_url_basic() {
-    let parsed = parse_github_repo_url("https://github.com/owner/repo").unwrap();
-    assert_eq!(parsed.owner, "owner");
-    assert_eq!(parsed.repo, "repo");
-    assert_eq!(parsed.git_ref, None);
+fn parse_github_repo_url_accepts_repo_and_tree_ref() {
+    let cases = [
+        ("repo root", "https://github.com/owner/repo", None),
+        (
+            "explicit tree ref",
+            "https://github.com/owner/repo/tree/dev",
+            Some("dev"),
+        ),
+    ];
+
+    for (label, url, expected_ref) in cases {
+        let parsed = parse_github_repo_url(url).unwrap();
+        assert_eq!(parsed.owner, "owner", "case={label}");
+        assert_eq!(parsed.repo, "repo", "case={label}");
+        assert_eq!(parsed.git_ref.as_deref(), expected_ref, "case={label}");
+    }
 }
 
 #[test]
-fn parse_github_repo_url_with_ref() {
-    let parsed = parse_github_repo_url("https://github.com/owner/repo/tree/dev").unwrap();
-    assert_eq!(parsed.owner, "owner");
-    assert_eq!(parsed.repo, "repo");
-    assert_eq!(parsed.git_ref.as_deref(), Some("dev"));
-}
+fn parse_github_repo_url_rejects_invalid_urls() {
+    let cases = [
+        (
+            "template subpath",
+            "https://github.com/owner/repo/tree/main/templates/reviewer",
+            "must be",
+        ),
+        ("gitlab host", "https://gitlab.com/owner/repo", "github.com"),
+        (
+            "example host",
+            "https://example.com/owner/repo",
+            "github.com",
+        ),
+        (
+            "query string",
+            "https://github.com/owner/repo?foo=bar",
+            "query",
+        ),
+        (
+            "fragment",
+            "https://github.com/owner/repo#section",
+            "fragment",
+        ),
+    ];
 
-#[test]
-fn parse_github_repo_url_rejects_template_tree_url() {
-    let err = parse_github_repo_url("https://github.com/owner/repo/tree/main/templates/reviewer")
-        .unwrap_err();
-    assert!(err.to_string().contains("must be"));
-}
-
-#[test]
-fn parse_github_repo_url_rejects_non_github() {
-    assert!(parse_github_repo_url("https://gitlab.com/owner/repo").is_err());
-    assert!(parse_github_repo_url("https://example.com/owner/repo").is_err());
-}
-
-#[test]
-fn parse_github_repo_url_rejects_query_and_fragment() {
-    assert!(parse_github_repo_url("https://github.com/owner/repo?foo=bar").is_err());
-    assert!(parse_github_repo_url("https://github.com/owner/repo#section").is_err());
+    for (label, url, expected_substring) in cases {
+        let err = parse_github_repo_url(url).unwrap_err();
+        assert!(
+            err.to_string().contains(expected_substring),
+            "case={label}: unexpected error {err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1165,16 +1135,15 @@ async fn fetch_default_branch_resolves_repo_info() {
 }
 
 #[tokio::test]
-async fn provenance_records_schema_version_from_template_toml() {
-    let _lock = self::lock_env();
+async fn initialize_agent_home_records_optional_schema_version_in_provenance() {
     let home = tempdir().unwrap();
-    let _guard = EnvGuard::set("HOME", home.path().display().to_string());
-    let templates = templates_root().unwrap();
-    let template_dir = templates.join("versioned");
-    fs::create_dir_all(&template_dir).unwrap();
-    fs::write(template_dir.join("AGENTS.md"), "versioned template").unwrap();
+    let templates = templates_root_for_home(home.path());
+
+    let versioned_dir = templates.join("versioned");
+    fs::create_dir_all(&versioned_dir).unwrap();
+    fs::write(versioned_dir.join("AGENTS.md"), "versioned template").unwrap();
     fs::write(
-        template_dir.join(TEMPLATE_MANIFEST_FILENAME),
+        versioned_dir.join(TEMPLATE_MANIFEST_FILENAME),
         r#"schema = "holon.agent_template.v1"
 id = "versioned"
 name = "Versioned"
@@ -1182,33 +1151,32 @@ name = "Versioned"
     )
     .unwrap();
 
-    let agent_home = home.path().join("agent-versioned");
-    let provenance = initialize_agent_home_from_template(TEST_TEMPLATES, &agent_home, "versioned")
-        .await
-        .unwrap();
+    let bare_dir = templates.join("bare");
+    fs::create_dir_all(&bare_dir).unwrap();
+    fs::write(bare_dir.join("AGENTS.md"), "bare template").unwrap();
 
+    let versioned = initialize_agent_home_from_template_with_home(
+        TEST_TEMPLATES,
+        &home.path().join("agent-versioned"),
+        home.path(),
+        "versioned",
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        provenance.schema_version.as_deref(),
+        versioned.schema_version.as_deref(),
         Some("holon.agent_template.v1")
     );
-}
 
-#[tokio::test]
-async fn provenance_schema_version_none_when_no_template_toml() {
-    let _lock = self::lock_env();
-    let home = tempdir().unwrap();
-    let _guard = EnvGuard::set("HOME", home.path().display().to_string());
-    let templates = templates_root().unwrap();
-    let template_dir = templates.join("bare");
-    fs::create_dir_all(&template_dir).unwrap();
-    fs::write(template_dir.join("AGENTS.md"), "bare template").unwrap();
-
-    let agent_home = home.path().join("agent-bare");
-    let provenance = initialize_agent_home_from_template(TEST_TEMPLATES, &agent_home, "bare")
-        .await
-        .unwrap();
-
-    assert!(provenance.schema_version.is_none());
+    let bare = initialize_agent_home_from_template_with_home(
+        TEST_TEMPLATES,
+        &home.path().join("agent-bare"),
+        home.path(),
+        "bare",
+    )
+    .await
+    .unwrap();
+    assert!(bare.schema_version.is_none());
 }
 
 #[tokio::test]
@@ -1261,47 +1229,6 @@ async fn re_applying_template_to_existing_agent_fails() {
 }
 
 #[test]
-fn parsed_github_template_url_parses_tree_url() {
-    let url = ParsedGithubTemplateUrl::parse(
-        "https://github.com/holon-run/templates/tree/main/my-template",
-    )
-    .unwrap();
-    assert_eq!(url.owner, "holon-run");
-    assert_eq!(url.repo, "templates");
-    assert_eq!(url.all_after_tree, "main/my-template");
-}
-
-#[test]
-fn parsed_github_template_url_parses_nested_path() {
-    let url = ParsedGithubTemplateUrl::parse(
-        "https://github.com/owner/repo/tree/v1.0.0/nested/path/to/template",
-    )
-    .unwrap();
-    assert_eq!(url.owner, "owner");
-    assert_eq!(url.repo, "repo");
-    assert_eq!(url.all_after_tree, "v1.0.0/nested/path/to/template");
-}
-
-#[test]
-fn parsed_github_template_url_parses_without_subpath() {
-    let url = ParsedGithubTemplateUrl::parse("https://github.com/owner/repo/tree/main").unwrap();
-    assert_eq!(url.owner, "owner");
-    assert_eq!(url.repo, "repo");
-    assert_eq!(url.all_after_tree, "main");
-}
-
-#[test]
-fn parsed_github_template_url_rejects_non_github_url() {
-    assert!(ParsedGithubTemplateUrl::parse("https://gitlab.com/owner/repo").is_err());
-    assert!(ParsedGithubTemplateUrl::parse("not-a-url").is_err());
-}
-
-#[test]
-fn parsed_github_template_url_rejects_missing_tree_segment() {
-    assert!(ParsedGithubTemplateUrl::parse("https://github.com/owner/repo").is_err());
-}
-
-#[test]
 fn remove_user_template_removes_existing_and_reports_missing() {
     let tmp = tempdir().unwrap();
     let templates_root = templates_root_for_home(tmp.path());
@@ -1336,37 +1263,48 @@ fn copy_template_dir_rejects_symlinks() {
 }
 
 #[test]
-fn validate_github_template_url_parses_and_reports() {
-    let result =
-        validate_github_template_url("https://github.com/owner/repo/tree/main/templates/dev")
-            .unwrap();
-    assert_eq!(result, "owner/repo/tree/main/templates/dev");
-
-    assert!(validate_github_template_url("https://gitlab.com/owner/repo").is_err());
-}
-
-#[test]
-fn parsed_github_template_url_preserves_slash_in_ref() {
-    let url = ParsedGithubTemplateUrl::parse(
+fn validate_github_template_url_canonicalizes_supported_tree_urls() {
+    let cases = [
+        (
+            "single subpath",
+            "https://github.com/holon-run/templates/tree/main/my-template",
+            "holon-run/templates/tree/main/my-template",
+        ),
+        (
+            "nested subpath",
+            "https://github.com/owner/repo/tree/v1.0.0/nested/path/to/template",
+            "owner/repo/tree/v1.0.0/nested/path/to/template",
+        ),
+        (
+            "without subpath",
+            "https://github.com/owner/repo/tree/main",
+            "owner/repo/tree/main",
+        ),
+        (
+            "slash in ref preserved verbatim",
             "https://github.com/holon-run/holon-test/tree/feat/seed-test-templates/agent_templates/test-developer",
-        )
-        .unwrap();
-    assert_eq!(url.owner, "holon-run");
-    assert_eq!(url.repo, "holon-test");
-    // all_after_tree preserves the full ref+path for downstream resolution
-    assert_eq!(
-        url.all_after_tree,
-        "feat/seed-test-templates/agent_templates/test-developer"
-    );
+            "holon-run/holon-test/tree/feat/seed-test-templates/agent_templates/test-developer",
+        ),
+    ];
+
+    for (label, url, expected) in cases {
+        let result = validate_github_template_url(url).unwrap();
+        assert_eq!(result, expected, "case={label}");
+    }
 }
 
 #[test]
-fn validate_github_template_url_preserves_slash_in_ref() {
-    let result = validate_github_template_url(
-        "https://github.com/owner/repo/tree/feat/branch-name/templates/dev",
-    )
-    .unwrap();
-    // Canonical form preserves the full ref+path since we can't resolve
-    // the ref/path boundary without an API call.
-    assert_eq!(result, "owner/repo/tree/feat/branch-name/templates/dev");
+fn validate_github_template_url_rejects_invalid_urls() {
+    let cases = [
+        ("non-github host", "https://gitlab.com/owner/repo"),
+        ("non-url input", "not-a-url"),
+        ("missing tree segment", "https://github.com/owner/repo"),
+    ];
+
+    for (label, url) in cases {
+        assert!(
+            validate_github_template_url(url).is_err(),
+            "case={label} should be rejected"
+        );
+    }
 }

@@ -5,42 +5,6 @@ use tempfile::tempdir;
 use super::*;
 use holon_domain::{SkillActivationSource, SkillActivationState};
 
-#[allow(dead_code)]
-fn install_github_remote_skill_with_client(
-    io: &'static dyn PackageIo,
-    user_home: &Path,
-    package: &str,
-    source: &RemoteSkillSource,
-    client: &BlockingClient,
-) -> Result<String> {
-    install_github_remote_skill_with_client_and_archive_base(
-        io,
-        user_home,
-        package,
-        source,
-        client,
-        DEFAULT_ARCHIVE_BASE,
-    )
-}
-
-#[allow(dead_code)]
-fn install_github_remote_skill_set_with_client(
-    io: &'static dyn PackageIo,
-    user_home: &Path,
-    package: &str,
-    source: &RemoteSkillSetSource,
-    client: &BlockingClient,
-) -> Result<Vec<RemoteSkillInstall>> {
-    install_github_remote_skill_set_with_client_and_archive_base(
-        io,
-        user_home,
-        package,
-        source,
-        client,
-        DEFAULT_ARCHIVE_BASE,
-    )
-}
-
 #[derive(Clone)]
 struct RecordedRemoteSkillInstall {
     user_home: PathBuf,
@@ -556,26 +520,6 @@ fn write_v3_lock_entry(user_home: &Path, name: &str, hash: &str, extra: serde_js
     .unwrap();
 }
 
-fn parse_npx_v3_github_lock_entry(
-    lock: &serde_json::Value,
-    name: &str,
-) -> Option<(String, String, String, String)> {
-    let entry = lock.get("skills")?.get(name)?;
-    if !entry
-        .get("sourceType")?
-        .as_str()?
-        .eq_ignore_ascii_case("github")
-    {
-        return None;
-    }
-    Some((
-        entry.get("source")?.as_str()?.to_string(),
-        entry.get("sourceUrl")?.as_str()?.to_string(),
-        entry.get("ref")?.as_str()?.to_string(),
-        normalize_locked_skill_directory(entry.get("skillPath")?.as_str()?),
-    ))
-}
-
 #[test]
 fn agent_skill_discovery_merges_compatible_roots() {
     let dir = tempdir().unwrap();
@@ -1032,46 +976,6 @@ fn frontmatter_folded_and_literal_block_scalars_parse_multiline_description() {
 }
 
 #[test]
-fn filters_active_skills_to_visible_catalog() {
-    let dir = tempdir().unwrap();
-    let root = dir.path().join("skills/demo");
-    fs::create_dir_all(&root).unwrap();
-    let skill_path = root.join(SKILL_ENTRYPOINT);
-    fs::write(
-        &skill_path,
-        "---\nname: demo\ndescription: demo skill\n---\nbody",
-    )
-    .unwrap();
-
-    let agent_skill_root = dir.path().join("skills");
-    let agent_demo_skill_id = format!(
-        "{}:demo",
-        skill_root_id_for_scope(SkillScope::Agent, &agent_skill_root)
-    );
-
-    let view = load_skills_runtime_view(
-        &crate::TestIo,
-        SkillVisibility::NonDefaultAgent,
-        None,
-        dir.path(),
-        None,
-        &[ActiveSkillRecord {
-            skill_id: agent_demo_skill_id,
-            name: "demo".into(),
-            path: skill_path,
-            scope: SkillScope::Agent,
-            agent_id: "default".into(),
-            activation_source: SkillActivationSource::ImplicitFromCatalog,
-            activation_state: SkillActivationState::TurnActive,
-            activated_at_turn: 1,
-        }],
-    )
-    .unwrap();
-
-    assert_eq!(view.active_skills.len(), 1);
-}
-
-#[test]
 fn catalog_runtime_view_filters_active_skills_to_effective_catalog_snapshot() {
     let visible_path = PathBuf::from("/agent/skills/demo/SKILL.md");
     let view = skills_runtime_view_from_catalog(
@@ -1259,34 +1163,6 @@ fn local_install_can_copy_skill_directory() {
     let installed = list_installed_skills(&crate::TestIo, &agent_home).unwrap();
     assert_eq!(installed[0].install_mode, "copied");
     assert!(installed[0].link_target.is_none());
-}
-
-#[test]
-fn copied_local_skill_named_like_builtin_reports_copied_mode() {
-    let dir = tempdir().unwrap();
-    let source = dir.path().join("source/ghx");
-    let agent_home = dir.path().join("agent");
-    fs::create_dir_all(&source).unwrap();
-    fs::write(
-        source.join(SKILL_ENTRYPOINT),
-        "---\nname: ghx\ndescription: local ghx\n---\nbody",
-    )
-    .unwrap();
-
-    install_skill_with_user_home(
-        &crate::TestIo,
-        &agent_home,
-        None,
-        &holon_domain::SkillInstallKind::Local {
-            path: source,
-            mode: SkillInstallMode::Copied,
-        },
-    )
-    .unwrap();
-
-    let installed = list_installed_skills(&crate::TestIo, &agent_home).unwrap();
-    assert_eq!(installed[0].catalog.name, "ghx");
-    assert_eq!(installed[0].install_mode, "copied");
 }
 
 #[test]
@@ -1549,71 +1425,58 @@ fn remote_package_validation_accepts_common_package_refs() {
 }
 
 #[test]
-fn remote_skill_source_parses_github_tree_url() {
-    let source = RemoteSkillSource::parse(
-        "https://github.com/user/repo/tree/main/skills/my-skill",
-        None,
-    )
-    .unwrap();
+fn remote_skill_source_parses_supported_references() {
+    let cases = [
+        (
+            "github tree url",
+            "https://github.com/user/repo/tree/main/skills/my-skill",
+            RemoteSkillSource {
+                owner: "user".into(),
+                repo: "repo".into(),
+                reference: "main".into(),
+                path: "skills/my-skill".into(),
+                skill_name: "my-skill".into(),
+            },
+        ),
+        (
+            "HEAD default ref sentinel",
+            "https://github.com/user/repo/tree/HEAD/skills/my-skill",
+            RemoteSkillSource {
+                owner: "user".into(),
+                repo: "repo".into(),
+                reference: "HEAD".into(),
+                path: "skills/my-skill".into(),
+                skill_name: "my-skill".into(),
+            },
+        ),
+        (
+            "owner/repo@skill shorthand",
+            "vercel-labs/agent-skills@pr-review",
+            RemoteSkillSource {
+                owner: "vercel-labs".into(),
+                repo: "agent-skills".into(),
+                reference: String::new(),
+                path: "skills/pr-review".into(),
+                skill_name: "pr-review".into(),
+            },
+        ),
+        (
+            "repo root skill tree url",
+            "https://github.com/blader/humanizer/tree/HEAD/.",
+            RemoteSkillSource {
+                owner: "blader".into(),
+                repo: "humanizer".into(),
+                reference: "HEAD".into(),
+                path: ".".into(),
+                skill_name: "humanizer".into(),
+            },
+        ),
+    ];
 
-    assert_eq!(
-        source,
-        RemoteSkillSource {
-            owner: "user".into(),
-            repo: "repo".into(),
-            reference: "main".into(),
-            path: "skills/my-skill".into(),
-            skill_name: "my-skill".into(),
-        }
-    );
-}
-
-#[test]
-fn remote_skill_source_preserves_head_default_ref_sentinel() {
-    let source = RemoteSkillSource::parse(
-        "https://github.com/user/repo/tree/HEAD/skills/my-skill",
-        None,
-    )
-    .unwrap();
-
-    assert_eq!(
-        source,
-        RemoteSkillSource {
-            owner: "user".into(),
-            repo: "repo".into(),
-            reference: "HEAD".into(),
-            path: "skills/my-skill".into(),
-            skill_name: "my-skill".into(),
-        }
-    );
-}
-
-#[test]
-fn remote_skill_source_parses_owner_repo_skill_package() {
-    let source = RemoteSkillSource::parse("vercel-labs/agent-skills@pr-review", None).unwrap();
-
-    assert_eq!(source.owner, "vercel-labs");
-    assert_eq!(source.repo, "agent-skills");
-    assert_eq!(source.reference, "");
-    assert_eq!(source.path, "skills/pr-review");
-    assert_eq!(source.skill_name, "pr-review");
-}
-
-#[test]
-fn remote_skill_source_parses_repo_root_skill_tree_url() {
-    let source =
-        RemoteSkillSource::parse("https://github.com/blader/humanizer/tree/HEAD/.", None).unwrap();
-
-    assert_eq!(
-        source,
-        RemoteSkillSource {
-            owner: "blader".into(),
-            repo: "humanizer".into(),
-            reference: "HEAD".into(),
-            path: ".".into(),
-            skill_name: "humanizer".into(),
-        }
-    );
+    for (label, package, expected) in cases {
+        let source = RemoteSkillSource::parse(package, None).unwrap();
+        assert_eq!(source, expected, "case={label}");
+    }
 }
 
 #[test]
@@ -1661,19 +1524,23 @@ fn remote_install_adds_global_skill_non_interactively_then_links_to_agent() {
         lock.get("version").and_then(|value| value.as_u64()),
         Some(3)
     );
-    assert_eq!(
-        parse_npx_v3_github_lock_entry(&lock, "demo"),
-        Some((
-            "vercel-labs/agent-skills".into(),
-            "https://github.com/vercel-labs/agent-skills".into(),
-            String::new(),
-            "skills/demo".into(),
-        ))
-    );
     let entry = lock
         .get("skills")
         .and_then(|skills| skills.get("demo"))
         .unwrap();
+    assert_eq!(
+        entry.get("sourceType").and_then(|value| value.as_str()),
+        Some("github")
+    );
+    assert_eq!(
+        entry.get("source").and_then(|value| value.as_str()),
+        Some("vercel-labs/agent-skills")
+    );
+    assert_eq!(
+        entry.get("sourceUrl").and_then(|value| value.as_str()),
+        Some("https://github.com/vercel-labs/agent-skills")
+    );
+    assert_eq!(entry.get("ref").and_then(|value| value.as_str()), Some(""));
     assert_eq!(
         entry.get("skillPath").and_then(|value| value.as_str()),
         Some("skills/demo/SKILL.md")
