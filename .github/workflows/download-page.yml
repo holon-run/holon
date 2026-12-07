@@ -1,0 +1,33 @@
+name: Download Page
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/getholon-download/**'
+      - 'install.sh'
+      - 'scripts/release_mirror/sync.py'
+      - 'tests/download_page_test.mjs'
+      - '.github/workflows/download-page.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    name: Offline download fixture (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: shasum -a 256 -c SHA256SUMS
+        working-directory: deploy/getholon-download
+      - run: node --test tests/download_page_test.mjs

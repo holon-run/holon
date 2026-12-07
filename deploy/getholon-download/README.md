@@ -1,0 +1,64 @@
+# Holon 中文静态下载页
+
+本目录是可独立部署的静态包，不依赖构建、字体 CDN、第三方脚本或 IP
+重定向。它不是备案首页，不应覆盖 `deploy/getholon.cn/` 或改动官网入口。
+提交中的 `config.json` 默认 `mirror_base: null`，不请求镜像、不提供
+镜像链接或安装命令；GitHub Releases 只是用户主动选择的入口。
+
+## 配置与启停
+
+1. 记录静态包的 Git 提交 SHA，并在本目录用 `sha256sum -c SHA256SUMS`
+   或 `shasum -a 256 -c SHA256SUMS` 校验源文件；仅将 `index.html`、`style.css`、
+   `download.mjs` 与 `config.json` 放入独立静态站点或路径。设置正确的
+   MIME 类型（包括 `.mjs` 为 JavaScript）；页面通过 HTTPS 提供，
+   浏览器需支持 Web Crypto。使用 `Cache-Control: no-cache` 提供
+   `index.html`、`config.json` 及未带版本的静态资源，以便更新或停用。
+2. 真实镜像验收通过后，由负责部署的一方在**部署副本**内将
+   `mirror_base` 设成镜像 HTTPS 基址，可带路径前缀，例如
+   `https://mirror.example.invalid/holon`，不要附加 `/releases`。页面与镜像
+   可不同源：给镜像的 `latest.json` 与 `manifest.json` 响应配置对页面源的
+   `Access-Control-Allow-Origin`（页面不发送凭据）。如配置 CSP，限定
+   `connect-src` 为页面源和批准的镜像源。HTTP 仅允许回环地址用于本地夹具。
+3. 停用时将部署副本的 `mirror_base` 改回 `null`，让页面与配置缓存重新
+   验证，在新浏览器会话确认镜像请求、下载链接和安装命令消失。停用页面
+   不会撤销已复制的命令；不要以覆盖固定版文件的方式停用。
+
+## 版本和摘要
+
+镜像契约见 [Release Mirror](../../docs/release.md#stable-release-mirror-contract)。
+页面只认 `releases/latest.json` 中的稳定版 tag 和 `manifest_sha256`，
+核对固定版 `manifest.json` 的**原始字节** SHA-256、schema、tag 与必需资产
+后才显示当前版本。DMG、APK 与各自的 SHA-256 文件指向同一固定版本，
+保持原始文件不变。校验失败时不显示镜像命令或链接，也不自动切源。
+
+命令先将原始 `install.sh` 保存至临时文件，核对清单中的脚本 SHA-256，
+再传入 `HOLON_DOWNLOAD_BASE=<镜像基址>/releases/download`、
+`--version <tag>` 和 `--no-app`。安装时不再读取 `latest.json`；在指针切换
+前复制的命令仍固定在原版本。出于摘要可信性的考虑，页面不接受任意旧 tag。
+
+**启用前必须用实际 CDN 和中国大陆网络验收。** 确认页面和镜像使用 HTTPS；
+镜像元数据、脚本、校验文件及各安装包直接响应，不跳转到境外或其他下载源；
+验证固定版对象不可覆盖、指针可重验证、404 不缓存；将实际 CDN 下发的
+各资产 SHA-256 与原始发布资产及锁定清单逐项比较。记录页面提交 SHA、
+镜像 tag 和 `manifest_sha256` 作为验收证据。
+
+摘要链以受信镜像指针为起点，不是独立的发布签名。原始 `install.sh` 仍使用
+同版本 `checksums.txt` 验证 CLI 包，并沿用其重定向行为；它不会按清单
+逐请求固定包或校验文件的摘要。若镜像同时被替换包和校验文件，原安装器
+无法识别。该风险依赖固定对象不可覆盖、同步读回核验和单一指针写入身份
+来缓解。夹具的出站限制不是生产 CDN 的安全证明。
+
+## 离线验证
+
+从仓库根目录运行（Node.js 24、系统 `sh`、`curl`、`tar`、`sha256sum` 或
+`shasum`；不安装 npm 依赖）：
+
+```sh
+node --test tests/download_page_test.mjs
+```
+
+夹具用临时 HOME 和可执行的模拟发行包运行未修改的安装脚本。页面逻辑通过
+分离的回环源获取静态文件和元数据；安装请求经过只响应固定夹具路由、
+从不转发的回环代理。测试记录重定向及拒绝的目的地址。默认 GitHub 路由也
+只重映射到回环夹具，不访问 GitHub。真实发行资产、签名和生产部署不在
+此夹具覆盖范围内。
