@@ -657,6 +657,9 @@ fn v130_rebinds_drifted_committed_writer_for_bootstrap() -> Result<()> {
 /// the old schema had no place to publish Outcome evidence.
 #[test]
 fn v130_binds_offline_recovery_outcome_without_legacy_evidence() -> Result<()> {
+    if progress::run_tracing_test_in_child()? {
+        return Ok(());
+    }
     let mut db = v129()?;
     let tx = db.transaction()?;
     fresh_scope(&tx, "agent", 1)?;

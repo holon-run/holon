@@ -19,12 +19,12 @@ pub(super) enum Phase {
     RecoveryOutcome,
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "b"))]
 #[path = "input_evidence_ownership_progress_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-pub(super) use tests::capture_phase_finishes;
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+pub(super) use tests::{capture_phase_finishes, run_tracing_test_in_child};
 
 impl Phase {
     fn name(self) -> &'static str {
