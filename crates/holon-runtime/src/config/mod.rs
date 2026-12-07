@@ -117,6 +117,28 @@ impl ModelCatalogSource for AppConfig {
     }
 }
 
+impl<'a> From<&'a AppConfig> for holon_model_routing::RoutingConfig<'a> {
+    fn from(config: &'a AppConfig) -> Self {
+        Self {
+            catalog: config.model_catalog_config(),
+            home_dir: &config.home_dir,
+            context: holon_domain::ContextConfig {
+                recent_messages: config.context_window_messages,
+                recent_briefs: config.context_window_briefs,
+                compaction_trigger_messages: config.compaction_trigger_messages,
+                compaction_keep_recent_messages: config.compaction_keep_recent_messages,
+                prompt_budget_estimated_tokens: config.prompt_budget_estimated_tokens,
+                compaction_trigger_estimated_tokens: config.compaction_trigger_estimated_tokens,
+                compaction_keep_recent_estimated_tokens: config
+                    .compaction_keep_recent_estimated_tokens,
+                recent_episode_candidates: config.recent_episode_candidates,
+                max_relevant_episodes: config.max_relevant_episodes,
+                ..holon_domain::ContextConfig::default()
+            },
+        }
+    }
+}
+
 impl AppConfig {
     pub fn load() -> Result<Self> {
         Self::load_with_home(None)

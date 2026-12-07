@@ -1,4 +1,3 @@
-use super::adapters;
 use crate::config::{
     load_credential_store_at, save_credential_store_at, CredentialKind, CredentialProfileFile,
     CredentialSource, CredentialStoreFile, ProviderAuthConfig, ProviderEndpointId, ProviderId,
@@ -8,6 +7,7 @@ use crate::provider::retry::{classify_provider_error, ProviderFailureKind, Retry
 use crate::provider::{OpenAiCodexProvider, ProviderGenerateImageRequest};
 use base64::Engine;
 use chrono::Utc;
+use holon_provider::provider::transports as adapters;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -189,16 +189,21 @@ async fn oauth_refresh_rejection_is_classified_and_safely_explained() {
         .unwrap();
         let mut config = test_openai_codex_config(Some(material.clone()));
         config.credential_store_path = Some(store_path.clone());
-        let provider = OpenAiCodexProvider::from_runtime_config(
-            &config,
-            "gpt-codex-test",
-            1024,
-            home.path(),
-            true,
-        )
-        .unwrap();
+        let provider =
+            adapters::OpenAiCodexProvider::from_runtime_config_with_compaction_policy_and_context_window(
+                &config,
+                "gpt-codex-test",
+                1024,
+                None,
+                home.path(),
+                adapters::OpenAiCompactionPolicy { trigger_input_tokens: 0 },
+                None,
+                true,
+                crate::PRODUCT_VERSION,
+            )
+            .unwrap();
 
-        let error = provider.0.resolve_fresh_credential().await.unwrap_err();
+        let error = provider.resolve_fresh_credential().await.unwrap_err();
         // Credential resolution (also used after an API auth rejection) must
         // preserve the typed refresh failure instead of wrapping it as auth.
         let error = adapters::openai::openai_codex_credential_resolution_error(

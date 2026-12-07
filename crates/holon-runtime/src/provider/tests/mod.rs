@@ -23,6 +23,6 @@ mod openai_responses;
 mod request_headers;
 #[cfg(holon_lib_test_shard = "c")]
 mod routing_auth_doctor;
-mod support;
+pub(super) mod support;
 #[cfg(holon_lib_test_shard = "c")]
 mod tool_schema;

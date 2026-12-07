@@ -41,6 +41,11 @@ the snapshots, discovered metadata, and explicit overrides supplied by the
 application. The application layers configured endpoint and transport
 capabilities onto that policy and assembles the provider route.
 
+`holon-config` provides the resolved model catalog and route settings.
+`holon-model-routing` uses that view to assemble providers and project model
+availability for the application. Runtime owns dispatch admission and
+turn-scoped provider selection.
+
 The supplemental catalog and endpoint associations are checked into the
 catalog package so Cargo builds from an archive use the same inputs as a
 source checkout. The application CLI owns fetches and writes. The repository

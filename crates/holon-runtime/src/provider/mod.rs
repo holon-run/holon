@@ -5,9 +5,7 @@ mod runtime_material;
 pub(crate) use runtime_material::{encode_image, material_matches_runtime};
 mod diagnostics;
 pub mod image_generation;
-pub mod media;
-pub mod model_query;
-mod registry;
+pub use holon_model_routing::{media, model_query};
 mod transports;
 
 pub(crate) use catalog::{
@@ -25,7 +23,8 @@ pub(crate) use diagnostics::{
     resolved_model_providers_from_availability_for_runtime,
 };
 pub(crate) use exposure::{provider_exposure, ProviderExposure};
-pub(crate) use registry::{build_provider_for_route, provider_definition, ProviderCatalogPolicy};
+pub(crate) use holon_domain::model_values::{provider_definition, ProviderCatalogPolicy};
+pub(crate) use holon_model_routing::build_provider_for_route;
 pub use transports::{
     AnthropicProvider, GeminiProvider, OpenAiChatCompletionsProvider, OpenAiCodexProvider,
     OpenAiProvider,

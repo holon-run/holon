@@ -1,10 +1,9 @@
-pub(crate) use holon_domain::model_values::{provider_definition, ProviderCatalogPolicy};
+use holon_domain::model_values::{provider_definition, ProviderCatalogPolicy};
 
-#[cfg(holon_lib_test_shard = "c")]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ProviderTransportKind;
+    use holon_config::ProviderTransportKind;
 
     #[test]
     fn minimax_subscription_credentials_are_region_and_plan_scoped() {

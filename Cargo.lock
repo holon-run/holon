@@ -2084,6 +2084,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "holon-model-routing"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "holon-config",
+ "holon-domain",
+ "holon-model-catalog",
+ "holon-provider",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "holon-observability"
 version = "0.1.0"
 dependencies = [
@@ -2156,6 +2170,7 @@ dependencies = [
  "holon-inbox",
  "holon-memory-index",
  "holon-model-catalog",
+ "holon-model-routing",
  "holon-observability",
  "holon-provider",
  "holon-storage",
