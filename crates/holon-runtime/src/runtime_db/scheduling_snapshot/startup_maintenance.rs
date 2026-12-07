@@ -28,7 +28,6 @@ pub(crate) struct StartupSchedulingAck {
 }
 enum Cleanup<'tx, 'conn> {
     Bound(ExistingSchedulingMaintenanceProof<'tx, 'conn>),
-    Unbound(seed_maintenance::UnboundSchedulingCleanup<'tx, 'conn>),
     Retired,
 }
 pub(in crate::runtime_db) struct StartupSchedulingCleanup<'tx, 'conn> {
@@ -87,10 +86,6 @@ impl StartupSchedulingMaterial {
                         loader::scope_identity(tx, scope, &mut material, false)?
                             .context(SchedulingSnapshotError::RetiredScope)?,
                     ))
-                }
-                StartupInputRecoveryScope::Unbound(seed) => {
-                    seed_maintenance::validate_unbound_scope_tx(tx, seed, &mut material)?;
-                    None
                 }
                 StartupInputRecoveryScope::Retired {
                     identity_incarnation,
@@ -254,18 +249,8 @@ impl StartupSchedulingMaterial {
                     ledger,
                 )?),
                 StartupInputRecoveryScope::Retired { .. } => Cleanup::Retired,
-                StartupInputRecoveryScope::Unbound(seed) => {
-                    Cleanup::Unbound(seed_maintenance::prepare_unbound_scheduling_cleanup_tx(
-                        tx,
-                        seed,
-                        &keys,
-                        &slot.accounting,
-                        &slot.remaining,
-                        ledger,
-                        admission,
-                    )?)
-                }
             };
+            let _ = admission;
             proofs.insert(state.id.clone(), proof);
         }
         Ok(StartupSchedulingCleanup { proofs, material })
@@ -319,20 +304,10 @@ impl StartupSchedulingCleanup<'_, '_> {
                     }
                     guards.extend(ack.take_budget_views());
                 }
-                Cleanup::Unbound(proof) => {
-                    guards.extend(seed_maintenance::register_unbound_scheduling_cleanup_tx(
-                        tx,
-                        proof,
-                        &keys,
-                        &slot.accounting,
-                        &slot.remaining,
-                        ledger,
-                        admission,
-                    )?)
-                }
                 Cleanup::Retired => {}
             }
         }
+        let _ = ledger;
         let identities = self
             .material
             .scopes

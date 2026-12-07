@@ -64,24 +64,15 @@ impl RegistryConfigSnapshot {
 
 impl RuntimeRegistry {
     pub(crate) fn new(config: AppConfig, runtime_db: RuntimeDb) -> Result<Self> {
-        AppStorage::validate_sqlite_layout(&config.home_dir.join("host"), None, &runtime_db)?;
         let host_storage =
             AppStorage::new_global(config.home_dir.join("host"), runtime_db.clone())?;
         let identities = host_storage.latest_agent_identities()?;
         let sqlite_scopes = runtime_db.agent_states().startup_mutation_agent_ids()?;
-        // Check every fixed registered scope before initializing global domains.
-        // Lazy activation still rejects an unregistered file-only scope.
         for agent_id in std::iter::once(config.default_agent_id.as_str())
             .chain(sqlite_scopes.iter().map(String::as_str))
         {
             validate_agent_id_format(agent_id)?;
-            AppStorage::validate_sqlite_layout(
-                &config.agent_root_dir().join(agent_id),
-                Some(agent_id),
-                &runtime_db,
-            )?;
         }
-        runtime_db.initialize_sqlite_storage_domains()?;
         runtime_db.prepare_workspace_context()?;
         let agent_identities = identities
             .into_iter()
@@ -563,25 +554,54 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_only_startup_rejects_default_file_before_initializing_domains() {
+    fn sqlite_only_startup_ignores_unreadable_legacy_files_and_fifos() {
         let (_home, config, db) = test_sqlite_startup();
-        let path = config
+        let default_legacy = config
             .agent_root_dir()
             .join(&config.default_agent_id)
             .join(".holon/state/agent.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"\xffunreadable legacy state").unwrap();
-        let error = RuntimeRegistry::new(config, db.clone()).err().unwrap();
-        assert!(
-            error.to_string().contains("no longer supported"),
-            "{error:#}"
+        std::fs::create_dir_all(default_legacy.parent().unwrap()).unwrap();
+        std::fs::write(&default_legacy, b"\xffunreadable legacy state").unwrap();
+
+        #[cfg(unix)]
+        let fifo_path = {
+            let fifo = config
+                .agent_root_dir()
+                .join(&config.default_agent_id)
+                .join(".holon/ledger/events.jsonl");
+            std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+            let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            fifo
+        };
+
+        RuntimeRegistry::new(config, db.clone()).unwrap();
+        let storage_domains_exists: bool = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_domains')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!storage_domains_exists);
+        assert_eq!(
+            std::fs::read(&default_legacy).unwrap(),
+            b"\xffunreadable legacy state"
         );
-        assert!(db.storage_domains().unwrap().is_empty());
-        assert_eq!(std::fs::read(path).unwrap(), b"\xffunreadable legacy state");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            assert!(std::fs::symlink_metadata(&fifo_path)
+                .unwrap()
+                .file_type()
+                .is_fifo());
+        }
     }
 
     #[test]
-    fn sqlite_only_startup_checks_nondefault_state_scope_before_global_cutover() {
+    fn sqlite_only_startup_ignores_nondefault_legacy_files_and_preserves_sqlite_state() {
         let (_home, config, db) = test_sqlite_startup();
         let state = crate::types::AgentState::new("old-nondefault");
         db.agent_states().upsert_for_fixture(&state).unwrap();
@@ -591,12 +611,7 @@ mod tests {
             .join(".holon/ledger/messages.jsonl");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "unimported legacy messages").unwrap();
-        let error = RuntimeRegistry::new(config, db.clone()).err().unwrap();
-        assert!(
-            error.to_string().contains("no longer supported"),
-            "{error:#}"
-        );
-        assert!(db.storage_domains().unwrap().is_empty());
+        RuntimeRegistry::new(config, db.clone()).unwrap();
         assert_eq!(db.agent_states().latest(&state.id).unwrap(), Some(state));
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -610,7 +625,6 @@ mod tests {
         let state = crate::types::AgentState::new(&config.default_agent_id);
         db.agent_states().upsert_for_fixture(&state).unwrap();
         drop(RuntimeRegistry::new(config.clone(), db.clone()).unwrap());
-        let before = db.storage_domains().unwrap();
         let path = config
             .agent_root_dir()
             .join(&state.id)
@@ -621,7 +635,6 @@ mod tests {
             RuntimeDb::open_and_migrate(config.runtime_db_path(), config.runtime_db_lock_path())
                 .unwrap();
         RuntimeRegistry::new(config, reopened.clone()).unwrap();
-        assert_eq!(reopened.storage_domains().unwrap(), before);
         assert_eq!(
             reopened.agent_states().latest(&state.id).unwrap(),
             Some(state)

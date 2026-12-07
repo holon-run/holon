@@ -75,19 +75,6 @@ impl fmt::Display for EpisodeSnapshotError {
 }
 impl std::error::Error for EpisodeSnapshotError {}
 
-pub fn pending_legacy_episode_import_agent_ids(connection: &Connection) -> Result<Vec<String>> {
-    let mut statement = connection.prepare(
-        "SELECT s.agent_id FROM episode_continuity_seeds s
-     WHERE s.import_required = 1
-       AND NOT EXISTS (SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id = s.seed_id)
-       AND NOT EXISTS (SELECT 1 FROM agent_episode_continuity b WHERE b.agent_id = s.agent_id AND b.mode = 'fresh_empty')
-     ORDER BY s.agent_id",
-    )?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
 pub fn recent_episode_window(
     connection: &Connection,
     scope: &EpisodeMemoryLoadScope,
@@ -564,14 +551,6 @@ pub fn validate_immutable_episode_upsert_tx(
         return Ok(true);
     }
     Ok(false)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn episode_import_complete(connection: &Connection) -> Result<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM storage_domains WHERE domain = 'context_episode_anchors' AND import_status = 'complete' AND canonical_source = 'db')",
-        [], |row| row.get(0),
-    )?)
 }
 
 pub fn has_any_binding(connection: &Connection, agent_id: &str) -> Result<bool> {

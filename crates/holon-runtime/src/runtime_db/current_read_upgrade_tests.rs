@@ -79,13 +79,6 @@ fn legacy(count: usize) -> Result<(Connection, Vec<MessageEnvelope>)> {
          VALUES('event_log_epoch',?1,?2,?2)",
         params![crate::ids::event_log_epoch_id(), "2026-10-01T00:00:00Z"],
     )?;
-    for domain in ["context_episode_anchors", "turn_records", "evidence"] {
-        tx.execute(
-            "INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at)
-             VALUES(?1,1,'complete','db','2026-10-01T00:00:00Z')",
-            [domain],
-        )?;
-    }
     let mut messages = Vec::new();
     for index in 0..count {
         let mut message = MessageEnvelope::new(

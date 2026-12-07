@@ -537,9 +537,7 @@ impl AgentStateRepository<'_> {
         BTreeMap<String, AgentState>,
         Option<super::scheduling_snapshot::StartupSchedulingAck>,
     )> {
-        use super::{
-            input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx, work_snapshot,
-        };
+        use super::work_snapshot;
         use crate::runtime::resident_input_evidence::InputEvidenceScope;
         use crate::runtime_db::transitions::{StartupInputRecoveryScope, TransitionFaultPoint};
 
@@ -638,9 +636,6 @@ impl AgentStateRepository<'_> {
                             if !ids.is_empty() {
                                 prepared_bound.insert(agent.to_owned(),work_snapshot::prepare_existing_work_wait_cleanup_tx(tx,scope,&ids,request,false)?);
                             }
-                        }
-                        StartupInputRecoveryScope::Unbound(scope)=>{
-                            anyhow::ensure!(legacy_seed_recovery_scope_tx(tx,agent)?==*scope,"startup Wait seed proof changed");
                         }
                         StartupInputRecoveryScope::Retired{identity_incarnation,status,..}=>{
                             anyhow::ensure!(*identity_incarnation>0 && *status!=crate::types::AgentRegistryStatus::Active,"invalid retired startup Wait scope");

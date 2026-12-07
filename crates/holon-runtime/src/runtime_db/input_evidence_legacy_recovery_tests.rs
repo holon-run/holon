@@ -26,61 +26,19 @@ fn legacy() -> Result<(tempfile::TempDir, RuntimeDb)> {
         let mut turn = TurnRecord::new("legacy-a", "turn-a", 1);
         turn.created_at = time();
         upsert_turn_record_tx(&tx, &turn)?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
         tx.commit()?;
     }
     drop(conn);
     let db = RuntimeDb::open_and_migrate(&path, dir.path().join("runtime.lock"))?;
     Ok((dir, db))
 }
-#[test]
-fn startup_seed_scope_uses_only_episode_namespace_facts() -> Result<()> {
-    let (_dir, db) = legacy()?;
-    db.transaction(|tx| {
-        tx.execute_batch("DROP TABLE IF EXISTS input_evidence_captures")?;
-        let scope = legacy_seed_recovery_scope_tx(tx, "legacy-a")?;
-        assert_eq!(scope.agent_id, "legacy-a");
-        assert_eq!(scope.source_kind, "upgrade_unbound");
-        assert!(!scope.seed_id.is_empty());
-        assert_eq!(scope, legacy_seed_recovery_scope_tx(tx, "legacy-a")?);
-        assert!(legacy_seed_recovery_scope_tx(tx, "agent-without-seed")
-            .unwrap_err()
-            .is::<NeedsLegacyRecoveryPreparation>());
-        Ok(())
-    })
-}
-
-#[test]
-fn startup_seed_scope_rejects_later_binding_and_changed_boundary() -> Result<()> {
-    let (_dir, db) = legacy()?;
-    db.transaction(|tx| {
-        let scope = legacy_seed_recovery_scope_tx(tx, "legacy-a")?;
-        tx.execute("UPDATE runtime_metadata SET value='other-boundary' WHERE key='episode_continuity/v1/upgrade_boundary'", [])?;
-        assert!(legacy_seed_recovery_scope_tx(tx, "legacy-a").is_err());
-        tx.execute("UPDATE runtime_metadata SET value=?1 WHERE key='episode_continuity/v1/upgrade_boundary'", [&scope.boundary_id])?;
-        let identity = AgentIdentityRecord::new(
-            "legacy-a",
-            AgentKind::Named,
-            AgentVisibility::Public,
-            AgentOwnership::SelfOwned,
-            AgentProfilePreset::PublicNamed,
-            None,
-            None,
-        );
-        assert!(crate::runtime_db::episode_snapshot::bind_unbound_episode_continuity_tx(tx, &identity, time())?);
-        upsert_agent_identity_tx(tx, &identity)?;
-        assert!(legacy_seed_recovery_scope_tx(tx, "legacy-a").is_err());
-        assert_eq!(canonical_input::revision_on(tx, &InputEvidenceScope {
-            agent_id: "legacy-a".into(),
-            identity_incarnation: identity.incarnation,
-        }, &Key::new(Family::Turn, "turn-a"))?, None);
-        Ok(())
-    })
-}
 
 #[test]
 fn startup_recovers_owned_turn_without_qualifying_unbound_turns() -> Result<()> {
     let (dir, db) = legacy()?;
+    assert!(db
+        .startup_input_recovery_scopes(&["legacy-a".into()])
+        .is_err());
     let current = InputEvidenceScope {
         agent_id: "current-agent".into(),
         identity_incarnation: 1,
@@ -104,16 +62,9 @@ fn startup_recovers_owned_turn_without_qualifying_unbound_turns() -> Result<()> 
         // This turn arrived after seed capture. It must not block recovery of
         // the other agent or acquire a generation.
         upsert_turn_record_tx(tx, &TurnRecord::new("legacy-a", "late-turn", 2))?;
-        tx.execute_batch(
-            "DROP VIEW IF EXISTS input_evidence_seed_membership;
-             DROP TABLE IF EXISTS input_evidence_current;
-             DROP TABLE IF EXISTS input_evidence_captures;
-             DROP TABLE IF EXISTS input_evidence_seed_recovery_current;",
-        )?;
         Ok(())
     })?;
-    let scopes =
-        db.startup_input_recovery_scopes(&["legacy-a".into(), current.agent_id.clone()])?;
+    let scopes = db.startup_input_recovery_scopes(&[current.agent_id.clone()])?;
     let lease_path = dir.path().join("startup-maintenance.lock");
     let lease = RuntimeDbLock::try_lock(&lease_path)?;
     let handoff = tokio::sync::Mutex::new(());
@@ -132,7 +83,7 @@ fn startup_recovers_owned_turn_without_qualifying_unbound_turns() -> Result<()> 
     db.transaction(|tx| {
         for id in ["turn-a", "late-turn"] {
             let turn = committed_turn_record_tx(tx, "legacy-a", id)?.record;
-            assert!(turn.terminal.is_some());
+            assert!(turn.terminal.is_none());
             let generation: Option<u64> = tx.query_row(
                 "SELECT identity_incarnation FROM turn_records WHERE turn_id=?1",
                 [id],

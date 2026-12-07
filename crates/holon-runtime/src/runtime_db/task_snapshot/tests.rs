@@ -116,7 +116,7 @@ fn open_legacy_fixture(
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new("task-agent"))?;
         if sealed {
-            tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[repositories::timestamp(at())])?;
+            let _ = at;
         }
         prepare(&tx)?;
         tx.commit()?;

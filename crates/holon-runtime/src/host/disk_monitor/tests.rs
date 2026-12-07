@@ -170,7 +170,6 @@ fn daemon_disk_monitor_notice_is_evidence_only_and_never_uses_another_agent() ->
         root.path().join("runtime.sqlite"),
         root.path().join("runtime.lock"),
     )?;
-    db.initialize_sqlite_storage_domains()?;
     let identity = AgentIdentityRecord::new(
         "default",
         AgentKind::Named,

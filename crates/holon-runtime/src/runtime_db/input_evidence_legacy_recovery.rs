@@ -53,53 +53,6 @@ impl<'a> ExclusiveStartupInputRecovery<'a> {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-pub(crate) struct LegacySeedRecoveryScope {
-    pub agent_id: String,
-    pub seed_id: String,
-    pub boundary_id: String,
-    pub source_kind: String,
-}
-#[derive(Debug, thiserror::Error)]
-#[error("startup recovery has no explicit fixed seed for {0}")]
-pub(crate) struct NeedsLegacyRecoveryPreparation(pub String);
-
-/// Durable namespace facts only. Task and Scheduling check their own fixed
-/// evidence under the exclusive capability; this is not InputEvidence authority.
-pub(crate) fn legacy_seed_recovery_scope_tx(
-    tx: &Transaction<'_>,
-    agent: &str,
-) -> Result<LegacySeedRecoveryScope> {
-    let row:Option<(String,String,String,Option<i64>)>=tx.query_row(
-        "SELECT seed_id,boundary_id,source_kind,identity_incarnation FROM episode_continuity_seeds WHERE agent_id=?1 AND policy_version=1",
-        [agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let (seed, boundary, source, inc) =
-        row.ok_or_else(|| NeedsLegacyRecoveryPreparation(agent.into()))?;
-    ensure!(
-        inc.is_none() && matches!(source.as_str(), "upgrade_unbound" | "legacy_state_import"),
-        "legacy startup seed is not an explicit unbound source"
-    );
-    let current:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id=?1) OR EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id=?1)",[agent],|r|r.get(0))?;
-    ensure!(
-        !current,
-        "legacy startup seed already has an identity or binding"
-    );
-    let actual_boundary: String = tx.query_row(
-        "SELECT value FROM runtime_metadata WHERE key='episode_continuity/v1/upgrade_boundary'",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure!(
-        boundary == actual_boundary,
-        "legacy startup fixed boundary mismatch"
-    );
-    Ok(LegacySeedRecoveryScope {
-        agent_id: agent.into(),
-        seed_id: seed,
-        boundary_id: boundary,
-        source_kind: source,
-    })
-}
 /// Verify persisted pre-cutover proof while translating historical schemas.
 /// Neither a live reader nor a startup writer may consult this overlay.
 pub(in crate::runtime_db) fn validate_seed_overlay_on(

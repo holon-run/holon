@@ -196,7 +196,7 @@ fn supervised() -> Result<(tempfile::TempDir, RuntimeDb)> {
     let mut state = AgentState::new(&child.agent_id);
     state.status = AgentStatus::Stopped;
     upsert_agent_state_tx(&tx, &state)?;
-    tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[repositories::timestamp(at())])?;
+    let _ = at;
     tx.commit()?;
     drop(c);
     let db = RuntimeDb::open_and_migrate(&path, home.path().join("runtime.lock"))?;
@@ -367,10 +367,6 @@ fn fixed_unsealed_existing_deletion_cleanup_preserves_fixed_rights_without_ready
         )?,
         1
     );
-    assert_eq!(
-        db.pending_legacy_episode_import_agent_ids()?,
-        [scope().agent_id]
-    );
     let budget = ledger()?;
     assert!(matches!(
         db.transaction(|tx| prepare_scheduling_domain_snapshot_tx(
@@ -398,10 +394,6 @@ fn fixed_unsealed_existing_deletion_cleanup_preserves_fixed_rights_without_ready
         error.downcast_ref::<SchedulingSnapshotError>(),
         Some(SchedulingSnapshotError::LegacyImportPending)
     ));
-    assert_eq!(
-        db.pending_legacy_episode_import_agent_ids()?,
-        [scope().agent_id]
-    );
     assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

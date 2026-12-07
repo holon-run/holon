@@ -12,6 +12,7 @@ mod input_evidence_ownership_upgrade;
 pub(crate) use migrations::*;
 pub use migrations::{
     Migration, RETIRED_SHADOW_QUALIFICATION_TABLES, RETIRED_SHADOW_QUALIFICATION_VIEWS,
+    STORAGE_DOMAINS_RETIREMENT_VERSION,
 };
 
 #[cfg(test)]
@@ -20,7 +21,38 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
 }
 
 #[cfg(test)]
+fn recreate_retired_pre_v133_tables_for_test(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        r#"
+CREATE TABLE IF NOT EXISTS storage_domains (
+  domain TEXT PRIMARY KEY,
+  schema_version INTEGER NOT NULL,
+  import_status TEXT NOT NULL,
+  canonical_source TEXT NOT NULL,
+  source_checkpoint_json TEXT,
+  imported_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_storage_domains_import_status
+  ON storage_domains(import_status);
+"#,
+    )?;
+    for ddl in [
+        holon_storage::schema::INPUT_EVIDENCE_SCHEMA,
+        holon_storage::schema::INPUT_NATIVE_BIRTH_SCHEMA,
+        holon_storage::schema::CURRENT_READ_WRITES_SCHEMA,
+        holon_storage::schema::WORK_DOMAIN_SCHEMA,
+        holon_storage::schema::TASK_DOMAIN_SCHEMA,
+        holon_storage::schema::SCHEDULING_SCHEMA,
+    ] {
+        connection.execute_batch(ddl)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn rewind_canonical_task_schema_for_test(connection: &Connection) -> Result<()> {
+    recreate_retired_pre_v133_tables_for_test(connection)?;
     let installed: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_prune_tombstones')",
         [],

@@ -41,10 +41,15 @@ The contract rests on three rules:
 
 Holon supports fresh SQLite installations and in-place schema upgrades of
 existing SQLite databases. Automatic runtime import of retired legacy agent JSON
-and JSONL ledger files is removed: startup rejects a legacy-file-only or
-unfinished-import scope explicitly from directory and cutover metadata without
-replaying legacy bodies. Completed SQLite installations ignore retained legacy
-files.
+and JSONL ledger files, as well as the `storage_domains` cutover ledger and
+filesystem layout probing, are retired: a data directory without a SQLite
+database initializes a fresh empty SQLite database directly and ignores any
+residual legacy JSON/JSONL files without reading, importing, modifying, or
+deleting them. Upgrading a pre-retirement SQLite database validates cutover
+completion purely inside SQLite (rejecting any incomplete or non-`db`
+`storage_domains` row or unsealed legacy Episode continuity import seed) before
+dropping `storage_domains`; an unreadable, corrupt, or failed-cutover SQLite
+database fails closed and is never overwritten as a fresh installation.
 
 An SQLite upgrade can retain rows for which no canonical Agent identity
 exists. These rows do not authorize a new identity for the same ID. The

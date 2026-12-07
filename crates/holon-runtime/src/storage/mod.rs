@@ -40,7 +40,6 @@ mod index_outbox;
 mod memory;
 pub(crate) mod read_models;
 mod recovery;
-mod sqlite_only;
 mod store;
 mod work_queue;
 
@@ -1916,7 +1915,6 @@ mod tests {
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         storage
             .enable_audit_event_index(runtime_db.clone(), Some("agent-test".to_string()))
             .unwrap();
@@ -1960,7 +1958,6 @@ mod tests {
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         storage
             .enable_audit_event_index(runtime_db.clone(), Some("agent-test".to_string()))
             .unwrap();
@@ -1989,12 +1986,11 @@ mod tests {
         storage
             .write_agent_for_fixture(&AgentState::new("agent-test"))
             .unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
+        let _runtime_db = RuntimeDb::open_and_migrate(
             storage.runtime_dir().join("state/runtime.sqlite"),
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
 
         storage
             .append_event(&AuditEvent::legacy(
@@ -2017,12 +2013,11 @@ mod tests {
     fn scheduler_control_plane_storage_uses_runtime_db_after_cutover() {
         let dir = tempdir().unwrap();
         let storage = AppStorage::new_for_test(dir.path()).unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
+        let _runtime_db = RuntimeDb::open_and_migrate(
             storage.runtime_dir().join("state/runtime.sqlite"),
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         let now = truncate_to_millis(Utc::now());
         let wait_condition = WaitConditionRecord {
             id: "wait-1".into(),
@@ -2164,12 +2159,11 @@ mod tests {
         storage
             .write_agent_for_fixture(&AgentState::new("default"))
             .unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
+        let _runtime_db = RuntimeDb::open_and_migrate(
             storage.runtime_dir().join("state/runtime.sqlite"),
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         let now = truncate_to_millis(Utc::now());
         let task = TaskRecord {
             id: "task-db-only".into(),
@@ -4911,12 +4905,11 @@ mod tests {
         storage
             .write_agent_for_fixture(&AgentState::new("default"))
             .unwrap();
-        let runtime_db = RuntimeDb::open_and_migrate(
+        let _runtime_db = RuntimeDb::open_and_migrate(
             storage.runtime_dir().join("state/runtime.sqlite"),
             storage.runtime_dir().join("state/runtime.lock"),
         )
         .unwrap();
-        runtime_db.initialize_sqlite_storage_domains().unwrap();
         let mut current = WorkItemRecord::new("default", "current agent item", WorkItemState::Open);
         current.updated_at = Utc::now();
         let mut other_agent =

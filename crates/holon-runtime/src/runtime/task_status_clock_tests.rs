@@ -76,30 +76,8 @@ fn clock_input_projection(path: &std::path::Path, id: &str) -> String {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let source:(Option<String>,Option<i64>,String,i64,Option<String>,String)=db.query_row("SELECT m.content_hash,m.message_seq,m.created_at,length(CAST(m.payload_json AS BLOB)),(SELECT a.turn_id FROM conversation_input_assignments a WHERE a.agent_id=m.agent_id AND a.message_id=m.evidence_id),m.payload_json FROM messages m WHERE m.evidence_id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))?;
-        let mut query=db.prepare("SELECT capture_phase,fingerprint_json FROM input_evidence_seed_membership WHERE family='message' AND record_id=?1 ORDER BY seed_id,capture_phase")?;
-        let seed = query
-            .query_map([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut query=db.prepare("SELECT qualification,fingerprint_json FROM input_evidence_current WHERE family='message' AND record_id=?1")?;
-        let current = query
-            .query_map([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut query=db.prepare("SELECT domain,import_status,canonical_source FROM storage_domains WHERE domain IN ('turn_records','evidence','messages','context_episode_anchors') ORDER BY domain")?;
-        let domains = query
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(serde_json::json!({"source":source,"seed":seed,"current":current,"domains":domains}))
+        let source:(Option<String>,Option<i64>,String,i64,Option<String>,Option<i64>,Option<i64>,String)=db.query_row("SELECT m.content_hash,m.message_seq,m.created_at,length(CAST(m.payload_json AS BLOB)),(SELECT a.turn_id FROM conversation_input_assignments a WHERE a.agent_id=m.agent_id AND a.message_id=m.evidence_id),m.identity_incarnation,m.input_evidence_revision,m.payload_json FROM messages m WHERE m.evidence_id=?1",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)))?;
+        Ok(serde_json::json!({"source":source}))
     };
     match read() {
         Ok(value) => value.to_string(),
@@ -1076,9 +1054,6 @@ fn v81_running_restart() -> std::pin::Pin<Box<dyn std::future::Future<Output = R
             // empty at that boundary; the allocated hint is not a Turn.
             let empty:(i64,i64)=tx.query_row("SELECT (SELECT COUNT(*) FROM turn_records),(SELECT COUNT(*) FROM conversation_input_assignments)",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
             assert_eq!(empty, (0, 0));
-            for domain in ["context_episode_anchors", "turn_records", "evidence"] {
-                tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES(?1,1,'complete','db',?2)",rusqlite::params![domain,repositories::timestamp(born)])?;
-            }
             for id in ["default", child_id] {
                 // Released Named creation installed its real home before identity.
                 let agent_home = config.agent_root_dir().join(id);

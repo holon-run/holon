@@ -25884,11 +25884,6 @@ async fn d5_sealed_legacy_assignment_is_not_started_attempt_evidence() {
             .latest_all()
             .unwrap()
             .is_empty());
-        assert!(runtime
-            .inner
-            .runtime_db
-            .storage_domain_is_complete("turn_records", "db")
-            .unwrap());
     }
 }
 

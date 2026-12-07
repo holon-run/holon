@@ -6,9 +6,7 @@ use crate::{
         BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory, OwnedBytesEstimate,
     },
     runtime_db::{
-        input_evidence_snapshot::legacy_recovery::{
-            ExclusiveStartupInputRecovery, LegacySeedRecoveryScope,
-        },
+        input_evidence_snapshot::legacy_recovery::ExclusiveStartupInputRecovery,
         transitions::StartupInputRecoveryScope,
     },
 };
@@ -18,7 +16,6 @@ const AFFECTED: &str = "lifecycle_state IN ('open','interrupted') AND EXISTS(SEL
 const ATTEMPT: &str = "json_array(agent_id,attempt_id,lifecycle_state,json_extract(payload_json,'$.agent_id'),json_extract(payload_json,'$.attempt_id'),json_extract(payload_json,'$.state'),json_extract(payload_json,'$.source_message_id'),json_extract(payload_json,'$.source.generation'))";
 struct ScopeMetadata {
     scope: InputEvidenceScope,
-    unbound: Option<LegacySeedRecoveryScope>,
     revision: u64,
     before: BTreeMap<String, serde_json::Value>,
     bytes: usize,
@@ -170,28 +167,9 @@ pub(crate) fn prepare_exclusive_startup_task_metadata_tx<'tx, 'connection, 'capa
     )?
     .min(MAX_BYTES);
     let record_limit = usize::try_from(limits.record_limit)?.min(MAX_RECORDS);
+    let _ = accounting;
     let mut scopes = Vec::new();
     for authority in authorities {
-        if let StartupInputRecoveryScope::Unbound(seed) = authority {
-            let account = accounting
-                .and_then(|scopes| scopes.iter().find(|s| s.agent_id == seed.agent_id))
-                .context(
-                    "unbound startup Task material requires its held accounting reservation",
-                )?;
-            // This address charges the original host reservation only. The
-            // fixed seed/capability below remains the sole unbound authority.
-            scopes.push(ScopeMetadata {
-                scope: account.clone(),
-                unbound: Some(seed.clone()),
-                revision: 0,
-                before: BTreeMap::new(),
-                bytes: 0,
-                records: 0,
-                canonical_changed: false,
-                _guards: Vec::new(),
-            });
-            continue;
-        }
         let scope = match authority {
             StartupInputRecoveryScope::Current(scope) => scope.clone(),
             StartupInputRecoveryScope::Retired {
@@ -214,7 +192,6 @@ pub(crate) fn prepare_exclusive_startup_task_metadata_tx<'tx, 'connection, 'capa
         }
         let mut observed = ScopeMetadata {
             scope,
-            unbound: None,
             revision: 0,
             before: BTreeMap::new(),
             bytes: 0,
@@ -293,12 +270,7 @@ impl StartupTaskMetadataProof<'_, '_, '_> {
         let Some(scope) = self.scopes.iter_mut().find(|s| s.scope.agent_id == agent) else {
             return results::settle_activation_tx(tx, agent, activation, disposition, now);
         };
-        if let Some(seed) = &scope.unbound {
-            ensure!(super::super::input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx(tx, agent)? == *seed,
-                "unbound startup Result seed changed");
-        } else {
-            validate_identity(tx, &scope.scope)?;
-        }
+        validate_identity(tx, &scope.scope)?;
         let retained = (scope.bytes, scope.records, scope._guards.len());
         let result = (|| {
             let limits = results::TaskResultWriteLimits {
@@ -336,54 +308,6 @@ impl StartupTaskMetadataProof<'_, '_, '_> {
                 .iter()
                 .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id))
                 .collect();
-            if let Some(seed) = scope.unbound.clone() {
-                let material =
-                    seed_maintenance::unbound_task_maintenance_material_tx(tx, &seed, &candidates)?;
-                reserve(
-                    scope,
-                    OwnedBytesEstimate {
-                        payload_bytes: u64::try_from(material.bytes)?,
-                        metadata_estimate_bytes: 0,
-                    },
-                    material.records,
-                    self.ledger,
-                    self.byte_limit,
-                    self.record_limit,
-                )?;
-                let qualified = seed_maintenance::qualified_unbound_task_maintenance_keys_tx(
-                    tx,
-                    self.capability,
-                    &seed,
-                    &candidates,
-                )?;
-                let proof = seed_maintenance::prepare_unbound_task_maintenance_tx(
-                    tx,
-                    self.capability,
-                    &seed,
-                    &qualified,
-                )?;
-                let ack = prepared.execute()?;
-                ensure!(
-                    ack.actual_result_ids
-                        .iter()
-                        .all(|id| candidates
-                            .contains(&TaskKey::new(TaskFamily::ResultSettlement, id))),
-                    "unbound startup Result ACK exceeds original predicate"
-                );
-                let actual = ack
-                    .actual_result_ids
-                    .iter()
-                    .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id))
-                    .filter(|key| qualified.contains(key))
-                    .collect();
-                let version =
-                    seed_maintenance::register_unbound_task_maintenance_tx(tx, proof, &actual)?;
-                ensure!(
-                    version.seed == seed && version.actual_fixed_keys == actual,
-                    "unbound startup Result ACK changed"
-                );
-                return ack.into_count();
-            }
             let qualified = read_preparation::qualified_task_recovery_selectors_tx(
                 tx,
                 &scope.scope,
@@ -443,9 +367,6 @@ impl StartupTaskMetadataProof<'_, '_, '_> {
         );
         self.capability.validate_transaction(tx)?;
         for scope in &mut self.scopes {
-            if scope.unbound.is_some() {
-                continue;
-            }
             let mut changed = scope.canonical_changed;
             if let Some(commands) = actual.get(&scope.scope.agent_id) {
                 for command in commands {

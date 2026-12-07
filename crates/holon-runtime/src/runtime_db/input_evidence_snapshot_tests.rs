@@ -933,7 +933,7 @@ fn legacy(
         let tx = connection.transaction()?;
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new("agent-a"))?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
+        let _ = time;
         prepare(&tx)?;
         tx.commit()?;
     }

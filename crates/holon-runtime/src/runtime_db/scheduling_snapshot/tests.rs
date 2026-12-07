@@ -213,7 +213,7 @@ pub(super) fn legacy(
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new(&scope().agent_id))?;
         if sealed {
-            tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[repositories::timestamp(at())])?;
+            let _ = at;
         }
         seed(&tx)?;
         tx.commit()?;
@@ -237,7 +237,7 @@ fn v125_upgrade_skips_corrupt_scheduling_manifest_and_preserves_independent_evid
         let tx = conn.transaction()?;
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new(&scope().agent_id))?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)", [repositories::timestamp(at())])?;
+        let _ = at;
         repositories::upsert_timer_tx(&tx, &timer("corrupt-member", TimerStatus::Completed))?;
         tx.commit()?;
     }

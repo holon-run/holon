@@ -453,12 +453,6 @@ async fn legacy_history_trial(
         ),
     )?;
     crate::runtime_db::evidence::upsert_agent_state_tx(&tx, &AgentState::new("default"))?;
-    tx.execute(
-        "INSERT INTO storage_domains
-         (domain,schema_version,import_status,canonical_source,updated_at)
-         VALUES('context_episode_anchors',1,'complete','db',?1)",
-        [crate::runtime_db::repositories::timestamp(at)],
-    )?;
     for task in history_tasks(at) {
         crate::runtime_db::repositories::upsert_task_tx(&tx, &task)?;
     }

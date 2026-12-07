@@ -819,13 +819,7 @@ impl RuntimeHandle {
                 identity.incarnation
             }
             None => {
-                // Preserve the independent file cutover gate. Reject detached
-                // records before resolving any original mutation receipts.
-                AppStorage::validate_sqlite_layout(
-                    storage_setup.storage.data_dir(),
-                    Some(&agent_id),
-                    &runtime_db,
-                )?;
+                // Reject detached records before resolving any original mutation receipts.
                 identities.reject_unowned_direct_access(&agent_id)?;
                 anyhow::ensure!(
                     host_bridge.is_none(),
@@ -2712,7 +2706,6 @@ fn prepare_runtime_storage_owned(
         agent_id,
         initial_workspace_entry,
     } = setup;
-    AppStorage::validate_sqlite_layout(storage.data_dir(), Some(&agent_id), &runtime_db)?;
     // Initialization and recovery normalization retain their existing transactions.
     // An error before the posture ACK cannot prove their combined outcome.
     if let Some(reservation) = reservation.as_deref_mut() {
@@ -2754,7 +2747,6 @@ fn prepare_runtime_storage_owned(
         );
     }
 
-    runtime_db.initialize_sqlite_storage_domains()?;
     runtime_db.prepare_workspace_context()?;
     if let Some(workspace) = initial_workspace_entry.as_ref() {
         let exists = runtime_db.with_workspace_context(|context| {
@@ -3073,7 +3065,6 @@ fn prepare_runtime_storage_owned(
             ))],
         )?;
     }
-    runtime_db.validate_expected_storage_domains(RuntimeDb::expected_storage_domains())?;
     storage.enable_audit_event_index(runtime_db.clone(), Some(state.id.clone()))?;
 
     let recent_episode_candidates = context_config.recent_episode_candidates;

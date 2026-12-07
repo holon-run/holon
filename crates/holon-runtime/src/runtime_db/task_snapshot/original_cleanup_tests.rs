@@ -4,16 +4,12 @@ use super::super::retired_tables_test_support::{
 };
 use super::*;
 use crate::runtime_db::{
-    input_evidence_snapshot::legacy_recovery::{
-        legacy_seed_recovery_scope_tx, ExclusiveStartupInputRecovery,
-    },
     input_mutation_receipts::{
         insert_input_mutation_receipt_tx, lookup_input_mutation_receipt_tx, InputMutationOutcome,
         InputMutationResult, InputMutationScopeOutcome,
     },
     task_result_settlement::{prepare_upsert_pending_tx, TaskResultWriteLimits},
     transitions::{PreparedInputTransition, PreparedTaskTransition, TaskTransitionCommand},
-    RuntimeDbLock,
 };
 
 fn cleanup_bundle(
@@ -448,135 +444,6 @@ fn derived_result_pruned_body_cannot_be_recreated_and_publication_fault_rolls_ba
     })
 }
 
-fn unbound_fixture() -> Result<(tempfile::TempDir, RuntimeDb)> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("runtime.sqlite");
-    let mut connection = Connection::open(&path)?;
-    ensure_migration_table(&connection)?;
-    for migration in MIGRATIONS.iter().filter(|m| m.version <= 89) {
-        apply_migration(&mut connection, migration)?;
-    }
-    {
-        let tx = connection.transaction()?;
-        upsert_agent_state_tx(&tx, &AgentState::new("task-agent"))?;
-        repositories::upsert_task_tx(&tx, &admitted("unbound-original"))?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[repositories::timestamp(at())])?;
-        tx.commit()?;
-    }
-    drop(connection);
-    let db = RuntimeDb::open_and_migrate(&path, dir.path().join("runtime.lock"))?;
-    db.transaction(|tx| drop_retired_task_tables(tx))?;
-    Ok((dir, db))
-}
-
-fn assert_unbound_task(tx: &Transaction<'_>, expected: &TaskRecord) -> Result<()> {
-    let key = TaskKey::new(TaskFamily::Task, &expected.id);
-    assert_eq!(
-        stored_on(tx, &expected.agent_id, &key)?.unwrap().fact,
-        CanonicalTaskFact::Task(expected.clone())
-    );
-    assert!(is_raw_owned_address(tx, &expected.agent_id, &key)?);
-    assert!(publication(tx, &scope(), &key)?.is_none());
-    assert!(current_coverage(tx, &scope())?.is_none());
-    ensure_retired_task_tables_absent(tx)
-}
-
-#[test]
-fn exclusive_unbound_task_update_does_not_grant_identity_or_publication() -> Result<()> {
-    let (_dir, db) = unbound_fixture()?;
-    let lease = RuntimeDbLock::lock(db.lock_path())?;
-    let handoff = tokio::sync::Mutex::new(());
-    let guard = handoff.blocking_lock();
-    let cap = ExclusiveStartupInputRecovery::for_pre_activation_host(
-        &db,
-        &lease,
-        db.lock_path(),
-        &guard,
-    )?;
-    let key = TaskKey::new(TaskFamily::Task, "unbound-original");
-    let mut terminal = admitted("unbound-original");
-    terminal.status = TaskStatus::Interrupted;
-    terminal.updated_at = at() + Duration::seconds(1);
-    let seed = db.transaction(|tx| {
-        let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
-        let keys = BTreeSet::from([key.clone()]);
-        assert!(unbound_task_maintenance_material_tx(tx, &seed, &keys)?.bytes > 0);
-        let proof = prepare_unbound_task_maintenance_tx(tx, &cap, &seed, &keys)?;
-        assert!(repositories::upsert_task_tx(tx, &terminal)?);
-        let ack = register_unbound_task_maintenance_tx(tx, proof, &keys)?;
-        assert_eq!(ack.actual_fixed_keys, keys);
-        assert_eq!(ack.seed, seed);
-        Ok(seed)
-    })?;
-    let registry = db.agent_identities();
-    assert!(registry.latest("task-agent")?.is_none());
-    let error = registry
-        .reject_unowned_direct_access("task-agent")
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("agent_orphan_records"));
-    let error = registry
-        .create_with_relations(&identity(), &Default::default())
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("agent_orphan_records"));
-    db.transaction(|tx| {
-        assert_eq!(legacy_seed_recovery_scope_tx(tx, "task-agent")?, seed);
-        assert_unbound_task(tx, &terminal)?;
-        assert!(matches!(
-            prepare_task_domain_snapshot_tx(tx, &scope(), &request())?,
-            TaskBootstrapSnapshot::Retired { .. }
-        ));
-        Ok(())
-    })
-}
-#[test]
-fn exclusive_unbound_wrong_database_and_finalizer_fault_never_leave_business_half_commit(
-) -> Result<()> {
-    let (_dir, db) = unbound_fixture()?;
-    let (_other_dir, other) = unbound_fixture()?;
-    let lease = RuntimeDbLock::lock(db.lock_path())?;
-    let handoff = tokio::sync::Mutex::new(());
-    let guard = handoff.blocking_lock();
-    let cap = ExclusiveStartupInputRecovery::for_pre_activation_host(
-        &db,
-        &lease,
-        db.lock_path(),
-        &guard,
-    )?;
-    let key = TaskKey::new(TaskFamily::Task, "unbound-original");
-    other.transaction(|tx| {
-        let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
-        let keys = BTreeSet::from([key.clone()]);
-        let error = prepare_unbound_task_maintenance_tx(tx, &cap, &seed, &keys)
-            .err()
-            .context("unbound proof accepted another database")?;
-        assert!(format!("{error:#}").contains("capability transaction database mismatch"));
-        assert_unbound_task(tx, &admitted(&key.id))
-    })?;
-    db.connection()?.execute_batch(
-        "CREATE TRIGGER corrupt_unbound_finalizer_body
-         AFTER UPDATE OF payload_json ON tasks
-         WHEN NEW.task_id='unbound-original' AND NEW.payload_json != '{'
-         BEGIN UPDATE tasks SET payload_json='{' WHERE task_id=NEW.task_id; END;",
-    )?;
-    let error = db
-        .transaction(|tx| {
-            let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
-            let keys = BTreeSet::from([key.clone()]);
-            let proof = prepare_unbound_task_maintenance_tx(tx, &cap, &seed, &keys)?;
-            let mut terminal = admitted("unbound-original");
-            terminal.status = TaskStatus::Interrupted;
-            terminal.updated_at = at() + Duration::seconds(1);
-            assert!(repositories::upsert_task_tx(tx, &terminal)?);
-            register_unbound_task_maintenance_tx(tx, proof, &keys).map(|_| ())
-        })
-        .unwrap_err();
-    assert!(
-        error.downcast_ref::<serde_json::Error>().is_some(),
-        "{error:#}"
-    );
-    db.transaction(|tx| assert_unbound_task(tx, &admitted(&key.id)))
-}
-
 #[test]
 fn control_cleanup_view_uses_real_stop_snapshot_and_closed_original_result() -> Result<()> {
     use crate::{
@@ -771,64 +638,4 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
         assert!(lookup_input_mutation_receipt_tx(tx, bundle.descriptor())?.is_none());
         ensure_retired_task_tables_absent(tx)
     })
-}
-
-#[test]
-fn unbound_finalizer_rejects_different_or_late_candidates_and_rolls_back_actual_task() -> Result<()>
-{
-    let (_dir, db) = unbound_fixture()?;
-    let lease = RuntimeDbLock::lock(db.lock_path())?;
-    let handoff = tokio::sync::Mutex::new(());
-    let guard = handoff.blocking_lock();
-    let cap = ExclusiveStartupInputRecovery::for_pre_activation_host(
-        &db,
-        &lease,
-        db.lock_path(),
-        &guard,
-    )?;
-    let key = TaskKey::new(TaskFamily::Task, "unbound-original");
-    let keys = BTreeSet::from([key.clone()]);
-    let mut terminal = admitted(&key.id);
-    terminal.status = TaskStatus::Interrupted;
-    terminal.updated_at = at() + Duration::seconds(1);
-    let other = admitted("other-unbound");
-    db.transaction(|tx| {
-        assert!(repositories::upsert_task_tx(tx, &other)?);
-        Ok(())
-    })?;
-    for (candidate, exists_before) in [
-        (TaskKey::new(TaskFamily::Task, &other.id), true),
-        (TaskKey::new(TaskFamily::Task, "late-unqualified"), false),
-    ] {
-        let error = db
-            .transaction(|tx| {
-                let seed = legacy_seed_recovery_scope_tx(tx, "task-agent")?;
-                let candidates = BTreeSet::from([key.clone(), candidate.clone()]);
-                let available =
-                    qualified_unbound_task_maintenance_keys_tx(tx, &cap, &seed, &candidates)?;
-                assert_eq!(available.contains(&candidate), exists_before);
-                let proof = prepare_unbound_task_maintenance_tx(tx, &cap, &seed, &keys)?;
-                assert!(repositories::upsert_task_tx(tx, &terminal)?);
-                if exists_before {
-                    let mut changed_other = other.clone();
-                    changed_other.status = terminal.status.clone();
-                    changed_other.updated_at = terminal.updated_at;
-                    assert!(repositories::upsert_task_tx(tx, &changed_other)?);
-                } else {
-                    assert!(repositories::upsert_task_tx(tx, &admitted(&candidate.id))?);
-                }
-                assert!(is_raw_owned_address(tx, &seed.agent_id, &candidate)?);
-                register_unbound_task_maintenance_tx(tx, proof, &candidates).map(|_| ())
-            })
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("actual writes exceed fixed pre-SQL footprint"));
-        db.transaction(|tx| {
-            assert_unbound_task(tx, &admitted(&key.id))?;
-            assert_unbound_task(tx, &other)?;
-            assert_eq!(canonical_address_exists(tx, &candidate)?, exists_before);
-            assert!(publication(tx, &scope(), &candidate)?.is_none());
-            Ok(())
-        })?;
-    }
-    Ok(())
 }

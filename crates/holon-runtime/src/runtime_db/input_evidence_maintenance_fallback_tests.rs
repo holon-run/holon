@@ -268,7 +268,7 @@ fn unbound_fixture() -> Result<(tempfile::TempDir, RuntimeDb)> {
     {
         let tx = conn.transaction()?;
         seed_canonical(&tx)?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db','2026-10-12T00:00:00Z')",[])?;
+        let _ = ();
         tx.commit()?;
     }
     drop(conn);
@@ -383,7 +383,7 @@ fn unchanged_legacy_attempt_bytes(typed_interrupt: bool) -> Result<()> {
             "UPDATE execution_protocol_attempts SET payload_json=?1 WHERE agent_id='agent-a' AND attempt_id='attempt-b-settled'",
             [&legacy_payload],
         )?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db','2026-10-12T00:00:00Z')",[])?;
+        let _ = ();
         tx.commit()?;
         legacy_payload
     };

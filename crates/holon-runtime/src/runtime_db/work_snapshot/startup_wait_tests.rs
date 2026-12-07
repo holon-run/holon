@@ -179,7 +179,7 @@ fn unbound_at_v89(with_identity: bool) -> Result<tempfile::TempDir> {
         state.status = crate::types::AgentStatus::Stopped;
         upsert_agent_state_tx(&tx, &state)?;
         raw_legacy_wait(&tx, &wait)?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
+        let _ = time;
         tx.commit()?;
     }
     Ok(dir)

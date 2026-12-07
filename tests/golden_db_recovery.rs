@@ -42,7 +42,7 @@ use tokio::time::{sleep, Duration};
 /// `crates/holon-storage/src/migrations.rs::MIGRATIONS`; the regeneration
 /// test in `crates/holon-runtime/src/host/tests/golden_db_fixture_tests.rs`
 /// fails if the fixtures disagree.
-const HEAD_SCHEMA_VERSION: i64 = 133;
+const HEAD_SCHEMA_VERSION: i64 = 134;
 
 struct SnapshotCase {
     file: &'static str,
@@ -312,6 +312,7 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
             for retired in holon::runtime_db::migrations::RETIRED_SHADOW_QUALIFICATION_VIEWS
                 .iter()
                 .chain(holon::runtime_db::migrations::RETIRED_SHADOW_QUALIFICATION_TABLES)
+                .chain(std::iter::once(&"storage_domains"))
             {
                 let exists: bool = connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
@@ -320,7 +321,7 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 )?;
                 assert!(
                     !exists,
-                    "{}: retired shadow object {retired} must be physically dropped",
+                    "{}: retired table/view {retired} must be physically dropped",
                     case.file
                 );
             }
@@ -597,5 +598,78 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
         drop(connection);
         host.shutdown().await?;
     }
+    Ok(())
+}
+
+#[test]
+fn pre_v134_incomplete_cutover_and_unsealed_episode_seeds_fail_closed() -> Result<()> {
+    let v125_source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/golden_db/v125_pre_canonical_scheduling.sqlite");
+
+    // Negative 1: incomplete or non-db storage_domains row blocks v134 cutover without dropping storage_domains.
+    for (status, canonical_source) in [
+        ("pending", "db"),
+        ("importing", "db"),
+        ("failed", "jsonl"),
+        ("complete", "jsonl"),
+    ] {
+        let home = tempdir()?;
+        let db_path = home.path().join("runtime.sqlite");
+        let lock_path = home.path().join("runtime.lock");
+        std::fs::copy(&v125_source, &db_path)?;
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE storage_domains SET import_status = ?1, canonical_source = ?2 WHERE domain = 'agent_states'",
+                params![status, canonical_source],
+            )?;
+        }
+        let err = RuntimeDb::open_and_migrate(&db_path, &lock_path)
+            .err()
+            .with_context(|| {
+                format!("expected v134 rejection for status={status}, source={canonical_source}")
+            })?;
+        assert!(
+            format!("{err:#}").contains("incomplete or non-db cutover rows remain"),
+            "unexpected error: {err:#}"
+        );
+        let conn = open_readonly(&db_path)?;
+        let still_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_domains')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(
+            still_exists,
+            "failed v134 cutover must roll back and keep storage_domains intact"
+        );
+    }
+
+    // Negative 2: unsealed episode_continuity_seeds row with import_required = 1 blocks v134 cutover.
+    {
+        let home = tempdir()?;
+        let db_path = home.path().join("runtime.sqlite");
+        let lock_path = home.path().join("runtime.lock");
+        std::fs::copy(&v125_source, &db_path)?;
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT INTO episode_continuity_seeds
+                 (seed_id, agent_id, policy_version, boundary_id, identity_incarnation, source_kind,
+                  roots_json, candidate_payloads_json, import_required, captured_at)
+                 VALUES ('unsealed-seed', 'unsealed-agent', 1, 'boundary', 1, 'legacy_identity_import',
+                         '{}', '{}', 1, '2026-10-01T00:00:00Z')",
+                [],
+            )?;
+        }
+        let err = RuntimeDb::open_and_migrate(&db_path, &lock_path)
+            .err()
+            .context("expected v134 rejection for unsealed episode_continuity_seeds")?;
+        assert!(
+            format!("{err:#}").contains("unsealed legacy episode continuity import seeds remain"),
+            "unexpected error: {err:#}"
+        );
+    }
+
     Ok(())
 }

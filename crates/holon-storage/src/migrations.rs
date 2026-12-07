@@ -4782,10 +4782,17 @@ CREATE TABLE acp_model_requests (
         name: RETIRE_SHADOW_QUALIFICATION_TABLES_NAME,
         sql: "",
     },
+    Migration {
+        version: STORAGE_DOMAINS_RETIREMENT_VERSION,
+        name: RETIRE_STORAGE_DOMAINS_NAME,
+        sql: "",
+    },
 ];
 
 pub const SHADOW_QUALIFICATION_RETIREMENT_VERSION: i64 = 133;
 pub const RETIRE_SHADOW_QUALIFICATION_TABLES_NAME: &str = "retire_shadow_qualification_tables";
+pub const STORAGE_DOMAINS_RETIREMENT_VERSION: i64 = 134;
+pub const RETIRE_STORAGE_DOMAINS_NAME: &str = "retire_storage_domains";
 
 pub const RETIRED_SHADOW_QUALIFICATION_VIEWS: &[&str] = &["input_evidence_seed_membership"];
 
@@ -4853,6 +4860,69 @@ fn drop_retired_shadow_qualification_tables(transaction: &Transaction<'_>) -> Re
     for table in RETIRED_SHADOW_QUALIFICATION_TABLES {
         transaction.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
     }
+    Ok(())
+}
+
+fn retire_storage_domains(transaction: &Transaction<'_>) -> Result<()> {
+    if !table_exists_tx(transaction, "storage_domains")? {
+        bail!(
+            "cannot retire storage_domains at migration v{STORAGE_DOMAINS_RETIREMENT_VERSION}: \
+             storage_domains table is missing prior to retirement"
+        );
+    }
+    let incomplete: Vec<String> = {
+        let mut statement = transaction.prepare(
+            "SELECT domain, import_status, canonical_source
+             FROM storage_domains
+             WHERE import_status != 'complete' OR canonical_source != 'db'
+             ORDER BY domain
+             LIMIT 18",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let domain: String = row.get(0)?;
+            let status: String = row.get(1)?;
+            let source: String = row.get(2)?;
+            Ok(format!("{domain}(status={status},source={source})"))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !incomplete.is_empty() {
+        bail!(
+            "cannot retire storage_domains at migration v{STORAGE_DOMAINS_RETIREMENT_VERSION}: \
+             incomplete or non-db cutover rows remain: {}",
+            incomplete.join(", ")
+        );
+    }
+    if table_exists_tx(transaction, "episode_continuity_seeds")? {
+        let unsealed_seeds: i64 = if table_exists_tx(transaction, "episode_continuity_imports")? {
+            transaction.query_row(
+                "SELECT COUNT(*)
+                 FROM episode_continuity_seeds s
+                 WHERE s.import_required = 1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id = s.seed_id
+                   )",
+                [],
+                |row| row.get(0),
+            )?
+        } else {
+            transaction.query_row(
+                "SELECT COUNT(*) FROM episode_continuity_seeds WHERE import_required = 1",
+                [],
+                |row| row.get(0),
+            )?
+        };
+        if unsealed_seeds > 0 {
+            bail!(
+                "cannot retire storage_domains at migration v{STORAGE_DOMAINS_RETIREMENT_VERSION}: \
+                 unsealed legacy episode continuity import seeds remain (count={unsealed_seeds})"
+            );
+        }
+    }
+    transaction.execute_batch(
+        "DROP INDEX IF EXISTS idx_storage_domains_import_status;
+         DROP TABLE storage_domains;",
+    )?;
     Ok(())
 }
 
@@ -5411,6 +5481,9 @@ fn apply_migration_transaction(
     }
     if migration.name == RETIRE_SHADOW_QUALIFICATION_TABLES_NAME {
         drop_retired_shadow_qualification_tables(transaction)?;
+    }
+    if migration.name == RETIRE_STORAGE_DOMAINS_NAME {
+        retire_storage_domains(transaction)?;
     }
     if migration.name == "execution_protocol_authority" {
         backfill_execution_protocol_authority(transaction)?;
@@ -9841,7 +9914,24 @@ pub fn migrate(connection: &mut Connection, runtime_backfill: ApplyRuntimeBackfi
             apply_migration(connection, migration, runtime_backfill)?;
         }
     }
+    if current_schema_version(connection)? >= STORAGE_DOMAINS_RETIREMENT_VERSION
+        && table_exists_tx_on_connection(connection, "storage_domains")?
+    {
+        bail!(
+            "runtime db schema drift: schema_migrations reports >= v{STORAGE_DOMAINS_RETIREMENT_VERSION}, \
+             but retired storage_domains table is still present"
+        );
+    }
     Ok(())
+}
+
+fn table_exists_tx_on_connection(connection: &Connection, table: &str) -> Result<bool> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
 }
 
 #[cfg(test)]

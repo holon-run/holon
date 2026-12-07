@@ -156,6 +156,7 @@ pub enum PersistenceCertainty {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
 pub enum WarningCode {
     NoActiveDefaultAgent,
     QuarantineUnavailable,
@@ -454,21 +455,12 @@ fn execute(
         connection
     };
 
-    let unregistered_domains = run_phase(phases, PhaseName::StorageDomains, || {
-        check_storage_domains(&connection)
-    })?;
-    if !unregistered_domains.is_empty() {
-        // Startup upserts a missing domain row before it validates the
-        // registry, so an absent row is not a startup failure. Only an
-        // existing but non-canonical row blocks the daemon.
-        warnings.push(ValidationWarning {
-            code: WarningCode::StorageDomainsInitializedOnStart,
-            phase: PhaseName::StorageDomains,
-            message: bounded_message(&format!(
-                "the runtime storage domain registry is uninitialized ({}); startup inserts these rows before validating them",
-                unregistered_domains.join(", ")
-            )),
-        });
+    if state.db.schema_version.unwrap_or(0)
+        < crate::runtime_db::migrations::STORAGE_DOMAINS_RETIREMENT_VERSION
+    {
+        run_phase(phases, PhaseName::StorageDomains, || {
+            check_legacy_storage_domains(&connection)
+        })?;
     }
     run_phase(phases, PhaseName::AgentRegistry, || {
         inspect_agents(&connection, config, &mut state.agents, warnings)
@@ -816,8 +808,14 @@ fn verify_schema(
             .with_migration(&target)
             .with_persistence(PersistenceCertainty::Unchanged));
         }
+        if current > 0
+            && current < crate::runtime_db::migrations::STORAGE_DOMAINS_RETIREMENT_VERSION
+        {
+            verify_pre_v134_storage_domains_present(connection)?;
+        }
         return Ok(Some(target));
     }
+    verify_current_schema_tables(connection, PhaseName::SchemaVerify)?;
     Ok(None)
 }
 
@@ -860,6 +858,7 @@ fn verify_migrated_schema(
         .with_migration(target)
         .with_persistence(PersistenceCertainty::PartiallyChanged));
     }
+    verify_current_schema_tables(connection, PhaseName::Migrate)?;
     Ok(())
 }
 
@@ -908,16 +907,41 @@ fn read_schema_version_best_effort(path: &Path, mode: StartupValidationMode) -> 
     Some(applied.last().map(|(version, _)| *version).unwrap_or(0))
 }
 
-/// Verifies the storage domain registry. Returns the domains that startup will
-/// insert on its own; an incomplete existing row is a failure.
-fn check_storage_domains(
+fn verify_pre_v134_storage_domains_present(
     connection: &Connection,
-) -> std::result::Result<Vec<String>, ValidationFailure> {
-    const REQUIRED_TABLES: [&str; 5] = [
+) -> std::result::Result<(), ValidationFailure> {
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_domains')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            failure(
+                FailureCode::DbNotReadable,
+                PhaseName::SchemaVerify,
+                "the runtime database layout could not be inspected",
+            )
+        })?;
+    if !exists {
+        return Err(failure(
+            FailureCode::StorageDomainMissing,
+            PhaseName::SchemaVerify,
+            "the pre-v134 runtime database is missing required table storage_domains",
+        )
+        .with_persistence(PersistenceCertainty::Unchanged));
+    }
+    Ok(())
+}
+
+fn verify_current_schema_tables(
+    connection: &Connection,
+    phase: PhaseName,
+) -> std::result::Result<(), ValidationFailure> {
+    const REQUIRED_TABLES: [&str; 4] = [
         "schema_migrations",
         "runtime_metadata",
         "agent_identities",
-        "storage_domains",
         "input_evidence_prune_tombstones",
     ];
     let mut missing = Vec::new();
@@ -931,7 +955,7 @@ fn check_storage_domains(
             .map_err(|_| {
                 failure(
                     FailureCode::DbNotReadable,
-                    PhaseName::StorageDomains,
+                    phase,
                     "the runtime database layout could not be inspected",
                 )
             })?;
@@ -940,40 +964,79 @@ fn check_storage_domains(
         }
     }
     if !missing.is_empty() {
-        return Err(storage_domain_failure(&missing));
+        return Err(failure(
+            FailureCode::StorageDomainMissing,
+            phase,
+            format!(
+                "the runtime database is missing required canonical tables: {}",
+                missing.join("; ")
+            ),
+        ));
     }
+    let residual_storage_domains: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_domains')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            failure(
+                FailureCode::DbNotReadable,
+                phase,
+                "the runtime database layout could not be inspected",
+            )
+        })?;
+    if residual_storage_domains {
+        return Err(failure(
+            FailureCode::MigrationNameMismatch,
+            phase,
+            "the runtime database reports schema >= v134 but retired table storage_domains is still present (schema drift)",
+        )
+        .with_persistence(PersistenceCertainty::Unchanged));
+    }
+    Ok(())
+}
 
-    let mut unregistered = Vec::new();
-    let mut incomplete = Vec::new();
-    for expected in RuntimeDb::expected_storage_domains() {
-        if unregistered.len() + incomplete.len() >= MAX_DOMAIN_NAMES {
-            break;
-        }
-        match holon_storage::storage_domain::read_storage_domain_connection(
-            connection,
-            expected.domain,
-        ) {
-            Ok(Some(snapshot))
-                if snapshot.import_status == "complete"
-                    && snapshot.canonical_source == expected.canonical_source => {}
-            Ok(Some(snapshot)) => incomplete.push(format!(
-                "domain {} is {} with canonical_source={}",
-                snapshot.domain, snapshot.import_status, snapshot.canonical_source
-            )),
-            Ok(None) => unregistered.push(expected.domain.to_string()),
-            Err(_) => {
-                return Err(failure(
-                    FailureCode::DbNotReadable,
-                    PhaseName::StorageDomains,
-                    "the runtime storage domain registry could not be read",
-                ))
-            }
-        }
-    }
+/// Read-only inspection of `< v134` storage_domains rows if ever reached.
+fn check_legacy_storage_domains(
+    connection: &Connection,
+) -> std::result::Result<(), ValidationFailure> {
+    let mut statement = connection
+        .prepare(
+            "SELECT domain, import_status, canonical_source
+             FROM storage_domains
+             WHERE import_status != 'complete' OR canonical_source != 'db'
+             ORDER BY domain
+             LIMIT ?1",
+        )
+        .map_err(|_| {
+            failure(
+                FailureCode::DbNotReadable,
+                PhaseName::StorageDomains,
+                "the runtime storage domain registry could not be read",
+            )
+        })?;
+    let incomplete = statement
+        .query_map([i64::try_from(MAX_DOMAIN_NAMES).unwrap_or(18)], |row| {
+            let domain: String = row.get(0)?;
+            let status: String = row.get(1)?;
+            let source: String = row.get(2)?;
+            Ok(format!(
+                "domain {domain} is {status} with canonical_source={source}"
+            ))
+        })
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|_| {
+            failure(
+                FailureCode::DbNotReadable,
+                PhaseName::StorageDomains,
+                "the runtime storage domain registry could not be read",
+            )
+        })?;
     if !incomplete.is_empty() {
         return Err(storage_domain_failure(&incomplete));
     }
-    Ok(unregistered)
+    Ok(())
 }
 
 fn storage_domain_failure(problems: &[String]) -> ValidationFailure {

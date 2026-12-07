@@ -408,7 +408,6 @@ fn real_fixed_upgrade_only_freezes_original_actual_dispatch_incarnation() -> Res
     drop(connection);
     let db = RuntimeDb::open_and_migrate(&path, directory.path().join("legacy.lock"))?;
     // SQLite migration fixes eligibility without replaying old file storage.
-    db.initialize_sqlite_storage_domains()?;
     db.transaction(|tx| {
         let current = ContextDurableRead::new(tx, &existing.scope.agent_id)
             .scope_facts()?

@@ -91,7 +91,6 @@ pub(in crate::runtime_db) mod read_preparation;
 mod result_relation;
 #[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "b")))]
 pub(crate) mod retired_tables_test_support;
-mod seed_maintenance;
 mod startup_metadata;
 mod stop_observation;
 mod task_stop_readback;
@@ -134,11 +133,6 @@ pub(in crate::runtime_db) use result_relation::{
 };
 pub(crate) use result_relation::{
     prepare_pending_task_result_dependency_tx, PreparedTaskResultDependency,
-};
-#[cfg(test)]
-pub(crate) use seed_maintenance::{
-    prepare_unbound_task_maintenance_tx, qualified_unbound_task_maintenance_keys_tx,
-    register_unbound_task_maintenance_tx, unbound_task_maintenance_material_tx,
 };
 pub(crate) use startup_metadata::{
     prepare_exclusive_startup_task_metadata_tx, StartupTaskMetadataProof,

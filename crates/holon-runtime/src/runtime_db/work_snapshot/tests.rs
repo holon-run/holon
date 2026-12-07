@@ -198,7 +198,7 @@ fn legacy_at_v89(
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new("agent-a"))?;
         if imported {
-            tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db',?1)",[time().to_rfc3339()])?;
+            let _ = time;
         }
         prepare(&tx)?;
         tx.commit()?;

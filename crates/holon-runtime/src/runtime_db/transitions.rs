@@ -605,7 +605,6 @@ pub(crate) struct StartupRuntimeRecoveryReport {
 #[derive(Debug, Clone)]
 pub(crate) enum StartupInputRecoveryScope {
     Current(InputEvidenceScope),
-    Unbound(super::input_evidence_snapshot::legacy_recovery::LegacySeedRecoveryScope),
     Retired {
         agent_id: String,
         identity_incarnation: u64,
@@ -616,7 +615,6 @@ impl StartupInputRecoveryScope {
     pub(crate) fn agent_id(&self) -> &str {
         match self {
             Self::Current(scope) => &scope.agent_id,
-            Self::Unbound(scope) => &scope.agent_id,
             Self::Retired { agent_id, .. } => agent_id,
         }
     }
@@ -700,11 +698,9 @@ impl RuntimeDb {
                     });
                 }
             } else {
-                scopes.push(StartupInputRecoveryScope::Unbound(
-                    super::input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx(
-                        &tx, agent,
-                    )?,
-                ));
+                anyhow::bail!(
+                    "startup recovery scope requires a canonical agent identity for {agent}"
+                );
             }
         }
         tx.commit()?;
@@ -819,12 +815,6 @@ impl RuntimeDb {
                                 if super::input_evidence_snapshot::existing_input_evidence_member_tx(tx,scope,&key)? {members.insert(key);}
                             }
                             current_members.insert(agent.into(),members);
-                        }
-                        StartupInputRecoveryScope::Unbound(scope)=>{
-                            // Task and Scheduling may retain their own fixed seed authority.
-                            // The business sweep does not qualify any unbound InputEvidence.
-                            let actual=super::input_evidence_snapshot::legacy_recovery::legacy_seed_recovery_scope_tx(tx,agent)?;
-                            anyhow::ensure!(&actual==scope,"startup recovery seed changed or became bound");
                         }
                         StartupInputRecoveryScope::Retired{identity_incarnation,status,..}=>{
                             anyhow::ensure!(*identity_incarnation>0 && *status!=crate::types::AgentRegistryStatus::Active,"invalid retired startup scope");
@@ -1334,7 +1324,7 @@ impl RuntimeDb {
                     // Attempt. Only the final canonical readback is a fact.
                     let facts = facts.into_iter().map(|fact| (fact.key(), fact))
                         .collect::<BTreeMap<_, _>>().into_values().collect::<Vec<_>>();
-                    let authority=scopes.iter().find(|scope|scope.agent_id()==agent).ok_or_else(||super::input_evidence_snapshot::legacy_recovery::NeedsLegacyRecoveryPreparation(agent.clone()))?;
+                    let authority=scopes.iter().find(|scope|scope.agent_id()==agent).with_context(||format!("startup recovery has no reserved canonical scope for {agent}"))?;
                     match authority {
                         StartupInputRecoveryScope::Current(scope)=>{
                             let members=current_members.get(&agent).context("missing startup current qualification footprint")?;
@@ -1353,7 +1343,6 @@ impl RuntimeDb {
                             let delta=super::input_evidence_snapshot::register_committed_input_evidence_tx(tx,scope,&facts)?;
                             input_deltas.push((scope.clone(),delta));
                         }
-                        StartupInputRecoveryScope::Unbound(_)=>{}
                         // This is the original exclusive historical cleanup
                         // authority, not evidence qualification for a successor.
                         StartupInputRecoveryScope::Retired{identity_incarnation,status:crate::types::AgentRegistryStatus::Deleting,..}=>{

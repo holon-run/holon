@@ -34,7 +34,6 @@ pub mod retention_config;
 pub mod retired_scheduler_cleanup;
 pub mod schema;
 pub mod sequences;
-pub mod storage_domain;
 pub mod task;
 pub mod task_result_settlement;
 pub mod turn;

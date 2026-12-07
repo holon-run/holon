@@ -294,7 +294,7 @@ fn maintenance_does_not_grant_input_evidence_to_unbound_history() -> Result<()> 
     let original = {
         let tx = connection.transaction()?;
         upsert_agent_state_tx(&tx, &AgentState::new("agent-a"))?;
-        tx.execute("INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at) VALUES('context_episode_anchors',1,'complete','db','2026-10-12T00:00:00Z')", [])?;
+        let _ = ();
         let message = MessageEnvelope::new(
             "agent-a",
             MessageKind::OperatorPrompt,

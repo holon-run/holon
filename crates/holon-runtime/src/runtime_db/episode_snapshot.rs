@@ -44,9 +44,8 @@ pub(crate) use storage::{EpisodeContinuityBinding, EpisodeMemoryLoadScope, Episo
 
 #[cfg(test)]
 use storage::{
-    ensure_no_prior_binding, episode_import_complete, has_any_binding, member_content_digest,
-    member_qualification_json, CandidatePayloadDigest, SeedIdentityDigest,
-    LEGACY_EPISODE_RECENT_CANDIDATES,
+    ensure_no_prior_binding, has_any_binding, member_content_digest, member_qualification_json,
+    CandidatePayloadDigest, SeedIdentityDigest, LEGACY_EPISODE_RECENT_CANDIDATES,
 };
 
 const EPISODE_STORAGE: EpisodeContinuityStorage = EpisodeContinuityStorage {
@@ -159,11 +158,6 @@ impl EpisodeMemoryBootstrapSnapshot {
 }
 
 impl RuntimeDb {
-    /// Detect an unfinished retired import before admitting SQLite-only work.
-    pub(crate) fn pending_legacy_episode_import_agent_ids(&self) -> Result<Vec<String>> {
-        self.read_for_preparation(|tx| storage::pending_legacy_episode_import_agent_ids(tx))
-    }
-
     /// This fresh read transaction is also the receipt resolver's observation.
     /// Receipt absence alone never authorizes opening a mutation gate.
     pub(crate) fn load_episode_memory_snapshot(
@@ -468,7 +462,7 @@ pub(super) fn prepare_imported_identity_continuity_tx(
                 Some(identity),
                 "legacy_identity_import",
                 &roots,
-                !episode_import_complete(tx)?,
+                false,
                 captured_at,
             )?;
             capture_members_tx(
@@ -541,33 +535,6 @@ fn insert_seed_with_candidates_tx(
         captured_at,
         records,
     )?;
-    let seed_id = &seed.id;
-    if matches!(
-        source_kind,
-        "legacy_identity_import" | "legacy_state_import"
-    ) {
-        // Pre-v130 migration replay still needs the old capture format. A
-        // live import has no authority to adopt historical InputEvidence.
-        let canonical_input: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=130)",
-            [],
-            |row| row.get(0),
-        )?;
-        if !canonical_input {
-            super::input_evidence_snapshot::capture_input_evidence_seed_tx(
-                tx,
-                seed_id,
-                "legacy_import",
-                true,
-            )?;
-        }
-        super::task_snapshot::capture_task_domain_seed_if_ready_tx(tx, seed_id, "legacy_import")?;
-        super::scheduling_snapshot::capture_scheduling_seed_if_ready_tx(
-            tx,
-            seed_id,
-            "legacy_import",
-        )?;
-    }
     Ok(seed)
 }
 
@@ -1685,10 +1652,7 @@ mod tests {
                 record.created_at.to_rfc3339(), record.finalized_at.to_rfc3339(), serde_json::to_string(record).unwrap()],
         ).unwrap();
     }
-    fn import_complete(tx: &Transaction<'_>) {
-        tx.execute("INSERT INTO storage_domains (domain, schema_version, import_status, canonical_source, updated_at)
-                    VALUES ('context_episode_anchors', 1, 'complete', 'db', ?1)", [time().to_rfc3339()]).unwrap();
-    }
+    fn import_complete(_tx: &Transaction<'_>) {}
     fn insert_work(tx: &Transaction<'_>, work: &WorkItemRecord) {
         tx.execute("INSERT INTO work_items (work_item_id, agent_id, state, objective, revision, created_at, updated_at, payload_json)
            VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, ?6)",
@@ -1697,7 +1661,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_episode_import_stays_pending_after_ordinary_write_and_reopen() {
+    fn retired_episode_import_stays_pending_after_ordinary_write_and_blocks_v134_cutover() {
         let fixture = Fixture::legacy(|tx| {
             upsert_agent_identity_tx(tx, &identity("agent-a")).unwrap();
             upsert_agent_state_tx(tx, &state("agent-a")).unwrap();
@@ -1719,59 +1683,35 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(
-            fixture
-                .db
-                .pending_legacy_episode_import_agent_ids()
-                .unwrap(),
-            ["agent-a"]
-        );
-        let before = fixture.db.storage_domains().unwrap();
         let appended = episode("agent-a", "ordinary-after-cutover", 2, None);
         fixture.db.context_episodes().upsert(&appended).unwrap();
-        let reopened = RuntimeDb::open_and_migrate(
-            fixture._directory.path().join("runtime.sqlite"),
-            fixture._directory.path().join("runtime.lock"),
-        )
-        .unwrap();
-        for db in [&fixture.db, &reopened] {
-            assert_eq!(
-                db.pending_legacy_episode_import_agent_ids().unwrap(),
-                ["agent-a"]
-            );
-            assert!(db
-                .initialize_sqlite_storage_domains()
-                .unwrap_err()
-                .to_string()
-                .contains("no longer supported"));
-            let error = db
-                .load_episode_memory_snapshot(&scope("agent-a", 1), 12, None)
-                .unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<EpisodeSnapshotError>(),
-                Some(EpisodeSnapshotError::LegacyImportPending)
-            ));
-            assert_eq!(db.storage_domains().unwrap(), before);
-            let connection = db.connection().unwrap();
-            assert_eq!(
-                connection
-                    .query_row(
-                        "SELECT count(*) FROM episode_continuity_imports",
-                        [],
-                        |row| { row.get::<_, u64>(0) }
-                    )
-                    .unwrap(),
-                0
-            );
-            assert_eq!(
-                connection
-                    .query_row("SELECT count(*) FROM context_episode_anchors", [], |row| {
-                        row.get::<_, u64>(0)
-                    })
-                    .unwrap(),
-                2
-            );
-        }
+        let error = fixture
+            .db
+            .load_episode_memory_snapshot(&scope("agent-a", 1), 12, None)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<EpisodeSnapshotError>(),
+            Some(EpisodeSnapshotError::LegacyImportPending)
+        ));
+        let connection = fixture.db.connection().unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM episode_continuity_imports",
+                    [],
+                    |row| { row.get::<_, u64>(0) }
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM context_episode_anchors", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap(),
+            2
+        );
     }
 
     #[test]

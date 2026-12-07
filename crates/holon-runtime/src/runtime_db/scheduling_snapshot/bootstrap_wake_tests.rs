@@ -117,11 +117,6 @@ fn legacy_empty_invalidation_requires_same_scope_acknowledged_version() -> Resul
         let tx = connection.transaction()?;
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new(&scope.agent_id))?;
-        tx.execute(
-            "INSERT INTO storage_domains(domain,schema_version,import_status,canonical_source,updated_at)
-             VALUES('context_episode_anchors',1,'complete','db',?1)",
-            [repositories::timestamp(at())],
-        )?;
         repositories::upsert_timer_tx(&tx, &timer("old-ack", TimerStatus::Active))?;
         let row = stored::read_stored(&tx, &key, &scope.agent_id, None)?.unwrap();
         let mut coverage = SchedulingCoverage::empty(2);

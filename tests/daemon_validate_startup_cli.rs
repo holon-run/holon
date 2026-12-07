@@ -63,38 +63,30 @@ impl Fixture {
         self.home.path().join("state").join("runtime.sqlite")
     }
 
-    /// Build a complete library: migrated schema, every expected storage
-    /// domain, and the configured default agent identity.
+    /// Build a complete library: migrated schema and the configured default
+    /// agent identity.
     fn create_library(&self) {
         let db = self.open_migrated_db();
-        {
-            let connection = db.connection().unwrap();
-            for expected in RuntimeDb::expected_storage_domains() {
-                connection
-                    .execute(
-                        "INSERT INTO storage_domains(
-                           domain, schema_version, import_status, canonical_source,
-                           source_checkpoint_json, imported_at, updated_at
-                         ) VALUES(?1, 1, 'complete', ?2, NULL, ?3, ?3)",
-                        rusqlite::params![
-                            expected.domain,
-                            expected.canonical_source,
-                            "2026-01-01T00:00:00.000Z"
-                        ],
-                    )
-                    .unwrap();
-            }
-        }
         self.register_default_agent(&db);
         drop(db);
+        self.settle_wal();
     }
 
-    /// Build a migrated library that never completed its first bootstrap, so
-    /// no storage domain rows exist yet.
+    /// Build a migrated library that never registered an agent yet.
     fn create_migrated_library(&self) {
         let db = self.open_migrated_db();
-        self.register_default_agent(&db);
         drop(db);
+        self.settle_wal();
+    }
+
+    fn settle_wal(&self) {
+        let connection = rusqlite::Connection::open(self.db_path()).unwrap();
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
     }
 
     fn open_migrated_db(&self) -> RuntimeDb {
@@ -372,7 +364,7 @@ fn migrate_mode_accepts_a_healthy_stopped_library() {
     // is already current, because that call also performs the on-open backfills
     // and verification `holon serve` depends on.
     assert_eq!(phase_status(data, "migrate"), Some("ok"));
-    assert_eq!(phase_status(data, "storage_domains"), Some("ok"));
+    assert_eq!(phase_status(data, "storage_domains"), Some("skipped"));
 }
 
 #[test]
@@ -407,28 +399,60 @@ fn migrate_mode_surfaces_on_open_verification_failures_of_a_current_schema() {
 }
 
 #[test]
-fn uninitialized_storage_domains_are_a_warning_not_a_startup_failure() {
+fn retired_storage_domains_phase_is_skipped_without_warnings() {
     let fixture = Fixture::new();
-    // Startup completes the registry itself, so a migrated library that never
-    // bootstrapped can still open.
     fixture.create_migrated_library();
 
     let output = fixture.run(&["daemon", "validate-startup", "--json"]);
     let envelope = parse_envelope(&output, 0);
     assert_eq!(envelope["status"], "ok");
     let data = &envelope["data"];
-    assert_eq!(phase_status(data, "storage_domains"), Some("ok"));
-    assert!(data["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|warning| warning["code"] == "storage_domains_initialized_on_start"));
+    assert_eq!(phase_status(data, "storage_domains"), Some("skipped"));
+    if let Some(warnings) = data["warnings"].as_array() {
+        assert!(!warnings
+            .iter()
+            .any(|warning| warning["code"] == "storage_domains_initialized_on_start"));
+    }
 }
 
 #[test]
-fn incomplete_storage_domain_rows_block_startup() {
+fn residual_storage_domains_on_current_schema_fails_schema_verify_as_drift() {
     let fixture = Fixture::new();
     fixture.create_library();
+    {
+        let connection = rusqlite::Connection::open(fixture.db_path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE storage_domains (
+                   domain TEXT PRIMARY KEY,
+                   schema_version INTEGER NOT NULL,
+                   import_status TEXT NOT NULL,
+                   canonical_source TEXT NOT NULL,
+                   source_checkpoint_json TEXT,
+                   imported_at TEXT,
+                   updated_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+    }
+
+    let output = fixture.run(&["daemon", "validate-startup", "--json"]);
+    let envelope = parse_envelope(&output, 20);
+    assert_eq!(envelope["status"], "failed");
+    assert_eq!(envelope["error"]["code"], "migration_name_mismatch");
+    assert_eq!(
+        phase_status(&envelope["data"], "schema_verify"),
+        Some("failed")
+    );
+}
+
+#[test]
+fn pre_v134_incomplete_storage_domain_rows_block_migrate_mode() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.db_path().parent().unwrap()).unwrap();
+    let v125_source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/golden_db/v125_pre_canonical_scheduling.sqlite");
+    fs::copy(&v125_source, fixture.db_path()).unwrap();
     {
         let connection = rusqlite::Connection::open(fixture.db_path()).unwrap();
         connection
@@ -439,12 +463,9 @@ fn incomplete_storage_domain_rows_block_startup() {
             .unwrap();
     }
 
-    let output = fixture.run(&["daemon", "validate-startup", "--json"]);
+    let output = fixture.run(&["daemon", "validate-startup", "--migrate", "--json"]);
     let envelope = parse_envelope(&output, 20);
     assert_eq!(envelope["status"], "failed");
-    assert_eq!(envelope["error"]["code"], "storage_domain_missing");
-    assert_eq!(
-        phase_status(&envelope["data"], "storage_domains"),
-        Some("failed")
-    );
+    assert_eq!(envelope["error"]["code"], "migration_failed");
+    assert_eq!(phase_status(&envelope["data"], "migrate"), Some("failed"));
 }

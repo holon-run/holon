@@ -45,7 +45,6 @@ pub(in crate::runtime_db) use ownership_upgrade::{
 #[cfg(test)]
 pub(in crate::runtime_db) mod material_cost_fixture;
 mod pending_wake;
-mod seed_maintenance;
 mod selector_sql;
 pub(in crate::runtime_db) mod startup_maintenance;
 mod stored;
