@@ -37,6 +37,7 @@ holon-model-catalog = { version = "0.1.0", path = "../holon-model-catalog" }
 holon-model-routing = { version = "0.1.0", path = "../holon-model-routing" }
 holon-observability = { version = "0.1.0", path = "../holon-observability" }
 holon-provider = { version = "0.1.0", path = "../holon-provider" }
+holon-scheduler = { version = "0.1.0", path = "../holon-scheduler" }
 holon-storage = { version = "0.1.0", path = "../holon-storage" }
 holon-system = { version = "0.1.0", path = "../holon-system" }
 holon-tools = { version = "0.1.0", path = "../holon-tools" }

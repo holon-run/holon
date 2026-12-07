@@ -1,5 +1,10 @@
 use super::*;
 use crate::runtime::resident_work::StateWorkRecord;
+use holon_scheduler::{
+    activation::{ActivationFacts, CanonicalWorkExecutionState},
+    selection::baseline_autonomous_continuation_work_item,
+    SchedulerFacts,
+};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
@@ -17,7 +22,7 @@ pub(crate) enum SchedulerRunnableWork {
 }
 
 impl SchedulerRunnableWork {
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &WorkItemRecord> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &WorkItemRecord> + Clone {
         let (owned, shared): (&[WorkItemRecord], &[StateWorkRecord]) = match self {
             Self::Owned(items) => (items, &[]),
             Self::Shared(items) => (&[], items),
@@ -101,18 +106,6 @@ pub(crate) struct SchedulerProjection {
     pub(super) canonical_work_states: Option<HashMap<String, CanonicalWorkExecutionState>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum CanonicalWorkExecutionState {
-    Runnable {
-        source_revision: u64,
-        generation: u64,
-    },
-    Waiting {
-        wait_id: String,
-    },
-    Other,
-}
-
 pub(crate) struct SchedulerAgentSnapshot {
     id: String,
     status: AgentStatus,
@@ -149,6 +142,36 @@ pub(crate) struct SchedulerObservations<'a> {
 }
 
 impl SchedulerProjection {
+    pub(super) fn activation_facts(&self) -> ActivationFacts<'_> {
+        ActivationFacts {
+            activation_waits: &self.activation_waits,
+            canonical_work_states: self.canonical_work_states.as_ref(),
+        }
+    }
+
+    pub(super) fn decision_facts(
+        &self,
+    ) -> SchedulerFacts<'_, impl Iterator<Item = &WorkItemRecord> + Clone> {
+        SchedulerFacts {
+            now: self.now,
+            agent_id: &self.agent_id,
+            status: self.status.clone(),
+            queue_len: self.queue_len,
+            has_interrupted_replay: self.has_interrupted_replay,
+            active_run_id: self.active_run_id.as_deref(),
+            turn_in_progress: self.turn_in_progress,
+            current_work_item: self.current_work_item.as_ref(),
+            current_work_item_scheduling_state: self.current_work_item_scheduling_state,
+            queued_runnable_work_items: self.queued_runnable_work_items.iter(),
+            active_waiting_intents: self.active_waiting_intents,
+            active_agent_waiting_intents: self.active_agent_waiting_intents,
+            active_timers: self.active_timers,
+            waiting_work_item: self.waiting_work_item.as_ref(),
+            waiting_work_item_scheduling_state: self.waiting_work_item_scheduling_state,
+            activation: self.activation_facts(),
+        }
+    }
+
     pub(crate) fn with_validated_closure_protocol(
         mut self,
         protocol: Option<
@@ -843,58 +866,22 @@ impl SchedulerProjection {
         &self,
     ) -> Option<(&WorkItemRecord, WorkReactivationMode, Option<u64>)> {
         // The static hook always proposes the first legal candidate.
-        super::semantic_selection::baseline_autonomous_continuation_work_item(self)
+        baseline_autonomous_continuation_work_item(&self.decision_facts())
     }
 
+    #[cfg(test)]
     pub(super) fn execution_authorizes_autonomous(&self, work_item: &WorkItemRecord) -> bool {
-        // None means the legacy engine opted out of canonical execution authority.
-        self.canonical_work_states.as_ref().is_none_or(|states| {
-            matches!(
-                states.get(&work_item.id),
-                Some(CanonicalWorkExecutionState::Runnable {
-                    source_revision,
-                    ..
-                })
-                    if *source_revision == work_item.revision
-            )
-        })
+        self.activation_facts()
+            .execution_authorizes_autonomous(work_item)
     }
 
+    #[cfg(test)]
     pub(super) fn autonomous_execution_generation(
         &self,
         work_item: &WorkItemRecord,
     ) -> Option<u64> {
-        match self
-            .canonical_work_states
-            .as_ref()
-            .and_then(|states| states.get(&work_item.id))
-        {
-            Some(CanonicalWorkExecutionState::Runnable {
-                source_revision,
-                generation,
-            }) if *source_revision == work_item.revision => Some(*generation),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_autonomous_execution_generation_for_test(
-        &mut self,
-        work_item_id: &str,
-        generation: u64,
-    ) -> bool {
-        let Some(CanonicalWorkExecutionState::Runnable {
-            generation: current,
-            ..
-        }) = self
-            .canonical_work_states
-            .as_mut()
-            .and_then(|states| states.get_mut(work_item_id))
-        else {
-            return false;
-        };
-        *current = generation;
-        true
+        self.activation_facts()
+            .autonomous_execution_generation(work_item)
     }
 
     pub(crate) fn current_work_item_waits_for_operator(&self) -> bool {

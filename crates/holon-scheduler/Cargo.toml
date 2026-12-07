@@ -1,0 +1,15 @@
+[package]
+name = "holon-scheduler"
+version = "0.1.0"
+edition = "2021"
+description = "Scheduler decisions and candidate selection from captured Holon facts"
+license = "Apache-2.0"
+repository = "https://github.com/holon-run/holon"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+chrono = "0.4"
+holon-domain = { version = "0.1.0", path = "../holon-domain" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

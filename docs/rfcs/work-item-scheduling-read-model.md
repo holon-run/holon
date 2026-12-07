@@ -147,6 +147,11 @@ Candidate classes are derived from the same item projection:
 Ordering is stable within each class and is shared by prompt, HTTP, and TUI.
 Surfaces may truncate or group the projection but may not reinterpret it.
 
+`holon-scheduler` computes scheduler decisions and candidate proposals from
+borrowed scheduling facts. Runtime captures those facts from one observation,
+invokes selection hooks, and owns the admission checks and state changes
+that commit a dispatch.
+
 ## Public Projection
 
 HTTP state and WorkItem query endpoints return the shared projection. Canonical

@@ -2173,6 +2173,7 @@ dependencies = [
  "holon-model-routing",
  "holon-observability",
  "holon-provider",
+ "holon-scheduler",
  "holon-storage",
  "holon-system",
  "holon-tools",
@@ -2201,6 +2202,17 @@ dependencies = [
  "uxc-client",
  "uxc-mcp",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "holon-scheduler"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "holon-domain",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
