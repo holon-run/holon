@@ -13,7 +13,7 @@ import {
 import { useTranslation } from "react-i18next";
 
 import { rememberModel } from "../../lib/model-preferences";
-import { providerIsConnected } from "../../lib/model-presentation";
+import { isBuiltinProviderId, providerIsConnected } from "../../lib/model-presentation";
 import type {
   CodexDeviceLoginState,
   CredentialMutationResult,
@@ -177,7 +177,7 @@ export function SettingsPage({
   const [newSearchProviderId, setNewSearchProviderId] = useState("");
   const [newSearchProviderKind, setNewSearchProviderKind] = useState("brave");
   const [providerSearch, setProviderSearch] = useState("");
-  const [providerFilter, setProviderFilter] = useState<"connected" | "all">("connected");
+  const [providerCatalogOpen, setProviderCatalogOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<string | null>(null);
   const [customProviderDraft, setCustomProviderDraft] = useState<CustomProviderDraft | null>(null);
   const [customProviderMessage, setCustomProviderMessage] = useState<string | undefined>(undefined);
@@ -215,7 +215,7 @@ export function SettingsPage({
   function openProviderEditor(providerId?: string | null) {
     setActiveTab("providers");
     setEditingProvider(providerId ?? null);
-    setProviderFilter("all");
+    setProviderCatalogOpen(!providerId);
     setProviderSearch("");
     requestAnimationFrame(() => {
       const target = document.getElementById("setup-provider-editor");
@@ -769,7 +769,7 @@ export function SettingsPage({
     }
     setCustomProviderMessage(t("settings.customProviderCreated", { provider: id }));
     setCustomProviderDraft(null);
-    setProviderFilter("all");
+    setProviderCatalogOpen(false);
     setProviderSearch("");
     setEditingProvider(id);
   }
@@ -788,6 +788,9 @@ export function SettingsPage({
           ? t("settings.removedProviderConfig", { provider: providerId })
           : t("settings.noProviderConfigRemoved", { provider: providerId }),
     );
+    if (!rejected.length && result.changed && !isBuiltinProviderId(providerId)) {
+      setEditingProvider(null);
+    }
   }
 
   function renderNavBadge(key: SettingsTabKey) {
@@ -916,8 +919,8 @@ export function SettingsPage({
                 providersWithModels={providersWithModels}
                 providerSearch={providerSearch}
                 setProviderSearch={setProviderSearch}
-                providerFilter={providerFilter}
-                setProviderFilter={setProviderFilter}
+                providerCatalogOpen={providerCatalogOpen}
+                setProviderCatalogOpen={setProviderCatalogOpen}
                 editingProvider={editingProvider}
                 setEditingProvider={setEditingProvider}
                 customProviderDraft={customProviderDraft}

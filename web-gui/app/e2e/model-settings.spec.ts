@@ -70,18 +70,24 @@ test("provider directory searches aliases, edits one service and preserves draft
   await page.screenshot({ path: "/tmp/holon-model-settings.png" });
   await expect(page.locator(".model-services-card .settings-provider-editor")).toHaveCount(0);
   await page.getByRole("button", { name: "Connect a service", exact: true }).click();
-  await expect(directory.locator("[data-provider]")).toHaveCount(43);
-  await page.getByRole("textbox", { name: "Search service name or alias…" }).fill("百炼");
-  await expect(directory.locator("[data-provider]")).toHaveCount(1);
-  await directory.locator("[data-provider]").click();
+  const catalog = page.getByRole("dialog", { name: "Connect a service" });
+  await expect(catalog).toBeVisible();
+  await expect(catalog.locator("[data-provider]")).toHaveCount(43);
+  const catalogSearch = catalog.getByRole("textbox", { name: "Search service name or alias…" });
+  await expect(catalogSearch).toBeFocused();
+  await catalogSearch.fill("百炼");
+  await expect(catalog.locator("[data-provider]")).toHaveCount(1);
+  await catalog.locator("[data-provider]").click();
+  await expect(catalog).toBeHidden();
   await expect(page.locator(".model-services-card .settings-provider-editor")).toHaveCount(1);
   const key = page.locator(".model-services-card .settings-provider-editor").getByLabel("API Key", { exact: true });
   await key.fill("test-draft-only");
   await page.getByRole("button", { name: "Back to services" }).click();
-  await directory.locator("[data-provider]").click();
+  const dashscopeRow = directory.locator('[data-provider="dashscope-coding-plan"]');
+  await dashscopeRow.click();
   await expect(key).toHaveValue("test-draft-only");
   await page.getByRole("button", { name: "Back to services" }).click();
-  await expect(directory.locator("[data-provider]")).toBeFocused();
+  await expect(dashscopeRow).toBeFocused();
   await page.screenshot({ path: "/tmp/holon-model-services.png", fullPage: true });
 });
 
@@ -246,7 +252,7 @@ for (const kind of ["bearer_token", "api_key"] as const) {
     await page.goto("/settings");
     await page.locator("#settings-tab-providers").click();
     await page.getByRole("button", { name: "Connect a service", exact: true }).click();
-    await page.locator(`[data-provider="${id}"]`).click();
+    await page.getByRole("dialog", { name: "Connect a service" }).locator(`[data-provider="${id}"]`).click();
     const editor = page.locator(".model-services-card .settings-provider-editor");
     const key = editor.getByLabel("API Key", { exact: true });
     const save = editor.getByRole("button", { name: `Save ${id}`, exact: true });
@@ -419,8 +425,7 @@ test("provider discovery kind, path and decoder persist from the settings editor
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/settings");
   await page.locator("#settings-tab-providers").click();
-  await page.getByRole("button", { name: "Connect a service", exact: true }).click();
-  await page.locator('[data-provider="openai"]').click();
+  await page.locator('.provider-directory [data-provider="openai"]').click();
   const editor = page.locator(".model-services-card .settings-provider-editor");
   await editor.locator("summary", { hasText: "Advanced" }).first().click();
   await editor.getByLabel("Model discovery").selectOption("openai_models");
@@ -439,8 +444,9 @@ test("add provider declares a custom provider in one batch", async ({ page }) =>
   await page.goto("/settings");
   await page.locator("#settings-tab-providers").click();
   await page.getByRole("button", { name: "Connect a service", exact: true }).click();
-  await page.getByRole("button", { name: "Add provider", exact: true }).click();
-  const form = page.locator(".model-services-card .settings-provider-editor");
+  const catalog = page.getByRole("dialog", { name: "Connect a service" });
+  await catalog.getByRole("button", { name: "Custom provider", exact: true }).click();
+  const form = page.locator(".provider-catalog-modal .settings-provider-editor");
   await form.getByLabel("Provider id", { exact: true }).fill("self-hosted-gw");
   await form.getByRole("combobox", { name: "Transport" }).selectOption("openai_chat_completions");
   await form.getByLabel("Base URL", { exact: true }).fill("https://gw.example/v1");
@@ -468,17 +474,17 @@ test("add provider blocks invalid input before writing config", async ({ page })
   await page.goto("/settings");
   await page.locator("#settings-tab-providers").click();
   await page.getByRole("button", { name: "Connect a service", exact: true }).click();
-  await page.getByRole("button", { name: "Add provider", exact: true }).click();
-  const form = page.locator(".model-services-card .settings-provider-editor");
+  await page.getByRole("dialog", { name: "Connect a service" }).getByRole("button", { name: "Custom provider", exact: true }).click();
+  const form = page.locator(".provider-catalog-modal .settings-provider-editor");
   await form.getByLabel("Provider id", { exact: true }).fill("Bad Id");
   await form.getByLabel("Base URL", { exact: true }).fill("not-a-url");
   await form.getByRole("button", { name: "Create provider", exact: true }).click();
-  await expect(page.locator(".model-services-card .settings-save-message")).toContainText("lowercase letters");
+  await expect(form.locator(".settings-save-message")).toContainText("lowercase letters");
   expect(updates).toHaveLength(0);
 
   await form.getByLabel("Provider id", { exact: true }).fill("good-id");
   await form.getByRole("button", { name: "Create provider", exact: true }).click();
-  await expect(page.locator(".model-services-card .settings-save-message")).toContainText("absolute http or https URL");
+  await expect(form.locator(".settings-save-message")).toContainText("absolute http or https URL");
   expect(updates).toHaveLength(0);
 
   await form.getByLabel("Base URL", { exact: true }).fill("https://gw.example/v1");
@@ -493,15 +499,80 @@ test("add provider surfaces a rejected batch and keeps the directory unchanged",
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/settings");
   await page.locator("#settings-tab-providers").click();
-  await page.getByRole("button", { name: "Connect a service", exact: true }).click();
   const directory = page.locator(".provider-directory");
-  await expect(directory.locator("[data-provider]")).toHaveCount(43);
-  await page.getByRole("button", { name: "Add provider", exact: true }).click();
-  const form = page.locator(".model-services-card .settings-provider-editor");
+  await expect(directory.locator("[data-provider]")).toHaveCount(2);
+  await page.getByRole("button", { name: "Connect a service", exact: true }).click();
+  const catalog = page.getByRole("dialog", { name: "Connect a service" });
+  await expect(catalog.locator("[data-provider]")).toHaveCount(43);
+  await catalog.getByRole("button", { name: "Custom provider", exact: true }).click();
+  const form = page.locator(".provider-catalog-modal .settings-provider-editor");
   await form.getByLabel("Provider id", { exact: true }).fill("orphan");
   await form.getByLabel("Base URL", { exact: true }).fill("https://gw.example/v1");
   await form.getByRole("button", { name: "Create provider", exact: true }).click();
-  await expect(page.locator(".model-services-card .settings-save-message")).toContainText("requires providers.orphan.base_url");
-  await expect(directory.locator("[data-provider]")).toHaveCount(43);
+  await expect(form.locator(".settings-save-message")).toContainText("requires providers.orphan.base_url");
+  await expect(directory.locator("[data-provider]")).toHaveCount(2);
   await expect(form).toHaveCount(1);
+});
+
+test("connect a service dialog groups categories, folds brand variants, and toggles hide configured", async ({ page }) => {
+  const richProviders = [
+    provider("openai", true),
+    provider("anthropic", true),
+    provider("openai-codex", false),
+    provider("github-copilot", false),
+    provider("github-copilot-chat-completions", false),
+    provider("deepseek", false),
+    provider("dashscope", false),
+    provider("dashscope-coding-plan", true),
+    provider("dashscope-token-plan", false),
+    provider("volcengine", false),
+    provider("volcengine-coding", false),
+    provider("openrouter", false),
+    { ...provider("ollama", false), credential_kind: "none", credential_source: "none" },
+  ];
+  await setup(page);
+  await page.route("**/api/control/runtime/config", async (route) => {
+    await route.fulfill({
+      json: {
+        ok: true,
+        changed: false,
+        runtime_surface: {
+          model_default: primary,
+          model_fallbacks: [],
+          providers: richProviders,
+          web_search_providers: [],
+        },
+      },
+    });
+  });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto("/settings");
+  await page.locator("#settings-tab-providers").click();
+  await expect(page.locator(".provider-directory [data-provider]")).toHaveCount(3);
+  await page.getByRole("button", { name: "Connect a service", exact: true }).click();
+  const catalog = page.getByRole("dialog", { name: "Connect a service" });
+  await expect(catalog.getByRole("heading", { name: "Subscriptions" })).toBeVisible();
+  await expect(catalog.getByRole("heading", { name: "Model vendors" })).toBeVisible();
+  await expect(catalog.getByRole("heading", { name: "Gateways & relays" })).toBeVisible();
+  await expect(catalog.getByRole("heading", { name: "Local & self-hosted" })).toBeVisible();
+  // DashScope variants fold into one multi-variant card with individual variant chips.
+  await expect(catalog.locator('[data-provider="dashscope-coding-plan"]')).toHaveClass(/is-connected/);
+  await expect(catalog.locator('[data-provider="dashscope-token-plan"]')).toBeVisible();
+  await page.screenshot({ path: "/tmp/holon-provider-catalog-rich.png" });
+
+  // Hide configured removes already-connected providers and chips.
+  await catalog.getByRole("button", { name: "Hide configured", exact: true }).click();
+  await expect(catalog.locator('[data-provider="openai"]')).toHaveCount(0);
+  await expect(catalog.locator('[data-provider="dashscope-coding-plan"]')).toHaveCount(0);
+  await expect(catalog.locator('[data-provider="dashscope-token-plan"]')).toBeVisible();
+
+  // Escape clears search first, then closes dialog.
+  const search = catalog.getByRole("textbox", { name: "Search service name or alias…" });
+  await search.fill("deepseek");
+  await expect(catalog.locator('[data-provider="deepseek"]')).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(search).toHaveValue("");
+  await expect(catalog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(catalog).toBeHidden();
 });

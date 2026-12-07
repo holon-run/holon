@@ -1,8 +1,9 @@
-import { useEffect, useRef } from "react";
-import { ArrowLeft, ArrowRight, CircleCheck, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useRef } from "react";
+import { AlertCircle, ArrowLeft, ArrowRight, CircleCheck, Plus, RefreshCw, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { ModelList } from "../../../components/models/ModelList";
+import { ProviderLogo } from "../../../components/models/ProviderLogo";
 import { Button } from "../../../components/ui/Button";
 import { Card } from "../../../components/ui/Card";
 import { StatusChip } from "../../../components/ui/StatusChip";
@@ -10,6 +11,7 @@ import {
   isBuiltinProviderId,
   providerHasConfiguredCredential,
   providerIsConnected,
+  providerMatchesSearch,
   providerPresentation,
 } from "../../../lib/model-presentation";
 import type {
@@ -19,14 +21,12 @@ import type {
   RuntimeProviderSummary,
 } from "../../../runtime/types";
 import {
-  CUSTOM_PROVIDER_DISCOVERY_KINDS,
-  CUSTOM_PROVIDER_TRANSPORTS,
-  EMPTY_CUSTOM_PROVIDER_DRAFT,
   isProviderKeyCredential,
   providerCredentialReady,
   type CustomProviderDraft,
   type ProviderDraft,
 } from "../settings-helpers";
+import { AddProviderModal } from "./AddProviderModal";
 
 const TRANSPORT_LABELS: Record<string, string> = {
   anthropic_messages: "Anthropic Messages",
@@ -51,18 +51,18 @@ interface ModelProvidersSectionProps {
   onRefreshModels: () => Promise<void>;
   modelDefault: string;
   sortedProviders: RuntimeProviderSummary[];
-  usedProviders: Set<string>;
-  providersWithModels: Set<string>;
+  usedProviders: ReadonlySet<string>;
+  providersWithModels: ReadonlySet<string>;
   providerSearch: string;
   setProviderSearch: (value: string) => void;
-  providerFilter: "connected" | "all";
-  setProviderFilter: (value: "connected" | "all") => void;
+  providerCatalogOpen: boolean;
+  setProviderCatalogOpen: (open: boolean) => void;
   editingProvider: string | null;
-  setEditingProvider: (value: string | null) => void;
+  setEditingProvider: (providerId: string | null) => void;
   customProviderDraft: CustomProviderDraft | null;
   setCustomProviderDraft: React.Dispatch<React.SetStateAction<CustomProviderDraft | null>>;
   customProviderMessage?: string;
-  setCustomProviderMessage: (value: string | undefined) => void;
+  setCustomProviderMessage: (message: string | undefined) => void;
   providerDrafts: Record<string, ProviderDraft>;
   apiKeyDrafts: Record<string, string>;
   setApiKeyDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
@@ -72,14 +72,14 @@ interface ModelProvidersSectionProps {
   runtimeConfigSaving: boolean;
   credentialStoreLoading: boolean;
   codexDeviceLogin: CodexDeviceLoginState;
-  onSetDeviceLoginProviderId: (providerId: string) => void;
+  onSetDeviceLoginProviderId: (providerId: string | null) => void;
   onStartCodexDeviceLogin: (providerId?: string) => Promise<void>;
   onClearCodexDeviceLogin: () => void;
   isCredentialProfileConfigured: (profile: string) => boolean;
   onUpdateProviderDraft: (providerId: string, patch: Partial<ProviderDraft>) => void;
   onSaveProviderConfig: (providerId: string) => Promise<void>;
   onRemoveProviderConfig: (providerId: string) => Promise<void>;
-  onRemoveApiKey: (providerId: string, credentialProfile: string) => Promise<void>;
+  onRemoveApiKey: (providerId: string, profile: string) => Promise<void>;
   onCreateCustomProvider: () => Promise<void>;
   onSelectAsDefaultModel: (routeRef: string) => Promise<void>;
 }
@@ -96,8 +96,8 @@ export function ModelProvidersSection({
   providersWithModels,
   providerSearch,
   setProviderSearch,
-  providerFilter,
-  setProviderFilter,
+  providerCatalogOpen,
+  setProviderCatalogOpen,
   editingProvider,
   setEditingProvider,
   customProviderDraft,
@@ -129,32 +129,54 @@ export function ModelProvidersSection({
   const providerBackRef = useRef<HTMLButtonElement>(null);
   const lastProviderRef = useRef<string | null>(null);
 
-  const visibleProviders = sortedProviders
-    .filter((provider) => {
-      const searchTarget = `${providerPresentation(provider.id).search} ${provider.baseUrl ?? ""}`.toLowerCase();
-      return (
-        (providerFilter === "all" || providerIsConnected(provider, usedProviders))
-        && providerSearch
-          .toLowerCase()
-          .trim()
-          .split(/\s+/)
-          .every((word) => searchTarget.includes(word))
-      );
-    })
-    .sort((a, b) => {
-      const connectedDiff =
-        Number(providerIsConnected(b, usedProviders)) - Number(providerIsConnected(a, usedProviders));
-      return connectedDiff || providerPresentation(a.id).label.localeCompare(providerPresentation(b.id).label);
-    });
+  const connectedProviders = useMemo(
+    () =>
+      sortedProviders
+        .filter((provider) => providerIsConnected(provider, usedProviders))
+        .sort((a, b) => {
+          const readyA =
+            providerHasConfiguredCredential(a)
+            || (a.credentialKind === "none" && a.configuredInConfig);
+          const readyB =
+            providerHasConfiguredCredential(b)
+            || (b.credentialKind === "none" && b.configuredInConfig);
+          const readyDiff = Number(readyB) - Number(readyA);
+          return readyDiff || providerPresentation(a.id).label.localeCompare(providerPresentation(b.id).label);
+        }),
+    [sortedProviders, usedProviders],
+  );
+
+  const visibleProviders = useMemo(
+    () => connectedProviders.filter((provider) => providerMatchesSearch(provider, providerSearch)),
+    [connectedProviders, providerSearch],
+  );
+
+  const showConnectedSearch = connectedProviders.length > 4 || providerSearch.trim().length > 0;
 
   useEffect(() => {
-    if (editingProvider) providerBackRef.current?.focus();
-    else if (lastProviderRef.current) {
-      const row = Array.from(providerDirectoryRef.current?.querySelectorAll<HTMLButtonElement>("button[data-provider]") ?? [])
-        .find((button) => button.dataset.provider === lastProviderRef.current);
+    if (editingProvider) {
+      providerBackRef.current?.focus();
+    } else if (!providerCatalogOpen && lastProviderRef.current) {
+      const row = Array.from(
+        providerDirectoryRef.current?.querySelectorAll<HTMLButtonElement>("button[data-provider]") ?? [],
+      ).find((button) => button.dataset.provider === lastProviderRef.current);
       row?.focus();
     }
-  }, [editingProvider]);
+  }, [editingProvider, providerCatalogOpen]);
+
+  function openCatalog() {
+    setCustomProviderDraft(null);
+    setCustomProviderMessage(undefined);
+    setProviderCatalogOpen(true);
+  }
+
+  function handleSelectFromCatalog(providerId: string) {
+    lastProviderRef.current = providerId;
+    setProviderCatalogOpen(false);
+    setCustomProviderDraft(null);
+    setCustomProviderMessage(undefined);
+    setEditingProvider(providerId);
+  }
 
   return (
     <div className="settings-section-stack">
@@ -163,21 +185,28 @@ export function ModelProvidersSection({
           <div className="settings-card-head">
             <div>
               <span className="eyebrow">{t("settings.modelsProvidersLabel")}</span>
-              <h2>{t("settings.modelProviders")}</h2>
+              <div className="provider-heading-row">
+                <h2>{t("settings.modelProviders")}</h2>
+                {surface && connectedProviders.length > 0 ? (
+                  <span className="provider-heading-count">
+                    {t("modelUi.connectedServicesCount", { count: connectedProviders.length })}
+                  </span>
+                ) : null}
+              </div>
             </div>
-            <Button
-              type="button"
-              variant="secondary"
-              onClick={() => {
-                setEditingProvider(null);
-                setProviderFilter("all");
-                setProviderSearch("");
-              }}
-            >
-              {t("modelUi.connectService")}
-            </Button>
+            {surface && connectedProviders.length > 0 ? (
+              <Button
+                type="button"
+                variant="accent"
+                onClick={openCatalog}
+              >
+                <Plus size={15} aria-hidden="true" />
+                {t("modelUi.connectService")}
+              </Button>
+            ) : null}
           </div>
         ) : null}
+
         {!surface ? (
           <div className="settings-callout">
             <strong>{t("settings.providerConfigUnavailable")}</strong>
@@ -187,142 +216,35 @@ export function ModelProvidersSection({
           <div className="settings-provider-list">
             {editingProvider === null ? (
               <div ref={providerDirectoryRef} className="provider-directory">
-                <div className="provider-directory-toolbar">
-                  <input
-                    aria-label={t("modelUi.searchProviders")}
-                    placeholder={t("modelUi.searchProviders")}
-                    value={providerSearch}
-                    onChange={(event) => setProviderSearch(event.target.value)}
-                  />
-                  <div className="provider-directory-filters" role="group" aria-label={t("modelUi.services")}>
-                    {(["connected", "all"] as const).map((filter) => (
-                      <button
-                        key={filter}
-                        type="button"
-                        aria-pressed={providerFilter === filter}
-                        onClick={() => setProviderFilter(filter)}
-                      >
-                        {t(`modelUi.${filter}`)}
-                      </button>
-                    ))}
+                {showConnectedSearch ? (
+                  <div className="provider-directory-toolbar">
+                    <div className="provider-directory-search-field">
+                      <Search size={14} className="provider-directory-search-icon" aria-hidden="true" />
+                      <input
+                        aria-label={t("modelUi.searchConnectedProviders")}
+                        placeholder={t("modelUi.searchConnectedProviders")}
+                        value={providerSearch}
+                        onChange={(event) => setProviderSearch(event.target.value)}
+                      />
+                      {providerSearch ? (
+                        <button
+                          type="button"
+                          className="provider-directory-search-clear"
+                          aria-label={t("modelUi.clearSearch")}
+                          onClick={() => setProviderSearch("")}
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    onClick={() => {
-                      setCustomProviderMessage(undefined);
-                      setCustomProviderDraft((prev) => (prev ? null : { ...EMPTY_CUSTOM_PROVIDER_DRAFT }));
-                    }}
-                  >
-                    {t("settings.addProvider")}
-                  </Button>
-                </div>
-                {customProviderDraft ? (
-                  <form
-                    className="settings-provider-editor"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      void onCreateCustomProvider();
-                    }}
-                  >
-                    <header>
-                      <div>
-                        <strong>{t("settings.addProvider")}</strong>
-                        <small>{t("settings.addProviderHint")}</small>
-                      </div>
-                    </header>
-                    <div className="settings-form-row">
-                      <label>
-                        <span>{t("settings.providerId")}</span>
-                        <input
-                          value={customProviderDraft.id}
-                          placeholder="my-gateway"
-                          onChange={(event) => setCustomProviderDraft({ ...customProviderDraft, id: event.target.value })}
-                        />
-                      </label>
-                      <label>
-                        <span>{t("settings.transportLabel")}</span>
-                        <select
-                          value={customProviderDraft.transport}
-                          onChange={(event) =>
-                            setCustomProviderDraft({
-                              ...customProviderDraft,
-                              transport: event.target.value as CustomProviderDraft["transport"],
-                            })
-                          }
-                        >
-                          {CUSTOM_PROVIDER_TRANSPORTS.map((transport) => (
-                            <option key={transport} value={transport}>
-                              {transport}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    </div>
-                    <div className="settings-form-row">
-                      <label>
-                        <span>{t("settings.baseUrl")}</span>
-                        <input
-                          value={customProviderDraft.baseUrl}
-                          placeholder="https://gateway.example/v1"
-                          onChange={(event) => setCustomProviderDraft({ ...customProviderDraft, baseUrl: event.target.value })}
-                        />
-                      </label>
-                      <label>
-                        <span>{t("settings.apiKeyLabel")}</span>
-                        <input
-                          type="password"
-                          value={customProviderDraft.apiKey}
-                          onChange={(event) => setCustomProviderDraft({ ...customProviderDraft, apiKey: event.target.value })}
-                        />
-                      </label>
-                    </div>
-                    <div className="settings-form-row">
-                      <label>
-                        <span>{t("settings.discoveryKind")}</span>
-                        <select
-                          value={customProviderDraft.discoveryKind}
-                          onChange={(event) =>
-                            setCustomProviderDraft({
-                              ...customProviderDraft,
-                              discoveryKind: event.target.value as (typeof CUSTOM_PROVIDER_DISCOVERY_KINDS)[number],
-                            })
-                          }
-                        >
-                          <option value="openai_models">{t("settings.discoveryKindOpenAiModels")}</option>
-                          <option value="disabled">{t("settings.discoveryKindDisabled")}</option>
-                        </select>
-                      </label>
-                      <label>
-                        <span>{t("settings.discoveryPath")}</span>
-                        <input
-                          value={customProviderDraft.discoveryPath}
-                          placeholder="/v1/models"
-                          disabled={customProviderDraft.discoveryKind === "disabled"}
-                          onChange={(event) => setCustomProviderDraft({ ...customProviderDraft, discoveryPath: event.target.value })}
-                        />
-                      </label>
-                    </div>
-                    <div className="settings-actions">
-                      <Button type="submit" disabled={runtimeConfigSaving || runtimeConfigLoading}>
-                        {t("settings.createProvider")}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        onClick={() => {
-                          setCustomProviderDraft(null);
-                          setCustomProviderMessage(undefined);
-                        }}
-                      >
-                        {t("common.cancel")}
-                      </Button>
-                    </div>
-                  </form>
                 ) : null}
+
                 {visibleProviders.map((provider) => {
                   const name = providerPresentation(provider.id);
-                  const count = modelCatalog.options.filter((model) => model.routeProvider === provider.id && model.available).length;
+                  const count = modelCatalog.options.filter(
+                    (model) => model.routeProvider === provider.id && model.available,
+                  ).length;
                   const isCustom = !isBuiltinProviderId(provider.id);
                   const showBaseUrl = isCustom || provider.credentialKind === "none";
                   const sourceNote = isCustom
@@ -337,27 +259,34 @@ export function ModelProvidersSection({
                     showBaseUrl ? provider.baseUrl : "",
                     sourceNote,
                   ].filter(Boolean);
-                  const isHighlighted =
+                  const isReady =
                     providerHasConfiguredCredential(provider)
                     || (provider.credentialKind === "none" && provider.configuredInConfig);
                   return (
                     <button
                       key={provider.id}
                       type="button"
-                      className={`provider-directory-row${isHighlighted ? " is-configured" : ""}`}
+                      className={`provider-directory-row${isReady ? " is-configured" : " is-warning"}`}
                       data-provider={provider.id}
                       onClick={() => {
                         lastProviderRef.current = provider.id;
                         setEditingProvider(provider.id);
                       }}
                     >
-                      <span>
+                      <ProviderLogo providerId={provider.id} size="md" />
+                      <span className="provider-directory-identity">
                         <strong>{name.name}</strong>
                         {metaParts.length > 0 ? <small>{metaParts.join(" · ")}</small> : null}
                       </span>
                       <span className="provider-directory-status">
-                        <span className={`provider-directory-status-line${isHighlighted ? " is-configured" : ""}`}>
-                          {isHighlighted ? <CircleCheck size={13} aria-hidden="true" /> : null}
+                        <span
+                          className={`provider-directory-status-line${isReady ? " is-configured" : " is-warning"}`}
+                        >
+                          {isReady ? (
+                            <CircleCheck size={13} aria-hidden="true" />
+                          ) : (
+                            <AlertCircle size={13} aria-hidden="true" />
+                          )}
                           {t(
                             provider.credentialKind === "none"
                               ? "modelUi.noAuth"
@@ -368,26 +297,38 @@ export function ModelProvidersSection({
                         </span>
                         <small>{t("modelUi.modelCount", { count })}</small>
                       </span>
-                      <ArrowRight size={16} />
+                      <ArrowRight size={16} className="provider-directory-chevron" aria-hidden="true" />
                     </button>
                   );
                 })}
-                {!visibleProviders.length ? (
+
+                {connectedProviders.length === 0 ? (
+                  <div className="provider-empty-state">
+                    <strong>{t("modelUi.noConnectedProvidersTitle")}</strong>
+                    <p>{t("modelUi.noConnectedProvidersHint")}</p>
+                    <Button type="button" variant="accent" onClick={openCatalog}>
+                      <Plus size={15} aria-hidden="true" />
+                      {t("modelUi.connectService")}
+                    </Button>
+                  </div>
+                ) : !visibleProviders.length ? (
                   <div className="settings-callout">
                     <span>{t("modelUi.noProviders")}</span>
-                    <button
-                      type="button"
-                      className="model-browser-more"
-                      onClick={() => {
-                        setProviderFilter("all");
-                        setProviderSearch("");
-                      }}
-                    >
-                      {t("modelUi.allServices")}
-                    </button>
+                    <div className="settings-actions">
+                      <Button type="button" variant="outline" size="sm" onClick={() => setProviderSearch("")}>
+                        {t("modelUi.clearSearch")}
+                      </Button>
+                      <Button type="button" variant="secondary" size="sm" onClick={openCatalog}>
+                        <Plus size={14} aria-hidden="true" />
+                        {t("modelUi.connectService")}
+                      </Button>
+                    </div>
                   </div>
                 ) : null}
-                <p className="settings-hint">{t("modelUi.credentialHint")}</p>
+
+                {connectedProviders.length > 0 ? (
+                  <p className="settings-hint">{t("modelUi.credentialHint")}</p>
+                ) : null}
               </div>
             ) : (
               <div className="settings-provider-back-bar">
@@ -397,12 +338,25 @@ export function ModelProvidersSection({
                   className="model-browser-more provider-back"
                   onClick={() => setEditingProvider(null)}
                 >
-                  <ArrowLeft size={15} />
+                  <ArrowLeft size={15} aria-hidden="true" />
                   {t("modelUi.backServices")}
                 </button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={openCatalog}
+                >
+                  <Plus size={14} aria-hidden="true" />
+                  {t("modelUi.connectService")}
+                </Button>
               </div>
             )}
-            {customProviderMessage ? <span className="settings-save-message">{customProviderMessage}</span> : null}
+
+            {customProviderMessage && !providerCatalogOpen ? (
+              <span className="settings-save-message">{customProviderMessage}</span>
+            ) : null}
+
             {sortedProviders
               .filter((provider) => provider.id === editingProvider)
               .map((provider) => {
@@ -451,18 +405,21 @@ export function ModelProvidersSection({
                       }}
                     >
                       <header className="settings-provider-detail-head">
-                        <div className="settings-provider-detail-title">
-                          <h2>{providerPresentation(provider.id).label}</h2>
-                          <div className="settings-provider-meta-pills">
-                            <code>{provider.id}</code>
-                            <span>{formatTransportLabel(provider.transport)}</span>
-                            <span>
-                              {isCustom
-                                ? t("settings.providerSourceCustom")
-                                : provider.configuredInConfig
-                                  ? t("settings.providerSourceConfig")
-                                  : t("settings.builtinDefaults")}
-                            </span>
+                        <div className="settings-provider-detail-brand">
+                          <ProviderLogo providerId={provider.id} size="lg" />
+                          <div className="settings-provider-detail-title">
+                            <h2>{providerPresentation(provider.id).label}</h2>
+                            <div className="settings-provider-meta-pills">
+                              <code>{provider.id}</code>
+                              <span>{formatTransportLabel(provider.transport)}</span>
+                              <span>
+                                {isCustom
+                                  ? t("settings.providerSourceCustom")
+                                  : provider.configuredInConfig
+                                    ? t("settings.providerSourceConfig")
+                                    : t("settings.builtinDefaults")}
+                              </span>
+                            </div>
                           </div>
                         </div>
                         <StatusChip tone={statusTone}>{statusLabel}</StatusChip>
@@ -790,6 +747,23 @@ export function ModelProvidersSection({
           </div>
         )}
       </Card>
+
+      {surface ? (
+        <AddProviderModal
+          open={providerCatalogOpen}
+          providers={sortedProviders}
+          usedProviders={usedProviders}
+          customProviderDraft={customProviderDraft}
+          setCustomProviderDraft={setCustomProviderDraft}
+          customProviderMessage={customProviderMessage}
+          setCustomProviderMessage={setCustomProviderMessage}
+          runtimeConfigSaving={runtimeConfigSaving}
+          credentialStoreLoading={credentialStoreLoading}
+          onSelectProvider={handleSelectFromCatalog}
+          onCreateCustomProvider={onCreateCustomProvider}
+          onClose={() => setProviderCatalogOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }
