@@ -391,9 +391,11 @@ capped at 64 rows; document/FTS mutation loops also yield at a cooperative
 or commit, nor a hard wall-clock latency guarantee. The foreground five-second
 queue/retry deadline is unchanged.
 
-These bounds cover shared-index writer turns. Acknowledged runtime outbox GC
-still runs separately in the runtime database after the index commit; the
-index coordinator does not preempt or bound that existing best-effort operation.
+These bounds cover shared-index writer turns. The `holon-memory-index` crate
+coordinates refresh, rebuild completion, and outbox acknowledgment. Runtime
+supplies scoped source reads, curated Markdown paths, and its outbox
+repository. Best-effort outbox GC runs through that repository after the
+index commits the contiguous applied prefix or the rebuild checkpoint.
 
 The rebuild captures the runtime outbox produced watermark at start. Finalize
 advances the applied cursor monotonically to at least that watermark and only

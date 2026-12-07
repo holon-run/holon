@@ -1,36 +1,160 @@
+use std::cell::{Cell, RefCell};
+
 use super::*;
 use crate::maintenance::{
-    IndexOutboxChange, RebuildAdvance, RebuildPage, RebuildSourceRecord, RebuildSources,
+    consume_initial_dirty_marker, IndexOutbox, IndexOutboxChange, MaintenanceSources,
+    MemoryMarkdownSource, OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources,
     RebuildStart,
 };
 use crate::test_support::{maintenance_test_documents, maintenance_test_job};
 use tempfile::tempdir;
 
-struct ExistingRebuild;
+const AGENT_ID: &str = "default";
+const RUNTIME_ID: &str = "test-runtime";
 
-impl RebuildSources for ExistingRebuild {
-    fn start(&self, _: &str) -> Result<RebuildStart> {
-        anyhow::bail!("fixture already has a persisted rebuild");
-    }
+struct TestSources<'a> {
+    indexes_dir: &'a Path,
+    sequences: RefCell<Vec<i64>>,
+    acknowledgments: RefCell<Vec<i64>>,
+    failed_sequence: Cell<Option<i64>>,
+    rebuild_watermark: i64,
+    document: Option<MemoryDocument>,
+}
 
-    fn consume_initial_dirty_marker(&self, _: &RebuildJob) -> Result<()> {
-        anyhow::bail!("resuming a rebuild must not consume a new dirty marker");
-    }
-
-    fn read_page(&self, _: RebuildPage<'_>) -> Result<Vec<RebuildSourceRecord>> {
-        anyhow::bail!("maintenance phases must not fetch source pages");
+impl<'a> TestSources<'a> {
+    fn new(indexes_dir: &'a Path) -> Self {
+        Self {
+            indexes_dir,
+            sequences: RefCell::default(),
+            acknowledgments: RefCell::default(),
+            failed_sequence: Cell::default(),
+            rebuild_watermark: 0,
+            document: None,
+        }
     }
 }
 
-fn advance_existing_rebuild(index: &mut IndexStore, limit: usize) -> Result<bool> {
-    match index.advance_rebuild(&ExistingRebuild, "default", limit)? {
-        RebuildAdvance::Idle => Ok(false),
-        RebuildAdvance::Pending => Ok(true),
-        RebuildAdvance::ReadyToFinalize(job) => {
-            index.finalize_rebuild(&job, "test-runtime", Utc::now())?;
-            Ok(false)
+impl IndexOutbox for &TestSources<'_> {
+    fn cursor_runtime_id(&self) -> String {
+        RUNTIME_ID.into()
+    }
+
+    fn read_after(
+        &self,
+        agent_id: &str,
+        cursor: i64,
+        limit: usize,
+    ) -> Result<impl ExactSizeIterator<Item = IndexOutboxChange>> {
+        assert_eq!(agent_id, AGENT_ID);
+        let rows: Vec<_> = self
+            .sequences
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|&sequence| sequence > cursor)
+            .take(limit)
+            .collect();
+        Ok(rows.into_iter().map(|change_seq| {
+            let source_ref = format!("message:{change_seq}");
+            IndexOutboxChange {
+                change_seq,
+                source: PendingSource {
+                    document_key: document_key_for(AGENT_ID, &source_ref),
+                    source_ref,
+                    source_kind: "message".into(),
+                    source_id: change_seq.to_string(),
+                    operation: "delete".into(),
+                },
+            }
+        }))
+    }
+
+    fn delete_acknowledged_through(&self, agent_id: &str, through_change_seq: i64) -> Result<()> {
+        assert_eq!(agent_id, AGENT_ID);
+        let reader = IndexStore::open_reader_in(self.indexes_dir, WriterMetrics::default())?;
+        assert!(
+            reader.cursor(RUNTIME_ID, agent_id, MEMORY_INDEX_OUTBOX_CURSOR)? >= through_change_seq
+        );
+        self.acknowledgments.borrow_mut().push(through_change_seq);
+        self.sequences
+            .borrow_mut()
+            .retain(|&sequence| sequence > through_change_seq);
+        Ok(())
+    }
+}
+
+impl RebuildSources for TestSources<'_> {
+    fn start(&self, agent_id: &str) -> Result<RebuildStart> {
+        assert_eq!(agent_id, AGENT_ID);
+        Ok(RebuildStart {
+            generation: "test-generation".into(),
+            runtime_high_watermark: self.rebuild_watermark,
+            now: Utc::now(),
+        })
+    }
+
+    fn consume_initial_dirty_marker(&self, job: &RebuildJob) -> Result<()> {
+        consume_initial_dirty_marker(self.indexes_dir, job)
+    }
+
+    fn read_page(&self, page: RebuildPage<'_>) -> Result<Vec<RebuildSourceRecord>> {
+        let document = self.document.as_ref().expect("expected no source scans");
+        if page.source_kind != document.source_kind || !page.cursor.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![RebuildSourceRecord {
+            cursor: document.source_ref.clone(),
+            documents: vec![document.clone()],
+            document_offset: 0,
+            total_documents: 1,
+        }])
+    }
+}
+
+impl MaintenanceSources for TestSources<'_> {
+    fn agent_id(&self) -> &str {
+        AGENT_ID
+    }
+
+    fn indexes_dir(&self) -> &Path {
+        self.indexes_dir
+    }
+
+    fn open_outbox(&self) -> Result<Option<impl IndexOutbox>> {
+        Ok(Some(self))
+    }
+
+    fn prepare_pending_source(&self, source: &PendingSource) -> Result<PreparedPendingSource> {
+        if let Some(failed) = self.failed_sequence.get() {
+            let sequence = source.source_id.parse::<i64>()?;
+            assert!(sequence <= failed, "consumer advanced past the failed row");
+            anyhow::ensure!(sequence != failed, "test preparation failed");
+        }
+        match &self.document {
+            Some(document) if document.source_ref == source.source_ref => {
+                Ok(PreparedPendingSource::Upsert(document.clone()))
+            }
+            _ => Ok(PreparedPendingSource::Delete),
         }
     }
+
+    fn markdown_sources(&self) -> Vec<MemoryMarkdownSource> {
+        Vec::new()
+    }
+}
+
+fn advance_existing_rebuild(
+    index: &mut IndexStore,
+    indexes_dir: &Path,
+    limit: usize,
+) -> Result<bool> {
+    index.refresh_bounded(
+        &TestSources::new(indexes_dir),
+        None,
+        limit,
+        &mut OutboxConsumption::default(),
+    )?;
+    Ok(index.rebuild_job(AGENT_ID)?.is_some())
 }
 
 #[test]
@@ -53,7 +177,7 @@ fn maintenance_legacy_finalize_cleans_in_slices_before_completion() -> Result<()
             params![job.agent_id, job.generation, key],
         )?;
     }
-    assert!(advance_existing_rebuild(&mut index, 7)?);
+    assert!(advance_existing_rebuild(&mut index, directory.path(), 7)?);
     let progress = index.rebuild_job("default")?.unwrap();
     assert_eq!(progress.phase, MEMORY_INDEX_REBUILD_PHASE_CLEANUP_PENDING);
     assert!(!progress.source_cursor.is_empty());
@@ -71,7 +195,7 @@ fn maintenance_legacy_finalize_cleans_in_slices_before_completion() -> Result<()
         progress.source_cursor
     );
     for _ in 0..128 {
-        if !advance_existing_rebuild(&mut index, 7)? {
+        if !advance_existing_rebuild(&mut index, directory.path(), 7)? {
             break;
         }
     }
@@ -124,7 +248,7 @@ fn maintenance_prune_bounds_seen_candidates_and_resumes_repair() -> Result<()> {
         keys[5]
     );
     for _ in 0..256 {
-        if !advance_existing_rebuild(&mut index, 3)? {
+        if !advance_existing_rebuild(&mut index, directory.path(), 3)? {
             break;
         }
     }
@@ -155,54 +279,131 @@ fn maintenance_prune_bounds_seen_candidates_and_resumes_repair() -> Result<()> {
 fn outbox_batches_stop_at_failed_preparation_and_retry_from_committed_cursor() -> Result<()> {
     let directory = tempdir()?;
     let mut index = IndexStore::open_in(directory.path(), WriterMetrics::default())?;
-    let changes = || {
-        [3, 7, 12].into_iter().map(|change_seq| {
-            let source_ref = format!("message:{change_seq}");
-            IndexOutboxChange {
-                change_seq,
-                source: PendingSource {
-                    document_key: document_key_for("default", &source_ref),
-                    source_ref,
-                    source_kind: "message".into(),
-                    source_id: change_seq.to_string(),
-                    operation: "delete".into(),
-                },
-            }
-        })
-    };
-    let first =
-        index.apply_outbox_prefix(
-            "runtime",
-            "default",
-            0,
-            &mut changes(),
-            &|source| match source.source_id.as_str() {
-                "3" => Ok(PreparedPendingSource::Delete),
-                "7" => anyhow::bail!("test preparation failed"),
-                _ => panic!("consumer must stop before the next row"),
-            },
-        );
-    assert_eq!(first.acknowledged_through, 3);
-    let error = format!("{:#}", first.error.expect("failed preparation"));
+    let sources = TestSources::new(directory.path());
+    *sources.sequences.borrow_mut() = vec![3, 7, 12];
+    sources.failed_sequence.set(Some(7));
+    let mut consumption = OutboxConsumption::default();
+
+    let error = index
+        .refresh_bounded(&sources, None, 3, &mut consumption)
+        .expect_err("failed preparation must stop the refresh");
+    let error = format!("{error:#}");
     assert!(error.contains("change_seq=7"));
     assert!(error.contains("test preparation failed"));
+    assert_eq!(consumption.error_count, 1);
+    assert!(!consumption.reached_limit);
     assert_eq!(
-        index.cursor("runtime", "default", MEMORY_INDEX_OUTBOX_CURSOR)?,
+        index.cursor(RUNTIME_ID, AGENT_ID, MEMORY_INDEX_OUTBOX_CURSOR)?,
         3
     );
+    assert_eq!(*sources.acknowledgments.borrow(), [3]);
+    assert_eq!(*sources.sequences.borrow(), [7, 12]);
 
-    let retry = index.apply_outbox_prefix(
-        "runtime",
-        "default",
-        3,
-        &mut changes().filter(|row| row.change_seq > 3),
-        &|_| Ok(PreparedPendingSource::Delete),
-    );
-    assert!(retry.error.is_none());
-    assert_eq!(retry.acknowledged_through, 12);
+    sources.failed_sequence.set(None);
+    index.refresh_bounded(&sources, None, 2, &mut consumption)?;
+    assert_eq!(consumption.error_count, 0);
+    assert!(consumption.reached_limit);
     assert_eq!(
-        index.cursor("runtime", "default", MEMORY_INDEX_OUTBOX_CURSOR)?,
+        index.cursor(RUNTIME_ID, AGENT_ID, MEMORY_INDEX_OUTBOX_CURSOR)?,
         12
     );
+    assert_eq!(*sources.acknowledgments.borrow(), [3, 12]);
+    assert!(sources.sequences.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn pending_source_snapshot_does_not_apply_after_same_key_reenqueue() -> Result<()> {
+    let directory = tempdir()?;
+    let mut index = IndexStore::open_in(directory.path(), WriterMetrics::default())?;
+    let source_ref = "message:maintenance-0000";
+    let document_key = maintenance_test_documents(&index, AGENT_ID, 1)?.remove(0);
+    index.enqueue_source(
+        AGENT_ID,
+        "message",
+        "maintenance-0000",
+        source_ref,
+        "delete",
+        None,
+        "test_stale_delete",
+    )?;
+    let stale = index
+        .pending_sources_for_agent_with_limit(AGENT_ID, 1)?
+        .remove(0);
+    index.enqueue_upsert(AGENT_ID, "message", "maintenance-0000", source_ref)?;
+    index.consume_pending_source_snapshot(&stale, &Ok(PreparedPendingSource::Delete))?;
+
+    let (operation, revision): (String, i64) = index.connection.query_row(
+        "SELECT operation, revision FROM memory_index_pending_sources WHERE document_key = ?1",
+        [&document_key],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(operation, "upsert");
+    assert!(revision > stale.revision);
+    let document_exists: bool = index.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_documents WHERE document_key = ?1)",
+        [&document_key],
+        |row| row.get(0),
+    )?;
+    assert!(document_exists);
+    index.refresh_bounded(
+        &TestSources::new(directory.path()),
+        None,
+        10,
+        &mut OutboxConsumption::default(),
+    )?;
+    assert!(index.pending_sources_for_agent(AGENT_ID)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rebuild_repairs_incomplete_projection_before_acknowledging_the_watermark() -> Result<()> {
+    for missing_part in ["document", "row_map", "fts_row"] {
+        let directory = tempdir()?;
+        let mut index = IndexStore::open_in(directory.path(), WriterMetrics::default())?;
+        let mut sources = TestSources::new(directory.path());
+        sources.rebuild_watermark = 7;
+        sources.document = Some(MemoryDocument {
+            source_ref: "message:rebuild-fixture".into(),
+            source_kind: "message".into(),
+            scope_kind: "agent".into(),
+            workspace_id: None,
+            agent_id: AGENT_ID.into(),
+            source_path: None,
+            title: "test source".into(),
+            body: format!("missing {missing_part} rebuild sentinel"),
+            sanitized_excerpt: "test source".into(),
+            updated_at: Utc::now(),
+            metadata: Value::Null,
+        });
+        *sources.sequences.borrow_mut() = vec![3, 7, 12];
+        index.rebuild(&sources, None)?;
+
+        let document_key = document_key_for(AGENT_ID, "message:rebuild-fixture");
+        let delete = match missing_part {
+            "document" => "DELETE FROM memory_documents WHERE document_key = ?1",
+            "row_map" => "DELETE FROM memory_documents_fts_rows WHERE document_key = ?1",
+            "fts_row" => "DELETE FROM memory_documents_fts
+                WHERE rowid = (SELECT fts_rowid FROM memory_documents_fts_rows WHERE document_key = ?1)",
+            _ => unreachable!(),
+        };
+        index.connection.execute(delete, [&document_key])?;
+        index.rebuild(&sources, None)?;
+
+        for table in [
+            "memory_documents",
+            "memory_documents_fts",
+            "memory_documents_fts_rows",
+        ] {
+            let count: i64 = index.connection.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE document_key = ?1"),
+                [&document_key],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 1, "{table} must recover a missing {missing_part}");
+        }
+        assert_eq!(*sources.acknowledgments.borrow(), [7, 7]);
+        assert_eq!(*sources.sequences.borrow(), [12]);
+    }
     Ok(())
 }
