@@ -2847,65 +2847,71 @@ mod tests {
     }
 
     #[test]
-    fn session_credential_accepts_bearer_or_session_cookie() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer session-secret"),
-        );
-        assert_eq!(
-            session_credential(&headers).as_deref(),
-            Some("session-secret")
-        );
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::COOKIE,
-            HeaderValue::from_static("theme=dark; holon_session=cookie-secret"),
-        );
-        assert_eq!(
-            session_credential(&headers).as_deref(),
-            Some("cookie-secret")
-        );
-    }
-
-    #[test]
-    fn session_credential_rejects_empty_or_wrong_credentials() {
-        for value in ["Bearer ", "Basic session-secret"] {
+    fn session_credential_extracts_valid_and_rejects_invalid_headers() {
+        for (case, header_name, value, expected) in [
+            (
+                "bearer",
+                header::AUTHORIZATION,
+                "Bearer session-secret",
+                Some("session-secret"),
+            ),
+            (
+                "session_cookie",
+                header::COOKIE,
+                "theme=dark; holon_session=cookie-secret",
+                Some("cookie-secret"),
+            ),
+            ("empty_bearer", header::AUTHORIZATION, "Bearer ", None),
+            (
+                "basic_auth",
+                header::AUTHORIZATION,
+                "Basic session-secret",
+                None,
+            ),
+            (
+                "empty_session_cookie",
+                header::COOKIE,
+                "holon_session=; theme=dark",
+                None,
+            ),
+        ] {
             let mut headers = HeaderMap::new();
-            headers.insert(header::AUTHORIZATION, HeaderValue::from_static(value));
-            assert!(session_credential(&headers).is_none(), "{value}");
+            headers.insert(header_name, HeaderValue::from_static(value));
+            assert_eq!(
+                session_credential(&headers).as_deref(),
+                expected,
+                "case={case}"
+            );
         }
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::COOKIE,
-            HeaderValue::from_static("holon_session=; theme=dark"),
-        );
-        assert!(session_credential(&headers).is_none());
     }
 
     #[test]
-    fn auth_error_codes_distinguish_session_failures() {
-        assert_eq!(
-            auth_error_code("invalid or expired session"),
-            "session_invalid_or_expired"
-        );
-        assert_eq!(
-            auth_error_code("session is expired or revoked"),
-            "session_expired_or_revoked"
-        );
-        assert_eq!(
-            auth_error_code("session user is disabled"),
-            "session_user_disabled"
-        );
-        assert_eq!(auth_error_code("invalid control token"), "auth_required");
-    }
-
-    #[test]
-    fn auth_required_preserves_stable_code_and_exposes_reason_code() {
+    fn auth_error_codes_and_response_preserve_stable_code_and_reason() {
+        for (case, message, expected_code) in [
+            (
+                "invalid_or_expired",
+                "invalid or expired session",
+                "session_invalid_or_expired",
+            ),
+            (
+                "expired_or_revoked",
+                "session is expired or revoked",
+                "session_expired_or_revoked",
+            ),
+            (
+                "user_disabled",
+                "session user is disabled",
+                "session_user_disabled",
+            ),
+            (
+                "fallback_control_token",
+                "invalid control token",
+                "auth_required",
+            ),
+        ] {
+            assert_eq!(auth_error_code(message), expected_code, "case={case}");
+        }
         let (status, Json(body)) = auth_required("invalid or expired session");
-
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["code"], "auth_required");
         assert_eq!(
@@ -2946,55 +2952,58 @@ mod tests {
     }
 
     #[test]
-    fn authenticate_session_falls_back_to_cookie_when_bearer_is_stale() {
+    fn authenticate_session_prefers_bearer_falls_back_to_cookie_and_rejects_stale() {
         let (_home, host, session_secret) = oidc_test_host_with_session();
         let app = AppState::for_tcp(host);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer stale-static-token"),
-        );
-        headers.insert(
-            header::COOKIE,
-            HeaderValue::from_str(&format!("theme=dark; holon_session={session_secret}")).unwrap(),
-        );
-        let session = authenticate_session(&headers, &app)
-            .expect("valid cookie should authenticate when the bearer token is stale");
-        assert_eq!(session.user_id, "user-1");
-    }
+        let valid_bearer = format!("Bearer {session_secret}");
+        let valid_cookie = format!("theme=dark; holon_session={session_secret}");
 
-    #[test]
-    fn authenticate_session_keeps_bearer_priority_and_rejects_stale_credentials() {
-        let (_home, host, session_secret) = oidc_test_host_with_session();
-        let app = AppState::for_tcp(host);
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {session_secret}")).unwrap(),
-        );
-        assert!(authenticate_session(&headers, &app).is_ok());
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer stale-static-token"),
-        );
-        assert!(authenticate_session(&headers, &app).is_err());
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer stale-static-token"),
-        );
-        headers.insert(
-            header::COOKIE,
-            HeaderValue::from_static("holon_session=wrong-cookie"),
-        );
-        assert!(authenticate_session(&headers, &app).is_err());
-
-        let headers = HeaderMap::new();
-        assert!(authenticate_session(&headers, &app).is_err());
+        for (case, auth, cookie, expected_user) in [
+            (
+                "valid_bearer",
+                Some(valid_bearer.as_str()),
+                None,
+                Some("user-1"),
+            ),
+            (
+                "stale_bearer_falls_back_to_valid_cookie",
+                Some("Bearer stale-static-token"),
+                Some(valid_cookie.as_str()),
+                Some("user-1"),
+            ),
+            (
+                "stale_bearer_only",
+                Some("Bearer stale-static-token"),
+                None,
+                None,
+            ),
+            (
+                "stale_bearer_and_wrong_cookie",
+                Some("Bearer stale-static-token"),
+                Some("holon_session=wrong-cookie"),
+                None,
+            ),
+            ("missing_credentials", None, None, None),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(auth) = auth {
+                headers.insert(header::AUTHORIZATION, HeaderValue::from_str(auth).unwrap());
+            }
+            if let Some(cookie) = cookie {
+                headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+            }
+            match expected_user {
+                Some(user_id) => {
+                    let session = authenticate_session(&headers, &app)
+                        .unwrap_or_else(|err| panic!("case={case}: expected ok, got {err:?}"));
+                    assert_eq!(session.user_id, user_id, "case={case}");
+                }
+                None => {
+                    authenticate_session(&headers, &app)
+                        .expect_err(&format!("case={case}: expected auth rejection"));
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3659,25 +3668,42 @@ mod tests {
     }
 
     #[test]
-    fn typed_runtime_errors_map_to_compatible_http_envelope() {
+    fn runtime_errors_map_typed_and_unknown_to_compatible_http_envelopes() {
         let (status, axum::Json(body)) = error_response(
             RuntimeError::not_found("task_not_found", "task task_123 not found")
                 .with_safe_context("task_id", "task_123")
                 .into(),
         );
-
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["ok"], false);
-        assert_eq!(body["error"], "task task_123 not found");
-        assert_eq!(body["code"], "task_not_found");
-        assert_eq!(body["domain"], "not_found");
-        assert_eq!(body["retryable"], false);
-        assert_eq!(body["context"]["task_id"], "task_123");
-        assert!(body.get("hint").is_none());
+        assert_eq!(status, StatusCode::NOT_FOUND, "case=typed_not_found");
+        assert_eq!(body["ok"], false, "case=typed_not_found");
+        assert_eq!(
+            body["error"], "task task_123 not found",
+            "case=typed_not_found"
+        );
+        assert_eq!(body["code"], "task_not_found", "case=typed_not_found");
+        assert_eq!(body["domain"], "not_found", "case=typed_not_found");
+        assert_eq!(body["retryable"], false, "case=typed_not_found");
+        assert_eq!(
+            body["context"]["task_id"], "task_123",
+            "case=typed_not_found"
+        );
+        assert!(body.get("hint").is_none(), "case=typed_not_found");
         assert_eq!(
             serde_json::from_value::<RuntimeErrorDomain>(body["domain"].clone()).unwrap(),
-            RuntimeErrorDomain::NotFound
+            RuntimeErrorDomain::NotFound,
+            "case=typed_not_found"
         );
+
+        let (status, axum::Json(body)) =
+            error_response(anyhow::anyhow!("unexpected runtime failure"));
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "case=unknown_error"
+        );
+        assert_eq!(body["code"], "runtime_error", "case=unknown_error");
+        assert_eq!(body["domain"], "unknown", "case=unknown_error");
+        assert_eq!(body["retryable"], false, "case=unknown_error");
     }
 
     #[tokio::test]
@@ -3701,18 +3727,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_runtime_errors_remain_internal_server_errors() {
-        let (status, axum::Json(body)) =
-            error_response(anyhow::anyhow!("unexpected runtime failure"));
-
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["code"], "runtime_error");
-        assert_eq!(body["domain"], "unknown");
-        assert_eq!(body["retryable"], false);
-    }
-
-    #[test]
-    fn github_limits_project_safe_typed_sources_for_skills_and_templates() {
+    fn github_limits_project_safe_typed_sources_with_and_without_deadlines() {
         use holon_github::client::{AuthSource, RateLimit, RateLimitKind};
 
         for auth_source in [AuthSource::Anonymous, AuthSource::Gh] {
@@ -3755,24 +3770,27 @@ mod tests {
                 }
             }
         }
-    }
 
-    #[test]
-    fn github_limits_without_deadlines_do_not_invent_recovery_times() {
-        let limit = holon_github::client::RateLimit {
+        let limit = RateLimit {
             upstream_status: 429,
-            kind: holon_github::client::RateLimitKind::Unknown,
+            kind: RateLimitKind::Unknown,
             retry_after_seconds: None,
             reset_at: None,
-            auth_source: holon_github::client::AuthSource::Environment,
+            auth_source: AuthSource::Environment,
         };
         let (status, axum::Json(body)) = error_response(anyhow::Error::new(limit));
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body["upstream_status"], 429);
-        assert_eq!(body["auth_source"], "environment");
-        assert!(body.get("reset_at").is_none());
-        assert!(body.get("retry_after_seconds").is_none());
-        assert!(!body["hint"].as_str().unwrap().contains("GITHUB_TOKEN"));
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "case=no_deadline");
+        assert_eq!(body["upstream_status"], 429, "case=no_deadline");
+        assert_eq!(body["auth_source"], "environment", "case=no_deadline");
+        assert!(body.get("reset_at").is_none(), "case=no_deadline");
+        assert!(
+            body.get("retry_after_seconds").is_none(),
+            "case=no_deadline"
+        );
+        assert!(
+            !body["hint"].as_str().unwrap().contains("GITHUB_TOKEN"),
+            "case=no_deadline"
+        );
     }
 
     #[test]
