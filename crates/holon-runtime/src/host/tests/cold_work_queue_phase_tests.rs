@@ -14,6 +14,7 @@ use crate::{
         WakeSource, WorkItemContinuationFrame, WorkItemPlanStatus, WorkItemRecord, WorkItemState,
     },
 };
+use anyhow::ensure;
 
 #[path = "cold_scheduler_work_phase_tests.rs"]
 mod scheduler_work_tests;
@@ -439,17 +440,7 @@ async fn cold_state_two_hundred_open_work_items_fit_default_material_budget() ->
 }
 
 #[tokio::test]
-async fn cold_state_scoped_real_created_work_items_fit_default_material_budget() -> Result<()> {
-    scoped_real_created_work_items_with_briefs(0).await
-}
-
-#[tokio::test]
-async fn cold_state_scoped_real_work_with_recent_briefs_fit_default_material_budget() -> Result<()>
-{
-    scoped_real_created_work_items_with_briefs(64).await
-}
-
-async fn scoped_real_created_work_items_with_briefs(recent_briefs: usize) -> Result<()> {
+async fn cold_state_scoped_real_work_items_fit_default_material_budget() -> Result<()> {
     let (home, host) = test_host();
     let identity = host.ensure_default_agent_identity()?;
     let runtime = host.get_or_create_agent(&identity.agent_id).await?;
@@ -465,46 +456,116 @@ async fn scoped_real_created_work_items_with_briefs(recent_briefs: usize) -> Res
             .await?;
         expected.insert(work.id.clone(), serde_json::to_value(&work)?);
     }
-    for index in 0..recent_briefs {
-        host.runtime_db()
-            .evidence()
-            .append_brief(&BriefRecord::new(
+    host.shutdown().await?;
+    drop(runtime);
+    drop(host);
+
+    let without_briefs = cold_real_work_config(home.path())?;
+    let briefs_home = tempfile::tempdir()?;
+    write_test_model_config(briefs_home.path());
+    let with_briefs = cold_real_work_config(briefs_home.path())?;
+    let snapshot = with_briefs.runtime_db_path();
+    fs::create_dir_all(snapshot.parent().context("missing snapshot directory")?)?;
+    // Fork the committed database before either cold host opens it. The original
+    // home also keeps the real plan artifacts referenced by the work records.
+    rusqlite::Connection::open_with_flags(
+        without_briefs.runtime_db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?
+    .execute(
+        "VACUUM INTO ?1",
+        [snapshot.to_str().context("snapshot path")?],
+    )?;
+    {
+        let db = RuntimeDb::open_and_migrate(snapshot, with_briefs.runtime_db_lock_path())?;
+        for index in 0..64 {
+            db.evidence().append_brief(&BriefRecord::new(
                 &identity.agent_id,
                 BriefKind::Result,
                 format!("recent scheduler observation {index} {{,:}} \"中文\""),
                 None,
                 None,
             ))?;
+        }
     }
-    host.shutdown().await?;
-    drop(runtime);
-    drop(host);
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
-    config.user_home_dir = Some(home.path().to_path_buf());
+
+    let mut failures = Vec::new();
+    for (count, config) in [(0, without_briefs), (64, with_briefs)] {
+        if let Err(error) = check_cold_real_work(config, &identity.agent_id, &expected).await {
+            failures.push(format!("{count} recent briefs: {error:#}"));
+        }
+    }
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+fn cold_real_work_config(home: &Path) -> Result<AppConfig> {
+    let mut config = AppConfig::load_with_home(Some(home.to_path_buf()))?;
+    config.user_home_dir = Some(home.to_path_buf());
+    Ok(config)
+}
+
+async fn check_cold_real_work(
+    config: AppConfig,
+    agent_id: &str,
+    expected: &BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
     let cold = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+    let checks = assert_cold_real_work(&cold, agent_id.to_owned(), expected).await;
+    let shutdown = cold.shutdown().await;
+    checks.and(shutdown)
+}
+
+async fn assert_cold_real_work(
+    cold: &RuntimeHost,
+    agent_id: String,
+    expected: &BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
     let db = cold
         .runtime_db()
         .with_read_scope(crate::runtime_db::RuntimeDbReadScope::new(
             std::time::Instant::now() + Duration::from_secs(30),
         ));
     let reader = cold.clone();
-    let agent_id = identity.agent_id;
     let handle = tokio::runtime::Handle::current();
     let projection = tokio::task::spawn_blocking(move || {
         reader.operator_agent_state_projection_scoped(&agent_id, 0, 0, &db, &handle)
     })
     .await?
     .map_err(|error| anyhow!("{error:?}"))?;
-    assert_eq!(projection.source, AgentStateProjectionSource::Storage);
-    assert_eq!(projection.agent.work_queue.items.len(), expected.len());
+    ensure!(
+        projection.source == AgentStateProjectionSource::Storage,
+        "expected Storage projection, got {:?}",
+        projection.source
+    );
+    ensure!(
+        projection.agent.work_queue.items.len() == expected.len(),
+        "expected {} work items, got {}",
+        expected.len(),
+        projection.agent.work_queue.items.len()
+    );
+    let mut seen = std::collections::BTreeSet::new();
     for item in &projection.agent.work_queue.items {
-        assert_eq!(serde_json::to_value(&item.work_item)?, expected[&item.id]);
+        ensure!(seen.insert(&item.id), "duplicate work item {}", item.id);
+        ensure!(
+            expected.get(&item.id) == Some(&serde_json::to_value(&item.work_item)?),
+            "work item {} differs from its create result",
+            item.id
+        );
     }
-    assert!(cold.inner.runtimes.read().await.agents.is_empty());
-    assert!(cold.inner.input_evidence_budget.report()?.observed_bytes > 0);
+    ensure!(
+        cold.inner.runtimes.read().await.agents.is_empty(),
+        "cold projection loaded an agent"
+    );
+    ensure!(
+        cold.inner.input_evidence_budget.report()?.observed_bytes > 0,
+        "live projection did not hold material budget"
+    );
     drop(projection);
-    assert_eq!(cold.inner.input_evidence_budget.report()?.observed_bytes, 0);
-    cold.shutdown().await?;
+    ensure!(
+        cold.inner.input_evidence_budget.report()?.observed_bytes == 0,
+        "dropping the projection did not release material budget"
+    );
     Ok(())
 }
 
