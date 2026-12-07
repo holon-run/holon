@@ -879,7 +879,10 @@ pub async fn runtime_status(
         .map_err(error_response)?;
     let mut activity = crate::daemon::activity_from_snapshots(&agents);
     // Live per-boot counters next to the snapshot-derived activity (#4711).
-    activity.quarantined_agent_count = state.host.quarantined_agent_count().await;
+    let (quarantined_agents, quarantined_omitted) = state.host.quarantined_agent_activity().await;
+    activity.quarantined_agent_count = quarantined_agents.len();
+    activity.quarantined_agents = quarantined_agents;
+    activity.quarantined_agents_omitted = quarantined_omitted;
     activity.needs_attention_deletion_count = state
         .host
         .runtime_db()
@@ -961,6 +964,8 @@ pub async fn startup_status(
         // object below anyway and startup recovery must not read these
         // surfaces yet (#4713).
         quarantined_agent_count: 0,
+        quarantined_agents: Vec::new(),
+        quarantined_agents_omitted: 0,
         needs_attention_deletion_count: 0,
     };
     let mut response =

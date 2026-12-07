@@ -2586,10 +2586,14 @@ pub(crate) struct AgentConstructorQuarantine {
 /// Scoped failure during derived input preparation. The canonical posture
 /// already has its own receipt; the failed derived snapshot was not published.
 #[derive(Debug, thiserror::Error)]
-#[error("agent-local constructor cannot prove current provider recovery input")]
+#[error("agent-local constructor input cannot be proved")]
 pub(crate) struct AgentRecoveryConstructorQuarantine {
     pub agent_id: String,
     pub incarnation: u64,
+    /// Which certified agent-local inconsistency was proved; the quarantine
+    /// reason and fixed detail code derive from it (#4976). Named `kind`
+    /// so thiserror does not treat it as an error source.
+    pub kind: crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource,
 }
 
 /// A pre-commit dispatch-memory resolution observed exactly one local scope
@@ -3277,27 +3281,29 @@ fn prepare_runtime_storage_owned(
             input_evidence_snapshot::InputEvidenceSnapshotError, persistence_certainty,
             PersistenceCertainty,
         };
-        let exact_scope = matches!(
-            error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::UnprovenCurrentRecoverySource {
-                agent_id: failed_agent,
-                incarnation,
-                ..
-            }) if failed_agent == &agent_id && *incarnation == durable_identity.incarnation
-        );
-        if exact_scope
-            && !matches!(
-                persistence_certainty(&error),
-                Some(certainty) if certainty != PersistenceCertainty::DefinitelyNotCommitted
-            )
-        {
-            error.context(AgentRecoveryConstructorQuarantine {
-                agent_id: agent_id.clone(),
-                incarnation: durable_identity.incarnation,
-            })
-        } else {
-            error
+        // The certified-scope classifier is the single authority for which
+        // constructor-local inconsistencies may isolate one agent; every
+        // other failure stays fatal (#4962, #4976).
+        let Some((failed_agent, incarnation, source)) = error
+            .downcast_ref::<InputEvidenceSnapshotError>()
+            .and_then(InputEvidenceSnapshotError::certified_constructor_scope)
+        else {
+            return error;
+        };
+        if failed_agent != agent_id.as_str() || incarnation != durable_identity.incarnation {
+            return error;
         }
+        if matches!(
+            persistence_certainty(&error),
+            Some(certainty) if certainty != PersistenceCertainty::DefinitelyNotCommitted
+        ) {
+            return error;
+        }
+        error.context(AgentRecoveryConstructorQuarantine {
+            agent_id: agent_id.clone(),
+            incarnation: durable_identity.incarnation,
+            kind: source,
+        })
     })?;
     let (tasks, recovered_tasks) = tasks;
     let recovered_timers =

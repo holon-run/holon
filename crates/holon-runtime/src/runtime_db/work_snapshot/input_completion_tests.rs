@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime_db::input_evidence_snapshot::{
     load_input_evidence_with_scope_read_tx, prepare_input_evidence_snapshot_tx,
-    InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest,
+    InputEvidenceBootstrapSnapshot, InputEvidenceLoadRequest, InputEvidenceSnapshotError,
 };
 
 fn input_request(heads: &[&str]) -> InputEvidenceLoadRequest {
@@ -150,7 +150,21 @@ fn input_loader_keeps_an_independent_mandatory_path_to_the_same_head_strict() ->
             input_resident(tx, &request)
         })
         .unwrap_err();
-    assert!(format!("{error:#}").contains("prepar"));
+    let expected_scope = scope();
+    // This is the missing transcript source of the mandatory head `strict-head`.
+    assert!(
+        matches!(
+            error.downcast_ref::<InputEvidenceSnapshotError>(),
+            Some(InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
+                agent_id,
+                incarnation,
+                evidence_id,
+            }) if agent_id == &expected_scope.agent_id
+                && *incarnation == expected_scope.identity_incarnation
+                && evidence_id == "transcript:missing-source"
+        ),
+        "{error:#?}"
+    );
     Ok(())
 }
 

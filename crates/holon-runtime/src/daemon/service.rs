@@ -50,6 +50,8 @@ pub fn activity_from_snapshots(
         // Snapshot-derived only; callers that own a host fill the live
         // quarantine and needs-attention counters (#4711).
         quarantined_agent_count: 0,
+        quarantined_agents: Vec::new(),
+        quarantined_agents_omitted: 0,
         needs_attention_deletion_count: 0,
     }
 }
@@ -251,7 +253,12 @@ impl holon_client::wire::RuntimeConfigSource for AppConfig {
 pub async fn runtime_activity_summary(host: &RuntimeHost) -> Result<RuntimeActivitySummary> {
     let agents = host.public_agent_activity_snapshots().await?;
     let mut summary = activity_from_snapshots(&agents);
-    summary.quarantined_agent_count = host.quarantined_agent_count().await;
+    // One snapshot read backs the count and the list so they cannot
+    // disagree (#4976).
+    let (quarantined_agents, omitted) = host.quarantined_agent_activity().await;
+    summary.quarantined_agent_count = quarantined_agents.len();
+    summary.quarantined_agents = quarantined_agents;
+    summary.quarantined_agents_omitted = omitted;
     summary.needs_attention_deletion_count = host
         .runtime_db()
         .agent_deletions()

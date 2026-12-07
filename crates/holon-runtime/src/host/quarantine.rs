@@ -1,6 +1,11 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result};
+use holon_client::wire::{
+    RuntimeActivityQuarantineDetailCode, RuntimeActivityQuarantineReason,
+    RuntimeActivityQuarantineStage, RuntimeActivityQuarantinedAgent,
+};
+use holon_daemon::quarantine::{QuarantineDetailCode, MAX_ENTRIES};
 use tokio::time::Instant;
 
 use crate::{
@@ -39,7 +44,7 @@ impl AgentQuarantines {
     ) -> bool {
         self.entries.get(agent_id).is_some_and(|(retry_at, entry)| {
             entry.incarnation == incarnation
-                && if entry.reason == QuarantineReason::CurrentProviderRecoveryEvidenceUnproven {
+                && if entry.reason.requires_explicit_retry() {
                     reason != RuntimeActivationReason::OperatorQuarantineRetry
                 } else {
                     now < *retry_at
@@ -65,6 +70,55 @@ impl AgentQuarantines {
         self.entries.len()
     }
 
+    /// Live per-boot quarantined agents for the authenticated control
+    /// status (#4976): one snapshot read, sorted by agent_id, bounded by
+    /// the persisted report's entry cap, with the omitted remainder
+    /// reported alongside. Diagnostic metadata only; never an admission
+    /// input.
+    pub(super) fn activity_wire_snapshot(&self) -> (Vec<RuntimeActivityQuarantinedAgent>, usize) {
+        let total = self.entries.len();
+        let agents: Vec<RuntimeActivityQuarantinedAgent> = self
+            .entries
+            .values()
+            .take(MAX_ENTRIES)
+            .map(|(_, entry)| RuntimeActivityQuarantinedAgent {
+                agent_id: entry.agent_id.clone(),
+                stage: match entry.stage {
+                    QuarantineStage::StorageConstructor => {
+                        RuntimeActivityQuarantineStage::StorageConstructor
+                    }
+                    QuarantineStage::StartupRecovery => {
+                        RuntimeActivityQuarantineStage::StartupRecovery
+                    }
+                },
+                reason: match entry.reason {
+                    QuarantineReason::ProjectionChanged => {
+                        RuntimeActivityQuarantineReason::ProjectionChanged
+                    }
+                    QuarantineReason::DispatchMemoryMissingStart => {
+                        RuntimeActivityQuarantineReason::DispatchMemoryMissingStart
+                    }
+                    QuarantineReason::CurrentProviderRecoveryEvidenceUnproven => {
+                        RuntimeActivityQuarantineReason::CurrentProviderRecoveryEvidenceUnproven
+                    }
+                    QuarantineReason::StartupRecoveryTimeout => {
+                        RuntimeActivityQuarantineReason::StartupRecoveryTimeout
+                    }
+                    QuarantineReason::BootstrapStateInconsistent => {
+                        RuntimeActivityQuarantineReason::BootstrapStateInconsistent
+                    }
+                },
+                detail_code: entry.detail_code.map(|code| match code {
+                    QuarantineDetailCode::InputEvidenceReferenceMissing => {
+                        RuntimeActivityQuarantineDetailCode::InputEvidenceReferenceMissing
+                    }
+                }),
+            })
+            .collect();
+        let included = agents.len();
+        (agents, total - included)
+    }
+
     /// Stage/reason of the live entry for this incarnation, if any. This is
     /// diagnostic metadata; admission decisions stay in `blocks_activation`.
     pub(super) fn entry(
@@ -85,6 +139,7 @@ impl AgentQuarantines {
         generation: u64,
         stage: QuarantineStage,
         reason: QuarantineReason,
+        detail_code: Option<QuarantineDetailCode>,
         now: Instant,
     ) -> AgentQuarantined {
         self.entries.insert(
@@ -97,6 +152,7 @@ impl AgentQuarantines {
                     generation,
                     stage,
                     reason,
+                    detail_code,
                     failed_at: chrono::Utc::now(),
                 },
             ),
@@ -114,7 +170,7 @@ impl AgentQuarantines {
     pub(super) fn clear_on_install(&mut self, agent_id: &str) -> bool {
         if self.entries.get(agent_id).is_some_and(|(_, entry)| {
             entry.stage == QuarantineStage::StorageConstructor
-                && entry.reason != QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
+                && !entry.reason.requires_explicit_retry()
         }) {
             self.entries.remove(agent_id).is_some()
         } else {
@@ -126,7 +182,7 @@ impl AgentQuarantines {
         if self.entries.get(agent_id).is_some_and(|(_, entry)| {
             entry.incarnation == incarnation
                 && (entry.stage == QuarantineStage::StartupRecovery
-                    || entry.reason == QuarantineReason::CurrentProviderRecoveryEvidenceUnproven)
+                    || entry.reason.requires_explicit_retry())
         }) {
             self.entries.remove(agent_id).is_some()
         } else {
@@ -169,15 +225,13 @@ impl RuntimeHost {
                 .await
                 .quarantines
                 .entry(agent_id, incarnation),
-            Some((
-                QuarantineStage::StorageConstructor,
-                QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
-            ))
+            Some((QuarantineStage::StorageConstructor, reason))
+                if reason.requires_explicit_retry()
         ) {
             return Err(super::PublicAgentError::Runtime(
                 crate::runtime_error::RuntimeError::policy(
                     "agent_not_constructor_quarantined",
-                    "this agent incarnation has no provider recovery constructor quarantine",
+                    "this agent incarnation has no constructor quarantine requiring an explicit retry",
                 )
                 .into(),
             ));
@@ -317,8 +371,20 @@ impl RuntimeHost {
             .await
         {
             Ok(runtime) => runtime,
-            Err(error) if error.downcast_ref::<AgentQuarantined>().is_some() => return Ok(()),
-            Err(error) => return Err(error),
+            Err(error) => {
+                let Some(failure) = error.downcast_ref::<AgentQuarantined>() else {
+                    return Err(error);
+                };
+                if failure.reason == QuarantineReason::BootstrapStateInconsistent {
+                    tracing::warn!(
+                        startup_id = %observation.startup_id,
+                        %agent_id,
+                        warning_code = ?crate::startup_validation::WarningCode::NoActiveDefaultAgent,
+                        "configured default agent is unavailable due to constructor quarantine"
+                    );
+                }
+                return Ok(());
+            }
         };
         // Bootstrap mode has no usable provider; the serve listener is the
         // only onboarding path that can publish one, and the bootstrap gate
@@ -359,10 +425,8 @@ impl RuntimeHost {
                 let mut registry = self.inner.runtimes.write().await;
                 if matches!(
                     registry.quarantines.entry(agent_id, incarnation),
-                    Some((
-                        QuarantineStage::StorageConstructor,
-                        QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
-                    ))
+                    Some((QuarantineStage::StorageConstructor, reason))
+                        if reason.requires_explicit_retry()
                 ) {
                     let entry = registry
                         .agents
@@ -396,6 +460,7 @@ impl RuntimeHost {
                         generation,
                         QuarantineStage::StartupRecovery,
                         QuarantineReason::DispatchMemoryMissingStart,
+                        None,
                         tokio::time::Instant::now(),
                     );
                     registry.quarantines.persist(self).await;
@@ -432,6 +497,7 @@ impl RuntimeHost {
                 generation,
                 QuarantineStage::StartupRecovery,
                 QuarantineReason::StartupRecoveryTimeout,
+                None,
                 tokio::time::Instant::now(),
             );
             registry.quarantines.persist(self).await;
@@ -487,6 +553,7 @@ mod tests {
             5,
             QuarantineStage::StorageConstructor,
             reason,
+            None,
             now,
         );
         for activation in [
@@ -521,6 +588,7 @@ mod tests {
             4,
             QuarantineStage::StorageConstructor,
             QuarantineReason::ProjectionChanged,
+            None,
             start,
         );
         assert!(state.blocks_activation(
@@ -548,6 +616,7 @@ mod tests {
             5,
             QuarantineStage::StorageConstructor,
             QuarantineReason::ProjectionChanged,
+            None,
             retry,
         );
         assert!(state.blocks_activation("operator", 1, demand, retry));
@@ -566,6 +635,7 @@ mod tests {
             3,
             QuarantineStage::StartupRecovery,
             QuarantineReason::DispatchMemoryMissingStart,
+            None,
             start,
         );
         // A retry install must not release admission before bootstrap succeeds.
@@ -577,5 +647,108 @@ mod tests {
         assert!(state.contains("recovery", 7));
         assert!(state.clear_after_bootstrap("recovery", 7));
         assert!(!state.contains("recovery", 7));
+    }
+
+    #[test]
+    fn bootstrap_state_inconsistent_shares_explicit_retry_semantics() {
+        let mut state = AgentQuarantines::default();
+        let now = Instant::now();
+        state.record(
+            "inconsistent",
+            2,
+            4,
+            QuarantineStage::StorageConstructor,
+            QuarantineReason::BootstrapStateInconsistent,
+            Some(QuarantineDetailCode::InputEvidenceReferenceMissing),
+            now,
+        );
+        // Like #4962, only an explicit retry may pass; cooldown expiry
+        // never releases durable input inconsistency.
+        for activation in [
+            RuntimeActivationReason::OperatorControl,
+            RuntimeActivationReason::ExternalIngress,
+            RuntimeActivationReason::StartupRecovery,
+            RuntimeActivationReason::SchedulerDispatch,
+            RuntimeActivationReason::Wake,
+        ] {
+            assert!(state.blocks_activation("inconsistent", 2, activation, now + COOLDOWN));
+        }
+        assert!(!state.blocks_activation(
+            "inconsistent",
+            2,
+            RuntimeActivationReason::OperatorQuarantineRetry,
+            now
+        ));
+        // Install does not clear a durable input inconsistency (#4976).
+        assert!(!state.clear_on_install("inconsistent"));
+        assert!(state.clear_after_bootstrap("inconsistent", 2));
+        assert!(!state.contains("inconsistent", 2));
+    }
+
+    #[test]
+    fn activity_snapshot_is_sorted_capped_and_explains_omission() {
+        let mut state = AgentQuarantines::default();
+        let now = Instant::now();
+        state.record(
+            "agent-b",
+            1,
+            1,
+            QuarantineStage::StorageConstructor,
+            QuarantineReason::BootstrapStateInconsistent,
+            Some(QuarantineDetailCode::InputEvidenceReferenceMissing),
+            now,
+        );
+        state.record(
+            "agent-a",
+            1,
+            2,
+            QuarantineStage::StartupRecovery,
+            QuarantineReason::StartupRecoveryTimeout,
+            None,
+            now,
+        );
+        let (agents, omitted) = state.activity_wire_snapshot();
+        assert_eq!(omitted, 0);
+        assert_eq!(
+            agents,
+            vec![
+                RuntimeActivityQuarantinedAgent {
+                    agent_id: "agent-a".into(),
+                    stage: RuntimeActivityQuarantineStage::StartupRecovery,
+                    reason: RuntimeActivityQuarantineReason::StartupRecoveryTimeout,
+                    detail_code: None,
+                },
+                RuntimeActivityQuarantinedAgent {
+                    agent_id: "agent-b".into(),
+                    stage: RuntimeActivityQuarantineStage::StorageConstructor,
+                    reason: RuntimeActivityQuarantineReason::BootstrapStateInconsistent,
+                    detail_code: Some(
+                        RuntimeActivityQuarantineDetailCode::InputEvidenceReferenceMissing
+                    ),
+                },
+            ]
+        );
+
+        // The persisted report's entry cap bounds the live list too, and
+        // the omitted remainder keeps the truncation explainable (#4976).
+        for index in 0..=MAX_ENTRIES {
+            state.record(
+                &format!("agent-{index:03}"),
+                1,
+                index as u64,
+                QuarantineStage::StorageConstructor,
+                QuarantineReason::ProjectionChanged,
+                None,
+                now,
+            );
+        }
+        let (capped, omitted) = state.activity_wire_snapshot();
+        assert_eq!(capped.len(), MAX_ENTRIES);
+        // 35 recorded (agent-a, agent-b, agent-000..=agent-032), 32 shown.
+        assert_eq!(omitted, 3);
+        assert_eq!(
+            capped.last().expect("capped list is full").agent_id,
+            format!("agent-{:03}", MAX_ENTRIES - 1)
+        );
     }
 }
