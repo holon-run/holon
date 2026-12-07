@@ -1155,18 +1155,18 @@ pub(crate) enum ChildInvocationResolution {
     RecoveryBlocked(ChildInvocationReason),
 }
 
-#[cfg(all(test, holon_lib_test_shard = "d"))]
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "d")))]
 #[derive(Default)]
 pub(crate) struct InvocationDiagnosticLog(Mutex<Vec<u8>>);
 
-#[cfg(all(test, holon_lib_test_shard = "d"))]
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "d")))]
 impl InvocationDiagnosticLog {
     pub(crate) fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }
 
-#[cfg(all(test, holon_lib_test_shard = "d"))]
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "d")))]
 impl std::io::Write for &InvocationDiagnosticLog {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);

@@ -167,7 +167,7 @@ fn supervised_invocation_resolution_failure(
     (ChildInvocationRecoveryState::RecoveryBlocked, reason)
 }
 
-#[cfg(all(test, holon_lib_test_shard = "d"))]
+#[cfg(all(test, holon_lib_test_shard = "a"))]
 mod supervised_invocation_failure_tests {
     use super::*;
 
@@ -1033,6 +1033,7 @@ impl RuntimeHandle {
                 tracing::warn!(task_id=%task_id,error=%error,"original child monitor stage remains retained");
             }
         };
+        // The host (group d) diagnostic retry test captures the spawned monitor's logs.
         #[cfg(all(test, holon_lib_test_shard = "d"))]
         let monitor = tracing::instrument::WithSubscriber::with_current_subscriber(monitor);
         let handle = tokio::spawn(monitor);
