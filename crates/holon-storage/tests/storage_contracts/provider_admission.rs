@@ -14,10 +14,10 @@ fn transaction<T>(db: &Connection, write: impl FnOnce(&Transaction<'_>) -> Resul
 }
 
 #[test]
-fn cooldown_cause_survives_restart_without_copying_upstream_errors() -> Result<()> {
+fn cooldown_cause_persists_sanitizes_and_degrades_legacy_rows() -> Result<()> {
     let (dir, db) = database()?;
-    let scope = transport("shared-cause");
-    let lease = reserve(&db, std::slice::from_ref(&scope), now())?;
+    let shared_scope = transport("shared-cause");
+    let lease = reserve(&db, std::slice::from_ref(&shared_scope), now())?;
     let deadline = now() + Duration::seconds(11);
     let cause = ProviderCooldownCause {
         failure_kind: "connection".into(),
@@ -30,54 +30,50 @@ fn cooldown_cause_survives_restart_without_copying_upstream_errors() -> Result<(
     assert!(transaction(&db, |tx| record_failure(
         tx,
         &lease,
-        &scope,
+        &shared_scope,
         ProviderCooldownPolicy::Transport,
         now(),
         Some(deadline),
         "provider/model",
         Some(&cause)
     ))?);
-    let observed = cooldown_cause(&reopen(&dir)?, &scope)?.unwrap();
+    let observed = cooldown_cause(&reopen(&dir)?, &shared_scope)?.unwrap();
     assert_eq!(observed.failure_kind, "connection");
     assert_eq!(observed.http_status, Some(503));
     assert_eq!(observed.server_not_before, Some(deadline));
     assert!(observed.details_available);
     assert!(uuid::Uuid::parse_str(observed.incident_id.as_deref().unwrap()).is_ok());
-    Ok(())
-}
 
-#[test]
-fn historical_cooldown_cause_degrades_and_untrusted_classification_is_not_broadcast() -> Result<()>
-{
-    let (_dir, db) = database()?;
-    let scope = transport("legacy-cause");
-    let lease = reserve(&db, std::slice::from_ref(&scope), now())?;
+    let legacy_scope = transport("legacy-cause");
+    let lease = reserve(&db, std::slice::from_ref(&legacy_scope), now())?;
     assert!(transaction(&db, |tx| record_failure(
         tx,
         &lease,
-        &scope,
+        &legacy_scope,
         ProviderCooldownPolicy::Transport,
         now(),
         None,
         "provider/model",
         None
     ))?);
-    let cause = cooldown_cause(&db, &scope)?.unwrap();
-    assert_eq!(cause.failure_kind, "transport");
-    assert!(!cause.details_available);
-    assert_eq!(cause.http_status, None);
+    let degraded = cooldown_cause(&db, &legacy_scope)?.unwrap();
+    assert_eq!(degraded.failure_kind, "transport");
+    assert!(!degraded.details_available);
+    assert_eq!(degraded.http_status, None);
+
     transaction(&db, |tx| {
         tx.execute(
             "UPDATE provider_transport_incidents
-             SET last_failure_kind = ?1, incident_id = ?1",
-            ["https://secret.invalid/?token=secret"],
+             SET last_failure_kind = ?1, incident_id = ?1
+             WHERE identity_key = ?2",
+            ["https://secret.invalid/?token=secret", legacy_scope.key()],
         )?;
         Ok(())
     })?;
-    let cause = cooldown_cause(&db, &scope)?.unwrap();
-    assert_eq!(cause.failure_kind, "unknown");
-    assert_eq!(cause.incident_id, None);
-    assert!(!serde_json::to_string(&cause)?.contains("secret"));
+    let sanitized = cooldown_cause(&db, &legacy_scope)?.unwrap();
+    assert_eq!(sanitized.failure_kind, "unknown");
+    assert_eq!(sanitized.incident_id, None);
+    assert!(!serde_json::to_string(&sanitized)?.contains("secret"));
     Ok(())
 }
 
@@ -466,48 +462,48 @@ fn provider_admission_transient_probe_does_not_downgrade_hard_quota_policy() -> 
 }
 
 #[test]
-fn provider_admission_trusted_deadline_is_not_capped_to_policy_interval() -> Result<()> {
-    let (_dir, db) = database()?;
-    let scope = quota("account");
-    let lease = reserve(&db, std::slice::from_ref(&scope), now())?;
-    let server = now() + Duration::days(2);
-    assert!(transaction(&db, |tx| record_failure(
-        tx,
-        &lease,
-        &scope,
-        ProviderCooldownPolicy::TransientQuota,
-        now(),
-        Some(server),
-        "test/model",
-        None
-    ))?);
-    let blocked = blocked_with_policy(&db, &[scope], now(), false)?.unwrap();
-    assert!(blocked.not_before >= server + Duration::seconds(30));
-    assert!(blocked.not_before <= server + Duration::seconds(33));
-    Ok(())
-}
+fn provider_admission_server_deadline_respects_horizon_bounds() -> Result<()> {
+    let cases = [
+        (
+            "trusted_horizon_not_capped",
+            ProviderCooldownPolicy::TransientQuota,
+            now() + Duration::days(2),
+            now() + Duration::days(2) + Duration::seconds(30),
+            now() + Duration::days(2) + Duration::seconds(33),
+        ),
+        (
+            "invalid_horizon_falls_back_to_local_policy",
+            ProviderCooldownPolicy::HardQuota,
+            now() + Duration::days(36),
+            now() + Duration::minutes(15),
+            now() + Duration::minutes(17),
+        ),
+    ];
 
-#[test]
-fn provider_admission_invalid_server_horizon_uses_local_policy() -> Result<()> {
-    let (_dir, db) = database()?;
-    let scope = quota("account");
-    let lease = reserve(&db, std::slice::from_ref(&scope), now())?;
-    assert!(transaction(&db, |tx| record_failure(
-        tx,
-        &lease,
-        &scope,
-        ProviderCooldownPolicy::HardQuota,
-        now(),
-        Some(now() + Duration::days(36)),
-        "test/model",
-        None
-    ))?);
-    assert!(
-        blocked_with_policy(&db, &[scope], now(), false)?
-            .unwrap()
-            .not_before
-            < now() + Duration::minutes(17)
-    );
+    for (case, policy, server_deadline, min_not_before, max_not_before) in cases {
+        let (_dir, db) = database()?;
+        let scope = quota("account");
+        let lease = reserve(&db, std::slice::from_ref(&scope), now())?;
+        assert!(
+            transaction(&db, |tx| record_failure(
+                tx,
+                &lease,
+                &scope,
+                policy,
+                now(),
+                Some(server_deadline),
+                "test/model",
+                None
+            ))?,
+            "case={case}"
+        );
+        let blocked = blocked_with_policy(&db, &[scope], now(), false)?.unwrap();
+        assert!(
+            blocked.not_before >= min_not_before && blocked.not_before <= max_not_before,
+            "case={case}: got {:?}, expected within [{min_not_before:?}, {max_not_before:?}]",
+            blocked.not_before
+        );
+    }
     Ok(())
 }
 
