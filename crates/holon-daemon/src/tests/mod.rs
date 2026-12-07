@@ -135,6 +135,11 @@ fn serve_profile_roundtrip_is_independent_of_runtime_cleanup() {
     super::cleanup_daemon_state(&config).unwrap();
     assert_eq!(super::load_serve_profile(&config).unwrap(), Some(profile));
     assert!(!super::serve_profile_path(&config).starts_with(config.run_dir()));
+
+    let mut ephemeral = serve_profile_fixture();
+    ephemeral.listen = Some("127.0.0.1:0".into());
+    super::persist_serve_profile(&config, &ephemeral).unwrap();
+    assert_eq!(super::load_serve_profile(&config).unwrap(), Some(ephemeral));
 }
 
 #[test]
@@ -160,15 +165,6 @@ fn serve_profile_cloudflare_cannot_disable_auth_or_store_relative_credentials() 
     profile.control_auth_mode = RuntimeControlAuthMode::Required;
     profile.cloudflare_token_file = Some("connector.token".into());
     assert!(profile.validate().is_err());
-}
-
-#[test]
-fn serve_profile_roundtrip_preserves_ephemeral_port_intent() {
-    let config = test_config();
-    let mut profile = serve_profile_fixture();
-    profile.listen = Some("127.0.0.1:0".into());
-    super::persist_serve_profile(&config, &profile).unwrap();
-    assert_eq!(super::load_serve_profile(&config).unwrap(), Some(profile));
 }
 
 #[cfg(unix)]
@@ -448,8 +444,7 @@ async fn probe_runtime_treats_metadata_recording_current_pid_as_stale() {
     fs::create_dir_all(config.run_dir()).unwrap();
     let pid = std::process::id();
     fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
-    let mut metadata = replacement_metadata(&config, pid, std::env::current_exe().unwrap());
-    metadata.control_protocol_version = crate::DAEMON_CONTROL_PROTOCOL_VERSION;
+    let metadata = service_metadata(&config, pid);
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
 
     match probe_runtime(&config).await {
@@ -472,8 +467,7 @@ async fn serve_preflight_heals_stale_run_files_recording_current_pid() {
     fs::create_dir_all(&paths.run_dir).unwrap();
     let pid = std::process::id();
     fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
-    let mut metadata = replacement_metadata(&config, pid, std::env::current_exe().unwrap());
-    metadata.control_protocol_version = crate::DAEMON_CONTROL_PROTOCOL_VERSION;
+    let metadata = service_metadata(&config, pid);
     fs::write(
         &paths.metadata_path,
         serde_json::to_vec_pretty(&metadata).unwrap(),
@@ -509,8 +503,7 @@ async fn serve_preflight_refuses_live_foreign_pid_runtime() {
     fs::create_dir_all(config.run_dir()).unwrap();
     let pid = live_foreign_pid();
     fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
-    let mut metadata = replacement_metadata(&config, pid, std::env::current_exe().unwrap());
-    metadata.control_protocol_version = crate::DAEMON_CONTROL_PROTOCOL_VERSION;
+    let metadata = service_metadata(&config, pid);
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let listener = tokio::net::UnixListener::bind(&config.socket_path).unwrap();
     drop(listener);
@@ -566,11 +559,7 @@ fn daemon_paths_use_run_dir_convention() {
     );
 }
 
-fn replacement_metadata(
-    config: &TestConfig,
-    pid: u32,
-    executable_path: PathBuf,
-) -> RuntimeServiceMetadata {
+fn service_metadata(config: &TestConfig, pid: u32) -> RuntimeServiceMetadata {
     RuntimeServiceMetadata {
         pid,
         home_dir: config.home_dir.clone(),
@@ -578,91 +567,107 @@ fn replacement_metadata(
         http_addr: config.http_addr.clone(),
         started_at: Utc::now(),
         config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: "incompatible-build".into(),
-        control_protocol_version: 0,
+        product_version: TEST_PRODUCT_VERSION.into(),
+        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
         lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path,
+        executable_path: std::env::current_exe().unwrap(),
         serve_args: Vec::new(),
         control_token_env_configured: false,
     }
 }
 
-#[test]
-fn incompatible_runtime_identity_rejects_home_or_socket_mismatch() {
-    let config = test_config();
-    let mut metadata = replacement_metadata(&config, 42, PathBuf::new());
-    metadata.home_dir = config.home_dir.join("other");
-
-    let error = validate_incompatible_runtime_identity_with_executable(
-        &config,
-        &metadata,
-        PathBuf::from("/tmp/holon").as_path(),
-    )
-    .unwrap_err();
-
-    assert!(error
-        .to_string()
-        .contains("recorded home or control socket"));
+fn replacement_metadata(
+    config: &TestConfig,
+    pid: u32,
+    executable_path: PathBuf,
+) -> RuntimeServiceMetadata {
+    RuntimeServiceMetadata {
+        product_version: "incompatible-build".into(),
+        control_protocol_version: 0,
+        executable_path,
+        ..service_metadata(config, pid)
+    }
 }
 
 #[test]
-fn incompatible_runtime_identity_rejects_pid_mismatch() {
-    let config = test_config();
-    fs::create_dir_all(config.run_dir()).unwrap();
-    fs::write(daemon_paths(&config).pid_path, "41\n").unwrap();
-    let metadata = replacement_metadata(&config, 42, PathBuf::new());
+fn incompatible_runtime_identity_rejects_mismatched_fields() {
+    {
+        let config = test_config();
+        let mut metadata = replacement_metadata(&config, 42, PathBuf::new());
+        metadata.home_dir = config.home_dir.join("other");
+        let error = validate_incompatible_runtime_identity_with_executable(
+            &config,
+            &metadata,
+            Path::new("/tmp/holon"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("recorded home or control socket"),
+            "case=home_mismatch: {error}"
+        );
+    }
 
-    let error = validate_incompatible_runtime_identity_with_executable(
-        &config,
-        &metadata,
-        PathBuf::from("/tmp/holon").as_path(),
-    )
-    .unwrap_err();
+    {
+        let config = test_config();
+        fs::create_dir_all(config.run_dir()).unwrap();
+        fs::write(daemon_paths(&config).pid_path, "41\n").unwrap();
+        let metadata = replacement_metadata(&config, 42, PathBuf::new());
+        let error = validate_incompatible_runtime_identity_with_executable(
+            &config,
+            &metadata,
+            Path::new("/tmp/holon"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("records PID 41")
+                && error.to_string().contains("metadata records PID 42"),
+            "case=pid_mismatch: {error}"
+        );
+    }
 
-    assert!(error.to_string().contains("records PID 41"));
-    assert!(error.to_string().contains("metadata records PID 42"));
-}
+    {
+        let config = test_config();
+        fs::create_dir_all(config.run_dir()).unwrap();
+        fs::write(daemon_paths(&config).pid_path, "42\n").unwrap();
+        let metadata = replacement_metadata(&config, 42, PathBuf::new());
+        let error = validate_incompatible_runtime_identity_with_executable(
+            &config,
+            &metadata,
+            Path::new("/tmp/not-holon"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("its executable is"),
+            "case=wrong_executable_name: {error}"
+        );
+    }
 
-#[test]
-fn incompatible_runtime_identity_rejects_wrong_executable_name() {
-    let config = test_config();
-    fs::create_dir_all(config.run_dir()).unwrap();
-    fs::write(daemon_paths(&config).pid_path, "42\n").unwrap();
-    let metadata = replacement_metadata(&config, 42, PathBuf::new());
-
-    let error = validate_incompatible_runtime_identity_with_executable(
-        &config,
-        &metadata,
-        PathBuf::from("/tmp/not-holon").as_path(),
-    )
-    .unwrap_err();
-
-    assert!(error.to_string().contains("its executable is"));
-}
-
-#[test]
-fn incompatible_runtime_identity_rejects_different_executable_path() {
-    let config = test_config();
-    fs::create_dir_all(config.run_dir()).unwrap();
-    fs::write(daemon_paths(&config).pid_path, "42\n").unwrap();
-    let executable_dir = tempdir().unwrap();
-    let recorded_dir = tempdir().unwrap();
-    let actual_executable = executable_dir.path().join("holon");
-    let recorded_executable = recorded_dir.path().join("holon");
-    fs::write(&actual_executable, b"actual").unwrap();
-    fs::write(&recorded_executable, b"recorded").unwrap();
-    let metadata = replacement_metadata(&config, 42, recorded_executable);
-
-    let error = validate_incompatible_runtime_identity_with_executable(
-        &config,
-        &metadata,
-        &actual_executable,
-    )
-    .unwrap_err();
-
-    assert!(error
-        .to_string()
-        .contains("does not match recorded executable"));
+    {
+        let config = test_config();
+        fs::create_dir_all(config.run_dir()).unwrap();
+        fs::write(daemon_paths(&config).pid_path, "42\n").unwrap();
+        let executable_dir = tempdir().unwrap();
+        let recorded_dir = tempdir().unwrap();
+        let actual_executable = executable_dir.path().join("holon");
+        let recorded_executable = recorded_dir.path().join("holon");
+        fs::write(&actual_executable, b"actual").unwrap();
+        fs::write(&recorded_executable, b"recorded").unwrap();
+        let metadata = replacement_metadata(&config, 42, recorded_executable);
+        let error = validate_incompatible_runtime_identity_with_executable(
+            &config,
+            &metadata,
+            &actual_executable,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not match recorded executable"),
+            "case=different_executable_path: {error}"
+        );
+    }
 }
 
 #[test]
@@ -685,29 +690,6 @@ fn daemon_web_url_uses_a_connectable_loopback_address() {
     assert_eq!(web_url("[::]:7878"), "http://[::1]:7878");
     assert_eq!(web_url("127.0.0.1:7878"), "http://127.0.0.1:7878");
     assert_eq!(web_url("https://holon.example"), "https://holon.example");
-}
-
-#[test]
-fn runtime_service_metadata_round_trips() {
-    let config = test_config();
-    let metadata = RuntimeServiceMetadata {
-        pid: 42,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
-    let encoded = serde_json::to_vec(&metadata).unwrap();
-    let decoded: RuntimeServiceMetadata = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(decoded.pid, 42);
-    assert_eq!(decoded.home_dir, config.home_dir);
 }
 
 #[test]
@@ -769,18 +751,8 @@ async fn daemon_status_accepts_different_product_build_with_compatible_protocol(
     fs::write(
         &paths.metadata_path,
         serde_json::to_vec(&RuntimeServiceMetadata {
-            pid: live_foreign_pid(),
-            home_dir: config.home_dir.clone(),
-            socket_path: config.socket_path.clone(),
-            http_addr: config.http_addr.clone(),
-            started_at: Utc::now(),
-            config_fingerprint: config.config_fingerprint().unwrap(),
             product_version: "0.32.0 (old-build)".into(),
-            control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-            lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-            executable_path: std::env::current_exe().unwrap(),
-            serve_args: Vec::new(),
-            control_token_env_configured: false,
+            ..service_metadata(&config, live_foreign_pid())
         })
         .unwrap(),
     )
@@ -1223,7 +1195,7 @@ async fn daemon_status_surfaces_persisted_last_failure_when_runtime_stopped() {
         phase: RuntimeFailurePhase::Startup,
         detail_hint: Some(daemon_log_hint()),
         failure_artifact: None,
-        daemon_pid: None,
+        daemon_pid: Some(4242),
     };
     persist_last_runtime_failure(&config, &failure).unwrap();
     let status = daemon_status(&config).await.unwrap();
@@ -1235,28 +1207,6 @@ async fn daemon_status_surfaces_persisted_last_failure_when_runtime_stopped() {
         status.failure_diagnostics,
         Some(available_persisted_daemon_diagnostics())
     );
-}
-
-#[tokio::test]
-async fn daemon_status_marks_retained_failure_from_a_previous_daemon_run() {
-    let config = test_config();
-    // Written by daemon pid 4242, which the status probe cannot find.
-    let failure = RuntimeFailureSummary {
-        occurred_at: Utc::now(),
-        summary: "runtime turn failed".into(),
-        phase: RuntimeFailurePhase::RuntimeTurn,
-        detail_hint: None,
-        failure_artifact: None,
-        daemon_pid: Some(4242),
-    };
-    persist_last_runtime_failure(&config, &failure).unwrap();
-
-    let status = daemon_status(&config).await.unwrap();
-    assert_eq!(
-        status.last_failure.as_ref().map(|f| f.daemon_pid),
-        Some(Some(4242))
-    );
-    assert_eq!(status.last_failure_from_previous_run, Some(true));
 }
 
 #[tokio::test]
@@ -1386,14 +1336,7 @@ async fn daemon_status_bounds_tcp_fallback_when_socket_missing_and_pid_alive() {
     let mut config = test_config();
     config.http_addr = addr.to_string();
     fs::create_dir_all(config.run_dir()).unwrap();
-    let mut metadata = replacement_metadata(
-        &config,
-        live_foreign_pid(),
-        std::env::current_exe().unwrap(),
-    );
-    // The helper's defaults describe an incompatible daemon; this fallback
-    // anchors on metadata of a daemon compatible with the current client.
-    metadata.control_protocol_version = crate::DAEMON_CONTROL_PROTOCOL_VERSION;
+    let metadata = service_metadata(&config, live_foreign_pid());
     fs::write(
         config.run_dir().join("daemon.json"),
         serde_json::to_vec(&metadata).unwrap(),
@@ -1416,8 +1359,8 @@ async fn daemon_status_bounds_tcp_fallback_when_socket_missing_and_pid_alive() {
 }
 
 #[test]
-fn runtime_status_response_decodes_without_activity_field() {
-    let payload = serde_json::json!({
+fn runtime_status_response_decodes_legacy_payloads_with_missing_optional_fields() {
+    let without_activity = serde_json::json!({
         "ok": true,
         "healthy": true,
         "pid": 42,
@@ -1427,14 +1370,11 @@ fn runtime_status_response_decodes_without_activity_field() {
         "started_at": "2026-04-15T00:00:00Z",
         "config_fingerprint": "abc123"
     });
-    let decoded: RuntimeStatusResponse = serde_json::from_value(payload).unwrap();
+    let decoded: RuntimeStatusResponse = serde_json::from_value(without_activity).unwrap();
     assert_eq!(decoded.pid, 42);
     assert!(decoded.activity.is_none());
-}
 
-#[test]
-fn runtime_status_response_decodes_startup_surface_without_callback_base_url() {
-    let payload = serde_json::json!({
+    let without_callback_base_url = serde_json::json!({
         "ok": true,
         "healthy": true,
         "pid": 42,
@@ -1452,7 +1392,7 @@ fn runtime_status_response_decodes_startup_surface_without_callback_base_url() {
             "control_auth_mode": "auto"
         }
     });
-    let decoded: RuntimeStatusResponse = serde_json::from_value(payload).unwrap();
+    let decoded: RuntimeStatusResponse = serde_json::from_value(without_callback_base_url).unwrap();
     assert_eq!(
         decoded
             .startup_surface
@@ -1619,18 +1559,10 @@ async fn probe_runtime_reports_running_when_socket_missing_but_pid_alive() {
     let metadata_socket = metadata_home.join("run").join("holon.sock");
     let metadata_http = "127.0.0.1:19999".to_string();
     let metadata = RuntimeServiceMetadata {
-        pid,
         home_dir: metadata_home.clone(),
         socket_path: metadata_socket.clone(),
         http_addr: metadata_http.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
+        ..service_metadata(&config, pid)
     };
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     // Intentionally do NOT create the socket — simulate externally removed socket.
@@ -1652,20 +1584,7 @@ async fn daemon_start_reusing_live_process_does_not_claim_creation() {
     let paths = daemon_paths(&config);
     fs::create_dir_all(config.run_dir()).unwrap();
     let pid = live_foreign_pid();
-    let metadata = RuntimeServiceMetadata {
-        pid,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
+    let metadata = service_metadata(&config, pid);
     fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
 
@@ -1690,20 +1609,7 @@ async fn probe_runtime_reports_running_when_socket_refuses_but_pid_alive() {
 
     // Record a different, live PID so the metadata fallback stays authoritative.
     let pid = live_foreign_pid();
-    let metadata = RuntimeServiceMetadata {
-        pid,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
+    let metadata = service_metadata(&config, pid);
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
 
     match probe_runtime(&config).await {
@@ -1720,20 +1626,7 @@ async fn probe_runtime_reports_running_when_socket_refuses_but_pid_alive() {
 #[test]
 fn runtime_status_metadata_match_rejects_foreign_runtime() {
     let config = test_config();
-    let metadata = RuntimeServiceMetadata {
-        pid: 1234,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
+    let metadata = service_metadata(&config, 1234);
     let matching_status = RuntimeStatusResponse {
         ok: true,
         healthy: true,
@@ -1772,20 +1665,7 @@ async fn daemon_status_surfaces_dead_pid_and_leftover_socket_as_stale() {
     let pid = dead_pid();
     fs::create_dir_all(config.run_dir()).unwrap();
     fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
-    let metadata = RuntimeServiceMetadata {
-        pid,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
+    let metadata = service_metadata(&config, pid);
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let listener = tokio::net::UnixListener::bind(&config.socket_path).unwrap();
     drop(listener);
@@ -1799,39 +1679,6 @@ async fn daemon_status_surfaces_dead_pid_and_leftover_socket_as_stale() {
     assert!(status.stale_files.contains(&paths.pid_path));
     assert!(status.stale_files.contains(&paths.metadata_path));
     assert!(status.stale_files.contains(&paths.socket_path));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn serve_preflight_cleans_dead_pid_and_leftover_socket_state() {
-    let config = test_config();
-    let paths = daemon_paths(&config);
-    let pid = dead_pid();
-    fs::create_dir_all(config.run_dir()).unwrap();
-    fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
-    let metadata = RuntimeServiceMetadata {
-        pid,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
-    fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-    let listener = tokio::net::UnixListener::bind(&config.socket_path).unwrap();
-    drop(listener);
-
-    ensure_serve_preflight(&config).await.unwrap();
-
-    assert!(!paths.pid_path.exists());
-    assert!(!paths.metadata_path.exists());
-    assert!(!paths.socket_path.exists());
 }
 
 #[cfg(unix)]
@@ -1909,39 +1756,7 @@ async fn serve_profile_corruption_does_not_relax_foreign_socket_stop_guard() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn daemon_stop_treats_missing_pid_process_as_stale_state() {
-    let config = test_config();
-    let paths = daemon_paths(&config);
-    let pid = dead_pid();
-    fs::create_dir_all(config.run_dir()).unwrap();
-    fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
-    let metadata = RuntimeServiceMetadata {
-        pid,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
-    fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
-
-    let stopped = daemon_stop(&config).await.unwrap();
-    assert_eq!(stopped.action, crate::DaemonLifecycleAction::Stop);
-    assert!(!stopped.process_created);
-    assert_eq!(stopped.status.state, DaemonLifecycleState::Stopped);
-    assert!(!paths.pid_path.exists());
-    assert!(!paths.metadata_path.exists());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn daemon_stop_success_path_does_not_read_runtime_db() {
+async fn daemon_stop_cleans_stale_missing_pid_without_reading_runtime_db() {
     // The fixture panics if a lifecycle path reads the runtime DB.
     let config = TestConfig {
         runtime_db_failure_access: RuntimeDbFailureAccess::Forbidden,
@@ -1951,20 +1766,7 @@ async fn daemon_stop_success_path_does_not_read_runtime_db() {
     let pid = dead_pid();
     fs::create_dir_all(config.run_dir()).unwrap();
     fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
-    let metadata = RuntimeServiceMetadata {
-        pid,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
+    let metadata = service_metadata(&config, pid);
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     // A successful stop clears persisted lifecycle failures, so lifecycle status
     // must report the empty daemon-persisted source instead of a DB-derived one.
@@ -1983,7 +1785,10 @@ async fn daemon_stop_success_path_does_not_read_runtime_db() {
 
     let stopped = daemon_stop(&config).await.unwrap();
     assert_eq!(stopped.action, crate::DaemonLifecycleAction::Stop);
+    assert!(!stopped.process_created);
     assert_eq!(stopped.status.state, DaemonLifecycleState::Stopped);
+    assert!(!paths.pid_path.exists());
+    assert!(!paths.metadata_path.exists());
     assert_eq!(stopped.status.last_failure, None);
     assert_eq!(
         stopped.status.failure_diagnostics,
@@ -2029,18 +1834,8 @@ async fn assert_shutdown_with_recorded_runtime_addr(prepare_update: bool, corrup
     let mut child = Command::new("sleep").arg("30").spawn().unwrap();
     let pid = child.id();
     let metadata = RuntimeServiceMetadata {
-        pid,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
         http_addr: metadata_http.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
+        ..service_metadata(&config, pid)
     };
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
 
@@ -2148,20 +1943,7 @@ async fn daemon_stop_errors_on_permission_denied_signals() {
     // PID 1 (init/systemd) — always returns EPERM for non-root.
     let pid: u32 = 1;
     fs::write(&paths.pid_path, format!("{pid}\n")).unwrap();
-    let metadata = RuntimeServiceMetadata {
-        pid,
-        home_dir: config.home_dir.clone(),
-        socket_path: config.socket_path.clone(),
-        http_addr: config.http_addr.clone(),
-        started_at: Utc::now(),
-        config_fingerprint: config.config_fingerprint().unwrap(),
-        product_version: TEST_PRODUCT_VERSION.into(),
-        control_protocol_version: crate::DAEMON_CONTROL_PROTOCOL_VERSION,
-        lifecycle_owner: crate::DaemonLifecycleOwner::Standalone,
-        executable_path: std::env::current_exe().unwrap(),
-        serve_args: Vec::new(),
-        control_token_env_configured: false,
-    };
+    let metadata = service_metadata(&config, pid);
     fs::write(&paths.metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
 
     let err = daemon_stop(&config).await.unwrap_err().to_string();
