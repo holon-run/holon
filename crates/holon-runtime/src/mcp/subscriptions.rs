@@ -9,8 +9,8 @@ use super::{
 use crate::host::RuntimeHost;
 use chrono::{DateTime, TimeDelta, Utc};
 use holon_config::{
-    persisted_config_path, with_persisted_config_read_lock, McpGrantError,
-    McpInstallationConfigFile, ResolvedMcpEventGrant,
+    persisted_config_path, with_persisted_config_read_lock, ConnectorInstanceConfigFile,
+    McpBindingError, ResolvedMcpEventBinding,
 };
 use holon_inbox::{
     mcp_subscription_binding_id, BatchProgress, BindingKind, BindingScope, BindingStatus,
@@ -41,7 +41,7 @@ pub(crate) async fn add_subscription(
     request: McpSubscriptionAddRequest,
 ) -> Result<McpSubscriptionAddResult, McpHostError> {
     let cfg = load_effective_mcp_config(host)?;
-    let resolved = cfg.resolve_event_grant(
+    let resolved = cfg.resolve_event_binding(
         agent_id,
         request.installation_id.as_deref(),
         &request.event_name,
@@ -968,20 +968,20 @@ fn authorize_subscription(
     host: &RuntimeHost,
     agent_id: &str,
     subscription: &PersistedMcpSubscriptionConfig,
-) -> Result<McpInstallationConfigFile, AuthorizationError> {
+) -> Result<ConnectorInstanceConfigFile, AuthorizationError> {
     let cfg = load_effective_mcp_config(host).map_err(|_| AuthorizationError::Unavailable)?;
     let resolved = cfg
-        .resolve_event_grant(
+        .resolve_event_binding(
             agent_id,
             Some(&subscription.installation_id),
             &subscription.event_name,
             &subscription.arguments,
         )
         .map_err(|error| match error {
-            McpGrantError::SourceUnavailable(_) | McpGrantError::GrantDenied(_) => {
+            McpBindingError::SourceUnavailable(_) | McpBindingError::GrantDenied(_) => {
                 AuthorizationError::Revoked("revoked: grant removed or installation unavailable")
             }
-            McpGrantError::AmbiguousSource { .. } => AuthorizationError::Unavailable,
+            McpBindingError::AmbiguousSource { .. } => AuthorizationError::Unavailable,
         })?;
     if !resolved.allows_delivery(&subscription.delivery_mode) {
         return Err(AuthorizationError::Revoked(
@@ -997,7 +997,7 @@ async fn check_worker_authorization(
     binding_id: &str,
     generation: u64,
     subscription: &PersistedMcpSubscriptionConfig,
-) -> Result<McpInstallationConfigFile, CommitError> {
+) -> Result<ConnectorInstanceConfigFile, CommitError> {
     match authorize_subscription(host, agent_id, subscription) {
         Ok(installation) => Ok(installation),
         Err(AuthorizationError::Revoked(reason)) => {
@@ -1347,7 +1347,7 @@ async fn find_event_descriptor(
 
 fn select_delivery_mode(
     advertised: &[String],
-    grant: &ResolvedMcpEventGrant<'_>,
+    grant: &ResolvedMcpEventBinding<'_>,
     preference: McpDeliveryPreference,
 ) -> Result<String, McpHostError> {
     let server_supports = |mode: &str| {

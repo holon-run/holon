@@ -1,11 +1,11 @@
 //! Embedded MCP plugin host powered by `uxc-mcp`.
 //!
 //! Responsibilities owned by this module:
-//! - Load MCP installation definitions and per-agent operator grants from Holon
-//!   configuration (`$HOLON_HOME/config.toml`).
+//! - Load connector instances and per-agent bindings from Holon configuration
+//!   (`$HOLON_HOME/config.json`).
 //! - Materialize and refresh credentials exclusively from
 //!   `$HOLON_HOME/credentials.json` (never touching `~/.uxc/`).
-//! - Proxy on-demand `tools/list` and `tools/call` for granted agents via
+//! - Proxy on-demand `tools/list` and `tools/call` for bound agents via
 //!   `holon mcp <list|tools|call>` so agent shells never hold raw secrets.
 //! - Supervise `BindingKind::McpSubscription` `poll` and `stream` workers,
 //!   committing pages and checkpoints atomically into `inbox.db`.
@@ -14,6 +14,7 @@ pub mod credentials;
 mod http_catalog;
 mod images;
 mod prompt;
+pub use prompt::invalidate_scoped_indexes;
 pub mod schema;
 pub mod subscriptions;
 pub mod tools;
@@ -21,8 +22,8 @@ pub mod tools;
 use crate::host::RuntimeHost;
 use chrono::{DateTime, Utc};
 use holon_config::{
-    load_persisted_config_at, persisted_config_path, GrantedMcpInstallationSummary, McpConfigFile,
-    McpGrantError,
+    load_persisted_config_at, persisted_config_path, BoundMcpInstanceSummary, ConnectorConfigFile,
+    McpBindingError,
 };
 use holon_inbox::{BindingStatus, NotifyPolicy};
 use schemars::JsonSchema;
@@ -88,18 +89,18 @@ impl McpHostError {
     }
 }
 
-impl From<McpGrantError> for McpHostError {
-    fn from(error: McpGrantError) -> Self {
+impl From<McpBindingError> for McpHostError {
+    fn from(error: McpBindingError) -> Self {
         match error {
-            McpGrantError::SourceUnavailable(msg) => Self::SourceUnavailable(msg),
-            McpGrantError::AmbiguousSource {
+            McpBindingError::SourceUnavailable(msg) => Self::SourceUnavailable(msg),
+            McpBindingError::AmbiguousSource {
                 event_name,
                 candidates,
             } => Self::AmbiguousSource {
                 event_name,
                 candidates,
             },
-            McpGrantError::GrantDenied(msg) => Self::GrantDenied(msg),
+            McpBindingError::GrantDenied(msg) => Self::GrantDenied(msg),
         }
     }
 }
@@ -138,7 +139,7 @@ pub struct McpToolCallOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct McpInstallationListResult {
     pub agent_id: String,
-    pub items: Vec<GrantedMcpInstallationSummary>,
+    pub items: Vec<BoundMcpInstanceSummary>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -283,14 +284,16 @@ impl McpHostState {
     }
 }
 
-/// Load the effective `McpConfigFile` for `host`.
+/// Load the effective `ConnectorConfigFile` for `host`.
 ///
 /// Treats an existing persisted `$HOLON_HOME/config.json` as authoritative so
 /// operator revocations or installation removals take effect immediately without
 /// falling back to stale startup grants/installations in `AppConfig`. Falls back
 /// to `host.config().stored_config.connectors` only when `config.json` does not exist
 /// (for example in in-memory unit tests).
-pub(crate) fn load_effective_mcp_config(host: &RuntimeHost) -> Result<McpConfigFile, McpHostError> {
+pub(crate) fn load_effective_mcp_config(
+    host: &RuntimeHost,
+) -> Result<ConnectorConfigFile, McpHostError> {
     let path = persisted_config_path(&host.config().home_dir);
     if !path
         .try_exists()

@@ -5,7 +5,8 @@ use super::{
     McpHostError, McpToolSummary,
 };
 use holon_config::{
-    validate_connector_request_header_name, McpInstallationConfigFile, McpTransportConfigFile,
+    validate_connector_request_header_name, ConnectorInstanceConfigFile,
+    ConnectorTransportConfigFile,
 };
 use serde_json::{json, Value};
 use std::{
@@ -31,7 +32,7 @@ pub(super) struct Discovery {
 pub(super) async fn discover(
     home: &Path,
     id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     credential_lock: Arc<Mutex<()>>,
 ) -> Result<Discovery, McpHostError> {
     installation
@@ -40,7 +41,7 @@ pub(super) async fn discover(
     let auth = schema_http_auth(home, id, installation, credential_lock).await?;
     let timeout = Duration::from_millis(installation.request_timeout_ms());
     let (client, _schema_snapshot, openapi) = match &installation.transport {
-        McpTransportConfigFile::Openapi {
+        ConnectorTransportConfigFile::Openapi {
             url, schema_url, ..
         } => {
             let document = checked_openapi_document(url, schema_url.as_deref(), timeout).await?;
@@ -52,12 +53,12 @@ pub(super) async fn discover(
             .await?;
             (client, Some(snapshot), Some(document))
         }
-        McpTransportConfigFile::Jsonrpc { url, schema_url } => {
+        ConnectorTransportConfigFile::Jsonrpc { url, schema_url } => {
             let (client, snapshot) =
                 anonymous_openrpc_catalog(id, url, schema_url.as_deref(), timeout).await?;
             (client, Some(snapshot), None)
         }
-        McpTransportConfigFile::Graphql { url } => (
+        ConnectorTransportConfigFile::Graphql { url } => (
             checked_client(
                 id,
                 UxcClientOptions::new(ClientProtocol::GraphQl, url)
@@ -105,7 +106,7 @@ pub(super) async fn discover(
 pub(super) async fn invoke(
     home: &Path,
     id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     tool: &str,
     arguments: Value,
     credential_lock: Arc<Mutex<()>>,
@@ -116,7 +117,7 @@ pub(super) async fn invoke(
     let auth = schema_http_auth(home, id, installation, credential_lock).await?;
     let timeout = Duration::from_millis(installation.request_timeout_ms());
     let (client, _snapshot) = match &installation.transport {
-        McpTransportConfigFile::Openapi {
+        ConnectorTransportConfigFile::Openapi {
             url,
             schema_url,
             headers,
@@ -131,7 +132,7 @@ pub(super) async fn invoke(
             let (client, snapshot) = snapshot_client(id, options, &document).await?;
             (client, Some(snapshot))
         }
-        McpTransportConfigFile::Jsonrpc { url, schema_url } => {
+        ConnectorTransportConfigFile::Jsonrpc { url, schema_url } => {
             let schema = checked_openrpc_document(url, schema_url.as_deref(), timeout).await?;
             let options = UxcClientOptions::new(ClientProtocol::JsonRpc, url)
                 .with_timeout(timeout)
@@ -139,7 +140,7 @@ pub(super) async fn invoke(
             let (client, snapshot) = snapshot_client(id, options, &schema).await?;
             (client, Some(snapshot))
         }
-        McpTransportConfigFile::Graphql { url } => {
+        ConnectorTransportConfigFile::Graphql { url } => {
             // Only structured variables, never a raw GraphQL fragment.
             if arguments.get("_select").is_some() {
                 return Err(McpHostError::InvalidArguments(
@@ -511,14 +512,14 @@ mod tests {
 
     async fn discover(
         id: &str,
-        installation: &McpInstallationConfigFile,
+        installation: &ConnectorInstanceConfigFile,
     ) -> Result<Discovery, McpHostError> {
         discover_at(Path::new(""), id, installation, Arc::default()).await
     }
 
     async fn invoke(
         id: &str,
-        installation: &McpInstallationConfigFile,
+        installation: &ConnectorInstanceConfigFile,
         operation: &str,
         arguments: Value,
     ) -> Result<Value, McpHostError> {
@@ -995,7 +996,7 @@ mod tests {
         write_profile(home.path(), bearer_profile())?;
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}/rpc", socket.local_addr()?);
-        let installation: McpInstallationConfigFile = serde_json::from_value(json!({
+        let installation: ConnectorInstanceConfigFile = serde_json::from_value(json!({
             "transport": "jsonrpc",
             "url": endpoint,
             "schema_url": format!("http://{}/schema.json", socket.local_addr()?),

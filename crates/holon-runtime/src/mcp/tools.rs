@@ -11,7 +11,9 @@ use super::{
     McpToolCallOutcome, McpToolListResult, McpToolSummary,
 };
 use crate::host::RuntimeHost;
-use holon_config::{McpConfigFile, McpGrantError, McpInstallationConfigFile, McpSessionScope};
+use holon_config::{
+    ConnectorConfigFile, ConnectorInstanceConfigFile, McpBindingError, McpSessionScope,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, time::Duration};
@@ -33,7 +35,7 @@ fn session_scope_prefix(scope: McpSessionScope, agent_id: &str, installation_id:
 }
 
 fn session_config_fingerprint(
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     credential_fingerprint: Option<&str>,
 ) -> String {
     let payload = json!({
@@ -57,7 +59,7 @@ fn session_config_fingerprint(
     hex
 }
 
-fn build_session_policy(installation: &McpInstallationConfigFile) -> McpSessionPolicy {
+fn build_session_policy(installation: &ConnectorInstanceConfigFile) -> McpSessionPolicy {
     McpSessionPolicy {
         idle_ttl: Some(Duration::from_secs(installation.idle_ttl_secs())),
         exclusive_keys: installation.exclusive_keys.clone(),
@@ -76,22 +78,22 @@ async fn evict_installation_sessions(host: &RuntimeHost, installation_id: &str) 
 }
 
 /// Evict pooled sessions that are no longer authorized after a grant resolution failure.
-async fn evict_on_grant_error(
+async fn evict_on_binding_error(
     host: &RuntimeHost,
-    cfg: &McpConfigFile,
+    cfg: &ConnectorConfigFile,
     agent_id: &str,
     installation_id: &str,
-    err: &McpGrantError,
+    err: &McpBindingError,
 ) {
     let installation_id = installation_id.trim();
     match err {
-        McpGrantError::SourceUnavailable(_) => {
+        McpBindingError::SourceUnavailable(_) => {
             evict_installation_sessions(host, installation_id).await;
         }
-        McpGrantError::GrantDenied(_) => {
+        McpBindingError::GrantDenied(_) => {
             // If this agent has no remaining tool grants on the installation,
             // evict its per_agent session immediately.
-            let agent_has_any_tool = cfg.grants.iter().any(|g| {
+            let agent_has_any_tool = cfg.bindings.iter().any(|g| {
                 g.connector_id == installation_id
                     && g.matches_agent(agent_id)
                     && !g.tools.is_empty()
@@ -109,7 +111,7 @@ async fn evict_on_grant_error(
             // If no agent at all retains any tool grant on this installation,
             // also evict any shared session.
             let any_tool_grant = cfg
-                .grants
+                .bindings
                 .iter()
                 .any(|g| g.connector_id == installation_id && !g.tools.is_empty());
             if !any_tool_grant {
@@ -123,7 +125,7 @@ async fn evict_on_grant_error(
                     .await;
             }
         }
-        McpGrantError::AmbiguousSource { .. } => {}
+        McpBindingError::AmbiguousSource { .. } => {}
     }
 }
 
@@ -159,14 +161,14 @@ pub(crate) fn list_installations(
     let cfg = load_effective_mcp_config(host)?;
     Ok(McpInstallationListResult {
         agent_id: agent_id.to_string(),
-        items: cfg.list_granted_installations(agent_id),
+        items: cfg.list_bound_instances(agent_id),
     })
 }
 
 async fn refresh_pooled_schema(
     host: &RuntimeHost,
     installation_id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     session_key: &str,
     listed: Option<&[McpTool]>,
 ) -> Result<(), McpHostError> {
@@ -211,7 +213,7 @@ async fn refresh_pooled_schema(
 async fn refresh_connected_schema(
     home: &std::path::Path,
     installation_id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     client: &mut McpClient,
     listed: Option<&[McpTool]>,
 ) -> Result<(), McpHostError> {
@@ -243,10 +245,10 @@ pub(crate) async fn list_tools(
     installation_id: &str,
 ) -> Result<McpToolListResult, McpHostError> {
     let cfg = load_effective_mcp_config(host)?;
-    let (installation, filter) = match cfg.resolve_tool_list_grant(agent_id, installation_id) {
+    let (installation, filter) = match cfg.resolve_tool_list_binding(agent_id, installation_id) {
         Ok(resolved) => resolved,
         Err(err) => {
-            evict_on_grant_error(host, &cfg, agent_id, installation_id, &err).await;
+            evict_on_binding_error(host, &cfg, agent_id, installation_id, &err).await;
             return Err(err.into());
         }
     };
@@ -382,10 +384,10 @@ pub(crate) async fn call_tool(
     }
 
     let cfg = load_effective_mcp_config(host)?;
-    let installation = match cfg.resolve_tool_grant(agent_id, installation_id, tool_name) {
+    let installation = match cfg.resolve_tool_binding(agent_id, installation_id, tool_name) {
         Ok(resolved) => resolved,
         Err(err) => {
-            evict_on_grant_error(host, &cfg, agent_id, installation_id, &err).await;
+            evict_on_binding_error(host, &cfg, agent_id, installation_id, &err).await;
             return Err(err.into());
         }
     };
@@ -504,14 +506,14 @@ pub(crate) async fn call_tool(
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests {
     use super::*;
-    use holon_config::McpTransportConfigFile;
+    use holon_config::ConnectorTransportConfigFile;
     use std::collections::BTreeMap;
 
-    fn sample_installation() -> McpInstallationConfigFile {
-        McpInstallationConfigFile {
+    fn sample_installation() -> ConnectorInstanceConfigFile {
+        ConnectorInstanceConfigFile {
             enabled: true,
             description: None,
-            transport: McpTransportConfigFile::Stdio {
+            transport: ConnectorTransportConfigFile::Stdio {
                 program: "/usr/local/bin/playwright-mcp".into(),
                 args: vec!["--headless".into()],
             },
@@ -536,7 +538,7 @@ mod tests {
         assert_ne!(fp_base, fp_cred_changed);
 
         let mut args_changed = base.clone();
-        args_changed.transport = McpTransportConfigFile::Stdio {
+        args_changed.transport = ConnectorTransportConfigFile::Stdio {
             program: "/usr/local/bin/playwright-mcp".into(),
             args: vec!["--headed".into()],
         };

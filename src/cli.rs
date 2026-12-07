@@ -26,9 +26,9 @@ pub enum ConnectorSessionScope {
 }
 
 #[derive(Debug, Args)]
-#[command(group(ArgGroup::new("grant_agent").required(true).args(["agent", "agent_id"])))]
-#[command(group(ArgGroup::new("grant_connector").required(true).args(["connector", "installation_id"])))]
-pub struct ConnectorGrantTarget {
+#[command(group(ArgGroup::new("binding_agent").required(true).args(["agent", "agent_id"])))]
+#[command(group(ArgGroup::new("binding_connector").required(true).args(["connector", "installation_id"])))]
+pub struct ConnectorBindingTarget {
     #[arg(long, requires = "connector", value_name = "AGENT_ID")]
     pub agent: Option<String>,
     #[arg(long, requires = "agent", value_name = "CONNECTOR_ID")]
@@ -214,18 +214,18 @@ pub enum InboxSubDelivery {
 
 #[derive(Debug, Subcommand)]
 pub enum ConnectorCommands {
-    /// List connectors granted to an agent
+    /// List connector instances bound to an agent
     List {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// List granted tools on a connector
+    /// List exposed tools on a connector
     Tools {
         connector_id: String,
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Invoke a granted tool on a connector through the runtime host
+    /// Invoke an exposed tool on a bound connector through the runtime host
     Call {
         connector_id: String,
         tool_name: String,
@@ -870,7 +870,7 @@ pub enum ConfigCommands {
         #[command(subcommand)]
         command: ConfigCredentialCommands,
     },
-    /// Manage connector installations and grants (local operator only).
+    /// Manage connector instances and bindings (local operator only).
     #[command(visible_alias = "mcp")]
     Connector {
         #[command(subcommand)]
@@ -993,7 +993,7 @@ impl std::fmt::Debug for ConfigProviderHeaderCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigConnectorCommands {
-    /// Register or update an installation without changing its grants.
+    /// Register or update an instance without changing its bindings.
     #[command(group(
         ArgGroup::new("transport")
             .required(true)
@@ -1047,9 +1047,9 @@ pub enum ConfigConnectorCommands {
     Sync {
         connector_id: Option<String>,
     },
-    /// List installations without credentials, arguments or environment values.
+    /// List connector instances without credentials, arguments or environment values.
     List,
-    /// Show an installation and its grants.
+    /// Show a connector instance and its bindings.
     Show {
         connector_id: String,
     },
@@ -1059,16 +1059,18 @@ pub enum ConfigConnectorCommands {
     Disable {
         connector_id: String,
     },
-    /// Delete an installation and all of its grants.
+    /// Delete an instance and all of its bindings.
     Remove {
         connector_id: String,
     },
-    /// Add tool rights or replace constraints for named events.
-    Grant {
+    /// Bind an agent to a connector; expose all tools if neither --tool nor --event is supplied.
+    Bind {
         #[command(flatten)]
-        target: ConnectorGrantTarget,
+        target: ConnectorBindingTarget,
+        /// Expose a named tool (or '*' for all tools); repeat for multiple tools.
         #[arg(long = "tool")]
         tools: Vec<String>,
+        /// Bind a named MCP event; repeat for multiple events.
         #[arg(long = "event")]
         events: Vec<String>,
         #[arg(
@@ -1080,12 +1082,14 @@ pub enum ConfigConnectorCommands {
         #[arg(long = "delivery", requires = "events", value_parser = ["poll", "stream"])]
         delivery: Vec<String>,
     },
-    /// Remove exact rights; fail without writing if another grant still covers them.
-    Revoke {
+    /// Remove a binding or selected tools/events; fail if another binding still covers them.
+    Unbind {
         #[command(flatten)]
-        target: ConnectorGrantTarget,
+        target: ConnectorBindingTarget,
+        /// Remove a named tool from the binding; repeat for multiple tools.
         #[arg(long = "tool")]
         tools: Vec<String>,
+        /// Remove a named event from the binding; repeat for multiple events.
         #[arg(long = "event")]
         events: Vec<String>,
     },

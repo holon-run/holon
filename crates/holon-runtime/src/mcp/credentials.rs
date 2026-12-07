@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use holon_config::{
     credential_store_path, load_credential_store_at, render_credential_template,
-    save_credential_store_at, CredentialProfileFile, CredentialStoreLock,
-    McpInstallationConfigFile, McpTransportConfigFile, OAuthCredentialState, OAuthTokenAuthMethod,
+    save_credential_store_at, ConnectorInstanceConfigFile, ConnectorTransportConfigFile,
+    CredentialProfileFile, CredentialStoreLock, OAuthCredentialState, OAuthTokenAuthMethod,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -226,7 +226,7 @@ pub(super) fn unsupported_connector_credential_headers(id: &str) -> McpHostError
 pub(super) async fn schema_http_auth(
     home: &Path,
     id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     lock: Arc<AsyncMutex<()>>,
 ) -> Result<uxc_client::ClientAuth, McpHostError> {
     let Some(profile_id) = &installation.credential_profile else {
@@ -334,7 +334,7 @@ fn credential_profile_fingerprint(profile: &CredentialProfileFile) -> String {
 pub(crate) async fn build_connect_options(
     home_dir: &Path,
     installation_id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     credential_lock: Arc<AsyncMutex<()>>,
 ) -> Result<McpConnectOptions, McpHostError> {
     build_connect_options_with_fingerprint(home_dir, installation_id, installation, credential_lock)
@@ -347,7 +347,7 @@ pub(crate) async fn build_connect_options(
 pub(crate) async fn build_connect_options_with_fingerprint(
     home_dir: &Path,
     installation_id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     credential_lock: Arc<AsyncMutex<()>>,
 ) -> Result<(McpConnectOptions, Option<String>), McpHostError> {
     installation
@@ -361,7 +361,7 @@ pub(crate) async fn build_connect_options_with_fingerprint(
     };
 
     let (endpoint, credential_fingerprint) = match &installation.transport {
-        McpTransportConfigFile::Stdio { program, args } => {
+        ConnectorTransportConfigFile::Stdio { program, args } => {
             let profile = match &installation.credential_profile {
                 Some(profile_id) => {
                     let provider = HolonMcpCredentialProvider::new(
@@ -395,7 +395,7 @@ pub(crate) async fn build_connect_options_with_fingerprint(
                 fingerprint,
             )
         }
-        McpTransportConfigFile::StreamableHttp { url } => {
+        ConnectorTransportConfigFile::StreamableHttp { url } => {
             let (auth, fingerprint) = match &installation.credential_profile {
                 None => (McpHttpAuth::Anonymous, None),
                 Some(profile_id) => {
@@ -425,9 +425,9 @@ pub(crate) async fn build_connect_options_with_fingerprint(
                 fingerprint,
             )
         }
-        McpTransportConfigFile::Openapi { .. }
-        | McpTransportConfigFile::Graphql { .. }
-        | McpTransportConfigFile::Jsonrpc { .. } => {
+        ConnectorTransportConfigFile::Openapi { .. }
+        | ConnectorTransportConfigFile::Graphql { .. }
+        | ConnectorTransportConfigFile::Jsonrpc { .. } => {
             return Err(McpHostError::UnsupportedCapability(
                 "non-MCP connector cannot use the MCP client".into(),
             ));

@@ -65,6 +65,128 @@ async fn edit(home: &Path, args: &[&str]) -> Result<Value> {
     success(cli(home, &command, None).await?, args[0])
 }
 
+#[tokio::test]
+async fn bind_migrates_config_and_unbind_invalidates_only_affected_indexes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let path = home.join("config.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "connectors": {
+                "installations": {
+                    "demo": { "transport": "streamable_http", "url": "https://example.test/mcp" }
+                },
+                "grants": [{ "agent_id": "reader", "connector_id": "demo", "tools": ["list", "get"] }]
+            }
+        }))?,
+    )?;
+    fn bind(agent: &str) -> [&str; 5] {
+        ["bind", "--agent", agent, "--connector", "demo"]
+    }
+    fn unbind(agent: &str) -> [&str; 5] {
+        ["unbind", "--agent", agent, "--connector", "demo"]
+    }
+
+    edit(home, &bind("writer")).await?;
+    let event = bind("events");
+    edit(
+        home,
+        &[
+            event.as_slice(),
+            &["--event", "changed", "--allow-arg", "repo=demo"],
+        ]
+        .concat(),
+    )
+    .await?;
+    let shown = edit(home, &["show", "demo"]).await?;
+    let for_agent = |agent: &str| {
+        shown["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agent_id"] == agent)
+            .unwrap()
+    };
+    assert_eq!(for_agent("writer")["tools"], json!(["*"]));
+    assert_eq!(for_agent("events")["tools"], json!([]));
+    assert_eq!(
+        for_agent("events")["events"][0]["allowed_argument_keys"],
+        json!(["repo"])
+    );
+    assert!(shown.get("grants").is_none());
+    let persisted: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let connectors = &persisted["connectors"];
+    assert_eq!(
+        connectors["instances"]["demo"]["transport"],
+        "streamable_http"
+    );
+    assert_eq!(connectors["bindings"].as_array().unwrap().len(), 3);
+    assert!(connectors.get("installations").is_none());
+    assert!(connectors.get("grants").is_none());
+
+    let index = |agent, connector| {
+        home.join("agents")
+            .join(agent)
+            .join(".holon/connectors")
+            .join(connector)
+            .join("index.md")
+    };
+    let reader = index("reader", "demo");
+    let writer = index("writer", "demo");
+    let other = index("reader", "other");
+    for file in [&reader, &writer, &other] {
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, "cached catalog")?;
+    }
+
+    let command = unbind("reader");
+    let args = [command.as_slice(), &["--tool", "list"]].concat();
+    // A non-overlapping wildcard event can be removed for every agent.
+    let wildcard = bind("*");
+    edit(
+        home,
+        &[wildcard.as_slice(), &["--event", "global"]].concat(),
+    )
+    .await?;
+    edit(home, &unbind("*")).await?;
+    assert!(!reader.exists());
+    assert!(!writer.exists());
+    assert!(other.exists());
+    fs::write(&reader, "rebuilt catalog")?;
+    edit(home, &args).await?;
+    assert!(!reader.exists());
+    let remaining = edit(home, &["show", "demo"]).await?;
+    assert!(remaining["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| { row["agent_id"] == "reader" && row["tools"] == json!(["get"]) }));
+
+    let command = unbind("events");
+    edit(
+        home,
+        &[command.as_slice(), &["--event", "changed"]].concat(),
+    )
+    .await?;
+    fs::write(&writer, "rebuilt catalog")?;
+    edit(home, &unbind("writer")).await?;
+    assert!(!writer.exists());
+    assert!(other.exists());
+    let remaining = edit(home, &["show", "demo"]).await?;
+    assert_eq!(remaining["bindings"].as_array().unwrap().len(), 1);
+
+    // Wildcard coverage prevents unbinding and must not invalidate any index.
+    edit(home, &bind("*")).await?;
+    fs::write(&reader, "rebuilt catalog")?;
+    let args = [unbind("reader").as_slice(), &["--tool", "get"]].concat();
+    let before = fs::read(&path)?;
+    assert!(edit(home, &args).await.is_err());
+    assert_eq!(fs::read(&path)?, before);
+    assert!(reader.exists());
+    Ok(())
+}
+
 fn fixture_config() -> Result<TestConfig> {
     let config = TestConfigBuilder::new()
         .with_control_auth_mode(ControlAuthMode::Required)
@@ -81,7 +203,7 @@ fn fixture_config() -> Result<TestConfig> {
 
 async fn sync(home: &Path) -> Result<()> {
     let result = edit(home, &["sync", "fixture"]).await?;
-    assert_eq!(result["installations"][0]["synced"], true);
+    assert_eq!(result["instances"][0]["synced"], true);
     Ok(())
 }
 
@@ -89,7 +211,7 @@ async fn grant(home: &Path, tool: &str) -> Result<()> {
     edit(
         home,
         &[
-            "grant",
+            "bind",
             "--agent",
             "default",
             "--connector",
@@ -268,10 +390,15 @@ async fn openapi_connector_sync_grant_and_call() -> Result<()> {
         "openapi",
         &["get:/echo", "get:/denied", "post:/items/{item}"],
     )?;
+    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
+    let before = hits.snapshot();
+    let unbound = call(home, &base, "get:/echo", "{}").await?;
+    assert!(!unbound.status.success());
+    assert!(String::from_utf8_lossy(&unbound.stderr).contains("mcp_grant_denied"));
+    assert_eq!(hits.snapshot(), before, "unbound call contacted upstream");
+
     grant(home, "get:/echo").await?;
     grant(home, "post:/items/{item}").await?;
-
-    let (_host, base, _server) = spawn_server_with_config(config.config().clone()).await?;
     let before_denied = hits.snapshot();
     let denied = call(home, &base, "get:/denied", "{}").await?;
     assert!(!denied.status.success(), "ungranted tool call succeeded");

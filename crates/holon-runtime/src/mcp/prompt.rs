@@ -3,7 +3,7 @@ use super::schema::{
     CATALOG_ROOT,
 };
 use anyhow::{ensure, Context, Result};
-use holon_config::McpConfigFile;
+use holon_config::ConnectorConfigFile;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
@@ -19,10 +19,10 @@ pub(super) fn render(
     agent_home: &Path,
     agent_id: &str,
     has_shell: bool,
-    load_config: impl FnOnce() -> McpConfigFile,
+    load_config: impl FnOnce() -> ConnectorConfigFile,
 ) -> Option<String> {
     // Both the daemon and the offline prompt preview can update this cache.
-    // Read grants under the same lock as publication and stale-index cleanup.
+    // Read bindings under the same lock as publication and stale-index cleanup.
     let _lock = match scoped_index_lock(home, agent_id) {
         Ok(lock) => lock,
         Err(error) => {
@@ -35,7 +35,7 @@ pub(super) fn render(
     let mut scoped = BTreeSet::new();
     let mut content = String::new();
     if has_shell {
-        for mut grant in config.list_granted_installations(agent_id) {
+        for mut grant in config.list_bound_instances(agent_id) {
             if grant.granted_tools.is_empty() && grant.granted_events.is_empty() {
                 continue;
             }
@@ -43,7 +43,7 @@ pub(super) fn render(
             grant.granted_events.sort();
             let id = &grant.installation_id;
             let manifest = schema::read_manifest(home, id).ok().flatten();
-            let description = config.installations[id].description.as_deref().or_else(|| {
+            let description = config.instances[id].description.as_deref().or_else(|| {
                 manifest
                     .as_ref()
                     .and_then(|manifest| manifest.server_name())
@@ -92,7 +92,7 @@ pub(super) fn render(
                             }
                         }
                     };
-                    let _ = write!(content, "  - {} tools granted", tools.len());
+                    let _ = write!(content, "  - {} exposed tools", tools.len());
                     match index {
                         Some(index) => {
                             let _ = writeln!(
@@ -102,26 +102,26 @@ pub(super) fn render(
                             );
                         }
                         None => content.push_str(
-                            "; use `holon connector tools` with this installation ID to inspect them.\n",
+                            "; use `holon connector tools` with this connector ID to inspect them.\n",
                         ),
                     }
                 } else {
                     append_entries(
                         &mut content,
-                        "Granted tools",
+                        "Exposed tools",
                         &directory.join("tools"),
                         &tools,
                     );
                 }
                 append_entries(
                     &mut content,
-                    "Granted events (`holon inbox sub add`)",
+                    "Bound events (`holon inbox sub add`)",
                     &directory.join("events"),
                     &events,
                 );
             } else if !grant.granted_tools.is_empty() {
                 let tools = names(&grant.granted_tools);
-                let _ = writeln!(content, "  - Configured tool grants: {tools}. Run `holon connector tools` with this installation ID to fetch tool schemas.");
+                let _ = writeln!(content, "  - Configured tool exposure: {tools}. Run `holon connector tools` with this connector ID to fetch tool schemas.");
             }
             if !grant.granted_events.is_empty()
                 && manifest
@@ -129,7 +129,7 @@ pub(super) fn render(
                     .is_none_or(|manifest| manifest.events_state == EventsState::NotEnumerated)
             {
                 let events = names(&grant.granted_events);
-                let _ = writeln!(content, "  - Configured event grants: {events}. Ask the operator to run `holon config connector sync` for event schemas.");
+                let _ = writeln!(content, "  - Configured event bindings: {events}. Ask the operator to run `holon config connector sync` for event schemas.");
             }
         }
     }
@@ -138,7 +138,7 @@ pub(super) fn render(
         return None;
     }
     Some(format!(
-        "## Granted Connectors\n\nRead the tool schema before first use. Call with `holon connector call <connector_id> <tool_name> --args-stdin` and pass a JSON object on stdin.\n{content}"
+        "## Bound Connectors\n\nOnly exposed tools are listed. Read the tool schema before first use. Call with `holon connector call <connector_id> <tool_name> --args-stdin` and pass a JSON object on stdin.\n{content}"
     ))
 }
 
@@ -171,6 +171,51 @@ fn append_entries(content: &mut String, label: &str, dir: &Path, entries: &[&Ent
 fn real_dir(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Invalidate one connector's cached index after a persisted unbind. Prompts
+/// rebuild any still-needed index on their next render.
+pub fn invalidate_scoped_indexes(home: &Path, agent: &str, connector_id: &str) -> Result<()> {
+    let agents = home.join("agents");
+    if !real_dir(&agents) {
+        return Ok(());
+    }
+    let component = installation_component(connector_id);
+    let invalidate = |id: &str| -> Result<()> {
+        let agent_home = agents.join(id);
+        let holon = agent_home.join(".holon");
+        let root = holon.join(CATALOG_ROOT);
+        let dir = root.join(&component);
+        // Take the lock even before an index exists: a render started before
+        // the committed edit might still be publishing the old catalog.
+        let _lock = scoped_index_lock(home, id)?;
+        if [&agent_home, &holon, &root, &dir]
+            .into_iter()
+            .all(|p| real_dir(p))
+        {
+            match fs::remove_file(dir.join("index.md")) {
+                Ok(()) => (),
+                Err(error) if error.kind() == ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    };
+    if agent != "*" {
+        crate::types::ids::validate_agent_id_format(agent)?;
+        return invalidate(agent);
+    }
+    for item in fs::read_dir(&agents)? {
+        let item = item?;
+        if let Some(id) = item.file_name().to_str() {
+            if crate::types::ids::validate_agent_id_format(id).is_ok() {
+                if let Err(error) = invalidate(id) {
+                    tracing::warn!(%error, "could not invalidate scoped connector index");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn scoped_index_lock_file(home: &Path, agent_id: &str) -> Result<File> {
@@ -245,19 +290,19 @@ fn remove_unused_indexes(root: &Path, scoped: &BTreeSet<String>) {
 mod tests {
     use super::*;
     use holon_config::{
-        McpAgentGrantConfigFile, McpEventGrantConfigFile, McpInstallationConfigFile,
-        McpTransportConfigFile,
+        ConnectorBindingConfigFile, ConnectorInstanceConfigFile, ConnectorTransportConfigFile,
+        McpEventBindingConfigFile,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
 
     const ID: &str = "catalog";
 
-    fn installation() -> McpInstallationConfigFile {
-        McpInstallationConfigFile {
+    fn installation() -> ConnectorInstanceConfigFile {
+        ConnectorInstanceConfigFile {
             enabled: true,
             description: Some("Test catalog".into()),
-            transport: McpTransportConfigFile::Stdio {
+            transport: ConnectorTransportConfigFile::Stdio {
                 program: "probe-mcp".into(),
                 args: vec![],
             },
@@ -273,14 +318,14 @@ mod tests {
         }
     }
 
-    fn grant(agent: &str, tools: &[&str], events: &[&str]) -> McpAgentGrantConfigFile {
-        McpAgentGrantConfigFile {
+    fn grant(agent: &str, tools: &[&str], events: &[&str]) -> ConnectorBindingConfigFile {
+        ConnectorBindingConfigFile {
             agent_id: agent.into(),
             connector_id: ID.into(),
             tools: tools.iter().map(|name| (*name).into()).collect(),
             events: events
                 .iter()
-                .map(|name| McpEventGrantConfigFile {
+                .map(|name| McpEventBindingConfigFile {
                     event_name: (*name).into(),
                     allowed_arguments: BTreeMap::new(),
                     allowed_delivery: vec![],
@@ -289,10 +334,10 @@ mod tests {
         }
     }
 
-    fn config(grants: Vec<McpAgentGrantConfigFile>) -> McpConfigFile {
-        McpConfigFile {
-            installations: BTreeMap::from([(ID.into(), installation())]),
-            grants,
+    fn config(bindings: Vec<ConnectorBindingConfigFile>) -> ConnectorConfigFile {
+        ConnectorConfigFile {
+            instances: BTreeMap::from([(ID.into(), installation())]),
+            bindings,
         }
     }
 
@@ -331,7 +376,7 @@ mod tests {
         home: &Path,
         agent_home: &Path,
         agent_id: &str,
-        config: &McpConfigFile,
+        config: &ConnectorConfigFile,
         has_shell: bool,
     ) -> Option<String> {
         super::render(home, agent_home, agent_id, has_shell, || config.clone())
@@ -350,7 +395,7 @@ mod tests {
                 fs2::lock_contended_error().raw_os_error()
             );
             fs2::FileExt::try_lock_exclusive(&other).unwrap();
-            McpConfigFile::default()
+            ConnectorConfigFile::default()
         });
         assert!(result.is_none());
         fs2::FileExt::try_lock_exclusive(&same).unwrap();
@@ -375,9 +420,9 @@ mod tests {
         let agent_home = tempfile::tempdir().unwrap();
         let config = config(vec![grant("agent-a", &["tool_a"], &["evt.x"])]);
         let first = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-        assert!(first.contains("Configured tool grants: `tool_a`. Run `holon connector tools`"));
+        assert!(first.contains("Configured tool exposure: `tool_a`. Run `holon connector tools`"));
         assert!(first.contains(
-            "Configured event grants: `evt.x`. Ask the operator to run `holon config connector sync`"
+            "Configured event bindings: `evt.x`. Ask the operator to run `holon config connector sync`"
         ));
         assert!(!first.contains("tools/"));
         assert!(!first.contains("events/"));
@@ -397,9 +442,9 @@ mod tests {
         );
         let config = config(vec![grant("agent-a", &["tool_b"], &["evt.y"])]);
         let first = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-        assert!(first.starts_with("## Granted Connectors\n"));
+        assert!(first.starts_with("## Bound Connectors\n"));
         assert!(first.contains("holon connector call <connector_id> <tool_name> --args-stdin"));
-        assert!(first.contains("Granted tools: `tool_b`"));
+        assert!(first.contains("Exposed tools: `tool_b`"));
         assert!(first.contains(
             home.path()
                 .join("connectors/catalog/tools/tool_b.json")
@@ -408,7 +453,7 @@ mod tests {
         ));
         assert!(!first.contains("tool_a"));
         assert!(!first.contains("tool_c"));
-        assert!(first.contains("Granted events (`holon inbox sub add`): `evt.y`"));
+        assert!(first.contains("Bound events (`holon inbox sub add`): `evt.y`"));
         assert!(first.contains(
             home.path()
                 .join("connectors/catalog/events/evt-y.json")
@@ -431,7 +476,7 @@ mod tests {
         let config = config(vec![grant("agent-a", &["*"], &["evt.a"])]);
         let scoped = agent_home.path().join(".holon/connectors/catalog/index.md");
         let first = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-        assert!(first.contains("12 tools granted"));
+        assert!(first.contains("12 exposed tools"));
         assert!(first.contains(scoped.to_string_lossy().as_ref()));
         let index = fs::read_to_string(&scoped).unwrap();
         for tool in &tools {
@@ -465,7 +510,7 @@ mod tests {
         write_manifest(home.path(), &names, &["evt.a", "evt.b"], "complete");
         let all = config(vec![grant("agent-a", &["*"], &["evt.a", "evt.b"])]);
         let prompt = render(home.path(), agent_home.path(), "agent-a", &all, true).unwrap();
-        assert!(prompt.contains("12 tools granted"));
+        assert!(prompt.contains("12 exposed tools"));
         assert!(prompt.contains(
             home.path()
                 .join("connectors/catalog/index.md")
@@ -504,7 +549,7 @@ mod tests {
         let config = config(vec![grant("agent-a", &["*"], &["evt.a"])]);
         let prompt = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
         assert!(prompt
-            .contains("Configured event grants: `evt.a`. Ask the operator to run `holon config connector sync` for event schemas."));
+            .contains("Configured event bindings: `evt.a`. Ask the operator to run `holon config connector sync` for event schemas."));
         assert!(!prompt.contains("events/"));
         // No visible events, so the wildcard grant may point at the global index,
         // which itself omits unenumerated events.
@@ -528,7 +573,7 @@ mod tests {
         let config = config(vec![grant("agent-a", &granted, &["evt.a"])]);
         let scoped = agent_home.path().join(".holon/connectors/catalog/index.md");
         let prompt = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-        assert!(prompt.contains("11 tools granted"));
+        assert!(prompt.contains("11 exposed tools"));
         assert!(prompt.contains(scoped.to_string_lossy().as_ref()));
         let index = fs::read_to_string(&scoped).unwrap();
         assert!(index.contains("`tool_11`"));

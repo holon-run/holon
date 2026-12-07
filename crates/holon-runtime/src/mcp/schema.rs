@@ -2,7 +2,7 @@
 
 use super::{credentials::build_connect_options, http_catalog, McpHostError, McpToolSummary};
 use anyhow::{ensure, Context, Result};
-use holon_config::{load_persisted_config_at, persisted_config_path, McpInstallationConfigFile};
+use holon_config::{load_persisted_config_at, persisted_config_path, ConnectorInstanceConfigFile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -314,7 +314,7 @@ pub(super) fn tools_need_refresh(home: &Path, id: &str, tools: &[McpTool]) -> Re
 pub(super) fn write_tools(
     home: &Path,
     id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     discovery: &McpDiscovery,
     tools: &[McpTool],
 ) -> Result<()> {
@@ -331,7 +331,7 @@ pub(super) fn write_tools(
 fn write_catalog(
     home: &Path,
     id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     server_info: Option<ServerInfo>,
     tools: BTreeMap<String, Value>,
     events: Option<BTreeMap<String, Value>>,
@@ -342,7 +342,7 @@ fn write_catalog(
         ensure!(
             load_persisted_config_at(&config)?
                 .connectors
-                .installations
+                .instances
                 .get(id)
                 == Some(installation),
             "connector installation changed during schema discovery"
@@ -430,7 +430,7 @@ fn write_catalog(
 pub async fn sync_installation(
     home: &Path,
     id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
 ) -> Result<BTreeMap<String, String>, McpHostError> {
     if !installation.transport.is_mcp() {
         let discovery = http_catalog::discover(home, id, installation, Arc::default()).await?;
@@ -447,7 +447,7 @@ pub async fn sync_installation(
 pub(super) fn write_http_catalog(
     home: &Path,
     id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     service: uxc_client::ServiceInfo,
     tools: &[McpToolSummary],
 ) -> Result<()> {
@@ -471,7 +471,7 @@ pub(super) fn write_http_catalog(
 async fn sync_connected(
     home: &Path,
     id: &str,
-    installation: &McpInstallationConfigFile,
+    installation: &ConnectorInstanceConfigFile,
     client: &mut McpClient,
 ) -> Result<(), McpHostError> {
     let discovery = client.discover().await?;

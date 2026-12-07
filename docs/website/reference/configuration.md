@@ -942,22 +942,19 @@ When your deployment serves cookie-authenticated sessions across origins, popula
 
 ## MCP Plugin Host
 
-MCP plugin installations and per-agent grants live under the top-level `mcp`
-object in `$HOLON_HOME/config.json`. This structure is not exposed by
-`holon config schema`; manage installations and grants with `holon config mcp`
-(local operator only). Edit `config.json` directly only for session-pooling
-fields not exposed by `holon config mcp add` (`idle_ttl_secs`, `session_scope`,
-and `exclusive_keys`). The runtime host reads the persisted `config.json` on
-each new MCP operation (listing installations, listing or calling tools, or
-adding subscriptions). Already-running subscription workers keep the
-configuration snapshot they started with until the subscription is re-added or
-the daemon restarts. See
+MCP connector instances and per-agent bindings live under `connectors` in
+`$HOLON_HOME/config.json`. Use `holon config connector` (local operator only)
+to manage them. Existing `installations` and `grants` keys are accepted on read.
+Edit configuration directly for session-pooling fields not exposed by
+`holon config connector add` (`idle_ttl_secs`, `session_scope`, and
+`exclusive_keys`). The runtime rechecks bindings for tool operations and for
+subscription delivery. See
 [Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md) for
 the full operator workflow.
 
-### `mcp.installations.<id>`
+### `connectors.instances.<id>`
 
-Each key under `mcp.installations` registers one operator-managed MCP server
+Each key under `connectors.instances` registers one operator-managed MCP server
 (installation IDs must be 1–128 bytes of UTF-8, without whitespace or control
 characters, and not `.` or `..`):
 
@@ -989,14 +986,14 @@ installations, HTTP authentication is supplied directly from the bound
 credential profile (bearer token, username/password, custom rendered headers,
 or OAuth state).
 
-### `mcp.grants`
+### `connectors.bindings`
 
-`mcp.grants` is an array of per-agent authorization entries:
+`connectors.bindings` is an array of agent-to-instance bindings:
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `agent_id` | string | Exact agent ID, or `"*"` to match all agents |
-| `installation_id` | string | Installation key declared under `mcp.installations` |
+| `connector_id` | string | Instance key declared under `connectors.instances` |
 | `events` | array | Event grants; each item has `event_name` (string), optional `allowed_arguments` (object), and optional `allowed_delivery` (string list) |
 | `tools` | string_list | Allowed tool names on this installation, or `"*"` for all tools exposed by the server |
 
@@ -1022,7 +1019,7 @@ holon config mcp add team-events \
   --credential team-events \
   --min-poll-interval-ms 2000
 
-holon config mcp grant main team-events \
+holon config connector bind --agent main --connector team-events \
   --tool lookup_item \
   --event example.events \
   --allow-arg repo=example/project
@@ -1034,8 +1031,8 @@ directly if you also configure `idle_ttl_secs`, `session_scope`, or
 
 ```json
 {
-  "mcp": {
-    "installations": {
+  "connectors": {
+    "instances": {
       "team-events": {
         "enabled": true,
         "transport": "streamable_http",
@@ -1044,10 +1041,10 @@ directly if you also configure `idle_ttl_secs`, `session_scope`, or
         "min_poll_interval_ms": 2000
       }
     },
-    "grants": [
+    "bindings": [
       {
         "agent_id": "main",
-        "installation_id": "team-events",
+        "connector_id": "team-events",
         "events": [
           {
             "event_name": "example.events",

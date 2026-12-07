@@ -156,8 +156,8 @@ calls, edit `$HOLON_HOME/config.json` directly for `idle_ttl_secs`,
 
 ```json
 {
-  "mcp": {
-    "installations": {
+  "connectors": {
+    "instances": {
       "team-events": {
         "enabled": true,
         "transport": "streamable_http",
@@ -217,11 +217,12 @@ holon config mcp sync
 ## 2. Grant an agent scoped access
 
 Registering an installation does not grant any agent access. Authorize a
-specific agent (or `'*'` for all agents) with `holon config mcp grant`,
-passing at least one `--tool` or `--event`:
+specific agent (or `'*'` for all agents) with `holon config connector bind`,
+using `--tool` to limit exposure to named tools and `--event` to bind an event.
+Using neither option exposes all tools:
 
 ```bash
-holon config mcp grant main team-events \
+holon config connector bind --agent main --connector team-events \
   --tool lookup_item \
   --event example.events \
   --allow-arg repo=example/project
@@ -231,7 +232,7 @@ To restrict an event to specific delivery modes, add `--delivery poll` or
 `--delivery stream` after `--event`:
 
 ```bash
-holon config mcp grant main team-events \
+holon config connector bind --agent main --connector team-events \
   --event example.events \
   --allow-arg repo=example/project \
   --delivery poll
@@ -239,7 +240,7 @@ holon config mcp grant main team-events \
 
 Grant rules are fail-closed:
 
-- **Tool merging:** repeated `grant` commands merge `--tool` names into the
+- **Tool merging:** repeated `bind` commands merge `--tool` names into the
   exact `(agent, installation)` grant. Passing `--tool '*'` collapses the tool
   list to a wildcard allowing every tool advertised by that installation.
 - **Event constraint replacement:** naming an `--event` replaces the complete
@@ -409,21 +410,21 @@ Use the cleanup command that matches how much access you want to remove:
   process) so late events cannot be re-admitted. Deleting an agent
   automatically cancels all of its active MCP subscription workers.
 
-- **Revoke part or all of an agent's grant (`config mcp revoke`):** removes
+- **Revoke part or all of an agent's grant (`config connector unbind`):** removes
   specific tools or events from the exact `(agent, installation)` grant, or
   deletes the entire exact grant when called with no `--tool`/`--event` flags:
 
   ```bash
   # Remove specific tools or events:
-  holon config mcp revoke main team-events --tool lookup_item --event example.events
+  holon config connector unbind --agent main --connector team-events --tool lookup_item --event example.events
   # Clear all tools without touching events:
-  holon config mcp revoke main team-events --tool '*'
+  holon config connector unbind --agent main --connector team-events --tool '*'
   # Remove the entire exact grant:
-  holon config mcp revoke main team-events
+  holon config connector unbind --agent main --connector team-events
   ```
 
   If another grant still covers a right you are revoking (for example, a
-  wildcard grant), `revoke` fails without writing; clear or narrow the broader
+  wildcard grant), `unbind` fails without writing; clear or narrow the broader
   grant first. Affected subscriptions stop and must be added again after access
   is restored.
 
@@ -446,7 +447,7 @@ Use the cleanup command that matches how much access you want to remove:
 ## Security boundaries
 
 - **Operator-owned registry and credentials:** Only the operator defines
-  installations (`mcp.installations`), grants (`mcp.grants`), and credential
+  installations (`connectors.instances`), grants (`connectors.bindings`), and credential
   profiles (`$HOLON_HOME/credentials.json`). Agents cannot supply arbitrary
   executable paths, HTTP URLs, or credential profile names.
 - **Agent isolation:** Agent subprocesses (`HOLON_CALLER_*`) can only inspect

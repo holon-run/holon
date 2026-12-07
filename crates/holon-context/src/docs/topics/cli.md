@@ -32,9 +32,10 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
 
 ## MCP Tools and the Inbox
 
-- `holon mcp list` shows the installations granted to you. Use
-  `holon mcp tools <installation_id>` to inspect their tools and
-  `holon mcp call <installation_id> <tool_name> --arg KEY=VALUE` to call one.
+- `holon connector list` shows the connector instances bound to you. Use
+  `holon connector tools <connector_id>` to inspect exposed tools and
+  `holon connector call <connector_id> <tool_name> --arg KEY=VALUE` to call one.
+  `mcp` remains an alias for `connector`.
   `--args-json` accepts a JSON object. Use `--args-stdin` to read one JSON
   object from a file, pipe, or quoted heredoc instead; it cannot be combined
   with `--arg` or `--args-json`. Returned image blocks include a `saved_path`
@@ -84,17 +85,41 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
    installations. Both operations may connect briefly outside the runtime
    session pool. Ordinary tool calls can heal the local tool catalog;
    event enumeration requires `add` or operator `sync`.
-3. Use `holon config mcp grant <agent_id> <installation_id> --tool <name>` to
-   add tool rights; `--event <name> --allow-arg KEY=VALUE --delivery poll`
-   sets the complete constraint for that event. Quote `'*'` to grant to all
-   agents or grant all tools. Exact grants do not restrict wildcard grants.
-4. Inspect with `holon config mcp list` or `show <installation_id>`. `disable`
-   blocks access; `remove` also removes the associated grants. `revoke
-   <agent_id> <installation_id>` removes the exact grant, or pass `--tool`
-   and/or `--event` to remove individual rights. `--tool '*'` clears tools
-   without removing event rights. Revocation fails without writing if another
-   grant still covers the removed rights. Affected subscriptions stop and
-   must be added again after restoring access.
+3. Use `holon config connector bind --agent <agent_id> --connector <id>`.
+   With neither `--tool` nor `--event`, this exposes all tools. To add
+   selected tools, repeat `--tool <name>`. To bind only an MCP event, use
+   `--event <name> --allow-arg KEY=VALUE --delivery poll` without `--tool`;
+   this does not add tool exposure. Quote `'*'` under `--agent` for all
+   agents. Exact-agent and wildcard bindings are additive.
+4. Inspect with `holon config connector list` or `show <id>`. `disable`
+   blocks access; `remove` also removes the instance's bindings. Use
+   `holon config connector unbind --agent <agent_id> --connector <id>` to
+   remove the whole binding, or pass `--tool` and/or `--event` to remove
+   selected entries. `--tool '*'` clears tools without removing events.
+   The command fails without changing the configuration if an overlapping
+   binding still covers the requested removal. Successful unbinds discard
+   stale per-agent indexes; the next prompt rebuilds those still needed.
+   Affected subscriptions stop and must be added again after restoring access.
+
+### Connector boundaries
+
+- **Security boundary:** An unbound agent sees no prompt entry for the
+  instance and cannot invoke it or use its managed credentials through Holon.
+  The host keeps credential profiles in `$HOLON_HOME/credentials.json`
+  rather than sending secrets to the agent; MCP servers must be trusted.
+  Credentialed HTTP requests to schema-based connectors stay on the
+  configured origin and do not follow redirects. MCP event subscriptions
+  separately require every configured `allowed_arguments` key to match its
+  value exactly and fail closed on missing keys or mismatches. For least
+  privilege, register the same service as separate
+  instances (for example `github-ro` and `github-rw`), attach separate
+  `credential_profile` values, and bind each agent to the instance it needs.
+- **Exposure and misuse guardrail:** `bindings[].tools` filters prompt
+  catalogs and callable names. It is not a parameter policy and does not
+  guard against path traversal through parameters, gateway rewrites, or
+  upstream business- or tenant-level authorization failures. `sync` does
+  not freeze changed routes for review, and Holon does not reverse-match
+  final OpenAPI request paths to route templates.
 
 ### Schema-based connectors
 
@@ -106,7 +131,7 @@ must be accessible without the installation's credentials. Holon checks
 the initial target declared by Swagger 2.0 or the first OpenRPC server
 against the installation URL's origin before using the checked document.
 
-For OpenAPI, GraphQL, and JSON-RPC, `holon config connector add` and `grant`
+For OpenAPI, GraphQL, and JSON-RPC, `holon config connector add` and `bind`
 reject a credential profile with header templates. Use static OpenAPI headers
 only for non-sensitive values. Reserved request headers are rejected in both
 static configuration and OpenAPI operations; unsupported HTTP methods are not

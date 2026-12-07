@@ -249,11 +249,11 @@ unchanged):
 
 Under `HOLON_CALLER_*` / `x-holon-caller-agent-id`, an agent subprocess may
 manage subscriptions and invoke plugin tools **only** for `self` and only within
-operator-granted installations (fail closed).
+operator-bound connector instances (fail closed).
 
 `holon connector` and `holon config connector` are the protocol-neutral
 spellings; the legacy `mcp` spellings remain aliases. Agent discovery requires
-a tool grant and returns only matching operations; `holon config connector
+tool exposure on a binding and returns only matching operations; `holon config connector
 sync` is the explicit operator refresh. A remote schema document must be
 retrieved anonymously, even when the connector has a credential profile.
 If the document cannot be obtained anonymously, Holon rejects it without
@@ -264,13 +264,41 @@ any operation request. Holon gives UXC a private local snapshot of the
 document it checked rather than fetching it again. With that snapshot,
 relative OpenRPC server URLs resolve against the installation URL.
 
-Non-MCP connector installs and grants reject credential profiles containing
+Non-MCP connector instance registration and binding reject credential profiles containing
 header templates before saving the configuration. Static OpenAPI headers are
 for non-sensitive metadata only. Static headers and schema-declared request
 headers may not override transport-owned headers. OpenAPI operations must
 use a supported HTTP method. Apply the operation checks both when building
 the catalog and immediately before invoking against a checked snapshot.
 Explicit sync reports skipped operations without exposing them as tools.
+
+#### Connector instance and tool exposure boundaries
+
+Operators register instances under `connectors.instances` and relate them to
+agents through `connectors.bindings`. The previous `installations`/`grants`
+keys are accepted when reading existing config but are never written back.
+`holon config connector bind` exposes all tools if neither `--tool` nor
+`--event` is supplied. An event-only bind adds no tool exposure. `unbind`
+removes the whole binding or selected tools/events, with atomic overlap
+validation.
+
+- **Security boundary:** The runtime denies an unbound agent's calls before
+  dispatch or credential use and omits the instance from that agent's prompt.
+  The runtime holds credentials in `$HOLON_HOME/credentials.json`, resolves
+  them on the host without publishing them to agents, and keeps secret
+  values out of credential diagnostics. For schema-based HTTP connectors,
+  credentialed dispatch is same-origin and does not follow redirects.
+  MCP `events[].allowed_arguments` separately requires an exact match for
+  every configured key/value; missing keys and mismatches fail closed.
+  Operators can register the same service as independent
+  instances (`github-ro`, `github-rw`), each using a least-privilege
+  `credential_profile`, and bind only the needed instance to each agent.
+- **Exposure and misuse guardrail:** `bindings[].tools` filters the prompt
+  catalog and eligible operation names, not values passed to those operations.
+  It does not guard against path traversal through parameters, gateway
+  rewrites, or upstream business- or tenant-level authorization failures.
+  There is no parameter-level tool policy, no `sync`-time route freeze, and
+  no reverse matching of dispatched OpenAPI request paths to route templates.
 
 Bearer and Basic calls, including GraphQL introspection, use UXC's origin-bound
 transport. It checks the final request URL against the installation's scheme,
@@ -316,15 +344,16 @@ not_enumerated`:
 
 Agents consume schemas through files, not through the prompt. The
 `connector_usage_contract` section (`PromptStability::AgentScoped`), titled
-`Granted Connectors`, is injected only
-for agents holding at least one enabled grant when `ExecCommand` is available,
-is pruned to the agent's grants, inlines entries at `<= 10` visible tools, and
+`Bound Connectors`, is injected only
+for agents bound to at least one enabled instance when `ExecCommand` is available,
+is pruned to the agent's bindings, inlines entries at `<= 10` visible tools, and
 folds larger sets into an index reference. With `tools = ["*"]` the global
 `index.md` is referenced only when every materialized event is also granted (no
 materialized events counts as satisfied); otherwise the host writes a pruned
 `$AGENT_HOME/.holon/connectors/<id>/index.md` whose schema links still point at the
-global JSON. Shrunk grants remove stale scoped indexes, and unenumerated events
-are listed by granted name with a `holon config connector sync` hint instead of a
+global JSON. Unbinding invalidates affected scoped indexes; the next prompt
+rebuilds indexes still needed. Unenumerated events are listed by bound name
+with a `holon config connector sync` hint instead of a
 fabricated schema path. Prompt rebuilds are byte-stable: no timestamps and no
 connectivity state.
 

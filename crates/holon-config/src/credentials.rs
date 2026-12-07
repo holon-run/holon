@@ -143,7 +143,7 @@ pub fn config_uses_credential_profiles(config: &HolonConfigFile) -> bool {
             .is_some()
         || config
             .connectors
-            .installations
+            .instances
             .values()
             .any(|installation| installation.credential_profile.is_some())
 }
