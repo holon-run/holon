@@ -593,7 +593,7 @@ export interface RuntimeWebSearchProviderCapabilities {
 
 export interface RuntimeConfigUpdateResult {
   key: string;
-  effect: "accepted_requires_restart" | "accepted_reload_scheduled" | "rejected";
+  effect: "accepted_requires_restart" | "accepted_reload_scheduled" | "accepted_no_change" | "rejected";
   reason: string;
 }
 

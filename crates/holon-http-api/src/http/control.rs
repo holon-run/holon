@@ -7,12 +7,20 @@ pub use holon_client::wire::{
 
 use super::*;
 use crate::{
-    config::{runtime_acp_write_key, set_runtime_acp_json_key, ApiPromptConfigFile, AppConfig},
+    config::{
+        normalize_credential_profile_fields, runtime_acp_write_key, set_provider_headers,
+        set_runtime_acp_json_key, unset_provider_headers, write_credential_profile_at,
+        ApiPromptConfigFile, AppConfig, CredentialProfileFile, ProviderConfigFile,
+        ProviderEndpointId, ProviderId,
+    },
     daemon::RuntimeStatusResponse,
     runtime::AcpInteractionOutcome,
     runtime_db::RuntimeDbProtectionStatus,
 };
 use anyhow::Context as _;
+use holon_client::wire::{
+    RuntimeCredentialMutationResponse, RuntimeProviderHeaderUpdate, SetRuntimeCredentialRequest,
+};
 use holon_domain::{
     CallbackDeliveryMode, ExternalTriggerRecord, ExternalTriggerStatus,
     HOLON_CALLER_AGENT_ID_HEADER,
@@ -1260,6 +1268,21 @@ fn runtime_config_update_blocking(
             continue;
         }
 
+        // Check the persisted candidate under the writer lock, not the live view.
+        if update.unset {
+            if let Some(id) = runtime_provider_root(&update.key)
+                .and_then(|id| ProviderId::parse(id).ok())
+                .filter(|id| !candidate.providers.contains_key(id))
+            {
+                results.push(RuntimeConfigUpdateResult {
+                    key: update.key,
+                    effect: RuntimeConfigUpdateEffect::AcceptedNoChange,
+                    reason: format!("provider {} is not configured", id.as_str()),
+                });
+                continue;
+            }
+        }
+
         let result = if update.unset {
             if crate::config::is_runtime_db_reader_config_key(&update.key) {
                 crate::config::stage_runtime_db_reader_update(&mut reader_limits, &update.key, None)
@@ -1270,6 +1293,12 @@ fn runtime_config_update_blocking(
             match update.value {
                 Some(value) if runtime_acp_write_key(&update.key).is_some() => {
                     set_runtime_acp_json_key(&mut candidate, &update.key, value)
+                }
+                Some(value) if runtime_provider_root(&update.key).is_some() => {
+                    replace_runtime_provider(&mut candidate, &update.key, value)
+                }
+                Some(value) if runtime_provider_header_layer(&update.key).is_some() => {
+                    update_runtime_provider_headers(&mut candidate, &update.key, value)
                 }
                 Some(value) => {
                     let raw = config_value_as_raw(value);
@@ -1368,6 +1397,56 @@ fn runtime_config_update_blocking(
         reload,
         setup,
     }))
+}
+
+fn runtime_provider_root(key: &str) -> Option<&str> {
+    key.strip_prefix("providers.")
+        .filter(|id| !id.contains('.'))
+}
+
+fn replace_runtime_provider(
+    candidate: &mut HolonConfigFile,
+    key: &str,
+    value: Value,
+) -> Result<()> {
+    let id = ProviderId::parse(runtime_provider_root(key).expect("a provider root key"))?;
+    let provider = serde_json::from_value::<ProviderConfigFile>(value)
+        .map_err(|_| anyhow!("invalid provider definition for {key}"))?;
+    // Validate the full definition before replacing it; the final candidate
+    // validation also checks cross-provider and model references.
+    crate::config::validate_provider_config(&id, &provider)?;
+    candidate.providers.insert(id, provider);
+    Ok(())
+}
+
+fn runtime_provider_header_layer(key: &str) -> Option<(&str, Option<&str>)> {
+    let layer = key.strip_prefix("providers.")?.strip_suffix(".headers")?;
+    match layer.split_once('.') {
+        Some((provider, rest)) => Some((provider, Some(rest.strip_prefix("endpoints.")?))),
+        None => Some((layer, None)),
+    }
+}
+
+fn update_runtime_provider_headers(
+    candidate: &mut HolonConfigFile,
+    key: &str,
+    value: Value,
+) -> Result<()> {
+    let (provider, endpoint) =
+        runtime_provider_header_layer(key).expect("a provider header layer key");
+    let provider = ProviderId::parse(provider)?;
+    let endpoint = endpoint.map(ProviderEndpointId::parse).transpose()?;
+    let update = serde_json::from_value::<RuntimeProviderHeaderUpdate>(value)
+        .map_err(|_| anyhow!("invalid provider header update for {key}"))?;
+    match update {
+        RuntimeProviderHeaderUpdate::Set(entries) => {
+            set_provider_headers(candidate, &provider, endpoint.as_ref(), &entries)?;
+        }
+        RuntimeProviderHeaderUpdate::Unset(names) => {
+            unset_provider_headers(candidate, &provider, endpoint.as_ref(), &names)?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn runtime_config_migrate_model_routes(
@@ -1608,47 +1687,37 @@ pub async fn list_credentials(
     Ok(Json(CredentialListResponse { ok: true, profiles }))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct SetCredentialRequest {
-    kind: String,
-    material: String,
-}
-
-#[derive(Debug, Serialize)]
-struct SetCredentialResponse {
-    ok: bool,
-    profile: CredentialProfileStatus,
-    reload_generation: u64,
-}
-
 pub async fn set_credential(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(profile): Path<String>,
-    ApiJson(request): ApiJson<SetCredentialRequest>,
+    ApiJson(request): ApiJson<SetRuntimeCredentialRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     let config = state.host.config();
     let path = credential_store_path(&config.home_dir);
     let kind = CredentialKind::parse(&request.kind).map_err(error_response)?;
-    let profile_status = set_credential_profile_at(&path, &profile, kind, request.material)
-        .map_err(error_response)?;
+    let entry = normalize_credential_profile_fields(CredentialProfileFile {
+        kind,
+        material: request.material,
+        username: request.username,
+        password: request.password,
+        fields: request.fields,
+        headers: request.headers,
+        oauth: None,
+    })
+    .map_err(error_response)?;
+    let profile_status =
+        write_credential_profile_at(&path, &profile, entry).map_err(error_response)?;
     let reload_generation = state
         .host
         .schedule_config_reload()
         .map_err(error_response)?;
-    Ok(Json(SetCredentialResponse {
+    Ok(Json(RuntimeCredentialMutationResponse {
         ok: true,
         profile: profile_status,
         reload_generation,
     }))
-}
-
-#[derive(Debug, Serialize)]
-struct DeleteCredentialResponse {
-    ok: bool,
-    profile: CredentialProfileStatus,
-    reload_generation: u64,
 }
 
 pub async fn delete_credential(
@@ -1664,7 +1733,7 @@ pub async fn delete_credential(
         .host
         .schedule_config_reload()
         .map_err(error_response)?;
-    Ok(Json(DeleteCredentialResponse {
+    Ok(Json(RuntimeCredentialMutationResponse {
         ok: true,
         profile: profile_status,
         reload_generation,

@@ -149,6 +149,8 @@ Supported live-mutable updates return `accepted_reload_scheduled`: the durable
 `config.json` write has completed and the host has accepted a reload
 generation, but the request does not wait for every loaded runtime to rebuild
 its provider state. Startup-only changes return `accepted_requires_restart`.
+Removing an already absent persisted provider returns `accepted_no_change`
+without scheduling a reload.
 Unsupported keys are rejected with structured reasons instead of silently
 editing files.
 

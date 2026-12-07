@@ -84,21 +84,24 @@ order: 11
 
 ### Provider 配置
 
+`providers set/remove/headers` 与 `credentials set/remove` 在本地守护进程可达时通过 API 写入，stdout 回报 `applied_via: "daemon_api"` 和 `reload_generation`。重载异步执行；移除未持久化的 provider 时返回 `not_configured`，不会安排新重载。守护进程不可达时离线写入，回报 `applied_via: "offline_store"`，不含 `reload_generation`；API 拒绝时不会回退。凭据 API 写入仅使用 Unix socket 或 loopback IP，并要求守护进程使用相同的配置路径。
+
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|
-| `holon config providers set` | `<PROVIDER>` | `--transport <TRANSPORT>`；`--base-url <BASE_URL>`；`--credential-source <SOURCE>` 默认 `none`；`--credential-kind <KIND>` 默认 `none`；`--credential-env <ENV>`；`--credential-profile <PROFILE>`；`--credential-external <COMMAND>` | JSON `{ "applied_via": "offline_store", "provider": ..., "model_discovery": ..., "next_step": ... }` | 命令形态为 `stable` 候选；provider 对象为 `experimental` | 内置 provider 可能拒绝不兼容的 transport 覆盖。`model_discovery` 报告发现缓存状态；`next_step` 为刷新命令，provider 不支持发现时为 `null`。 |
+| `holon config providers set` | `<PROVIDER>` | `--transport <TRANSPORT>`；`--base-url <BASE_URL>`；`--credential-source <SOURCE>` 默认 `none`；`--credential-kind <KIND>` 默认 `none`；`--credential-env <ENV>`；`--credential-profile <PROFILE>`；`--credential-external <COMMAND>` | JSON `{ "applied_via": ..., "provider": ..., "model_discovery": ..., "next_step": ... }` | 命令形态为 `stable` 候选；provider 对象为 `experimental` | 内置 provider 可能拒绝不兼容的 transport 覆盖。`model_discovery` 报告发现缓存状态；`next_step` 为刷新命令，provider 不支持发现时为 `null`。 |
 | `holon config providers get` | `<PROVIDER>` | none | JSON provider 视图 | `experimental` | 输出使用运行时 provider 视图。 |
 | `holon config providers list` | none | none | provider 视图的 JSON 数组/对象 | `experimental` | 输出形态应与 API/配置清册对齐。 |
-| `holon config providers remove` | `<PROVIDER>` | none | JSON `{ "applied_via": "offline_store", "provider": ..., "status": "removed\|not_configured" }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；状态字符串面向脚本。 |
+| `holon config providers remove` | `<PROVIDER>` | none | JSON `{ "applied_via": ..., "provider": ..., "status": "removed\|not_configured" }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；状态字符串面向脚本。 |
+| `holon config providers headers set/unset` | `<PROVIDER>`，`NAME=VALUE` 或 `NAME`（可重复） | `--endpoint <ENDPOINT>` | JSON `{ "applied_via": ..., "provider": ..., "endpoint": ..., "header_names": ..., "status": ... }` | `stable` JSON | 整批应用，仅返回 header 名。 |
 | `holon config providers doctor` | `<PROVIDER>` | none | JSON provider 视图加模型链诊断 | `experimental` | 诊断细节可能变化。 |
 
 ### 凭据配置
 
 | 命令 | 参数 | 选项 | 输出 | 初始稳定性 | 备注 |
 |---|---|---|---|---:|---|
-| `holon config credentials set` | `<PROFILE>` | 必填 `--kind <KIND>`；`--stdin` 或 `--material <MATERIAL>` 二选一 | JSON `{ "applied_via": "offline_store", "credential": { "profile": ..., "kind": ..., "configured": true } }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；`--stdin` 提示写到 stderr；raw `--material` 有意不推荐用于机密。 |
+| `holon config credentials set` | `<PROFILE>` | 必填 `--kind <KIND>`；`--stdin` 或 `--material <MATERIAL>` 二选一 | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": true } }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；`--stdin` 提示写到 stderr；raw `--material` 有意不推荐用于机密。 |
 | `holon config credentials list` | none | none | 带 `profile`、`kind` 和 `configured` 的 JSON 凭据 profile 列表；绝不包含凭据材料 | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；绝不能暴露凭据材料。 |
-| `holon config credentials remove` | `<PROFILE>` | none | JSON `{ "applied_via": "offline_store", "credential": { "profile": ..., "kind": ..., "configured": false } }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；不存在的 profile 返回 `kind: "unknown"` 和 `configured: false`。 |
+| `holon config credentials remove` | `<PROFILE>` | none | JSON `{ "applied_via": ..., "credential": { "profile": ..., "kind": ..., "configured": false } }` | `stable` JSON | 由 `tests/cli_json_contract.rs` 锁定；不存在的 profile 返回 `kind: "unknown"` 和 `configured: false`。 |
 
 ### Agent 交互与检查
 

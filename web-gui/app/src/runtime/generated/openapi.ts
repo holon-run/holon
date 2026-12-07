@@ -9179,7 +9179,7 @@ export interface components {
             };
             results: {
                 /** @enum {string} */
-                effect: "accepted_requires_restart" | "accepted_reload_scheduled" | "rejected";
+                effect: "accepted_requires_restart" | "accepted_reload_scheduled" | "accepted_no_change" | "rejected";
                 key: string;
                 reason: string;
             }[];
@@ -9733,9 +9733,19 @@ export interface components {
         SetAgentTimezoneRequest: {
             [key: string]: unknown;
         };
-        /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
+        /** SetRuntimeCredentialRequest */
         SetCredentialRequest: {
-            [key: string]: unknown;
+            fields?: {
+                [key: string]: string;
+            };
+            headers?: {
+                [key: string]: string;
+            };
+            kind: string;
+            /** @default  */
+            material: string;
+            password?: string | null;
+            username?: string | null;
         };
         /** SlimTaskDto */
         SlimTaskDto: {
