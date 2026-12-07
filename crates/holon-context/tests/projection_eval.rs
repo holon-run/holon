@@ -1,29 +1,28 @@
 //! Corpus fixture builder for Phase 0 legacy baseline manifests.
 //!
-//! Each fixture constructs an `EffectivePrompt` that mirrors the durable-fact
-//! scenario described by a frozen corpus case.  The manifest is produced by
-//! the real `manifest_from_effective_prompt` code path — no parallel
-//! reconstruction of projection logic.
+//! Each fixture constructs a rendered prompt from a frozen corpus case and
+//! obtains manifests through the production projection evaluator.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
-use crate::context::{
-    ContextPlanDecision, ContextPlanEvidence, ContextPlanOutcome, ContextPlanReason,
+use holon_context::{
+    effective_prompt::RenderedPrompt,
+    planner::{ContextPlanDecision, ContextPlanEvidence, ContextPlanOutcome, ContextPlanReason},
+    projection_eval::{
+        HistorySelector, ProjectionBindingSummary, ProjectionEvidenceIndex, ProjectionEvidenceRef,
+        ProjectionEvidenceRole, ProjectionManifest, ProjectionOwner,
+    },
+    PromptCacheIdentity, PromptLayout, PromptSection, PromptStability,
 };
-use crate::projection_eval::baseline_specs::baseline_case_specs;
-use crate::projection_eval::{
-    manifest_from_effective_prompt, manifest_from_effective_prompt_with_selector, HistorySelector,
-    ProjectionBindingSummary, ProjectionEvidenceIndex, ProjectionEvidenceRef,
-    ProjectionEvidenceRole, ProjectionManifest, ProjectionOwner,
-};
-use crate::prompt::{EffectivePrompt, PromptCacheIdentity, PromptSection, PromptStability};
-use crate::system::{ExecutionProfile, ExecutionSnapshot};
-use crate::token_estimate::estimate_text_tokens;
-use crate::types::{
-    AgentIdentityView, AgentKind, AgentOwnership, AgentProfilePreset, AgentRegistryStatus,
-    AgentVisibility, LoadedAgentMemory, LoadedAgentsMd,
-};
+use holon_domain::ids::interaction_id;
+use holon_provider::token_estimate::estimate_text_tokens;
+
+#[path = "projection_eval/baseline_specs.rs"]
+mod baseline_specs;
+use baseline_specs::baseline_case_specs;
 
 // ---------------------------------------------------------------------------
 // Spec types
@@ -106,44 +105,8 @@ fn reason_for(outcome: ContextPlanOutcome) -> ContextPlanReason {
 // Prompt construction
 // ---------------------------------------------------------------------------
 
-fn baseline_identity() -> AgentIdentityView {
-    AgentIdentityView {
-        agent_id: "baseline-agent".into(),
-        name: None,
-        kind: AgentKind::Default,
-        visibility: AgentVisibility::Public,
-        ownership: AgentOwnership::SelfOwned,
-        profile_preset: AgentProfilePreset::PublicNamed,
-        can_rename: false,
-        status: AgentRegistryStatus::Active,
-        is_default_agent: true,
-        incarnation: 1,
-        parent_agent_id: None,
-        lineage_parent_agent_id: None,
-        delegated_from_task_id: None,
-    }
-}
-
-fn baseline_execution() -> ExecutionSnapshot {
-    ExecutionSnapshot {
-        profile: ExecutionProfile::default(),
-        policy: ExecutionProfile::default().policy_snapshot(),
-        attached_workspaces: vec![],
-        workspace_id: None,
-        workspace_anchor: PathBuf::from("/tmp/baseline"),
-        execution_root: PathBuf::from("/tmp/baseline"),
-        cwd: PathBuf::from("/tmp/baseline"),
-        execution_root_id: None,
-        projection_kind: None,
-        access_mode: None,
-        worktree_root: None,
-        execution_roots: Vec::new(),
-    }
-}
-
-/// Build an `EffectivePrompt` fixture from a case spec at a given budget.
-/// The prompt flows through the real `manifest_from_effective_prompt`.
-pub fn build_baseline_prompt(spec: &BaselineCaseSpec, budget: usize) -> EffectivePrompt {
+/// Build the rendered prompt for a case and budget.
+pub fn build_baseline_prompt(spec: &BaselineCaseSpec, budget: usize) -> RenderedPrompt {
     let forbidden: std::collections::BTreeSet<&str> =
         spec.forbidden_refs.iter().map(|r| r.as_str()).collect();
 
@@ -178,7 +141,7 @@ pub fn build_baseline_prompt(spec: &BaselineCaseSpec, budget: usize) -> Effectiv
         allocated += allocated_tokens;
 
         let section = PromptSection {
-            layout: holon_context::PromptLayout::ScopedSuffix,
+            layout: PromptLayout::ScopedSuffix,
             name: ev.reference.clone(),
             id: ev.reference.clone(),
             content,
@@ -221,48 +184,36 @@ pub fn build_baseline_prompt(spec: &BaselineCaseSpec, budget: usize) -> Effectiv
     };
 
     let system_section = PromptSection {
-        layout: holon_context::PromptLayout::ScopedSuffix,
+        layout: PromptLayout::ScopedSuffix,
         name: "identity".into(),
         id: "identity".into(),
         content: "Baseline system prompt for projection-eval.".into(),
         stability: PromptStability::Stable,
     };
 
-    EffectivePrompt {
-        agent_home: PathBuf::from("/tmp/baseline-agent"),
-        identity: baseline_identity(),
-        execution: baseline_execution(),
-        loaded_agents_md: LoadedAgentsMd::default().into(),
-        loaded_agent_memory: LoadedAgentMemory::default().into(),
-        recent_turns_reprojection: None,
-        frozen_history_policy: crate::context::ContextHistoryPreparation::default(),
-        frozen_projection_budget: None,
-        frozen_recent_message_limit: None,
-        _resource_read_material: None,
-        rendered: holon_context::effective_prompt::RenderedPrompt {
-            cache_identity: PromptCacheIdentity {
-                agent_id: "baseline-agent".into(),
-                prompt_cache_key: "baseline".into(),
-                context_fingerprint: "baseline-fingerprint".into(),
-                compression_epoch: 0,
-            },
-            system_sections: vec![system_section],
-            context_sections,
-            rendered_system_prompt: "Baseline system prompt for projection-eval.".into(),
-            rendered_context_attachment: String::new(),
-            projection_owner: spec.owner.clone(),
-            projection_binding: spec.binding.clone(),
-            projection_turn_id: spec.turn_id.clone(),
-            projection_evidence,
-            context_plan_evidence: plan_evidence,
+    RenderedPrompt {
+        cache_identity: PromptCacheIdentity {
+            agent_id: "baseline-agent".into(),
+            prompt_cache_key: "baseline".into(),
+            context_fingerprint: "baseline-fingerprint".into(),
+            compression_epoch: 0,
         },
+        system_sections: vec![system_section],
+        context_sections,
+        rendered_system_prompt: "Baseline system prompt for projection-eval.".into(),
+        rendered_context_attachment: String::new(),
+        projection_owner: spec.owner.clone(),
+        projection_binding: spec.binding.clone(),
+        projection_turn_id: spec.turn_id.clone(),
+        projection_evidence,
+        context_plan_evidence: plan_evidence,
     }
 }
 
 /// Generate a manifest from a case spec at a given budget.
 pub fn generate_manifest(spec: &BaselineCaseSpec, budget: usize) -> ProjectionManifest {
     let prompt = build_baseline_prompt(spec, budget);
-    manifest_from_effective_prompt(&prompt)
+    prompt.projection_manifest()
 }
 
 /// Generate a request-scoped manifest for a specific history selector.
@@ -272,7 +223,7 @@ pub fn generate_manifest_for_selector(
     selector: HistorySelector,
 ) -> ProjectionManifest {
     let prompt = build_baseline_prompt(spec, budget);
-    manifest_from_effective_prompt_with_selector(&prompt, selector)
+    prompt.projection_manifest_for_selector(selector)
 }
 
 /// Generate all 36 baseline manifests (12 cases x 3 budgets).
@@ -291,11 +242,7 @@ pub fn generate_all_manifests() -> Vec<(String, usize, ProjectionManifest)> {
 fn phase_1_owner(case_id: &str, owner: &ProjectionOwner) -> ProjectionOwner {
     match owner {
         ProjectionOwner::LegacyUnbound { agent_id } => ProjectionOwner::Conversation {
-            interaction_id: crate::ids::interaction_id(&[
-                agent_id,
-                "projection_eval_phase_1",
-                case_id,
-            ]),
+            interaction_id: interaction_id(&[agent_id, "projection_eval_phase_1", case_id]),
         },
         owner => owner.clone(),
     }
@@ -409,8 +356,8 @@ fn provider_sections_byte_identical(
     candidate: &ProjectionManifest,
 ) -> bool {
     let equivalent =
-        |baseline: &crate::projection_eval::ProjectionSectionManifest,
-         candidate: &crate::projection_eval::ProjectionSectionManifest| {
+        |baseline: &holon_context::projection_eval::ProjectionSectionManifest,
+         candidate: &holon_context::projection_eval::ProjectionSectionManifest| {
             baseline.order == candidate.order
                 && baseline.section_id == candidate.section_id
                 && baseline.section_name == candidate.section_name
@@ -446,7 +393,9 @@ pub fn generate_scorecard() -> BaselineScorecard {
             let failed: Vec<String> = manifest
                 .invariant_results
                 .iter()
-                .filter(|r| r.status == crate::projection_eval::ProjectionInvariantStatus::Fail)
+                .filter(|r| {
+                    r.status == holon_context::projection_eval::ProjectionInvariantStatus::Fail
+                })
                 .map(|r| r.code.clone())
                 .collect();
             BaselineScorecardEntry {
@@ -487,7 +436,8 @@ pub fn generate_phase_1_scorecard() -> Phase1Scorecard {
                     .invariant_results
                     .iter()
                     .filter(|result| {
-                        result.status == crate::projection_eval::ProjectionInvariantStatus::Fail
+                        result.status
+                            == holon_context::projection_eval::ProjectionInvariantStatus::Fail
                     })
                     .map(|result| result.code.clone())
                     .collect::<Vec<_>>();
@@ -523,22 +473,24 @@ pub fn generate_phase_1_scorecard() -> Phase1Scorecard {
     }
 }
 
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::projection_eval::compare_budget_monotonicity;
-    use crate::projection_eval::ProjectionInvariantStatus;
+    use holon_context::projection_eval::compare_budget_monotonicity;
+    use holon_context::projection_eval::ProjectionInvariantStatus;
     use std::fs;
 
-    fn manifest_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("HOLON_REPO_ROOT"))
-            .join("benchmarks/projection-eval/baseline/manifests")
+    fn benchmark_path(path: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/projection-eval")
+            .join(path)
     }
 
-    fn phase_1_manifest_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("HOLON_REPO_ROOT"))
-            .join("benchmarks/projection-eval/candidate-phase-1/manifests")
+    fn manifest_dir() -> PathBuf {
+        benchmark_path("baseline/manifests")
+    }
+
+    fn phase_1_manifest_dir() -> PathBuf {
+        benchmark_path("candidate-phase-1/manifests")
     }
 
     #[test]
@@ -804,8 +756,7 @@ mod tests {
         }
         let scorecard = generate_phase_1_scorecard();
         let json = format!("{}\n", serde_json::to_string_pretty(&scorecard).unwrap());
-        let path = std::path::Path::new(env!("HOLON_REPO_ROOT"))
-            .join("benchmarks/projection-eval/candidate-phase-1/scorecard.json");
+        let path = benchmark_path("candidate-phase-1/scorecard.json");
         fs::write(&path, json).unwrap();
         println!("wrote {path:?}");
     }
@@ -817,8 +768,7 @@ mod tests {
         }
         let sc = generate_scorecard();
         let json = format!("{}\n", serde_json::to_string_pretty(&sc).unwrap());
-        let path = std::path::Path::new(env!("HOLON_REPO_ROOT"))
-            .join("benchmarks/projection-eval/baseline/legacy-phase-0-scorecard.json");
+        let path = benchmark_path("baseline/legacy-phase-0-scorecard.json");
         fs::write(&path, json).unwrap();
         println!("wrote {path:?}");
     }

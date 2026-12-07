@@ -7,7 +7,11 @@ use holon_domain::{
     WorkItemSchedulingState, WorkingMemorySnapshot,
 };
 use serde_json::json;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
+
+mod episodes;
+mod history;
+mod tasks;
 
 #[derive(Default)]
 struct Fixture {
@@ -15,6 +19,11 @@ struct Fixture {
     plans: BTreeMap<String, holon_domain::WorkItemPlanArtifact>,
     turn_records: Vec<TurnRecord>,
     messages: Vec<MessageEnvelope>,
+    briefs: Vec<BriefRecord>,
+    tools: Vec<holon_domain::ToolContextProjection>,
+    episodes: Vec<Arc<holon_domain::ContextEpisodeRecord>>,
+    active_task_count: usize,
+    active_tasks: Vec<holon_domain::TaskRecord>,
 }
 
 impl TurnHistoryObservations for Fixture {
@@ -65,16 +74,16 @@ impl Fixture {
                 observations: self,
                 turn_records: CapturedRecords::new(&self.turn_records),
                 messages: CapturedRecords::new(&self.messages),
-                briefs: CapturedRecords::empty(),
-                tools: CapturedRecords::empty(),
+                briefs: CapturedRecords::new(&self.briefs),
+                tools: CapturedRecords::new(&self.tools),
                 transcript: CapturedRecords::empty(),
             },
             active_wait_conditions: &[],
-            episodes: &[],
+            episodes: &self.episodes,
             work_queue: &self.work_queue,
             current_work_item: self.work_queue.current.as_ref(),
-            active_task_count: 0,
-            active_tasks: &[],
+            active_task_count: self.active_task_count,
+            active_tasks: &self.active_tasks,
             plan_observations: &self.plans,
             notes: None,
             current_turn: None,
@@ -82,7 +91,7 @@ impl Fixture {
             completion_report: &|_| None,
             render_pending_task_results: &|| None,
             operator_inputs: &|_| CapturedRecords::empty(),
-            command_preview: |_| panic!("unexpected command preview"),
+            command_preview: holon_tools::helpers::command_preview,
             current_work_scheduling: |item, _| WorkItemSchedulingProjection {
                 work_item: item.clone(),
                 scheduling_state: WorkItemSchedulingState::Runnable,
@@ -1292,4 +1301,141 @@ fn recovery_input_projection_keeps_full_source_evidence_and_shared_message_dedup
         assert_eq!(plan.sections[0].content, rendered);
         assert!(plan_context(vec![candidate], budget.saturating_sub(1)).is_err());
     }
+}
+
+#[test]
+fn build_context_enforces_total_prompt_budget_across_large_sections() {
+    let current_message = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "Keep the current input visible while trimming oversized context sections."
+                .to_string(),
+        },
+    );
+
+    let mut session = AgentState::new("default");
+    session.working_memory.current_working_memory = WorkingMemorySnapshot {
+        objective: Some("Stabilize prompt budgeting".into()),
+        work_summary: Some("Trim oversized context sections before append".into()),
+        scope_hints: vec![
+            "scope hint one repeats enough text to force truncation".repeat(8),
+            "scope hint two repeats enough text to force truncation".repeat(8),
+        ],
+        plan: Some(
+            vec![
+                "inspect pre-turn sections for hard budget compliance".repeat(8),
+                "retain current input after oversized section truncation".repeat(8),
+            ]
+            .join("\n"),
+        ),
+        working_set_files: vec![
+            "src/context.rs".repeat(12),
+            "src/runtime/message_dispatch.rs".repeat(12),
+        ],
+        recent_decisions: vec![
+            "treat prompt budget as a hard cap, not a post-hoc estimate".repeat(8)
+        ],
+        pending_followups: vec![
+            "reply on the PR after the hard-cap regression test passes".repeat(8)
+        ],
+        waiting_on: vec!["reviewer confirmation after the hard cap lands".repeat(8)],
+        ..WorkingMemorySnapshot::default()
+    };
+    session.worktree_session = Some(holon_domain::WorktreeSession {
+        original_cwd: PathBuf::from("/canonical/repo"),
+        original_branch: "main".into(),
+        worktree_path: PathBuf::from("/worktrees/issue-264-budget-aware-prompt"),
+        worktree_branch: "feature/issue-264-budget-aware-prompt".into(),
+    });
+
+    let current_work_item = holon_domain::WorkItemRecord::new(
+        "default",
+        "current work item summary repeats to guarantee it needs truncation ".repeat(12),
+        holon_domain::WorkItemState::Open,
+    );
+    session
+        .working_memory
+        .current_working_memory
+        .current_work_item_id = Some(current_work_item.id.clone());
+
+    let skills = holon_domain::SkillsRuntimeView {
+        agent_templates_catalog: Vec::new(),
+        discoverable_skills: vec![holon_domain::SkillCatalogEntry {
+            skill_id: "skill/large-catalog-entry".into(),
+            root_id: "workspace:test-root".into(),
+            skill_dir: "large-catalog-entry".into(),
+            name: "Large Catalog Entry".into(),
+            description:
+                "catalog description repeats to consume prompt budget aggressively ".repeat(12),
+            path: PathBuf::from(
+                "/very/long/path/to/a/skill/catalog/entry/that/keeps/repeating/to/exhaust/the/budget/SKILL.md",
+            ),
+            scope: holon_domain::SkillScope::Workspace,
+        }].into(),
+        active_skills: vec![holon_domain::ActiveSkillRecord {
+            skill_id: "skill/active-large-entry".into(),
+            name: "Active Large Entry".into(),
+            path: PathBuf::from(
+                "/very/long/path/to/an/active/skill/entry/that/should/still/be-trimmed/SKILL.md",
+            ),
+            scope: holon_domain::SkillScope::Workspace,
+            agent_id: "default".into(),
+            activation_source: holon_domain::SkillActivationSource::ImplicitFromCatalog,
+            activation_state: holon_domain::SkillActivationState::SessionActive,
+            activated_at_turn: 7,
+        }],
+        ..holon_domain::SkillsRuntimeView::default()
+    };
+
+    let prompt_budget_estimated_tokens = 256;
+    let fixture = Fixture {
+        work_queue: ContextWorkQueue {
+            current: Some(current_work_item),
+            ..Default::default()
+        },
+        ..Fixture::default()
+    };
+    let built = fixture
+        .build_context(
+            &session,
+            &execution_snapshot_for(&session),
+            &skills,
+            &current_message,
+            None,
+            &ContextConfig {
+                recent_messages: 4,
+                recent_briefs: 4,
+                prompt_budget_estimated_tokens,
+                ..ContextConfig::default()
+            },
+        )
+        .unwrap();
+
+    let total_estimated_tokens = built
+        .plan
+        .sections
+        .iter()
+        .map(crate::budget::estimate_section_tokens)
+        .sum::<usize>();
+    assert!(
+        total_estimated_tokens <= prompt_budget_estimated_tokens,
+        "estimated tokens {total_estimated_tokens} exceeded budget {prompt_budget_estimated_tokens}"
+    );
+
+    let current_input = built
+        .plan
+        .sections
+        .iter()
+        .find(|section| section.name == "current_input")
+        .expect("current_input section should remain present under hard budget pressure");
+    assert!(current_input
+        .content
+        .contains("Keep the current input visible"));
 }

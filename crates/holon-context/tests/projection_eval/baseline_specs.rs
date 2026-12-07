@@ -3,8 +3,10 @@
 //! Each spec mirrors a durable-fact scenario from `corpus/cases.json` and
 //! is consumed by `baseline::generate_manifest`.
 
-use crate::projection_eval::baseline::{BaselineCaseSpec, BaselineEvidenceSpec, EvidenceTier};
-use crate::projection_eval::{ProjectionBindingSummary, ProjectionEvidenceRole, ProjectionOwner};
+use super::{BaselineCaseSpec, BaselineEvidenceSpec, EvidenceTier};
+use holon_context::projection_eval::{
+    ProjectionBindingSummary, ProjectionEvidenceRole, ProjectionOwner,
+};
 
 fn legacy_unbound() -> ProjectionOwner {
     ProjectionOwner::LegacyUnbound {
