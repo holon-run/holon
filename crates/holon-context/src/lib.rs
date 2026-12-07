@@ -17,6 +17,7 @@ pub mod render;
 pub mod system_prompt;
 pub mod time;
 pub mod tools;
+pub mod turn_local_projection;
 
 /// Physical prompt placement, independent of a section's cache invalidation scope.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

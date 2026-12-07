@@ -108,6 +108,12 @@ This design is specifically for:
 
 - in-memory provider conversation inside one `run_agent_loop()`
 
+The runtime owns the completed round ledger, checkpoint lifecycle, and
+provider dispatch. The `holon-context` crate builds the bounded projection
+from those captured rounds, the current prompt budget, and a borrowed
+checkpoint anchor. It uses the same tool result projection as immediate
+delivery.
+
 It is not the design for:
 
 - cross-turn message compaction
