@@ -3723,7 +3723,9 @@ fn tencent_tokenhub_catalog_tracks_current_language_and_image_understanding_mode
 
     // 2026-11-29: the three Hy-MT3 translation IDs join the inventory as
     // Chat-only models with Hy-MT2 kept as compatibility aliases.
-    assert_eq!(models.len(), 42);
+    // 2026-12-07: hy4-preview retired from tencent-tokenhub per official
+    // announcement 2559 (offline 2026-12-07, auto-migration to hy4).
+    assert_eq!(models.len(), 41);
     for model in &models {
         assert_eq!(model.source, ModelMetadataSource::ConservativeBuiltin);
         assert!(model.reasoning_effort_options.is_empty());

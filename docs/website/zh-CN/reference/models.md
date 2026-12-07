@@ -11,7 +11,7 @@ summary: Holon 内置支持的所有模型和提供商的完整参考。
 # Supported Models
 
 Holon includes built-in configuration for **39 provider accounts**
-across **53 endpoints** and **433 models**.
+across **53 endpoints** and **434 models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -214,6 +214,7 @@ and capabilities.
 | `dashscope` | `qwen3.8-max-0902` | `dashscope/qwen3.8-max-0902` | 1000000 | 131072 | ✅ | ✅ |
 | `dashscope` | `qwen3.8-max-preview` | `dashscope/qwen3.8-max-preview` | 1000000 | 65536 | ✅ | ✅ |
 | `dashscope` | `qwen3.8-omni-flash` | `dashscope/qwen3.8-omni-flash` | 1000000 | 131072 | ✅ | ✅ |
+| `dashscope` | `qwen4-35b-a3b` | `dashscope/qwen4-35b-a3b` | 1000000 | 262144 | ✅ | ✅ |
 | `dashscope` | `qwen4-max` | `dashscope/qwen4-max` | 1000000 | — | ✅ | ✅ |
 | `deepseek` | `deepseek-flash` | `deepseek/deepseek-flash` | 1000000 | — | ✅ | ✅ |
 | `deepseek` | `deepseek-v4-flash` | `deepseek/deepseek-v4-flash` | 1000000 | 384000 | ✅ | — |
@@ -379,7 +380,6 @@ and capabilities.
 | `tencent-tokenhub` | `hy3` | `tencent-tokenhub/hy3` | 256000 | 128000 | ✅ | — |
 | `tencent-tokenhub` | `hy4` | `tencent-tokenhub/hy4` | — | — | ✅ | ✅ |
 | `tencent-tokenhub` | `hy4-flash` | `tencent-tokenhub/hy4-flash` | — | — | ✅ | ✅ |
-| `tencent-tokenhub` | `hy4-preview` | `tencent-tokenhub/hy4-preview` | — | — | ✅ | — |
 | `tencent-tokenhub` | `kimi-k2.6` | `tencent-tokenhub/kimi-k2.6` | 262144 | 262144 | ✅ | ✅ |
 | `tencent-tokenhub` | `kimi-k2.7-code` | `tencent-tokenhub/kimi-k2.7-code` | 262144 | 262144 | ✅ | ✅ |
 | `tencent-tokenhub` | `kimi-k2.7-code-highspeed` | `tencent-tokenhub/kimi-k2.7-code-highspeed` | 262144 | 262144 | ✅ | ✅ |

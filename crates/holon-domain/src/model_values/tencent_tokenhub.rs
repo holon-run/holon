@@ -103,7 +103,6 @@ pub const TENCENT_TOKENHUB_MODELS: &[TencentTokenHubModelSpec] = &[
 // guides below refine only the reviewed Chat metadata.
 // https://cloud.tencent.com/document/product/1823/130079
 pub const TENCENT_TOKENHUB_ADDITIONAL_MODEL_IDS: &[&str] = &[
-    "hy4-preview",
     "deepseek/deepseek-flash",
     "deepseek-v4-flash-202605",
     "deepseek/deepseek-v4-flash-0731",
