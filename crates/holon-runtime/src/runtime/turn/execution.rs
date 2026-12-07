@@ -22,8 +22,8 @@ use crate::provider::{
     PROVIDER_RECOVERY_MAX_FALLBACKS,
 };
 use crate::runtime::provider_turn::{
-    append_inference_time, build_continuation_request,
-    build_initial_provider_turn_request_with_material, build_provider_prompt_frame,
+    build_continuation_request, build_initial_provider_turn_request_with_material,
+    build_provider_prompt_frame,
 };
 use crate::runtime_db::provider_admission::ProviderRecoveryBudgetKind;
 use crate::runtime_event::RuntimeEventKind;
@@ -43,9 +43,8 @@ use crate::types::{BriefKind, BriefRecord};
 use holon_domain::conversation::{ModelRequestEvidence, ModelRequestStatus, ModelSwitchEvidence};
 
 use super::checkpoint::{
-    build_checkpoint_resume_round, checkpoint_state_from_last_terminal,
-    terminal_checkpoint_from_state, PendingCheckpointRequest, TurnLocalCheckpointRecord,
-    TurnLocalCheckpointState,
+    checkpoint_state_from_last_terminal, terminal_checkpoint_from_state, PendingCheckpointRequest,
+    TurnLocalCheckpointRecord, TurnLocalCheckpointState,
 };
 use super::completion::{
     command_batch_preview_field, command_cost_field, command_display_field, command_preview_field,
@@ -57,22 +56,23 @@ use super::context_management::{
     context_management_diagnostic, projection_diagnostic,
     projection_fallback_reason as provider_projection_fallback_reason,
 };
-use super::projection::{
-    build_round_estimated_tokens, build_turn_local_projection_with_time,
-    estimate_prompt_blocks_tokens, estimate_prompt_frame_tokens, estimate_round_tokens,
-    estimate_tool_specs_tokens, normalize_provider_attempt_timing, provider_attempt_model_state,
-    TurnLocalProjectionOutcome,
-};
-use super::reminders::{build_turn_budget_warning, round_invalidates_checkpoint_anchor};
+use super::provider_attempt::{normalize_provider_attempt_timing, provider_attempt_model_state};
 use super::{
-    append_follow_up_user_texts, render_operator_interjection_text, AgentLoopOutcome,
-    LoopControlOptions, ProviderRecoveryDirective, TurnModelSelection, TurnRoundRecord,
-    MAX_OUTPUT_RECOVERY_ATTEMPTS, ROUND_TEXT_PREVIEW_LIMIT,
+    render_operator_interjection_text, AgentLoopOutcome, LoopControlOptions,
+    ProviderRecoveryDirective, TurnModelSelection, TurnRoundRecord, MAX_OUTPUT_RECOVERY_ATTEMPTS,
+    ROUND_TEXT_PREVIEW_LIMIT,
 };
 use super::{truncate_preview, CHECKPOINT_RESUME_PROMPT};
 use crate::runtime::{
     combine_text_history, is_max_output_stop_reason, message_dispatch::message_text, scheduler,
     CurrentRunAborted, RuntimeHandle, WaitForWakeKind,
+};
+use holon_context::turn_local_projection::{
+    append_follow_up_user_texts, append_inference_time, build_checkpoint_resume_round,
+    build_round_estimated_tokens, build_turn_budget_warning, build_turn_local_projection_with_time,
+    estimate_prompt_blocks_tokens, estimate_prompt_frame_tokens, estimate_round_tokens,
+    estimate_tool_specs_tokens, round_invalidates_checkpoint_anchor, TurnLocalCompactionStats,
+    TurnLocalProjectionOutcome,
 };
 
 fn live_input_budget(
@@ -154,7 +154,7 @@ enum ProviderRequestBuild<T> {
 // Keep request-build owners alive through dispatch/recovery. Field order
 // matches the original reverse local-declaration drop order.
 struct ProviderContinuationRequestResources {
-    _projection_compaction: Option<super::projection::TurnLocalCompactionStats>,
+    _projection_compaction: Option<TurnLocalCompactionStats>,
     tools: Vec<ToolSpec>,
     _runtime_reminder: Option<String>,
     _checkpoint_request_id: Option<String>,
@@ -6308,7 +6308,7 @@ impl<'a> TurnExecution<'a> {
                                 &prompt_frame,
                                 &completed_rounds,
                                 &request_tools,
-                                &checkpoint_state,
+                                &checkpoint_state.projection_anchor(),
                                 checkpoint_request_id.clone(),
                                 // Turn-local continuation projection covers the complete provider request.
                                 // The bounded turn projection budget only applies to initial recent_turns.

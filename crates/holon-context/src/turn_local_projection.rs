@@ -1,93 +1,209 @@
-//! Token estimation, context projection, and compaction logic.
+//! Budgeting and projection of captured provider and tool rounds.
 
-use chrono::{DateTime, Utc};
+use holon_provider::{
+    provider::{
+        ConversationMessage, ModelBlock, PromptContentBlock, ProviderPromptFrame, ToolResultBlock,
+    },
+    token_estimate::estimate_image_tokens,
+};
+use holon_tools::{
+    builtins::semantic_projection,
+    names as tn,
+    spec::{ToolResultEnvelope, ToolResultStatus},
+    ToolCall, ToolSpec,
+};
 use serde_json::Value;
-
 use tracing::debug;
 
-use crate::config::ModelRouteRef;
-use crate::provider::{
-    ConversationMessage, ModelBlock, PromptContentBlock, ProviderAttemptTimeline,
-    ProviderPromptFrame, ToolResultBlock,
-};
-use crate::token_estimate::estimate_image_tokens;
-use crate::tool::{
-    spec::{ToolResultEnvelope, ToolResultStatus},
-    ToolSpec,
-};
+use crate::{checkpoint_prompts::CHECKPOINT_RESUME_PROMPT, PromptStability};
 
-use super::checkpoint::TurnLocalCheckpointMode;
-use super::checkpoint::{TurnLocalCheckpointRequest, TurnLocalCheckpointState};
-use super::reminders::{
-    build_delta_checkpoint_prompt, push_inference_time_message, push_runtime_reminder_message,
-};
-use super::tool_summary::build_compacted_round_recap;
-use super::{
-    TurnRoundRecord, COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT,
-    CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS, DEGRADED_ROUND_MINIMUM_CONTENT_CHARS,
-    DEGRADED_ROUND_PROVENANCE_MARKER, MIN_EXACT_TAIL_ROUNDS,
-};
+mod checkpoint;
+mod tool_summary;
 
+use checkpoint::build_turn_local_checkpoint_request;
+pub use checkpoint::{
+    TurnLocalCheckpointAnchor, TurnLocalCheckpointMode, TurnLocalCheckpointSnapshot,
+};
+use tool_summary::build_compacted_round_recap;
+
+const RECAP_TEXT_PREVIEW_LIMIT: usize = 160;
+const MIN_EXACT_TAIL_ROUNDS: usize = 2;
+pub const CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS: usize = 256;
+const DEGRADED_ROUND_PROVENANCE_MARKER: &str = "[runtime: last turn content trimmed to fit prompt budget — truncated sections are marked inline]";
+const DEGRADED_ROUND_MINIMUM_CONTENT_CHARS: usize = 200;
 #[derive(Debug, Clone)]
-pub(super) struct TurnLocalCompactionStats {
-    pub(super) trigger_reason: &'static str,
-    pub(super) compacted_rounds: usize,
-    pub(super) exact_tail_rounds: usize,
-    pub(super) degraded_rounds: usize,
-    pub(super) pre_compaction_estimated_tokens: usize,
-    pub(super) projected_estimated_tokens: usize,
-    pub(super) prompt_budget_estimated_tokens: usize,
-    pub(super) compaction_trigger_estimated_tokens: usize,
-    pub(super) keep_recent_estimated_tokens: usize,
-    pub(super) tool_output_budget_estimated_tokens: usize,
-    pub(super) effective_budget_estimated_tokens: usize,
-    pub(super) tool_overhead_estimated_tokens: usize,
-    pub(super) compacted_tool_results: usize,
-    pub(super) preserved_artifact_refs: usize,
-    pub(super) trigger_budget_fallback_applied: bool,
-    pub(super) strict_fallback_applied: bool,
-    pub(super) checkpoint_request_id: Option<String>,
-    pub(super) checkpoint_mode: Option<TurnLocalCheckpointMode>,
-    pub(super) checkpoint_anchor_generation: Option<u64>,
-    pub(super) checkpoint_base_round: Option<usize>,
-    pub(super) previous_checkpoint_round: Option<usize>,
-    pub(super) anchor_changed_since_checkpoint: bool,
-    pub(super) last_round_degraded: bool,
+pub struct TurnRoundRecord {
+    pub round: usize,
+    pub inference_time: Option<String>,
+    pub assistant_blocks: Vec<ModelBlock>,
+    pub text_blocks: Vec<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_results: Vec<ToolResultBlock>,
+    pub tool_result_envelopes: Vec<ToolResultEnvelope>,
+    pub follow_up_user_texts: Vec<String>,
+    pub estimated_tokens: usize,
+}
+
+pub fn append_follow_up_user_texts(round: &mut TurnRoundRecord, texts: Vec<String>) {
+    if texts.is_empty() {
+        return;
+    }
+    round.follow_up_user_texts.extend(texts);
+    round.estimated_tokens = build_round_estimated_tokens(
+        &round.assistant_blocks,
+        &round.tool_results,
+        &round.follow_up_user_texts,
+    );
+}
+
+pub fn build_checkpoint_resume_round(
+    round: usize,
+    inference_time: String,
+    assistant_blocks: Vec<ModelBlock>,
+    text_blocks: Vec<String>,
+) -> TurnRoundRecord {
+    let continuation_text = CHECKPOINT_RESUME_PROMPT.to_string();
+    TurnRoundRecord {
+        inference_time: Some(inference_time),
+        round,
+        estimated_tokens: build_round_estimated_tokens(
+            &assistant_blocks,
+            &[],
+            std::slice::from_ref(&continuation_text),
+        ),
+        assistant_blocks,
+        text_blocks,
+        tool_calls: Vec::new(),
+        tool_results: Vec::new(),
+        tool_result_envelopes: Vec::new(),
+        follow_up_user_texts: vec![continuation_text],
+    }
+}
+fn tool_result_invalidates_checkpoint_anchor(envelope: &ToolResultEnvelope) -> bool {
+    envelope.status == ToolResultStatus::Success
+        && matches!(
+            envelope.tool_name.as_str(),
+            tn::CREATE_WORK_ITEM
+                | tn::PICK_WORK_ITEM
+                | tn::UPDATE_WORK_ITEM
+                | tn::COMPLETE_WORK_ITEM
+                | tn::APPLY_PATCH
+        )
+}
+
+pub fn round_invalidates_checkpoint_anchor(round: &TurnRoundRecord) -> bool {
+    round
+        .tool_result_envelopes
+        .iter()
+        .any(tool_result_invalidates_checkpoint_anchor)
+}
+
+/// Runtime-owned dynamic time follows all materialized input, never the
+/// stable prompt frame. Retrying this request reuses the same sampled text.
+pub fn append_inference_time(conversation: &mut Vec<ConversationMessage>, text: &str) {
+    conversation.push(ConversationMessage::UserBlocks(vec![PromptContentBlock {
+        text: text.to_string(),
+        stability: PromptStability::TurnScoped,
+        cache_breakpoint: false,
+    }]));
+}
+
+/// Time snapshots are immutable request input, not regeneratable reminders.
+fn push_inference_time_message(
+    conversation: &mut Vec<ConversationMessage>,
+    inference_time: Option<&str>,
+) {
+    if let Some(time) = inference_time {
+        append_inference_time(conversation, time);
+    }
+}
+
+/// Build a turn budget warning injected when the agent is on the last
+/// allowed turn of a run. This is a cooperative hint, not enforcement;
+/// the scheduling layer enforces max_turns independently.
+pub fn build_turn_budget_warning(max_turns: u64, turns_elapsed: u64) -> String {
+    [
+        "[Runtime-generated turn budget warning]".to_string(),
+        format!(
+            "Turn budget: this is turn {turns_elapsed} of {max_turns} maximum turns for this run."
+        ),
+        "Please wrap up your work now: deliver results, write summaries, and complete any open work items. After the last allowed turn, the runtime will stop scheduling new turns.".to_string(),
+    ]
+    .join("
+")
+}
+
+fn push_runtime_reminder_message(
+    conversation: &mut Vec<ConversationMessage>,
+    runtime_reminder: Option<&str>,
+) {
+    if let Some(reminder) = runtime_reminder.filter(|text| !text.trim().is_empty()) {
+        conversation.push(ConversationMessage::UserText(reminder.to_string()));
+    }
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct TurnLocalProjection {
-    pub(super) conversation: Vec<ConversationMessage>,
-    pub(super) compaction: Option<TurnLocalCompactionStats>,
+pub struct TurnLocalCompactionStats {
+    pub trigger_reason: &'static str,
+    pub compacted_rounds: usize,
+    pub exact_tail_rounds: usize,
+    pub degraded_rounds: usize,
+    pub pre_compaction_estimated_tokens: usize,
+    pub projected_estimated_tokens: usize,
+    pub prompt_budget_estimated_tokens: usize,
+    pub compaction_trigger_estimated_tokens: usize,
+    pub keep_recent_estimated_tokens: usize,
+    pub tool_output_budget_estimated_tokens: usize,
+    pub effective_budget_estimated_tokens: usize,
+    pub tool_overhead_estimated_tokens: usize,
+    pub compacted_tool_results: usize,
+    pub preserved_artifact_refs: usize,
+    pub trigger_budget_fallback_applied: bool,
+    pub strict_fallback_applied: bool,
+    pub checkpoint_request_id: Option<String>,
+    pub checkpoint_mode: Option<TurnLocalCheckpointMode>,
+    pub checkpoint_anchor_generation: Option<u64>,
+    pub checkpoint_base_round: Option<usize>,
+    pub previous_checkpoint_round: Option<usize>,
+    pub anchor_changed_since_checkpoint: bool,
+    pub last_round_degraded: bool,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct TurnLocalBaselineOverBudget {
-    pub(super) reason: String,
-    pub(super) estimated_baseline_tokens: usize,
-    pub(super) minimum_exact_round_estimated_tokens: usize,
-    pub(super) minimum_projection_estimated_tokens: usize,
-    pub(super) effective_budget_estimated_tokens: usize,
-    pub(super) tool_overhead_estimated_tokens: usize,
-    pub(super) system_prompt_estimated_tokens: usize,
-    pub(super) context_attachment_estimated_tokens: usize,
+pub struct TurnLocalProjection {
+    pub conversation: Vec<ConversationMessage>,
+    pub compaction: Option<TurnLocalCompactionStats>,
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum TurnLocalProjectionOutcome {
+pub struct TurnLocalBaselineOverBudget {
+    pub reason: String,
+    pub estimated_baseline_tokens: usize,
+    pub minimum_exact_round_estimated_tokens: usize,
+    pub minimum_projection_estimated_tokens: usize,
+    pub effective_budget_estimated_tokens: usize,
+    pub tool_overhead_estimated_tokens: usize,
+    pub system_prompt_estimated_tokens: usize,
+    pub context_attachment_estimated_tokens: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum TurnLocalProjectionOutcome {
     Projection(TurnLocalProjection),
     BaselineOverBudget(TurnLocalBaselineOverBudget),
 }
 
-pub(super) fn estimate_text_tokens(text: &str) -> usize {
+// Turn projection counts characters. Keep this budget distinct from the
+// provider admission estimate, which counts UTF-8 bytes.
+fn estimate_text_tokens(text: &str) -> usize {
     text.chars().count().saturating_add(3) / 4
 }
 
-pub(super) fn estimate_json_tokens(value: &Value) -> usize {
+fn estimate_json_tokens(value: &Value) -> usize {
     estimate_text_tokens(&serde_json::to_string(value).unwrap_or_default())
 }
 
-pub(super) fn estimate_model_block_tokens(block: &ModelBlock) -> usize {
+fn estimate_model_block_tokens(block: &ModelBlock) -> usize {
     match block {
         ModelBlock::Text { text } => estimate_text_tokens(text),
         ModelBlock::ToolUse {
@@ -145,7 +261,7 @@ pub(super) fn estimate_model_block_tokens(block: &ModelBlock) -> usize {
     }
 }
 
-pub(super) fn estimate_tool_result_block_tokens(block: &ToolResultBlock) -> usize {
+fn estimate_tool_result_block_tokens(block: &ToolResultBlock) -> usize {
     estimate_text_tokens(&block.tool_use_id)
         .saturating_add(estimate_text_tokens(&block.content))
         .saturating_add(
@@ -157,7 +273,7 @@ pub(super) fn estimate_tool_result_block_tokens(block: &ToolResultBlock) -> usiz
         )
 }
 
-pub(crate) fn build_round_estimated_tokens(
+pub fn build_round_estimated_tokens(
     assistant_blocks: &[ModelBlock],
     tool_results: &[ToolResultBlock],
     follow_up_user_texts: &[String],
@@ -180,7 +296,7 @@ pub(crate) fn build_round_estimated_tokens(
         )
 }
 
-pub(super) fn estimate_round_tokens(round: &TurnRoundRecord) -> usize {
+pub fn estimate_round_tokens(round: &TurnRoundRecord) -> usize {
     round.estimated_tokens.saturating_add(
         round
             .inference_time
@@ -190,7 +306,7 @@ pub(super) fn estimate_round_tokens(round: &TurnRoundRecord) -> usize {
     )
 }
 
-pub(crate) fn estimate_tool_specs_tokens(available_tools: &[ToolSpec]) -> usize {
+pub fn estimate_tool_specs_tokens(available_tools: &[ToolSpec]) -> usize {
     available_tools
         .iter()
         .map(|tool| {
@@ -201,14 +317,14 @@ pub(crate) fn estimate_tool_specs_tokens(available_tools: &[ToolSpec]) -> usize 
         .sum()
 }
 
-pub(super) fn estimate_prompt_blocks_tokens(blocks: &[PromptContentBlock]) -> usize {
+pub fn estimate_prompt_blocks_tokens(blocks: &[PromptContentBlock]) -> usize {
     blocks
         .iter()
         .map(|block| estimate_text_tokens(&block.text))
         .sum()
 }
 
-pub(super) fn estimate_prompt_frame_tokens(prompt_frame: &ProviderPromptFrame) -> usize {
+pub fn estimate_prompt_frame_tokens(prompt_frame: &ProviderPromptFrame) -> usize {
     let structured_tokens = estimate_prompt_blocks_tokens(&prompt_frame.system_blocks);
     if structured_tokens == 0 {
         estimate_text_tokens(&prompt_frame.system_prompt)
@@ -217,65 +333,7 @@ pub(super) fn estimate_prompt_frame_tokens(prompt_frame: &ProviderPromptFrame) -
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct ProviderAttemptModelState {
-    pub(super) requested_model: Option<ModelRouteRef>,
-    pub(super) active_model: Option<ModelRouteRef>,
-    pub(super) fallback_active: bool,
-}
-
-pub(super) fn normalize_provider_attempt_timing(
-    timeline: Option<ProviderAttemptTimeline>,
-    started_at: DateTime<Utc>,
-    completed_at: DateTime<Utc>,
-    duration_ms: u64,
-) -> Option<ProviderAttemptTimeline> {
-    let mut timeline = timeline?;
-    if timeline.attempts.len() != 1 {
-        return Some(timeline);
-    }
-
-    for attempt in &mut timeline.attempts {
-        if attempt.started_at.is_none() {
-            attempt.started_at = Some(started_at);
-        }
-        if attempt.completed_at.is_none() {
-            attempt.completed_at = Some(completed_at);
-        }
-        if attempt.duration_ms.is_none() {
-            attempt.duration_ms = Some(duration_ms);
-        }
-    }
-    Some(timeline)
-}
-
-pub(super) fn provider_attempt_model_state(
-    timeline: Option<&ProviderAttemptTimeline>,
-) -> ProviderAttemptModelState {
-    let Some(timeline) = timeline else {
-        return ProviderAttemptModelState::default();
-    };
-    let requested_model = (!timeline.requested_model_ref.is_empty())
-        .then(|| ModelRouteRef::parse_compatible(&timeline.requested_model_ref).ok())
-        .flatten();
-    let active_model = timeline
-        .active_model_ref
-        .as_deref()
-        .or(timeline.winning_model_ref.as_deref())
-        .and_then(|model| ModelRouteRef::parse_compatible(model).ok());
-    let fallback_active = requested_model
-        .as_ref()
-        .zip(active_model.as_ref())
-        .is_some_and(|(requested, active)| requested != active);
-
-    ProviderAttemptModelState {
-        requested_model,
-        active_model,
-        fallback_active,
-    }
-}
-
-pub(super) fn estimate_projection_tokens(
+fn estimate_projection_tokens(
     prompt_frame: &ProviderPromptFrame,
     conversation: &[ConversationMessage],
 ) -> usize {
@@ -302,7 +360,7 @@ pub(super) fn estimate_projection_tokens(
     total
 }
 
-pub(super) fn exact_round_messages(round: &TurnRoundRecord) -> Vec<ConversationMessage> {
+fn exact_round_messages(round: &TurnRoundRecord) -> Vec<ConversationMessage> {
     let mut messages = Vec::new();
     push_inference_time_message(&mut messages, round.inference_time.as_deref());
     messages.push(ConversationMessage::AssistantBlocks(
@@ -353,6 +411,7 @@ fn extend_incomplete_tool_results(round: &TurnRoundRecord, results: &mut Vec<Too
         return;
     }
     debug!(
+        target: "holon_runtime::runtime::turn::projection",
         round = round.round,
         tool_use_ids = ?missing_ids,
         "round has tool_use without tool_result; projecting synthesized failed tool_results"
@@ -361,9 +420,9 @@ fn extend_incomplete_tool_results(round: &TurnRoundRecord, results: &mut Vec<Too
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct ToolResultProjectionStats {
-    pub(super) compacted_tool_results: usize,
-    pub(super) preserved_artifact_refs: usize,
+struct ToolResultProjectionStats {
+    compacted_tool_results: usize,
+    preserved_artifact_refs: usize,
 }
 
 const RECOVERABLE_MAX_DEPTH: usize = 4;
@@ -534,11 +593,7 @@ fn compact_tool_result_envelope(
     budget_estimated_tokens: usize,
 ) -> Option<(String, usize)> {
     let output_ref = envelope.result.as_ref().and_then(find_output_ref);
-    let rendered = crate::tool::tools::semantic_projection::project(
-        envelope,
-        output_ref,
-        budget_estimated_tokens,
-    )?;
+    let rendered = semantic_projection::project(envelope, output_ref, budget_estimated_tokens)?;
     let mut receipt: Value = serde_json::from_str(&rendered).ok()?;
     if let Some(refs) = envelope.result.as_ref().and_then(recoverable_result_value) {
         receipt["result_refs"] = refs;
@@ -551,7 +606,7 @@ fn compact_tool_result_envelope(
     Some((rendered, count))
 }
 
-pub(super) fn compacted_round_messages(
+fn compacted_round_messages(
     round: &TurnRoundRecord,
     tool_output_budget_estimated_tokens: usize,
 ) -> Option<(Vec<ConversationMessage>, ToolResultProjectionStats)> {
@@ -597,7 +652,7 @@ pub(super) fn compacted_round_messages(
     Some((messages, stats))
 }
 
-pub(super) fn degraded_round_messages(
+fn degraded_round_messages(
     round: &TurnRoundRecord,
     available_tokens: usize,
 ) -> (Vec<ConversationMessage>, bool) {
@@ -843,10 +898,7 @@ fn preserved_follow_up_messages(rounds: &[TurnRoundRecord]) -> Vec<ConversationM
         .collect()
 }
 
-pub(super) fn select_exact_tail_start(
-    rounds: &[TurnRoundRecord],
-    keep_recent_budget: usize,
-) -> usize {
+fn select_exact_tail_start(rounds: &[TurnRoundRecord], keep_recent_budget: usize) -> usize {
     if rounds.len() <= MIN_EXACT_TAIL_ROUNDS {
         return 0;
     }
@@ -876,58 +928,12 @@ pub(super) fn select_exact_tail_start(
     tail_start
 }
 
-pub(super) fn build_turn_local_checkpoint_request(
-    checkpoint_state: &TurnLocalCheckpointState,
-    request_id: Option<String>,
-) -> TurnLocalCheckpointRequest {
-    let Some(latest) = checkpoint_state.latest.as_ref() else {
-        return TurnLocalCheckpointRequest {
-            request_id,
-            mode: TurnLocalCheckpointMode::Full,
-            prompt: COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT.to_string(),
-            previous_checkpoint_round: None,
-            anchor_changed_since_checkpoint: false,
-            anchor_generation: checkpoint_state.anchor_generation,
-            base_round: None,
-        };
-    };
-
-    let base_round = latest.response_round;
-    let anchor_changed_since_checkpoint =
-        latest.anchor_generation != checkpoint_state.anchor_generation;
-    if anchor_changed_since_checkpoint {
-        TurnLocalCheckpointRequest {
-            request_id,
-            mode: TurnLocalCheckpointMode::Full,
-            prompt: COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT.to_string(),
-            previous_checkpoint_round: base_round,
-            anchor_changed_since_checkpoint,
-            anchor_generation: checkpoint_state.anchor_generation,
-            base_round,
-        }
-    } else {
-        TurnLocalCheckpointRequest {
-            request_id,
-            mode: TurnLocalCheckpointMode::Delta,
-            prompt: build_delta_checkpoint_prompt(
-                latest.response_round,
-                latest.source_turn_index,
-                &latest.text,
-            ),
-            previous_checkpoint_round: base_round,
-            anchor_changed_since_checkpoint,
-            anchor_generation: checkpoint_state.anchor_generation,
-            base_round,
-        }
-    }
-}
-
 #[cfg(test)]
-pub(super) fn build_turn_local_projection(
+fn build_turn_local_projection(
     prompt_frame: &ProviderPromptFrame,
     rounds: &[TurnRoundRecord],
     available_tools: &[ToolSpec],
-    checkpoint_state: &TurnLocalCheckpointState,
+    checkpoint_state: &TurnLocalCheckpointAnchor<'_>,
     checkpoint_request_id: Option<String>,
     request_prompt_budget: usize,
     keep_recent_budget: usize,
@@ -947,11 +953,11 @@ pub(super) fn build_turn_local_projection(
 }
 
 #[cfg(test)]
-pub(super) fn build_turn_local_projection_with_runtime_reminder(
+fn build_turn_local_projection_with_runtime_reminder(
     prompt_frame: &ProviderPromptFrame,
     rounds: &[TurnRoundRecord],
     available_tools: &[ToolSpec],
-    checkpoint_state: &TurnLocalCheckpointState,
+    checkpoint_state: &TurnLocalCheckpointAnchor<'_>,
     checkpoint_request_id: Option<String>,
     request_prompt_budget: usize,
     compaction_trigger_budget: usize,
@@ -974,11 +980,12 @@ pub(super) fn build_turn_local_projection_with_runtime_reminder(
     )
 }
 
-pub(super) fn build_turn_local_projection_with_time(
+#[allow(clippy::too_many_arguments)]
+pub fn build_turn_local_projection_with_time(
     prompt_frame: &ProviderPromptFrame,
     rounds: &[TurnRoundRecord],
     available_tools: &[ToolSpec],
-    checkpoint_state: &TurnLocalCheckpointState,
+    checkpoint_state: &TurnLocalCheckpointAnchor<'_>,
     checkpoint_request_id: Option<String>,
     request_prompt_budget: usize,
     compaction_trigger_budget: usize,
@@ -1451,252 +1458,5 @@ pub(super) fn build_turn_local_projection_with_time(
     })
 }
 
-#[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn projection_image_reserve_is_independent_of_base64_length() {
-        let image = |bytes| ConversationMessage::UserImage {
-            prompt: "look".into(),
-            media_type: "image/png".into(),
-            data_base64: "x".repeat(bytes).into(),
-            optional_history: false,
-        };
-        let frame = prompt_frame();
-        let small = estimate_projection_tokens(&frame, &[image(4)]);
-        assert_eq!(small, estimate_projection_tokens(&frame, &[image(100_000)]));
-        assert_eq!(
-            small,
-            estimate_prompt_frame_tokens(&frame)
-                + estimate_text_tokens("look")
-                + estimate_image_tokens("xxxx")
-        );
-        assert_eq!(
-            estimate_projection_tokens(&frame, &[image(4), image(4)]),
-            small + estimate_text_tokens("look") + estimate_image_tokens("xxxx")
-        );
-    }
-
-    #[test]
-    fn projection_uses_image_dimensions_when_available() {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        use image::{DynamicImage, ImageFormat};
-        use std::io::Cursor;
-
-        let mut bytes = Cursor::new(Vec::new());
-        DynamicImage::new_rgb8(200, 200)
-            .write_to(&mut bytes, ImageFormat::Png)
-            .unwrap();
-        let data_base64 = STANDARD.encode(bytes.into_inner());
-        let image_tokens = estimate_image_tokens(&data_base64);
-        assert_eq!(image_tokens, 64);
-        let frame = prompt_frame();
-        let image = ConversationMessage::UserImage {
-            prompt: "look".into(),
-            media_type: "image/png".into(),
-            data_base64: data_base64.into(),
-            optional_history: true,
-        };
-        assert_eq!(
-            estimate_projection_tokens(&frame, &[image]),
-            estimate_prompt_frame_tokens(&frame) + estimate_text_tokens("look") + image_tokens
-        );
-    }
-
-    fn round(text: &str, follow_ups: &[&str]) -> TurnRoundRecord {
-        let assistant_blocks = vec![ModelBlock::Text { text: text.into() }];
-        let follow_up_user_texts: Vec<String> =
-            follow_ups.iter().map(|text| (*text).into()).collect();
-        TurnRoundRecord {
-            inference_time: None,
-            round: 1,
-            estimated_tokens: build_round_estimated_tokens(
-                &assistant_blocks,
-                &[],
-                &follow_up_user_texts,
-            ),
-            assistant_blocks,
-            text_blocks: vec![text.into()],
-            tool_calls: Vec::new(),
-            tool_results: Vec::new(),
-            tool_result_envelopes: Vec::new(),
-            follow_up_user_texts,
-        }
-    }
-
-    fn tool_round(id: &str, follow_ups: &[&str]) -> TurnRoundRecord {
-        let mut round = round("", follow_ups);
-        round.assistant_blocks = vec![ModelBlock::ToolUse {
-            id: id.into(),
-            name: "ExecCommand".into(),
-            input: serde_json::json!({"cmd": "printf ok"}),
-            kind: crate::provider::ModelToolCallKind::Function,
-            provider_data: None,
-        }];
-        round.tool_results = vec![ToolResultBlock {
-            tool_use_id: id.into(),
-            content: "ok".into(),
-            is_error: false,
-            error: None,
-        }];
-        round.estimated_tokens = build_round_estimated_tokens(
-            &round.assistant_blocks,
-            &round.tool_results,
-            &round.follow_up_user_texts,
-        );
-        round
-    }
-
-    fn prompt_frame() -> ProviderPromptFrame {
-        ProviderPromptFrame::structured("system", Vec::new(), Vec::new(), None)
-    }
-
-    fn user_text_position(conversation: &[ConversationMessage], expected: &str) -> usize {
-        let positions: Vec<_> = conversation
-            .iter()
-            .enumerate()
-            .filter_map(|(index, message)| match message {
-                ConversationMessage::UserText(text) if text == expected => Some(index),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            positions.len(),
-            1,
-            "full follow-up must appear exactly once"
-        );
-        positions[0]
-    }
-
-    #[test]
-    fn compacted_prefix_preserves_full_followups_before_paired_tail() {
-        let first = format!("first-body-start{}first-body-end", "a".repeat(2400));
-        let second = format!("second-body-start{}second-body-end", "b".repeat(1600));
-        let rounds = [
-            round(&"old-a".repeat(2000), &[&first]),
-            round(&"old-b".repeat(2000), &[&second]),
-            tool_round("tail-call", &["tail follow-up"]),
-        ];
-        let frame = prompt_frame();
-        let outcome = build_turn_local_projection(
-            &frame,
-            &rounds,
-            &[],
-            &TurnLocalCheckpointState::default(),
-            None,
-            1800,
-            1,
-        );
-        let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
-            panic!("full follow-ups and paired tail fit the request budget");
-        };
-        let stats = projection.compaction.as_ref().unwrap();
-        assert_eq!(stats.compacted_rounds, 2);
-        assert!(stats.projected_estimated_tokens <= stats.effective_budget_estimated_tokens);
-        let first_position = user_text_position(&projection.conversation, &first);
-        let second_position = user_text_position(&projection.conversation, &second);
-        let tail_position = projection
-            .conversation
-            .iter()
-            .position(|message| matches!(message, ConversationMessage::AssistantBlocks(_)))
-            .unwrap();
-        assert!(first_position < second_position && second_position < tail_position);
-        assert!(matches!(
-            &projection.conversation[tail_position + 1],
-            ConversationMessage::UserToolResults(results) if results[0].tool_use_id == "tail-call"
-        ));
-        assert_eq!(
-            user_text_position(&projection.conversation, "tail follow-up"),
-            tail_position + 2
-        );
-    }
-
-    #[test]
-    fn minimum_projection_fails_instead_of_discarding_prefix_followups() {
-        let follow_up = "full pinned evidence".repeat(500);
-        let rounds = [round("old", &[&follow_up]), round("tail", &[])];
-        let outcome = build_turn_local_projection(
-            &prompt_frame(),
-            &rounds,
-            &[],
-            &TurnLocalCheckpointState::default(),
-            None,
-            1024,
-            1,
-        );
-        let TurnLocalProjectionOutcome::BaselineOverBudget(failure) = outcome else {
-            panic!("prefix evidence cannot be dropped or truncated to fit");
-        };
-        assert!(failure.minimum_projection_estimated_tokens >= estimate_text_tokens(&follow_up));
-        assert!(
-            failure.minimum_projection_estimated_tokens > failure.effective_budget_estimated_tokens
-        );
-    }
-
-    #[test]
-    fn strict_minimum_projection_keeps_prefix_followups_with_tight_trigger_budget() {
-        let follow_up = "prefix evidence".repeat(140);
-        let rounds = [
-            round(&"old assistant".repeat(2000), &[&follow_up]),
-            round("tail", &[]),
-        ];
-        let request_budget = 1400;
-        let outcome = build_turn_local_projection_with_runtime_reminder(
-            &prompt_frame(),
-            &rounds,
-            &[],
-            &TurnLocalCheckpointState::default(),
-            None,
-            request_budget,
-            600,
-            1,
-            usize::MAX,
-            None,
-        );
-        let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
-            panic!("minimum full evidence fits the hard request budget");
-        };
-        user_text_position(&projection.conversation, &follow_up);
-        let stats = projection.compaction.as_ref().unwrap();
-        assert_eq!(stats.compacted_rounds, 1);
-        assert!(stats.checkpoint_mode.is_none());
-        assert!(
-            stats.projected_estimated_tokens
-                <= request_budget - CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS
-        );
-    }
-
-    #[test]
-    fn repeated_tool_round_folding_preserves_omitted_round_followups() {
-        let follow_up = "evidence after completed tools".repeat(40);
-        let mut first = tool_round("first-call", &[&follow_up]);
-        first.assistant_blocks.insert(
-            0,
-            ModelBlock::Text {
-                text: "repeated assistant".repeat(2000),
-            },
-        );
-        first.estimated_tokens = build_round_estimated_tokens(
-            &first.assistant_blocks,
-            &first.tool_results,
-            &first.follow_up_user_texts,
-        );
-        let rounds = [first, tool_round("last-call", &[])];
-        let outcome = build_turn_local_projection(
-            &prompt_frame(),
-            &rounds,
-            &[],
-            &TurnLocalCheckpointState::default(),
-            None,
-            1400,
-            1,
-        );
-        let TurnLocalProjectionOutcome::Projection(projection) = outcome else {
-            panic!("folded tools and full evidence fit");
-        };
-        assert_eq!(projection.compaction.as_ref().unwrap().compacted_rounds, 1);
-        assert_eq!(user_text_position(&projection.conversation, &follow_up), 2);
-    }
-}
+mod tests;

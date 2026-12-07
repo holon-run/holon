@@ -1803,11 +1803,14 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "holon-domain",
+ "holon-provider",
  "holon-system",
+ "holon-tools",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]

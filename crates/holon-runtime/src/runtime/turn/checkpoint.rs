@@ -1,36 +1,10 @@
 //! Turn-local checkpoint state and resume helpers.
 
-use crate::provider::ModelBlock;
 use crate::types::{TurnTerminalCheckpointRecord, TurnTerminalKind, TurnTerminalRecord};
 
-use super::projection::build_round_estimated_tokens;
-use super::{TurnRoundRecord, CHECKPOINT_RESUME_PROMPT};
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum TurnLocalCheckpointMode {
-    Full,
-    Delta,
-}
-
-impl TurnLocalCheckpointMode {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Delta => "delta",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct TurnLocalCheckpointRequest {
-    pub(super) request_id: Option<String>,
-    pub(super) mode: TurnLocalCheckpointMode,
-    pub(super) prompt: String,
-    pub(super) previous_checkpoint_round: Option<usize>,
-    pub(super) anchor_changed_since_checkpoint: bool,
-    pub(super) anchor_generation: u64,
-    pub(super) base_round: Option<usize>,
-}
+use holon_context::turn_local_projection::{
+    TurnLocalCheckpointAnchor, TurnLocalCheckpointMode, TurnLocalCheckpointSnapshot,
+};
 
 #[derive(Default)]
 pub(super) struct TurnLocalCheckpointState {
@@ -41,6 +15,21 @@ pub(super) struct TurnLocalCheckpointState {
 }
 
 impl TurnLocalCheckpointState {
+    pub(super) fn projection_anchor(&self) -> TurnLocalCheckpointAnchor<'_> {
+        TurnLocalCheckpointAnchor {
+            anchor_generation: self.anchor_generation,
+            latest: self
+                .latest
+                .as_ref()
+                .map(|latest| TurnLocalCheckpointSnapshot {
+                    response_round: latest.response_round,
+                    source_turn_index: latest.source_turn_index,
+                    text: &latest.text,
+                    anchor_generation: latest.anchor_generation,
+                }),
+        }
+    }
+
     pub(super) fn mark_operator_delivery_pending(&mut self) {
         self.operator_delivery_pending = true;
     }
@@ -125,28 +114,4 @@ pub(super) fn turn_optional_id_matches(candidate: Option<&str>, turn_id: &str) -
         let candidate = candidate.trim();
         !candidate.is_empty() && candidate == turn_id
     })
-}
-
-pub(super) fn build_checkpoint_resume_round(
-    round: usize,
-    inference_time: String,
-    assistant_blocks: Vec<ModelBlock>,
-    text_blocks: Vec<String>,
-) -> TurnRoundRecord {
-    let continuation_text = CHECKPOINT_RESUME_PROMPT.to_string();
-    TurnRoundRecord {
-        inference_time: Some(inference_time),
-        round,
-        estimated_tokens: build_round_estimated_tokens(
-            &assistant_blocks,
-            &[],
-            std::slice::from_ref(&continuation_text),
-        ),
-        assistant_blocks,
-        text_blocks,
-        tool_calls: Vec::new(),
-        tool_results: Vec::new(),
-        tool_result_envelopes: Vec::new(),
-        follow_up_user_texts: vec![continuation_text],
-    }
 }

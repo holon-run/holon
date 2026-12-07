@@ -9,10 +9,8 @@ mod completion;
 mod context_management;
 mod execution;
 pub(super) mod inputs;
-mod projection;
-mod reminders;
+mod provider_attempt;
 mod round_admission;
-mod tool_summary;
 
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
@@ -26,8 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::ModelRouteRef;
-use crate::provider::{ModelBlock, ToolResultBlock};
-use crate::tool::{spec::ToolResultEnvelope, ToolCall};
 use crate::types::{
     AuditEvent, BriefKind, Citation, MessageEnvelope, TurnNoBriefReason, TurnRecord,
     TurnTerminalKind, TurnTerminalRecord, TurnTerminalSummary, TurnTriggerSummary,
@@ -36,9 +32,11 @@ use crate::types::{
 use super::{message_dispatch::message_text, RuntimeHandle};
 
 use checkpoint::turn_optional_id_matches;
-pub(crate) use projection::build_round_estimated_tokens;
-#[allow(unused_imports)]
-pub(crate) use projection::estimate_tool_specs_tokens;
+use holon_context::turn_local_projection::TurnRoundRecord;
+#[cfg(test)]
+pub(super) use holon_context::turn_local_projection::{
+    estimate_tool_specs_tokens, CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
+};
 
 pub(super) fn context_history_preparation(
     agent_id: &str,
@@ -154,43 +152,11 @@ impl TurnModelSelection {
     }
 }
 
-#[derive(Debug, Clone)]
-struct TurnRoundRecord {
-    round: usize,
-    inference_time: Option<String>,
-    assistant_blocks: Vec<ModelBlock>,
-    text_blocks: Vec<String>,
-    tool_calls: Vec<ToolCall>,
-    tool_results: Vec<ToolResultBlock>,
-    tool_result_envelopes: Vec<ToolResultEnvelope>,
-    follow_up_user_texts: Vec<String>,
-    estimated_tokens: usize,
-}
-
 const MAX_OUTPUT_RECOVERY_ATTEMPTS: usize = 2;
 const ROUND_TEXT_PREVIEW_LIMIT: usize = 600;
-const RECAP_TEXT_PREVIEW_LIMIT: usize = 160;
-const MIN_EXACT_TAIL_ROUNDS: usize = 2;
-pub(super) const CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS: usize = 256;
-const DEGRADED_ROUND_PROVENANCE_MARKER: &str = "[runtime: last turn content trimmed to fit prompt budget — truncated sections are marked inline]";
-const DEGRADED_ROUND_MINIMUM_CONTENT_CHARS: usize = 200;
 const OPERATOR_INTERJECTION_HEADER: &str =
     "[Operator message received while this turn was in progress]";
-pub(super) use holon_context::checkpoint_prompts::{
-    truncate_preview, CHECKPOINT_RESUME_PROMPT, COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT,
-};
-
-fn append_follow_up_user_texts(round: &mut TurnRoundRecord, texts: Vec<String>) {
-    if texts.is_empty() {
-        return;
-    }
-    round.follow_up_user_texts.extend(texts);
-    round.estimated_tokens = build_round_estimated_tokens(
-        &round.assistant_blocks,
-        &round.tool_results,
-        &round.follow_up_user_texts,
-    );
-}
+pub(super) use holon_context::checkpoint_prompts::{truncate_preview, CHECKPOINT_RESUME_PROMPT};
 
 fn render_metadata_value<T: Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {

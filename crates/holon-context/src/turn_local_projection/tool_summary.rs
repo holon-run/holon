@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::tool::{
+use holon_tools::{
     helpers::command_digest,
     names as tn,
     spec::{ToolResultEnvelope, ToolResultStatus},
@@ -10,11 +10,11 @@ use crate::tool::{
     ToolCall,
 };
 
-use super::projection::estimate_text_tokens;
-use super::truncate_preview;
+use super::estimate_text_tokens;
 use super::{TurnRoundRecord, RECAP_TEXT_PREVIEW_LIMIT};
+use crate::checkpoint_prompts::truncate_preview;
 
-pub(super) fn summarize_tool_result_envelope(envelope: &ToolResultEnvelope) -> String {
+fn summarize_tool_result_envelope(envelope: &ToolResultEnvelope) -> String {
     match envelope.status {
         ToolResultStatus::Deferred => {
             format!(
@@ -101,7 +101,7 @@ pub(super) fn build_round_recap_line(round: &TurnRoundRecord) -> String {
     format!("- Round {}: {}", round.round, detail)
 }
 
-pub(super) fn command_recap_receipt(call: &ToolCall) -> Option<String> {
+fn command_recap_receipt(call: &ToolCall) -> Option<String> {
     match call.name.as_str() {
         tn::EXEC_COMMAND => {
             let cmd = call.input.get("cmd").and_then(Value::as_str)?;

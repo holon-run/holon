@@ -37,6 +37,8 @@ use crate::{
     tool::ToolSpec,
 };
 use base64::Engine as _;
+#[cfg(test)]
+use holon_context::turn_local_projection::append_inference_time;
 use holon_context::{render_section_blocks, shared_prefix_len};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -157,16 +159,6 @@ pub(crate) fn build_initial_provider_turn_request_with_material(
         request.provider_session_id = provider_session_id;
         Ok(request)
     })
-}
-
-/// Runtime-owned dynamic time follows all materialized input, never the
-/// stable prompt frame. Retrying this request reuses the same sampled text.
-pub(crate) fn append_inference_time(conversation: &mut Vec<ConversationMessage>, text: &str) {
-    conversation.push(ConversationMessage::UserBlocks(vec![PromptContentBlock {
-        text: text.to_string(),
-        stability: PromptStability::TurnScoped,
-        cache_breakpoint: false,
-    }]));
 }
 
 /// Builds a provider turn request from accumulated conversation state.
