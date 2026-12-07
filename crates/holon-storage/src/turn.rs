@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use holon_domain::TurnRecord;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::codec::{enum_string, timestamp};
 use crate::conversation::{assigned_turn_id_tx, RevisionWrites};
@@ -305,6 +305,93 @@ pub fn validate_turn_record_identity(existing: &TurnRecord, record: &TurnRecord)
         .into());
     }
     Ok(())
+}
+
+pub fn context_turn_by_id_on(
+    connection: &Connection,
+    agent_id: Option<&str>,
+    turn_id: &str,
+) -> Result<Option<TurnRecord>> {
+    let payload = if let Some(agent_id) = agent_id {
+        connection
+            .query_row(
+                "SELECT payload_json
+                 FROM turn_records
+                 WHERE agent_id = ?1 AND turn_id = ?2
+                 LIMIT 1",
+                params![agent_id, turn_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    } else {
+        connection
+            .query_row(
+                "SELECT payload_json
+                 FROM turn_records
+                 WHERE turn_id = ?1
+                 LIMIT 1",
+                [turn_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    };
+    payload
+        .map(|payload| decode_turn_record_payload(&payload))
+        .transpose()
+}
+
+pub fn context_recent_turns_on(
+    connection: &Connection,
+    agent_id: &str,
+    limit: usize,
+) -> Result<Vec<TurnRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = connection.prepare(
+        "SELECT payload_json
+         FROM turn_records
+         WHERE agent_id = ?1
+         ORDER BY turn_index DESC, created_at DESC, turn_id ASC
+         LIMIT ?2",
+    )?;
+    let rows = statement.query_map(params![agent_id, limit], |row| row.get::<_, String>(0))?;
+    let mut records = rows
+        .map(|row| decode_turn_record_payload(&row?))
+        .collect::<Result<Vec<_>>>()?;
+    records.reverse();
+    Ok(records)
+}
+
+pub fn context_owner_turns_on(
+    connection: &Connection,
+    agent_id: &str,
+    owner: &holon_domain::TurnOwner,
+    limit: usize,
+) -> Result<Vec<TurnRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let (owner_kind, owner_id) = owner.index_parts();
+    let mut statement = connection.prepare(
+        "SELECT payload_json
+         FROM turn_records
+         WHERE agent_id = ?1
+           AND owner_kind = ?2
+           AND owner_id IS ?3
+         ORDER BY turn_index DESC, created_at DESC, turn_id ASC
+         LIMIT ?4",
+    )?;
+    let rows = statement.query_map(params![agent_id, owner_kind, owner_id, limit], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut records = rows
+        .map(|row| decode_turn_record_payload(&row?))
+        .collect::<Result<Vec<_>>>()?;
+    records.reverse();
+    Ok(records)
 }
 
 pub fn decode_turn_record_payload(payload: &str) -> Result<TurnRecord> {

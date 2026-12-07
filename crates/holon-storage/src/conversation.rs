@@ -315,6 +315,33 @@ pub fn assigned_turn_id_tx(
     .map_err(Into::into)
 }
 
+/// Observe assignment in the caller's snapshot, including explicit absence.
+pub fn context_assigned_turn_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<Option<String>> {
+    let assignment = tx
+        .query_row(
+            "SELECT agent_id,turn_id FROM conversation_input_assignments WHERE message_id=?1",
+            [message_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((assigned_agent_id, turn_id)) = assignment else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        !agent_id.is_empty() && assigned_agent_id == agent_id,
+        "context input agent scope mismatch"
+    );
+    anyhow::ensure!(
+        !turn_id.trim().is_empty(),
+        "context assignment Turn ID is empty"
+    );
+    Ok(Some(turn_id))
+}
+
 fn assigned_turn_ids_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
