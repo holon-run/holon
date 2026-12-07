@@ -108,7 +108,12 @@ fn repair_queue_tx(
                 params![agent, incarnation, id],
             )?;
             let changed = tx.execute(
-                "UPDATE messages SET identity_incarnation=?2,input_evidence_revision=?4
+                "UPDATE messages SET identity_incarnation=?2,input_evidence_revision=?4,
+                     input_evidence_birth_seq=(
+                         SELECT b.birth_seq FROM input_query_birth_members b
+                         JOIN input_query_birth_cursors c USING(agent_id,identity_incarnation)
+                         WHERE b.agent_id=?1 AND b.identity_incarnation=?2 AND b.family='message'
+                           AND b.record_id=?3 AND b.birth_seq>0 AND b.birth_seq<=c.high_water)
                  WHERE agent_id=?1 AND evidence_id=?3 AND identity_incarnation IS NULL",
                 params![agent, incarnation, id, revision],
             )?;
@@ -418,19 +423,71 @@ fn capture_digest_matches_tx(
         "SELECT work_item_id,presence FROM input_evidence_execution_seed_work
          WHERE seed_id=?1 AND capture_phase=?2 ORDER BY work_item_id",
     )?;
-    let sources = bytes_digest(&serde_json::to_vec(&sources)?);
-    let work = bytes_digest(&serde_json::to_vec(&work)?);
-    let matches = |members: &[_]| -> Result<bool> {
-        Ok(bytes_digest(&serde_json::to_vec(&(members, &sources, &work))?) == expected)
+    let matches = |sources: Vec<(String, String)>, work: Vec<(String, String)>| -> Result<bool> {
+        let sources = bytes_digest(&serde_json::to_vec(&sources)?);
+        let work = bytes_digest(&serde_json::to_vec(&work)?);
+        if bytes_digest(&serde_json::to_vec(&(&members, &sources, &work))?) == expected {
+            return Ok(true);
+        }
+        // Older seals predate the Attempt/Turn proof column.
+        if members.iter().any(|(_, _, proof)| proof.is_some()) {
+            let without_proofs: Vec<_> = members
+                .iter()
+                .map(|(key, fingerprint, _)| (key, fingerprint, None::<String>))
+                .collect();
+            return Ok(
+                bytes_digest(&serde_json::to_vec(&(without_proofs, &sources, &work))?) == expected,
+            );
+        }
+        Ok(false)
     };
-    if matches(&members)? {
+    if matches(sources, work)? {
         return Ok(true);
     }
-    // Older seals predate the Attempt/Turn proof column.
-    for (_, _, proof) in &mut members {
-        *proof = None;
+    if phase != "first_import" {
+        return Ok(false);
     }
-    matches(&members)
+
+    // Like v130, rebuild first_import's selected subset: the observations
+    // are keyed by seed and may still carry an earlier phase.
+    let sources = pairs(
+        "WITH selected AS (
+           SELECT e.record_id AS id
+           FROM input_evidence_eligibility e
+           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='message'
+           UNION
+           SELECT json_extract(CASE WHEN json_valid(a.payload_json) THEN a.payload_json END,'$.source_message_id')
+           FROM input_evidence_eligibility e
+           JOIN episode_continuity_seeds s ON s.seed_id=e.seed_id
+           JOIN execution_protocol_attempts a ON a.agent_id=s.agent_id AND a.attempt_id=e.record_id
+           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='attempt'
+         )
+         SELECT o.source_message_id,o.content_digest
+         FROM input_evidence_execution_seed_sources o JOIN selected ON selected.id=o.source_message_id
+         WHERE o.seed_id=?1 ORDER BY o.source_message_id",
+    )?;
+    let work = pairs(
+        "WITH selected AS (
+           SELECT j.value AS id
+           FROM episode_continuity_imports i JOIN json_each(
+             CASE WHEN json_valid(i.roots_json) THEN i.roots_json END,'$.work_item_ids'
+           ) j WHERE i.seed_id=?1 AND j.type='text'
+           UNION
+           SELECT e.record_id
+           FROM input_evidence_eligibility e
+           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='work_execution'
+           UNION
+           SELECT json_extract(CASE WHEN json_valid(m.payload_json) THEN m.payload_json END,'$.work_item_id')
+           FROM input_evidence_eligibility e
+           JOIN episode_continuity_seeds s ON s.seed_id=e.seed_id
+           JOIN messages m ON m.agent_id=s.agent_id AND m.message_id=e.record_id
+           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='message'
+         )
+         SELECT o.work_item_id,o.presence
+         FROM input_evidence_execution_seed_work o JOIN selected ON selected.id=o.work_item_id
+         WHERE o.seed_id=?1 ORDER BY o.work_item_id",
+    )?;
+    matches(sources, work)
 }
 
 fn preserve_absence_tx(
@@ -662,10 +719,219 @@ mod tests {
     }
 
     #[test]
+    fn restores_only_verified_birth_for_legacy_queue_message() -> Result<()> {
+        for (birth, another_incarnation, expected) in [
+            (Some(7), false, Some(7)),
+            (Some(0), false, None),
+            (Some(9), false, None),
+            (Some(7), true, None),
+            (None, false, None),
+        ] {
+            let home = tempfile::tempdir()?;
+            let config = hermetic_app_config(&home)?;
+            let message = seed_legacy_startup_queue(&config, 130)?;
+            let mut db = rusqlite::Connection::open(config.runtime_db_path())?;
+            let incarnation: i64 = db.query_row(
+                "SELECT identity_incarnation FROM queue_entries WHERE message_id=?1",
+                [&message.id],
+                |row| row.get(0),
+            )?;
+            db.execute(
+                "INSERT INTO input_query_birth_cursors VALUES (?1,?2,8), (?1,?3,8)",
+                params![message.agent_id, incarnation, incarnation + 1],
+            )?;
+            if let Some(birth) = birth {
+                db.execute(
+                    "INSERT INTO input_query_birth_members VALUES (?1,?2,'message',?3,?4)",
+                    params![
+                        message.agent_id,
+                        incarnation + i64::from(another_incarnation),
+                        message.id,
+                        birth
+                    ],
+                )?;
+            }
+            migrate_through(&mut db, 132)?;
+            let (owner, seq): (i64, Option<i64>) = db.query_row(
+                "SELECT identity_incarnation,input_evidence_birth_seq
+                 FROM messages WHERE agent_id=?1 AND evidence_id=?2",
+                params![message.agent_id, message.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(owner, incarnation);
+            assert_eq!(
+                seq, expected,
+                "birth={birth:?}, other={another_incarnation}"
+            );
+            let cursor: i64 = db.query_row(
+                "SELECT high_water FROM input_query_birth_cursors
+                 WHERE agent_id=?1 AND identity_incarnation=?2",
+                params![message.agent_id, incarnation],
+                |row| row.get(0),
+            )?;
+            assert_eq!(cursor, 8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_inherited_first_import_seal_before_restoring_history() -> Result<()> {
+        use holon_storage::episode_continuity::UPGRADE_BOUNDARY_KEY;
+
+        for tamper in [None, Some("source"), Some("work"), Some("body")] {
+            let mut db = rusqlite::Connection::open_in_memory()?;
+            start_v129_fixture(&mut db)?;
+            migrate_through(&mut db, 130)?;
+            let tx = db.transaction()?;
+            let identity = AgentIdentityRecord::new(
+                "first-import-agent",
+                AgentKind::Named,
+                AgentVisibility::Public,
+                AgentOwnership::SelfOwned,
+                AgentProfilePreset::PublicNamed,
+                None,
+                None,
+            );
+            upsert_agent_identity_tx(&tx, &identity)?;
+            let (message, inserted) = append_message_tx(
+                &tx,
+                &MessageEnvelope::new(
+                    &identity.agent_id,
+                    MessageKind::OperatorPrompt,
+                    MessageOrigin::Operator {
+                        actor_id: None,
+                        actor_display_name: None,
+                    },
+                    AuthorityClass::OperatorInstruction,
+                    Priority::Normal,
+                    MessageBody::Text {
+                        text: "legacy body".into(),
+                    },
+                ),
+            )?;
+            assert!(inserted);
+            let payload: String = tx.query_row(
+                "SELECT payload_json FROM messages WHERE evidence_id=?1",
+                [&message.id],
+                |row| row.get(0),
+            )?;
+            let digest = bytes_digest(payload.as_bytes());
+            let fingerprint = serde_json::json!({"frozen_payload_digest": digest}).to_string();
+            let source_hash = bytes_digest(b"frozen source observation");
+            let sources = bytes_digest(&serde_json::to_vec(&[(&message.id, &source_hash)])?);
+            let work = bytes_digest(&serde_json::to_vec(&[("work-root", "present")])?);
+            let members = [(
+                Key::new(Family::Message, &message.id),
+                &fingerprint,
+                None::<String>,
+            )];
+            let seal = bytes_digest(&serde_json::to_vec(&(members, sources, work))?);
+
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO episode_continuity_seeds
+                   (seed_id,agent_id,policy_version,boundary_id,identity_incarnation,source_kind,
+                    roots_json,candidate_payloads_json,import_required,captured_at)
+                 SELECT 'test-seed',?1,1,value,NULL,'upgrade_unbound','{}','{}',1,'2026-01-01'
+                 FROM runtime_metadata WHERE key=?2",
+                    params![identity.agent_id, UPGRADE_BOUNDARY_KEY],
+                )?,
+                1
+            );
+            assert_eq!(
+                tx.execute(
+                    "UPDATE agent_episode_continuity
+                     SET mode='legacy_adopted',seed_id='test-seed'
+                     WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",
+                    params![identity.agent_id, identity.incarnation],
+                )?,
+                1
+            );
+            tx.execute(
+                "INSERT INTO episode_continuity_imports
+                 VALUES ('test-seed',?1,'{\"work_item_ids\":[\"work-root\"]}','2026-01-01')",
+                [bytes_digest(b"checkpoint")],
+            )?;
+            tx.execute(
+                "INSERT INTO input_evidence_captures VALUES ('test-seed','first_import',1,0,?1)",
+                [seal],
+            )?;
+            tx.execute(
+                "INSERT INTO input_evidence_eligibility
+                 VALUES ('test-seed','first_import','message',?1,?2,1)",
+                params![message.id, fingerprint],
+            )?;
+            tx.execute(
+                "INSERT INTO input_evidence_execution_seed_sources
+                 VALUES ('test-seed','upgrade',?1,'{}',?2),
+                        ('test-seed','upgrade','unselected-message','{}','unselected')",
+                params![
+                    message.id,
+                    if tamper == Some("source") {
+                        "changed"
+                    } else {
+                        &source_hash
+                    }
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO input_evidence_execution_seed_work
+                 VALUES ('test-seed','work-root','upgrade',?1),
+                        ('test-seed','unselected-work','upgrade','absent')",
+                [if tamper == Some("work") {
+                    "absent"
+                } else {
+                    "present"
+                }],
+            )?;
+            tx.execute(
+                "INSERT INTO input_evidence_current
+                 (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+                  fingerprint_json,availability,qualification,seed_id)
+                 VALUES (?1,?2,'message',?3,7,?4,?5,'present','legacy_prepared','test-seed')",
+                params![
+                    identity.agent_id,
+                    identity.incarnation,
+                    message.id,
+                    digest,
+                    fingerprint
+                ],
+            )?;
+            if tamper == Some("body") {
+                tx.execute(
+                    "UPDATE messages SET payload_json='{}' WHERE evidence_id=?1",
+                    [&message.id],
+                )?;
+            }
+            tx.commit()?;
+
+            migrate_through(&mut db, 132)?;
+            let (owner, tombstones): (Option<u64>, i64) = db.query_row(
+                "SELECT identity_incarnation,
+                    (SELECT COUNT(*) FROM input_evidence_prune_tombstones p
+                       WHERE p.agent_id=messages.agent_id AND p.identity_incarnation=?3
+                         AND p.family='message' AND p.record_id=messages.evidence_id)
+                 FROM messages WHERE agent_id=?1 AND evidence_id=?2",
+                params![identity.agent_id, message.id, identity.incarnation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(
+                (owner, tombstones),
+                (
+                    tamper.is_none().then_some(identity.incarnation),
+                    i64::from(tamper.is_some())
+                ),
+                "tamper={tamper:?}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn quarantines_consumed_missing_and_corrupt_legacy_queue_inputs() -> Result<()> {
         for defect in ["consumed", "missing", "corrupt"] {
             let home = tempfile::tempdir()?;
-            let config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+            let config = hermetic_app_config(&home)?;
             let message = seed_legacy_startup_queue(&config, 130)?;
             let mut db = rusqlite::Connection::open(config.runtime_db_path())?;
             match defect {
@@ -749,6 +1015,17 @@ mod tests {
                 .complete_turn(request)
                 .await
         }
+    }
+
+    /// CI hosts have no ambient provider credentials, so an empty config home
+    /// fails model resolution. Pin an explicit default model like the cold
+    /// start tests to keep the load hermetic.
+    fn hermetic_app_config(home: &tempfile::TempDir) -> Result<AppConfig> {
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+        )?;
+        Ok(AppConfig::load_with_home(Some(home.path().to_path_buf()))?)
     }
 
     /// Seed through the actual v129 writers and migration chain. The frozen
