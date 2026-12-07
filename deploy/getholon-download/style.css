@@ -1,0 +1,41 @@
+:root {
+  color-scheme: light dark;
+  font: 1rem/1.6 system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  max-width: 48rem;
+  margin: auto;
+  padding: clamp(1.25rem, 5vw, 3rem);
+}
+
+header, section, aside {
+  border-bottom: 1px solid GrayText;
+  padding-block: 0.75rem;
+}
+
+.eyebrow {
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+h1 {
+  font-size: clamp(2rem, 8vw, 3.25rem);
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  padding: 0.35em 0.8em;
+}
+
+pre {
+  border: 1px solid GrayText;
+  border-radius: 0.4rem;
+  overflow: auto;
+  padding: 1rem;
+}

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>下载 Holon</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./download.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">HOLON · 稳定版</p>
+      <h1>下载 Holon</h1>
+      <p>从镜像获取原始发行文件。命令行安装命令锁定到页面显示的版本。</p>
+    </header>
+
+    <p id="status" role="status">安装命令暂不可用。</p>
+    <section id="release" hidden aria-labelledby="release-title">
+      <h2 id="release-title"></h2>
+      <h3>命令行（CLI）</h3>
+      <p>支持 Linux x86_64 和 macOS Intel / Apple 芯片。使用 Bash、Zsh 或兼容 POSIX 的 shell 粘贴整段命令。命令先校验安装脚本，再安装 CLI，不安装 macOS 菜单栏应用。</p>
+      <button type="button" id="copy">复制安装命令</button>
+      <p id="copy-status" role="status"></p>
+      <pre><code id="command"></code></pre>
+
+      <h3>图形应用</h3>
+      <ul>
+        <li><a id="dmg">macOS 通用版（DMG）</a> · <a id="dmg-checksum">SHA-256 文件</a></li>
+        <li><a id="apk">Android 安装包（APK）</a> · <a id="apk-checksum">SHA-256 文件</a></li>
+      </ul>
+    </section>
+
+    <aside>
+      <h2>其他下载方式</h2>
+      <p>也可自行打开 <a href="https://github.com/holon-run/holon/releases">GitHub Releases</a>。本页不会自动切换下载源。</p>
+    </aside>
+  </main>
+</body>
+</html>
