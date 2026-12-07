@@ -1,10 +1,12 @@
 //! v130-only handoff. No current runtime path should use these proofs.
-use std::time::Instant;
-
 use anyhow::{ensure, Result};
 use holon_storage::episode_continuity::{bytes_digest, UPGRADE_BOUNDARY_KEY};
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
+
+#[path = "input_evidence_ownership_progress.rs"]
+mod progress;
+use progress::{Phase, Progress};
 
 use crate::{
     runtime::resident_input_evidence::{InputEvidenceFamily as Family, InputEvidenceKey as Key},
@@ -70,9 +72,7 @@ fn historical<T>(value: Result<T>, skipped: &mut usize) -> Result<Option<T>> {
 
 pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
     let mut counts = Counts::default();
-    time_phase("tombstone_backfill", || {
-        backfill_tombstones(tx, &mut counts)
-    })?;
+    Phase::Tombstone.run(|progress| backfill_tombstones(tx, &mut counts, progress))?;
     // Keep the allocation floor even if the last allocated record (or all
     // members) was removed. This does not qualify any canonical row.
     tx.execute(
@@ -94,10 +94,9 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
         |r| r.get(0),
     )?;
     if registry {
-        time_phase("scope_backfill", || backfill_scopes(tx, &mut counts))?;
-        time_phase("recovery_outcome_backfill", || {
-            backfill_recovery_outcomes(tx, &mut counts)
-        })?;
+        Phase::Scope.run(|progress| backfill_scopes(tx, &mut counts, progress))?;
+        Phase::RecoveryOutcome
+            .run(|progress| backfill_recovery_outcomes(tx, &mut counts, progress))?;
     }
 
     if counts.skipped_records + counts.skipped_captures + counts.skipped_seeds > 0 {
@@ -127,27 +126,11 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn time_phase(phase: &'static str, backfill: impl FnOnce() -> Result<()>) -> Result<()> {
-    let started = Instant::now();
-    tracing::info!(
-        migration_version = 130,
-        phase,
-        elapsed_ms = 0_u64,
-        committed = false,
-        "v130 backfill phase started"
-    );
-    backfill()?;
-    tracing::info!(
-        migration_version = 130,
-        phase,
-        elapsed_ms = started.elapsed().as_millis(),
-        committed = false,
-        "v130 backfill phase finished"
-    );
-    Ok(())
-}
-
-fn backfill_tombstones(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
+fn backfill_tombstones(
+    tx: &Transaction<'_>,
+    counts: &mut Counts,
+    progress: &Progress,
+) -> Result<()> {
     let mut statement = tx.prepare(
         "SELECT agent_id,identity_incarnation,family,record_id,revision
          FROM input_evidence_current WHERE availability='pruned'",
@@ -174,6 +157,7 @@ fn backfill_tombstones(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> 
                 )?
                 .execute(params![agent, inc, family.as_str(), id, revision])?;
         }
+        progress.row_processed();
     }
     Ok(())
 }
@@ -183,7 +167,7 @@ struct Scope<'a> {
     incarnation: i64,
 }
 
-fn backfill_scopes(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
+fn backfill_scopes(tx: &Transaction<'_>, counts: &mut Counts, progress: &Progress) -> Result<()> {
     let boundary = historical(
         tx.query_row(
             "SELECT value FROM runtime_metadata WHERE key=?1",
@@ -243,10 +227,12 @@ fn backfill_scopes(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
             bound_seed_id.as_deref(),
             seed.as_ref().zip(captures.as_ref()),
             counts,
+            progress,
         )?;
         if let Some((seed, captures)) = seed.as_ref().zip(captures.as_ref()) {
-            backfill_seed_members(tx, &scope, seed, captures, counts)?;
+            backfill_seed_members(tx, &scope, seed, captures, counts, progress)?;
         }
+        progress.scope_processed();
     }
     Ok(())
 }
@@ -511,6 +497,7 @@ fn backfill_current(
     bound_seed_id: Option<&str>,
     seed: Option<(&Seed<'_>, &CapturePhases)>,
     counts: &mut Counts,
+    progress: &Progress,
 ) -> Result<()> {
     let mut statement = tx.prepare_cached(
         "SELECT family,record_id,revision,content_digest,fingerprint_json,qualification,seed_id
@@ -557,6 +544,7 @@ fn backfill_current(
         let Some((family, id, revision, frozen, digest, qualification)) =
             historical(candidate, &mut counts.skipped_records)?
         else {
+            progress.row_processed();
             continue;
         };
         if let Err(error) = validate_canonical(tx, scope.agent, family, &id, &frozen, Some(&digest))
@@ -597,11 +585,15 @@ fn backfill_current(
                 )?;
                 counts.degraded_records += 1;
                 counts.skipped_records += 1;
+                progress.row_processed();
                 continue;
             }
+        } else {
+            progress.row_validated();
         }
         let updated = bind(tx, scope, family, &id, revision, counts)?;
         counts.current += updated;
+        progress.row_processed();
     }
     Ok(())
 }
@@ -678,7 +670,11 @@ fn canonical_payload_changed(
 /// publish their ownership on the old schema. The bound Attempt that names
 /// the outcome is the original writer proof; bind the outcome it points at so
 /// bootstrap can replay the interrupted activation.
-fn backfill_recovery_outcomes(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
+fn backfill_recovery_outcomes(
+    tx: &Transaction<'_>,
+    counts: &mut Counts,
+    progress: &Progress,
+) -> Result<()> {
     let candidates = {
         let mut statement = tx.prepare(
             "SELECT a.agent_id,a.identity_incarnation,o.outcome_id
@@ -732,6 +728,7 @@ fn backfill_recovery_outcomes(tx: &Transaction<'_>, counts: &mut Counts) -> Resu
             "canonical outcome created before v130 installed ownership",
         )?;
         counts.recovered_outcomes += 1;
+        progress.row_processed();
     }
     Ok(())
 }
@@ -809,6 +806,7 @@ fn backfill_seed_members(
     seed: &Seed<'_>,
     captures: &CapturePhases,
     counts: &mut Counts,
+    progress: &Progress,
 ) -> Result<()> {
     if captures.is_empty() {
         return Ok(());
@@ -846,6 +844,7 @@ fn backfill_seed_members(
                 ensure!(captures.contains(phase), "missing historical capture phase");
             }
             validate_canonical(tx, scope.agent, family, id, &frozen, None)?;
+            progress.row_validated();
             Ok((family, id, revision, recovered))
         })();
         if let Some((family, id, revision, recovered)) =
@@ -858,6 +857,7 @@ fn backfill_seed_members(
                 counts.fixed += updated;
             }
         }
+        progress.row_processed();
     }
     Ok(())
 }

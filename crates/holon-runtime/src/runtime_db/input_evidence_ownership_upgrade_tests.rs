@@ -706,8 +706,15 @@ fn v130_binds_offline_recovery_outcome_without_legacy_evidence() -> Result<()> {
     )?;
     tx.commit()?;
 
-    upgrade(&mut db)?;
-
+    let phases = progress::capture_phase_finishes(|| upgrade(&mut db))?;
+    assert_eq!(
+        phases,
+        [
+            ("tombstone_backfill".to_owned(), [0, 0, 0]),
+            ("scope_backfill".to_owned(), [1, 1, 1]),
+            ("recovery_outcome_backfill".to_owned(), [0, 1, 0]),
+        ]
+    );
     assert_eq!(
         ownership(&db, Family::Attempt, attempt_id)?,
         (Some(1), Some(1), None)
