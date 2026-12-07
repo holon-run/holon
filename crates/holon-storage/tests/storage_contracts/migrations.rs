@@ -168,10 +168,16 @@ fn runtime_db_schema_version_comes_from_schema_migrations() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn backfill_wait_condition_payload_columns_adds_columns_and_fills_data() -> Result<()> {
-    let conn = Connection::open_in_memory()?;
-    conn.execute_batch(
+fn create_legacy_wait_conditions_table(
+    conn: &Connection,
+    include_payload_columns: bool,
+) -> Result<()> {
+    let extra = if include_payload_columns {
+        ", wake_sources_json TEXT NOT NULL DEFAULT '[]', continuation_json TEXT"
+    } else {
+        ""
+    };
+    conn.execute_batch(&format!(
         "CREATE TABLE wait_conditions (
             wait_condition_id TEXT PRIMARY KEY,
             agent_id TEXT NOT NULL,
@@ -187,12 +193,41 @@ fn backfill_wait_condition_payload_columns_adds_columns_and_fills_data() -> Resu
             resolved_at TEXT,
             cancelled_at TEXT,
             last_turn_id TEXT,
+            payload_json TEXT NOT NULL{extra}
+        );"
+    ))?;
+    Ok(())
+}
+
+fn create_legacy_work_items_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE work_items (
+            work_item_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            objective TEXT NOT NULL,
+            plan_status TEXT,
+            readiness TEXT,
+            revision INTEGER NOT NULL,
+            current_focus INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT,
+            plan_artifact_path TEXT,
+            last_turn_id TEXT,
+            last_message_id TEXT,
+            causation_id TEXT,
+            correlation_id TEXT,
             payload_json TEXT NOT NULL
         );",
     )?;
+    Ok(())
+}
 
-    let now = chrono::Utc::now();
-    let payload = serde_json::json!({
+#[test]
+fn backfill_wait_condition_payload_columns_adds_skips_and_handles_missing_table() -> Result<()> {
+    let now = Utc::now();
+    let rich_payload = serde_json::json!({
         "id": "wc-1",
         "agent_id": "agent-a",
         "status": "active",
@@ -204,212 +239,155 @@ fn backfill_wait_condition_payload_columns_adds_columns_and_fills_data() -> Resu
         "continuation": {"action": "check_pr"},
         "created_at": now.to_rfc3339(),
         "updated_at": now.to_rfc3339()
-    });
-    let payload_json = serde_json::to_string(&payload)?;
+    })
+    .to_string();
 
-    conn.execute(
-        "INSERT INTO wait_conditions (wait_condition_id, agent_id, status, kind, waiting_for, created_at, updated_at, payload_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params!["wc-1", "agent-a", "active", "external", "external", timestamp(now), timestamp(now), payload_json],
-    )?;
+    // Missing table is a clean no-op.
+    backfill_wait_condition_payload_columns(&Connection::open_in_memory()?)?;
 
-    backfill_wait_condition_payload_columns(&conn)?;
+    for (
+        case,
+        has_columns,
+        id,
+        payload_json,
+        existing_wake_sources,
+        expected_wake,
+        expected_cont,
+    ) in [
+        (
+            "adds_columns_and_backfills",
+            false,
+            "wc-1",
+            rich_payload.as_str(),
+            None,
+            "external_ingress",
+            Some("check_pr"),
+        ),
+        (
+            "preserves_existing_values",
+            true,
+            "wc-2",
+            "{}",
+            Some("[\"existing\"]"),
+            "[\"existing\"]",
+            None,
+        ),
+    ] {
+        let conn = Connection::open_in_memory()?;
+        create_legacy_wait_conditions_table(&conn, has_columns)?;
+        if let Some(existing) = existing_wake_sources {
+            conn.execute(
+                "INSERT INTO wait_conditions (wait_condition_id, agent_id, status, kind, waiting_for, created_at, updated_at, payload_json, wake_sources_json)
+                 VALUES (?1, 'agent-a', 'active', 'external', 'external', ?2, ?2, ?3, ?4)",
+                params![id, timestamp(now), payload_json, existing],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO wait_conditions (wait_condition_id, agent_id, status, kind, waiting_for, created_at, updated_at, payload_json)
+                 VALUES (?1, 'agent-a', 'active', 'external', 'external', ?2, ?2, ?3)",
+                params![id, timestamp(now), payload_json],
+            )?;
+        }
 
-    let wake_sources: String = conn.query_row(
-        "SELECT wake_sources_json FROM wait_conditions WHERE wait_condition_id = 'wc-1'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(wake_sources.contains("external_ingress"));
+        backfill_wait_condition_payload_columns(&conn)?;
 
-    let continuation: String = conn.query_row(
-        "SELECT continuation_json FROM wait_conditions WHERE wait_condition_id = 'wc-1'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(continuation.contains("check_pr"));
-
+        let (wake_sources, continuation): (String, Option<String>) = conn.query_row(
+            "SELECT wake_sources_json, continuation_json FROM wait_conditions WHERE wait_condition_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if existing_wake_sources.is_some() {
+            assert_eq!(wake_sources, expected_wake, "case={case}");
+        } else {
+            assert!(
+                wake_sources.contains(expected_wake),
+                "case={case}: expected {expected_wake:?} in {wake_sources:?}"
+            );
+        }
+        if let Some(expected_cont) = expected_cont {
+            assert!(
+                continuation
+                    .as_deref()
+                    .is_some_and(|value| value.contains(expected_cont)),
+                "case={case}: expected {expected_cont:?} in {continuation:?}"
+            );
+        }
+    }
     Ok(())
 }
 
 #[test]
-fn backfill_wait_condition_payload_columns_skips_existing_values() -> Result<()> {
-    let conn = Connection::open_in_memory()?;
-    conn.execute_batch(
-        "CREATE TABLE wait_conditions (
-            wait_condition_id TEXT PRIMARY KEY,
-            agent_id TEXT NOT NULL,
-            work_item_id TEXT,
-            status TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            source TEXT,
-            subject_ref TEXT,
-            waiting_for TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            expires_at TEXT,
-            resolved_at TEXT,
-            cancelled_at TEXT,
-            last_turn_id TEXT,
-            payload_json TEXT NOT NULL,
-            wake_sources_json TEXT NOT NULL DEFAULT '[]',
-            continuation_json TEXT
-        );",
-    )?;
-
-    let now = chrono::Utc::now();
-    conn.execute(
-        "INSERT INTO wait_conditions (wait_condition_id, agent_id, status, kind, waiting_for, created_at, updated_at, payload_json, wake_sources_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params!["wc-2", "agent-a", "active", "external", "external", timestamp(now), timestamp(now), "{}", "[\"existing\"]"],
-    )?;
-
-    backfill_wait_condition_payload_columns(&conn)?;
-
-    let wake_sources: String = conn.query_row(
-        "SELECT wake_sources_json FROM wait_conditions WHERE wait_condition_id = 'wc-2'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(wake_sources, "[\"existing\"]");
-
-    Ok(())
-}
-
-#[test]
-fn backfill_wait_condition_payload_columns_handles_missing_table() -> Result<()> {
-    let conn = Connection::open_in_memory()?;
-    backfill_wait_condition_payload_columns(&conn)?;
-    Ok(())
-}
-
-#[test]
-fn backfill_work_item_recheck_columns_adds_columns_and_fills_data() -> Result<()> {
-    let conn = Connection::open_in_memory()?;
-    conn.execute_batch(
-        "CREATE TABLE work_items (
-            work_item_id TEXT PRIMARY KEY,
-            agent_id TEXT NOT NULL,
-            state TEXT NOT NULL,
-            objective TEXT NOT NULL,
-            plan_status TEXT,
-            readiness TEXT,
-            revision INTEGER NOT NULL,
-            current_focus INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            completed_at TEXT,
-            plan_artifact_path TEXT,
-            last_turn_id TEXT,
-            last_message_id TEXT,
-            causation_id TEXT,
-            correlation_id TEXT,
-            payload_json TEXT NOT NULL
-        );",
-    )?;
-
-    let now = chrono::Utc::now();
+fn backfill_work_item_recheck_columns_adds_skips_and_handles_missing_table() -> Result<()> {
+    let now = Utc::now();
     let recheck_time = now + chrono::Duration::hours(1);
-    let payload = serde_json::json!({
-        "id": "wi-1",
-        "agent_id": "agent-a",
-        "workspace_id": "ws-test",
-        "revision": 1,
-        "objective": "Test work item",
-        "state": "open",
-        "plan_status": "draft",
-        "blocked_by": "external:github:owner/repo#1",
-        "recheck_at": recheck_time.to_rfc3339(),
-        "created_at": now.to_rfc3339(),
-        "updated_at": now.to_rfc3339()
-    });
-    let payload_json = serde_json::to_string(&payload)?;
 
-    conn.execute(
-        "INSERT INTO work_items (work_item_id, agent_id, state, objective, revision, current_focus, created_at, updated_at, payload_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params!["wi-1", "agent-a", "open", "Test work item", 1, 0, timestamp(now), timestamp(now), payload_json],
-    )?;
+    // Missing table is a clean no-op.
+    backfill_work_item_recheck_columns(&Connection::open_in_memory()?)?;
 
-    backfill_work_item_recheck_columns(&conn)?;
+    let cases = [
+        (
+            "fills_blocked_by_and_recheck_at",
+            "wi-1",
+            serde_json::json!({
+                "id": "wi-1",
+                "agent_id": "agent-a",
+                "workspace_id": "ws-test",
+                "revision": 1,
+                "objective": "Test work item",
+                "state": "open",
+                "plan_status": "draft",
+                "blocked_by": "external:github:owner/repo#1",
+                "recheck_at": recheck_time.to_rfc3339(),
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339()
+            }),
+            Some("external:github:owner/repo#1"),
+            true,
+        ),
+        (
+            "skips_when_absent",
+            "wi-2",
+            serde_json::json!({
+                "id": "wi-2",
+                "agent_id": "agent-a",
+                "workspace_id": "ws-test",
+                "revision": 1,
+                "objective": "Test work item",
+                "state": "open",
+                "plan_status": "draft",
+                "created_at": now.to_rfc3339(),
+                "updated_at": now.to_rfc3339()
+            }),
+            None,
+            false,
+        ),
+    ];
 
-    let blocked_by: String = conn.query_row(
-        "SELECT blocked_by FROM work_items WHERE work_item_id = 'wi-1'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(blocked_by, "external:github:owner/repo#1");
+    for (case, id, payload, expected_blocked_by, expect_recheck_at) in cases {
+        let conn = Connection::open_in_memory()?;
+        create_legacy_work_items_table(&conn)?;
+        conn.execute(
+            "INSERT INTO work_items (work_item_id, agent_id, state, objective, revision, current_focus, created_at, updated_at, payload_json)
+             VALUES (?1, 'agent-a', 'open', 'Test work item', 1, 0, ?2, ?2, ?3)",
+            params![id, timestamp(now), payload.to_string()],
+        )?;
 
-    let recheck_at: String = conn.query_row(
-        "SELECT recheck_at FROM work_items WHERE work_item_id = 'wi-1'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(!recheck_at.is_empty());
+        backfill_work_item_recheck_columns(&conn)?;
 
-    Ok(())
-}
-
-#[test]
-fn backfill_work_item_recheck_columns_skips_when_no_values() -> Result<()> {
-    let conn = Connection::open_in_memory()?;
-    conn.execute_batch(
-        "CREATE TABLE work_items (
-            work_item_id TEXT PRIMARY KEY,
-            agent_id TEXT NOT NULL,
-            state TEXT NOT NULL,
-            objective TEXT NOT NULL,
-            plan_status TEXT,
-            readiness TEXT,
-            revision INTEGER NOT NULL,
-            current_focus INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            completed_at TEXT,
-            plan_artifact_path TEXT,
-            last_turn_id TEXT,
-            last_message_id TEXT,
-            causation_id TEXT,
-            correlation_id TEXT,
-            payload_json TEXT NOT NULL
-        );",
-    )?;
-
-    let now = chrono::Utc::now();
-    let payload = serde_json::json!({
-        "id": "wi-2",
-        "agent_id": "agent-a",
-        "workspace_id": "ws-test",
-        "revision": 1,
-        "objective": "Test work item",
-        "state": "open",
-        "plan_status": "draft",
-        "created_at": now.to_rfc3339(),
-        "updated_at": now.to_rfc3339()
-    });
-    let payload_json = serde_json::to_string(&payload)?;
-
-    conn.execute(
-        "INSERT INTO work_items (work_item_id, agent_id, state, objective, revision, current_focus, created_at, updated_at, payload_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params!["wi-2", "agent-a", "open", "Test work item", 1, 0, timestamp(now), timestamp(now), payload_json],
-    )?;
-
-    backfill_work_item_recheck_columns(&conn)?;
-
-    let blocked_by: Option<String> = conn.query_row(
-        "SELECT blocked_by FROM work_items WHERE work_item_id = 'wi-2'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(blocked_by.is_none());
-
-    Ok(())
-}
-
-#[test]
-fn backfill_work_item_recheck_columns_handles_missing_table() -> Result<()> {
-    let conn = Connection::open_in_memory()?;
-    backfill_work_item_recheck_columns(&conn)?;
+        let (blocked_by, recheck_at): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT blocked_by, recheck_at FROM work_items WHERE work_item_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(blocked_by.as_deref(), expected_blocked_by, "case={case}");
+        if expect_recheck_at {
+            assert!(
+                recheck_at.as_deref().is_some_and(|value| !value.is_empty()),
+                "case={case}: expected non-empty recheck_at, got {recheck_at:?}"
+            );
+        } else {
+            assert!(recheck_at.is_none(), "case={case}");
+        }
+    }
     Ok(())
 }

@@ -830,52 +830,54 @@ fn reader_pool_diagnostics_classify_scoped_blocking_queue_exit() -> Result<()> {
 }
 
 #[test]
-fn reader_pool_diagnostics_report_scope_cancellation_as_cancelled() -> Result<()> {
+fn reader_pool_diagnostics_classify_scope_cancellation_and_expiry() -> Result<()> {
     let _guard = diagnostics_guard();
-    clear_recorded();
-    let (_directory, db) = recording_fixture(1, Duration::from_secs(2))?;
-    let scope = RuntimeDbReadScope::new(Instant::now() + Duration::from_secs(30));
-    scope.cancel();
-    let pool = db.readers.with_scope(scope);
-    let error = pool.with_read(|_| Ok(())).unwrap_err();
-    assert!(error.downcast_ref::<RuntimeDbRetryableError>().is_some());
-    let events = recorded_events();
-    assert!(events
-        .iter()
-        .any(|(role, event)| *role == ReaderPoolRole::Ordinary
-            && matches!(
-                event,
-                ReaderPoolEvent::CheckoutFinished {
-                    outcome: ReaderPoolOutcome::Cancelled,
-                    ..
-                }
-            )));
-    assert!(!events.contains(&(ReaderPoolRole::Ordinary, ReaderPoolEvent::ConnectionOpened)));
-    Ok(())
-}
-
-#[test]
-fn reader_pool_diagnostics_report_expired_scope_as_timeout() -> Result<()> {
-    let _guard = diagnostics_guard();
-    clear_recorded();
-    let (_directory, db) = recording_fixture(1, Duration::from_secs(2))?;
-    let scope = RuntimeDbReadScope::new(Instant::now());
     // An exhausted deadline takes precedence when both causes are present.
-    scope.cancel();
-    let pool = db.readers.with_scope(scope);
-    let error = pool.with_read(|_| Ok(())).unwrap_err();
-    assert!(error.downcast_ref::<RuntimeDbRetryableError>().is_some());
-    let outcomes: Vec<_> = recorded_events()
-        .iter()
-        .filter_map(|(_, event)| match event {
-            ReaderPoolEvent::CheckoutFinished { outcome, .. } => Some(*outcome),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(outcomes, vec![ReaderPoolOutcome::Timeout]);
-    assert!(!recorded_events()
-        .iter()
-        .any(|(_, event)| matches!(event, ReaderPoolEvent::ConnectStarted)));
+    let cases = [
+        (
+            "cancelled_before_deadline",
+            Duration::from_secs(30),
+            ReaderPoolOutcome::Cancelled,
+        ),
+        (
+            "expired_overrides_cancelled",
+            Duration::ZERO,
+            ReaderPoolOutcome::Timeout,
+        ),
+    ];
+
+    for (case, remaining, expected_outcome) in cases {
+        clear_recorded();
+        let (_directory, db) = recording_fixture(1, Duration::from_secs(2))?;
+        let scope = RuntimeDbReadScope::new(Instant::now() + remaining);
+        scope.cancel();
+        let pool = db.readers.with_scope(scope);
+        let error = pool
+            .with_read(|_| Ok(()))
+            .expect_err(&format!("case={case}: expected aborted read error"));
+        assert!(
+            error.downcast_ref::<RuntimeDbRetryableError>().is_some(),
+            "case={case}"
+        );
+        let events = recorded_events();
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter_map(|(role, event)| match (*role, event) {
+                (ReaderPoolRole::Ordinary, ReaderPoolEvent::CheckoutFinished { outcome, .. }) => {
+                    Some(*outcome)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes, vec![expected_outcome], "case={case}");
+        assert!(
+            !events.iter().any(|(_, event)| matches!(
+                event,
+                ReaderPoolEvent::ConnectionOpened | ReaderPoolEvent::ConnectStarted
+            )),
+            "case={case}: pre-aborted scope must not open or connect"
+        );
+    }
     Ok(())
 }
 

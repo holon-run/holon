@@ -7,54 +7,67 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use crate::migrations::MIGRATIONS;
 
 #[test]
-fn result_source_column_probe_preserves_legacy_without_reading_bodies() -> Result<()> {
-    for (columns, expected) in [
-        ("payload_json TEXT", false),
-        ("payload_json TEXT, command_creation_id TEXT", true),
-    ] {
+fn result_source_column_probe_detects_schema_and_propagates_errors() -> Result<()> {
+    let cases = [
+        (
+            "legacy_without_source_column",
+            Some("payload_json TEXT"),
+            Some("payload_json"),
+            Ok(false),
+        ),
+        (
+            "current_with_source_column",
+            Some("payload_json TEXT, command_creation_id TEXT"),
+            Some("payload_json"),
+            Ok(true),
+        ),
+        (
+            "authorizer_denies_source_column",
+            Some("command_creation_id TEXT"),
+            Some("command_creation_id"),
+            Err("prohibited"),
+        ),
+        (
+            "missing_table",
+            None,
+            None,
+            Err("no such table: main.task_result_settlements"),
+        ),
+    ];
+
+    for (case, columns, denied_column, expected) in cases {
         let connection = rusqlite::Connection::open_in_memory()?;
-        connection.execute_batch(&format!("CREATE TABLE task_result_settlements ({columns})"))?;
-        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read {
-                table_name: "task_result_settlements",
-                column_name: "payload_json",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }));
-        assert_eq!(has_result_source_column(&connection)?, expected);
+        if let Some(columns) = columns {
+            connection
+                .execute_batch(&format!("CREATE TABLE task_result_settlements ({columns})"))?;
+        }
+        if let Some(denied_column) = denied_column {
+            connection.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "task_result_settlements",
+                    column_name,
+                } if column_name == denied_column => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        }
+        match expected {
+            Ok(expected_present) => {
+                assert_eq!(
+                    has_result_source_column(&connection)?,
+                    expected_present,
+                    "case={case}"
+                );
+            }
+            Err(expected_error) => {
+                let error = has_result_source_column(&connection)
+                    .expect_err(&format!("case={case}: expected probe error"));
+                assert!(
+                    error.to_string().contains(expected_error),
+                    "case={case}: expected {expected_error:?} in {error:#}"
+                );
+            }
+        }
     }
-    Ok(())
-}
-
-#[test]
-fn result_source_column_probe_propagates_authorizer_errors() -> Result<()> {
-    let connection = rusqlite::Connection::open_in_memory()?;
-    connection.execute_batch("CREATE TABLE task_result_settlements (command_creation_id TEXT)")?;
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "task_result_settlements",
-            column_name: "command_creation_id",
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }));
-    let error = has_result_source_column(&connection).unwrap_err();
-    assert!(
-        error.to_string().contains("prohibited"),
-        "unexpected probe error: {error:#}"
-    );
-    Ok(())
-}
-
-#[test]
-fn result_source_column_probe_propagates_missing_table_errors() -> Result<()> {
-    let connection = rusqlite::Connection::open_in_memory()?;
-    let error = has_result_source_column(&connection).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("no such table: main.task_result_settlements"),
-        "unexpected probe error: {error:#}"
-    );
     Ok(())
 }
 

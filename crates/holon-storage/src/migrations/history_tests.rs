@@ -67,7 +67,7 @@ fn feature_history_every_prefix_preserves_names_timestamps_and_is_idempotent() -
 }
 
 #[test]
-fn feature_history_refuses_mixed_gapped_and_unknown_versions_without_changes() -> Result<()> {
+fn feature_history_refuses_damaged_legacy_and_current_histories_without_changes() -> Result<()> {
     for start in [81, 83, 89, 91] {
         for damage in [
             format!("UPDATE schema_migrations SET name='agent_template_remote_source_retry_deadline' WHERE version={}", start + 1),
@@ -82,9 +82,33 @@ fn feature_history_refuses_mixed_gapped_and_unknown_versions_without_changes() -
             let mut connection = legacy_prefix(start, 12)?;
             connection.execute_batch(&damage)?;
             let before = history(&connection)?;
-            assert!(reconcile_feature_history(&mut connection).is_err());
-            assert_eq!(history(&connection)?, before);
+            assert!(
+                reconcile_feature_history(&mut connection).is_err(),
+                "case=legacy start={start} damage={damage}"
+            );
+            assert_eq!(
+                history(&connection)?,
+                before,
+                "case=legacy start={start} damage={damage}"
+            );
         }
+    }
+    for damage in [
+        "DELETE FROM schema_migrations WHERE version=85",
+        "DELETE FROM schema_migrations WHERE version=91",
+        "DELETE FROM schema_migrations WHERE version=96",
+        "UPDATE schema_migrations SET name='episode_memory_results' WHERE version=90",
+        "UPDATE schema_migrations SET name='unknown' WHERE version=98",
+        "INSERT INTO schema_migrations VALUES (105,'original_current_read_qualification','unknown')",
+    ] {
+        let mut connection = legacy_prefix(FIRST_FEATURE_VERSION, 12)?;
+        connection.execute_batch(damage)?;
+        let before = history(&connection)?;
+        assert!(
+            reconcile_feature_history(&mut connection).is_err(),
+            "case=current damage={damage}"
+        );
+        assert_eq!(history(&connection)?, before, "case=current damage={damage}");
     }
     Ok(())
 }
@@ -105,7 +129,7 @@ fn feature_history_sql_failure_rolls_back_the_whole_mapping() -> Result<()> {
 }
 
 #[test]
-fn feature_history_leaves_fresh_and_published_upstream_history_unchanged() -> Result<()> {
+fn feature_history_leaves_fresh_published_and_current_prefixes_unchanged() -> Result<()> {
     let mut connection = legacy_prefix(81, 0)?;
     reconcile_feature_history(&mut connection)?;
     assert!(history(&connection)?.is_empty());
@@ -119,39 +143,18 @@ fn feature_history_leaves_fresh_and_published_upstream_history_unchanged() -> Re
         )?;
         let before = history(&connection)?;
         reconcile_feature_history(&mut connection)?;
-        assert_eq!(history(&connection)?, before);
+        assert_eq!(
+            history(&connection)?,
+            before,
+            "case=published version={}",
+            migration.version
+        );
     }
-    Ok(())
-}
-
-#[test]
-fn feature_history_leaves_current_prefixes_and_published_provider_migrations_unchanged(
-) -> Result<()> {
     for count in 0..=12 {
         let mut connection = legacy_prefix(FIRST_FEATURE_VERSION, count)?;
         let before = history(&connection)?;
         reconcile_feature_history(&mut connection)?;
-        assert_eq!(history(&connection)?, before);
-    }
-    Ok(())
-}
-
-#[test]
-fn feature_history_refuses_gapped_mixed_and_unknown_current_history_without_changes() -> Result<()>
-{
-    for damage in [
-        "DELETE FROM schema_migrations WHERE version=85",
-        "DELETE FROM schema_migrations WHERE version=91",
-        "DELETE FROM schema_migrations WHERE version=96",
-        "UPDATE schema_migrations SET name='episode_memory_results' WHERE version=90",
-        "UPDATE schema_migrations SET name='unknown' WHERE version=98",
-        "INSERT INTO schema_migrations VALUES (105,'original_current_read_qualification','unknown')",
-    ] {
-        let mut connection = legacy_prefix(FIRST_FEATURE_VERSION, 12)?;
-        connection.execute_batch(damage)?;
-        let before = history(&connection)?;
-        assert!(reconcile_feature_history(&mut connection).is_err());
-        assert_eq!(history(&connection)?, before);
+        assert_eq!(history(&connection)?, before, "case=current count={count}");
     }
     Ok(())
 }

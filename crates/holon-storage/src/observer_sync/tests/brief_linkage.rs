@@ -27,27 +27,17 @@ fn insert_linked_brief(
 }
 
 #[test]
-fn brief_atomic_linkage_scopes_shared_sequences_by_agent() -> Result<()> {
+fn brief_atomic_linkage_scopes_sequences_per_agent() -> Result<()> {
     let connection = super::migrated_connection()?;
-
     insert_linked_brief(&connection, "alpha", "brief_alpha", "event_alpha", 1)?;
     insert_linked_brief(&connection, "beta", "brief_beta", "event_beta", 1)?;
-
     assert!(verify_brief_atomic_linkage(&connection)?);
-    Ok(())
-}
 
-#[test]
-fn brief_atomic_linkage_rejects_same_agent_shared_sequence() -> Result<()> {
-    let connection = super::migrated_connection()?;
     connection.execute_batch(
         "DROP INDEX briefs_agent_created_event_seq;
          DROP INDEX idx_audit_events_agent_event_seq_unique;",
     )?;
-
-    insert_linked_brief(&connection, "alpha", "brief_one", "event_one", 1)?;
     insert_linked_brief(&connection, "alpha", "brief_two", "event_two", 1)?;
-
     assert!(!verify_brief_atomic_linkage(&connection)?);
     Ok(())
 }

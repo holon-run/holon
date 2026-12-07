@@ -206,7 +206,7 @@ fn runtime_db_posix_lock_probe_child() -> Result<()> {
 }
 
 #[test]
-fn every_runtime_db_connection_enables_persistent_wal() -> Result<()> {
+fn runtime_db_connections_enable_persistent_wal_and_preserve_sidecars() -> Result<()> {
     let directory = tempdir()?;
     let db_path = directory.path().join("runtime.sqlite");
     let first = open_connection(&db_path)?;
@@ -214,26 +214,20 @@ fn every_runtime_db_connection_enables_persistent_wal() -> Result<()> {
 
     assert_eq!(persistent_wal_setting(&first)?, 1);
     assert_eq!(persistent_wal_setting(&second)?, 1);
-    Ok(())
-}
 
-#[test]
-fn closing_last_runtime_db_connection_preserves_wal_sidecars() -> Result<()> {
-    let directory = tempdir()?;
-    let db_path = directory.path().join("runtime.sqlite");
-    let connection = open_connection(&db_path)?;
-    configure_persistent_database(&connection)?;
-    connection.execute_batch(
+    configure_persistent_database(&first)?;
+    first.execute_batch(
         "CREATE TABLE values_seen(value INTEGER NOT NULL);
              INSERT INTO values_seen(value) VALUES (1);",
     )?;
+    drop(second);
 
     let wal_path = sidecar_path(&db_path, "-wal");
     let shm_path = sidecar_path(&db_path, "-shm");
     assert!(wal_path.is_file());
     assert!(shm_path.is_file());
 
-    drop(connection);
+    drop(first);
 
     assert!(wal_path.is_file());
     assert!(shm_path.is_file());
@@ -751,34 +745,54 @@ fn warn_failures(events: &[RecordedOutcome]) -> usize {
 }
 
 #[test]
-fn reader_reprepare_marker_is_quiet_not_a_write_failure() {
-    let events = captured_write_outcomes(anyhow::Error::new(ReaderReprepareRequested::new("task")));
-    assert!(events.iter().any(|(level, fields)| {
-        matches!(*level, tracing::Level::DEBUG)
-            && fields.reader_reprepare
-            && fields.message.contains("deferred to reader reprepare")
-    }));
-    assert_eq!(warn_failures(&events), 0);
-}
-
-#[test]
-fn retryable_conflict_rollback_keeps_rolled_back_debug() {
-    let events = captured_write_outcomes(anyhow::Error::new(
-        RuntimeStateTransitionConflict::concurrent_mutation("task", "task:probe"),
-    ));
-    assert!(events.iter().any(|(level, fields)| {
-        matches!(*level, tracing::Level::DEBUG) && fields.message.contains("write rolled back")
-    }));
-    assert_eq!(warn_failures(&events), 0);
-}
-
-#[test]
-fn unmarked_rolled_back_error_keeps_failure_warn() {
-    let events = captured_write_outcomes(anyhow!("probe business failure"));
-    assert_eq!(warn_failures(&events), 1);
-    assert!(!events.iter().any(|(_, fields)| {
-        fields.reader_reprepare && fields.message.contains("deferred to reader reprepare")
-    }));
+fn write_outcome_logging_classifies_reprepare_conflict_and_unmarked_errors() {
+    for (case, failure, expected_debug, require_reprepare, expected_warns) in [
+        (
+            "reader_reprepare",
+            anyhow::Error::new(ReaderReprepareRequested::new("task")),
+            Some("deferred to reader reprepare"),
+            true,
+            0,
+        ),
+        (
+            "retryable_conflict",
+            anyhow::Error::new(RuntimeStateTransitionConflict::concurrent_mutation(
+                "task",
+                "task:probe",
+            )),
+            Some("write rolled back"),
+            false,
+            0,
+        ),
+        (
+            "unmarked_failure",
+            anyhow!("probe business failure"),
+            None,
+            false,
+            1,
+        ),
+    ] {
+        let events = captured_write_outcomes(failure);
+        if let Some(expected_message) = expected_debug {
+            assert!(
+                events.iter().any(|(level, fields)| {
+                    *level == tracing::Level::DEBUG
+                        && (!require_reprepare || fields.reader_reprepare)
+                        && fields.message.contains(expected_message)
+                }),
+                "case={case}: missing expected DEBUG log {expected_message:?}"
+            );
+        } else {
+            assert!(
+                !events.iter().any(|(_, fields)| {
+                    fields.reader_reprepare
+                        && fields.message.contains("deferred to reader reprepare")
+                }),
+                "case={case}: unmarked error must not log reader reprepare"
+            );
+        }
+        assert_eq!(warn_failures(&events), expected_warns, "case={case}");
+    }
 }
 
 #[test]
@@ -874,7 +888,7 @@ fn write_callback_phases_follow_transaction_outcomes() -> Result<()> {
 }
 
 #[test]
-fn sqlite_busy_classification_is_unchanged() {
+fn retryable_db_error_classification_respects_busy_and_non_retryable_markers() {
     let busy = anyhow::Error::new(rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error {
             code: ErrorCode::DatabaseBusy,
@@ -882,19 +896,27 @@ fn sqlite_busy_classification_is_unchanged() {
         },
         None,
     ));
-    assert!(is_retryable_db_error(&busy));
-    assert!(!is_reader_reprepare_requested(&busy));
-    assert!(!is_retryable_db_error(&anyhow!("probe business failure")));
-}
-
-#[test]
-fn ownership_unresolved_marker_overrides_retryable_classification() {
     // The write callback reads the same typed marker as the deletion job state
     // machine, so a failed ownership invariant is never reported as retryable.
     let unresolved = holon_domain::deletion_failure::mark_ownership_unresolved(anyhow::anyhow!(
         "shared history requires explicit ownership resolution"
     ));
-    assert!(!is_retryable_db_error(&unresolved));
+    for (case, error, expected_retryable) in [
+        ("sqlite_busy", &busy, true),
+        (
+            "plain_business_failure",
+            &anyhow!("probe business failure"),
+            false,
+        ),
+        ("ownership_unresolved", &unresolved, false),
+    ] {
+        assert_eq!(
+            is_retryable_db_error(error),
+            expected_retryable,
+            "case={case}"
+        );
+        assert!(!is_reader_reprepare_requested(error), "case={case}");
+    }
 }
 
 fn slow_write_outcomes(
@@ -936,45 +958,39 @@ fn slow_write_outcomes(
 }
 
 #[test]
-fn slow_write_warn_carries_explicit_agent_scope() {
-    let events = slow_write_outcomes(
-        RuntimeDbWriteContext::sync("runtime_db.bootstrap_derived", "unknown")
-            .with_agent_id("holon-probe-agent"),
-        crate::write_queue::RuntimeDbTransactionBegin::Immediate,
-    );
-    let slow = events
-        .iter()
-        .find(|(level, fields)| {
-            matches!(*level, tracing::Level::WARN)
-                && fields.message.contains("slow runtime db write")
-        })
-        .expect("slow write warn captured");
-    assert!(
-        slow.1
-            .agent_id
-            .as_deref()
-            .is_some_and(|agent_id| agent_id.contains("holon-probe-agent")),
-        "the bootstrap write scope must attribute the slow write to its agent"
-    );
-    assert_eq!(slow.1.begin_mode.as_deref(), Some("\"immediate\""));
-}
+fn slow_write_warn_records_agent_scope_and_begin_mode() {
+    use crate::write_queue::RuntimeDbTransactionBegin::{Deferred, Immediate};
 
-#[test]
-fn non_agent_slow_write_warn_adds_no_agent_field() {
-    let events = slow_write_outcomes(
-        RuntimeDbWriteContext::sync("runtime_db.bootstrap_derived", "unknown"),
-        crate::write_queue::RuntimeDbTransactionBegin::Deferred,
-    );
-    let slow = events
-        .iter()
-        .find(|(level, fields)| {
-            matches!(*level, tracing::Level::WARN)
-                && fields.message.contains("slow runtime db write")
-        })
-        .expect("slow write warn captured");
-    assert!(
-        slow.1.agent_id.is_none(),
-        "a non-agent scope must not fabricate a default agent_id field"
-    );
-    assert_eq!(slow.1.begin_mode.as_deref(), Some("\"deferred\""));
+    for (case, agent_id, begin, expected_begin_mode) in [
+        (
+            "explicit_agent",
+            Some("holon-probe-agent"),
+            Immediate,
+            Some("\"immediate\""),
+        ),
+        ("non_agent", None, Deferred, Some("\"deferred\"")),
+    ] {
+        let mut context = RuntimeDbWriteContext::sync("runtime_db.bootstrap_derived", "unknown");
+        if let Some(id) = agent_id {
+            context = context.with_agent_id(id);
+        }
+        let events = slow_write_outcomes(context, begin);
+        let slow = events
+            .iter()
+            .find(|(level, fields)| {
+                matches!(*level, tracing::Level::WARN)
+                    && fields.message.contains("slow runtime db write")
+            })
+            .expect("slow write warn captured");
+        assert_eq!(
+            slow.1.agent_id.as_deref().map(|s| s.trim_matches('"')),
+            agent_id,
+            "case={case}"
+        );
+        assert_eq!(
+            slow.1.begin_mode.as_deref(),
+            expected_begin_mode,
+            "case={case}"
+        );
+    }
 }
