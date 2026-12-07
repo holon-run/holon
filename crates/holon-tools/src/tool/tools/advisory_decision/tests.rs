@@ -5,23 +5,24 @@ use super::{
 use crate::types::AuthorityClass;
 
 #[test]
-fn external_evidence_cannot_invoke_advisory_decision() {
+fn authority_allows_trusted_classes_and_denies_external_evidence() {
     let error = ensure_authority(&AuthorityClass::ExternalEvidence).unwrap_err();
     let tool_error = error.downcast_ref::<crate::tool::ToolError>().unwrap();
 
     assert_eq!(tool_error.kind, "authority_denied");
     assert!(!tool_error.retryable);
+
+    for trusted in [
+        AuthorityClass::OperatorInstruction,
+        AuthorityClass::RuntimeInstruction,
+        AuthorityClass::IntegrationSignal,
+    ] {
+        ensure_authority(&trusted).unwrap_or_else(|err| panic!("case={trusted:?}: {err}"));
+    }
 }
 
 #[test]
-fn trusted_authority_can_invoke_advisory_decision() {
-    ensure_authority(&AuthorityClass::OperatorInstruction).unwrap();
-    ensure_authority(&AuthorityClass::RuntimeInstruction).unwrap();
-    ensure_authority(&AuthorityClass::IntegrationSignal).unwrap();
-}
-
-#[test]
-fn state_redaction_removes_structured_credentials_and_capability_urls() {
+fn state_redaction_strips_structured_and_inline_secrets() {
     let state = r#"{"safe":"keep","token":"real-token","nested":{"url":"/api/callbacks/wake/capability-secret"}}"#;
     let sanitized = sanitize_state(state);
 
@@ -29,15 +30,11 @@ fn state_redaction_removes_structured_credentials_and_capability_urls() {
     assert!(!sanitized.contains("real-token"));
     assert!(!sanitized.contains("capability-secret"));
     assert!(sanitized.contains("[REDACTED]"));
-}
 
-#[test]
-fn state_redaction_drops_inline_sensitive_values_instead_of_preserving_them() {
-    let sanitized = sanitize_state("authorization: Bearer real-token token=another-secret");
-
-    assert_eq!(sanitized, "[REDACTED-SENSITIVE-STATE]");
-    assert!(!sanitized.contains("real-token"));
-    assert!(!sanitized.contains("another-secret"));
+    let inline = sanitize_state("authorization: Bearer real-token token=another-secret");
+    assert_eq!(inline, "[REDACTED-SENSITIVE-STATE]");
+    assert!(!inline.contains("real-token"));
+    assert!(!inline.contains("another-secret"));
     assert!(contains_sensitive_state_marker("token=another-secret"));
 }
 

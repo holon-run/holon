@@ -109,8 +109,15 @@ fn stable_tool_specs_expose_canonical_coding_tools() {
         "EditFile",
         "KillCommand",
         "NotifyOperator",
+        "TaskOutput",
+        "CreateExternalTrigger",
+        "CancelExternalTrigger",
+        "CreateTask",
     ] {
-        assert!(!names.iter().any(|name| name == removed));
+        assert!(
+            !names.iter().any(|name| name == removed),
+            "{removed} should not be exposed in default tool_specs()"
+        );
     }
 
     let exec_command = specs
@@ -228,45 +235,6 @@ fn stable_tool_specs_expose_canonical_coding_tools() {
             .get(forbidden)
             .is_none());
     }
-}
-
-#[test]
-fn stable_tool_specs_include_task_control_and_mutating_tools() {
-    let registry = ToolRegistry::new(PathBuf::from("."));
-    let names = registry
-        .tool_specs()
-        .unwrap()
-        .into_iter()
-        .map(|spec| spec.name)
-        .collect::<Vec<_>>();
-
-    assert!(!names.iter().any(|name| name == "TaskOutput"));
-    assert!(names.iter().any(|name| name == "TaskStatus"));
-    assert!(names.iter().any(|name| name == "ListTasks"));
-    assert!(names.iter().any(|name| name == "TaskInput"));
-    assert!(names.iter().any(|name| name == "CreateWorkItem"));
-    assert!(names.iter().any(|name| name == "PickWorkItem"));
-    assert!(names.iter().any(|name| name == "GetWorkItem"));
-    assert!(names.iter().any(|name| name == "ListWorkItems"));
-    assert!(names.iter().any(|name| name == "UpdateWorkItem"));
-    assert!(names.iter().any(|name| name == "CompleteWorkItem"));
-    assert!(names.iter().any(|name| name == "MemorySearch"));
-    assert!(names.iter().any(|name| name == "MemoryGet"));
-    assert!(names.iter().all(|name| name != "CreateExternalTrigger"));
-    assert!(names.iter().all(|name| name != "CancelExternalTrigger"));
-    assert!(names.iter().all(|name| name != "TaskList"));
-    assert!(names.iter().all(|name| name != "UseWorkspace"));
-    assert!(names.iter().any(|name| name == "GetWorkspaceState"));
-    assert!(names.iter().any(|name| name == "AttachWorkspace"));
-    assert!(names.iter().any(|name| name == "DetachWorkspace"));
-    assert!(names.iter().any(|name| name == "SwitchWorkspace"));
-    assert!(names.iter().any(|name| name == "CreateWorktree"));
-    assert!(names.iter().any(|name| name == "RemoveWorktree"));
-    assert!(names.iter().any(|name| name == "ApplyPatch"));
-    assert!(names.iter().any(|name| name == "ViewImage"));
-    assert!(names.iter().any(|name| name == "WebFetch"));
-    assert!(names.iter().any(|name| name == "WebSearch"));
-    assert!(names.iter().all(|name| name != "CreateTask"));
 }
 
 #[test]
@@ -390,23 +358,6 @@ fn hidden_sleep_stays_dispatchable_but_not_model_facing() {
 }
 
 #[test]
-fn stable_tool_specs_do_not_drift_by_trust() {
-    let registry = ToolRegistry::new(PathBuf::from("."));
-    let first = registry.tool_specs().unwrap();
-    let second = registry.tool_specs().unwrap();
-    assert_eq!(
-        first
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .collect::<Vec<_>>(),
-        second
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .collect::<Vec<_>>()
-    );
-}
-
-#[test]
 fn complete_work_item_schema_keeps_completion_report_out_of_tool_input() {
     let registry = ToolRegistry::new(PathBuf::from("."));
     let complete_work_item = registry
@@ -429,11 +380,11 @@ fn emitted_tool_schemas_remain_strict_for_all_exposed_tools() {
 
     for spec in registry.tool_specs().unwrap() {
         validate_source_tool_schema(&spec.input_schema)
-            .expect("source tool schema should stay valid");
+            .unwrap_or_else(|error| panic!("{} source schema invalid: {error}", spec.name));
         let final_schema = emitted_tool_json_schema(&spec.input_schema, ToolSchemaContract::Strict)
-            .expect("tool schema should normalize");
+            .unwrap_or_else(|error| panic!("{} schema should normalize: {error}", spec.name));
         validate_emitted_tool_schema(&final_schema, ToolSchemaContract::Strict)
-            .expect("strict emitted schema should stay valid");
+            .unwrap_or_else(|error| panic!("{} strict emitted schema invalid: {error}", spec.name));
         assert_final_schema_shape(&final_schema);
     }
 }

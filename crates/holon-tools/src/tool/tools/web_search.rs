@@ -37,11 +37,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn web_search_uses_provider_not_a_separate_mode_argument() {
-        let args: WebSearchArgs =
-            parse_tool_args(NAME, &json!({"query": "fixture", "provider": "aggregate"}))
-                .expect("aggregate is an accepted provider selector");
+    fn web_search_parses_optional_hints_and_rejects_unknown_fields() {
+        let args: WebSearchArgs = parse_tool_args(
+            NAME,
+            &json!({
+                "query": "fixture",
+                "provider": "aggregate",
+                "language": "zh",
+                "region": "cn"
+            }),
+        )
+        .expect("provider, language, and region are accepted search arguments");
         assert_eq!(args.provider.as_deref(), Some("aggregate"));
+        assert_eq!(args.language.as_deref(), Some("zh"));
+        assert_eq!(args.region.as_deref(), Some("cn"));
 
         let error = parse_tool_args::<WebSearchArgs>(
             NAME,
@@ -53,21 +62,5 @@ mod tests {
             error.downcast_ref::<ToolError>().unwrap().kind,
             "invalid_tool_input"
         );
-    }
-
-    #[test]
-    fn web_search_accepts_optional_language_and_region_hints() {
-        let args: WebSearchArgs = parse_tool_args(
-            NAME,
-            &json!({
-                "query": "fixture",
-                "provider": "google",
-                "language": "zh",
-                "region": "cn"
-            }),
-        )
-        .expect("language and region are optional search hints");
-        assert_eq!(args.language.as_deref(), Some("zh"));
-        assert_eq!(args.region.as_deref(), Some("cn"));
     }
 }

@@ -6,75 +6,97 @@ use holon_tools::builtins::exec_command_batch::*;
 use holon_tools::ToolError;
 
 #[test]
-fn rejects_top_level_cmd_with_exec_command_hint() {
-    let input = serde_json::json!({
-        "cmd": "git status",
-        "max_output_tokens": 1000
-    });
-    let error = parse_batch_args(&input).unwrap_err();
-    let tool_error = error.downcast_ref::<ToolError>().unwrap();
+fn rejects_misused_exec_command_fields_with_recovery_hint() {
+    for (case, input, parse_error_needle, hint_needles) in [
+        (
+            "top_level_cmd",
+            serde_json::json!({
+                "cmd": "git status",
+                "max_output_tokens": 1000
+            }),
+            "cmd",
+            &["ExecCommand", "one command"][..],
+        ),
+        (
+            "interactive_item_tty",
+            serde_json::json!({
+                "items": [{
+                    "cmd": "python -i",
+                    "tty": true
+                }]
+            }),
+            "tty",
+            &["tty", "accepts_input", "ExecCommand", "interactive"][..],
+        ),
+    ] {
+        let error = parse_batch_args(&input).unwrap_err();
+        let tool_error = error.downcast_ref::<ToolError>().unwrap();
 
-    assert_eq!(tool_error.kind, "invalid_tool_input");
-    assert!(tool_error
-        .details
-        .as_ref()
-        .and_then(|value| value.get("parse_error"))
-        .and_then(|value| value.as_str())
-        .is_some_and(|message| message.contains("cmd")));
-    assert!(tool_error
-        .recovery_hint
-        .as_deref()
-        .is_some_and(|hint| { hint.contains("ExecCommand") && hint.contains("one command") }));
+        assert_eq!(tool_error.kind, "invalid_tool_input", "case={case}");
+        assert!(
+            tool_error
+                .details
+                .as_ref()
+                .and_then(|value| value.get("parse_error"))
+                .and_then(|value| value.as_str())
+                .is_some_and(|message| message.contains(parse_error_needle)),
+            "case={case}"
+        );
+        assert!(
+            tool_error
+                .recovery_hint
+                .as_deref()
+                .is_some_and(|hint| hint_needles.iter().all(|needle| hint.contains(needle))),
+            "case={case}"
+        );
+    }
 }
 
 #[test]
 fn oversized_items_array_is_rejected_before_per_item_parsing() {
-    // Thirteen items whose per-item payloads would fail typed parsing:
-    // the raw array length check must reject first, without scanning
-    // any item.
-    let input = serde_json::json!({
-        "items": (0..13).map(|_| serde_json::json!({"cmd": {"nested": "invalid"}})).collect::<Vec<_>>()
-    });
-    let error = parse_batch_args(&input).unwrap_err();
-    let tool_error = error.downcast_ref::<ToolError>().unwrap();
-    assert_eq!(tool_error.kind, "invalid_tool_input");
-    let details = tool_error.details.as_ref().expect("bounded details");
-    assert_eq!(
-        details.get("validation_error").and_then(|v| v.as_str()),
-        Some("too_many_items")
-    );
-    assert_eq!(
-        details.get("actual_items").and_then(|v| v.as_u64()),
-        Some(13)
-    );
+    // Raw array length check must reject before typed item parsing,
+    // both for malformed item payloads and large floods of empty objects.
+    for (case, count, item) in [
+        (
+            "thirteen_malformed_items",
+            13usize,
+            serde_json::json!({"cmd": {"nested": "invalid"}}),
+        ),
+        ("empty_object_flood", 18_471usize, serde_json::json!({})),
+    ] {
+        let input = serde_json::json!({ "items": vec![item; count] });
+        let error = parse_batch_args(&input).unwrap_err();
+        let tool_error = error.downcast_ref::<ToolError>().unwrap();
+        assert_eq!(tool_error.kind, "invalid_tool_input", "case={case}");
+        let details = tool_error.details.as_ref().expect("bounded details");
+        assert_eq!(
+            details.get("validation_error").and_then(|v| v.as_str()),
+            Some("too_many_items"),
+            "case={case}"
+        );
+        assert_eq!(
+            details.get("actual_items").and_then(|v| v.as_u64()),
+            Some(count as u64),
+            "case={case}"
+        );
+    }
 }
 
 #[test]
-fn flood_of_empty_batch_objects_is_rejected_before_per_item_parsing() {
+fn parses_max_items_and_top_level_defaults() {
     let input = serde_json::json!({
-        "items": (0..18_471).map(|_| serde_json::json!({})).collect::<Vec<_>>()
+        "items": (0..12).map(|i| serde_json::json!({"cmd": format!("echo {i}")})).collect::<Vec<_>>(),
+        "workdir": ".",
+        "login": false,
+        "yield_time_ms": 60_000,
+        "max_output_tokens": 2_000
     });
-    let error = parse_batch_args(&input).unwrap_err();
-    let tool_error = error.downcast_ref::<ToolError>().unwrap();
-    assert_eq!(tool_error.kind, "invalid_tool_input");
-    let details = tool_error.details.as_ref().expect("bounded details");
-    assert_eq!(
-        details.get("validation_error").and_then(|v| v.as_str()),
-        Some("too_many_items")
-    );
-    assert_eq!(
-        details.get("actual_items").and_then(|v| v.as_u64()),
-        Some(18_471)
-    );
-}
-
-#[test]
-fn twelve_items_parse_normally() {
-    let input = serde_json::json!({
-        "items": (0..12).map(|i| serde_json::json!({"cmd": format!("echo {i}")})).collect::<Vec<_>>()
-    });
-    let args = parse_batch_args(&input).expect("twelve items are in contract");
+    let args = parse_batch_args(&input).expect("twelve items with defaults are in contract");
     assert_eq!(args.items.len(), 12);
+    assert_eq!(args.workdir.as_deref(), Some("."));
+    assert_eq!(args.login, Some(false));
+    assert_eq!(args.yield_time_ms, Some(60_000));
+    assert_eq!(args.max_output_tokens, Some(2_000));
 }
 
 #[test]
@@ -134,51 +156,6 @@ fn top_level_defaults_apply_to_items_without_overriding_explicit_values() {
     assert_eq!(item.login, Some(true));
     assert_eq!(item.yield_time_ms, Some(1_000));
     assert_eq!(item.max_output_tokens, Some(100));
-}
-
-#[test]
-fn parses_supported_top_level_defaults() {
-    let input = serde_json::json!({
-        "items": [{
-            "cmd": "git status"
-        }],
-        "workdir": ".",
-        "login": false,
-        "yield_time_ms": 60_000,
-        "max_output_tokens": 2_000
-    });
-    let args = parse_batch_args(&input).expect("top-level defaults should parse");
-
-    assert_eq!(args.workdir.as_deref(), Some("."));
-    assert_eq!(args.login, Some(false));
-    assert_eq!(args.yield_time_ms, Some(60_000));
-    assert_eq!(args.max_output_tokens, Some(2_000));
-}
-
-#[test]
-fn rejects_interactive_item_fields_with_exec_command_hint() {
-    let input = serde_json::json!({
-        "items": [{
-            "cmd": "python -i",
-            "tty": true
-        }]
-    });
-    let error = parse_batch_args(&input).unwrap_err();
-    let tool_error = error.downcast_ref::<ToolError>().unwrap();
-
-    assert_eq!(tool_error.kind, "invalid_tool_input");
-    assert!(tool_error
-        .details
-        .as_ref()
-        .and_then(|value| value.get("parse_error"))
-        .and_then(|value| value.as_str())
-        .is_some_and(|message| message.contains("tty")));
-    assert!(tool_error.recovery_hint.as_deref().is_some_and(|hint| {
-        hint.contains("tty")
-            && hint.contains("accepts_input")
-            && hint.contains("ExecCommand")
-            && hint.contains("interactive")
-    }));
 }
 
 #[test]

@@ -119,12 +119,3 @@ fn description_path(tool_name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-
-#[test]
-fn built_in_tool_source_schemas_remain_valid() {
-    let registry = holon_tools::dispatch::ToolRegistry::new(std::path::PathBuf::from("."));
-    for spec in registry.tool_specs().unwrap() {
-        holon_tools::schema::validate_source_tool_schema(&spec.input_schema)
-            .unwrap_or_else(|error| panic!("{} source schema invalid: {error}", spec.name));
-    }
-}

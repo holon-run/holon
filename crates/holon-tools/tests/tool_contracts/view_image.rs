@@ -10,32 +10,45 @@ use serde_json::json;
 use std::path::Path;
 
 #[test]
-fn parses_png_header_dimensions() {
-    let bytes = png_header_bytes(640, 480);
-
-    let header = ImageHeader::parse(&bytes).unwrap();
-
-    assert_eq!(header.media_type, "image/png");
-    assert_eq!(header.width, Some(640));
-    assert_eq!(header.height, Some(480));
-}
-
-#[test]
-fn parses_jpeg_sof_dimensions() {
-    let bytes = [
+fn parses_and_rejects_image_headers() {
+    let png = png_header_bytes(640, 480);
+    let jpeg_valid = [
         0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x01, 0x2c,
         0x02, 0x80, 0x03, 0x01, 0x11, 0x00,
     ];
+    let jpeg_missing_sof = [0xff, 0xd8, 0xff, 0xd9];
+    let mut webp_unknown = b"RIFF\x1e\0\0\0WEBPUNKN".to_vec();
+    webp_unknown.resize(30, 0);
 
-    let header = ImageHeader::parse(&bytes).unwrap();
-
-    assert_eq!(header.media_type, "image/jpeg");
-    assert_eq!(header.width, Some(640));
-    assert_eq!(header.height, Some(300));
+    for (case, bytes, expected) in [
+        (
+            "png",
+            png.as_slice(),
+            Some(("image/png", Some(640), Some(480))),
+        ),
+        (
+            "jpeg_sof",
+            jpeg_valid.as_slice(),
+            Some(("image/jpeg", Some(640), Some(300))),
+        ),
+        ("jpeg_missing_sof", jpeg_missing_sof.as_slice(), None),
+        ("webp_unknown", webp_unknown.as_slice(), None),
+    ] {
+        let parsed = ImageHeader::parse(bytes);
+        match expected {
+            Some((media_type, width, height)) => {
+                let header = parsed.unwrap_or_else(|| panic!("case={case}: expected header"));
+                assert_eq!(header.media_type, media_type, "case={case}");
+                assert_eq!(header.width, width, "case={case}");
+                assert_eq!(header.height, height, "case={case}");
+            }
+            None => assert!(parsed.is_none(), "case={case}: expected None"),
+        }
+    }
 }
 
 #[test]
-fn parses_visual_observation_json_with_trusted_metadata() {
+fn parses_visual_observation_json_with_trusted_metadata_and_markdown_fences() {
     let reference = test_visual_reference();
     let selection = test_vision_selection();
 
@@ -67,11 +80,23 @@ fn parses_visual_observation_json_with_trusted_metadata() {
         vec!["small text is unclear".to_string()]
     );
     assert!(observation.elements.is_empty());
+
+    let fenced = parse_visual_observation(
+        "```json\n{\"type\":\"visual_observation\",\"schema\":\"visual_observation.v1\",\"summary\":\"A chart is visible.\"}\n```",
+        &reference,
+        "Describe the image.",
+        &selection,
+    )
+    .unwrap();
+    assert_eq!(fenced.summary, "A chart is visible.");
 }
 
 #[test]
-fn normalizes_object_uncertainties_from_vision_adapter() {
-    let observation = parse_visual_observation(
+fn normalizes_visual_observation_schema_and_optional_fields() {
+    let reference = test_visual_reference();
+    let selection = test_vision_selection();
+
+    let object_uncertainties = parse_visual_observation(
         r#"{
             "type": "visual_observation",
             "schema": "visual_observation.v1",
@@ -81,24 +106,20 @@ fn normalizes_object_uncertainties_from_vision_adapter() {
                 {"description": "Small text is hard to read."}
             ]
         }"#,
-        &test_visual_reference(),
+        &reference,
         "Describe the image.",
-        &test_vision_selection(),
+        &selection,
     )
     .unwrap();
-
     assert_eq!(
-        observation.uncertainties,
+        object_uncertainties.uncertainties,
         vec![
             "The inner shape may be stylized.".to_string(),
             "Small text is hard to read.".to_string()
         ]
     );
-}
 
-#[test]
-fn normalizes_non_array_optional_fields_from_vision_adapter() {
-    let observation = parse_visual_observation(
+    let non_array_optionals = parse_visual_observation(
         r#"{
             "type": "visual_observation",
             "schema": "visual_observation.v1",
@@ -110,29 +131,25 @@ fn normalizes_non_array_optional_fields_from_vision_adapter() {
             "uncertainties": {"message": "Small details may be unclear."},
             "external_sources": 42
         }"#,
-        &test_visual_reference(),
+        &reference,
         "Describe the image.",
-        &test_vision_selection(),
+        &selection,
     )
     .unwrap();
-
-    assert_eq!(observation.ocr, vec![json!({"text": "HOLON"})]);
-    assert_eq!(observation.elements, vec![json!({"type": "logo"})]);
+    assert_eq!(non_array_optionals.ocr, vec![json!({"text": "HOLON"})]);
+    assert_eq!(non_array_optionals.elements, vec![json!({"type": "logo"})]);
     assert_eq!(
-        observation.relations,
+        non_array_optionals.relations,
         vec![json!({"description": "The logo is above the wordmark."})]
     );
-    assert!(observation.issues.is_empty());
+    assert!(non_array_optionals.issues.is_empty());
     assert_eq!(
-        observation.uncertainties,
+        non_array_optionals.uncertainties,
         vec!["Small details may be unclear.".to_string()]
     );
-    assert!(observation.external_sources.is_empty());
-}
+    assert!(non_array_optionals.external_sources.is_empty());
 
-#[test]
-fn ignores_unusable_optional_entries_without_hiding_invalid_core_fields() {
-    let observation = parse_visual_observation(
+    let unusable_optionals = parse_visual_observation(
         r#"{
             "type": "visual_observation",
             "schema": "visual_observation.v1",
@@ -140,99 +157,57 @@ fn ignores_unusable_optional_entries_without_hiding_invalid_core_fields() {
             "ocr": false,
             "uncertainties": [null, 12, {}, "", {"text": "  "}]
         }"#,
-        &test_visual_reference(),
+        &reference,
         "Describe the image.",
-        &test_vision_selection(),
+        &selection,
     )
     .unwrap();
+    assert!(unusable_optionals.ocr.is_empty());
+    assert!(unusable_optionals.uncertainties.is_empty());
 
-    assert!(observation.ocr.is_empty());
-    assert!(observation.uncertainties.is_empty());
-
-    let error = parse_visual_observation(
-        r#"{
-            "type": "visual_observation",
-            "schema": "visual_observation.v1",
-            "summary": "",
-            "ocr": "HOLON"
-        }"#,
-        &test_visual_reference(),
-        "Describe the image.",
-        &test_vision_selection(),
-    )
-    .unwrap_err();
-
-    assert!(error.to_string().contains("non-empty `summary`"));
+    for (case, payload) in [
+        (
+            "missing_schema",
+            r#"{"type":"visual_observation","summary":"x"}"#,
+        ),
+        (
+            "unknown_schema",
+            r#"{"type":"visual_observation","schema":"visual_observation.v2","summary":"x"}"#,
+        ),
+    ] {
+        let observation =
+            parse_visual_observation(payload, &reference, "Describe the image.", &selection)
+                .unwrap_or_else(|err| panic!("case={case}: {err}"));
+        assert_eq!(observation.schema, VISUAL_OBSERVATION_SCHEMA, "case={case}");
+    }
 }
 
 #[test]
-fn parses_visual_observation_json_from_markdown_fence() {
-    let observation = parse_visual_observation(
-        "```json\n{\"type\":\"visual_observation\",\"schema\":\"visual_observation.v1\",\"summary\":\"A chart is visible.\"}\n```",
-        &test_visual_reference(),
-        "Describe the image.",
-        &test_vision_selection(),
-    )
-    .unwrap();
+fn rejects_invalid_visual_observation_payloads() {
+    let reference = test_visual_reference();
+    let selection = test_vision_selection();
 
-    assert_eq!(observation.summary, "A chart is visible.");
-}
-
-#[test]
-fn rejects_malformed_visual_observation_json() {
-    let error = parse_visual_observation(
-        "not json",
-        &test_visual_reference(),
-        "Describe the image.",
-        &test_vision_selection(),
-    )
-    .unwrap_err();
-
-    assert!(error.to_string().contains("did not contain JSON"));
-}
-
-#[test]
-fn normalizes_missing_or_unknown_schema_from_visual_observation() {
-    let missing_schema = parse_visual_observation(
-        r#"{"type":"visual_observation","summary":"x"}"#,
-        &test_visual_reference(),
-        "Describe the image.",
-        &test_vision_selection(),
-    )
-    .unwrap();
-    let unknown_schema = parse_visual_observation(
-        r#"{"type":"visual_observation","schema":"visual_observation.v2","summary":"x"}"#,
-        &test_visual_reference(),
-        "Describe the image.",
-        &test_vision_selection(),
-    )
-    .unwrap();
-
-    assert_eq!(missing_schema.schema, VISUAL_OBSERVATION_SCHEMA);
-    assert_eq!(unknown_schema.schema, VISUAL_OBSERVATION_SCHEMA);
-}
-
-#[test]
-fn rejects_missing_visual_observation_type_but_accepts_missing_schema() {
-    let error = parse_visual_observation(
-        r#"{"schema":"visual_observation.v1","summary":"x"}"#,
-        &test_visual_reference(),
-        "Describe the image.",
-        &test_vision_selection(),
-    )
-    .unwrap_err();
-
-    assert!(error.to_string().contains("`type`"));
-
-    let observation = parse_visual_observation(
-        r#"{"type":"visual_observation","summary":"x"}"#,
-        &test_visual_reference(),
-        "Describe the image.",
-        &test_vision_selection(),
-    )
-    .unwrap();
-
-    assert_eq!(observation.schema, VISUAL_OBSERVATION_SCHEMA);
+    for (case, payload, expected_fragment) in [
+        ("malformed_json", "not json", "did not contain JSON"),
+        (
+            "missing_type",
+            r#"{"schema":"visual_observation.v1","summary":"x"}"#,
+            "`type`",
+        ),
+        (
+            "empty_summary",
+            r#"{"type":"visual_observation","schema":"visual_observation.v1","summary":"","ocr":"HOLON"}"#,
+            "non-empty `summary`",
+        ),
+    ] {
+        let error =
+            parse_visual_observation(payload, &reference, "Describe the image.", &selection)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains(expected_fragment),
+            "case={case}: unexpected error: {error}"
+        );
+    }
 }
 
 #[test]
@@ -418,21 +393,6 @@ fn renders_visual_observation_for_text_only_replay() {
     assert!(!rendered.contains("\"tool_name\":\"ViewImage\""));
     assert!(!rendered.contains("data_base64"));
     assert!(!rendered.contains("input_image"));
-}
-
-#[test]
-fn rejects_jpeg_without_sof_dimensions() {
-    let bytes = [0xff, 0xd8, 0xff, 0xd9];
-
-    assert!(ImageHeader::parse(&bytes).is_none());
-}
-
-#[test]
-fn rejects_webp_without_recognized_dimensions() {
-    let mut bytes = b"RIFF\x1e\0\0\0WEBPUNKN".to_vec();
-    bytes.resize(30, 0);
-
-    assert!(ImageHeader::parse(&bytes).is_none());
 }
 
 fn png_header_bytes(width: u32, height: u32) -> Vec<u8> {

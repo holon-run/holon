@@ -226,53 +226,40 @@ async fn apply_patch_unified_diff_reports_stripped_body_error_without_writes() {
 }
 
 #[tokio::test]
-async fn apply_patch_unified_diff_accepts_bare_hunk_header() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "alpha\nbeta\ngamma\n")
-        .await
-        .unwrap();
+async fn apply_patch_unified_diff_accepts_bare_hunk_headers() {
+    for (case, patch, expected) in [
+        (
+            "bare_modify",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@\n alpha\n-beta\n+delta\n gamma\n",
+            "alpha\ndelta\ngamma\n",
+        ),
+        (
+            "bare_modify_with_description",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ tweak the middle line\n alpha\n-beta\n+delta\n gamma\n",
+            "alpha\ndelta\ngamma\n",
+        ),
+        (
+            "bare_remove_only",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@\n-beta\n",
+            "alpha\ngamma\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        tokio::fs::write(&file, "alpha\nbeta\ngamma\n")
+            .await
+            .unwrap();
 
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@
- alpha
--beta
-+delta
- gamma
-"#;
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "alpha\ndelta\ngamma\n"
-    );
-    assert!(outcome.diagnostics.is_empty());
-}
-
-#[tokio::test]
-async fn apply_patch_unified_diff_accepts_bare_hunk_header_with_description() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "alpha\nbeta\ngamma\n")
-        .await
-        .unwrap();
-
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ tweak the middle line
- alpha
--beta
-+delta
- gamma
-"#;
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "alpha\ndelta\ngamma\n"
-    );
-    assert!(outcome.diagnostics.is_empty());
+        let outcome = apply_patch(dir.path(), patch)
+            .await
+            .unwrap_or_else(|err| panic!("case={case}: {err}"));
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            expected,
+            "case={case}"
+        );
+        assert!(outcome.diagnostics.is_empty(), "case={case}");
+    }
 }
 
 #[tokio::test]
@@ -301,28 +288,6 @@ async fn apply_patch_unified_diff_rejects_bare_pure_add_hunk() {
         tokio::fs::read_to_string(&file).await.unwrap(),
         "alpha\nbeta\ngamma\n"
     );
-}
-
-#[tokio::test]
-async fn apply_patch_unified_diff_accepts_bare_remove_only_hunk() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "alpha\nbeta\ngamma\n")
-        .await
-        .unwrap();
-
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@
--beta
-"#;
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "alpha\ngamma\n"
-    );
-    assert!(outcome.diagnostics.is_empty());
 }
 
 #[test]
@@ -397,27 +362,44 @@ async fn apply_patch_unified_diff_keeps_full_codex_wrapper_on_cross_format_fallb
 
 #[test]
 fn parse_unified_diff_wrong_format_error_does_not_echo_competing_markers() {
-    let malformed = "*** Begin Patch\nnot a complete patch\n";
-    let error = parse_patch(malformed).unwrap_err();
-    let tool_error = patch_tool_error(&error);
+    for (case, payload) in [
+        (
+            "incomplete_codex_dsl",
+            "*** Begin Patch\nnot a complete patch\n",
+        ),
+        ("empty_codex_dsl", "*** Begin Patch\n*** End Patch\n"),
+    ] {
+        let error = parse_patch(payload).unwrap_err();
+        let tool_error = patch_tool_error(&error);
 
-    assert_eq!(tool_error.kind, "invalid_patch_syntax");
-    assert_eq!(
-        tool_error.details.as_ref().unwrap()["rule"],
-        "wrong_patch_format"
-    );
-    assert!(!tool_error.message.contains("*** Begin Patch"));
-    assert!(!tool_error
-        .recovery_hint
-        .as_deref()
-        .unwrap_or_default()
-        .contains("*** Begin Patch"));
-    assert!(!tool_error
-        .details
-        .as_ref()
-        .unwrap()
-        .to_string()
-        .contains("*** Begin Patch"));
+        assert_eq!(tool_error.kind, "invalid_patch_syntax", "case={case}");
+        assert_eq!(
+            tool_error.details.as_ref().unwrap()["rule"],
+            "wrong_patch_format",
+            "case={case}"
+        );
+        assert!(
+            !tool_error.message.contains("*** Begin Patch"),
+            "case={case}"
+        );
+        assert!(
+            !tool_error
+                .recovery_hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("*** Begin Patch"),
+            "case={case}"
+        );
+        assert!(
+            !tool_error
+                .details
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("*** Begin Patch"),
+            "case={case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -484,53 +466,84 @@ async fn apply_patch_codex_dsl_add_delete_and_move_share_changed_shape() {
 }
 
 #[tokio::test]
-async fn apply_patch_codex_dsl_applies_delete_then_add_for_same_relative_path() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "old\n").await.unwrap();
+async fn apply_patch_applies_delete_then_add_for_same_path() {
+    for (case, surface, external_path) in [
+        (
+            "codex_dsl_relative",
+            ApplyPatchSurface::CodexDslFreeform,
+            false,
+        ),
+        (
+            "codex_dsl_absolute",
+            ApplyPatchSurface::CodexDslFreeform,
+            true,
+        ),
+        (
+            "unified_diff_relative",
+            ApplyPatchSurface::UnifiedDiffJson,
+            false,
+        ),
+        (
+            "unified_diff_absolute",
+            ApplyPatchSurface::UnifiedDiffJson,
+            true,
+        ),
+    ] {
+        let workspace = tempdir().unwrap();
+        let external = tempdir().unwrap();
+        let file = if external_path {
+            external.path().join("sample.txt")
+        } else {
+            workspace.path().join("sample.txt")
+        };
+        tokio::fs::write(&file, "old\n").await.unwrap();
 
-    let patch = r#"*** Begin Patch
-*** Delete File: sample.txt
-*** Add File: sample.txt
-+new
-*** End Patch
-"#;
+        let patch = match (surface, external_path) {
+            (ApplyPatchSurface::CodexDslFreeform, false) => {
+                "*** Begin Patch\n*** Delete File: sample.txt\n*** Add File: sample.txt\n+new\n*** End Patch\n".to_string()
+            }
+            (ApplyPatchSurface::CodexDslFreeform, true) => {
+                let path = file.display();
+                format!(
+                    "*** Begin Patch\n*** Delete File: {path}\n*** Add File: {path}\n+new\n*** End Patch\n"
+                )
+            }
+            (ApplyPatchSurface::UnifiedDiffJson, false) => {
+                "--- a/sample.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-old\n--- /dev/null\n+++ b/./sample.txt\n@@ -0,0 +1,1 @@\n+new\n".to_string()
+            }
+            (ApplyPatchSurface::UnifiedDiffJson, true) => {
+                let path = file.display();
+                format!(
+                    "--- {path}\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-old\n--- /dev/null\n+++ {path}\n@@ -0,0 +1,1 @@\n+new\n"
+                )
+            }
+        };
 
-    let outcome = apply_sync(dir.path(), patch, ApplyPatchSurface::CodexDslFreeform).unwrap();
+        let outcome = apply_sync(workspace.path(), &patch, surface)
+            .unwrap_or_else(|err| panic!("case={case}: {err}"));
 
-    assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "new\n");
-    assert_eq!(outcome.changed_files.len(), 2);
-    assert_eq!(outcome.changed_files[0].action, ApplyPatchAction::Delete);
-    assert_eq!(outcome.changed_files[1].action, ApplyPatchAction::Add);
-    assert_eq!(outcome.changed_paths, vec![file.display().to_string()]);
-}
-
-#[tokio::test]
-async fn apply_patch_codex_dsl_applies_delete_then_add_for_same_absolute_path() {
-    let workspace = tempdir().unwrap();
-    let external = tempdir().unwrap();
-    let file = external.path().join("sample.txt");
-    tokio::fs::write(&file, "old\n").await.unwrap();
-    let path = file.display();
-    let patch = format!(
-        r#"*** Begin Patch
-*** Delete File: {path}
-*** Add File: {path}
-+new
-*** End Patch
-"#
-    );
-
-    let outcome = apply_sync(
-        workspace.path(),
-        &patch,
-        ApplyPatchSurface::CodexDslFreeform,
-    )
-    .unwrap();
-
-    assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "new\n");
-    assert_eq!(outcome.changed_files.len(), 2);
-    assert_eq!(outcome.changed_paths, vec![file.display().to_string()]);
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            "new\n",
+            "case={case}"
+        );
+        assert_eq!(outcome.changed_files.len(), 2, "case={case}");
+        assert_eq!(
+            outcome.changed_files[0].action,
+            ApplyPatchAction::Delete,
+            "case={case}"
+        );
+        assert_eq!(
+            outcome.changed_files[1].action,
+            ApplyPatchAction::Add,
+            "case={case}"
+        );
+        assert_eq!(
+            outcome.changed_paths,
+            vec![file.display().to_string()],
+            "case={case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -604,89 +617,27 @@ async fn apply_patch_adds_and_deletes_files_with_dev_null() {
 }
 
 #[tokio::test]
-async fn apply_patch_unified_diff_applies_delete_then_add_for_same_relative_path() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "old\n").await.unwrap();
-
-    let patch = r#"--- a/sample.txt
-+++ /dev/null
-@@ -1,1 +0,0 @@
--old
---- /dev/null
-+++ b/./sample.txt
-@@ -0,0 +1,1 @@
-+new
-"#;
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-
-    assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "new\n");
-    assert_eq!(outcome.changed_files.len(), 2);
-    assert_eq!(outcome.changed_files[0].action, ApplyPatchAction::Delete);
-    assert_eq!(outcome.changed_files[1].action, ApplyPatchAction::Add);
-    assert_eq!(outcome.changed_paths, vec![file.display().to_string()]);
-}
-
-#[tokio::test]
-async fn apply_patch_unified_diff_applies_delete_then_add_for_same_absolute_path() {
-    let workspace = tempdir().unwrap();
-    let external = tempdir().unwrap();
-    let file = external.path().join("sample.txt");
-    tokio::fs::write(&file, "old\n").await.unwrap();
-    let path = file.display();
-    let patch = format!(
-        r#"--- {path}
-+++ /dev/null
-@@ -1,1 +0,0 @@
--old
---- /dev/null
-+++ {path}
-@@ -0,0 +1,1 @@
-+new
-"#
-    );
-
-    let outcome = apply_patch(workspace.path(), &patch).await.unwrap();
-
-    assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "new\n");
-    assert_eq!(outcome.changed_files.len(), 2);
-    assert_eq!(outcome.changed_paths, vec![file.display().to_string()]);
-}
-
-#[tokio::test]
-async fn apply_patch_add_allows_existing_empty_file() {
-    let dir = tempdir().unwrap();
-    let existing_empty = dir.path().join("created.txt");
-    tokio::fs::write(&existing_empty, "").await.unwrap();
-
+async fn apply_patch_add_handles_existing_empty_vs_non_empty_file() {
     let patch = r#"--- /dev/null
 +++ b/created.txt
 @@ -0,0 +1,1 @@
 +hello
 "#;
 
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
+    let empty_dir = tempdir().unwrap();
+    let existing_empty = empty_dir.path().join("created.txt");
+    tokio::fs::write(&existing_empty, "").await.unwrap();
+    let outcome = apply_patch(empty_dir.path(), patch).await.unwrap();
     assert_eq!(
         tokio::fs::read_to_string(&existing_empty).await.unwrap(),
         "hello\n"
     );
     assert_eq!(outcome.changed_files[0].action, ApplyPatchAction::Add);
-}
 
-#[tokio::test]
-async fn apply_patch_add_still_rejects_existing_non_empty_file() {
-    let dir = tempdir().unwrap();
-    let existing = dir.path().join("created.txt");
+    let non_empty_dir = tempdir().unwrap();
+    let existing = non_empty_dir.path().join("created.txt");
     tokio::fs::write(&existing, "existing\n").await.unwrap();
-
-    let patch = r#"--- /dev/null
-+++ b/created.txt
-@@ -0,0 +1,1 @@
-+hello
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
+    let error = apply_patch(non_empty_dir.path(), patch).await.unwrap_err();
     let tool_error = patch_tool_error(&error);
     assert_eq!(tool_error.kind, "existing_file");
     assert_eq!(
@@ -756,37 +707,21 @@ async fn resolve_patch_path_no_hint_for_genuinely_missing_relative_path() {
 }
 
 #[tokio::test]
-async fn apply_patch_strips_diff_prefix_from_absolute_paths() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "old\n").await.unwrap();
-
-    let patch = format!(
-        "--- a/{}\n+++ b/{}\n@@ -1,1 +1,1 @@\n-old\n+new\n",
-        file.display(),
-        file.display()
-    );
-
-    apply_patch(dir.path(), &patch).await.unwrap();
-    assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "new\n");
-}
-
-#[tokio::test]
-async fn apply_patch_supports_rename_only() {
-    let dir = tempdir().unwrap();
-    let source = dir.path().join("old.txt");
+async fn apply_patch_supports_rename_only_and_rename_with_edit() {
+    let rename_only_dir = tempdir().unwrap();
+    let source = rename_only_dir.path().join("old.txt");
     tokio::fs::write(&source, "hello\n").await.unwrap();
-
-    let patch = r#"diff --git a/old.txt b/new.txt
+    let rename_only_patch = r#"diff --git a/old.txt b/new.txt
 similarity index 100%
 rename from old.txt
 rename to new.txt
 "#;
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
+    let outcome = apply_patch(rename_only_dir.path(), rename_only_patch)
+        .await
+        .unwrap();
     assert!(!tokio::fs::try_exists(&source).await.unwrap());
     assert_eq!(
-        tokio::fs::read_to_string(dir.path().join("new.txt"))
+        tokio::fs::read_to_string(rename_only_dir.path().join("new.txt"))
             .await
             .unwrap(),
         "hello\n"
@@ -794,15 +729,11 @@ rename to new.txt
     assert_eq!(outcome.changed_files[0].action, ApplyPatchAction::Move);
     assert_eq!(outcome.ignored_metadata[0].kind, "similarity index");
     assert_eq!(outcome.ignored_metadata[0].path, "new.txt");
-}
 
-#[tokio::test]
-async fn apply_patch_supports_rename_with_edit() {
-    let dir = tempdir().unwrap();
-    let source = dir.path().join("old.txt");
+    let rename_edit_dir = tempdir().unwrap();
+    let source = rename_edit_dir.path().join("old.txt");
     tokio::fs::write(&source, "hello\n").await.unwrap();
-
-    let patch = r#"diff --git a/old.txt b/new.txt
+    let rename_edit_patch = r#"diff --git a/old.txt b/new.txt
 rename from old.txt
 rename to new.txt
 --- a/old.txt
@@ -811,11 +742,12 @@ rename to new.txt
 -hello
 +world
 "#;
-
-    apply_patch(dir.path(), patch).await.unwrap();
+    apply_patch(rename_edit_dir.path(), rename_edit_patch)
+        .await
+        .unwrap();
     assert!(!tokio::fs::try_exists(&source).await.unwrap());
     assert_eq!(
-        tokio::fs::read_to_string(dir.path().join("new.txt"))
+        tokio::fs::read_to_string(rename_edit_dir.path().join("new.txt"))
             .await
             .unwrap(),
         "world\n"
@@ -865,102 +797,53 @@ async fn apply_patch_hunk_count_mismatch_is_diagnostic_not_failure() {
 }
 
 #[tokio::test]
-async fn relaxed_match_trailing_whitespace_preserves_context() {
-    let dir = tempdir().unwrap();
-    // File has trailing whitespace on context line.
-    tokio::fs::write(dir.path().join("f.rs"), "line1\n    let x = 1;   \nline3\n")
-        .await
-        .unwrap();
-
-    // LLM omits trailing whitespace in context — should still match via relaxed.
-    let patch = "--- a/f.rs
-+++ b/f.rs
-@@ -1,3 +1,3 @@
- line1
-    let x = 1;
- line3
-";
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-    assert!(outcome.diagnostics.is_empty(), "no diagnostics expected");
-
-    let result = tokio::fs::read_to_string(dir.path().join("f.rs"))
-        .await
-        .unwrap();
-    // Context line should retain original trailing whitespace.
-    assert!(
-        result.contains("    let x = 1;   \n"),
-        "context line should preserve original trailing whitespace: {result:?}"
-    );
-}
-
-#[tokio::test]
-async fn relaxed_match_indent_difference_preserves_context() {
-    let dir = tempdir().unwrap();
-    // File uses 4-space indent.
-    tokio::fs::write(
-        dir.path().join("f.py"),
-        "def foo():
-    return 42
-",
-    )
-    .await
-    .unwrap();
-
-    // LLM writes 2-space indent in context — relaxed match should work.
-    let patch = "--- a/f.py
-+++ b/f.py
-@@ -1,2 +1,3 @@
- def foo():
-   return 42
-+
-";
-    let _outcome = apply_patch(dir.path(), patch).await.unwrap();
-
-    let result = tokio::fs::read_to_string(dir.path().join("f.py"))
-        .await
-        .unwrap();
-    // Context line should preserve file's actual 4-space indent.
-    assert!(
-        result.contains(
-            "    return 42
-"
+async fn relaxed_match_whitespace_levels_preserve_original_context() {
+    for (case, filename, initial, patch, preserved_context, require_no_diagnostics) in [
+        (
+            "trailing_whitespace",
+            "f.rs",
+            "line1\n    let x = 1;   \nline3\n",
+            "--- a/f.rs\n+++ b/f.rs\n@@ -1,3 +1,3 @@\n line1\n    let x = 1;\n line3\n",
+            "    let x = 1;   \n",
+            true,
         ),
-        "Python context line must preserve original 4-space indent: {result:?}"
-    );
-}
-
-#[tokio::test]
-async fn relaxed_match_multiple_spaces_preserves_context() {
-    let dir = tempdir().unwrap();
-    // File has extra spaces between tokens.
-    tokio::fs::write(
-        dir.path().join("f.rs"),
-        "let  x   =     1;
-",
-    )
-    .await
-    .unwrap();
-
-    // LLM writes single spaces — level 3 relaxed match should find it.
-    let patch = "--- a/f.rs
-+++ b/f.rs
-@@ -1,1 +1,2 @@
- let x = 1;
-+let y = 2;
-";
-    let _outcome = apply_patch(dir.path(), patch).await.unwrap();
-
-    let result = tokio::fs::read_to_string(dir.path().join("f.rs"))
-        .await
-        .unwrap();
-    // Context line should preserve file's original multi-space formatting.
-    assert!(
-        result.contains(
-            "let  x   =     1;
-"
+        (
+            "indent_difference",
+            "f.py",
+            "def foo():\n    return 42\n",
+            "--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,3 @@\n def foo():\n   return 42\n+\n",
+            "    return 42\n",
+            false,
         ),
-        "context line should preserve original spacing: {result:?}"
-    );
+        (
+            "multiple_spaces",
+            "f.rs",
+            "let  x   =     1;\n",
+            "--- a/f.rs\n+++ b/f.rs\n@@ -1,1 +1,2 @@\n let x = 1;\n+let y = 2;\n",
+            "let  x   =     1;\n",
+            false,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join(filename);
+        tokio::fs::write(&file, initial).await.unwrap();
+
+        let outcome = apply_patch(dir.path(), patch)
+            .await
+            .unwrap_or_else(|err| panic!("case={case}: {err}"));
+        if require_no_diagnostics {
+            assert!(
+                outcome.diagnostics.is_empty(),
+                "case={case}: no diagnostics expected"
+            );
+        }
+
+        let result = tokio::fs::read_to_string(&file).await.unwrap();
+        assert!(
+            result.contains(preserved_context),
+            "case={case}: expected preserved context {preserved_context:?} in {result:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1015,61 +898,40 @@ async fn apply_patch_rejects_context_not_found_without_partial_writes() {
 }
 
 #[tokio::test]
-async fn apply_patch_handles_markdown_list_context_line() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.md");
-    tokio::fs::write(&file, "- keep\nold\n").await.unwrap();
+async fn apply_patch_handles_markdown_list_lines() {
+    for (case, initial, patch, expected) in [
+        (
+            "context_line",
+            "- keep\nold\n",
+            "--- a/sample.md\n+++ b/sample.md\n@@ -1,2 +1,2 @@\n - keep\n-old\n+new\n",
+            "- keep\nnew\n",
+        ),
+        (
+            "deletion_line",
+            "- remove\nkeep\n",
+            "--- a/sample.md\n+++ b/sample.md\n@@ -1,2 +1,1 @@\n-- remove\n keep\n",
+            "keep\n",
+        ),
+        (
+            "addition_line",
+            "heading\n",
+            "--- a/sample.md\n+++ b/sample.md\n@@ -1,1 +1,2 @@\n heading\n+- added\n",
+            "heading\n- added\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.md");
+        tokio::fs::write(&file, initial).await.unwrap();
 
-    let patch = r#"--- a/sample.md
-+++ b/sample.md
-@@ -1,2 +1,2 @@
- - keep
--old
-+new
-"#;
-
-    apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "- keep\nnew\n"
-    );
-}
-
-#[tokio::test]
-async fn apply_patch_handles_markdown_list_deletion_line() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.md");
-    tokio::fs::write(&file, "- remove\nkeep\n").await.unwrap();
-
-    let patch = r#"--- a/sample.md
-+++ b/sample.md
-@@ -1,2 +1,1 @@
--- remove
- keep
-"#;
-
-    apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "keep\n");
-}
-
-#[tokio::test]
-async fn apply_patch_handles_markdown_list_addition_line() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.md");
-    tokio::fs::write(&file, "heading\n").await.unwrap();
-
-    let patch = r#"--- a/sample.md
-+++ b/sample.md
-@@ -1,1 +1,2 @@
- heading
-+- added
-"#;
-
-    apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "heading\n- added\n"
-    );
+        apply_patch(dir.path(), patch)
+            .await
+            .unwrap_or_else(|err| panic!("case={case}: {err}"));
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1101,96 +963,52 @@ async fn apply_patch_context_not_found_suggests_markdown_list_prefixes() {
 }
 
 #[tokio::test]
-async fn apply_patch_doubled_prefix_remove_is_reinterpreted_after_strict_failure() {
-    let dir = tempdir().unwrap();
-    tokio::fs::write(dir.path().join("sample.txt"), "alpha\nbeta\n")
-        .await
-        .unwrap();
+async fn apply_patch_doubled_prefix_reinterpretation() {
+    for (case, filename, initial, patch, expected, expect_diagnostic) in [
+        (
+            "reinterprets_remove_and_dash_add",
+            "sample.txt",
+            "alpha\nbeta\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,2 +1,2 @@\n-- alpha\n+- gamma\n+delta\n",
+            "gamma\ndelta\nbeta\n",
+            true,
+        ),
+        (
+            "reinterprets_remove_and_plus_add_together",
+            "sample.txt",
+            "alpha\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,2 @@\n-- alpha\n+- gamma\n++ delta\n",
+            "gamma\ndelta\n",
+            true,
+        ),
+        (
+            "keeps_strict_priority_for_marker_initial_content",
+            "sample.md",
+            "- item\nnext\n",
+            "--- a/sample.md\n+++ b/sample.md\n@@ -1,1 +1,1 @@\n-- item\n+done\n",
+            "done\nnext\n",
+            false,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join(filename);
+        tokio::fs::write(&file, initial).await.unwrap();
 
-    // `-​- alpha` parses as Remove("- alpha"), which does not exist in
-    // the file; the doubled-marker alternative removes "alpha" instead.
-    let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,2 +1,2 @@\n-- alpha\n+- gamma\n+delta\n";
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-
-    assert_eq!(
-        tokio::fs::read_to_string(dir.path().join("sample.txt"))
+        let outcome = apply_patch(dir.path(), patch)
             .await
-            .unwrap(),
-        "gamma\ndelta\nbeta\n"
-    );
-    assert!(outcome
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.kind == "double_prefix_reinterpreted"));
-}
+            .unwrap_or_else(|err| panic!("case={case}: {err}"));
 
-#[tokio::test]
-async fn apply_patch_doubled_prefix_marker_initial_content_keeps_strict_priority() {
-    let dir = tempdir().unwrap();
-    tokio::fs::write(dir.path().join("sample.md"), "- item\nnext\n")
-        .await
-        .unwrap();
-
-    // `-- item` is the legitimate way to remove the line "- item".
-    let patch = "--- a/sample.md\n+++ b/sample.md\n@@ -1,1 +1,1 @@\n-- item\n+done\n";
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-
-    assert_eq!(
-        tokio::fs::read_to_string(dir.path().join("sample.md"))
-            .await
-            .unwrap(),
-        "done\nnext\n"
-    );
-    assert!(!outcome
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.kind == "double_prefix_reinterpreted"));
-}
-
-#[tokio::test]
-async fn apply_patch_doubled_prefix_add_lines_are_reinterpreted_together() {
-    let dir = tempdir().unwrap();
-    tokio::fs::write(dir.path().join("sample.txt"), "alpha\n")
-        .await
-        .unwrap();
-
-    // Strict match on "- alpha" fails, so the whole hunk is retried with
-    // doubled markers stripped from Remove and Add lines alike.
-    let patch =
-        "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,2 @@\n-- alpha\n+- gamma\n++ delta\n";
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-
-    assert_eq!(
-        tokio::fs::read_to_string(dir.path().join("sample.txt"))
-            .await
-            .unwrap(),
-        "gamma\ndelta\n"
-    );
-    assert!(outcome
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.kind == "double_prefix_reinterpreted"));
-}
-
-#[tokio::test]
-async fn apply_patch_rejects_ambiguous_context() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "same\nx\nsame\n").await.unwrap();
-
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -1,1 +1,1 @@
--same
-+changed
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "ambiguous_context");
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            expected,
+            "case={case}"
+        );
+        let has_diagnostic = outcome
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "double_prefix_reinterpreted");
+        assert_eq!(has_diagnostic, expect_diagnostic, "case={case}");
+    }
 }
 
 #[tokio::test]
@@ -1218,75 +1036,96 @@ async fn apply_patch_rejects_path_escape() {
 }
 
 #[tokio::test]
-async fn apply_patch_supports_absolute_path_headers() {
+async fn apply_patch_normalizes_absolute_and_relative_path_headers() {
+    // 1. Bare absolute path headers (external file)
     let workspace = tempdir().unwrap();
     let external = tempdir().unwrap();
-    let file = external.path().join("absolute.txt");
-    tokio::fs::write(&file, "old\n").await.unwrap();
-    let path = file.display();
-    let patch = format!(
-        r#"--- {path}
-+++ {path}
-@@ -1,1 +1,1 @@
--old
-+new
-"#
-    );
-
-    let outcome = apply_patch(workspace.path(), &patch).await.unwrap();
-
-    assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "new\n");
-    assert_eq!(outcome.changed_files[0].path, file.display().to_string());
-    assert_eq!(outcome.changed_paths, vec![file.display().to_string()]);
-}
-
-#[tokio::test]
-async fn apply_patch_strips_prefixed_absolute_add_paths() {
-    let dir = tempdir().unwrap();
-    let external = tempdir().unwrap();
-    let file = external.path().join("target.txt");
-    let path = format!("b/{}", file.display());
-    let patch = format!(
-        r#"--- /dev/null
-+++ {path}
-@@ -0,0 +1,1 @@
-+safe
-"#
-    );
-
-    let outcome = apply_patch(dir.path(), &patch).await.unwrap();
-
-    assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "safe\n");
-    assert_eq!(outcome.changed_files[0].path, file.display().to_string());
-    assert_eq!(outcome.changed_paths, vec![file.display().to_string()]);
-}
-
-#[tokio::test]
-async fn apply_patch_preserves_relative_path_semantics() {
-    let dir = tempdir().unwrap();
-    tokio::fs::write(dir.path().join("relative.txt"), "old\n")
-        .await
-        .unwrap();
-
-    let patch = r#"--- a/relative.txt
-+++ b/relative.txt
-@@ -1,1 +1,1 @@
--old
-+new
-"#;
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-
+    let abs_file = external.path().join("absolute.txt");
+    tokio::fs::write(&abs_file, "old\n").await.unwrap();
+    let path = abs_file.display();
+    let outcome = apply_patch(
+        workspace.path(),
+        &format!("--- {path}\n+++ {path}\n@@ -1,1 +1,1 @@\n-old\n+new\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokio::fs::read_to_string(&abs_file).await.unwrap(), "new\n");
     assert_eq!(
-        tokio::fs::read_to_string(dir.path().join("relative.txt"))
-            .await
-            .unwrap(),
-        "new\n"
+        outcome.changed_files[0].path,
+        abs_file.display().to_string(),
+        "case=bare_absolute"
     );
-    assert_eq!(outcome.changed_files[0].path, "relative.txt");
     assert_eq!(
         outcome.changed_paths,
-        vec![dir.path().join("relative.txt").display().to_string()]
+        vec![abs_file.display().to_string()],
+        "case=bare_absolute"
+    );
+
+    // 2. a/ and b/ prefixed absolute path headers (modify)
+    let prefixed_mod_file = workspace.path().join("sample.txt");
+    tokio::fs::write(&prefixed_mod_file, "old\n").await.unwrap();
+    let path = prefixed_mod_file.display();
+    apply_patch(
+        workspace.path(),
+        &format!("--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-old\n+new\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(&prefixed_mod_file).await.unwrap(),
+        "new\n",
+        "case=prefixed_absolute_modify"
+    );
+
+    // 3. b/ prefixed absolute add path header
+    let add_file = external.path().join("target.txt");
+    let outcome = apply_patch(
+        workspace.path(),
+        &format!(
+            "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,1 @@\n+safe\n",
+            add_file.display()
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(&add_file).await.unwrap(),
+        "safe\n",
+        "case=prefixed_absolute_add"
+    );
+    assert_eq!(
+        outcome.changed_files[0].path,
+        add_file.display().to_string(),
+        "case=prefixed_absolute_add"
+    );
+    assert_eq!(
+        outcome.changed_paths,
+        vec![add_file.display().to_string()],
+        "case=prefixed_absolute_add"
+    );
+
+    // 4. Relative path headers keep relative changed_files[0].path and absolute changed_paths
+    let rel_file = workspace.path().join("relative.txt");
+    tokio::fs::write(&rel_file, "old\n").await.unwrap();
+    let outcome = apply_patch(
+        workspace.path(),
+        "--- a/relative.txt\n+++ b/relative.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(&rel_file).await.unwrap(),
+        "new\n",
+        "case=relative"
+    );
+    assert_eq!(
+        outcome.changed_files[0].path, "relative.txt",
+        "case=relative"
+    );
+    assert_eq!(
+        outcome.changed_paths,
+        vec![rel_file.display().to_string()],
+        "case=relative"
     );
 }
 
@@ -1485,28 +1324,53 @@ async fn apply_patch_doubled_prefix_context_still_fails_when_no_match() {
 }
 
 #[tokio::test]
-async fn apply_patch_missing_file_reports_resolution_context() {
-    let dir = tempdir().unwrap();
-    let patch = r#"--- a/missing.txt
-+++ b/missing.txt
-@@ -1,1 +1,1 @@
--old
-+new
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "missing_file");
-    let details = tool_error.details.as_ref().unwrap();
-    assert_eq!(details["requested_path"], "missing.txt");
-    assert!(details["resolved_path"]
-        .as_str()
-        .unwrap()
-        .ends_with("missing.txt"));
-    assert_eq!(
-        details["active_workspace_root"],
-        normalize_path(dir.path()).unwrap().display().to_string()
-    );
+async fn apply_patch_missing_file_rejects_non_pure_add_patches_with_resolution_context() {
+    for (case, patch) in [
+        (
+            "remove_hunk",
+            "--- a/missing.txt\n+++ b/missing.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+        ),
+        (
+            "context_hunk",
+            "--- a/missing.txt\n+++ b/missing.txt\n@@ -1,2 +1,2 @@\n context\n-old\n+new\n",
+        ),
+        (
+            "mixed_hunks",
+            "--- a/missing.txt\n+++ b/missing.txt\n@@ -0,0 +1,1 @@\n+first\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let error = apply_patch(dir.path(), patch).await.unwrap_err();
+        let tool_error = patch_tool_error(&error);
+        assert_eq!(tool_error.kind, "missing_file", "case={case}");
+        let details = tool_error.details.as_ref().unwrap();
+        assert_eq!(details["requested_path"], "missing.txt", "case={case}");
+        assert!(
+            details["resolved_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("missing.txt"),
+            "case={case}"
+        );
+        assert_eq!(
+            details["active_workspace_root"],
+            normalize_path(dir.path()).unwrap().display().to_string(),
+            "case={case}"
+        );
+        assert_eq!(details["action"], "update", "case={case}");
+        assert!(
+            tool_error
+                .recovery_hint
+                .as_deref()
+                .unwrap()
+                .contains("/dev/null"),
+            "case={case}"
+        );
+        assert!(
+            !dir.path().join("missing.txt").try_exists().unwrap(),
+            "case={case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1536,118 +1400,47 @@ async fn apply_patch_modify_missing_target_with_pure_add_hunks_creates_file() {
 }
 
 #[tokio::test]
-async fn apply_patch_modify_missing_target_with_context_hunks_still_fails() {
-    let dir = tempdir().unwrap();
-    let patch = r#"--- a/missing.txt
-+++ b/missing.txt
-@@ -1,2 +1,2 @@
- context
--old
-+new
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "missing_file");
-    let details = tool_error.details.as_ref().unwrap();
-    assert_eq!(details["action"], "update");
-    assert!(tool_error
-        .recovery_hint
-        .as_deref()
-        .unwrap()
-        .contains("/dev/null"));
-    assert!(!dir.path().join("missing.txt").try_exists().unwrap());
-}
-
-#[tokio::test]
-async fn apply_patch_modify_missing_target_with_remove_hunks_still_fails() {
-    let dir = tempdir().unwrap();
-    let patch = r#"--- a/missing.txt
-+++ b/missing.txt
-@@ -1,1 +1,1 @@
--old
-+new
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "missing_file");
-    assert!(!dir.path().join("missing.txt").try_exists().unwrap());
-}
-
-#[tokio::test]
-async fn apply_patch_modify_missing_target_mixed_hunks_still_fails() {
-    let dir = tempdir().unwrap();
-    let patch = r#"--- a/missing.txt
-+++ b/missing.txt
-@@ -0,0 +1,1 @@
-+first
-@@ -1,1 +1,1 @@
--old
-+new
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "missing_file");
-    assert!(!dir.path().join("missing.txt").try_exists().unwrap());
-}
-
-#[tokio::test]
 async fn apply_patch_applies_same_path_modify_patches_in_order() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "one\ntwo\n").await.unwrap();
+    for (case, initial, patch, expected) in [
+        (
+            "same_path",
+            "one\ntwo\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,1 @@\n-ONE\n+won\n",
+            "won\ntwo\n",
+        ),
+        (
+            "normalized_dot_path",
+            "one\ntwo\nthree\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- a/./sample.txt\n+++ b/./sample.txt\n@@ -3,1 +3,1 @@\n-three\n+THREE\n",
+            "ONE\ntwo\nTHREE\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        tokio::fs::write(&file, initial).await.unwrap();
 
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -1,1 +1,1 @@
--one
-+ONE
---- a/sample.txt
-+++ b/sample.txt
-@@ -1,1 +1,1 @@
--ONE
-+won
-"#;
+        let outcome = apply_patch(dir.path(), patch)
+            .await
+            .unwrap_or_else(|err| panic!("case={case}: {err}"));
 
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "won\ntwo\n"
-    );
-    assert_eq!(outcome.changed_files.len(), 2);
-    assert_eq!(outcome.changed_files[0].action, ApplyPatchAction::Modify);
-    assert_eq!(outcome.changed_files[1].action, ApplyPatchAction::Modify);
-}
-
-#[tokio::test]
-async fn apply_patch_applies_normalized_same_path_modify_patches_in_order() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "one\ntwo\nthree\n").await.unwrap();
-
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -1,1 +1,1 @@
--one
-+ONE
---- a/./sample.txt
-+++ b/./sample.txt
-@@ -3,1 +3,1 @@
--three
-+THREE
-"#;
-
-    let outcome = apply_patch(dir.path(), patch).await.unwrap();
-
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "ONE\ntwo\nTHREE\n"
-    );
-    assert_eq!(outcome.changed_files.len(), 2);
-    assert_eq!(outcome.changed_paths.len(), 1);
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            expected,
+            "case={case}"
+        );
+        assert_eq!(outcome.changed_files.len(), 2, "case={case}");
+        assert_eq!(
+            outcome.changed_files[0].action,
+            ApplyPatchAction::Modify,
+            "case={case}"
+        );
+        assert_eq!(
+            outcome.changed_files[1].action,
+            ApplyPatchAction::Modify,
+            "case={case}"
+        );
+        assert_eq!(outcome.changed_paths.len(), 1, "case={case}");
+    }
 }
 
 #[tokio::test]
@@ -1727,17 +1520,6 @@ diff --git a/new.txt b/new.txt
 }
 
 #[test]
-fn parse_patch_rejects_legacy_dsl() {
-    let error = parse_patch("*** Begin Patch\n*** End Patch\n").unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "invalid_patch_syntax");
-    assert_eq!(
-        tool_error.details.as_ref().unwrap()["rule"],
-        "wrong_patch_format"
-    );
-}
-
-#[test]
 fn parse_patch_rejects_invalid_hunk_empty_line_with_position() {
     let error = parse_patch("--- a/file.txt\n+++ b/file.txt\n@@ -1,1 +1,1 @@\n\n").unwrap_err();
     let tool_error = patch_tool_error(&error);
@@ -1745,47 +1527,45 @@ fn parse_patch_rejects_invalid_hunk_empty_line_with_position() {
     let details = tool_error.details.as_ref().unwrap();
     assert_eq!(details["line"], 4);
     assert_eq!(details["rule"], "invalid_hunk_empty_line");
+    let error_message = tool_error.message.to_lowercase();
+    assert!(error_message.contains("empty"));
+    assert!(error_message.contains("prefix"));
+    assert!(error_message.contains("space"));
 }
 
 #[test]
-fn parse_patch_rejects_unsupported_binary_patch() {
-    let error = parse_patch(
-        "diff --git a/image.png b/image.png\nBinary files a/image.png and b/image.png differ\n",
-    )
-    .unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "unsupported_git_patch_feature");
-}
-
-#[test]
-fn parse_patch_rejects_unsupported_copy_and_submodule_patch() {
-    for patch in [
-        "diff --git a/old.txt b/new.txt\ncopy from old.txt\ncopy to new.txt\n",
-        "diff --git a/sub b/sub\nSubproject commit abc123\n",
+fn parse_patch_rejects_unsupported_and_invalid_git_headers() {
+    for (case, patch, expected_kind) in [
+        (
+            "binary_patch",
+            "diff --git a/image.png b/image.png\nBinary files a/image.png and b/image.png differ\n",
+            "unsupported_git_patch_feature",
+        ),
+        (
+            "copy_patch",
+            "diff --git a/old.txt b/new.txt\ncopy from old.txt\ncopy to new.txt\n",
+            "unsupported_git_patch_feature",
+        ),
+        (
+            "submodule_patch",
+            "diff --git a/sub b/sub\nSubproject commit abc123\n",
+            "unsupported_git_patch_feature",
+        ),
+        (
+            "rename_path_mismatch",
+            "diff --git a/old.txt b/new.txt\nrename from other.txt\nrename to new.txt\n",
+            "rename_path_mismatch",
+        ),
+        (
+            "rename_without_git_header",
+            "rename from old.txt\nrename to new.txt\n--- a/old.txt\n+++ b/new.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+            "missing_git_header",
+        ),
     ] {
         let error = parse_patch(patch).unwrap_err();
         let tool_error = patch_tool_error(&error);
-        assert_eq!(tool_error.kind, "unsupported_git_patch_feature");
+        assert_eq!(tool_error.kind, expected_kind, "case={case}");
     }
-}
-
-#[test]
-fn parse_patch_rejects_rename_path_mismatch() {
-    let error =
-        parse_patch("diff --git a/old.txt b/new.txt\nrename from other.txt\nrename to new.txt\n")
-            .unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "rename_path_mismatch");
-}
-
-#[test]
-fn parse_patch_rejects_rename_without_git_header() {
-    let error = parse_patch(
-            "rename from old.txt\nrename to new.txt\n--- a/old.txt\n+++ b/new.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n",
-        )
-        .unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "missing_git_header");
 }
 
 mod proptests {
@@ -1994,32 +1774,60 @@ mod proptests {
 }
 
 #[tokio::test]
-async fn apply_patch_rejects_ambiguous_context_with_repeated_blocks() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "same\nx\nsame\ny\nsame\nz\nsame\n")
-        .await
-        .unwrap();
+async fn apply_patch_rejects_ambiguous_context_with_candidate_details() {
+    for (case, content, patch, expected_candidates, expected_distance) in [
+        (
+            "repeated_blocks",
+            "same\nx\nsame\ny\nsame\nz\nsame\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,1 @@\n-same\n+changed\n",
+            4usize,
+            None,
+        ),
+        (
+            "non_unique_hint_window",
+            "target\nnear\ntarget\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -2,1 +2,1 @@\n-target\n+changed\n",
+            2usize,
+            Some(1u64),
+        ),
+        (
+            "candidates_near_hint",
+            "repeat\nline\nrepeat\nline\nrepeat\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -2,1 +2,1 @@\n-repeat\n+changed\n",
+            3usize,
+            Some(1u64),
+        ),
+        (
+            "stale_line_hint",
+            "pattern\na\nb\nc\npattern\nx\ny\nz\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -42,1 +42,1 @@\n-pattern\n+changed\n",
+            2usize,
+            None,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        tokio::fs::write(&file, content).await.unwrap();
 
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -1,1 +1,1 @@
--same
-+changed
-"#;
+        let error = apply_patch(dir.path(), patch).await.unwrap_err();
+        let tool_error = patch_tool_error(&error);
+        assert_eq!(tool_error.kind, "ambiguous_context", "case={case}");
 
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "ambiguous_context");
-
-    // candidates must exist and have correct count ("same" occurs 4 times)
-    let details = tool_error.details.as_ref().unwrap();
-    let candidates = details["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 4);
-    // each candidate must have line_number and distance_from_hint fields
-    for c in candidates {
-        assert!(c["line_number"].is_number());
-        assert!(c["distance_from_hint"].is_number());
+        let details = tool_error.details.as_ref().unwrap();
+        let candidates = details["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), expected_candidates, "case={case}");
+        for candidate in candidates {
+            assert!(candidate["line_number"].is_number(), "case={case}");
+            assert!(candidate["distance_from_hint"].is_number(), "case={case}");
+        }
+        if let Some(distance) = expected_distance {
+            assert!(
+                candidates
+                    .iter()
+                    .any(|candidate| candidate["distance_from_hint"] == distance),
+                "case={case}: expected candidate with distance_from_hint={distance}"
+            );
+        }
     }
 }
 
@@ -2049,226 +1857,44 @@ async fn apply_patch_uses_line_hint_when_window_has_unique_match() {
 }
 
 #[tokio::test]
-async fn apply_patch_preserves_ambiguous_context_when_hint_window_is_not_unique() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "target\nnear\ntarget\n")
-        .await
-        .unwrap();
+async fn apply_patch_multiple_hunks_same_file_tracks_line_offsets() {
+    for (case, initial, patch, expected) in [
+        (
+            "first_hunk_inserts_lines",
+            "header\nmiddle\nfooter\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,3 @@\n header\n+inserted_a\n+inserted_b\n middle\n@@ -3,1 +5,1 @@\n-footer\n+FOOTER\n",
+            "header\ninserted_a\ninserted_b\nmiddle\nFOOTER\n",
+        ),
+        (
+            "first_hunk_removes_lines",
+            "header\nline_a\nline_b\nmiddle\nfooter\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,3 +1,1 @@\n header\n-line_a\n-line_b\n middle\n@@ -5,1 +3,1 @@\n-footer\n+FOOTER\n",
+            "header\nmiddle\nFOOTER\n",
+        ),
+        (
+            "replace_with_different_count",
+            "alpha\nbeta\ngamma\ndelta\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,3 @@\n-alpha\n+alpha_a\n+alpha_b\n+alpha_c\n beta\n@@ -3,2 +5,1 @@\n-gamma\n-delta\n+GAMMA\n",
+            "alpha_a\nalpha_b\nalpha_c\nbeta\nGAMMA\n",
+        ),
+        (
+            "stale_line_numbers",
+            "one\ntwo\nthree\nfour\nfive\n",
+            "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n two\n@@ -5,1 +5,1 @@\n-five\n+FIVE\n",
+            "ONE\ntwo\nthree\nfour\nFIVE\n",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        tokio::fs::write(&file, initial).await.unwrap();
 
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -2,1 +2,1 @@
--target
-+changed
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "ambiguous_context");
-}
-
-#[tokio::test]
-async fn apply_patch_reports_candidates_near_hint() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "repeat\nline\nrepeat\nline\nrepeat\n")
-        .await
-        .unwrap();
-
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -2,1 +2,1 @@
--repeat
-+changed
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "ambiguous_context");
-
-    // "repeat" occurs 3 times in the file
-    let details = tool_error.details.as_ref().unwrap();
-    let candidates = details["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 3);
-
-    // hint is line 2 (which is "line"), but "repeat" is at lines 1, 3, 5
-    // So the closest candidate to line 2 is line 1 (index 0), which should have distance 1
-    // Actually, the distance calculation is: |candidate_index - hint_index|
-    // hint_index = 2 - 1 = 1, candidates are at indices 0, 2, 4
-    // distances are |0-1|=1, |2-1|=1, |4-1|=3
-    // We should find a candidate with distance 1, not 0
-    assert!(candidates.iter().any(|c| c["distance_from_hint"] == 1));
-}
-
-#[tokio::test]
-async fn apply_patch_handles_stale_line_hint() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "pattern\na\nb\nc\npattern\nx\ny\nz\n")
-        .await
-        .unwrap();
-
-    // hint points to line 42 (far beyond file range), but should still return all candidates
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -42,1 +42,1 @@
--pattern
-+changed
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-    assert_eq!(tool_error.kind, "ambiguous_context");
-
-    // "pattern" occurs 2 times in the file
-    let details = tool_error.details.as_ref().unwrap();
-    let candidates = details["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 2);
-}
-
-#[tokio::test]
-async fn apply_patch_succeeds_with_unique_context() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "unique_before\nunique_target\nunique_after\n")
-        .await
-        .unwrap();
-
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -1,3 +1,3 @@
- unique_before
--unique_target
-+CHANGED
- unique_after
-"#;
-
-    apply_patch(dir.path(), patch).await.unwrap();
-    let content = tokio::fs::read_to_string(&file).await.unwrap();
-    assert_eq!(content, "unique_before\nCHANGED\nunique_after\n");
-}
-
-#[tokio::test]
-async fn apply_patch_rejects_empty_hunk_line_without_prefix() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "line1\nline2\nline3\n")
-        .await
-        .unwrap();
-
-    // Patch with an empty line that lacks the required space prefix
-    let patch = r#"--- a/sample.txt
-+++ b/sample.txt
-@@ -1,3 +1,3 @@
- line1
-
-+line2_modified
- line3
-"#;
-
-    let error = apply_patch(dir.path(), patch).await.unwrap_err();
-    let tool_error = patch_tool_error(&error);
-
-    // Verify the syntax error category and specific rule
-    assert_eq!(tool_error.kind, "invalid_patch_syntax");
-    let details = tool_error.details.as_ref().unwrap();
-    assert_eq!(details["rule"], "invalid_hunk_empty_line");
-
-    // Verify the error message contains helpful context
-    let error_message = tool_error.message.to_lowercase();
-    assert!(
-        error_message.contains("empty"),
-        "error should mention empty line"
-    );
-    assert!(
-        error_message.contains("prefix"),
-        "error should mention prefix requirement"
-    );
-    assert!(
-        error_message.contains("space"),
-        "error should suggest space character"
-    );
-}
-
-#[tokio::test]
-async fn apply_patch_multiple_hunks_same_file_first_hunk_inserts_lines() {
-    // First hunk adds 2 lines, shifting the file content down.
-    // Second hunk must locate its context on the modified (longer) file,
-    // verifying offset accumulation in apply_hunks.
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "header\nmiddle\nfooter\n")
-        .await
-        .unwrap();
-
-    let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,3 @@\n header\n+inserted_a\n+inserted_b\n middle\n@@ -3,1 +5,1 @@\n-footer\n+FOOTER\n";
-
-    apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "header\ninserted_a\ninserted_b\nmiddle\nFOOTER\n"
-    );
-}
-
-#[tokio::test]
-async fn apply_patch_multiple_hunks_same_file_first_hunk_removes_lines() {
-    // First hunk removes 2 lines, shifting the file content up.
-    // Second hunk must locate its context on the modified (shorter) file,
-    // verifying offset accumulation in the negative direction.
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "header\nline_a\nline_b\nmiddle\nfooter\n")
-        .await
-        .unwrap();
-
-    let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,3 +1,1 @@\n header\n-line_a\n-line_b\n middle\n@@ -5,1 +3,1 @@\n-footer\n+FOOTER\n";
-
-    apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "header\nmiddle\nFOOTER\n"
-    );
-}
-
-#[tokio::test]
-async fn apply_patch_multiple_hunks_same_file_replace_with_different_count() {
-    // First hunk replaces 1 line with 3 (net +2), second hunk replaces
-    // 2 lines with 1 (net -1). Verifies that offset from the first hunk
-    // does not corrupt the second hunk's context matching.
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "alpha\nbeta\ngamma\ndelta\n")
-        .await
-        .unwrap();
-
-    let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,3 @@\n-alpha\n+alpha_a\n+alpha_b\n+alpha_c\n beta\n@@ -3,2 +5,1 @@\n-gamma\n-delta\n+GAMMA\n";
-
-    apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "alpha_a\nalpha_b\nalpha_c\nbeta\nGAMMA\n"
-    );
-}
-
-#[tokio::test]
-async fn apply_patch_multiple_hunks_same_file_with_stale_line_numbers() {
-    // Two hunks on the same file where old line numbers in the second
-    // hunk reflect the ORIGINAL file (not the post-first-hunk state).
-    // The matcher must still locate unique context by content search,
-    // not by the (now-drifted) line hint. This hunk pair has no net
-    // line count change from hunk 1, testing the normal sequential path.
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("sample.txt");
-    tokio::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n")
-        .await
-        .unwrap();
-
-    let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n two\n@@ -5,1 +5,1 @@\n-five\n+FIVE\n";
-
-    apply_patch(dir.path(), patch).await.unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&file).await.unwrap(),
-        "ONE\ntwo\nthree\nfour\nFIVE\n"
-    );
+        apply_patch(dir.path(), patch)
+            .await
+            .unwrap_or_else(|err| panic!("case={case}: {err}"));
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            expected,
+            "case={case}"
+        );
+    }
 }
