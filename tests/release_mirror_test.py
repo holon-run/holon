@@ -1,14 +1,18 @@
+import ast
 import copy
 import hashlib
+import io
 import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from importlib.util import resolve_name
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from scripts.release_mirror.github import GitHub, no_production_target, sync_release
+from scripts.release_mirror.github import GitHub, sync_release
+from scripts.release_mirror.github import main as mirror_main
 from scripts.release_mirror.local import LocalOrigin
 from scripts.release_mirror.sync import (
     LATEST, MirrorError, UnknownCommit, fixed_key, publish, response_cache_control,
@@ -372,11 +376,42 @@ class SourceTest(unittest.TestCase):
             self.run_sync(automatic=True)
         self.open.assert_not_called()
 
+    def test_actions_runtime_does_not_import_local_fixture(self):
+        package = "scripts.release_mirror"
+        fixture_module = f"{package}.local"
+        modules = Path(__file__).resolve().parents[1] / "scripts" / "release_mirror"
+        for module in sorted(modules.glob("*.py")):
+            if module.stem == "local":
+                continue
+            with self.subTest(module=module.name):
+                for node in ast.walk(ast.parse(module.read_bytes())):
+                    if isinstance(node, ast.Import):
+                        imports = {alias.name for alias in node.names}
+                    elif isinstance(node, ast.ImportFrom):
+                        base = resolve_name("." * node.level + (node.module or ""), package)
+                        imports = {base, *(f"{base}.{alias.name}" for alias in node.names)}
+                    else:
+                        continue
+                    self.assertNotIn(fixture_module, imports)
+
     def test_configured_workflow_fails_without_approved_adapter_before_download(self):
-        with self.assertRaisesRegex(MirrorError, "no approved mirror adapter"):
-            self.run_sync(opener=no_production_target)
+        event_path = self.target.parent / "event.json"
+        event_path.write_text(json.dumps(self.event), encoding="utf-8")
+        target = self.target.with_name("synthetic-target-marker")
+        env = {
+            "HOLON_RELEASE_MIRROR_TARGET": str(target),
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_REF": MAIN,
+        }
+        with patch.dict("os.environ", env, clear=True), patch(
+            "scripts.release_mirror.github.GitHub", return_value=self.api,
+        ), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(mirror_main(), 1)
+        self.assertIn("no approved mirror adapter; no credentials or writes attempted", output.getvalue())
+        self.assertNotIn(target.name, output.getvalue())
         self.assertFalse(any(call.args[0].startswith("releases/assets/") for call in self.api.request.call_args_list))
-        self.assertFalse(self.target.exists())
+        self.assertFalse(target.exists())
 
     def test_missing_metadata_or_download_digest_prevents_writes(self):
         asset = next(asset for asset in self.release["assets"] if asset["name"] == "install.sh")
