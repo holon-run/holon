@@ -1144,8 +1144,8 @@ pub(crate) enum ChildInvocationReason {
     CyclicContinuation,
     #[error("terminal result commit failed")]
     MonitorCommitFailed,
-    #[error("invocation storage is unavailable")]
-    StorageUnavailable,
+    #[error("invocation resolution failed")]
+    ResolutionFailed,
 }
 
 #[derive(Debug)]
@@ -1153,6 +1153,29 @@ pub(crate) enum ChildInvocationResolution {
     Ready(ChildTaskTerminalResult),
     Pending(ChildInvocationReason),
     RecoveryBlocked(ChildInvocationReason),
+}
+
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "d")))]
+#[derive(Default)]
+pub(crate) struct InvocationDiagnosticLog(Mutex<Vec<u8>>);
+
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "d")))]
+impl InvocationDiagnosticLog {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "d")))]
+impl std::io::Write for &InvocationDiagnosticLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -25031,6 +25054,14 @@ mod tests {
     #[cfg(holon_lib_test_shard = "d")]
     #[tokio::test]
     async fn supervised_invocation_diagnostic_retries_after_storage_recovers() {
+        use tracing::instrument::WithSubscriber;
+
+        let output = Arc::new(InvocationDiagnosticLog::default());
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.clone())
+            .finish();
         let (_home, host, mut task) = source_bound_invocation_fixture();
         let parent = host.default_runtime().await.unwrap();
         task.detail.as_mut().unwrap()["source_message_id"] = json!("missing-source");
@@ -25052,14 +25083,41 @@ mod tests {
                 "CREATE TRIGGER reject_recovery_diagnostic BEFORE INSERT ON tasks
              WHEN NEW.task_id = 'task-source-bound'
                AND json_extract(NEW.payload_json, '$.detail.recovery_diagnostic') IS NOT NULL
-             BEGIN SELECT RAISE(ABORT, 'diagnostic storage unavailable'); END;",
+             BEGIN SELECT RAISE(ABORT, 'private trigger detail'); END;",
             )
             .unwrap();
         parent
             .recover_supervised_child_tasks(vec![task.clone()])
+            .with_subscriber(subscriber)
             .await
             .unwrap();
+        let logs = || output.text();
+        let persist_message = "could not persist supervised invocation diagnostic";
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !logs().contains(persist_message) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("diagnostic persistence failure should be logged");
+        // Give the monitor a second poll with the trigger still active.
         tokio::time::sleep(Duration::from_millis(1200)).await;
+        let captured = logs();
+        let mut failures = captured
+            .lines()
+            .filter(|line| line.contains(persist_message));
+        let failure = failures.next().unwrap();
+        for field in [
+            "operation=\"persist\"",
+            "stage=\"resolve\"",
+            "reason=MissingInvocationBinding",
+            "sqlite_code=19",
+            "sqlite_extended_code=1811",
+        ] {
+            assert!(failure.contains(field), "missing {field}: {failure}");
+        }
+        assert!(failures.next().is_none(), "{captured}");
+        assert!(!failure.contains("private trigger detail"));
         let blocked = parent
             .storage()
             .latest_task_record(&task.id)
@@ -25100,6 +25158,7 @@ mod tests {
             parent.storage().latest_task_record(&task.id).unwrap(),
             persisted
         );
+        assert_eq!(logs().matches(persist_message).count(), 1);
         host.shutdown().await.unwrap();
     }
 
