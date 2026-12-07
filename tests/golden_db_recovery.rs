@@ -42,7 +42,7 @@ use tokio::time::{sleep, Duration};
 /// `crates/holon-storage/src/migrations.rs::MIGRATIONS`; the regeneration
 /// test in `crates/holon-runtime/src/host/tests/golden_db_fixture_tests.rs`
 /// fails if the fixtures disagree.
-const HEAD_SCHEMA_VERSION: i64 = 132;
+const HEAD_SCHEMA_VERSION: i64 = 133;
 
 struct SnapshotCase {
     file: &'static str,

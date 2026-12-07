@@ -317,7 +317,7 @@ fn capture_phases(
     Ok(phases)
 }
 
-fn is_digest(value: &str) -> bool {
+pub(super) fn is_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -327,7 +327,7 @@ fn is_digest(value: &str) -> bool {
 /// Verify the historical seal, not a reconstruction from current record bytes.
 /// An unknown member kind could not have been written by the capture code.
 /// Leave it for row-level rejection without including it in the manifest.
-fn validate_capture_digest(
+pub(super) fn validate_capture_digest(
     tx: &Transaction<'_>,
     seed: &str,
     phase: &str,
@@ -966,7 +966,7 @@ fn validate_recovery_origin(
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-struct Fingerprint {
+pub(super) struct Fingerprint {
     content_hash: Option<String>,
     sequence: Option<i64>,
     turn_index: Option<i64>,
@@ -980,7 +980,7 @@ struct Fingerprint {
     frozen_payload_digest: Option<String>,
 }
 
-fn validate_canonical(
+pub(super) fn validate_canonical(
     tx: &Transaction<'_>,
     agent: &str,
     family: Family,
@@ -1062,7 +1062,7 @@ fn validate_canonical(
     Ok(())
 }
 
-fn table(family: Family) -> (&'static str, &'static str) {
+pub(super) fn table(family: Family) -> (&'static str, &'static str) {
     let (_, table, key) = TABLES[family as usize];
     (table, key)
 }

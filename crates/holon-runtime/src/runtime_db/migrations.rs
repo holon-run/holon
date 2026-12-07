@@ -193,6 +193,9 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         RuntimeBackfill::RepairInputEvidenceOwnership => {
             input_evidence_ownership_repair::backfill_tx(transaction)?;
         }
+        RuntimeBackfill::ResealRepairedInputEvidenceCaptures => {
+            input_evidence_ownership_repair::reseal_repaired_captures_tx(transaction)?;
+        }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;
         }

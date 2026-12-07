@@ -4777,6 +4777,11 @@ CREATE TABLE acp_model_requests (
         name: "repair_input_evidence_ownership",
         sql: "",
     },
+    Migration {
+        version: 133,
+        name: "reseal_repaired_input_evidence_captures",
+        sql: "",
+    },
 ];
 
 const CANONICAL_TASK_OWNERSHIP_SCHEMA: &str = r#"
@@ -5134,6 +5139,7 @@ pub enum RuntimeBackfill {
     CanonicalInputEvidenceOwnership,
     CanonicalTaskOwnership,
     RepairInputEvidenceOwnership,
+    ResealRepairedInputEvidenceCaptures,
     DispatchMemory,
 }
 
@@ -5322,6 +5328,9 @@ fn apply_migration_transaction(
         }
         "canonical_task_ownership" => Some(RuntimeBackfill::CanonicalTaskOwnership),
         "repair_input_evidence_ownership" => Some(RuntimeBackfill::RepairInputEvidenceOwnership),
+        "reseal_repaired_input_evidence_captures" => {
+            Some(RuntimeBackfill::ResealRepairedInputEvidenceCaptures)
+        }
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };
@@ -5412,6 +5421,7 @@ fn refresh_retired_work_item_input_evidence(transaction: &Transaction<'_>) -> Re
     if !current_exists && (!seeds_exist || !seed_tables.iter().any(|(_, exists)| *exists)) {
         return Ok(());
     }
+    let mut resealer = InputEvidenceCaptureResealer::new();
 
     // Mirrors RuntimeDb's WorkExecution fingerprint. Only the fixed proofs
     // include the body digest in this JSON; Current stores it separately.
@@ -5490,6 +5500,44 @@ fn refresh_retired_work_item_input_evidence(transaction: &Transaction<'_>) -> Re
                              AND seed_id IN (
                                 SELECT seed_id FROM episode_continuity_seeds WHERE agent_id = ?1
                              )";
+                if *table == "input_evidence_eligibility" {
+                    let mut captures = transaction.prepare_cached(&format!(
+                        "SELECT DISTINCT seed_id, capture_phase, fingerprint_json
+                         FROM {table} WHERE {scope}"
+                    ))?;
+                    let targets = captures
+                        .query_map(params![agent, work], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let mut update = transaction.prepare_cached(&format!(
+                        "UPDATE {table} SET fingerprint_json = ?5
+                         WHERE seed_id = ?1 AND capture_phase = ?2
+                           AND family = 'work_execution' AND record_id = ?3
+                           AND fingerprint_json = ?4"
+                    ))?;
+                    for (seed_id, capture_phase, proof) in targets {
+                        if serde_json::from_str::<Value>(&proof).is_ok_and(|value| value == old) {
+                            resealer.observe_before_mutation(
+                                transaction,
+                                &seed_id,
+                                &capture_phase,
+                            )?;
+                            update.execute(params![
+                                seed_id,
+                                capture_phase,
+                                work,
+                                proof,
+                                new.to_string()
+                            ])?;
+                        }
+                    }
+                    continue;
+                }
                 let mut select = transaction.prepare_cached(&format!(
                     "SELECT DISTINCT fingerprint_json FROM {table} WHERE {scope}"
                 ))?;
@@ -5508,6 +5556,7 @@ fn refresh_retired_work_item_input_evidence(transaction: &Transaction<'_>) -> Re
             }
         }
     }
+    resealer.reseal_all(transaction)?;
     Ok(())
 }
 
@@ -5591,6 +5640,7 @@ fn refresh_retired_outcome_input_evidence_tx(
     } else {
         ""
     };
+    let mut resealer = InputEvidenceCaptureResealer::new();
     for (table, sql) in [
         (
             "input_evidence_eligibility",
@@ -5618,9 +5668,43 @@ fn refresh_retired_outcome_input_evidence_tx(
         ),
     ] {
         if table_exists_tx(transaction, table)? {
+            if table == "input_evidence_eligibility" {
+                let targets = if seed_scope.is_empty() {
+                    let mut select = transaction.prepare(
+                        "SELECT DISTINCT seed_id, capture_phase
+                         FROM input_evidence_eligibility
+                         WHERE family = 'outcome' AND record_id = ?1",
+                    )?;
+                    let rows = select
+                        .query_map(params![outcome_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    rows
+                } else {
+                    let mut select = transaction.prepare(
+                        "SELECT DISTINCT seed_id, capture_phase
+                         FROM input_evidence_eligibility
+                         WHERE family = 'outcome' AND record_id = ?1
+                           AND seed_id IN (
+                             SELECT seed_id FROM episode_continuity_seeds WHERE agent_id = ?2
+                           )",
+                    )?;
+                    let rows = select
+                        .query_map(params![outcome_id, agent_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    rows
+                };
+                for (seed_id, capture_phase) in targets {
+                    resealer.observe_before_mutation(transaction, &seed_id, &capture_phase)?;
+                }
+            }
             transaction.execute(&sql, params![payload_bytes, &digest, outcome_id, agent_id])?;
         }
     }
+    resealer.reseal_all(transaction)?;
     if table_exists_tx(transaction, "input_evidence_current")? {
         transaction.execute(
             "UPDATE input_evidence_current
@@ -6388,6 +6472,7 @@ fn repair_turn_fingerprints_eligibility(
         payload_digest: String,
     }
     let mut cursor = (String::new(), String::new(), String::new());
+    let mut resealer = InputEvidenceCaptureResealer::new();
     loop {
         let mut repairs = Vec::new();
         let mut rows = scan.query(params![cursor.0, cursor.1, cursor.2])?;
@@ -6418,9 +6503,15 @@ fn repair_turn_fingerprints_eligibility(
         }
         drop(rows);
         if !advanced {
+            resealer.reseal_all(transaction)?;
             return Ok(());
         }
         for pending in repairs {
+            resealer.observe_before_mutation(
+                transaction,
+                &pending.seed_id,
+                &pending.capture_phase,
+            )?;
             repair.execute(params![
                 pending.payload_bytes,
                 pending.payload_digest,
@@ -6810,6 +6901,7 @@ fn repair_terminal_turn_fingerprints_eligibility(
         payload_digest: String,
     }
     let mut cursor = (String::new(), String::new(), String::new());
+    let mut resealer = InputEvidenceCaptureResealer::new();
     loop {
         let mut repairs = Vec::new();
         let mut rows = scan.query(params![cursor.0, cursor.1, cursor.2])?;
@@ -6850,9 +6942,15 @@ fn repair_terminal_turn_fingerprints_eligibility(
         }
         drop(rows);
         if !advanced {
+            resealer.reseal_all(transaction)?;
             return Ok(());
         }
         for pending in repairs {
+            resealer.observe_before_mutation(
+                transaction,
+                &pending.seed_id,
+                &pending.capture_phase,
+            )?;
             repair.execute(params![
                 pending.payload_bytes,
                 pending.payload_digest,
@@ -7227,6 +7325,7 @@ fn repair_repair_tool_work_execution_fingerprints_eligibility(
         stored_fingerprint_json: String,
     }
     let mut cursor = (String::new(), String::new(), String::new());
+    let mut resealer = InputEvidenceCaptureResealer::new();
     loop {
         let mut repairs = Vec::new();
         let mut rows = scan.query(params![cursor.0, cursor.1, cursor.2])?;
@@ -7289,9 +7388,15 @@ fn repair_repair_tool_work_execution_fingerprints_eligibility(
         }
         drop(rows);
         if !advanced {
+            resealer.reseal_all(transaction)?;
             return Ok(());
         }
         for pending in repairs {
+            resealer.observe_before_mutation(
+                transaction,
+                &pending.seed_id,
+                &pending.capture_phase,
+            )?;
             repair.execute(params![
                 pending.seed_id,
                 pending.capture_phase,
@@ -7302,6 +7407,390 @@ fn repair_repair_tool_work_execution_fingerprints_eligibility(
             counters.repaired_repair_tool_work_execution_eligibility += 1;
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureSealStyle {
+    WithProofs,
+    WithoutProofs,
+    FirstImportWithProofs,
+    FirstImportWithoutProofs,
+}
+
+/// Reseals `input_evidence_captures.metadata_digest` for captures whose
+/// `input_evidence_eligibility` rows are rewritten in place by a schema
+/// migration. Only captures whose pre-mutation digest already matched are
+/// resealed (fail-closed).
+struct InputEvidenceCaptureResealer {
+    captures: std::collections::BTreeMap<(String, String), CaptureSealStyle>,
+}
+
+impl InputEvidenceCaptureResealer {
+    fn new() -> Self {
+        Self {
+            captures: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn observe_before_mutation(
+        &mut self,
+        transaction: &Transaction<'_>,
+        seed_id: &str,
+        capture_phase: &str,
+    ) -> Result<()> {
+        let key = (seed_id.to_owned(), capture_phase.to_owned());
+        if self.captures.contains_key(&key) {
+            return Ok(());
+        }
+        if let Some(style) = matching_capture_seal_style_tx(transaction, seed_id, capture_phase)? {
+            self.captures.insert(key, style);
+        }
+        Ok(())
+    }
+
+    fn reseal_all(&self, transaction: &Transaction<'_>) -> Result<()> {
+        for ((seed_id, capture_phase), style) in &self.captures {
+            let Some(next) =
+                compute_capture_digest_for_style_tx(transaction, seed_id, capture_phase, *style)?
+            else {
+                continue;
+            };
+            transaction.execute(
+                "UPDATE input_evidence_captures
+                 SET metadata_digest = ?3
+                 WHERE seed_id = ?1 AND capture_phase = ?2",
+                params![seed_id, capture_phase, next],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn capture_family_rank(family: &str) -> Option<(u8, &'static str)> {
+    Some(match family {
+        "message" => (0, "message"),
+        "turn" => (1, "turn"),
+        "tool_execution" => (2, "tool_execution"),
+        "brief" => (3, "brief"),
+        "transcript" => (4, "transcript"),
+        "attempt" => (5, "attempt"),
+        "outcome" => (6, "outcome"),
+        "work_execution" => (7, "work_execution"),
+        _ => return None,
+    })
+}
+
+#[derive(serde::Serialize)]
+struct CaptureManifestKey {
+    family: &'static str,
+    id: String,
+}
+
+fn load_capture_manifest_tx(
+    transaction: &Transaction<'_>,
+    seed_id: &str,
+    capture_phase: &str,
+) -> Result<Vec<(CaptureManifestKey, String, Option<String>)>> {
+    let has_attempts = table_exists_tx(transaction, "input_evidence_seed_attempt_turns")?;
+    let mut rows_vec: Vec<(u8, CaptureManifestKey, String, Option<String>)> = Vec::new();
+    if has_attempts {
+        let mut stmt = transaction.prepare_cached(
+            "SELECT e.family, e.record_id, e.fingerprint_json, a.proof_json
+             FROM input_evidence_eligibility e
+             LEFT JOIN input_evidence_seed_attempt_turns a
+               ON a.seed_id = e.seed_id
+              AND a.capture_phase = e.capture_phase
+              AND e.family = 'attempt'
+              AND a.attempt_id = e.record_id
+             WHERE e.seed_id = ?1 AND e.capture_phase = ?2",
+        )?;
+        let mut rows = stmt.query(params![seed_id, capture_phase])?;
+        while let Some(row) = rows.next()? {
+            let Some((rank, family)) = row.get_ref(0)?.as_str().ok().and_then(capture_family_rank)
+            else {
+                continue;
+            };
+            rows_vec.push((
+                rank,
+                CaptureManifestKey {
+                    family,
+                    id: row.get(1)?,
+                },
+                row.get(2)?,
+                row.get(3)?,
+            ));
+        }
+    } else {
+        let mut stmt = transaction.prepare_cached(
+            "SELECT family, record_id, fingerprint_json
+             FROM input_evidence_eligibility
+             WHERE seed_id = ?1 AND capture_phase = ?2",
+        )?;
+        let mut rows = stmt.query(params![seed_id, capture_phase])?;
+        while let Some(row) = rows.next()? {
+            let Some((rank, family)) = row.get_ref(0)?.as_str().ok().and_then(capture_family_rank)
+            else {
+                continue;
+            };
+            rows_vec.push((
+                rank,
+                CaptureManifestKey {
+                    family,
+                    id: row.get(1)?,
+                },
+                row.get(2)?,
+                None,
+            ));
+        }
+    }
+    rows_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    Ok(rows_vec
+        .into_iter()
+        .map(|(_, key, fp, proof)| (key, fp, proof))
+        .collect())
+}
+
+fn load_capture_pairs_tx(
+    transaction: &Transaction<'_>,
+    table: &str,
+    sql: &str,
+    seed_id: &str,
+    capture_phase: &str,
+) -> Result<Vec<(String, String)>> {
+    if !table_exists_tx(transaction, table)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = transaction.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(params![seed_id, capture_phase], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_first_import_pairs_tx(
+    transaction: &Transaction<'_>,
+    seed_id: &str,
+    capture_phase: &str,
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>)> {
+    let sources = if table_exists_tx(transaction, "input_evidence_execution_seed_sources")?
+        && table_exists_tx(transaction, "episode_continuity_seeds")?
+        && table_exists_tx(transaction, "execution_protocol_attempts")?
+    {
+        load_capture_pairs_tx(
+            transaction,
+            "input_evidence_execution_seed_sources",
+            "WITH selected AS (
+               SELECT e.record_id AS id
+               FROM input_evidence_eligibility e
+               WHERE e.seed_id = ?1 AND e.capture_phase = ?2
+                 AND e.mandatory = 1 AND e.family = 'message'
+               UNION
+               SELECT json_extract(
+                   CASE WHEN json_valid(a.payload_json) THEN a.payload_json END,
+                   '$.source_message_id')
+               FROM input_evidence_eligibility e
+               JOIN episode_continuity_seeds s ON s.seed_id = e.seed_id
+               JOIN execution_protocol_attempts a
+                 ON a.agent_id = s.agent_id AND a.attempt_id = e.record_id
+               WHERE e.seed_id = ?1 AND e.capture_phase = ?2
+                 AND e.mandatory = 1 AND e.family = 'attempt'
+             )
+             SELECT o.source_message_id, o.content_digest
+             FROM input_evidence_execution_seed_sources o
+             JOIN selected ON selected.id = o.source_message_id
+             WHERE o.seed_id = ?1
+             ORDER BY o.source_message_id",
+            seed_id,
+            capture_phase,
+        )?
+    } else {
+        Vec::new()
+    };
+    let work = if table_exists_tx(transaction, "input_evidence_execution_seed_work")?
+        && table_exists_tx(transaction, "episode_continuity_imports")?
+        && table_exists_tx(transaction, "episode_continuity_seeds")?
+        && table_exists_tx(transaction, "messages")?
+    {
+        load_capture_pairs_tx(
+            transaction,
+            "input_evidence_execution_seed_work",
+            "WITH selected AS (
+               SELECT j.value AS id
+               FROM episode_continuity_imports i
+               JOIN json_each(
+                 CASE WHEN json_valid(i.roots_json) THEN i.roots_json END,
+                 '$.work_item_ids') j
+               WHERE i.seed_id = ?1 AND j.type = 'text'
+               UNION
+               SELECT e.record_id
+               FROM input_evidence_eligibility e
+               WHERE e.seed_id = ?1 AND e.capture_phase = ?2
+                 AND e.mandatory = 1 AND e.family = 'work_execution'
+               UNION
+               SELECT json_extract(
+                   CASE WHEN json_valid(m.payload_json) THEN m.payload_json END,
+                   '$.work_item_id')
+               FROM input_evidence_eligibility e
+               JOIN episode_continuity_seeds s ON s.seed_id = e.seed_id
+               JOIN messages m
+                 ON m.agent_id = s.agent_id AND m.message_id = e.record_id
+               WHERE e.seed_id = ?1 AND e.capture_phase = ?2
+                 AND e.mandatory = 1 AND e.family = 'message'
+             )
+             SELECT o.work_item_id, o.presence
+             FROM input_evidence_execution_seed_work o
+             JOIN selected ON selected.id = o.work_item_id
+             WHERE o.seed_id = ?1
+             ORDER BY o.work_item_id",
+            seed_id,
+            capture_phase,
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok((sources, work))
+}
+
+fn hash_capture_manifest(
+    manifest: &[(CaptureManifestKey, String, Option<String>)],
+    sources: &[(String, String)],
+    work: &[(String, String)],
+    include_proofs: bool,
+) -> Result<String> {
+    let source_digest = bytes_sha256_hex(&serde_json::to_vec(sources)?);
+    let work_digest = bytes_sha256_hex(&serde_json::to_vec(work)?);
+    if include_proofs {
+        Ok(bytes_sha256_hex(&serde_json::to_vec(&(
+            manifest,
+            &source_digest,
+            &work_digest,
+        ))?))
+    } else {
+        let stripped: Vec<(&CaptureManifestKey, &str, Option<&str>)> = manifest
+            .iter()
+            .map(|(k, fp, _)| (k, fp.as_str(), None))
+            .collect();
+        Ok(bytes_sha256_hex(&serde_json::to_vec(&(
+            stripped,
+            &source_digest,
+            &work_digest,
+        ))?))
+    }
+}
+
+fn matching_capture_seal_style_tx(
+    transaction: &Transaction<'_>,
+    seed_id: &str,
+    capture_phase: &str,
+) -> Result<Option<CaptureSealStyle>> {
+    if !table_exists_tx(transaction, "input_evidence_captures")? {
+        return Ok(None);
+    }
+    let Some(expected): Option<String> = transaction
+        .prepare_cached(
+            "SELECT metadata_digest FROM input_evidence_captures
+             WHERE seed_id = ?1 AND capture_phase = ?2",
+        )?
+        .query_row(params![seed_id, capture_phase], |row| row.get(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let manifest = load_capture_manifest_tx(transaction, seed_id, capture_phase)?;
+    let sources = load_capture_pairs_tx(
+        transaction,
+        "input_evidence_execution_seed_sources",
+        "SELECT source_message_id, content_digest
+         FROM input_evidence_execution_seed_sources
+         WHERE seed_id = ?1 AND capture_phase = ?2
+         ORDER BY source_message_id",
+        seed_id,
+        capture_phase,
+    )?;
+    let work = load_capture_pairs_tx(
+        transaction,
+        "input_evidence_execution_seed_work",
+        "SELECT work_item_id, presence
+         FROM input_evidence_execution_seed_work
+         WHERE seed_id = ?1 AND capture_phase = ?2
+         ORDER BY work_item_id",
+        seed_id,
+        capture_phase,
+    )?;
+    if hash_capture_manifest(&manifest, &sources, &work, true)? == expected {
+        return Ok(Some(CaptureSealStyle::WithProofs));
+    }
+    if manifest.iter().any(|(_, _, p)| p.is_some())
+        && hash_capture_manifest(&manifest, &sources, &work, false)? == expected
+    {
+        return Ok(Some(CaptureSealStyle::WithoutProofs));
+    }
+    if capture_phase == "first_import" {
+        let (fi_sources, fi_work) =
+            load_first_import_pairs_tx(transaction, seed_id, capture_phase)?;
+        if hash_capture_manifest(&manifest, &fi_sources, &fi_work, true)? == expected {
+            return Ok(Some(CaptureSealStyle::FirstImportWithProofs));
+        }
+        if manifest.iter().any(|(_, _, p)| p.is_some())
+            && hash_capture_manifest(&manifest, &fi_sources, &fi_work, false)? == expected
+        {
+            return Ok(Some(CaptureSealStyle::FirstImportWithoutProofs));
+        }
+    }
+    Ok(None)
+}
+
+fn compute_capture_digest_for_style_tx(
+    transaction: &Transaction<'_>,
+    seed_id: &str,
+    capture_phase: &str,
+    style: CaptureSealStyle,
+) -> Result<Option<String>> {
+    if !table_exists_tx(transaction, "input_evidence_captures")? {
+        return Ok(None);
+    }
+    let manifest = load_capture_manifest_tx(transaction, seed_id, capture_phase)?;
+    let (sources, work, include_proofs) = match style {
+        CaptureSealStyle::WithProofs | CaptureSealStyle::WithoutProofs => {
+            let sources = load_capture_pairs_tx(
+                transaction,
+                "input_evidence_execution_seed_sources",
+                "SELECT source_message_id, content_digest
+                 FROM input_evidence_execution_seed_sources
+                 WHERE seed_id = ?1 AND capture_phase = ?2
+                 ORDER BY source_message_id",
+                seed_id,
+                capture_phase,
+            )?;
+            let work = load_capture_pairs_tx(
+                transaction,
+                "input_evidence_execution_seed_work",
+                "SELECT work_item_id, presence
+                 FROM input_evidence_execution_seed_work
+                 WHERE seed_id = ?1 AND capture_phase = ?2
+                 ORDER BY work_item_id",
+                seed_id,
+                capture_phase,
+            )?;
+            (sources, work, style == CaptureSealStyle::WithProofs)
+        }
+        CaptureSealStyle::FirstImportWithProofs | CaptureSealStyle::FirstImportWithoutProofs => {
+            let (sources, work) = load_first_import_pairs_tx(transaction, seed_id, capture_phase)?;
+            (
+                sources,
+                work,
+                style == CaptureSealStyle::FirstImportWithProofs,
+            )
+        }
+    };
+    Ok(Some(hash_capture_manifest(
+        &manifest,
+        &sources,
+        &work,
+        include_proofs,
+    )?))
 }
 
 fn repair_repair_tool_work_execution_fingerprints_seed_recovery(
