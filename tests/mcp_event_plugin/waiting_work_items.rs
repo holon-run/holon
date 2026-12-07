@@ -71,7 +71,7 @@ async fn subscription_wakes_waiting_work_items(reasons: &'static [&'static str])
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.mcp.installations.insert(
+    config.stored_config.connectors.installations.insert(
         "github-work".into(),
         McpInstallationConfigFile {
             enabled: true,
@@ -92,11 +92,11 @@ async fn subscription_wakes_waiting_work_items(reasons: &'static [&'static str])
     );
     config
         .stored_config
-        .mcp
+        .connectors
         .grants
         .push(McpAgentGrantConfigFile {
             agent_id: "default".into(),
-            installation_id: "github-work".into(),
+            connector_id: "github-work".into(),
             events: vec![McpEventGrantConfigFile {
                 event_name: "github.pr.checks".into(),
                 allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),

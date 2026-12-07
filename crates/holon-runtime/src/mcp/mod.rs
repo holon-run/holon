@@ -11,6 +11,7 @@
 //!   committing pages and checkpoints atomically into `inbox.db`.
 
 pub mod credentials;
+mod http_catalog;
 mod images;
 mod prompt;
 pub mod schema;
@@ -287,7 +288,7 @@ impl McpHostState {
 /// Treats an existing persisted `$HOLON_HOME/config.json` as authoritative so
 /// operator revocations or installation removals take effect immediately without
 /// falling back to stale startup grants/installations in `AppConfig`. Falls back
-/// to `host.config().stored_config.mcp` only when `config.json` does not exist
+/// to `host.config().stored_config.connectors` only when `config.json` does not exist
 /// (for example in in-memory unit tests).
 pub(crate) fn load_effective_mcp_config(host: &RuntimeHost) -> Result<McpConfigFile, McpHostError> {
     let path = persisted_config_path(&host.config().home_dir);
@@ -295,10 +296,10 @@ pub(crate) fn load_effective_mcp_config(host: &RuntimeHost) -> Result<McpConfigF
         .try_exists()
         .map_err(|error| McpHostError::Storage(error.into()))?
     {
-        return Ok(host.config().stored_config.mcp.clone());
+        return Ok(host.config().stored_config.connectors.clone());
     }
     let cfg = load_persisted_config_at(&path).map_err(McpHostError::Storage)?;
-    Ok(cfg.mcp)
+    Ok(cfg.connectors)
 }
 
 impl RuntimeHost {

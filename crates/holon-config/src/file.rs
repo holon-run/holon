@@ -32,8 +32,12 @@ pub struct HolonConfigFile {
     pub x_search: XSearchConfigFile,
     #[serde(default, skip_serializing_if = "AgentTemplatesConfigFile::is_empty")]
     pub agent_templates: AgentTemplatesConfigFile,
-    #[serde(default, skip_serializing_if = "McpConfigFile::is_empty")]
-    pub mcp: McpConfigFile,
+    #[serde(
+        default,
+        alias = "mcp",
+        skip_serializing_if = "ConnectorConfigFile::is_empty"
+    )]
+    pub connectors: ConnectorConfigFile,
 }
 
 pub const DEFAULT_LOCAL_APP_MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;

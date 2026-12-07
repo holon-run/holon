@@ -829,9 +829,8 @@ fn assemble_effective_prompt(
         tool_prompt_context,
     );
     if let Some(content) = mcp_usage {
-        system_sections.push(holon_context::system_prompt::mcp_usage_contract_section(
-            content,
-        ));
+        system_sections
+            .push(holon_context::system_prompt::connector_usage_contract_section(content));
     }
     let context_sections = built_context.sections;
     let rendered_system_prompt = render_sections(&system_sections);

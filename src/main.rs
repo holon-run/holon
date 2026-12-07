@@ -404,7 +404,7 @@ async fn run_runtime_command(command: Commands) -> Result<()> {
         }
         Commands::Agent { command } => handle_agent_command(&config, command).await,
         Commands::Inbox { command } => inbox::handle(config, command).await,
-        Commands::Mcp { command } => mcp::handle(config, command).await,
+        Commands::Connector { command } => mcp::handle(config, command).await,
         Commands::Skills { command } => handle_skills_command(&config, command).await,
         Commands::Template { command } => handle_template_command(&config, command).await,
         Commands::Workspace { command } => handle_workspace_command(&config, command).await,
@@ -8609,7 +8609,7 @@ async fn handle_config_command(command: ConfigCommands) -> Result<()> {
         ConfigCommands::Unset { key } => config_unset_command(key).await,
         ConfigCommands::Providers { command } => handle_config_providers_command(command).await,
         ConfigCommands::Credentials { command } => config_credentials::handle(command).await,
-        ConfigCommands::Mcp { command } => config_mcp::handle(command).await,
+        ConfigCommands::Connector { command } => config_mcp::handle(command).await,
         ConfigCommands::Models { command } => handle_config_models_command(command).await,
         ConfigCommands::ModelProviders { command } => {
             handle_config_model_providers_command(command).await

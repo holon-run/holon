@@ -1312,7 +1312,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2183,6 +2183,7 @@ dependencies = [
  "unicode-casefold",
  "url",
  "uuid",
+ "uxc-client",
  "uxc-mcp",
  "windows-sys 0.61.2",
 ]
@@ -3123,7 +3124,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3956,6 +3957,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -4148,7 +4150,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4795,7 +4797,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5398,9 +5400,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "uxc-client"
+version = "0.23.1"
+source = "git+https://github.com/holon-run/uxc.git?rev=a993f4ba5a88df450eca32d825a7d322c21f03c2#a993f4ba5a88df450eca32d825a7d322c21f03c2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.21.7",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
+ "uxc-mcp",
+]
+
+[[package]]
 name = "uxc-mcp"
 version = "0.23.1"
-source = "git+https://github.com/holon-run/uxc.git?rev=e3085461093ad89d08a2ceb9ac323d824b978ce6#e3085461093ad89d08a2ceb9ac323d824b978ce6"
+source = "git+https://github.com/holon-run/uxc.git?rev=a993f4ba5a88df450eca32d825a7d322c21f03c2#a993f4ba5a88df450eca32d825a7d322c21f03c2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5654,7 +5675,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

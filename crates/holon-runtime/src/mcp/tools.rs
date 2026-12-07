@@ -7,8 +7,8 @@
 
 use super::{
     credentials::{build_connect_options, build_connect_options_with_fingerprint},
-    load_effective_mcp_config, schema, McpHostError, McpInstallationListResult, McpToolCallOutcome,
-    McpToolListResult, McpToolSummary,
+    http_catalog, load_effective_mcp_config, schema, McpHostError, McpInstallationListResult,
+    McpToolCallOutcome, McpToolListResult, McpToolSummary,
 };
 use crate::host::RuntimeHost;
 use holon_config::{McpConfigFile, McpGrantError, McpInstallationConfigFile, McpSessionScope};
@@ -92,7 +92,7 @@ async fn evict_on_grant_error(
             // If this agent has no remaining tool grants on the installation,
             // evict its per_agent session immediately.
             let agent_has_any_tool = cfg.grants.iter().any(|g| {
-                g.installation_id == installation_id
+                g.connector_id == installation_id
                     && g.matches_agent(agent_id)
                     && !g.tools.is_empty()
             });
@@ -111,7 +111,7 @@ async fn evict_on_grant_error(
             let any_tool_grant = cfg
                 .grants
                 .iter()
-                .any(|g| g.installation_id == installation_id && !g.tools.is_empty());
+                .any(|g| g.connector_id == installation_id && !g.tools.is_empty());
             if !any_tool_grant {
                 let shared_prefix =
                     session_scope_prefix(McpSessionScope::Shared, agent_id, installation_id);
@@ -252,6 +252,31 @@ pub(crate) async fn list_tools(
     };
     let installation_id = installation_id.trim();
 
+    if !installation.transport.is_mcp() {
+        let home = &host.config().home_dir;
+        let http_catalog::Discovery {
+            service, mut tools, ..
+        } = http_catalog::discover(
+            home,
+            installation_id,
+            installation,
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+        .await?;
+        log_refresh_failure(
+            installation_id,
+            schema::write_http_catalog(home, installation_id, installation, service, &tools)
+                .map_err(McpHostError::from),
+        );
+        if let Some(allowed) = filter {
+            tools.retain(|tool| allowed.contains(&tool.name));
+        }
+        return Ok(McpToolListResult {
+            installation_id: installation_id.to_string(),
+            tools,
+        });
+    }
+
     let tools = if installation.idle_ttl_secs() > 0 {
         host.inner.mcp_host.ensure_session_reaper_started();
         let (options, credential_fingerprint) = build_connect_options_with_fingerprint(
@@ -351,7 +376,7 @@ pub(crate) async fn call_tool(
     if let Some(ref args) = arguments {
         if !args.is_object() {
             return Err(McpHostError::InvalidArguments(
-                "MCP tool arguments must be a JSON object".to_string(),
+                "tool arguments must be a JSON object".to_string(),
             ));
         }
     }
@@ -365,6 +390,50 @@ pub(crate) async fn call_tool(
         }
     };
     let installation_id = installation_id.trim();
+
+    if !installation.transport.is_mcp() {
+        let home = &host.config().home_dir;
+        let result = http_catalog::invoke(
+            home,
+            installation_id,
+            installation,
+            tool_name,
+            arguments.unwrap_or(Value::Null),
+            host.inner.mcp_host.credential_lock.clone(),
+        )
+        .await?;
+        log_refresh_failure(
+            installation_id,
+            async {
+                if schema::read_manifest(home, installation_id)?.is_none() {
+                    let http_catalog::Discovery { service, tools, .. } = http_catalog::discover(
+                        home,
+                        installation_id,
+                        installation,
+                        host.inner.mcp_host.credential_lock.clone(),
+                    )
+                    .await?;
+                    schema::write_http_catalog(
+                        home,
+                        installation_id,
+                        installation,
+                        service,
+                        &tools,
+                    )?;
+                }
+                Ok(())
+            }
+            .await,
+        );
+        return Ok(McpToolCallOutcome {
+            installation_id: installation_id.to_string(),
+            tool_name: tool_name.to_string(),
+            is_error: false,
+            content: Vec::new(),
+            structured_content: Some(result),
+            meta: None,
+        });
+    }
 
     let outcome = if installation.idle_ttl_secs() > 0 {
         host.inner.mcp_host.ensure_session_reaper_started();

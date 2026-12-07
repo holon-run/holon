@@ -1978,6 +1978,7 @@ dependencies = [
  "unicode-casefold",
  "url",
  "uuid",
+ "uxc-client",
  "uxc-mcp",
  "windows-sys 0.61.2",
 ]
@@ -3543,6 +3544,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -4904,9 +4906,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "uxc-client"
+version = "0.23.1"
+source = "git+https://github.com/holon-run/uxc.git?rev=a993f4ba5a88df450eca32d825a7d322c21f03c2#a993f4ba5a88df450eca32d825a7d322c21f03c2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.21.7",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
+ "uxc-mcp",
+]
+
+[[package]]
 name = "uxc-mcp"
 version = "0.23.1"
-source = "git+https://github.com/holon-run/uxc.git?rev=e3085461093ad89d08a2ceb9ac323d824b978ce6#e3085461093ad89d08a2ceb9ac323d824b978ce6"
+source = "git+https://github.com/holon-run/uxc.git?rev=a993f4ba5a88df450eca32d825a7d322c21f03c2#a993f4ba5a88df450eca32d825a7d322c21f03c2"
 dependencies = [
  "anyhow",
  "async-trait",

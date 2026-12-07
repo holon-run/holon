@@ -1,8 +1,8 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
     cli::{
-        InboxCommands, InboxReadOptions, InboxSubCommands, InboxSubDelivery, InboxWebhookCommands,
-        InboxWebhookPolicy,
+        InboxCommands, InboxReadOptions, InboxSubCommands, InboxSubDelivery, InboxSubscribeArgs,
+        InboxWebhookCommands, InboxWebhookPolicy,
     },
     client::LocalClient,
     config::AppConfig,
@@ -23,6 +23,7 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
         | InboxCommands::Read { agent, .. }
         | InboxCommands::Ack { agent, .. }
         | InboxCommands::Webhook { agent, .. }
+        | InboxCommands::Subscribe { agent, .. }
         | InboxCommands::Sub { agent, .. } => agent.as_deref(),
     };
     let agent_id = match explicit_agent.or(caller.as_deref()) {
@@ -136,10 +137,14 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                     .await?
             }
         },
-        InboxCommands::Sub { command, .. } => match command {
-            InboxSubCommands::Add {
+        InboxCommands::Subscribe { subscription, .. }
+        | InboxCommands::Sub {
+            command: InboxSubCommands::Add(subscription),
+            ..
+        } => {
+            let InboxSubscribeArgs {
                 event_name,
-                installation,
+                connector,
                 args,
                 args_json,
                 policy,
@@ -148,68 +153,75 @@ pub(super) async fn handle(config: AppConfig, command: InboxCommands) -> Result<
                 delivery,
                 retire_on_terminal,
                 ttl,
-            } => {
-                if event_name.trim().is_empty() {
-                    bail!("event_name must not be empty");
-                }
-                let arguments =
-                    super::mcp::parse_key_value_and_json_args(&args, args_json.as_deref())?;
-                let mut body = json!({
-                    "event_name": event_name,
-                    "arguments": Value::Object(arguments),
-                });
-                if let Some(installation_id) = installation {
-                    body["installation_id"] = json!(installation_id);
-                }
-                if let Some(policy) = policy {
-                    body["policy"] = match policy {
-                        InboxWebhookPolicy::Coalesced => json!("coalesced"),
-                        InboxWebhookPolicy::Quiet => json!("quiet"),
-                    };
-                }
-                if let Some(quiet_window_ms) = quiet_window_ms {
-                    body["quiet_window_ms"] = json!(quiet_window_ms);
-                }
-                if let Some(max_hold_ms) = max_hold_ms {
-                    body["max_hold_ms"] = json!(max_hold_ms);
-                }
-                if let Some(delivery) = delivery {
-                    body["delivery"] = match delivery {
-                        InboxSubDelivery::Auto => json!("auto"),
-                        InboxSubDelivery::Poll => json!("poll"),
-                        InboxSubDelivery::Stream => json!("stream"),
-                    };
-                }
-                if let Some(retire) = retire_on_terminal {
-                    body["retire_on_terminal"] = json!(retire);
-                }
-                if let Some(raw_ttl) = ttl {
-                    body["ttl_ms"] = json!(parse_duration_ms(&raw_ttl)?);
-                }
-                client
-                    .post_control_json(&format!("{}/subscriptions", url.path()), &body)
-                    .await?
+            } = subscription;
+            if event_name.trim().is_empty() {
+                bail!("event_name must not be empty");
             }
-            InboxSubCommands::List => {
-                client
-                    .get_control_json(&format!("{}/subscriptions", url.path()))
-                    .await?
+            let arguments = super::mcp::parse_key_value_and_json_args(&args, args_json.as_deref())?;
+            let mut body = json!({
+                "event_name": event_name,
+                "arguments": Value::Object(arguments),
+            });
+            if let Some(installation_id) = connector {
+                body["installation_id"] = json!(installation_id);
             }
-            InboxSubCommands::Status { binding_id } => {
-                super::mcp::validate_segment(&binding_id, "subscription binding ID")?;
-                url.path_segments_mut()
-                    .map_err(|_| anyhow!("failed to construct inbox subscription path"))?
-                    .extend(["subscriptions", &binding_id]);
-                client.get_control_json(url.path()).await?
+            if let Some(policy) = policy {
+                body["policy"] = match policy {
+                    InboxWebhookPolicy::Coalesced => json!("coalesced"),
+                    InboxWebhookPolicy::Quiet => json!("quiet"),
+                };
             }
-            InboxSubCommands::Remove { binding_id } => {
-                super::mcp::validate_segment(&binding_id, "subscription binding ID")?;
-                url.path_segments_mut()
-                    .map_err(|_| anyhow!("failed to construct inbox subscription path"))?
-                    .extend(["subscriptions", &binding_id]);
-                client.delete_control_json(url.path(), &json!({})).await?
+            if let Some(quiet_window_ms) = quiet_window_ms {
+                body["quiet_window_ms"] = json!(quiet_window_ms);
             }
-        },
+            if let Some(max_hold_ms) = max_hold_ms {
+                body["max_hold_ms"] = json!(max_hold_ms);
+            }
+            if let Some(delivery) = delivery {
+                body["delivery"] = match delivery {
+                    InboxSubDelivery::Auto => json!("auto"),
+                    InboxSubDelivery::Poll => json!("poll"),
+                    InboxSubDelivery::Stream => json!("stream"),
+                };
+            }
+            if let Some(retire) = retire_on_terminal {
+                body["retire_on_terminal"] = json!(retire);
+            }
+            if let Some(raw_ttl) = ttl {
+                body["ttl_ms"] = json!(parse_duration_ms(&raw_ttl)?);
+            }
+            client
+                .post_control_json(&format!("{}/subscriptions", url.path()), &body)
+                .await?
+        }
+        InboxCommands::Sub {
+            command: InboxSubCommands::List,
+            ..
+        } => {
+            client
+                .get_control_json(&format!("{}/subscriptions", url.path()))
+                .await?
+        }
+        InboxCommands::Sub {
+            command: InboxSubCommands::Status { binding_id },
+            ..
+        } => {
+            super::mcp::validate_segment(&binding_id, "subscription binding ID")?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct inbox subscription path"))?
+                .extend(["subscriptions", &binding_id]);
+            client.get_control_json(url.path()).await?
+        }
+        InboxCommands::Sub {
+            command: InboxSubCommands::Remove { binding_id },
+            ..
+        } => {
+            super::mcp::validate_segment(&binding_id, "subscription binding ID")?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct inbox subscription path"))?
+                .extend(["subscriptions", &binding_id]);
+            client.delete_control_json(url.path(), &json!({})).await?
+        }
     };
     super::print_json(&response)
 }

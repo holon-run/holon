@@ -487,6 +487,351 @@
     "aliases": []
   },
   {
+    "path": "config.connector",
+    "positionals": [],
+    "flags": [],
+    "aliases": [
+      "mcp"
+    ]
+  },
+  {
+    "path": "config.connector.add",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "close-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connect-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "credential",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "description",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "disabled",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "env",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "exclusive-key",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "graphql",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "header",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "idle-ttl-secs",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "jsonrpc",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "mcp-http",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "mcp-stdio",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "min-poll-interval-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "openapi",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "request-timeout-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "schema-url",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "session-scope",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "per_agent",
+          "shared"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.disable",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.enable",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.grant",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      },
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "allow-arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "delivery",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "poll",
+          "stream"
+        ],
+        "required": false
+      },
+      {
+        "long": "event",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "tool",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.list",
+    "positionals": [],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.remove",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.revoke",
+    "positionals": [
+      {
+        "name": "agent_id",
+        "value_name": "AGENT_ID",
+        "index": null,
+        "required": false
+      },
+      {
+        "name": "installation_id",
+        "value_name": "INSTALLATION_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "event",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "tool",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.show",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "config.connector.sync",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": false
+      }
+    ],
+    "flags": [],
+    "aliases": []
+  },
+  {
     "path": "config.credentials",
     "positionals": [],
     "flags": [],
@@ -916,252 +1261,6 @@
     "aliases": []
   },
   {
-    "path": "config.mcp",
-    "positionals": [],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.add",
-    "positionals": [
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [
-      {
-        "long": "arg",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "close-timeout-ms",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "connect-timeout-ms",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "credential",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "description",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "env",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "http",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "min-poll-interval-ms",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "request-timeout-ms",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "stdio",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      }
-    ],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.disable",
-    "positionals": [
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.enable",
-    "positionals": [
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.grant",
-    "positionals": [
-      {
-        "name": "agent_id",
-        "value_name": "AGENT_ID",
-        "index": null,
-        "required": true
-      },
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [
-      {
-        "long": "allow-arg",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "delivery",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "poll",
-          "stream"
-        ],
-        "required": false
-      },
-      {
-        "long": "event",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "tool",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      }
-    ],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.list",
-    "positionals": [],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.remove",
-    "positionals": [
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.revoke",
-    "positionals": [
-      {
-        "name": "agent_id",
-        "value_name": "AGENT_ID",
-        "index": null,
-        "required": true
-      },
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [
-      {
-        "long": "event",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "tool",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      }
-    ],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.show",
-    "positionals": [
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "config.mcp.sync",
-    "positionals": [
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": false
-      }
-    ],
-    "flags": [],
-    "aliases": []
-  },
-  {
     "path": "config.migrate-model-routes",
     "positionals": [],
     "flags": [
@@ -1491,6 +1590,100 @@
     "path": "config.web-providers",
     "positionals": [],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "connector",
+    "positionals": [],
+    "flags": [],
+    "aliases": [
+      "mcp"
+    ]
+  },
+  {
+    "path": "connector.call",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      },
+      {
+        "name": "tool_name",
+        "value_name": "TOOL_NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-json",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-stdin",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "connector.list",
+    "positionals": [],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
+    "path": "connector.tools",
+    "positionals": [
+      {
+        "name": "connector_id",
+        "value_name": "CONNECTOR_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -2774,6 +2967,13 @@
         "required": false
       },
       {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
         "long": "delivery",
         "short": null,
         "default_value": null,
@@ -2782,13 +2982,6 @@
           "poll",
           "stream"
         ],
-        "required": false
-      },
-      {
-        "long": "installation",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
         "required": false
       },
       {
@@ -2865,6 +3058,100 @@
       }
     ],
     "flags": [],
+    "aliases": []
+  },
+  {
+    "path": "inbox.subscribe",
+    "positionals": [
+      {
+        "name": "event_name",
+        "value_name": "EVENT_NAME",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "agent",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "arg",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "args-json",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "connector",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "delivery",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "auto",
+          "poll",
+          "stream"
+        ],
+        "required": false
+      },
+      {
+        "long": "max-hold-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "policy",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "coalesced",
+          "quiet"
+        ],
+        "required": false
+      },
+      {
+        "long": "quiet-window-ms",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "retire-on-terminal",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
+        "long": "ttl",
+        "short": null,
+        "default_value": null,
+        "possible_values": null,
+        "required": false
+      }
+    ],
     "aliases": []
   },
   {
@@ -2945,98 +3232,6 @@
       },
       {
         "long": "quiet-window-ms",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      }
-    ],
-    "aliases": []
-  },
-  {
-    "path": "mcp",
-    "positionals": [],
-    "flags": [],
-    "aliases": []
-  },
-  {
-    "path": "mcp.call",
-    "positionals": [
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      },
-      {
-        "name": "tool_name",
-        "value_name": "TOOL_NAME",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [
-      {
-        "long": "agent",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "arg",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "args-json",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      },
-      {
-        "long": "args-stdin",
-        "short": null,
-        "default_value": null,
-        "possible_values": [
-          "true",
-          "false"
-        ],
-        "required": false
-      }
-    ],
-    "aliases": []
-  },
-  {
-    "path": "mcp.list",
-    "positionals": [],
-    "flags": [
-      {
-        "long": "agent",
-        "short": null,
-        "default_value": null,
-        "possible_values": null,
-        "required": false
-      }
-    ],
-    "aliases": []
-  },
-  {
-    "path": "mcp.tools",
-    "positionals": [
-      {
-        "name": "installation_id",
-        "value_name": "INSTALLATION_ID",
-        "index": null,
-        "required": true
-      }
-    ],
-    "flags": [
-      {
-        "long": "agent",
         "short": null,
         "default_value": null,
         "possible_values": null,

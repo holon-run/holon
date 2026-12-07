@@ -1,18 +1,19 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
-    cli::McpCommands, client::LocalClient, config::AppConfig, types::ids::validate_agent_id_format,
+    cli::ConnectorCommands, client::LocalClient, config::AppConfig,
+    types::ids::validate_agent_id_format,
 };
 use serde_json::{json, Map, Value};
 use std::io::{self, Read};
 use url::Url;
 
-pub(super) async fn handle(config: AppConfig, command: McpCommands) -> Result<()> {
+pub(super) async fn handle(config: AppConfig, command: ConnectorCommands) -> Result<()> {
     let caller = super::inbox::caller_agent_id()?;
     let client = LocalClient::new(config)?.with_caller_agent_id(caller.clone())?;
     let explicit_agent = match &command {
-        McpCommands::List { agent }
-        | McpCommands::Tools { agent, .. }
-        | McpCommands::Call { agent, .. } => agent.as_deref(),
+        ConnectorCommands::List { agent }
+        | ConnectorCommands::Tools { agent, .. }
+        | ConnectorCommands::Call { agent, .. } => agent.as_deref(),
     };
     let agent_id = match explicit_agent.or(caller.as_deref()) {
         Some(agent) => agent.to_owned(),
@@ -23,31 +24,30 @@ pub(super) async fn handle(config: AppConfig, command: McpCommands) -> Result<()
     };
     validate_agent_id_format(&agent_id)?;
 
+    // Keep using the existing control routes for compatibility.
     let mut url = Url::parse("http://localhost")?;
     url.path_segments_mut()
-        .map_err(|_| anyhow!("failed to construct mcp path"))?
+        .map_err(|_| anyhow!("failed to construct connector path"))?
         .extend(["control", "agents", &agent_id, "mcp", "installations"]);
 
     let response: Value = match command {
-        McpCommands::List { .. } => client.get_control_json(url.path()).await?,
-        McpCommands::Tools {
-            installation_id, ..
-        } => {
-            validate_segment(&installation_id, "installation ID")?;
+        ConnectorCommands::List { .. } => client.get_control_json(url.path()).await?,
+        ConnectorCommands::Tools { connector_id, .. } => {
+            validate_segment(&connector_id, "connector ID")?;
             url.path_segments_mut()
-                .map_err(|_| anyhow!("failed to construct mcp tools path"))?
-                .extend([&installation_id, "tools"]);
+                .map_err(|_| anyhow!("failed to construct connector tools path"))?
+                .extend([&connector_id, "tools"]);
             client.get_control_json(url.path()).await?
         }
-        McpCommands::Call {
-            installation_id,
+        ConnectorCommands::Call {
+            connector_id,
             tool_name,
             args,
             args_json,
             args_stdin,
             ..
         } => {
-            validate_segment(&installation_id, "installation ID")?;
+            validate_segment(&connector_id, "connector ID")?;
             if tool_name.trim().is_empty() {
                 bail!("tool_name must not be empty");
             }
@@ -57,8 +57,8 @@ pub(super) async fn handle(config: AppConfig, command: McpCommands) -> Result<()
                 parse_key_value_and_json_args(&args, args_json.as_deref())?
             };
             url.path_segments_mut()
-                .map_err(|_| anyhow!("failed to construct mcp tool call path"))?
-                .extend([&installation_id, "tools", "call"]);
+                .map_err(|_| anyhow!("failed to construct connector tool call path"))?
+                .extend([&connector_id, "tools", "call"]);
             let body = if arguments.is_empty() && args_json.is_none() && !args_stdin {
                 json!({ "tool_name": tool_name })
             } else {
