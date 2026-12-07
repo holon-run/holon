@@ -152,10 +152,12 @@ construction only when all three conditions hold:
 An unproven scope or write outcome does not qualify. This constructor rule does
 not broaden isolation to the later bootstrap wait. Publication of previously
 acknowledged state does not publish a partially built runtime. The configured
-default agent has no startup exception: if isolated, startup reports a
-`NoActiveDefaultAgent` warning while healthy agents can still serve. The
-zero-quarantine upgrade gate is unchanged; a healthy candidate with any
-quarantined agents does not pass.
+default agent has no startup exception: if isolated, the daemon logs a
+`NoActiveDefaultAgent` warning during startup while healthy agents can still
+serve. The live quarantine entry appears in the authenticated runtime
+status under `activity.quarantined_agents`, not in startup validation
+warnings. The zero-quarantine upgrade gate is unchanged; a healthy candidate
+with any quarantined agents does not pass.
 
 The host serializes cold activation for the same agent from reconciliation
 through installation, separately from mutation ownership. The general
