@@ -209,6 +209,80 @@ placeholders sit on the `latest` dist-tag until the first stable tag
 publishes real versions; the meta placeholder fails closed with install
 guidance instead of silently installing nothing.
 
+## Stable release mirror contract
+
+The separate `Stable Release Mirror` workflow listens for a successful
+`Release` run. It verifies the upstream run and attempt, the stable tag's
+commit, and the publication time from the successful publish step. It never
+looks up GitHub's latest release. To retry or backfill after a mirror target
+is available, dispatch `Stable Release Mirror` on `main` with the exact
+published `vX.Y.Z` tag. Use manual dispatch if an upstream re-run did not
+republish the Release or if automatic runs were superseded while queued.
+
+The job skips entirely when the repository variable
+`HOLON_RELEASE_MIRROR_TARGET` is unset. It is an opaque target name, not a URL
+or a credential. Do not set it yet: this change provides only a local fixture
+adapter. For a qualified stable release with the variable set, the job fails
+before downloading assets or requesting any mirror write authority. It does
+not change the upstream release.
+
+All keys below are relative to the mirror base (which may include a prefix).
+There is no root-level `latest.json` or alternate pointer.
+
+| Key | JSON or content | Successful response `Cache-Control` |
+| --- | --- | --- |
+| `releases/latest.json` | `{schema_version: 1, tag, manifest_sha256}`; the SHA-256 covers the exact manifest bytes | `public, no-cache, max-age=0, must-revalidate` |
+| `releases/download/<tag>/manifest.json` | `{schema_version: 1, tag, published_at, assets}` | `public, max-age=31536000, immutable` |
+| `releases/download/<tag>/<name>` | Unchanged upstream asset bytes | `public, max-age=31536000, immutable` |
+
+Never serve a stale pointer without origin revalidation. All 404 responses
+use `no-store`, even under a versioned path. Before enabling a CDN, verify
+that a missing object becomes visible immediately after upload, and that
+the next pointer request revalidates after an update.
+
+`published_at` is the upstream UTC RFC 3339 publication time. `assets` is
+sorted by unique basename. Each entry has `name`, `kind`, `platform`, `arch`,
+`size` in bytes, and lowercase hexadecimal `sha256` of the original bytes.
+The schema-version-1 allowlist and enum combinations are:
+
+| Asset name | `kind` | `platform` | `arch` |
+| --- | --- | --- | --- |
+| `holon-linux-amd64.tar.gz` | `cli` | `linux` | `amd64` |
+| `holon-darwin-amd64.tar.gz` | `cli` | `macos` | `amd64` |
+| `holon-darwin-arm64.tar.gz` | `cli` | `macos` | `arm64` |
+| `Holon-<X.Y.Z>.dmg` | `dmg` | `macos` | `universal` |
+| `holon-android-<tag>.apk` | `apk` | `android` | `any` |
+| `install.sh` | `installer` | `any` | `any` |
+| `checksums.txt`, `install.sh.sha256` | `checksum` | `any` | `any` |
+| `Holon-<X.Y.Z>.dmg.sha256` | `checksum` | `macos` | `universal` |
+| `holon-android-<tag>.sha256` | `checksum` | `android` | `any` |
+
+`any` means the file is not selected by that field; `universal` denotes
+the combined macOS amd64/arm64 artifact. Never mirror `appcast.xml`, AABs,
+or upstream JSON. Some checksum files also list excluded assets; the sync
+verifies only the entries for allowlisted payloads and copies the checksum
+files without rewriting them.
+
+The sync verifies staged bytes against GitHub asset digests and the upstream
+checksum files. It creates fixed objects without replacing their contents,
+verifies them from the origin, then creates and verifies the manifest. Only
+then may the exclusive writer compare numeric versions and atomically replace
+the origin pointer. Older versions only backfill; identical retries do not
+replace the pointer. A failed pre-commit attempt leaves the previous pointer
+intact, and a lost commit response requires an origin read-back, not a rollback.
+
+A future target adapter must enforce create-only fixed keys and separate
+pointer write authority scoped to the target prefix. Require a proven single
+writer and short-lived identity (prefer OIDC in a protected `main` environment).
+GitHub job concurrency is not proof of origin exclusivity. Do not grant
+delete, ACL changes, or infrastructure administration to the sync, or export
+credentials to logs or artifacts. Actual storage and CDN acceptance are
+separate from the offline fixture:
+
+```bash
+python3 -m unittest discover -s tests -p release_mirror_test.py
+```
+
 ## Pre-Tag Checklist
 
 Before pushing the tag, verify:

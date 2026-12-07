@@ -1,0 +1,45 @@
+name: Stable Release Mirror
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable GitHub Release tag to mirror (vX.Y.Z)
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  sync:
+    # No target means no runner, checkout, token use, or mirror action.
+    # A configured target still requires an approved adapter in trusted code.
+    if: >-
+      github.repository == 'holon-run/holon' &&
+      github.ref == 'refs/heads/main' &&
+      vars.HOLON_RELEASE_MIRROR_TARGET != '' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'))
+    name: Sync stable assets and pointer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: stable-release-mirror
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Check out the trusted downstream ref, never the upstream run's SHA.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Sync the selected Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          HOLON_RELEASE_MIRROR_TARGET: ${{ vars.HOLON_RELEASE_MIRROR_TARGET }}
+        run: python3 -m scripts.release_mirror.github
