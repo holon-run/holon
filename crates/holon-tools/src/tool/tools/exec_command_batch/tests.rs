@@ -59,40 +59,45 @@ fn shapes_with_defaults(raw: Value) -> Vec<Value> {
 }
 
 #[test]
-fn recovered_shape_and_typed_parser_agree_at_twelve_items() {
+fn recovered_shapes_enforce_item_count_bounds_and_parse_valid_batches() {
     for input in shapes(json!(vec![json!({"cmd": "printf ok"}); 12])) {
-        assert_eq!(batch_item_count(&input), Some(12), "{input}");
+        assert_eq!(batch_item_count(&input), Some(12), "case=twelve: {input}");
         let args = parse_batch_args(&input).unwrap();
         assert_eq!(args.items.len(), 12);
         assert_eq!(args.login, Some(false));
         assert!(args.items.iter().all(|item| item.cmd == "printf ok"));
     }
-}
 
-#[test]
-fn recovered_thirteen_items_are_rejected_before_malformed_item_parsing() {
-    for input in shapes(json!(vec![json!({}); 13])) {
-        assert_eq!(batch_item_count(&input), Some(13), "{input}");
-        let error = parse_batch_args(&input).unwrap_err();
-        let error = error.downcast_ref::<ToolError>().unwrap();
-        assert_eq!(error.kind, "invalid_tool_input");
-        let details = error.details.as_ref().unwrap();
-        assert_eq!(details["validation_error"], "too_many_items");
-        assert_eq!(details["actual_items"], 13);
-        assert!(details.get("parse_error").is_none());
-    }
-}
-
-#[test]
-fn recovered_empty_batches_keep_the_existing_shape_error() {
-    for input in shapes(json!([])) {
-        let error = parse_batch_args(&input).unwrap_err();
-        let error = error.downcast_ref::<ToolError>().unwrap();
-        assert_eq!(error.kind, "invalid_tool_input");
-        assert_eq!(
-            error.details.as_ref().unwrap()["validation_error"],
-            "must not be empty"
-        );
+    for (case, items, expected_error, expected_actual) in [
+        ("empty", json!([]), "must not be empty", None),
+        (
+            "thirteen_malformed",
+            json!(vec![json!({}); 13]),
+            "too_many_items",
+            Some(13),
+        ),
+    ] {
+        for input in shapes(items) {
+            if let Some(actual) = expected_actual {
+                assert_eq!(
+                    batch_item_count(&input),
+                    Some(actual),
+                    "case={case}: {input}"
+                );
+            }
+            let error = parse_batch_args(&input).unwrap_err();
+            let error = error.downcast_ref::<ToolError>().unwrap();
+            assert_eq!(error.kind, "invalid_tool_input", "case={case}: {input}");
+            let details = error.details.as_ref().unwrap();
+            assert_eq!(
+                details["validation_error"], expected_error,
+                "case={case}: {input}"
+            );
+            if let Some(actual) = expected_actual {
+                assert_eq!(details["actual_items"], actual, "case={case}: {input}");
+                assert!(details.get("parse_error").is_none(), "case={case}: {input}");
+            }
+        }
     }
 }
 

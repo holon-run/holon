@@ -7,37 +7,50 @@ use holon_tools::builtins::apply_patch_tool::*;
 use holon_tools::{ToolError, ToolResult};
 use serde_json::json;
 
-#[test]
-fn apply_patch_renders_text_receipt() {
-    let result = serialize_success(
+fn sample_patch_result(
+    changed_files: Vec<ApplyPatchChangedFile>,
+    diagnostics: Vec<ApplyPatchDiagnostic>,
+    summary_text: &str,
+) -> ToolResult {
+    let changed_paths = changed_files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+    serialize_success(
         NAME,
         &ApplyPatchResult {
-            changed_files: vec![
-                ApplyPatchChangedFile {
-                    action: ApplyPatchAction::Modify,
-                    path: "src/lib.rs".into(),
-                    from_path: None,
-                    hunks: Vec::new(),
-                    diff_preview: None,
-                    diff_truncated: false,
-                },
-                ApplyPatchChangedFile {
-                    action: ApplyPatchAction::Add,
-                    path: "README.md".into(),
-                    from_path: None,
-                    hunks: Vec::new(),
-                    diff_preview: None,
-                    diff_truncated: false,
-                },
-            ],
-            changed_file_count: 2,
-            changed_paths: vec!["src/lib.rs".into(), "README.md".into()],
+            changed_file_count: changed_files.len(),
+            changed_files,
+            changed_paths,
             ignored_metadata: Vec::new(),
-            diagnostics: Vec::new(),
-            summary_text: Some("patched src/lib.rs, README.md".into()),
+            diagnostics,
+            summary_text: Some(summary_text.into()),
         },
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn changed_file(action: ApplyPatchAction, path: &str) -> ApplyPatchChangedFile {
+    ApplyPatchChangedFile {
+        action,
+        path: path.into(),
+        from_path: None,
+        hunks: Vec::new(),
+        diff_preview: None,
+        diff_truncated: false,
+    }
+}
+
+#[test]
+fn apply_patch_renders_text_receipt() {
+    let result = sample_patch_result(
+        vec![
+            changed_file(ApplyPatchAction::Modify, "src/lib.rs"),
+            changed_file(ApplyPatchAction::Add, "README.md"),
+        ],
+        Vec::new(),
+        "patched src/lib.rs, README.md",
+    );
 
     let rendered = render_for_model(&result).unwrap();
     assert!(rendered.contains("Success. Updated the following files:"));
@@ -47,29 +60,15 @@ fn apply_patch_renders_text_receipt() {
 
 #[test]
 fn apply_patch_renders_diagnostics_in_model_receipt() {
-    let result = serialize_success(
-        NAME,
-        &ApplyPatchResult {
-            changed_files: vec![ApplyPatchChangedFile {
-                action: ApplyPatchAction::Modify,
-                path: "src/lib.rs".into(),
-                from_path: None,
-                hunks: Vec::new(),
-                diff_preview: None,
-                diff_truncated: false,
-            }],
-            changed_file_count: 1,
-            changed_paths: vec!["src/lib.rs".into()],
-            ignored_metadata: Vec::new(),
-            diagnostics: vec![ApplyPatchDiagnostic {
-                path: "src/lib.rs".into(),
-                kind: "hunk_count_mismatch".into(),
-                message: "hunk header declared -1,1 +1,1 but body counted -1,20 +1,30".into(),
-            }],
-            summary_text: Some("patched M:src/lib.rs".into()),
-        },
-    )
-    .unwrap();
+    let result = sample_patch_result(
+        vec![changed_file(ApplyPatchAction::Modify, "src/lib.rs")],
+        vec![ApplyPatchDiagnostic {
+            path: "src/lib.rs".into(),
+            kind: "hunk_count_mismatch".into(),
+            message: "hunk header declared -1,1 +1,1 but body counted -1,20 +1,30".into(),
+        }],
+        "patched M:src/lib.rs",
+    );
 
     let rendered = render_for_model(&result).unwrap();
     assert!(rendered.contains("Success with diagnostics"));
@@ -124,25 +123,11 @@ fn apply_patch_renders_bounded_diagnostics_in_model_receipt() {
             message: format!("diagnostic {idx}"),
         })
         .collect::<Vec<_>>();
-    let result = serialize_success(
-        NAME,
-        &ApplyPatchResult {
-            changed_files: vec![ApplyPatchChangedFile {
-                action: ApplyPatchAction::Modify,
-                path: "src/lib.rs".into(),
-                from_path: None,
-                hunks: Vec::new(),
-                diff_preview: None,
-                diff_truncated: false,
-            }],
-            changed_file_count: 1,
-            changed_paths: vec!["src/lib.rs".into()],
-            ignored_metadata: Vec::new(),
-            diagnostics,
-            summary_text: Some("patched M:src/lib.rs".into()),
-        },
-    )
-    .unwrap();
+    let result = sample_patch_result(
+        vec![changed_file(ApplyPatchAction::Modify, "src/lib.rs")],
+        diagnostics,
+        "patched M:src/lib.rs",
+    );
 
     let rendered = render_for_model(&result).unwrap();
     assert!(rendered.contains("diagnostic 7"));
@@ -269,8 +254,12 @@ fn apply_patch_codex_surface_uses_freeform_dsl_grammar() {
         .unwrap()
         .spec;
     assert!(spec.input_schema["type"] == "string");
-    let grammar = spec.freeform_grammar.expect("codex grammar");
-    assert!(grammar.definition.contains("*** Begin Patch"));
+    let grammar = spec.freeform_grammar.expect("codex grammar").definition;
+    assert!(grammar.contains("*** Begin Patch"));
+    assert!(grammar.contains("begin_patch: \"*** Begin Patch\" LF"));
+    assert!(grammar.contains("update_hunk: \"*** Update File: \""));
+    assert!(grammar.contains("change_move: \"*** Move to: \""));
+    assert!(!grammar.contains("old_file: \"--- \" file_path LF"));
     assert!(!spec.description.contains("unified diff"));
 }
 
@@ -283,18 +272,4 @@ fn apply_patch_result_deserializes_without_changed_files() {
     .unwrap();
     assert!(parsed.changed_files.is_empty());
     assert_eq!(parsed.changed_paths, vec!["src/lib.rs"]);
-}
-
-#[test]
-fn apply_patch_codex_freeform_grammar_requires_codex_hunks() {
-    let grammar = definition_for_surface(ApplyPatchSurface::CodexDslFreeform)
-        .unwrap()
-        .spec
-        .freeform_grammar
-        .expect("apply patch should expose freeform grammar")
-        .definition;
-    assert!(grammar.contains("begin_patch: \"*** Begin Patch\" LF"));
-    assert!(grammar.contains("update_hunk: \"*** Update File: \""));
-    assert!(grammar.contains("change_move: \"*** Move to: \""));
-    assert!(!grammar.contains("old_file: \"--- \" file_path LF"));
 }

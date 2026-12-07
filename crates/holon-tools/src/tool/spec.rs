@@ -259,6 +259,3 @@ pub fn typed_spec<T: schemars::JsonSchema + 'static>(
         crate::tool::schema::tool_input_schema::<T>()?,
     ))
 }
-
-#[cfg(test)]
-mod tests;

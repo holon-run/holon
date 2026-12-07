@@ -203,12 +203,8 @@ async fn input_coercion_capture_does_not_infer_from_directly_accepted_input() {
 }
 
 #[test]
-fn output_budget_defaults_to_command_tool_default() {
+fn output_budget_and_effective_tokens_default_and_clamp() {
     assert_eq!(output_char_budget(None), 32_000);
-}
-
-#[test]
-fn effective_tool_output_tokens_defaults_and_clamps() {
     assert_eq!(effective_tool_output_tokens(None, 8_000, 64_000), 8_000);
     assert_eq!(effective_tool_output_tokens(Some(0), 8_000, 64_000), 8_000);
     assert_eq!(
@@ -263,171 +259,130 @@ fn command_display_keeps_full_non_script_command_with_redaction() {
 }
 
 #[test]
-fn coerce_string_to_number_integer() {
-    assert_eq!(coerce_string("42"), Some(Value::Number(42i64.into())));
-    assert_eq!(coerce_string("0"), Some(Value::Number(0i64.into())));
-    assert_eq!(coerce_string("-7"), Some(Value::Number((-7i64).into())));
+fn coerce_string_parses_scalars_json_and_leaves_invalid_text_untouched() {
+    let float = |value: f64| Some(Value::Number(serde_json::Number::from_f64(value).unwrap()));
+    let cases = [
+        ("int_pos", "42", Some(Value::Number(42i64.into()))),
+        ("int_zero", "0", Some(Value::Number(0i64.into()))),
+        ("int_neg", "-7", Some(Value::Number((-7i64).into()))),
+        ("float", "4.567", float(4.567)),
+        (
+            "integral_decimal",
+            "900000.0",
+            Some(Value::Number(900000i64.into())),
+        ),
+        (
+            "integral_neg_decimal",
+            "-3.0",
+            Some(Value::Number((-3i64).into())),
+        ),
+        ("integral_sci", "1e3", Some(Value::Number(1000i64.into()))),
+        (
+            "integral_frac_sci",
+            "1.23e3",
+            Some(Value::Number(1230i64.into())),
+        ),
+        (
+            "integral_beyond_f64_exact",
+            "9007199254740993.0",
+            Some(Value::Number(9007199254740993i64.into())),
+        ),
+        (
+            "integral_i64_max",
+            "9223372036854775807.0",
+            Some(Value::Number(i64::MAX.into())),
+        ),
+        (
+            "integral_i64_min",
+            "-9223372036854775808.0",
+            Some(Value::Number(i64::MIN.into())),
+        ),
+        ("non_integral_sci", "1e-1", float(1e-1)),
+        (
+            "out_of_range_integral_decimal",
+            "9223372036854775808.0",
+            float(9223372036854775808.0),
+        ),
+        ("bool_true", "true", Some(Value::Bool(true))),
+        ("bool_false", "false", Some(Value::Bool(false))),
+        ("bool_upper_true", "TRUE", Some(Value::Bool(true))),
+        ("bool_mixed_false", "False", Some(Value::Bool(false))),
+        (
+            "json_array",
+            r#"[{"text":"do something","state":"pending"}]"#,
+            Some(json!([{"text": "do something", "state": "pending"}])),
+        ),
+        (
+            "json_object",
+            r#"{"key":"value","num":42}"#,
+            Some(json!({"key": "value", "num": 42})),
+        ),
+        ("unit_suffix", "10px", None),
+        ("plain_word", "hello", None),
+        ("empty", "", None),
+        ("alnum", "123abc", None),
+        ("null_keyword", "null", None),
+        ("invalid_json_array", "[invalid", None),
+        ("invalid_json_object", "{not json", None),
+        ("placeholder_brace", "{placeholder}", None),
+        ("placeholder_bracket", "[link]", None),
+    ];
+
+    for (case, input, expected) in cases {
+        assert_eq!(coerce_string(input), expected, "case={case}");
+    }
 }
 
 #[test]
-fn coerce_string_to_number_float() {
-    let result = coerce_string("4.567");
-    assert_eq!(
-        result,
-        Some(Value::Number(serde_json::Number::from_f64(4.567).unwrap()))
-    );
-}
+fn coerce_string_scalars_recurses_and_returns_none_when_unchanged() {
+    let cases = [
+        (
+            "recursive_object",
+            json!({
+                "name": "test",
+                "count": "42",
+                "enabled": "true",
+                "nested": {
+                    "ratio": "4.567",
+                    "flag": "false"
+                }
+            }),
+            Some(json!({
+                "name": "test",
+                "count": 42,
+                "enabled": true,
+                "nested": {
+                    "ratio": 4.567,
+                    "flag": false
+                }
+            })),
+        ),
+        (
+            "recursive_array",
+            json!({
+                "items": [
+                    {"yield_time_ms": "10000", "cmd": "echo hi"},
+                    {"yield_time_ms": "5000", "cmd": "echo bye"}
+                ]
+            }),
+            Some(json!({
+                "items": [
+                    {"yield_time_ms": 10000, "cmd": "echo hi"},
+                    {"yield_time_ms": 5000, "cmd": "echo bye"}
+                ]
+            })),
+        ),
+        (
+            "json_string_field",
+            json!({
+                "todo_list": "[{\"text\":\"step 1\",\"state\":\"pending\"}]"
+            }),
+            Some(json!({"todo_list": [{"text": "step 1", "state": "pending"}]})),
+        ),
+        ("unchanged", json!({"name": "test", "cmd": "echo"}), None),
+    ];
 
-#[test]
-fn coerce_integral_decimal_strings_to_integer() {
-    assert_eq!(
-        coerce_string("900000.0"),
-        Some(Value::Number(900000i64.into()))
-    );
-    assert_eq!(coerce_string("-3.0"), Some(Value::Number((-3i64).into())));
-    assert_eq!(coerce_string("1e3"), Some(Value::Number(1000i64.into())));
-    assert_eq!(coerce_string("1.23e3"), Some(Value::Number(1230i64.into())));
-    assert_eq!(
-        coerce_string("9007199254740993.0"),
-        Some(Value::Number(9007199254740993i64.into()))
-    );
-    assert_eq!(
-        coerce_string("9223372036854775807.0"),
-        Some(Value::Number(i64::MAX.into()))
-    );
-    assert_eq!(
-        coerce_string("-9223372036854775808.0"),
-        Some(Value::Number(i64::MIN.into()))
-    );
-}
-
-#[test]
-fn coerce_non_integral_decimal_string_stays_float() {
-    let value = 1e-1f64;
-    assert_eq!(
-        coerce_string("1e-1"),
-        Some(Value::Number(serde_json::Number::from_f64(value).unwrap()))
-    );
-}
-
-#[test]
-fn coerce_out_of_range_integral_decimal_string_stays_float() {
-    let value = 9223372036854775808.0f64;
-    assert_eq!(
-        coerce_string("9223372036854775808.0"),
-        Some(Value::Number(serde_json::Number::from_f64(value).unwrap()))
-    );
-}
-
-#[test]
-fn coerce_string_to_bool() {
-    assert_eq!(coerce_string("true"), Some(Value::Bool(true)));
-    assert_eq!(coerce_string("false"), Some(Value::Bool(false)));
-    assert_eq!(coerce_string("TRUE"), Some(Value::Bool(true)));
-    assert_eq!(coerce_string("False"), Some(Value::Bool(false)));
-}
-
-#[test]
-fn coerce_string_leaves_non_numeric_strings() {
-    assert_eq!(coerce_string("10px"), None);
-    assert_eq!(coerce_string("hello"), None);
-    assert_eq!(coerce_string(""), None);
-    assert_eq!(coerce_string("123abc"), None);
-    assert_eq!(coerce_string("null"), None);
-}
-
-#[test]
-fn coerce_string_scalars_recursive_object() {
-    let input = json!({
-        "name": "test",
-        "count": "42",
-        "enabled": "true",
-        "nested": {
-            "ratio": "4.567",
-            "flag": "false"
-        }
-    });
-    let result = coerce_string_scalars(&input).expect("should have coerced");
-    assert_eq!(
-        result,
-        json!({
-            "name": "test",
-            "count": 42,
-            "enabled": true,
-            "nested": {
-                "ratio": 4.567,
-                "flag": false
-            }
-        })
-    );
-}
-
-#[test]
-fn coerce_string_scalars_recursive_array() {
-    let input = json!({
-        "items": [
-            {"yield_time_ms": "10000", "cmd": "echo hi"},
-            {"yield_time_ms": "5000", "cmd": "echo bye"}
-        ]
-    });
-    let result = coerce_string_scalars(&input).expect("should have coerced");
-    assert_eq!(
-        result,
-        json!({
-            "items": [
-                {"yield_time_ms": 10000, "cmd": "echo hi"},
-                {"yield_time_ms": 5000, "cmd": "echo bye"}
-            ]
-        })
-    );
-}
-
-#[test]
-fn coerce_string_scalars_returns_none_when_no_change() {
-    let input = json!({"name": "test", "cmd": "echo"});
-    assert!(coerce_string_scalars(&input).is_none());
-}
-
-#[test]
-fn coerce_string_json_array() {
-    let s = r#"[{"text":"do something","state":"pending"}]"#;
-    let result = coerce_string(s).expect("should parse JSON array");
-    assert_eq!(
-        result,
-        json!([{"text": "do something", "state": "pending"}])
-    );
-}
-
-#[test]
-fn coerce_string_json_object() {
-    let s = r#"{"key":"value","num":42}"#;
-    let result = coerce_string(s).expect("should parse JSON object");
-    assert_eq!(result, json!({"key": "value", "num": 42}));
-}
-
-#[test]
-fn coerce_string_invalid_json_left_untouched() {
-    // Starts with [ but is not valid JSON — should return None.
-    assert_eq!(coerce_string("[invalid"), None);
-    assert_eq!(coerce_string("{not json"), None);
-}
-
-#[test]
-fn coerce_string_plain_text_with_brace_untouched() {
-    // Text that merely starts with { or [ but is not JSON should be preserved.
-    assert_eq!(coerce_string("{placeholder}"), None);
-    assert_eq!(coerce_string("[link]"), None);
-}
-
-#[test]
-fn coerce_string_scalars_json_string_field() {
-    // Simulates the LLM mistake: todo_list serialized as a JSON string.
-    let input = json!({
-        "todo_list": "[{\"text\":\"step 1\",\"state\":\"pending\"}]"
-    });
-    let result = coerce_string_scalars(&input).expect("should have coerced");
-    assert_eq!(
-        result,
-        json!({"todo_list": [{"text": "step 1", "state": "pending"}]})
-    );
+    for (case, input, expected) in cases {
+        assert_eq!(coerce_string_scalars(&input), expected, "case={case}");
+    }
 }

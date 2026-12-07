@@ -31,25 +31,23 @@ fn wait_for_requires_only_delivery() {
 }
 
 #[test]
-fn wait_for_requires_resource_for_task_and_timer_waits() {
+fn wait_for_validates_resource_requirement_by_wake_kind() {
     for wake in [WaitForWakeArg::TaskResult, WaitForWakeArg::Timer] {
         let error = validate_resource_for_wake(wake, None).unwrap_err();
         let tool_error = error.downcast_ref::<ToolError>().unwrap();
-        assert_eq!(tool_error.kind, "invalid_tool_input");
+        assert_eq!(tool_error.kind, "invalid_tool_input", "wake={wake:?}");
         assert_eq!(
             tool_error
                 .details
                 .as_ref()
                 .and_then(|value| value.get("field"))
                 .and_then(|value| value.as_str()),
-            Some("resource")
+            Some("resource"),
+            "wake={wake:?}"
         );
     }
-}
 
-#[test]
-fn wait_for_validates_final_wait_before_deferring() {
-    let args = WaitForArgs {
+    let final_timer = WaitForArgs {
         reason: None,
         wake: Some(WaitForWakeArg::Timer),
         delivery: WaitForDeliveryArg::Final,
@@ -57,26 +55,27 @@ fn wait_for_validates_final_wait_before_deferring() {
         resource: None,
         recheck_after_ms: None,
     };
-
-    let error = validate_wait_for_args(&args).unwrap_err();
+    let error = validate_wait_for_args(&final_timer).unwrap_err();
     let tool_error = error.downcast_ref::<ToolError>().unwrap();
-
-    assert_eq!(tool_error.kind, "invalid_tool_input");
+    assert_eq!(tool_error.kind, "invalid_tool_input", "case=final_timer");
     assert_eq!(
         tool_error
             .details
             .as_ref()
             .and_then(|value| value.get("field"))
             .and_then(|value| value.as_str()),
-        Some("resource")
+        Some("resource"),
+        "case=final_timer"
     );
-}
 
-#[test]
-fn wait_for_allows_operator_and_external_without_resource() {
-    validate_resource_for_wake(WaitForWakeArg::OperatorInput, None).unwrap();
-    validate_resource_for_wake(WaitForWakeArg::External, None).unwrap();
-    validate_resource_for_wake(WaitForWakeArg::System, None).unwrap();
+    for wake in [
+        WaitForWakeArg::OperatorInput,
+        WaitForWakeArg::External,
+        WaitForWakeArg::System,
+    ] {
+        validate_resource_for_wake(wake, None)
+            .unwrap_or_else(|err| panic!("wake={wake:?} should allow omitted resource: {err}"));
+    }
 }
 
 #[test]
@@ -89,93 +88,94 @@ fn wait_for_treats_empty_resource_as_absent() {
 }
 
 #[test]
-fn wait_owner_prefers_execution_binding_over_explicit_request() {
-    assert_eq!(
-        resolve_wait_work_item_id(
+fn wait_owner_resolution_precedence() {
+    let cases = [
+        (
+            "execution_without_explicit",
             None,
-            Some("execution-work".into()),
-            Some("turn-work".into()),
-            Some("current-work".into()),
+            Some("execution-work"),
+            Some("turn-work"),
+            Some("current-work"),
+            Some("execution-work"),
+            WaitForOwnerSelection::ExecutionBinding,
         ),
         (
-            Some("execution-work".into()),
+            // A conflicting explicit request is ignored, not fatal (#3124):
+            // the execution binding keeps deciding who waits.
+            "execution_beats_conflicting_explicit",
+            Some("explicit-work"),
+            Some("execution-work"),
+            Some("turn-work"),
+            Some("current-work"),
+            Some("execution-work"),
             WaitForOwnerSelection::ExecutionBinding,
-        )
-    );
-    // A conflicting explicit request is ignored, not fatal (#3124):
-    // the execution binding keeps deciding who waits.
-    assert_eq!(
-        resolve_wait_work_item_id(
-            Some("explicit-work".into()),
-            Some("execution-work".into()),
-            Some("turn-work".into()),
-            Some("current-work".into()),
         ),
         (
-            Some("execution-work".into()),
-            WaitForOwnerSelection::ExecutionBinding,
-        )
-    );
-}
-
-#[test]
-fn wait_owner_falls_back_to_explicit_turn_current_and_lifecycle() {
-    assert_eq!(
-        resolve_wait_work_item_id(
-            Some("explicit-work".into()),
-            Some("execution-work".into()),
-            Some("turn-work".into()),
-            Some("current-work".into()),
+            "explicit_when_no_execution_binding",
+            Some("explicit-work"),
+            None,
+            Some("turn-work"),
+            Some("current-work"),
+            Some("explicit-work"),
+            WaitForOwnerSelection::ExplicitRequest,
         ),
         (
-            Some("execution-work".into()),
-            WaitForOwnerSelection::ExecutionBinding,
-        )
-    );
-    assert_eq!(
-        resolve_wait_work_item_id(
+            "turn_bound_fallback",
             None,
             None,
-            Some("turn-work".into()),
-            Some("current-work".into()),
+            Some("turn-work"),
+            Some("current-work"),
+            Some("turn-work"),
+            WaitForOwnerSelection::TurnBound,
         ),
-        (Some("turn-work".into()), WaitForOwnerSelection::TurnBound)
-    );
-    assert_eq!(
-        resolve_wait_work_item_id(None, None, None, Some("current-work".into())),
         (
-            Some("current-work".into()),
+            "current_focus_fallback",
+            None,
+            None,
+            None,
+            Some("current-work"),
+            Some("current-work"),
             WaitForOwnerSelection::CurrentFocus,
-        )
-    );
-    assert_eq!(
-        resolve_wait_work_item_id(None, None, None, None),
-        (None, WaitForOwnerSelection::AgentLifecycle)
-    );
+        ),
+        (
+            "agent_lifecycle_fallback",
+            None,
+            None,
+            None,
+            None,
+            None,
+            WaitForOwnerSelection::AgentLifecycle,
+        ),
+    ];
+
+    for (case, explicit, execution, turn, current, expected_id, expected_selection) in cases {
+        assert_eq!(
+            resolve_wait_work_item_id(
+                explicit.map(str::to_string),
+                execution.map(str::to_string),
+                turn.map(str::to_string),
+                current.map(str::to_string),
+            ),
+            (expected_id.map(str::to_string), expected_selection),
+            "case={case}"
+        );
+    }
 }
 
 #[test]
 fn wait_for_parses_recheck_after_ms() {
-    let args = parse_wait_for_args(&json!({
-        "reason": "wait",
-        "wake": "external",
-        "delivery": "silent",
-        "recheck_after_ms": 300000,
-    }))
-    .unwrap();
+    for (case, value, expected) in [
+        ("integer", json!(300000), 300000),
+        ("integral_decimal_string", json!("900000.0"), 900000),
+    ] {
+        let args = parse_wait_for_args(&json!({
+            "reason": "wait",
+            "wake": "external",
+            "delivery": "silent",
+            "recheck_after_ms": value,
+        }))
+        .unwrap_or_else(|err| panic!("case={case}: {err}"));
 
-    assert_eq!(args.recheck_after_ms, Some(300000));
-}
-
-#[test]
-fn wait_for_parses_integral_decimal_string_recheck_after_ms() {
-    let args = parse_wait_for_args(&json!({
-        "reason": "wait",
-        "wake": "external",
-        "delivery": "silent",
-        "recheck_after_ms": "900000.0",
-    }))
-    .unwrap();
-
-    assert_eq!(args.recheck_after_ms, Some(900000));
+        assert_eq!(args.recheck_after_ms, Some(expected), "case={case}");
+    }
 }

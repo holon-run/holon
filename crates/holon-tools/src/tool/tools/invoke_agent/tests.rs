@@ -55,40 +55,38 @@ fn invoke_agent_contract_accepts_exactly_the_two_target_variants() {
 }
 
 #[test]
-fn invoke_agent_rejects_target_field_mixing() {
-    let error = parse_tool_args::<InvokeAgentArgs>(
-        NAME,
-        &json!({
-            "target": {
-                "kind": "existing_agent",
-                "agent_id": "release-bot",
-                "workspace_mode": "worktree"
-            },
-            "initial_message": "prepare the release"
-        }),
-    )
-    .expect_err("existing targets must not accept new-subagent options");
-
-    assert!(error.to_string().contains("unknown field"));
-}
-
-#[test]
-fn invoke_agent_rejects_caller_controlled_provenance() {
-    let error = parse_tool_args::<InvokeAgentArgs>(
-        NAME,
-        &json!({
-            "target": {
-                "kind": "existing_agent",
-                "agent_id": "release-bot"
-            },
-            "initial_message": "prepare the release",
-            "authority_class": "operator",
-            "origin": "operator"
-        }),
-    )
-    .expect_err("trusted caller context must not be request-controlled");
-
-    assert!(error.to_string().contains("unknown field"));
+fn invoke_agent_rejects_mixed_target_and_provenance_fields() {
+    for (case, payload) in [
+        (
+            "target_field_mixing",
+            json!({
+                "target": {
+                    "kind": "existing_agent",
+                    "agent_id": "release-bot",
+                    "workspace_mode": "worktree"
+                },
+                "initial_message": "prepare the release"
+            }),
+        ),
+        (
+            "caller_controlled_provenance",
+            json!({
+                "target": {
+                    "kind": "existing_agent",
+                    "agent_id": "release-bot"
+                },
+                "initial_message": "prepare the release",
+                "authority_class": "operator",
+                "origin": "operator"
+            }),
+        ),
+    ] {
+        let error = parse_tool_args::<InvokeAgentArgs>(NAME, &payload).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field"),
+            "case={case}: unexpected error: {error}"
+        );
+    }
 }
 
 #[test]
