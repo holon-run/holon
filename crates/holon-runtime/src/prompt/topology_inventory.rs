@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use holon_context::{
-    budget::estimate_text_tokens,
     checkpoint_prompts::{
         build_delta_checkpoint_prompt, CHECKPOINT_RESUME_PROMPT,
         COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT,
@@ -12,12 +11,12 @@ use holon_context::{
     docs::DOCS_TOPICS,
     fingerprint::shared_prefix_fingerprint,
     render_sections, shared_prefix_len,
-    system_prompt::build_system_sections,
-    PromptSection,
 };
 use serde_json::{json, Value};
 
-use super::ToolPromptContext;
+use holon_context::prompt_topology::{
+    build_profile_entry, exact_tokens_or_zero, TopologyProfileSpec,
+};
 
 use crate::{
     tool::{names as tn, ApplyPatchSurface, ToolRegistry, ToolSpec},
@@ -28,14 +27,6 @@ use crate::{
         MessageKind, MessageOrigin, Priority, SkillCatalogEntry, SkillScope, SkillsRuntimeView,
     },
 };
-
-fn exact_tokens_or_zero(text: &str) -> usize {
-    if text.is_empty() {
-        0
-    } else {
-        estimate_text_tokens(text)
-    }
-}
 
 fn default_identity() -> AgentIdentityView {
     AgentIdentityView {
@@ -132,78 +123,6 @@ fn sample_skills(workspace_root: &Path) -> SkillsRuntimeView {
     }
 }
 
-fn serialize_section_entry(section: &PromptSection) -> Value {
-    let chars = section.content.chars().count();
-    json!({
-        "name": section.name,
-        "id": section.id,
-        "layout": section.layout,
-        "stability": section.stability,
-        "chars": chars,
-        "estimated_tokens": exact_tokens_or_zero(&section.content),
-    })
-}
-
-struct TopologyProfileSpec {
-    profile: &'static str,
-    identity: AgentIdentityView,
-    message: MessageEnvelope,
-    workspace_root: PathBuf,
-    agents_md: LoadedAgentsMd,
-    memory: LoadedAgentMemory,
-    skills: SkillsRuntimeView,
-    tools: Vec<ToolSpec>,
-    apply_patch_surface: Option<ApplyPatchSurface>,
-}
-
-fn build_profile_entry(spec: TopologyProfileSpec) -> Value {
-    let sections = build_system_sections(
-        &spec.identity,
-        &spec.message,
-        &spec.workspace_root,
-        &spec.agents_md,
-        &spec.memory,
-        &spec.skills,
-        &spec.tools,
-        ToolPromptContext {
-            apply_patch_surface: spec.apply_patch_surface,
-        },
-    );
-    let shared_count = shared_prefix_len(&sections);
-    let rendered_shared = render_sections(&sections[..shared_count]);
-    let rendered_system = render_sections(&sections);
-    let tool_description_chars: usize = spec
-        .tools
-        .iter()
-        .map(|tool| tool.description.chars().count())
-        .sum();
-    let tool_description_estimated_tokens: usize = spec
-        .tools
-        .iter()
-        .map(|tool| exact_tokens_or_zero(&tool.description))
-        .sum();
-
-    json!({
-        "profile": spec.profile,
-        "apply_patch_surface": spec.apply_patch_surface.map(|surface| match surface {
-            ApplyPatchSurface::UnifiedDiffJson => "unified_diff_json",
-            ApplyPatchSurface::CodexDslFreeform => "codex_dsl_freeform",
-        }),
-        "tool_count": spec.tools.len(),
-        "tool_names": spec.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>(),
-        "tool_description_chars": tool_description_chars,
-        "tool_description_estimated_tokens": tool_description_estimated_tokens,
-        "shared_prefix_sections": shared_count,
-        "shared_prefix_chars": rendered_shared.chars().count(),
-        "shared_prefix_estimated_tokens": exact_tokens_or_zero(&rendered_shared),
-        "shared_prefix_fingerprint": shared_prefix_fingerprint(&sections),
-        "rendered_system_chars": rendered_system.chars().count(),
-        "rendered_system_estimated_tokens": exact_tokens_or_zero(&rendered_system),
-        "system_sections": sections.iter().map(serialize_section_entry).collect::<Vec<_>>(),
-    })
-}
-
-/// Generate the checked-in multi-profile prompt and tool-description topology inventory.
 pub fn prompt_topology_inventory() -> Result<Value> {
     let registry = ToolRegistry::new(PathBuf::from("."));
     let all_tools = registry.tool_specs()?;
