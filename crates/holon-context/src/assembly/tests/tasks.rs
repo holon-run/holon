@@ -52,18 +52,14 @@ fn context_for_tasks(active_tasks: Vec<TaskRecord>, active_task_count: usize) ->
 }
 
 #[test]
-fn build_context_omits_active_tasks_when_none() {
-    let built = context_for_tasks(Vec::new(), 0);
-
-    assert!(built
+fn build_context_projects_active_command_task_and_omits_when_empty() {
+    let empty = context_for_tasks(Vec::new(), 0);
+    assert!(empty
         .plan
         .sections
         .iter()
         .all(|section| section.name != "active_tasks"));
-}
 
-#[test]
-fn build_context_includes_active_command_task_projection() {
     let task = active_task(
         "task-running",
         Some(json!({

@@ -491,9 +491,8 @@ fn build_context_omits_agent_template_catalog_section() {
 }
 
 #[test]
-fn build_context_includes_worktree_session_when_active() {
+fn build_context_includes_worktree_session_only_when_active() {
     let fixture = Fixture::default();
-
     let current_message = MessageEnvelope::new(
         "default",
         MessageKind::OperatorPrompt,
@@ -507,39 +506,54 @@ fn build_context_includes_worktree_session_when_active() {
             text: "Make changes in the worktree".to_string(),
         },
     );
+    let config = ContextConfig {
+        recent_messages: 4,
+        recent_briefs: 4,
+        compaction_trigger_messages: 10,
+        compaction_keep_recent_messages: 4,
+        ..ContextConfig::default()
+    };
 
-    let mut session = AgentState::new("default");
-    session.worktree_session = Some(holon_domain::WorktreeSession {
+    let inactive_session = AgentState::new("default");
+    let inactive = fixture
+        .build_context(
+            &inactive_session,
+            &execution_snapshot_for(&inactive_session),
+            &holon_domain::SkillsRuntimeView::default(),
+            &current_message,
+            None,
+            &config,
+        )
+        .unwrap();
+    assert!(inactive
+        .plan
+        .sections
+        .iter()
+        .all(|section| section.name != "worktree_session"));
+
+    let mut active_session = AgentState::new("default");
+    active_session.worktree_session = Some(holon_domain::WorktreeSession {
         original_cwd: PathBuf::from("/original/repo"),
         original_branch: "main".to_string(),
         worktree_path: PathBuf::from("/tmp/worktree-feature-branch"),
         worktree_branch: "feature-branch".to_string(),
     });
-
-    let built = fixture
+    let active = fixture
         .build_context(
-            &session,
-            &execution_snapshot_for(&session),
+            &active_session,
+            &execution_snapshot_for(&active_session),
             &holon_domain::SkillsRuntimeView::default(),
             &current_message,
             None,
-            &ContextConfig {
-                recent_messages: 4,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
+            &config,
         )
         .unwrap();
-
-    let worktree_section = built
+    let worktree_section = active
         .plan
         .sections
         .iter()
         .find(|section| section.name == "worktree_session")
         .expect("worktree_session section should be present when active");
-
     assert!(worktree_section.content.contains("Managed worktree active"));
     assert!(worktree_section.content.contains("/original/repo"));
     assert!(worktree_section.content.contains("main"));
@@ -547,50 +561,6 @@ fn build_context_includes_worktree_session_when_active() {
         .content
         .contains("/tmp/worktree-feature-branch"));
     assert!(worktree_section.content.contains("feature-branch"));
-}
-
-#[test]
-fn build_context_omits_worktree_session_when_not_active() {
-    let fixture = Fixture::default();
-
-    let current_message = MessageEnvelope::new(
-        "default",
-        MessageKind::OperatorPrompt,
-        MessageOrigin::Operator {
-            actor_id: None,
-            actor_display_name: None,
-        },
-        AuthorityClass::OperatorInstruction,
-        Priority::Normal,
-        MessageBody::Text {
-            text: "Make changes".to_string(),
-        },
-    );
-
-    let session = AgentState::new("default");
-
-    let built = fixture
-        .build_context(
-            &session,
-            &execution_snapshot_for(&session),
-            &holon_domain::SkillsRuntimeView::default(),
-            &current_message,
-            None,
-            &ContextConfig {
-                recent_messages: 4,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
-        )
-        .unwrap();
-
-    assert!(built
-        .plan
-        .sections
-        .iter()
-        .all(|section| section.name != "worktree_session"));
 }
 
 #[test]
@@ -665,45 +635,39 @@ fn build_context_includes_execution_environment() {
 }
 
 #[test]
-fn build_context_includes_continuation_context_for_system_tick() {
+fn build_context_includes_continuation_context_for_system_ticks() {
     let fixture = Fixture::default();
-
-    let mut system_tick = MessageEnvelope::new(
-        "default",
-        MessageKind::SystemTick,
-        MessageOrigin::System {
-            subsystem: "wake_hint".to_string(),
-        },
-        AuthorityClass::RuntimeInstruction,
-        Priority::Next,
-        MessageBody::Text {
-            text: "wake hint: github inbox updated".to_string(),
-        },
-    );
-    system_tick.metadata = Some(json!({
-        "wake_hint": {
-            "reason": "github inbox updated",
-            "source": "agentinbox",
-            "resource": "interest/pr-reviews",
-            "content_type": "application/json",
-            "body": {
-                "type": "json",
-                "value": {
-                    "notification_type": "pr_review_requested",
-                    "pr": 123
-                }
-            }
-        }
-    }));
-
     let session = AgentState::new("default");
-    let built = fixture
-        .build_context(
-            &session,
-            &execution_snapshot_for(&session),
-            &holon_domain::SkillsRuntimeView::default(),
-            &system_tick,
-            Some(&ContinuationResolution {
+    let config = ContextConfig {
+        recent_messages: 10,
+        recent_briefs: 4,
+        compaction_trigger_messages: 10,
+        compaction_keep_recent_messages: 4,
+        ..ContextConfig::default()
+    };
+
+    let cases = [
+        (
+            "wake_hint",
+            "wake_hint",
+            Priority::Next,
+            "wake hint: github inbox updated",
+            json!({
+                "wake_hint": {
+                    "reason": "github inbox updated",
+                    "source": "agentinbox",
+                    "resource": "interest/pr-reviews",
+                    "content_type": "application/json",
+                    "body": {
+                        "type": "json",
+                        "value": {
+                            "notification_type": "pr_review_requested",
+                            "pr": 123
+                        }
+                    }
+                }
+            }),
+            ContinuationResolution {
                 trigger_kind: holon_domain::ContinuationTriggerKind::SystemTick,
                 class: ContinuationClass::ResumeExpectedWait,
                 model_reentry: true,
@@ -711,62 +675,28 @@ fn build_context_includes_continuation_context_for_system_tick() {
                 prior_waiting_reason: Some(holon_domain::WaitingReason::AwaitingExternalChange),
                 matched_waiting_reason: true,
                 evidence: vec![],
-            }),
-            &ContextConfig {
-                recent_messages: 10,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
             },
-        )
-        .unwrap();
-
-    let activation = built
-        .plan
-        .sections
-        .iter()
-        .find(|section| section.name == "continuation_context")
-        .expect("continuation_context section should be present");
-    assert!(activation.content.contains("agentinbox"));
-    assert!(activation.content.contains("interest/pr-reviews"));
-    assert!(activation.content.contains("pr_review_requested"));
-    assert!(activation.content.contains("\"pr\": 123"));
-}
-
-#[test]
-fn build_context_includes_continuation_context_for_work_queue_system_tick() {
-    let fixture = Fixture::default();
-
-    let mut system_tick = MessageEnvelope::new(
-        "default",
-        MessageKind::SystemTick,
-        MessageOrigin::System {
-            subsystem: "work_queue".to_string(),
-        },
-        AuthorityClass::RuntimeInstruction,
-        Priority::Normal,
-        MessageBody::Text {
-            text: "Continue current work item: fix stale pid handling".to_string(),
-        },
-    );
-    system_tick.metadata = Some(json!({
-        "work_queue": {
-            "reason": "continue_active",
-            "work_item_id": "work_123",
-            "objective": "fix stale pid handling",
-            "runtime_switched_current_item": false
-        }
-    }));
-
-    let session = AgentState::new("default");
-    let built = fixture
-        .build_context(
-            &session,
-            &execution_snapshot_for(&session),
-            &holon_domain::SkillsRuntimeView::default(),
-            &system_tick,
-            Some(&ContinuationResolution {
+            &[
+                "agentinbox",
+                "interest/pr-reviews",
+                "pr_review_requested",
+                "\"pr\": 123",
+            ][..],
+        ),
+        (
+            "work_queue",
+            "work_queue",
+            Priority::Normal,
+            "Continue current work item: fix stale pid handling",
+            json!({
+                "work_queue": {
+                    "reason": "continue_active",
+                    "work_item_id": "work_123",
+                    "objective": "fix stale pid handling",
+                    "runtime_switched_current_item": false
+                }
+            }),
+            ContinuationResolution {
                 trigger_kind: holon_domain::ContinuationTriggerKind::SystemTick,
                 class: ContinuationClass::LocalContinuation,
                 model_reentry: true,
@@ -774,26 +704,49 @@ fn build_context_includes_continuation_context_for_work_queue_system_tick() {
                 prior_waiting_reason: None,
                 matched_waiting_reason: false,
                 evidence: vec![],
-            }),
-            &ContextConfig {
-                recent_messages: 10,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
             },
-        )
-        .unwrap();
+            &["continue_active", "work_123", "fix stale pid handling"][..],
+        ),
+    ];
 
-    let activation = built
-        .plan
-        .sections
-        .iter()
-        .find(|section| section.name == "continuation_context")
-        .expect("continuation_context section should be present");
-    assert!(activation.content.contains("continue_active"));
-    assert!(activation.content.contains("work_123"));
-    assert!(activation.content.contains("fix stale pid handling"));
+    for (case, subsystem, priority, text, metadata, continuation, expected_fragments) in cases {
+        let mut system_tick = MessageEnvelope::new(
+            "default",
+            MessageKind::SystemTick,
+            MessageOrigin::System {
+                subsystem: subsystem.to_string(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            priority,
+            MessageBody::Text {
+                text: text.to_string(),
+            },
+        );
+        system_tick.metadata = Some(metadata);
+
+        let built = fixture
+            .build_context(
+                &session,
+                &execution_snapshot_for(&session),
+                &holon_domain::SkillsRuntimeView::default(),
+                &system_tick,
+                Some(&continuation),
+                &config,
+            )
+            .unwrap();
+        let activation = built
+            .plan
+            .sections
+            .iter()
+            .find(|section| section.name == "continuation_context")
+            .unwrap_or_else(|| panic!("case={case}: missing continuation_context"));
+        for fragment in expected_fragments {
+            assert!(
+                activation.content.contains(fragment),
+                "case={case}: missing {fragment:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -859,14 +812,15 @@ fn build_context_marks_fresh_operator_input_as_the_only_new_task() {
 }
 
 #[test]
-fn build_context_keeps_full_current_input_body_for_long_operator_prompt() {
+fn build_context_renders_full_current_input_with_provenance_and_admission_labels() {
     let fixture = Fixture::default();
-
+    let session = AgentState::new("default");
     let long_path =
         "/very/long/path/to/a/workspace/projects/example/agentinbox/operator-guides/agentinbox-cli-quickstart-for-review-workflow-2026-04.md";
     let long_prompt =
         format!("Read this file first and follow it exactly: {long_path}\n\nDo not invent APIs.");
-    let operator_message = MessageEnvelope::new(
+
+    let plain_message = MessageEnvelope::new(
         "default",
         MessageKind::OperatorPrompt,
         MessageOrigin::Operator {
@@ -875,48 +829,32 @@ fn build_context_keeps_full_current_input_body_for_long_operator_prompt() {
         },
         AuthorityClass::OperatorInstruction,
         Priority::Normal,
-        MessageBody::Text {
-            text: long_prompt.clone(),
-        },
+        MessageBody::Text { text: long_prompt },
     );
-
-    let session = AgentState::new("default");
-    let built = fixture
+    let plain_built = fixture
         .build_context(
             &session,
             &execution_snapshot_for(&session),
             &holon_domain::SkillsRuntimeView::default(),
-            &operator_message,
+            &plain_message,
             None,
-            &ContextConfig {
-                recent_messages: 10,
-                recent_briefs: 4,
-                compaction_trigger_messages: 10,
-                compaction_keep_recent_messages: 4,
-                ..ContextConfig::default()
-            },
+            &ContextConfig::default(),
         )
         .unwrap();
-
-    let current_input = built
+    let plain_input = plain_built
         .plan
         .sections
         .iter()
         .find(|section| section.name == "current_input")
         .expect("current_input section should be present");
-    assert!(current_input.content.contains(long_path));
-    assert!(current_input.content.contains("Do not invent APIs."));
-    assert!(current_input
+    assert!(plain_input.content.contains(long_path));
+    assert!(plain_input.content.contains("Do not invent APIs."));
+    assert!(plain_input
         .content
         .contains("[operator][operator_instruction][OperatorPrompt]"));
-    assert!(current_input.content.contains("\n  Read this file first"));
-}
+    assert!(plain_input.content.contains("\n  Read this file first"));
 
-#[test]
-fn build_context_renders_provenance_admission_and_authority_labels() {
-    let fixture = Fixture::default();
-    let session = AgentState::new("default");
-    let current_message = MessageEnvelope::new(
+    let admitted_message = MessageEnvelope::new(
         "default",
         MessageKind::OperatorPrompt,
         MessageOrigin::Operator {
@@ -933,25 +871,23 @@ fn build_context_renders_provenance_admission_and_authority_labels() {
         MessageDeliverySurface::CliPrompt,
         AdmissionContext::LocalProcess,
     );
-
-    let built = fixture
+    let admitted_built = fixture
         .build_context(
             &session,
             &execution_snapshot_for(&session),
             &holon_domain::SkillsRuntimeView::default(),
-            &current_message,
+            &admitted_message,
             None,
             &ContextConfig::default(),
         )
         .unwrap();
-
-    let current_input = built
+    let admitted_input = admitted_built
         .plan
         .sections
         .iter()
         .find(|section| section.name == "current_input")
         .expect("current_input section should be present");
-    assert!(current_input
+    assert!(admitted_input
         .content
         .contains("[operator][cli_prompt][local_process][operator_instruction][OperatorPrompt]"));
 }

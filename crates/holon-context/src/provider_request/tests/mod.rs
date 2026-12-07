@@ -158,7 +158,7 @@ fn write_distinct_budget_images(workspace: &Path, count: usize) -> Vec<String> {
 }
 
 #[test]
-fn build_provider_turn_request_preserves_supplied_tool_list() {
+fn build_provider_turn_request_preserves_frame_tools_cache_and_continuation_scope() {
     let tools = vec![
         ToolSpec {
             name: "Enqueue".to_string(),
@@ -182,6 +182,16 @@ fn build_provider_turn_request_preserves_supplied_tool_list() {
 
     let request = build_provider_turn_request(&fixture_prompt(), tools.clone(), None, true)
         .expect("build image-budgeted request");
+    assert_eq!(request.prompt_frame.system_prompt, "system prompt");
+    assert_eq!(
+        request
+            .continuation_scope_id
+            .as_ref()
+            .map(ContinuationScopeId::as_str),
+        Some("default")
+    );
+    assert_eq!(request.prompt_frame.system_blocks.len(), 0);
+    assert_eq!(request.conversation.len(), 1);
     assert_eq!(
         request
             .tools
@@ -193,6 +203,16 @@ fn build_provider_turn_request_preserves_supplied_tool_list() {
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>()
     );
+    let cache = request.prompt_frame.cache.as_ref().expect("prompt cache");
+    assert_eq!(cache.prompt_cache_key.as_str(), "default");
+    assert_eq!(cache.context_fingerprint.as_str(), "fingerprint-default");
+    assert_eq!(cache.compression_epoch, 2);
+
+    let mut empty_agent = fixture_prompt();
+    empty_agent.cache_identity.agent_id.clear();
+    let empty_scope_request = build_provider_turn_request(&empty_agent, vec![], None, true)
+        .expect("empty agent_id should disable continuation");
+    assert_eq!(empty_scope_request.continuation_scope_id, None);
 }
 
 #[test]
@@ -227,67 +247,6 @@ fn inference_time_does_not_mutate_stable_frame_or_input() {
         panic!("retry lost runtime time");
     };
     assert_eq!(retry_time, blocks);
-}
-
-#[test]
-fn build_provider_turn_request_constructs_valid_request() {
-    let effective_prompt = fixture_prompt();
-    let tools = vec![ToolSpec {
-        name: "Sleep".to_string(),
-        description: "Sleep".to_string(),
-        input_schema: serde_json::json!({}),
-        freeform_grammar: None,
-    }];
-
-    let request = build_provider_turn_request(&effective_prompt, tools, None, true)
-        .expect("build image-budgeted request");
-
-    assert_eq!(request.prompt_frame.system_prompt, "system prompt");
-    assert_eq!(
-        request
-            .continuation_scope_id
-            .as_ref()
-            .map(ContinuationScopeId::as_str),
-        Some("default")
-    );
-    assert_eq!(request.prompt_frame.system_blocks.len(), 0);
-    assert_eq!(request.conversation.len(), 1);
-    assert_eq!(request.tools.len(), 1);
-    assert_eq!(
-        request
-            .prompt_frame
-            .cache
-            .as_ref()
-            .map(|cache| cache.prompt_cache_key.as_str()),
-        Some("default")
-    );
-    assert_eq!(
-        request
-            .prompt_frame
-            .cache
-            .as_ref()
-            .map(|cache| cache.context_fingerprint.as_str()),
-        Some("fingerprint-default")
-    );
-    assert_eq!(
-        request
-            .prompt_frame
-            .cache
-            .as_ref()
-            .map(|cache| cache.compression_epoch),
-        Some(2)
-    );
-}
-
-#[test]
-fn build_provider_turn_request_disables_continuation_for_empty_agent_id() {
-    let mut effective_prompt = fixture_prompt();
-    effective_prompt.cache_identity.agent_id.clear();
-
-    let request = build_provider_turn_request(&effective_prompt, vec![], None, true)
-        .expect("build image-budgeted request");
-
-    assert_eq!(request.continuation_scope_id, None);
 }
 
 #[test]
@@ -461,53 +420,58 @@ fn markdown_image_budget_omits_only_history_and_preserves_observations() {
 }
 
 #[test]
-fn markdown_image_budget_degrades_required_count_overflow_before_dispatch() {
-    let workspace = tempfile::tempdir().unwrap();
-    let mut prompt = image_budget_prompt(workspace.path());
-    let references = write_distinct_budget_images(workspace.path(), MAX_INLINE_IMAGES + 1);
-    prompt.context_sections = vec![image_section("current_input", &references.join("\n"))];
-    let request = build_provider_turn_request(&prompt, vec![], None, true).unwrap();
-    let inlined = request
-        .conversation
-        .iter()
-        .filter(|message| matches!(message, ConversationMessage::UserImage { .. }))
-        .count();
-    assert_eq!(inlined, MAX_INLINE_IMAGES);
-    assert!(matches!(
-        request.conversation.last(),
-        Some(ConversationMessage::UserText(note))
-            if note.contains("1 required markdown image(s) exceeded")
-                && note.contains("budget-8.png")
-                && note.contains("use ViewImage to read them on demand")
-    ));
-    // A fallback to a text-only model must not attempt local inlining.
-    let text_only = build_provider_turn_request(&prompt, vec![], None, false).unwrap();
-    assert_eq!(text_only.conversation.len(), 1);
-}
-
-#[test]
-fn markdown_image_budget_degrades_required_images_to_path_references() {
-    let workspace = tempfile::tempdir().unwrap();
-    let mut prompt = image_budget_prompt(workspace.path());
-    let mut references = write_distinct_budget_images(workspace.path(), 12);
-    // A repeated non-inlined reference is skipped as a duplicate path
-    // before budget checks, so the notice must still list it once.
-    references.push(references[8].clone());
-    prompt.context_sections = vec![image_section("current_input", &references.join("\n"))];
-    let request = build_provider_turn_request(&prompt, vec![], None, true).unwrap();
-    let inlined = request
-        .conversation
-        .iter()
-        .filter(|message| matches!(message, ConversationMessage::UserImage { .. }))
-        .count();
-    assert_eq!(inlined, MAX_INLINE_IMAGES);
-    assert!(matches!(
-        request.conversation.last(),
-        Some(ConversationMessage::UserText(note))
-            if note.contains("4 required markdown image(s) exceeded")
-                && note.contains("budget-8.png")
-                && note.contains("budget-11.png")
-    ));
+fn markdown_image_budget_degrades_required_count_overflow_with_deduplicated_notices() {
+    for (case, total_images, duplicate_index, expected_needles) in [
+        (
+            "single_overflow",
+            MAX_INLINE_IMAGES + 1,
+            None,
+            &[
+                "1 required markdown image(s) exceeded",
+                "budget-8.png",
+                "use ViewImage to read them on demand",
+            ][..],
+        ),
+        (
+            "multi_overflow_with_duplicate_path",
+            12usize,
+            Some(8usize),
+            &[
+                "4 required markdown image(s) exceeded",
+                "budget-8.png",
+                "budget-11.png",
+            ][..],
+        ),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut prompt = image_budget_prompt(workspace.path());
+        let mut references = write_distinct_budget_images(workspace.path(), total_images);
+        if let Some(dup_idx) = duplicate_index {
+            // A repeated non-inlined reference is skipped as a duplicate path
+            // before budget checks, so the notice must still list it once.
+            references.push(references[dup_idx].clone());
+        }
+        prompt.context_sections = vec![image_section("current_input", &references.join("\n"))];
+        let request = build_provider_turn_request(&prompt, vec![], None, true).unwrap();
+        let inlined = request
+            .conversation
+            .iter()
+            .filter(|message| matches!(message, ConversationMessage::UserImage { .. }))
+            .count();
+        assert_eq!(inlined, MAX_INLINE_IMAGES, "case={case}");
+        let Some(ConversationMessage::UserText(note)) = request.conversation.last() else {
+            panic!("case={case}: expected overflow notice");
+        };
+        for needle in expected_needles {
+            assert!(
+                note.contains(needle),
+                "case={case}: missing {needle:?} in {note:?}"
+            );
+        }
+        // A fallback to a text-only model must not attempt local inlining.
+        let text_only = build_provider_turn_request(&prompt, vec![], None, false).unwrap();
+        assert_eq!(text_only.conversation.len(), 1, "case={case}");
+    }
 }
 
 #[test]
@@ -861,11 +825,8 @@ fn build_continuation_request_preserves_conversation_history() {
     );
     assert_eq!(request.conversation.len(), 2);
     assert_eq!(request.tools.len(), 1);
-}
 
-#[test]
-fn build_continuation_request_accepts_missing_scope() {
-    let request = build_continuation_request(
+    let unscoped = build_continuation_request(
         None,
         None,
         ProviderPromptFrame::plain("system"),
@@ -873,8 +834,7 @@ fn build_continuation_request_accepts_missing_scope() {
         vec![],
         None,
     );
-
-    assert_eq!(request.continuation_scope_id, None);
+    assert_eq!(unscoped.continuation_scope_id, None);
 }
 
 #[test]

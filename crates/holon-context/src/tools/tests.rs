@@ -74,28 +74,57 @@ fn test_agent_invocation_section_gating_and_core_routing_invariants() {
 }
 
 #[test]
-fn test_get_agent_section_preserves_readonly_and_task_status_boundary() {
-    let sections = tool_sections(&[spec("GetAgent")]);
-    let section = sections
-        .iter()
-        .find(|s| s.name == "tool_get_agent")
-        .expect("agent get section");
-    assert!(section.content.contains("read-only"));
-    assert!(section.content.contains("TaskStatus"));
-    assert!(!section.content.contains("TaskOutput"));
-}
+fn test_single_tool_sections_preserve_contract_invariants() {
+    let cases: &[(&str, &str, &str, &[&str], &[&str])] = &[
+        (
+            "get_agent",
+            "GetAgent",
+            "tool_get_agent",
+            &["read-only", "TaskStatus"],
+            &["TaskOutput"],
+        ),
+        (
+            "enqueue",
+            "Enqueue",
+            "tool_enqueue",
+            &["receipt", "never inherits operator authority"],
+            &[],
+        ),
+        (
+            "exec_command_batch",
+            "ExecCommandBatch",
+            "tool_exec_command_batch",
+            &["does not promote", "ExecCommand"],
+            &["shell-level `&`"],
+        ),
+        (
+            "workspace",
+            "SwitchWorkspace",
+            "tool_workspace",
+            &["active workspace", "agent_home", "Shell `cd`"],
+            &["workspace://"],
+        ),
+    ];
 
-#[test]
-fn test_enqueue_section_preserves_receipt_and_authority_cap() {
-    let sections = tool_sections(&[spec("Enqueue")]);
-    let section = sections
-        .iter()
-        .find(|s| s.name == "tool_enqueue")
-        .expect("enqueue section");
-    assert!(section.content.contains("receipt"));
-    assert!(section
-        .content
-        .contains("never inherits operator authority"));
+    for &(case, tool_name, section_name, required, forbidden) in cases {
+        let sections = tool_sections(&[spec(tool_name)]);
+        let section = sections
+            .iter()
+            .find(|s| s.name == section_name)
+            .unwrap_or_else(|| panic!("case={case}: missing section {section_name}"));
+        for needle in required {
+            assert!(
+                section.content.contains(needle),
+                "case={case}: missing {needle:?}"
+            );
+        }
+        for needle in forbidden {
+            assert!(
+                !section.content.contains(needle),
+                "case={case}: unexpected {needle:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -136,18 +165,6 @@ fn test_exec_command_and_holon_cli_invariants() {
     assert!(cli.content.contains("recursive `holon run`"));
     assert!(cli.content.contains("DeleteAgent(agent_id, incarnation)"));
     assert!(!cli.content.contains("remove only that owned child"));
-}
-
-#[test]
-fn test_exec_command_batch_non_promotion_invariant() {
-    let sections = tool_sections(&[spec("ExecCommandBatch")]);
-    let batch = sections
-        .iter()
-        .find(|s| s.name == "tool_exec_command_batch")
-        .expect("exec command batch section");
-    assert!(batch.content.contains("does not promote"));
-    assert!(batch.content.contains("ExecCommand"));
-    assert!(!batch.content.contains("shell-level `&`"));
 }
 
 #[test]
@@ -286,19 +303,6 @@ fn test_apply_patch_surface_exclusivity_between_json_and_codex_dsl() {
     assert!(!dsl_patch
         .content
         .contains("Current ApplyPatch surface is a JSON/function tool"));
-}
-
-#[test]
-fn test_workspace_section_preserves_root_and_shell_cd_invariants() {
-    let sections = tool_sections(&[spec("SwitchWorkspace")]);
-    let section = sections
-        .iter()
-        .find(|s| s.name == "tool_workspace")
-        .expect("workspace section");
-    assert!(section.content.contains("active workspace"));
-    assert!(section.content.contains("agent_home"));
-    assert!(section.content.contains("Shell `cd`"));
-    assert!(!section.content.contains("workspace://"));
 }
 
 #[test]

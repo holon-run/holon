@@ -494,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn all_36_manifests_generate_successfully() {
+    fn all_36_manifests_generate_with_current_input_retained() {
         let manifests = generate_all_manifests();
         assert_eq!(
             manifests.len(),
@@ -515,43 +515,52 @@ mod tests {
                 !manifest.invariant_results.is_empty(),
                 "{case_id}-{budget} should have invariant results"
             );
+            let current_input = manifest
+                .invariant_results
+                .iter()
+                .find(|r| r.code == "current_input_retained")
+                .expect("missing current_input_retained invariant");
+            assert_eq!(
+                current_input.status,
+                ProjectionInvariantStatus::Pass,
+                "current input not retained for {case_id}-{budget}: {:?}",
+                current_input.details
+            );
         }
     }
 
     #[test]
-    fn manifests_are_byte_stable() {
+    fn manifests_are_byte_stable_across_roundtrip_and_restart() {
+        let specs = baseline_case_specs();
         for (case_id, budget, manifest) in generate_all_manifests() {
             let json1 = manifest.canonical_json().unwrap();
             let sha1 = manifest.byte_sha256().unwrap();
-            // Deserialize and re-serialize.
-            let rebuilt: ProjectionManifest = serde_json::from_str(&json1).unwrap();
-            let json2 = rebuilt.canonical_json().unwrap();
-            let sha2 = rebuilt.byte_sha256().unwrap();
-            assert_eq!(json1, json2, "byte-stability failed for {case_id}-{budget}");
-            assert_eq!(sha1, sha2, "sha256 mismatch for {case_id}-{budget}");
-        }
-    }
 
-    #[test]
-    fn restart_reconstruction_is_byte_equivalent() {
-        for (case_id, budget, manifest) in generate_all_manifests() {
-            let original_json = manifest.canonical_json().unwrap();
-            let original_sha = manifest.byte_sha256().unwrap();
-            // Simulate restart: rebuild from same spec.
-            let specs = baseline_case_specs();
+            let deserialized: ProjectionManifest = serde_json::from_str(&json1).unwrap();
+            assert_eq!(
+                json1,
+                deserialized.canonical_json().unwrap(),
+                "roundtrip byte-stability failed for {case_id}-{budget}"
+            );
+            assert_eq!(
+                sha1,
+                deserialized.byte_sha256().unwrap(),
+                "roundtrip sha256 mismatch for {case_id}-{budget}"
+            );
+
             let spec = specs
                 .iter()
                 .find(|s| s.case_id == case_id)
                 .expect("spec not found");
             let rebuilt = generate_manifest(spec, budget);
-            let rebuilt_json = rebuilt.canonical_json().unwrap();
-            let rebuilt_sha = rebuilt.byte_sha256().unwrap();
             assert_eq!(
-                original_json, rebuilt_json,
+                json1,
+                rebuilt.canonical_json().unwrap(),
                 "restart equivalence failed for {case_id}-{budget}"
             );
             assert_eq!(
-                original_sha, rebuilt_sha,
+                sha1,
+                rebuilt.byte_sha256().unwrap(),
                 "restart sha mismatch for {case_id}-{budget}"
             );
         }
@@ -583,23 +592,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn current_input_retained_at_all_budgets() {
-        for (case_id, budget, manifest) in generate_all_manifests() {
-            let current_input = manifest
-                .invariant_results
-                .iter()
-                .find(|r| r.code == "current_input_retained")
-                .expect("missing current_input_retained invariant");
-            assert_eq!(
-                current_input.status,
-                ProjectionInvariantStatus::Pass,
-                "current input not retained for {case_id}-{budget}: {:?}",
-                current_input.details
-            );
         }
     }
 

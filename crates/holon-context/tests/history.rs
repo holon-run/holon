@@ -237,45 +237,29 @@ fn recent_turns_explicit_foreign_or_missing_trigger_never_uses_owned_follower() 
 }
 
 #[test]
-fn recent_turns_explicit_owned_trigger_wins_over_earlier_live_follower() {
-    let (mut turn, mut anchor, follower) = recent_turn_live_follower_fixture();
-    anchor.turn_id = Some(turn.turn_id.clone());
-    turn.replay = None;
-    turn.input_message_ids = vec![follower.id.clone(), anchor.id.clone()];
-    let rendered = render_turn_record_projection_with_transcript_from_snapshot(
-        &CapturedTurn {
-            owned_message_ids: &[anchor.id.as_str(), follower.id.as_str()],
-            trigger_summary_valid: true,
-        },
-        &turn,
-        &[&follower, &anchor],
-        &[] as &[BriefRecord],
-        &[] as &[ToolContextProjection],
-        &[] as &[TranscriptEntry],
-        None,
-        RecentTurnProjectionMode::Continuity,
-        20_000,
-    )
-    .unwrap();
-    assert!(rendered.contains("canonical trigger body"));
-    assert!(!rendered.contains("owned-live-follower"));
-    assert!(!rendered.contains("  - trigger: unavailable"));
-}
-
-#[test]
-fn recent_turns_legacy_trigger_fallback_excludes_live_batch_items() {
-    for summary_without_id in [false, true] {
+fn recent_turns_owned_and_legacy_triggers_exclude_live_batch_items() {
+    for case in [
+        "explicit_owned",
+        "legacy_no_trigger",
+        "legacy_summary_without_id",
+    ] {
         let (mut turn, mut anchor, follower) = recent_turn_live_follower_fixture();
         anchor.turn_id = Some(turn.turn_id.clone());
         turn.replay = None;
-        if summary_without_id {
-            turn.trigger.as_mut().unwrap().message_id = None;
-        } else {
-            turn.trigger = None;
-        }
         turn.input_message_ids = vec![follower.id.clone(), anchor.id.clone()];
-        // Item identity, not optional ordinary-message metadata, excludes live inputs.
-        turn.live_input_batches[0].ordinary_message_ids.clear();
+        match case {
+            "explicit_owned" => {}
+            "legacy_no_trigger" => {
+                turn.trigger = None;
+                // Item identity, not optional ordinary-message metadata, excludes live inputs.
+                turn.live_input_batches[0].ordinary_message_ids.clear();
+            }
+            "legacy_summary_without_id" => {
+                turn.trigger.as_mut().unwrap().message_id = None;
+                turn.live_input_batches[0].ordinary_message_ids.clear();
+            }
+            _ => unreachable!(),
+        }
         let rendered = render_turn_record_projection_with_transcript_from_snapshot(
             &CapturedTurn {
                 owned_message_ids: &[anchor.id.as_str(), follower.id.as_str()],
@@ -291,9 +275,12 @@ fn recent_turns_legacy_trigger_fallback_excludes_live_batch_items() {
             20_000,
         )
         .unwrap();
-        assert!(rendered.contains("canonical trigger body"));
-        assert!(!rendered.contains("owned-live-follower"));
-        assert!(!rendered.contains("  - trigger: unavailable"));
+        assert!(rendered.contains("canonical trigger body"), "case={case}");
+        assert!(!rendered.contains("owned-live-follower"), "case={case}");
+        assert!(
+            !rendered.contains("  - trigger: unavailable"),
+            "case={case}"
+        );
     }
 }
 

@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn message_header_projects_envelope_creation_time() {
+fn message_header_projects_creation_time_and_system_subsystem() {
     let mut message = MessageEnvelope::new(
         "target",
         holon_domain::MessageKind::OperatorPrompt,
@@ -26,11 +26,8 @@ fn message_header_projects_envelope_creation_time() {
         let input = super::render_current_input_section(&message, budget, None);
         assert!(input.content.contains(&header));
     }
-}
 
-#[test]
-fn message_header_preserves_system_subsystem_in_origin_label() {
-    let message = MessageEnvelope::new(
+    let system_message = MessageEnvelope::new(
         "target",
         holon_domain::MessageKind::InternalFollowup,
         MessageOrigin::System {
@@ -42,13 +39,27 @@ fn message_header_preserves_system_subsystem_in_origin_label() {
             text: "self enqueued".into(),
         },
     );
-    let header = message_header(&message);
-    assert!(header.starts_with("[system:tool_enqueue]["));
-    assert!(!header.contains("[system]["));
+    let system_header = message_header(&system_message);
+    assert!(system_header.starts_with("[system:tool_enqueue]["));
+    assert!(!system_header.contains("[system]["));
 }
 
 #[test]
 fn reply_expectation_context_requires_runtime_owned_consistent_metadata() {
+    let ordinary = MessageEnvelope::new(
+        "target",
+        holon_domain::MessageKind::InternalFollowup,
+        MessageOrigin::System {
+            subsystem: "agent_message".into(),
+        },
+        AuthorityClass::RuntimeInstruction,
+        holon_domain::Priority::Normal,
+        MessageBody::Text {
+            text: "notification".into(),
+        },
+    );
+    assert!(message_reply_expectation_context(&ordinary).is_none());
+
     let mut message = MessageEnvelope::new(
         "target",
         holon_domain::MessageKind::InternalFollowup,
@@ -92,24 +103,6 @@ fn reply_expectation_context_requires_runtime_owned_consistent_metadata() {
     assert!(!super::render_current_input_section(&message, 256, None)
         .content
         .contains("sender is waiting for a reply"));
-}
-
-#[test]
-fn ordinary_messages_do_not_render_reply_expectation_context() {
-    let message = MessageEnvelope::new(
-        "target",
-        holon_domain::MessageKind::InternalFollowup,
-        MessageOrigin::System {
-            subsystem: "agent_message".into(),
-        },
-        AuthorityClass::RuntimeInstruction,
-        holon_domain::Priority::Normal,
-        MessageBody::Text {
-            text: "notification".into(),
-        },
-    );
-
-    assert!(message_reply_expectation_context(&message).is_none());
 }
 
 #[test]
