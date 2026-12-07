@@ -370,6 +370,91 @@ jobs:
         if: github.event_name != 'push'
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Resolve OpenAPI Generator jar cache
+        if: github.event_name != 'push'
+        id: openapi-jar
+        working-directory: web-gui/openapi-tools
+        shell: bash
+        run: |
+          version=$(jq -er '.["generator-cli"].version' openapitools.json)
+          storage=$(jq -er '.["generator-cli"].storageDir | select(startswith("~/"))' openapitools.json)
+          wrapper=$(jq -er '.devDependencies["@openapitools/openapi-generator-cli"]' package.json)
+          {
+            echo "version=$version"
+            echo "path=$HOME/${storage#\~/}"
+            echo "key=$RUNNER_OS-openapi-generator-$version-wrapper-$wrapper"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore OpenAPI Generator jar
+        if: github.event_name != 'push'
+        id: restore-openapi-jar
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.openapi-jar.outputs.path }}
+          key: ${{ steps.openapi-jar.outputs.key }}
+
+      - name: Prewarm OpenAPI Generator jar if missing
+        if: github.event_name != 'push'
+        working-directory: web-gui/openapi-tools
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GENERATOR_VERSION: ${{ steps.openapi-jar.outputs.version }}
+          JAR_DIR: ${{ steps.openapi-jar.outputs.path }}
+          NO_COLOR: '1'
+        run: |
+          jar="$JAR_DIR/$GENERATOR_VERSION.jar"
+          # web-ci reinstalls the wrapper; only the jar survives outside node_modules.
+          if [[ -f "$jar" && -s "$jar" ]]; then
+            echo "OpenAPI Generator jar already present; skipping download."
+            ls -l "$jar"
+            exit 0
+          fi
+
+          npm ci
+          # Use the wrapper's Maven URL for diagnostics; the wrapper performs the download.
+          url=$(jq -er '.["generator-cli"].repository.downloadUrl // empty' openapitools.json ||
+            jq -er '.properties["generator-cli"].properties.repository.downloadUrl.default' \
+              node_modules/@openapitools/openapi-generator-cli/config.schema.json)
+          url=${url//\$\{groupId\}/org\/openapitools}
+          url=${url//\$\{artifactId\}/openapi-generator-cli}
+          url=${url//\$\{versionName\}/$GENERATOR_VERSION}
+          for attempt in 1 2 3; do
+            echo "OpenAPI Generator prewarm attempt $attempt/3: $url"
+            rc=0
+            output=$(timeout --kill-after=5s 45s ./node_modules/.bin/openapi-generator-cli version 2>&1) || rc=$?
+            printf '%s\n' "$output" | awk '/^Download(ed)? /'
+            if [[ "$rc" == 0 && -f "$jar" && -s "$jar" ]]; then
+              ls -l "$jar"
+              exit 0
+            fi
+            if [[ "$rc" == 124 || "$rc" == 137 ]]; then
+              failure="wrapper timed out (exit $rc)"
+            elif [[ "$output" =~ status\ code\ ([0-9]{3}) ]]; then
+              failure="HTTP ${BASH_REMATCH[1]}"
+            elif [[ "$output" =~ (ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT) ]]; then
+              failure="network ${BASH_REMATCH[1]}"
+            elif [[ "$rc" != 0 ]]; then
+              failure="wrapper failed (exit $rc)"
+            else
+              failure="wrapper returned without a usable jar: $jar"
+            fi
+            if [[ "$attempt" != 3 ]]; then
+              delay=$((2 ** attempt))
+              echo "OpenAPI Generator prewarm failed: $failure; retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+          echo "::error::OpenAPI Generator prewarm failed after 3 attempts: $url ($failure)"
+          exit 1
+
+      - name: Save OpenAPI Generator jar
+        if: github.event_name != 'push' && steps.restore-openapi-jar.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.openapi-jar.outputs.path }}
+          key: ${{ steps.openapi-jar.outputs.key }}
+
       - name: Test and build web GUI
         if: github.event_name != 'push'
         run: make web-ci
