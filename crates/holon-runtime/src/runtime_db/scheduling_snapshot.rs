@@ -38,11 +38,13 @@ pub(crate) use token_discovery::{
 mod loader;
 mod ownership;
 mod ownership_upgrade;
-pub(in crate::runtime_db) use ownership_upgrade::backfill_canonical_scheduling_ownership_tx;
+pub(in crate::runtime_db) use ownership_upgrade::{
+    backfill_canonical_scheduling_ownership_tx, capture_fixed_checkpoint_on,
+    capture_scheduling_seed_if_ready_tx, consume_scheduling_upgrade_tx,
+};
 #[cfg(test)]
 pub(in crate::runtime_db) mod material_cost_fixture;
 mod pending_wake;
-mod qualification;
 mod seed_maintenance;
 mod selector_sql;
 pub(in crate::runtime_db) mod startup_maintenance;
@@ -58,9 +60,6 @@ pub(crate) use loader::{
     load_scheduling_domain_snapshot_tx, load_scheduling_with_context_scope_tx,
     prepare_original_scheduling_recovery_snapshot_tx, prepare_scheduling_domain_snapshot_tx,
     prepare_scheduling_with_context_scope_tx,
-};
-pub(in crate::runtime_db) use qualification::{
-    capture_fixed_checkpoint_on, capture_scheduling_seed_if_ready_tx, consume_scheduling_upgrade_tx,
 };
 pub(crate) use writes::ExternalTriggerWriterObservation;
 pub(crate) use writes::{
@@ -229,8 +228,48 @@ impl<'a, 'memory> Material<'a, 'memory> {
         Ok(())
     }
 }
-// The #3793 shadow alias rows (`scheduling_domain_records`) are frozen (#4708):
-// writers no longer maintain them and readers no longer gate on their
-// existence. Membership follows the canonical row plus
-// `agent_id`/`identity_incarnation`; the integer domain revision stays in
-// `scheduling_domain_current`.
+// The #3793 shadow alias rows (`scheduling_domain_records`) are retired (#4932):
+// Membership follows the canonical row plus `agent_id`/`identity_incarnation`;
+// the integer domain revision stays in `scheduling_domain_current`.
+fn ensure_sealed_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    material: &mut Material<'_, '_>,
+) -> Result<()> {
+    continuity_sealed(tx, scope, material).map(|_| ())
+}
+
+fn continuity_sealed(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    material: &mut Material<'_, '_>,
+) -> Result<Option<String>> {
+    let size: usize = tx.query_row(
+        "SELECT COALESCE(SUM(length(CAST(mode AS BLOB))+COALESCE(length(CAST(seed_id AS BLOB)),0)),0) FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",
+        params![scope.agent_id, scope.identity_incarnation],
+        |r| r.get(0),
+    )?;
+    material.charge(size, 1)?;
+    let (mode, seed): (String, Option<String>) = tx.query_row(
+        "SELECT mode,seed_id FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1",
+        params![scope.agent_id, scope.identity_incarnation],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if mode == "fresh_empty" {
+        ensure!(seed.is_none(), "Fresh Scheduling binding has a seed");
+        return Ok(None);
+    }
+    ensure!(
+        mode == "legacy_adopted",
+        "invalid Scheduling continuity mode"
+    );
+    let seed = seed.context("legacy Scheduling seed missing")?;
+    let (seed_matches, sealed): (bool, bool) = tx.query_row(
+        "SELECT agent_id=?2 AND (identity_incarnation IS NULL OR identity_incarnation=?3),NOT import_required OR EXISTS(SELECT 1 FROM episode_continuity_imports i WHERE i.seed_id=s.seed_id) FROM episode_continuity_seeds s WHERE seed_id=?1",
+        params![seed, scope.agent_id, scope.identity_incarnation],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(seed_matches, "Scheduling original seed scope differs");
+    ensure!(sealed, SchedulingSnapshotError::LegacyImportPending);
+    Ok(Some(seed))
+}

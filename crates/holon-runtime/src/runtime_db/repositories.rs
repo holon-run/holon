@@ -1018,8 +1018,6 @@ pub(crate) struct IdentityRenameFacts {
 fn reject_unowned_agent_records_on(connection: &Connection, agent_id: &str) -> Result<()> {
     let claims_incarnation: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_episode_continuity WHERE agent_id = ?1)
-             OR EXISTS(SELECT 1 FROM current_read_qualification WHERE agent_id = ?1)
-             OR EXISTS(SELECT 1 FROM current_read_revisions WHERE agent_id = ?1)
              OR EXISTS(SELECT 1 FROM queue_entries
                        WHERE agent_id = ?1 AND identity_incarnation > 0)
              OR EXISTS(SELECT 1 FROM audit_events

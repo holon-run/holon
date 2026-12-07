@@ -87,7 +87,7 @@ impl TaskWriteProof {
         let seed = binding(tx, &self.scope)?;
         let current =
             stored_on(tx, &self.scope.agent_id, &key)?.context("original Task body missing")?;
-        qualification::validate_member(tx, &self.scope, seed.as_deref(), &key, &current)?;
+        validate_member(tx, &self.scope, seed.as_deref(), &key, &current)?;
         ensure!(
             &current == before,
             "original Task proof changed before Message derivation"
@@ -326,10 +326,10 @@ fn prepare(
         );
         let stored = stored_on(tx, &scope.agent_id, key)?;
         if let Some(item) = &stored {
-            qualification::validate_member(tx, scope, seed.as_deref(), key, item)?;
+            validate_member(tx, scope, seed.as_deref(), key, item)?;
         } else {
             ensure!(
-                !qualification::known_anywhere(tx, key)?,
+                !known_anywhere(tx, key)?,
                 "known Task target has no canonical body"
             );
         }
@@ -707,7 +707,7 @@ fn register_task_writes_inner(
                 let record_revision = if different {
                     revision
                 } else {
-                    qualification::validate_member(tx, &proof.scope, seed.as_deref(), key, &after)?
+                    validate_member(tx, &proof.scope, seed.as_deref(), key, &after)?
                 };
                 if different {
                     publish_owned(tx, &proof.scope, key, record_revision)?;

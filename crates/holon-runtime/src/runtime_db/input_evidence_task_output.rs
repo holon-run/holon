@@ -460,10 +460,6 @@ fn read_task_output_member_tx(
         && canonical_input::revision_on(tx, authorization.scope(), key)?.is_none()
         && canonical_input::prune_revision_on(tx, authorization.scope(), key)?.is_none()
     {
-        ensure!(
-            !blocked_unversioned_output_address_tx(tx, authorization, key)?,
-            InputEvidenceSnapshotError::NeedsPreparation(key.id.clone())
-        );
         let unversioned = unversioned_output_address_tx(tx, authorization, key)?;
         if unversioned && key.family == Family::WorkExecution {
             // The execution row alone does not establish Work ownership.
@@ -533,29 +529,6 @@ fn unversioned_output_address_tx(
             AND input_evidence_revision IS NULL {live})"
         ),
         params![key.id, scope.agent_id],
-        |row| row.get(0),
-    )?)
-}
-
-fn blocked_unversioned_output_address_tx(
-    tx: &Transaction<'_>,
-    authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
-    key: &Key,
-) -> Result<bool> {
-    let scope = authorization.scope().clone();
-    let seed = authorization.read().seed();
-    Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM input_evidence_current
-            WHERE agent_id=?1 AND identity_incarnation=?2 AND family=?3 AND record_id=?4)
-         OR EXISTS(SELECT 1 FROM input_evidence_seed_membership
-            WHERE seed_id=?5 AND family=?3 AND record_id=?4)",
-        params![
-            scope.agent_id,
-            scope.identity_incarnation,
-            key.family.as_str(),
-            key.id,
-            seed
-        ],
         |row| row.get(0),
     )?)
 }

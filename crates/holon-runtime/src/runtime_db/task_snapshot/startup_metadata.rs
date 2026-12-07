@@ -394,7 +394,7 @@ impl StartupTaskMetadataProof<'_, '_, '_> {
             for key in &qualified {
                 let stored =
                     stored_on(tx, agent, key)?.context("startup original Result missing")?;
-                qualification::validate_member(tx, &scope.scope, seed.as_deref(), key, &stored)?;
+                validate_member(tx, &scope.scope, seed.as_deref(), key, &stored)?;
                 before.insert(key.clone(), stored);
             }
             let ack = prepared.execute()?;

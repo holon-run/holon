@@ -226,10 +226,10 @@ pub(crate) fn strip_retired_work_tables(db: &RuntimeDb) -> Result<()> {
     // Test only: production migrations retain these tables for privacy cleanup.
     db.transaction(|tx| {
         tx.execute_batch(
-            "DROP TABLE work_domain_seed_recovery_current;
-             DROP TABLE work_domain_eligibility;
-             DROP TABLE work_domain_captures;
-             DROP TABLE work_domain_records;",
+            "DROP TABLE IF EXISTS work_domain_seed_recovery_current;
+             DROP TABLE IF EXISTS work_domain_eligibility;
+             DROP TABLE IF EXISTS work_domain_captures;
+             DROP TABLE IF EXISTS work_domain_records;",
         )?;
         Ok(())
     })

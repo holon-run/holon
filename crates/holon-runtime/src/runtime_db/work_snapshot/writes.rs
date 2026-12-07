@@ -160,18 +160,15 @@ fn prepare(
         observe_metadata(keys.len(), bytes)?;
         let stored = stored_on(tx, &scope.agent_id, key)?;
         if stored.is_some() {
-            qualification::validate_member(tx, scope, key)?;
+            validate_member(tx, scope, key)?;
         } else {
             if fixed_manifests.is_none() {
                 let seed = binding(tx, scope)?;
-                fixed_manifests = Some(qualification::manifests(tx, seed.as_deref())?);
+                fixed_manifests = Some(manifests(tx, seed.as_deref())?);
             }
             ensure!(
-                !qualification::known_anywhere(tx, key)?
-                    && !qualification::manifests_contain(
-                        fixed_manifests.as_deref().unwrap_or(&[]),
-                        key
-                    ),
+                !known_anywhere(tx, key)?
+                    && !manifests_contain(fixed_manifests.as_deref().unwrap_or(&[]), key),
                 "known Work ID has no canonical body"
             );
         }
@@ -667,7 +664,7 @@ pub(super) fn update_result_heads(
         )?;
         observe_metadata(1, bytes)?;
         stored_on(tx, &scope.agent_id, &key)?.context("actual Result has no original Work")?;
-        qualification::validate_member(tx, scope, &key)?;
+        validate_member(tx, scope, &key)?;
         touched.insert(work);
     }
     for work in touched {

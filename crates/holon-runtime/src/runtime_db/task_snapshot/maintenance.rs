@@ -174,7 +174,7 @@ pub(crate) fn prepare_existing_task_maintenance_tx<'tx, 'connection>(
             let item = stored
                 .as_ref()
                 .context("qualified Task maintenance body missing")?;
-            qualification::validate_member(tx, scope, seed.as_deref(), key, item)?;
+            validate_member(tx, scope, seed.as_deref(), key, item)?;
         }
         before.insert(
             key.clone(),

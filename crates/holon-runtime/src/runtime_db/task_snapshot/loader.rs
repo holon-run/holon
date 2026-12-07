@@ -1,4 +1,4 @@
-use super::qualification::validate_member_for_load;
+use super::validate_member_for_load;
 use super::*;
 use crate::runtime_db::task_result_settlement::{
     TaskResultSettlementRecord, TaskResultSettlementState,
@@ -283,7 +283,7 @@ fn load_selected_with_scope_material(
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
     mut material: &mut read_preparation::TaskReadMaterial<'_>,
     read: Option<&super::super::context_inputs::ContextScopeRead<'_>>,
-    mut qualification: Option<&mut super::candidate::CandidateQualification>,
+    mut qualification: Option<&mut super::preparation::CandidateQualification>,
 ) -> Result<TaskBootstrapSnapshot> {
     #[cfg(all(test, holon_lib_test_shard = "a"))]
     super::test_probe::record_load();
@@ -476,7 +476,7 @@ fn load_selected_with_scope_material(
                 if let Some(current) = observed {
                     observations.insert(key, current.availability);
                 } else {
-                    if qualification::known_anywhere(tx, &key)? {
+                    if known_anywhere(tx, &key)? {
                         // Keep the preparation diagnostic for an unpublished local
                         // row without reading its body or granting it a generation.
                         if is_raw_owned_address(tx, &scope.agent_id, &key)? {
@@ -630,7 +630,7 @@ fn load_selected_with_scope_material(
         if let Some(qualification) = qualification.as_deref_mut() {
             qualification
                 .present
-                .push(super::candidate::CandidateRecordDependency {
+                .push(super::preparation::CandidateRecordDependency {
                     canonical_observation: canonical_observation_on(tx, key, material)?
                         .context("qualified Task canonical row disappeared")?,
                     revision: r,
@@ -691,7 +691,7 @@ fn load_selected_with_scope_material(
             if *availability != TaskAvailability::Present {
                 qualification
                     .absent
-                    .push(super::candidate::CandidateAbsenceDependency {
+                    .push(super::preparation::CandidateAbsenceDependency {
                         key: key.clone(),
                         publication: publication(tx, scope, key)?,
                     });
@@ -752,7 +752,7 @@ pub(super) fn load_preparation_candidate_tx(
     request: &TaskDomainLoadRequest,
     original_recovery: bool,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    qualification: &mut super::candidate::CandidateQualification,
+    qualification: &mut super::preparation::CandidateQualification,
 ) -> Result<(
     TaskCurrentSnapshot,
     Vec<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,

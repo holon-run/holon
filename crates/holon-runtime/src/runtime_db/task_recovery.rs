@@ -39,8 +39,8 @@ pub(crate) struct PreparedTaskDomains {
 /// An advisory reader result, usable only after the original recovery writer
 /// rechecks the exact positive receipt and its original attempt.
 pub(crate) struct TaskRecoveryCandidate {
-    candidate: task_snapshot::candidate::TaskPreparationCandidate,
-    qualification: task_snapshot::candidate::TaskRecoveryQualification,
+    candidate: task_snapshot::preparation::TaskPreparationCandidate,
+    qualification: task_snapshot::preparation::TaskRecoveryQualification,
     request: task_snapshot::TaskDomainLoadRequest,
     current_task_keys: BTreeSet<TaskKey>,
     selector_guards: Vec<Arc<BudgetViewGuard>>,
@@ -88,7 +88,7 @@ pub(crate) fn prepare_task_recovery_candidate_tx(
     let candidate =
         task_snapshot::prepare_task_candidate_tx(tx, scope, state, &request, budget)?
             .context("Task receipt recovery reader gate: domain not initialized before Ready")?;
-    let qualification = task_snapshot::candidate::prepare_recovery_task_qualification_tx(
+    let qualification = task_snapshot::preparation::prepare_recovery_task_qualification_tx(
         tx, scope, &candidate, &request, budget,
     )?;
     Ok(TaskRecoveryCandidate {
@@ -142,7 +142,7 @@ pub(crate) fn commit_task_recovery_candidate_tx(
             && result_sources == candidate.result_sources,
         task_snapshot::TaskPreparationCandidateStale("recovery current selectors")
     );
-    let snapshot = task_snapshot::candidate::commit_recovery_task_candidate_tx(
+    let snapshot = task_snapshot::preparation::commit_recovery_task_candidate_tx(
         tx,
         scope,
         candidate.candidate,
@@ -217,7 +217,7 @@ fn recovery_candidate_request_tx(
     }
     let mut capture = selectors.clone();
     capture.required_keys = match prepared {
-        Some(prepared) => task_snapshot::candidate::qualified_recovery_selectors_tx(
+        Some(prepared) => task_snapshot::preparation::qualified_recovery_selectors_tx(
             tx,
             scope,
             &capture.required_keys,

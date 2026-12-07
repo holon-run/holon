@@ -113,7 +113,7 @@ impl TaskInputReadAuthorization<'_, '_, '_> {
                     && stored.fact == task.fact,
                 TaskSnapshotError::CanonicalChanged(key.clone())
             );
-            let member_revision = qualification::validate_member(tx, scope, seed, key, &stored)?;
+            let member_revision = validate_member(tx, scope, seed, key, &stored)?;
             ensure!(
                 member_revision == task.locator.revision,
                 "Task output locator differs from its original qualified Task"
@@ -125,7 +125,7 @@ impl TaskInputReadAuthorization<'_, '_, '_> {
                 [&key.id],
                 |row| row.get(0),
             )?;
-            let blocked = canonical || qualification::known_anywhere(tx, key)?;
+            let blocked = canonical || known_anywhere(tx, key)?;
             ensure!(!blocked, TaskSnapshotError::NeedsPreparation(key.clone()));
         }
         Ok(())

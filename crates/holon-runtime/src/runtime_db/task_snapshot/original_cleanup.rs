@@ -207,7 +207,7 @@ pub(crate) fn prepare_original_task_result_cleanup_tx<'tx, 'connection, 'command
         );
     } else {
         ensure!(
-            !qualification::known_anywhere(tx, &result_key)?,
+            !known_anywhere(tx, &result_key)?,
             "Task cleanup cannot adopt/revive an existing Result ID"
         );
     }

@@ -125,12 +125,12 @@ fn canonical_scheduling_survives_without_shadow_tables() -> Result<()> {
     db.transaction(|tx| {
         tx.execute_batch(
             "DROP TABLE IF EXISTS scheduling_domain_eligibility;
-             DROP TABLE scheduling_seed_recovery_current;
-             DROP TABLE scheduling_import_inventory;
-             DROP TABLE scheduling_domain_records;
-             DROP TABLE scheduling_domain_captures;
-             DROP TABLE scheduling_fixed_members;
-             DROP TABLE scheduling_fixed_manifests;",
+             DROP TABLE IF EXISTS scheduling_seed_recovery_current;
+             DROP TABLE IF EXISTS scheduling_import_inventory;
+             DROP TABLE IF EXISTS scheduling_domain_records;
+             DROP TABLE IF EXISTS scheduling_domain_captures;
+             DROP TABLE IF EXISTS scheduling_fixed_members;
+             DROP TABLE IF EXISTS scheduling_fixed_manifests;",
         )?;
         assert_eq!(
             ownership::ownership(tx, &scope, &history)?,

@@ -67,7 +67,7 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
     }
     // A missing State permits an empty result only when no canonical
     // Scheduling evidence exists. The legacy-import seal still applies.
-    qualification::ensure_sealed_tx(tx, scope, &mut material)?;
+    ensure_sealed_tx(tx, scope, &mut material)?;
     let empty: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM timers WHERE agent_id=?1)
           AND NOT EXISTS(SELECT 1 FROM external_triggers WHERE target_agent_id=?1)

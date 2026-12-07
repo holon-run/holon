@@ -63,7 +63,7 @@ fn result_target_dependency_tx(
     Ok(CandidateResultTargetDependency {
         predicate_digest: raw.map(|raw| digest(raw.as_bytes())),
         publication: publication(tx, scope, &key)?,
-        known: qualification::known_anywhere(tx, &key)?,
+        known: known_anywhere(tx, &key)?,
         key,
     })
 }
@@ -291,8 +291,7 @@ fn commit_task_candidate_snapshot_tx(
     for dependency in &candidate.qualification.absent {
         ensure!(
             publication(tx, scope, &dependency.key)? == dependency.publication
-                && (dependency.publication.is_some()
-                    || !qualification::known_anywhere(tx, &dependency.key)?),
+                && (dependency.publication.is_some() || !known_anywhere(tx, &dependency.key)?),
             TaskPreparationCandidateStale("negative canonical row")
         );
     }

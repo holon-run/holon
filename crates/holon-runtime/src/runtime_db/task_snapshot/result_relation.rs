@@ -99,7 +99,7 @@ pub(in crate::runtime_db) fn prepare_pending_task_result_dependency_using_materi
     );
     let key = TaskKey::new(TaskFamily::ResultSettlement, id);
     let item = stored_on(tx, &scope.agent_id, &key)?.context("pending Task result disappeared")?;
-    qualification::validate_member(tx, scope, seed.as_deref(), &key, &item)?;
+    validate_member(tx, scope, seed.as_deref(), &key, &item)?;
     let CanonicalTaskFact::ResultSettlement(result) = &item.fact else {
         unreachable!()
     };
@@ -129,9 +129,9 @@ pub(super) fn observe_result_dependency_tx(
     };
     let result_key = item.fact.key();
     let revision = if for_load {
-        qualification::validate_member_for_load(tx, scope, seed, &result_key, item)?
+        validate_member_for_load(tx, scope, seed, &result_key, item)?
     } else {
-        qualification::validate_member(tx, scope, seed, &result_key, item)?
+        validate_member(tx, scope, seed, &result_key, item)?
     };
     let result_locator = TaskFactLocator {
         scope: scope.clone(),
@@ -255,9 +255,9 @@ pub(super) fn observe_task_predicate_tx(
             scope: scope.clone(),
             key: key.clone(),
             revision: if for_load {
-                qualification::validate_member_for_load(tx, scope, seed, &key, &stored)?
+                validate_member_for_load(tx, scope, seed, &key, &stored)?
             } else {
-                qualification::validate_member(tx, scope, seed, &key, &stored)?
+                validate_member(tx, scope, seed, &key, &stored)?
             },
             content_digest: stored.digest(),
             projection_digest: stored.projection_digest,

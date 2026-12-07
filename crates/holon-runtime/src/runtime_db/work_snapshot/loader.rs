@@ -1,5 +1,5 @@
 use super::*;
-use qualification::{manifests, validate_member};
+use super::{manifests, validate_member};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkLoadMode {
@@ -260,8 +260,7 @@ fn load_with_scope_facts(
             .optional()?;
         let Some(length) = length else {
             ensure!(
-                !qualification::known_anywhere(tx, &key)?
-                    && !qualification::manifests_contain(&fixed, &key),
+                !known_anywhere(tx, &key)? && !manifests_contain(&fixed, &key),
                 "known Work body is unavailable, not absent"
             );
             observations.insert(key, WorkAvailability::Absent);

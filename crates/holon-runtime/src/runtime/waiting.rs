@@ -3332,7 +3332,7 @@ mod mutation_tests {
                 .runtime_db()
                 .transaction(|tx| {
                     tx.execute_batch(
-                        "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+                        "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
                     )?;
                     let page = crate::runtime_db::current_query::prepare_event_page(
                         tx,
@@ -3502,7 +3502,7 @@ mod mutation_tests {
             .runtime_db()
             .transaction(|tx| {
                 tx.execute_batch(
-                    "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+                    "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
                 )?;
                 let page = crate::runtime_db::current_query::prepare_event_page(
                     tx,
@@ -3640,7 +3640,7 @@ mod mutation_tests {
             .runtime_db()
             .transaction(|tx| {
                 tx.execute_batch(
-                    "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+                    "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
                 )?;
                 let page = crate::runtime_db::current_query::prepare_event_page(
                     tx,

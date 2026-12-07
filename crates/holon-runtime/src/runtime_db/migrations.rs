@@ -9,8 +9,10 @@ mod input_evidence_ownership_repair;
 #[path = "input_evidence_ownership_upgrade.rs"]
 mod input_evidence_ownership_upgrade;
 
-pub use migrations::Migration;
 pub(crate) use migrations::*;
+pub use migrations::{
+    Migration, RETIRED_SHADOW_QUALIFICATION_TABLES, RETIRED_SHADOW_QUALIFICATION_VIEWS,
+};
 
 #[cfg(test)]
 pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration) -> Result<()> {
@@ -192,6 +194,9 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         }
         RuntimeBackfill::RepairInputEvidenceOwnership => {
             input_evidence_ownership_repair::backfill_tx(transaction)?;
+        }
+        RuntimeBackfill::RetireShadowQualificationTables => {
+            input_evidence_ownership_repair::reclaim_before_shadow_drop_tx(transaction)?;
         }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;

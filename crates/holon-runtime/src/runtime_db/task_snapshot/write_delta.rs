@@ -168,10 +168,7 @@ pub(super) fn finish_snapshot_tx(
                     alias.availability
                 }
                 None => {
-                    ensure!(
-                        !qualification::known_anywhere(tx, &key)?,
-                        "known Task body missing"
-                    );
+                    ensure!(!known_anywhere(tx, &key)?, "known Task body missing");
                     TaskAvailability::Absent
                 }
             };

@@ -34,98 +34,26 @@ mod readonly_stop;
 const REASON: &str = "agent_deleted";
 
 // Exact sqlite_master SQL for the branch's fixed Scheduling/Task DELETE guards.
-// Only fenced, settled purge may suspend these, inside its existing writer TX.
-const FIXED_DELETE_GUARDS: &[(&str, &str, &str)] = &[
-    (
-        "scheduling_fixed_manifest_delete",
-        "scheduling_fixed_manifests",
-        "CREATE TRIGGER scheduling_fixed_manifest_delete BEFORE DELETE ON scheduling_fixed_manifests WHEN OLD.sealed=1 BEGIN SELECT RAISE(ABORT,'Scheduling fixed manifest immutable'); END",
-    ),
-    (
-        "scheduling_fixed_member_delete",
-        "scheduling_fixed_members",
-        "CREATE TRIGGER scheduling_fixed_member_delete BEFORE DELETE ON scheduling_fixed_members WHEN (SELECT sealed FROM scheduling_fixed_manifests WHERE inventory_id=OLD.inventory_id)=1 BEGIN SELECT RAISE(ABORT,'Scheduling fixed member immutable'); END",
-    ),
-    (
-        "scheduling_capture_delete",
-        "scheduling_domain_captures",
-        "CREATE TRIGGER scheduling_capture_delete BEFORE DELETE ON scheduling_domain_captures BEGIN SELECT RAISE(ABORT,'Scheduling fixed capture immutable'); END",
-    ),
-    (
-        "task_query_fixed_input_delete",
-        "task_query_fixed_input_members",
-        "CREATE TRIGGER task_query_fixed_input_delete BEFORE DELETE ON task_query_fixed_input_members WHEN (SELECT sealed FROM task_query_fixed_manifests WHERE inventory_id=OLD.inventory_id)=1 BEGIN SELECT RAISE(ABORT,'fixed Task output Input members are immutable'); END",
-    ),
-    (
-        "task_query_fixed_manifest_immutable_delete",
-        "task_query_fixed_manifests",
-        "CREATE TRIGGER task_query_fixed_manifest_immutable_delete BEFORE DELETE ON task_query_fixed_manifests WHEN OLD.sealed=1 BEGIN SELECT RAISE(ABORT,'fixed Task query inventory is immutable'); END",
-    ),
-    (
-        "task_query_fixed_task_delete",
-        "task_query_fixed_tasks",
-        "CREATE TRIGGER task_query_fixed_task_delete BEFORE DELETE ON task_query_fixed_tasks WHEN (SELECT sealed FROM task_query_fixed_manifests WHERE inventory_id=OLD.inventory_id)=1 BEGIN SELECT RAISE(ABORT,'fixed Task query members are immutable'); END",
-    ),
-    (
-        "task_query_fixed_result_delete",
-        "task_query_fixed_results",
-        "CREATE TRIGGER task_query_fixed_result_delete BEFORE DELETE ON task_query_fixed_results WHEN (SELECT sealed FROM task_query_fixed_manifests WHERE inventory_id=OLD.inventory_id)=1 BEGIN SELECT RAISE(ABORT,'fixed Task query members are immutable'); END",
-    ),
-    (
-        "task_query_fixed_message_delete",
-        "task_query_fixed_messages",
-        "CREATE TRIGGER task_query_fixed_message_delete BEFORE DELETE ON task_query_fixed_messages WHEN (SELECT sealed FROM task_query_fixed_manifests WHERE inventory_id=OLD.inventory_id)=1 BEGIN SELECT RAISE(ABORT,'fixed Task query members are immutable'); END",
-    ),
-    (
-        "task_status_fixed_controls_immutable_delete",
-        "task_status_fixed_controls",
-        "CREATE TRIGGER task_status_fixed_controls_immutable_delete BEFORE DELETE ON task_status_fixed_controls WHEN EXISTS(SELECT 1 FROM task_status_source_inventory WHERE singleton=1 AND sealed=1) BEGIN SELECT RAISE(ABORT,'fixed TaskStatus source inventory is immutable'); END",
-    ),
-    (
-        "task_status_fixed_delegations_immutable_delete",
-        "task_status_fixed_delegations",
-        "CREATE TRIGGER task_status_fixed_delegations_immutable_delete BEFORE DELETE ON task_status_fixed_delegations WHEN EXISTS(SELECT 1 FROM task_status_source_inventory WHERE singleton=1 AND sealed=1) BEGIN SELECT RAISE(ABORT,'fixed TaskStatus source inventory is immutable'); END",
-    ),
-];
+// All retired shadow fixed-inventory tables were physically dropped in v133;
+// `checked_fixed_delete_guards_tx` continues verifying no unexpected DELETE
+// trigger reappears on `scheduling_*` or `task_*`.
+const FIXED_DELETE_GUARDS: &[(&str, &str, &str)] = &[];
 
 // Child/derived rows precede source rows. Optional memory tables share this DB.
 // Jointly owned records (reports, delegations, workspaces) are not in this list.
 const PRIVATE_TABLES: &[(&str, &str)] = &[
     // Domain projections are private content, not retained identity fences.
-    ("current_read_qualification", "agent_id"),
-    ("current_read_revisions", "agent_id"),
     ("current_read_prune_tombstones", "agent_id"),
     ("input_evidence_prune_tombstones", "agent_id"),
-    ("input_query_birth_members", "agent_id"),
-    ("input_query_birth_cursors", "agent_id"),
-    ("input_evidence_execution_current_sources", "agent_id"),
-    ("input_evidence_execution_current_work", "agent_id"),
-    ("input_evidence_current", "agent_id"),
-    ("work_domain_records", "agent_id"),
+    ("input_evidence_ownership_audit", "agent_id"),
     ("work_prune_tombstones", "agent_id"),
     ("work_domain_result_heads", "agent_id"),
     ("work_domain_wait_edges", "agent_id"),
     ("work_domain_current", "agent_id"),
-    ("task_domain_records", "agent_id"),
     ("task_prune_tombstones", "agent_id"),
     ("task_domain_current", "agent_id"),
-    ("task_domain_import_inventory", "agent_id"),
-    ("task_message_sources", "agent_id"),
-    ("task_message_order_headers", "agent_id"),
-    ("task_message_source_inventory", "agent_id"),
-    ("task_output_current_input_relations", "agent_id"),
-    ("task_query_task_members", "agent_id"),
-    ("task_query_task_births", "agent_id"),
-    ("task_query_birth_cursors", "agent_id"),
-    ("task_query_task_inventory", "agent_id"),
-    ("task_status_control_sources", "agent_id"),
-    ("task_status_fixed_controls", "agent_id"),
-    ("task_status_delegation_sources", "child_agent_id"),
-    ("task_status_fixed_delegations", "child_agent_id"),
     ("task_status_child_observers", "agent_id"),
-    ("scheduling_domain_records", "agent_id"),
     ("scheduling_domain_current", "agent_id"),
-    ("scheduling_import_inventory", "agent_id"),
     ("scheduling_prune_tombstones", "agent_id"),
     ("dispatch_memory_checkpoints", "agent_id"),
     ("dispatch_memory_legacy_dispatches", "agent_id"),
@@ -140,8 +68,6 @@ const PRIVATE_TABLES: &[(&str, &str)] = &[
     ("agent_episode_continuity", "agent_id"),
     // All seed children, including unbound legacy cuts, precede these sources.
     ("episode_continuity_seeds", "agent_id"),
-    ("task_query_fixed_manifests", "agent_id"),
-    ("scheduling_fixed_manifests", "agent_id"),
     ("memory_index_rebuild_seen", "agent_id"),
     ("memory_index_rebuild_jobs", "agent_id"),
     ("memory_index_cursors", "agent_id"),
@@ -241,10 +167,6 @@ const DEPENDENT_TABLES: &[(&str, &str)] = &[
 
 const SEED_OWNER: &str =
     "seed_id IN (SELECT seed_id FROM episode_continuity_seeds WHERE agent_id = ?1)";
-const TASK_INVENTORY_OWNER: &str =
-    "inventory_id IN (SELECT inventory_id FROM task_query_fixed_manifests WHERE agent_id = ?1)";
-const SCHEDULING_INVENTORY_OWNER: &str =
-    "inventory_id IN (SELECT inventory_id FROM scheduling_fixed_manifests WHERE agent_id = ?1)";
 #[cfg(test)]
 use holon_storage::schema::RECEIPT_SCOPE_INDEX_SCHEMA;
 use holon_storage::single_receipt_scope_agent;
@@ -280,29 +202,8 @@ const DOMAIN_DEPENDENT_TABLES: &[(&str, &str)] = &[
         "domain IN ('input_evidence_birth', 'task_birth')
          AND substr(scope_key, instr(scope_key, ':') + 1) = ?1",
     ),
-    ("input_evidence_eligibility", SEED_OWNER),
-    ("input_evidence_execution_seed_sources", SEED_OWNER),
-    ("input_evidence_execution_seed_source_recovery", SEED_OWNER),
-    ("input_evidence_execution_seed_work", SEED_OWNER),
-    ("input_evidence_seed_attempt_turns", SEED_OWNER),
-    ("input_evidence_seed_recovery_current", SEED_OWNER),
-    ("input_evidence_captures", SEED_OWNER),
-    ("work_domain_eligibility", SEED_OWNER),
-    ("work_domain_seed_recovery_current", SEED_OWNER),
-    ("work_domain_captures", SEED_OWNER),
-    ("task_domain_eligibility", SEED_OWNER),
-    ("task_domain_seed_recovery_current", SEED_OWNER),
-    ("task_domain_captures", SEED_OWNER),
-    ("scheduling_seed_recovery_current", SEED_OWNER),
-    ("scheduling_domain_captures", SEED_OWNER),
     ("episode_continuity_members", SEED_OWNER),
     ("episode_continuity_imports", SEED_OWNER),
-    ("task_query_fixed_tasks", TASK_INVENTORY_OWNER),
-    ("task_query_fixed_results", TASK_INVENTORY_OWNER),
-    ("task_query_fixed_messages", TASK_INVENTORY_OWNER),
-    ("task_query_fixed_input_members", TASK_INVENTORY_OWNER),
-    ("task_output_fixed_input_prunes", TASK_INVENTORY_OWNER),
-    ("scheduling_fixed_members", SCHEDULING_INVENTORY_OWNER),
     (
         "task_result_recovery_admissions",
         "result_identity IN (SELECT result_identity FROM task_result_settlements WHERE agent_id = ?1)",
@@ -529,8 +430,7 @@ fn checked_fixed_delete_guards_tx(tx: &Transaction<'_>) -> Result<Vec<(String, S
     }
     let mut statement = tx.prepare(
         "SELECT name,tbl_name,sql FROM sqlite_master WHERE type='trigger'
-         AND (tbl_name GLOB 'scheduling_*' OR tbl_name GLOB 'task_*')
-         AND tbl_name != 'task_status_source_inventory'",
+         AND (tbl_name GLOB 'scheduling_*' OR tbl_name GLOB 'task_*')",
     )?;
     for row in statement.query_map([], |row| {
         Ok((
@@ -944,11 +844,7 @@ fn assert_safe_ownership_inner(tx: &Transaction<'_>, agent_id: &str) -> Result<(
             );
         }
         // A future ownerless capture must not bypass classification.
-        for (column, predicate) in [
-            ("seed_id", SEED_OWNER),
-            ("inventory_id", TASK_INVENTORY_OWNER),
-            ("inventory_id", SCHEDULING_INVENTORY_OWNER),
-        ] {
+        for (column, predicate) in [("seed_id", SEED_OWNER)] {
             if table_columns.iter().any(|name| name == column) {
                 ensure!(
                     !exists(
@@ -2055,7 +1951,7 @@ mod tests {
                     .next()
                     .unwrap();
                 assert!(
-                    name == "task_status_source_inventory"
+                    holon_storage::migrations::RETIRED_SHADOW_QUALIFICATION_TABLES.contains(&name)
                         || PRIVATE_TABLES
                             .iter()
                             .chain(DOMAIN_DEPENDENT_TABLES)
@@ -2244,18 +2140,11 @@ mod tests {
             let exported = archive["tables"].as_object().unwrap();
             for table in [
                 "episode_continuity_seeds",
-                "input_evidence_captures",
-                "work_domain_captures",
-                "work_domain_eligibility",
-                "work_domain_seed_recovery_current",
-                "work_domain_records",
                 "work_items",
                 "work_prune_tombstones",
-                "task_domain_captures",
-                "scheduling_domain_captures",
-                "scheduling_fixed_members",
-                "task_query_fixed_tasks",
-                "task_query_fixed_messages",
+                "messages",
+                "tasks",
+                "timers",
             ] {
                 assert!(!exported[table].as_array().unwrap().is_empty(), "{table}");
             }
@@ -2293,39 +2182,12 @@ mod tests {
                     )?;
                     assert_eq!(remaining, before - removed, "{table}");
                 }
-                assert!(
-                    tx.execute(
-                        "DELETE FROM scheduling_fixed_members WHERE inventory_id IN
-                     (SELECT inventory_id FROM scheduling_fixed_manifests WHERE agent_id='b')",
-                        [],
-                    )
-                    .is_err(),
-                    "foreign fixed Scheduling rows must remain sealed"
-                );
-                assert!(
-                    tx.execute(
-                        "DELETE FROM task_query_fixed_tasks WHERE inventory_id IN
-                     (SELECT inventory_id FROM task_query_fixed_manifests WHERE agent_id='b')",
-                        [],
-                    )
-                    .is_err(),
-                    "foreign fixed Task rows must remain sealed"
-                );
-                assert!(
-                    tx.execute(
-                        "DELETE FROM scheduling_domain_captures WHERE seed_id IN
-                     (SELECT seed_id FROM episode_continuity_seeds WHERE agent_id='b')",
-                        [],
-                    )
-                    .is_err(),
-                    "foreign fixed captures must remain immutable"
-                );
-                // A stale completion proof must not mask a residual shadow row
+                // A stale completion proof must not mask a residual tombstone row
                 // or let the reincarnation guard admit a replacement.
                 tx.execute(
-                    "INSERT INTO work_domain_records
-                     (agent_id,identity_incarnation,family,record_id,revision,availability)
-                     VALUES('a',1,'wait','residual-shadow',1,'pruned')",
+                    "INSERT INTO work_prune_tombstones
+                     (agent_id,identity_incarnation,family,record_id,prune_revision)
+                     VALUES('a',1,'wait','residual-tombstone',1)",
                     [],
                 )?;
                 assert!(assert_private_history_cleared_tx(tx, "a").is_err());
@@ -2371,12 +2233,6 @@ mod tests {
                     "SELECT EXISTS(SELECT 1 FROM episode_continuity_seeds WHERE agent_id=?1)",
                     "a"
                 )?);
-                assert!(tx
-                    .execute(
-                        "DELETE FROM scheduling_fixed_manifests WHERE agent_id='a'",
-                        []
-                    )
-                    .is_err());
                 tx.execute_batch("DROP TRIGGER reject_domain_purge")?;
                 Ok(())
             })?;
@@ -2388,31 +2244,15 @@ mod tests {
 
     #[test]
     fn fixed_domain_delete_guard_schema_drift_rejects_without_partial_purge() -> Result<()> {
-        for drift in ["missing", "changed", "unknown", "unknown_domain"] {
+        for table in ["scheduling_domain_current", "task_domain_current"] {
             let (_dir, db) = legacy_fixture(true)?;
             fence(&db)?;
             settle_execution(&db, "a", 1, Utc::now())?;
             db.transaction(|tx| {
-                match drift {
-                    "missing" => tx.execute_batch("DROP TRIGGER scheduling_capture_delete")?,
-                    "changed" => tx.execute_batch(
-                        "DROP TRIGGER scheduling_capture_delete;
-                         CREATE TRIGGER scheduling_capture_delete
-                         BEFORE DELETE ON scheduling_domain_captures
-                         BEGIN SELECT RAISE(ABORT,'changed-guard'); END;",
-                    )?,
-                    _ => {
-                        let table = if drift == "unknown" {
-                            "scheduling_fixed_members"
-                        } else {
-                            "task_domain_records"
-                        };
-                        tx.execute_batch(&format!(
-                            "CREATE TRIGGER future_fixed_delete BEFORE DELETE ON {table}
-                             BEGIN SELECT RAISE(ABORT,'unknown-guard'); END;"
-                        ))?;
-                    }
-                }
+                tx.execute_batch(&format!(
+                    "CREATE TRIGGER future_fixed_delete BEFORE DELETE ON {table}
+                     BEGIN SELECT RAISE(ABORT,'unknown-guard'); END;"
+                ))?;
                 Ok(())
             })?;
             let guards = fixed_delete_guards(&db)?;
@@ -2420,9 +2260,9 @@ mod tests {
             let foreign = private_rows(&db, "b")?;
             let error = purge_private_history(&db, "a", 1, Utc::now()).unwrap_err();
             assert!(format!("{error:#}").contains("deletion guard"), "{error:#}");
-            assert_eq!(guards, fixed_delete_guards(&db)?, "{drift}");
-            assert_eq!(own, private_rows(&db, "a")?, "{drift}");
-            assert_eq!(foreign, private_rows(&db, "b")?, "{drift}");
+            assert_eq!(guards, fixed_delete_guards(&db)?, "{table}");
+            assert_eq!(own, private_rows(&db, "a")?, "{table}");
+            assert_eq!(foreign, private_rows(&db, "b")?, "{table}");
             db.transaction(|tx| {
                 assert!(!proof_tx(tx, "a")?.unwrap().purged);
                 Ok(())
@@ -2559,15 +2399,10 @@ mod tests {
                     [agent],
                 )?;
                 tx.execute(
-                    "INSERT INTO current_read_revisions (agent_id,identity_incarnation,revision)
-                     VALUES (?1,1,7)",
-                    [agent],
-                )?;
-                tx.execute(
-                    "INSERT INTO current_read_qualification
-                     (agent_id,identity_incarnation,family,record_id,revision,qualification_state,content_digest)
-                     VALUES (?1,1,'queue',?2,7,'absent',NULL)",
-                    params![agent, format!("legacy-absent-{agent}")],
+                    "INSERT INTO input_evidence_ownership_audit
+                     (agent_id,identity_incarnation,family,record_id,evidence_revision,disposition,reason,observed_at)
+                     VALUES (?1,1,'message',?2,1,'degraded','v132_unproven_historical_ownership','now')",
+                    params![agent, format!("audit-msg-{agent}")],
                 )?;
                 tx.execute(
                     "INSERT INTO current_read_prune_tombstones
@@ -2634,10 +2469,17 @@ mod tests {
             }])
         );
         assert_eq!(exported["runtime_sequences"][0]["scope_key"], "1:a");
-        for table in ["current_read_qualification", "current_read_revisions"] {
-            assert_eq!(exported[table].as_array().unwrap().len(), 1, "{table}");
-            assert_eq!(exported[table][0]["agent_id"], "a");
-        }
+        assert_eq!(
+            exported["input_evidence_ownership_audit"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            exported["input_evidence_ownership_audit"][0]["agent_id"],
+            "a"
+        );
         for &table in RETAINED_TABLES {
             assert!(!exported.contains_key(table), "{table}");
         }
@@ -2677,8 +2519,7 @@ mod tests {
         db.transaction(|tx| {
             for table in [
                 "current_read_prune_tombstones",
-                "current_read_qualification",
-                "current_read_revisions",
+                "input_evidence_ownership_audit",
                 "input_evidence_prune_tombstones",
             ] {
                 let owners: String = tx.query_row(

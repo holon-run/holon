@@ -34,7 +34,6 @@ mod completion;
 mod completion_writes;
 mod loader;
 mod ownership_upgrade;
-mod qualification;
 mod relations;
 #[cfg(test)]
 pub(super) mod tests;
@@ -58,8 +57,9 @@ pub(crate) use loader::{
     prepare_work_domain_snapshot_tx, validate_work_domain_observation_tx,
     validate_work_domain_observation_with_scope_tx,
 };
-pub(super) use ownership_upgrade::backfill_canonical_work_ownership_tx;
-pub(super) use qualification::capture_work_domain_upgrade_tx;
+pub(super) use ownership_upgrade::{
+    backfill_canonical_work_ownership_tx, capture_work_domain_upgrade_tx,
+};
 pub(crate) use writes::{
     preflight_work_write_snapshot_tx, prepare_existing_work_wait_cleanup_tx,
     prepare_original_work_write_tx, prepare_work_write_tx, register_existing_work_wait_cleanup_tx,
@@ -77,7 +77,7 @@ pub(super) fn validate_unscoped_work_item_write_tx(
     work_item_id: &str,
 ) -> Result<()> {
     ensure!(
-        !qualification::known_anywhere(tx, &WorkKey::new(WorkFamily::Work, work_item_id))?,
+        !known_anywhere(tx, &WorkKey::new(WorkFamily::Work, work_item_id))?,
         "qualified WorkItem record requires its owning runtime writer: {work_item_id}"
     );
     Ok(())
@@ -490,4 +490,76 @@ fn normalized_projection(record: &CanonicalWorkRecord, json: &str) -> Result<ser
         }
     }
     Ok(actual)
+}
+
+fn checkpoint_typed_key(key: &WorkKey) -> String {
+    let prefix = match key.family {
+        WorkFamily::Work => "work_item",
+        WorkFamily::Wait => "wait",
+        WorkFamily::Frame => "continuation",
+    };
+    format!("{prefix}:{}", key.id)
+}
+
+fn manifests(
+    tx: &Transaction<'_>,
+    seed: Option<&str>,
+) -> Result<Vec<super::episode_snapshot::work_checkpoint::WorkContinuityCheckpoint>> {
+    use super::episode_snapshot::work_checkpoint;
+    let Some(seed) = seed else {
+        return Ok(Vec::new());
+    };
+    let source_kind: String = tx.query_row(
+        "SELECT source_kind FROM episode_continuity_seeds WHERE seed_id=?1",
+        [seed],
+        |row| row.get(0),
+    )?;
+    let base_phase = if source_kind.starts_with("upgrade_") {
+        "upgrade"
+    } else {
+        "legacy_import"
+    };
+    let mut out = vec![work_checkpoint::load(tx, seed, base_phase)?];
+    let imported: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM episode_continuity_imports WHERE seed_id=?1)",
+        [seed],
+        |row| row.get(0),
+    )?;
+    if imported {
+        out.push(work_checkpoint::load(tx, seed, "first_import")?);
+    }
+    Ok(out)
+}
+
+fn manifests_contain(
+    manifests: &[super::episode_snapshot::work_checkpoint::WorkContinuityCheckpoint],
+    key: &WorkKey,
+) -> bool {
+    if manifests.is_empty() {
+        return false;
+    }
+    let typed = checkpoint_typed_key(key);
+    manifests
+        .iter()
+        .any(|manifest| manifest.record_digests.contains_key(&typed))
+}
+
+fn known_anywhere(tx: &Transaction<'_>, key: &WorkKey) -> Result<bool> {
+    let (table, id) = family_table(key.family);
+    Ok(tx.query_row(
+        &format!(
+            "SELECT EXISTS(
+            SELECT 1 FROM {table} WHERE {id}=?2 AND identity_incarnation IS NOT NULL
+            UNION ALL SELECT 1 FROM work_prune_tombstones WHERE family=?1 AND record_id=?2)"
+        ),
+        params![family_name(key.family), key.id],
+        |row| row.get(0),
+    )?)
+}
+
+fn validate_member(tx: &Transaction<'_>, scope: &InputEvidenceScope, key: &WorkKey) -> Result<u64> {
+    ensure!(!is_pruned_anywhere(tx, key)?, "Work ID is pruned");
+    Ok(publication(tx, scope, key)?
+        .ok_or_else(|| WorkSnapshotError::NeedsPreparation(key.clone()))?
+        .revision)
 }

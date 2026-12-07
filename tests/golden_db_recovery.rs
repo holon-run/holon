@@ -42,7 +42,7 @@ use tokio::time::{sleep, Duration};
 /// `crates/holon-storage/src/migrations.rs::MIGRATIONS`; the regeneration
 /// test in `crates/holon-runtime/src/host/tests/golden_db_fixture_tests.rs`
 /// fails if the fixtures disagree.
-const HEAD_SCHEMA_VERSION: i64 = 132;
+const HEAD_SCHEMA_VERSION: i64 = 133;
 
 struct SnapshotCase {
     file: &'static str,
@@ -271,6 +271,17 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
         } else {
             None
         };
+        let source_pending_queue_scope = if matches!(case.source_schema_version, 123 | 125) {
+            Some(open_readonly(&source)?.query_row(
+                "SELECT identity_incarnation,revision FROM current_read_qualification
+                 WHERE family='queue' AND record_id='golden-pending-v123'
+                   AND agent_id='golden-agent-v123'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        } else {
+            None
+        };
 
         let home = tempdir()?;
         let state_dir = home.path().join("state");
@@ -298,17 +309,35 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 "{}: applied history",
                 case.file
             );
-            if matches!(case.source_schema_version, 123 | 125) {
+            for retired in holon::runtime_db::migrations::RETIRED_SHADOW_QUALIFICATION_VIEWS
+                .iter()
+                .chain(holon::runtime_db::migrations::RETIRED_SHADOW_QUALIFICATION_TABLES)
+            {
+                let exists: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
+                    [retired],
+                    |row| row.get(0),
+                )?;
+                assert!(
+                    !exists,
+                    "{}: retired shadow object {retired} must be physically dropped",
+                    case.file
+                );
+            }
+            if let Some((expected_inc, expected_rev)) = source_pending_queue_scope {
                 let pending: (i64, i64) = connection.query_row(
-                    "SELECT e.identity_incarnation,e.current_read_revision
-                     FROM queue_entries e JOIN current_read_qualification q
-                       ON q.family='queue' AND q.record_id=e.message_id AND q.agent_id=e.agent_id
-                     WHERE e.message_id='golden-pending-v123'
-                       AND e.identity_incarnation=q.identity_incarnation
-                       AND e.current_read_revision=q.revision",
+                    "SELECT identity_incarnation,current_read_revision
+                     FROM queue_entries
+                     WHERE message_id='golden-pending-v123'",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
+                assert_eq!(
+                    pending,
+                    (expected_inc, expected_rev),
+                    "{}: pending Queue scope",
+                    case.file
+                );
                 assert_eq!(pending.0, 1, "{}: pending Queue scope", case.file);
                 assert!(pending.1 > 0, "{}: pending Queue revision", case.file);
                 let (healthy, drifted): (Option<i64>, Option<i64>) = connection.query_row(
@@ -333,12 +362,9 @@ async fn golden_db_snapshots_upgrade_recover_and_dispatch() -> Result<()> {
                 assert_eq!(
                     connection.query_row(
                         "SELECT COUNT(*) FROM scheduling_prune_tombstones t
-                         JOIN scheduling_domain_records r
-                           USING(agent_id, identity_incarnation, family, record_id)
                          WHERE t.agent_id='golden-agent-v123' AND t.family='timer'
                            AND t.record_id='golden-pruned-timer-v125'
-                           AND t.identity_incarnation=?1 AND t.prune_revision=?2
-                           AND r.availability='pruned' AND r.revision=t.prune_revision",
+                           AND t.identity_incarnation=?1 AND t.prune_revision=?2",
                         params![incarnation, revision],
                         |row| row.get::<_, i64>(0),
                     )?,

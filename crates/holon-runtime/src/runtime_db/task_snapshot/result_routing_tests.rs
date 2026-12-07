@@ -285,7 +285,7 @@ fn readonly_task_absence_rejects_unqualified_canonical_and_pruned_addresses() ->
         )?;
         for (id, known) in [(TASK, true), ("pruned-task", true), ("absent-task", false)] {
             let key = TaskKey::new(TaskFamily::Task, id);
-            assert_eq!(qualification::known_anywhere(tx, &key)?, known, "{id}");
+            assert_eq!(known_anywhere(tx, &key)?, known, "{id}");
             let read = super::qualified_input_read::prepare_task_input_read_base_tx(
                 tx,
                 &scope,

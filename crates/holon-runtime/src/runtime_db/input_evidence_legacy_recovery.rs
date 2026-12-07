@@ -102,7 +102,11 @@ pub(crate) fn legacy_seed_recovery_scope_tx(
 }
 /// Verify persisted pre-cutover proof while translating historical schemas.
 /// Neither a live reader nor a startup writer may consult this overlay.
-pub(super) fn validate_seed_overlay_on(tx: &Transaction<'_>, seed: &str, key: &Key) -> Result<()> {
+pub(in crate::runtime_db) fn validate_seed_overlay_on(
+    tx: &Transaction<'_>,
+    seed: &str,
+    key: &Key,
+) -> Result<()> {
     let row:Option<(String,Option<String>,Option<String>,Option<String>,Option<String>)>=tx.query_row("SELECT origin_kind,origin_attempt_id,command_kind,command_identity,command_hash FROM input_evidence_seed_recovery_current WHERE seed_id=?1 AND family=?2 AND record_id=?3",params![seed,key.family.as_str(),key.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
     let Some((origin, attempt, kind, identity, hash)) = row else {
         return Ok(());

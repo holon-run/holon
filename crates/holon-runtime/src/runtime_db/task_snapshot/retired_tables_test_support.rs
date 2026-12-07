@@ -32,7 +32,7 @@ const RETIRED_TASK_TABLES: &[&str] = &[
 
 pub(crate) fn drop_retired_task_tables(conn: &Connection) -> Result<()> {
     for table in RETIRED_TASK_TABLES {
-        conn.execute(&format!("DROP TABLE {table}"), [])?;
+        conn.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
     }
     Ok(())
 }

@@ -231,7 +231,7 @@ fn register_wait_cleanup_ids_tx<'a>(
                 current.payload == stored.payload && current.fingerprint == stored.fingerprint,
                 "Wait cleanup owner changed in the original transaction"
             );
-            let version = qualification::validate_member(tx, &proof.scope, &child)?;
+            let version = validate_member(tx, &proof.scope, &child)?;
             body_bytes = body_bytes.saturating_add(current.payload.len());
 
             match &current.record {
@@ -250,9 +250,7 @@ fn register_wait_cleanup_ids_tx<'a>(
                     if !coverage.latest_results.contains_key(&work.id) {
                         let mut head = loader::result_head_on(tx, &proof.scope, &work.id)?;
                         if head.is_none() {
-                            for manifest in
-                                qualification::manifests(tx, binding(tx, &proof.scope)?.as_deref())?
-                            {
+                            for manifest in manifests(tx, binding(tx, &proof.scope)?.as_deref())? {
                                 if let Some(value) = manifest.latest_results.get(&work.id) {
                                     head = Some(value.as_ref().map(|value| WorkCompletionRef {
                                         brief_id: value.brief_id.clone(),
@@ -432,7 +430,7 @@ fn prepare_existing(
         "startup Work identity changed"
     );
     let seed = binding(tx, scope)?;
-    qualification::manifests(tx, seed.as_deref())?;
+    manifests(tx, seed.as_deref())?;
     observe_metadata(wait_ids.len(), wait_ids.iter().map(String::len).sum())?;
     let mut qualified_waits = BTreeSet::new();
     for id in wait_ids {

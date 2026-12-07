@@ -17,23 +17,22 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-pub(in crate::runtime_db) mod candidate;
-pub(crate) use candidate::{
+pub(in crate::runtime_db) mod preparation;
+pub(crate) use preparation::{
     commit_task_candidate_tx, prepare_task_candidate_tx, TaskPreparationCandidateStale,
 };
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "task_snapshot/candidate_tests.rs"]
-mod candidate_tests;
 mod deletion_maintenance;
 mod loader;
+#[cfg(holon_lib_test_shard = "b")]
+#[cfg(test)]
+#[path = "task_snapshot/preparation_tests.rs"]
+mod preparation_tests;
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 pub(crate) mod test_probe;
 pub(in crate::runtime_db) use loader::publish_using_material;
 mod maintenance;
 mod original_cleanup;
 mod original_result_predicate;
-pub(in crate::runtime_db) mod qualification;
 mod qualified_input_read;
 mod query_sources;
 mod recovery_sources;
@@ -99,6 +98,9 @@ mod task_stop_readback;
 #[cfg(test)]
 mod tests;
 mod writes;
+pub(super) use super::task_ownership_upgrade::{
+    capture_task_domain_seed_if_ready_tx, capture_task_domain_upgrade_tx,
+};
 pub(crate) use deletion_maintenance::DeletionTaskAck;
 #[cfg(test)]
 pub(crate) use loader::{
@@ -123,9 +125,6 @@ pub(crate) use original_cleanup::{
 pub(crate) use original_result_predicate::{
     prepare_original_result_predicate_tx, OriginalResultPredicateProof,
     OriginalResultPredicateRetention,
-};
-pub(super) use qualification::{
-    capture_task_domain_seed_if_ready_tx, capture_task_domain_upgrade_tx,
 };
 pub(crate) use read_preparation::qualified_task_recovery_selectors_tx;
 pub(in crate::runtime_db) use recovery_sources::prepare_settled_recovery_source_material_tx;
@@ -887,6 +886,26 @@ pub(in crate::runtime_db) fn checkpoint_fact_on(
         (x.fact, digest, x.projection_digest)
     }))
 }
+
+fn known_anywhere(tx: &Transaction<'_>, key: &TaskKey) -> Result<bool> {
+    Ok(canonical_address_exists(tx, key)? || is_pruned_anywhere(tx, key)?)
+}
+
+fn validate_member(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    _seed: Option<&str>,
+    key: &TaskKey,
+    stored: &StoredTask,
+) -> Result<u64> {
+    ensure!(&stored.fact.key() == key, "Task canonical key mismatch");
+    publication(tx, scope, key)?
+        .filter(|value| value.availability == TaskAvailability::Present)
+        .map(|value| value.revision)
+        .ok_or_else(|| TaskSnapshotError::NeedsPreparation(key.clone()).into())
+}
+
+use validate_member as validate_member_for_load;
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]

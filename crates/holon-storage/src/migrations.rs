@@ -4777,7 +4777,84 @@ CREATE TABLE acp_model_requests (
         name: "repair_input_evidence_ownership",
         sql: "",
     },
+    Migration {
+        version: SHADOW_QUALIFICATION_RETIREMENT_VERSION,
+        name: RETIRE_SHADOW_QUALIFICATION_TABLES_NAME,
+        sql: "",
+    },
 ];
+
+pub const SHADOW_QUALIFICATION_RETIREMENT_VERSION: i64 = 133;
+pub const RETIRE_SHADOW_QUALIFICATION_TABLES_NAME: &str = "retire_shadow_qualification_tables";
+
+pub const RETIRED_SHADOW_QUALIFICATION_VIEWS: &[&str] = &["input_evidence_seed_membership"];
+
+pub const RETIRED_SHADOW_QUALIFICATION_TABLES: &[&str] = &[
+    // InputEvidence (12)
+    "input_evidence_current",
+    "input_evidence_seed_recovery_current",
+    "input_evidence_execution_seed_source_recovery",
+    "input_evidence_execution_seed_sources",
+    "input_evidence_execution_current_sources",
+    "input_evidence_execution_seed_work",
+    "input_evidence_execution_current_work",
+    "input_evidence_seed_attempt_turns",
+    "input_evidence_eligibility",
+    "input_evidence_captures",
+    "input_query_birth_members",
+    "input_query_birth_cursors",
+    // CurrentRead (2)
+    "current_read_qualification",
+    "current_read_revisions",
+    // Work (4)
+    "work_domain_seed_recovery_current",
+    "work_domain_records",
+    "work_domain_eligibility",
+    "work_domain_captures",
+    // Scheduling (7)
+    "scheduling_seed_recovery_current",
+    "scheduling_domain_records",
+    "scheduling_domain_captures",
+    "scheduling_import_inventory",
+    "scheduling_fixed_members",
+    "scheduling_fixed_manifests",
+    "scheduling_domain_eligibility",
+    // Task (24)
+    "task_domain_seed_recovery_current",
+    "task_domain_import_inventory",
+    "task_domain_eligibility",
+    "task_domain_captures",
+    "task_domain_records",
+    "task_message_sources",
+    "task_message_order_headers",
+    "task_message_source_inventory",
+    "task_output_current_input_relations",
+    "task_output_fixed_input_prunes",
+    "task_query_task_members",
+    "task_query_task_births",
+    "task_query_birth_cursors",
+    "task_query_task_inventory",
+    "task_query_fixed_input_members",
+    "task_query_fixed_messages",
+    "task_query_fixed_results",
+    "task_query_fixed_tasks",
+    "task_query_fixed_manifests",
+    "task_status_fixed_controls",
+    "task_status_fixed_delegations",
+    "task_status_source_inventory",
+    "task_status_control_sources",
+    "task_status_delegation_sources",
+];
+
+fn drop_retired_shadow_qualification_tables(transaction: &Transaction<'_>) -> Result<()> {
+    for view in RETIRED_SHADOW_QUALIFICATION_VIEWS {
+        transaction.execute(&format!("DROP VIEW IF EXISTS {view}"), [])?;
+    }
+    for table in RETIRED_SHADOW_QUALIFICATION_TABLES {
+        transaction.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
+    }
+    Ok(())
+}
 
 const CANONICAL_TASK_OWNERSHIP_SCHEMA: &str = r#"
 ALTER TABLE input_evidence_prune_tombstones ADD COLUMN related_turn_id TEXT
@@ -5134,6 +5211,7 @@ pub enum RuntimeBackfill {
     CanonicalInputEvidenceOwnership,
     CanonicalTaskOwnership,
     RepairInputEvidenceOwnership,
+    RetireShadowQualificationTables,
     DispatchMemory,
 }
 
@@ -5322,11 +5400,17 @@ fn apply_migration_transaction(
         }
         "canonical_task_ownership" => Some(RuntimeBackfill::CanonicalTaskOwnership),
         "repair_input_evidence_ownership" => Some(RuntimeBackfill::RepairInputEvidenceOwnership),
+        RETIRE_SHADOW_QUALIFICATION_TABLES_NAME => {
+            Some(RuntimeBackfill::RetireShadowQualificationTables)
+        }
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };
     if let Some(backfill) = backfill {
         runtime_backfill(transaction, backfill)?;
+    }
+    if migration.name == RETIRE_SHADOW_QUALIFICATION_TABLES_NAME {
+        drop_retired_shadow_qualification_tables(transaction)?;
     }
     if migration.name == "execution_protocol_authority" {
         backfill_execution_protocol_authority(transaction)?;

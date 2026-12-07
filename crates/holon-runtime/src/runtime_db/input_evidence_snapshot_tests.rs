@@ -187,19 +187,19 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
     // Drop only on this disposable, fully migrated fixture.
     db.transaction(|tx| {
         tx.execute_batch(
-            "DROP VIEW input_evidence_seed_membership;
-             DROP TABLE input_evidence_current;
-             DROP TABLE input_evidence_seed_recovery_current;
-             DROP TABLE input_evidence_eligibility;
-             DROP TABLE input_evidence_captures;
-             DROP TABLE input_evidence_execution_seed_source_recovery;
-             DROP TABLE input_evidence_execution_current_sources;
-             DROP TABLE input_evidence_execution_seed_sources;
-             DROP TABLE input_evidence_execution_current_work;
-             DROP TABLE input_evidence_execution_seed_work;
-             DROP TABLE input_evidence_seed_attempt_turns;
-             DROP TABLE input_query_birth_members;
-             DROP TABLE input_query_birth_cursors;",
+            "DROP VIEW IF EXISTS input_evidence_seed_membership;
+             DROP TABLE IF EXISTS input_evidence_current;
+             DROP TABLE IF EXISTS input_evidence_seed_recovery_current;
+             DROP TABLE IF EXISTS input_evidence_eligibility;
+             DROP TABLE IF EXISTS input_evidence_captures;
+             DROP TABLE IF EXISTS input_evidence_execution_seed_source_recovery;
+             DROP TABLE IF EXISTS input_evidence_execution_current_sources;
+             DROP TABLE IF EXISTS input_evidence_execution_seed_sources;
+             DROP TABLE IF EXISTS input_evidence_execution_current_work;
+             DROP TABLE IF EXISTS input_evidence_execution_seed_work;
+             DROP TABLE IF EXISTS input_evidence_seed_attempt_turns;
+             DROP TABLE IF EXISTS input_query_birth_members;
+             DROP TABLE IF EXISTS input_query_birth_cursors;",
         )?;
         Ok(())
     })?;

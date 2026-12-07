@@ -334,7 +334,7 @@ impl<'tx, 'conn> BootstrapWakeMaterial<'tx, 'conn> {
             possible_new.insert(wake_key, (expected, message.clone()));
         }
         if !possible_new.is_empty() {
-            qualification::ensure_sealed_tx(tx, &self.scope, &mut material)?;
+            ensure_sealed_tx(tx, &self.scope, &mut material)?;
             let revision =
                 loader::current(tx, &self.scope, &mut material)?.map_or(1, |c| c.revision);
             for key in possible_new.keys() {

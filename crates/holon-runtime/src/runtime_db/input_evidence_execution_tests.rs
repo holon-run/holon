@@ -108,9 +108,9 @@ fn canonical_source_coverage_is_scoped_and_excludes_unowned_attempts() -> Result
     let mut db = connection()?;
     let tx = db.transaction()?;
     tx.execute_batch(
-        "DROP TABLE input_evidence_execution_current_sources;
-                      DROP TABLE input_evidence_execution_seed_source_recovery;
-                      DROP TABLE input_evidence_execution_seed_sources;
+        "DROP TABLE IF EXISTS input_evidence_execution_current_sources;
+                      DROP TABLE IF EXISTS input_evidence_execution_seed_source_recovery;
+                      DROP TABLE IF EXISTS input_evidence_execution_seed_sources;
                       INSERT INTO messages VALUES('agent','input',2,1);",
     )?;
     let id = "activation:message:input";

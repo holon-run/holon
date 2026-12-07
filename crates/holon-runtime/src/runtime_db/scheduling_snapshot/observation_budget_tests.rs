@@ -57,7 +57,7 @@ fn observation_charges_each_owned_key_and_wake_scratch_once() -> Result<()> {
             (header().0 + expected.0, header().1 + expected.1)
         );
         // A repeated observation cannot read SQL or spend another key/scratch slot.
-        tx.execute("DROP TABLE scheduling_domain_records", [])?;
+        tx.execute("DROP TABLE IF EXISTS scheduling_domain_records", [])?;
         observe_keys(tx, &scope, &keys, false, &mut material, &mut before)?;
         assert_eq!((material.bytes as u64, material.records), expected);
         Ok(material)

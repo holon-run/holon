@@ -131,13 +131,7 @@ pub(crate) fn prepare_original_result_predicate_tx<'tx, 'connection>(
             "TaskResult original predicate selection changed"
         );
         let result_revision = if current.is_some() {
-            Some(qualification::validate_member(
-                tx,
-                scope,
-                seed.as_deref(),
-                &key,
-                &stored,
-            )?)
+            Some(validate_member(tx, scope, seed.as_deref(), &key, &stored)?)
         } else {
             None
         };
@@ -255,13 +249,7 @@ impl OriginalResultPredicateProof<'_, '_> {
             );
             if let Some(revision) = row.result_revision {
                 ensure!(
-                    qualification::validate_member(
-                        tx,
-                        &self.scope,
-                        seed.as_deref(),
-                        &key,
-                        &actual
-                    )? == revision,
+                    validate_member(tx, &self.scope, seed.as_deref(), &key, &actual)? == revision,
                     "TaskResult predicate qualification changed"
                 );
             }
@@ -307,7 +295,7 @@ impl OriginalResultPredicateProof<'_, '_> {
                 ensure!(
                     stored.digest() == locator.content_digest
                         && stored.projection_digest == locator.projection_digest
-                        && qualification::validate_member(
+                        && validate_member(
                             tx,
                             &self.scope,
                             seed.as_deref(),

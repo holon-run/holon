@@ -539,7 +539,7 @@ pub(super) fn load_with_revision(
     coverage.required_keys = request.capture.required_keys.clone();
     crate::diagnostics::resource_io::admit_typed_cloned_value(&request.capture.required_keys)?;
     use ownership::Ownership;
-    qualification::ensure_sealed_tx(tx, scope, &mut material)?;
+    ensure_sealed_tx(tx, scope, &mut material)?;
     let cold_discovery = !matches!(mode, SchedulingLoadMode::LoadOnly)
         && previous.as_ref().is_none_or(unpublished_history);
     if previous.is_none() && !cold_discovery {

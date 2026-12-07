@@ -343,7 +343,7 @@ fn startup_finalization_registers_original_task_result_version() -> Result<()> {
                         unreachable!()
                     };
                     assert_eq!(result.state, TaskResultSettlementState::Settled);
-                    let revision = qualification::validate_member(
+                    let revision = validate_member(
                         tx,
                         &scope(),
                         binding(tx, &scope())?.as_deref(),
@@ -436,7 +436,7 @@ fn startup_finalization_does_not_adopt_unqualified_result() -> Result<()> {
         let stored = stored_on(tx, "task-agent", &key)?.context("late Result body missing")?;
         assert!(is_raw_owned_address(tx, "task-agent", &key)?);
         assert_eq!(publication(tx, &scope(), &key)?, None);
-        let error = qualification::validate_member(tx, &scope(), None, &key, &stored)
+        let error = validate_member(tx, &scope(), None, &key, &stored)
             .expect_err("late Result must stay ineligible");
         assert!(matches!(
             error.downcast_ref::<TaskSnapshotError>(),

@@ -774,58 +774,6 @@ fn original_task_cleanup_cannot_bypass_parent_cleanup_admission_fence() -> Resul
 }
 
 #[test]
-fn fixed_task_digest_length_gate_precedes_string_decode_and_releases_candidate_guard() -> Result<()>
-{
-    use crate::runtime::input_evidence_budget::{InputMemoryCategory, OwnedBytesEstimate};
-    for column in ["content_digest", "projection_digest"] {
-        let value = admitted("bounded-fixed-digest");
-        let (_dir, db) = legacy(true, |tx| {
-            repositories::upsert_task_tx(tx, &value).map(|_| ())
-        })?;
-        let key = TaskKey::new(TaskFamily::Task, &value.id);
-        let seed =
-            db.transaction(|tx| binding(tx, &scope())?.context("fixed Task seed missing"))?;
-        db.transaction(|tx| {
-            // Explicit corruption: SQLite holds the large TEXT. Rust must reject
-            // its integer length before allocating it, or decoding the bad body.
-            let sql=match column {
-                "content_digest"=>"UPDATE task_domain_eligibility SET content_digest=CAST(zeroblob(8388608) AS TEXT) WHERE seed_id=?1 AND family='task' AND record_id=?2",
-                _=>"UPDATE task_domain_eligibility SET projection_digest=CAST(zeroblob(8388608) AS TEXT) WHERE seed_id=?1 AND family='task' AND record_id=?2",
-            };
-            assert!(tx.execute(sql,params![seed,key.id])?>0);
-            tx.execute("UPDATE tasks SET payload_json='{' WHERE task_id=?1",[&key.id])?;
-            Ok(())
-        })?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let error = db
-            .transaction(|tx| {
-                let material =
-                    task_maintenance_material_tx(tx, &scope(), &BTreeSet::from([key.clone()]))?;
-                assert!(material.bytes < 1024 * 1024);
-                let _guard = ledger.register_owned_bytes(
-                    &scope(),
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: material.bytes as u64,
-                        metadata_estimate_bytes: 0,
-                    },
-                )?;
-                assert!(ledger.report()?.observed_bytes > 0);
-                qualification::eligible_digest(tx, Some(&seed), &key).map(|_| ())
-            })
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("fixed Task eligibility digest length changed"));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        db.transaction(|tx| {
-            assert!(alias(tx, &scope(), &key)?.is_none());
-            assert!(current_coverage(tx, &scope())?.is_none());
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-#[test]
 fn unbound_finalizer_rejects_different_or_late_candidates_and_rolls_back_actual_task() -> Result<()>
 {
     let (_dir, db) = unbound_fixture()?;

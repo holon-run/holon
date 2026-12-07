@@ -27465,7 +27465,7 @@ mod tests {
                 .connection()
                 .unwrap()
                 .execute_batch(
-                    "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+                    "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
                 )
                 .unwrap();
         }

@@ -30,7 +30,7 @@ async fn finite_history_cold_read_matches_original_page_without_activation_or_li
     let (_home, host) = fixture().await?;
     let identity = host.ensure_default_agent_identity()?;
     host.runtime_db().connection()?.execute_batch(
-        "DROP TABLE current_read_qualification; DROP TABLE current_read_revisions;",
+        "DROP TABLE IF EXISTS current_read_qualification; DROP TABLE IF EXISTS current_read_revisions;",
     )?;
     let storage = host.agent_storage_read_only("default")?;
     // An ordinary append is visible in cold history without live authority.

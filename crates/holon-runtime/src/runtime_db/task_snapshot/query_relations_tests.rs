@@ -44,7 +44,7 @@ fn native_task_births_are_complete_beyond_terminal_window_and_updates_keep_the_c
     let load = query(Some(0), &[]);
     db.transaction(|tx| {
         tx.execute_batch(
-            "DROP TABLE task_query_task_births; DROP TABLE task_query_birth_cursors;",
+            "DROP TABLE IF EXISTS task_query_task_births; DROP TABLE IF EXISTS task_query_birth_cursors;",
         )?;
         let facts = actual_tasks(tx, &values, &load)?;
         assert_eq!(facts.delta.revision, facts.delta.base_revision + 1);
@@ -443,7 +443,7 @@ fn canonical_reply_query_does_not_rescan_fixed_members_or_lose_pruned_replies() 
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         assert!(legacy_tables.iter().any(|name| name == "task_query_task_members"));
-        tx.execute_batch("DROP TABLE task_output_fixed_input_prunes")?;
+        tx.execute_batch("DROP TABLE IF EXISTS task_output_fixed_input_prunes")?;
         for table in legacy_tables {
             tx.execute_batch(&format!("DROP TABLE \"{}\"", table.replace('"', "\"\"")))?;
         }
@@ -516,7 +516,7 @@ fn readonly_task_load_does_not_need_or_recreate_retired_source_inventory() -> Re
     let (_home, db) = fresh()?;
     db.transaction(|tx| {
         prepare_task_domain_snapshot_tx(tx, &scope(), &request())?.require_current()?;
-        tx.execute_batch("DROP TABLE task_message_source_inventory")?;
+        tx.execute_batch("DROP TABLE IF EXISTS task_message_source_inventory")?;
         Ok(())
     })?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
