@@ -1950,13 +1950,19 @@ fn prepare_input_records_tx(
             continue;
         }
 
+        // A retained, unbound canonical row is not evidence that a
+        // generation-scoped tombstone has reappeared.
+        if canonical_input::prune_revision_on(tx, scope, &key)?.is_some() {
+            ensure!(
+                canonical_input::revision_on(tx, scope, &key)?.is_none(),
+                "pruned evidence reappeared without committed writer"
+            );
+            unavailable.insert(key);
+            continue;
+        }
         let Some(fingerprint) = fingerprint_on(tx, &scope.agent_id, &key)? else {
             if key.family == Family::WorkExecution && execution_coverage.work_items.get(&key.id)
                 .is_some_and(|x| x.presence == crate::runtime::resident_input_evidence::ExecutionWorkPresence::Absent) {
-                unavailable.insert(key);
-                continue;
-            }
-            if canonical_input::prune_revision_on(tx, scope, &key)?.is_some() {
                 unavailable.insert(key);
                 continue;
             }

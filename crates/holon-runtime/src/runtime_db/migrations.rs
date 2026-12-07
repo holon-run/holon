@@ -4,6 +4,8 @@ use chrono::Utc;
 use holon_storage::migrations::{self, RuntimeBackfill};
 use rusqlite::{Connection, Transaction};
 
+#[path = "input_evidence_ownership_repair.rs"]
+mod input_evidence_ownership_repair;
 #[path = "input_evidence_ownership_upgrade.rs"]
 mod input_evidence_ownership_upgrade;
 
@@ -187,6 +189,9 @@ fn apply_runtime_backfill(transaction: &Transaction<'_>, step: RuntimeBackfill) 
         }
         RuntimeBackfill::CanonicalTaskOwnership => {
             super::task_ownership_upgrade::backfill_tx(transaction)?;
+        }
+        RuntimeBackfill::RepairInputEvidenceOwnership => {
+            input_evidence_ownership_repair::backfill_tx(transaction)?;
         }
         RuntimeBackfill::DispatchMemory => {
             super::dispatch_memory::capture_legacy_dispatches_at_upgrade_tx(transaction)?;

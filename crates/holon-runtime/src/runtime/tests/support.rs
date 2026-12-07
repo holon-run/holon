@@ -781,6 +781,24 @@ pub(crate) async fn seed_live_work_execution(
         .unwrap();
 }
 
+/// Commit an ordinary Claim without starting its Turn. The caller must hold
+/// dispatch so the background loop cannot race this single scheduler poll.
+#[cfg(holon_lib_test_shard = "b")]
+pub(crate) async fn claim_before_start(runtime: &RuntimeHandle, message_id: &str) -> Result<()> {
+    let crate::runtime::scheduler_executor::RunLoopPoll::Message(scheduled) =
+        crate::runtime::scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+            .poll()
+            .await?
+    else {
+        bail!("expected a model input at the Claim-only cutoff");
+    };
+    anyhow::ensure!(
+        scheduled.message.id == message_id && scheduled.scheduler_decision.model_reentry,
+        "Claim-only cutoff reached a different input"
+    );
+    Ok(())
+}
+
 /// #4698 crash fixture on a quiescent runtime handle: pick the cold
 /// WorkItem, claim its bound operator prompt, admit the in-flight dispatch
 /// turn, then advance the durable revision with per-revision attribution

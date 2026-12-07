@@ -1276,6 +1276,45 @@ fn current_alias_revision_changes_without_mutating_or_pinning_old_allocations() 
     Ok(())
 }
 #[test]
+fn scoped_tombstone_takes_precedence_over_retained_unbound_body() -> Result<()> {
+    let (_directory, db) = fresh()?;
+    let id = "retained-unbound";
+    let mut policy = request(InputWindowSelector::TrustedOperator, 1);
+    policy.mandatory_roots.insert(Key::new(Family::Message, id));
+    db.transaction(|tx| {
+        append_message_tx(tx, &message(id))?;
+        // A tombstone is allowed to outlive the generation stamp on the row.
+        tx.execute(
+            "INSERT INTO input_evidence_prune_tombstones
+              (agent_id,identity_incarnation,family,record_id,prune_revision)
+             VALUES ('agent-a',1,'message',?1,2)",
+            [id],
+        )?;
+        Ok(())
+    })?;
+    let unavailable = db
+        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))
+        .unwrap_err();
+    assert!(unavailable
+        .to_string()
+        .contains("mandatory evidence unavailable: message:retained-unbound"));
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE messages SET identity_incarnation=1,input_evidence_revision=3 WHERE evidence_id=?1",
+            [id],
+        )?;
+        Ok(())
+    })?;
+    let conflict = db
+        .transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))
+        .unwrap_err();
+    assert!(conflict
+        .to_string()
+        .contains("pruned evidence reappeared without committed writer"));
+    Ok(())
+}
+
+#[test]
 fn prune_keeps_old_snapshot_bytes_and_refuses_missing_mandatory_capture() -> Result<()> {
     let (_directory, db) = fresh()?;
     let input = db.transaction(|tx| {
