@@ -126,26 +126,7 @@ fn multiple_wait_kinds_are_deterministic_and_diagnostic() {
 }
 
 #[test]
-fn yielded_is_never_queued_runnable() {
-    let record = WorkItemRecord::new("agent", "work", WorkItemState::Open);
-    let projection = derive_work_item_scheduling(WorkItemSchedulingFacts {
-        work_item: &record,
-        is_current: false,
-        is_yielded: true,
-        active_wait_conditions: &[],
-        trigger_delivery_by_id: &BTreeMap::new(),
-    });
-
-    assert_eq!(
-        projection.scheduling_state,
-        WorkItemSchedulingState::YieldedToWorkItem
-    );
-    assert_eq!(projection.candidate_class, WorkItemCandidateClass::Yielded);
-    assert!(!projection.is_runnable);
-}
-
-#[test]
-fn transition_matrix_preserves_terminal_and_wait_invariants() {
+fn transition_matrix_preserves_terminal_yielded_and_wait_invariants() {
     let plan_statuses = [
         WorkItemPlanStatus::Draft,
         WorkItemPlanStatus::Ready,
@@ -193,6 +174,7 @@ fn transition_matrix_preserves_terminal_and_wait_invariants() {
                                 WorkItemSchedulingState::YieldedToWorkItem
                             );
                             assert_eq!(projection.candidate_class, WorkItemCandidateClass::Yielded);
+                            assert!(!projection.is_runnable);
                         } else if let Some(kind) = wait_kind.as_ref() {
                             let expected = match kind {
                                 WaitConditionKind::Task => WorkItemSchedulingState::WaitingTask,

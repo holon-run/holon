@@ -54,33 +54,19 @@ fn capability_ids_are_not_shortened_to_runtime_id_entropy() {
 }
 
 #[test]
-fn deterministic_workspace_id_is_stable_for_same_path() {
-    let path = Path::new("/home/user/project");
-    let id1 = deterministic_workspace_id(path);
-    let id2 = deterministic_workspace_id(path);
-    assert_eq!(id1, id2, "same path must produce same workspace ID");
-}
-
-#[test]
-fn deterministic_workspace_id_differs_for_different_paths() {
-    let id1 = deterministic_workspace_id(Path::new("/home/user/project-a"));
-    let id2 = deterministic_workspace_id(Path::new("/home/user/project-b"));
-    assert_ne!(id1, id2, "different paths must produce different IDs");
-}
-
-#[test]
-fn deterministic_workspace_id_uses_ws_prefix_and_hex_shape() {
-    let id = deterministic_workspace_id(Path::new("/tmp/test"));
-    let (prefix, hex) = id.split_once('_').expect("id should contain prefix");
-    assert_eq!(prefix, "ws");
+fn deterministic_workspace_id_is_stable_distinct_and_prefixed() {
+    let path_a = Path::new("/home/user/project-a");
+    let id_a = deterministic_workspace_id(path_a);
+    assert_runtime_id(&id_a, "ws");
     assert_eq!(
-        hex.len(),
-        SHORT_RANDOM_HEX_LEN,
-        "hex portion should be {SHORT_RANDOM_HEX_LEN} characters"
+        id_a,
+        deterministic_workspace_id(path_a),
+        "same path must produce same workspace ID"
     );
-    assert!(
-        hex.chars().all(|ch| ch.is_ascii_hexdigit()),
-        "hex portion should only contain hex digits"
+    assert_ne!(
+        id_a,
+        deterministic_workspace_id(Path::new("/home/user/project-b")),
+        "different paths must produce different IDs"
     );
 }
 

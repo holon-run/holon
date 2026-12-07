@@ -194,66 +194,94 @@ fn registry_fixtures_classify_to_their_declared_projection_effect() {
 }
 
 #[test]
-fn projection_effect_falls_back_conservatively() {
-    // Unknown wire name with a non-legacy schema shape.
-    assert_eq!(
-        projection_effect_of(
-            "future_kind",
-            RUNTIME_EVENT_CONTRACT_VERSION,
-            "holon.runtime_event.future",
-            1
-        ),
-        ProjectionEffect::DisplayInvalidation
-    );
-    // Known wire name with a mismatched payload schema.
-    assert_eq!(
-        projection_effect_of(
-            "brief_created",
-            RUNTIME_EVENT_CONTRACT_VERSION,
-            "holon.runtime_event.some_other_schema",
-            1
-        ),
-        ProjectionEffect::DisplayInvalidation
-    );
-    // Known schema identity but a payload schema version newer than the
-    // registry's cannot be classified by this binary.
-    let brief = RuntimeEventKind::BriefCreated.descriptor();
-    assert_eq!(
-        projection_effect_of(
-            brief.wire_name,
-            RUNTIME_EVENT_CONTRACT_VERSION,
-            brief.payload_schema,
-            brief.payload_schema_version + 1
-        ),
-        ProjectionEffect::DisplayInvalidation
-    );
-    // Legacy markers classify conservatively even for known wire names.
-    assert_eq!(
-        projection_effect_of(
-            "brief_created",
-            LEGACY_RUNTIME_EVENT_CONTRACT_VERSION,
-            LEGACY_PAYLOAD_SCHEMA,
-            1
-        ),
-        ProjectionEffect::DisplayInvalidation
-    );
-    assert!(is_legacy_event_shape(LEGACY_PAYLOAD_SCHEMA, 2));
-    assert!(is_legacy_event_shape("holon.runtime_event.other", 1));
-    assert!(!is_legacy_event_shape("holon.runtime_event.other", 2));
-}
-
-#[test]
-fn projection_classification_distinguishes_exact_legacy_and_unsupported() {
+fn projection_classification_and_fallback_effect_distinguish_exact_legacy_and_unsupported() {
     let scheduler = RuntimeEventKind::SchedulerDiagnostic.descriptor();
-    assert_eq!(
-        classify_projection_effect(
+    let brief = RuntimeEventKind::BriefCreated.descriptor();
+
+    for (
+        case,
+        kind,
+        contract_version,
+        payload_schema,
+        payload_schema_version,
+        classification,
+        effect,
+    ) in [
+        (
+            "exact_projection_neutral",
             scheduler.wire_name,
             RUNTIME_EVENT_CONTRACT_VERSION,
             scheduler.payload_schema,
             scheduler.payload_schema_version,
+            ProjectionEffectClassification::Exact(ProjectionEffect::None),
+            ProjectionEffect::None,
         ),
-        ProjectionEffectClassification::Exact(ProjectionEffect::None)
-    );
+        (
+            "payload_schema_mismatch",
+            "brief_created",
+            RUNTIME_EVENT_CONTRACT_VERSION,
+            "holon.runtime_event.wrong",
+            1,
+            ProjectionEffectClassification::Unsupported(
+                UnsupportedProjectionEvent::PayloadSchemaMismatch,
+            ),
+            ProjectionEffect::DisplayInvalidation,
+        ),
+        (
+            "future_payload_schema_version_brief",
+            brief.wire_name,
+            RUNTIME_EVENT_CONTRACT_VERSION,
+            brief.payload_schema,
+            brief.payload_schema_version + 1,
+            ProjectionEffectClassification::Unsupported(
+                UnsupportedProjectionEvent::FuturePayloadSchemaVersion,
+            ),
+            ProjectionEffect::DisplayInvalidation,
+        ),
+        (
+            "future_payload_schema_version_scheduler",
+            scheduler.wire_name,
+            RUNTIME_EVENT_CONTRACT_VERSION,
+            scheduler.payload_schema,
+            scheduler.payload_schema_version + 1,
+            ProjectionEffectClassification::Unsupported(
+                UnsupportedProjectionEvent::FuturePayloadSchemaVersion,
+            ),
+            ProjectionEffect::DisplayInvalidation,
+        ),
+        (
+            "unknown_typed_kind",
+            "future_typed_kind",
+            RUNTIME_EVENT_CONTRACT_VERSION,
+            "holon.runtime_event.future",
+            1,
+            ProjectionEffectClassification::Unsupported(
+                UnsupportedProjectionEvent::UnknownTypedKind,
+            ),
+            ProjectionEffect::DisplayInvalidation,
+        ),
+    ] {
+        assert_eq!(
+            classify_projection_effect(
+                kind,
+                contract_version,
+                payload_schema,
+                payload_schema_version,
+            ),
+            classification,
+            "case={case}"
+        );
+        assert_eq!(
+            projection_effect_of(
+                kind,
+                contract_version,
+                payload_schema,
+                payload_schema_version,
+            ),
+            effect,
+            "case={case}"
+        );
+    }
 
     for kind in [
         "agent_state_changed",
@@ -271,41 +299,23 @@ fn projection_classification_distinguishes_exact_legacy_and_unsupported() {
             ProjectionEffectClassification::ConservativeLegacy(
                 ProjectionEffect::DisplayInvalidation
             ),
-            "{kind} must remain soundly classifiable as legacy"
+            "case=legacy/{kind}"
+        );
+        assert_eq!(
+            projection_effect_of(
+                kind,
+                LEGACY_RUNTIME_EVENT_CONTRACT_VERSION,
+                LEGACY_PAYLOAD_SCHEMA,
+                1,
+            ),
+            ProjectionEffect::DisplayInvalidation,
+            "case=legacy/{kind}"
         );
     }
 
-    assert_eq!(
-        classify_projection_effect(
-            "brief_created",
-            RUNTIME_EVENT_CONTRACT_VERSION,
-            "holon.runtime_event.wrong",
-            1,
-        ),
-        ProjectionEffectClassification::Unsupported(
-            UnsupportedProjectionEvent::PayloadSchemaMismatch
-        )
-    );
-    assert_eq!(
-        classify_projection_effect(
-            scheduler.wire_name,
-            RUNTIME_EVENT_CONTRACT_VERSION,
-            scheduler.payload_schema,
-            scheduler.payload_schema_version + 1,
-        ),
-        ProjectionEffectClassification::Unsupported(
-            UnsupportedProjectionEvent::FuturePayloadSchemaVersion
-        )
-    );
-    assert_eq!(
-        classify_projection_effect(
-            "future_typed_kind",
-            RUNTIME_EVENT_CONTRACT_VERSION,
-            "holon.runtime_event.future",
-            1,
-        ),
-        ProjectionEffectClassification::Unsupported(UnsupportedProjectionEvent::UnknownTypedKind)
-    );
+    assert!(is_legacy_event_shape(LEGACY_PAYLOAD_SCHEMA, 2));
+    assert!(is_legacy_event_shape("holon.runtime_event.other", 1));
+    assert!(!is_legacy_event_shape("holon.runtime_event.other", 2));
 }
 
 #[test]

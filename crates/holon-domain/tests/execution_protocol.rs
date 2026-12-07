@@ -412,7 +412,7 @@ fn readiness_transition_is_fenced_and_advances_generation() {
 }
 
 #[test]
-fn continuation_resume_reuses_work_item_outcome_planner() {
+fn continuation_resume_reuses_work_item_outcome_planner_and_fences_revision() {
     let mut state = ExecutionProtocolState::empty("agent-a");
     let paused = work_item_record(WorkItemExecutionState::Paused {
         generation: 2,
@@ -420,24 +420,29 @@ fn continuation_resume_reuses_work_item_outcome_planner() {
     });
     state.work_items.insert("work-a".into(), paused.clone());
 
-    let resumed = resume_work_item_continuation(
-        &state,
-        &ResumeWorkItemContinuation {
-            command_id: "resume:continuation-a".into(),
-            work_item_id: "work-a".into(),
-            active_work_item_id: "work-b".into(),
-            continuation_id: "continuation-a".into(),
-            expected: paused.clone(),
-            source: WorkItemContinuationResumeSource {
-                work_item_revision: 2,
-                blocked_by: None,
-                active_wait_ids: Vec::new(),
-                latest_admitted_wait_id: None,
-            },
-            outcome: WorkItemOutcome::Continue,
+    let make_resume = |command_id: &str, work_item_revision: u64| ResumeWorkItemContinuation {
+        command_id: command_id.into(),
+        work_item_id: "work-a".into(),
+        active_work_item_id: "work-b".into(),
+        continuation_id: "continuation-a".into(),
+        expected: paused.clone(),
+        source: WorkItemContinuationResumeSource {
+            work_item_revision,
+            blocked_by: None,
+            active_wait_ids: Vec::new(),
+            latest_admitted_wait_id: None,
         },
-    )
-    .unwrap();
+        outcome: WorkItemOutcome::Continue,
+    };
+
+    assert!(
+        resume_work_item_continuation(&state, &make_resume("resume:continuation-a:rewind", 1))
+            .unwrap_err()
+            .contains("cannot rewind the WorkItem source revision")
+    );
+
+    let resumed =
+        resume_work_item_continuation(&state, &make_resume("resume:continuation-a", 2)).unwrap();
     assert_eq!(
         resumed.state.work_items["work-a"].state,
         WorkItemExecutionState::Runnable {
@@ -447,110 +452,66 @@ fn continuation_resume_reuses_work_item_outcome_planner() {
     );
     assert_eq!(resumed.state.work_items["work-a"].source_revision, 2);
 
-    let stale = ResumeWorkItemContinuation {
-        command_id: "resume:continuation-a:stale".into(),
-        work_item_id: "work-a".into(),
-        active_work_item_id: "work-b".into(),
-        continuation_id: "continuation-a".into(),
-        expected: paused,
-        source: WorkItemContinuationResumeSource {
-            work_item_revision: 2,
-            blocked_by: None,
-            active_wait_ids: Vec::new(),
-            latest_admitted_wait_id: None,
-        },
-        outcome: WorkItemOutcome::Continue,
-    };
-    assert!(resume_work_item_continuation(&resumed.state, &stale)
-        .unwrap_err()
-        .contains("stale"));
+    assert!(resume_work_item_continuation(
+        &resumed.state,
+        &make_resume("resume:continuation-a:stale", 2)
+    )
+    .unwrap_err()
+    .contains("stale"));
 }
 
 #[test]
-fn continuation_resume_rejects_rewinding_the_source_revision() {
-    let mut state = ExecutionProtocolState::empty("agent-a");
-    let paused = work_item_record(WorkItemExecutionState::Paused {
-        generation: 2,
-        reason: "yielded_to:work-b".into(),
-    });
-    state.work_items.insert("work-a".into(), paused.clone());
-
-    let rewinding = ResumeWorkItemContinuation {
-        command_id: "resume:continuation-a:rewind".into(),
-        work_item_id: "work-a".into(),
-        active_work_item_id: "work-b".into(),
-        continuation_id: "continuation-a".into(),
-        expected: paused,
-        source: WorkItemContinuationResumeSource {
+fn continuation_resume_wait_adjudication() {
+    for (case, active_wait_ids, latest_admitted_wait_id, expected) in [
+        (
+            "multiple_waits_latest_admitted_wins",
+            vec!["wait-early", "wait-late"],
+            Some("wait-late"),
+            WorkItemOutcome::Wait {
+                wait: WaitReference {
+                    wait_id: "wait-late".into(),
+                },
+            },
+        ),
+        (
+            "single_wait_without_latest_marker",
+            vec!["wait-only"],
+            None,
+            WorkItemOutcome::Wait {
+                wait: WaitReference {
+                    wait_id: "wait-only".into(),
+                },
+            },
+        ),
+        (
+            "multiple_waits_without_latest_pauses",
+            vec!["wait-a", "wait-b"],
+            None,
+            WorkItemOutcome::Pause {
+                reason: "work_item_waits_ambiguous:work-a".into(),
+            },
+        ),
+        (
+            "multiple_waits_dangling_latest_pauses",
+            vec!["wait-a", "wait-b"],
+            Some("wait-gone"),
+            WorkItemOutcome::Pause {
+                reason: "work_item_waits_ambiguous:work-a".into(),
+            },
+        ),
+    ] {
+        let source = WorkItemContinuationResumeSource {
             work_item_revision: 1,
             blocked_by: None,
-            active_wait_ids: Vec::new(),
-            latest_admitted_wait_id: None,
-        },
-        outcome: WorkItemOutcome::Continue,
-    };
-    assert!(resume_work_item_continuation(&state, &rewinding)
-        .unwrap_err()
-        .contains("cannot rewind the WorkItem source revision"));
-}
-
-#[test]
-fn continuation_resume_adjudicates_multiple_waits_to_the_latest_admission() {
-    let source = WorkItemContinuationResumeSource {
-        work_item_revision: 1,
-        blocked_by: None,
-        active_wait_ids: vec!["wait-early".into(), "wait-late".into()],
-        latest_admitted_wait_id: Some("wait-late".into()),
-    };
-    assert_eq!(
-        continuation_resume_outcome("work-a", &source).unwrap(),
-        WorkItemOutcome::Wait {
-            wait: WaitReference {
-                wait_id: "wait-late".into(),
-            },
-        },
-        "the latest admitted wait owns the resume"
-    );
-    let single = WorkItemContinuationResumeSource {
-        active_wait_ids: vec!["wait-only".into()],
-        latest_admitted_wait_id: None,
-        ..source
-    };
-    assert_eq!(
-        continuation_resume_outcome("work-a", &single).unwrap(),
-        WorkItemOutcome::Wait {
-            wait: WaitReference {
-                wait_id: "wait-only".into(),
-            },
-        }
-    );
-}
-
-#[test]
-fn continuation_resume_pauses_when_the_latest_admission_is_undeterminable() {
-    let source = WorkItemContinuationResumeSource {
-        work_item_revision: 1,
-        blocked_by: None,
-        active_wait_ids: vec!["wait-a".into(), "wait-b".into()],
-        latest_admitted_wait_id: None,
-    };
-    assert_eq!(
-        continuation_resume_outcome("work-a", &source).unwrap(),
-        WorkItemOutcome::Pause {
-            reason: "work_item_waits_ambiguous:work-a".into(),
-        }
-    );
-    let dangling = WorkItemContinuationResumeSource {
-        latest_admitted_wait_id: Some("wait-gone".into()),
-        ..source
-    };
-    assert_eq!(
-        continuation_resume_outcome("work-a", &dangling).unwrap(),
-        WorkItemOutcome::Pause {
-            reason: "work_item_waits_ambiguous:work-a".into(),
-        },
-        "a latest admission outside the active set cannot adjudicate"
-    );
+            active_wait_ids: active_wait_ids.into_iter().map(str::to_owned).collect(),
+            latest_admitted_wait_id: latest_admitted_wait_id.map(str::to_owned),
+        };
+        assert_eq!(
+            continuation_resume_outcome("work-a", &source).unwrap(),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -777,6 +738,10 @@ fn wait_resume_admits_from_waiting_and_settles_to_runnable() {
     )
     .unwrap();
     assert_eq!(admitted.state.work_items, state.work_items);
+    assert_eq!(
+        admitted.state.open_attempt().unwrap().attempt_id,
+        "attempt-1"
+    );
     let interrupted = interrupt_execution(
         &admitted.state,
         &InterruptExecution {
@@ -787,6 +752,7 @@ fn wait_resume_admits_from_waiting_and_settles_to_runnable() {
         },
     )
     .unwrap();
+    assert!(interrupted.state.open_attempt().is_none());
     assert_eq!(
         interrupted.state.work_items["work-a"].state,
         WorkItemExecutionState::Waiting {
@@ -1030,7 +996,7 @@ fn task_and_child_results_require_exact_live_rejoin_fences() {
 }
 
 #[test]
-fn admission_rejects_stale_source_fence_and_invalid_provenance() {
+fn admission_rejects_stale_fence_invalid_provenance_and_mismatched_source() {
     let mut state = ExecutionProtocolState::empty("agent-a");
     state.work_items.insert(
         "work-a".into(),
@@ -1052,6 +1018,19 @@ fn admission_rejects_stale_source_fence_and_invalid_provenance() {
             .unwrap_err()
             .contains("provenance")
     );
+
+    let mut mismatched = attempt("attempt-mismatch", None);
+    mismatched.source.identity = ExecutionSourceIdentity::WorkItemContinuation {
+        work_item_id: "work-other".into(),
+    };
+    assert!(admit_execution(
+        &state,
+        &AdmitExecution {
+            attempt: mismatched,
+        },
+    )
+    .unwrap_err()
+    .contains("unsupported source-binding"));
 }
 
 #[test]
@@ -1162,30 +1141,6 @@ fn admission_fences_source_and_work_item_revisions_independently() {
 }
 
 #[test]
-fn source_identity_must_match_bound_work_item() {
-    let mut state = ExecutionProtocolState::empty("agent-a");
-    state.work_items.insert(
-        "work-a".into(),
-        work_item_record(WorkItemExecutionState::Runnable {
-            generation: 1,
-            recovery_ref: None,
-        }),
-    );
-    let mut mismatched = attempt("attempt-mismatch", None);
-    mismatched.source.identity = ExecutionSourceIdentity::WorkItemContinuation {
-        work_item_id: "work-other".into(),
-    };
-    assert!(admit_execution(
-        &state,
-        &AdmitExecution {
-            attempt: mismatched,
-        },
-    )
-    .unwrap_err()
-    .contains("unsupported source-binding"));
-}
-
-#[test]
 fn provider_recovery_inherits_complete_unbound_predecessor_binding() {
     for binding in [
         ExecutionBinding::Conversation {
@@ -1255,75 +1210,8 @@ fn provider_recovery_inherits_complete_unbound_predecessor_binding() {
 }
 
 #[test]
-fn runtime_recovery_command_settles_without_workitem() {
-    let state = ExecutionProtocolState::empty("agent-a");
-    let recovery_attempt = ExecutionAttempt {
-        input_projection: None,
-        attempt_id: "recovery-1".into(),
-        agent_id: "agent-a".into(),
-        source_message_id: None,
-        source: ExecutionSource {
-            identity: ExecutionSourceIdentity::RuntimeRecovery {
-                recovery_id: "bootstrap-recovery".into(),
-            },
-            generation: 1,
-        },
-        binding: ExecutionBinding::Command,
-        provenance: ExecutionProvenance {
-            origin: ExecutionOrigin::RuntimeRecovery,
-            trust: ExecutionTrust::RuntimeInstruction,
-            priority: ExecutionPriority::Background,
-            correlation_id: None,
-            causation_id: None,
-        },
-        admitted_fences: AdmittedFences {
-            source_revision: 1,
-            work_item_source_revision: None,
-            work_item_generation: None,
-            rejoin: None,
-            agent_control_revision: 1,
-            host_registry_revision: 1,
-        },
-        state: ExecutionAttemptState::Open,
-        run_id: None,
-        turn_id: None,
-        recovery_of_attempt_id: None,
-        terminal_outcome_id: None,
-        admitted_at: "2026-08-01T00:00:00Z".into(),
-        terminal_at: None,
-    };
-    let admitted = admit_execution(
-        &state,
-        &AdmitExecution {
-            attempt: recovery_attempt,
-        },
-    )
-    .unwrap();
-    assert!(admitted.state.work_items.is_empty());
-    let settled = settle_execution(
-        &admitted.state,
-        &SettleExecution {
-            outcome: ExecutionOutcomeRecord {
-                outcome_id: "recovery-outcome-1".into(),
-                attempt_id: "recovery-1".into(),
-                outcome: ExecutionOutcome::Command(CommandResult::Applied {
-                    references: vec!["recovered:attempt-0".into()],
-                }),
-                created_at: "2026-08-01T00:01:00Z".into(),
-            },
-        },
-    )
-    .unwrap();
-    assert!(settled.state.open_attempt().is_none());
-    assert!(matches!(
-        settled.state.attempts["recovery-1"].state,
-        ExecutionAttemptState::Settled
-    ));
-}
-
-#[test]
-fn command_binding_settles_with_unsupported_and_quarantined() {
-    fn make_command_attempt(id: &str) -> ExecutionAttempt {
+fn runtime_recovery_command_settles_for_all_command_results_without_workitem() {
+    fn command_attempt(id: &str) -> ExecutionAttempt {
         ExecutionAttempt {
             input_projection: None,
             attempt_id: id.into(),
@@ -1331,7 +1219,7 @@ fn command_binding_settles_with_unsupported_and_quarantined() {
             source_message_id: None,
             source: ExecutionSource {
                 identity: ExecutionSourceIdentity::RuntimeRecovery {
-                    recovery_id: "recovery".into(),
+                    recovery_id: "bootstrap-recovery".into(),
                 },
                 generation: 1,
             },
@@ -1362,14 +1250,23 @@ fn command_binding_settles_with_unsupported_and_quarantined() {
     }
 
     let state = ExecutionProtocolState::empty("agent-a");
-    for (outcome_id, result) in [
+    for (case, outcome_id, result) in [
         (
+            "applied",
+            "out-applied",
+            CommandResult::Applied {
+                references: vec!["recovered:attempt-0".into()],
+            },
+        ),
+        (
+            "unsupported",
             "out-unsupported",
             CommandResult::Unsupported {
                 reason: "no matching candidate".into(),
             },
         ),
         (
+            "quarantined",
             "out-quarantined",
             CommandResult::Quarantined {
                 reason: "untrusted source".into(),
@@ -1379,10 +1276,11 @@ fn command_binding_settles_with_unsupported_and_quarantined() {
         let admitted = admit_execution(
             &state,
             &AdmitExecution {
-                attempt: make_command_attempt("cmd-1"),
+                attempt: command_attempt("cmd-1"),
             },
         )
         .unwrap();
+        assert!(admitted.state.work_items.is_empty(), "case={case}");
         let settled = settle_execution(
             &admitted.state,
             &SettleExecution {
@@ -1395,11 +1293,14 @@ fn command_binding_settles_with_unsupported_and_quarantined() {
             },
         )
         .unwrap();
-        assert!(settled.state.open_attempt().is_none());
-        assert!(matches!(
-            settled.state.attempts["cmd-1"].state,
-            ExecutionAttemptState::Settled
-        ));
+        assert!(settled.state.open_attempt().is_none(), "case={case}");
+        assert!(
+            matches!(
+                settled.state.attempts["cmd-1"].state,
+                ExecutionAttemptState::Settled
+            ),
+            "case={case}"
+        );
     }
 }
 
@@ -1465,50 +1366,6 @@ fn settlement_rejects_owner_incompatible_outcome() {
         })
     );
     assert_eq!(transition.state.work_items["work-a"].generation(), 2);
-}
-
-#[test]
-fn exact_wait_resume_interrupt_keeps_the_same_wait_at_the_next_generation() {
-    let mut state = ExecutionProtocolState::empty("agent-a");
-    let wait = WaitReference {
-        wait_id: "wait-a".into(),
-    };
-    let waiting = work_item_record(WorkItemExecutionState::Waiting {
-        generation: 1,
-        wait: wait.clone(),
-    });
-    state.work_items.insert("work-a".into(), waiting.clone());
-    let mut wake = attempt("wake-attempt", None);
-    wake.source.identity = ExecutionSourceIdentity::TriggeredWait {
-        wait_id: wait.wait_id.clone(),
-        trigger_message_id: wake.source_message_id.clone().unwrap(),
-        ingress: None,
-    };
-    let admitted = admit_execution(&state, &AdmitExecution { attempt: wake }).unwrap();
-    assert_eq!(admitted.state.work_items["work-a"], waiting);
-    assert_eq!(
-        admitted.state.open_attempt().unwrap().attempt_id,
-        "wake-attempt"
-    );
-
-    let interrupted = interrupt_execution(
-        &admitted.state,
-        &InterruptExecution {
-            attempt_id: "wake-attempt".into(),
-            outcome_id: "interrupted-wake".into(),
-            reason: "runtime_interrupted".into(),
-            interrupted_at: "2026-08-01T00:01:00Z".into(),
-        },
-    )
-    .unwrap();
-    assert!(interrupted.state.open_attempt().is_none());
-    assert_eq!(
-        interrupted.state.work_items["work-a"].state,
-        WorkItemExecutionState::Waiting {
-            generation: 2,
-            wait,
-        }
-    );
 }
 
 #[test]
