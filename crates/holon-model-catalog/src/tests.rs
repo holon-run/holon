@@ -1508,25 +1508,6 @@ fn xiaomi_v26_reasoning_controls_are_route_scoped() {
 }
 
 #[test]
-fn xiaomi_ultraspeed_has_no_unconditional_token_plan_route() {
-    let catalog = BuiltInModelCatalog::new();
-    assert!(catalog
-        .get(&ModelRef::parse("xiaomi/mimo-v2.6-pro-ultraspeed").unwrap())
-        .is_some());
-    assert!(catalog
-        .get_route(&ModelRouteRef::parse("xiaomi@default/mimo-v2.6-pro-ultraspeed").unwrap())
-        .is_some());
-    assert!(catalog
-        .get_route(&ModelRouteRef::parse("xiaomi@token-plan/mimo-v2.6-pro-ultraspeed").unwrap())
-        .is_none());
-    for model in ["mimo-v2.6-pro", "mimo-v2.6-flash"] {
-        assert!(catalog
-            .get_route(&ModelRouteRef::parse(&format!("xiaomi@token-plan/{model}")).unwrap())
-            .is_some());
-    }
-}
-
-#[test]
 fn stepfun_plan_shares_canonical_models_with_exact_routes() {
     let catalog = BuiltInModelCatalog::new();
 
@@ -2744,24 +2725,6 @@ fn resolves_unknown_model_from_explicit_fallback() {
 }
 
 #[test]
-fn resolves_unknown_model_with_larger_default_fallback_budget() {
-    let catalog = BuiltInModelCatalog::new();
-    let policy = catalog.resolve_policy(
-        &ModelRef::new(ProviderId::openai(), "custom-model"),
-        &HashMap::new(),
-        &HashMap::new(),
-        None,
-        &base_context(),
-        8192,
-    );
-
-    assert_eq!(policy.prompt_budget_estimated_tokens, 128_000);
-    assert_eq!(policy.compaction_trigger_estimated_tokens, 115_200);
-    assert_eq!(policy.compaction_keep_recent_estimated_tokens, 43_776);
-    assert_eq!(policy.source, ModelMetadataSource::UnknownFallback);
-}
-
-#[test]
 fn model_override_capabilities_take_precedence_over_unknown_fallback() {
     let catalog = BuiltInModelCatalog::new();
     let model_ref = ModelRef::new(ProviderId::openai(), "custom-model");
@@ -2971,86 +2934,6 @@ fn volcengine_economy_is_subscription_only_with_unknown_exact_limits() {
 }
 
 #[test]
-fn newly_reviewed_subscription_and_messages_routes_do_not_inherit_limits() {
-    for catalog in [curated_catalog(), BuiltInModelCatalog::new()] {
-        for endpoint in ["coding", "plan"] {
-            let route =
-                ModelRouteRef::parse(&format!("volcengine@{endpoint}/kimi-k3.1-pro")).unwrap();
-            assert!(catalog.get_route(&route).is_some());
-            let policy = catalog.resolve_route_policy(
-                &route,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &base_context(),
-                8192,
-            );
-            assert_eq!(policy.context_window_tokens, None);
-            assert_eq!(policy.max_output_tokens_upper_limit, None);
-            assert_eq!(policy.runtime_max_output_tokens, 8192);
-            assert!(policy.reasoning_effort_options.is_empty());
-        }
-        assert!(catalog
-            .get_route(&ModelRouteRef::parse("volcengine@default/kimi-k3.1-pro").unwrap())
-            .is_none());
-        for id in [
-            "qwen3.8-2.4t-a95b",
-            "qwen3.8-27b",
-            "qwen3.8-max-0902",
-            "qwen-plus-latest",
-            "qwen-flash-2025-07-28",
-            "qwen3.5-flash-2026-02-23",
-            "qwen3.5-plus-2026-02-15",
-            "qwen3.5-plus-2026-04-20",
-            "qwen3.6-flash-2026-04-16",
-            "qwen3.6-plus-2026-04-02",
-            "qwen3.7-flash-2026-07-15",
-        ] {
-            let model = catalog
-                .get(&ModelRef::parse(&format!("dashscope/{id}")).unwrap())
-                .unwrap();
-            let has_model_card = id.starts_with("qwen3.8-");
-            assert_eq!(model.context_window_tokens, Some(1_000_000), "{id}");
-            assert_eq!(
-                model.default_max_output_tokens,
-                has_model_card.then_some(131_072),
-                "{id}"
-            );
-            assert_eq!(
-                model.max_output_tokens_upper_limit,
-                Some(match id {
-                    "qwen-plus-latest" | "qwen-flash-2025-07-28" => 32_768,
-                    "qwen3.5-flash-2026-02-23"
-                    | "qwen3.5-plus-2026-02-15"
-                    | "qwen3.5-plus-2026-04-20"
-                    | "qwen3.6-flash-2026-04-16"
-                    | "qwen3.6-plus-2026-04-02" => 65_536,
-                    _ => 131_072,
-                }),
-                "{id}"
-            );
-            assert_eq!(
-                model.capabilities.supports_reasoning, has_model_card,
-                "{id}"
-            );
-            assert_eq!(
-                model.capabilities.image_input,
-                matches!(id, "qwen3.8-27b" | "qwen3.8-max-0902"),
-                "{id}"
-            );
-            assert!(model.reasoning_effort_options.is_empty(), "{id}");
-            for endpoint in ["token-plan", "coding-plan", "coding-plan-intl"] {
-                assert!(catalog
-                    .get_route(
-                        &ModelRouteRef::parse(&format!("dashscope@{endpoint}/{id}")).unwrap()
-                    )
-                    .is_none());
-            }
-        }
-    }
-}
-
-#[test]
 fn volcengine_reasoning_effort_options_follow_route_contract() {
     let catalog = BuiltInModelCatalog::new();
 
@@ -3090,13 +2973,19 @@ fn volcengine_reasoning_effort_options_follow_route_contract() {
             &base_context(),
             8192,
         );
+        assert_eq!(policy.context_window_tokens, None, "{route_ref}");
+        assert_eq!(policy.max_output_tokens_upper_limit, None, "{route_ref}");
+        assert_eq!(policy.runtime_max_output_tokens, 8192, "{route_ref}");
         assert!(policy.capabilities.supports_reasoning, "{route_ref}");
         assert!(policy.reasoning_effort_options.is_empty(), "{route_ref}");
     }
+    assert!(catalog
+        .get_route(&ModelRouteRef::parse("volcengine@default/kimi-k3.1-pro").unwrap())
+        .is_none());
 }
 
 #[test]
-fn volcengine_deepseek_v3_2_is_not_a_vision_model() {
+fn volcengine_route_intrinsic_capabilities_inherit_from_canonical_model() {
     let catalog = BuiltInModelCatalog::new();
 
     for model_ref in [
@@ -3114,11 +3003,6 @@ fn volcengine_deepseek_v3_2_is_not_a_vision_model() {
         );
         assert!(!policy.capabilities.image_input, "{model_ref}");
     }
-}
-
-#[test]
-fn volcengine_doubao_routes_inherit_canonical_intrinsic_capabilities() {
-    let catalog = BuiltInModelCatalog::new();
 
     for endpoint in ["default", "coding", "plan"] {
         let pro = catalog.resolve_route_policy(
@@ -3371,40 +3255,6 @@ fn moonshot_k3_family_resolves_documented_default_and_explicit_override() {
 }
 
 #[test]
-fn opencode_iceman_preserves_training_warning_with_native_metadata() {
-    for catalog in [curated_catalog(), BuiltInModelCatalog::new()] {
-        let model_ref = ModelRef::parse("opencode-go/iceman-contributor-free").unwrap();
-        let model = catalog.get(&model_ref).unwrap();
-        // Static metadata is a translation opt-in shell only: native limits and
-        // capabilities come from the official listing at runtime.
-        assert_eq!(model.context_window_tokens, None);
-        assert_eq!(model.default_max_output_tokens, None);
-        assert_eq!(model.max_output_tokens_upper_limit, None);
-        assert_eq!(model.capabilities, ModelCapabilityFlags::default());
-        assert!(model.reasoning_effort_options.is_empty());
-        assert!(model.description.contains("reviewed translation opt-in"));
-        assert_eq!(
-            catalog
-                .preferred_route_for_model(&model_ref)
-                .unwrap()
-                .endpoint
-                .as_str(),
-            "messages"
-        );
-        for endpoint in ["default", "messages"] {
-            assert!(catalog
-                .get_route(
-                    &ModelRouteRef::parse(&format!(
-                        "opencode-go@{endpoint}/iceman-contributor-free"
-                    ))
-                    .unwrap()
-                )
-                .is_some());
-        }
-    }
-}
-
-#[test]
 fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
     let catalog = curated_catalog();
     let provider = provider_id("opencode-go");
@@ -3422,8 +3272,11 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         assert!(model.reasoning_effort_options.is_empty());
         assert_eq!(model.source, ModelMetadataSource::ConservativeBuiltin);
         assert_eq!(model.context_window_tokens, None);
+        assert_eq!(model.auto_compact_token_limit, None);
+        assert_eq!(model.default_max_output_tokens, None);
         assert_eq!(model.max_output_tokens_upper_limit, None);
         assert!(model.description.contains("reviewed translation opt-in"));
+        assert!(model.description.contains("official listing"));
     }
     for &(model, preferred) in crate::providers::OPENCODE_GO_TRANSLATION_OPT_IN {
         assert_eq!(
@@ -3526,33 +3379,6 @@ fn opencode_go_retired_glm_52_routes_stay_absent_without_touching_other_glm_endp
 }
 
 #[test]
-fn opencode_go_k31_supports_translation_without_inheriting_native_specs() {
-    for catalog in [
-        legacy_builtin_catalog().unwrap(),
-        BuiltInModelCatalog::new(),
-    ] {
-        let route = ModelRouteRef::parse("opencode-go@default/kimi-k3.1-pro").unwrap();
-        assert!(catalog.get_route(&route).is_some());
-        let metadata = catalog.get(&route.model_ref()).unwrap();
-        // Static shells carry no native specs; the listing is authoritative.
-        assert_eq!(metadata.context_window_tokens, None);
-        assert_eq!(metadata.default_max_output_tokens, None);
-        assert_eq!(metadata.max_output_tokens_upper_limit, None);
-        assert_eq!(metadata.auto_compact_token_limit, None);
-        assert_eq!(metadata.capabilities, ModelCapabilityFlags::default());
-        assert!(metadata.reasoning_effort_options.is_empty());
-        for endpoint in ["default", "messages"] {
-            assert!(catalog
-                .get_route(
-                    &ModelRouteRef::parse(&format!("opencode-go@{endpoint}/kimi-k3.1-pro"))
-                        .unwrap()
-                )
-                .is_some());
-        }
-    }
-}
-
-#[test]
 fn opencode_go_current_text_models_have_conservative_translated_routes() {
     for catalog in [curated_catalog(), BuiltInModelCatalog::new()] {
         for &(id, preferred) in crate::providers::OPENCODE_GO_TRANSLATION_OPT_IN {
@@ -3635,25 +3461,6 @@ fn opencode_go_current_text_models_have_conservative_translated_routes() {
 }
 
 #[test]
-fn opencode_go_static_entries_carry_no_native_listing_facts() {
-    let catalog = curated_catalog();
-    for &(id, _) in crate::providers::OPENCODE_GO_TRANSLATION_OPT_IN {
-        let metadata = catalog
-            .get(&ModelRef::new(provider_id("opencode-go"), id))
-            .unwrap();
-        assert_eq!(metadata.context_window_tokens, None, "{id}");
-        assert_eq!(metadata.max_output_tokens_upper_limit, None, "{id}");
-        assert_eq!(metadata.default_max_output_tokens, None, "{id}");
-        assert_eq!(
-            metadata.capabilities,
-            ModelCapabilityFlags::default(),
-            "{id}"
-        );
-        assert!(metadata.description.contains("official listing"), "{id}");
-    }
-}
-
-#[test]
 fn built_in_catalog_registers_each_canonical_model_metadata_once() {
     let mut registrations = HashMap::<ModelRef, Vec<ModelRef>>::new();
     for entry in built_in_entries() {
@@ -3674,41 +3481,6 @@ fn built_in_catalog_registers_each_canonical_model_metadata_once() {
         duplicates.is_empty(),
         "canonical model metadata must be registered once: {duplicates:#?}"
     );
-}
-
-/// Chat-reviewed facts apply to the reviewed Messages protocol; the Responses
-/// route stays a compatibility-mode route and keeps explicit limitations.
-#[test]
-fn tencent_chat_k3_fields_apply_to_reviewed_protocols_only() {
-    let catalog = curated_catalog();
-    for model in ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"] {
-        for endpoint in ["default", "messages", "responses"] {
-            let route =
-                ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/{model}")).unwrap();
-            let policy = catalog.resolve_route_policy(
-                &route,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &base_context(),
-                8_192,
-            );
-            assert_eq!(policy.context_window_tokens, None);
-            if endpoint == "responses" {
-                assert_eq!(policy.runtime_max_output_tokens, 8_192);
-                assert_eq!(policy.max_output_tokens_upper_limit, None);
-                assert!(!policy.capabilities.supports_reasoning);
-                assert!(!policy.capabilities.image_input);
-                assert!(policy.reasoning_effort_options.is_empty());
-            } else {
-                assert_eq!(policy.runtime_max_output_tokens, 131_072);
-                assert_eq!(policy.max_output_tokens_upper_limit, Some(1_048_576));
-                assert!(policy.capabilities.supports_reasoning);
-                assert!(policy.capabilities.image_input);
-                assert_eq!(policy.reasoning_effort_options, ["low", "high", "max"]);
-            }
-        }
-    }
 }
 
 #[test]

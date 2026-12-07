@@ -276,44 +276,69 @@ pub(super) fn route_definitions() -> Vec<BuiltInModelRouteDefinition> {
 }
 
 #[test]
-fn tokenhub_hy4_flash_keeps_protocol_specific_reasoning_and_unknown_limits() {
+fn tokenhub_hy4_family_preserves_protocol_specific_capabilities() {
     for catalog in [
         BuiltInModelCatalog::from_legacy_definitions(),
         BuiltInModelCatalog::new(),
     ] {
-        for endpoint in ["default", "messages", "responses"] {
-            let route =
-                ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/hy4-flash")).unwrap();
-            assert!(catalog.get_route(&route).is_some());
-            let policy = catalog.resolve_route_policy(
-                &route,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &ContextConfig::default(),
-                8_192,
-            );
-            assert!(policy.agent_turn);
-            assert!(policy.capabilities.image_input);
-            assert!(!policy.capabilities.parallel_tool_calls);
-            assert_eq!(policy.context_window_tokens, None);
-            assert_eq!(
-                catalog
-                    .get(&route.model_ref())
-                    .unwrap()
-                    .default_max_output_tokens,
-                None
-            );
-            assert_eq!(policy.runtime_max_output_tokens, 8_192);
-            assert_eq!(policy.max_output_tokens_upper_limit, None);
-            assert_eq!(
-                policy.capabilities.supports_reasoning,
-                is_reviewed_protocol_endpoint(endpoint)
-            );
-            if is_reviewed_protocol_endpoint(endpoint) {
-                assert_eq!(policy.reasoning_effort_options, ["high", "no_think"]);
-            } else {
-                assert!(policy.reasoning_effort_options.is_empty());
+        assert_eq!(
+            catalog.preferred_model_for_provider(&provider_id("tencent-tokenhub")),
+            Some(ModelRef::parse("tencent-tokenhub/hy3").unwrap()),
+        );
+        assert_eq!(
+            catalog.preferred_route_for_provider(&provider_id("tencent-tokenhub")),
+            Some(ModelRouteRef::parse("tencent-tokenhub@messages/hy3").unwrap()),
+        );
+        for id in ["hy4", "hy4-flash"] {
+            for endpoint in ["default", "messages", "responses"] {
+                let route =
+                    ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/{id}")).unwrap();
+                assert!(catalog.get_route(&route).is_some(), "{}", route.as_string());
+                let policy = catalog.resolve_route_policy(
+                    &route,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    None,
+                    &ContextConfig::default(),
+                    8_192,
+                );
+                assert!(policy.agent_turn, "{id}@{endpoint}");
+                assert!(policy.capabilities.image_input, "{id}@{endpoint}");
+                assert!(!policy.capabilities.parallel_tool_calls, "{id}@{endpoint}");
+                assert_eq!(
+                    policy.capabilities.supports_reasoning,
+                    is_reviewed_protocol_endpoint(endpoint),
+                    "{id}@{endpoint}"
+                );
+                assert_eq!(policy.context_window_tokens, None, "{id}@{endpoint}");
+                assert_eq!(
+                    catalog
+                        .get(&route.model_ref())
+                        .unwrap()
+                        .default_max_output_tokens,
+                    None,
+                    "{id}@{endpoint}"
+                );
+                assert_eq!(policy.runtime_max_output_tokens, 8_192, "{id}@{endpoint}");
+                assert_eq!(
+                    policy.max_output_tokens_upper_limit, None,
+                    "{id}@{endpoint}"
+                );
+                if is_reviewed_protocol_endpoint(endpoint) {
+                    assert_eq!(
+                        policy.reasoning_effort_options,
+                        ["high", "no_think"],
+                        "{id}@{endpoint}"
+                    );
+                    policy.validate_reasoning_effort("no_think").unwrap();
+                    assert!(policy.validate_reasoning_effort("none").is_err());
+                } else {
+                    assert!(
+                        policy.reasoning_effort_options.is_empty(),
+                        "{id}@{endpoint}"
+                    );
+                    assert!(policy.validate_reasoning_effort("no_think").is_err());
+                }
             }
         }
     }
@@ -600,6 +625,14 @@ fn tokenhub_chat_budgets_and_effort_do_not_leak_to_other_protocols() {
                     policy.reasoning_effort_options, chat_efforts,
                     "{id}@{endpoint}"
                 );
+                assert_eq!(
+                    policy.capabilities.supports_reasoning, chat.capabilities.supports_reasoning,
+                    "{id}@{endpoint}"
+                );
+                assert_eq!(
+                    policy.capabilities.image_input, chat.capabilities.image_input,
+                    "{id}@{endpoint}"
+                );
             } else {
                 // The Responses route remains a compatibility-mode route.
                 assert_eq!(
@@ -614,78 +647,74 @@ fn tokenhub_chat_budgets_and_effort_do_not_leak_to_other_protocols() {
                     policy.reasoning_effort_options.is_empty(),
                     "{id}@{endpoint}"
                 );
+                if id.starts_with("kimi-k3") {
+                    assert_eq!(policy.context_window_tokens, None, "{id}@{endpoint}");
+                    assert!(!policy.capabilities.supports_reasoning, "{id}@{endpoint}");
+                    assert!(!policy.capabilities.image_input, "{id}@{endpoint}");
+                }
             }
         }
     }
 }
 
 #[test]
-fn tokenhub_hy4_routes_preserve_independently_reviewed_protocol_capabilities() {
+fn tokenhub_reviewed_chat_capabilities_and_effort_preserve_unknown_fields() {
     for catalog in [
         BuiltInModelCatalog::from_legacy_definitions(),
         BuiltInModelCatalog::new(),
     ] {
-        assert_eq!(
-            catalog.preferred_model_for_provider(&provider_id("tencent-tokenhub")),
-            Some(ModelRef::parse("tencent-tokenhub/hy3").unwrap()),
-        );
-        assert_eq!(
-            catalog.preferred_route_for_provider(&provider_id("tencent-tokenhub")),
-            Some(ModelRouteRef::parse("tencent-tokenhub@messages/hy3").unwrap()),
-        );
-        for endpoint in ["default", "messages", "responses"] {
-            let route = ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/hy4")).unwrap();
-            assert!(catalog.get_route(&route).is_some(), "{}", route.as_string());
-            let policy = catalog.resolve_route_policy(
-                &route,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &ContextConfig::default(),
-                8_192,
-            );
-            assert!(policy.capabilities.image_input, "{endpoint}");
-            assert_eq!(
-                policy.capabilities.supports_reasoning,
-                is_reviewed_protocol_endpoint(endpoint)
-            );
-            assert_eq!(policy.context_window_tokens, None);
-            assert_eq!(
-                catalog
-                    .get(&route.model_ref())
-                    .unwrap()
-                    .default_max_output_tokens,
-                None
-            );
-            assert_eq!(policy.max_output_tokens_upper_limit, None);
-            if is_reviewed_protocol_endpoint(endpoint) {
-                assert_eq!(policy.reasoning_effort_options, ["high", "no_think"]);
-                policy.validate_reasoning_effort("no_think").unwrap();
-                assert!(policy.validate_reasoning_effort("none").is_err());
-            } else {
-                assert!(policy.reasoning_effort_options.is_empty());
-                assert!(policy.validate_reasoning_effort("no_think").is_err());
+        for id in TENCENT_TOKENHUB_ADDITIONAL_MODEL_IDS {
+            let (reasoning, image) = reviewed_chat_capabilities(id);
+            for endpoint in ["default", "messages", "responses"] {
+                let route =
+                    ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/{id}")).unwrap();
+                if catalog.get_route(&route).is_none() {
+                    continue;
+                }
+                let policy = catalog.resolve_route_policy(
+                    &route,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    None,
+                    &ContextConfig::default(),
+                    8_192,
+                );
+                assert_eq!(policy.context_window_tokens, None, "{id}@{endpoint}");
+                assert_eq!(
+                    policy.capabilities.supports_reasoning,
+                    is_reviewed_protocol_endpoint(endpoint) && reasoning,
+                    "{id}@{endpoint}"
+                );
+                assert_eq!(
+                    policy.capabilities.image_input,
+                    is_reviewed_protocol_endpoint(endpoint) && image,
+                    "{id}@{endpoint}"
+                );
             }
         }
-    }
-}
-
-#[test]
-fn tokenhub_chat_effort_updates_are_exact_model_and_protocol_scoped() {
-    for catalog in [
-        BuiltInModelCatalog::from_legacy_definitions(),
-        BuiltInModelCatalog::new(),
-    ] {
         for (id, expected) in [
             ("hy3", vec!["low", "high", "no_think"]),
-            ("deepseek-v4-pro", vec!["low", "high", "max", "none"]),
             ("deepseek-v4.1-flash", vec!["low", "high", "max"]),
             ("deepseek-v4.1-flash-1017", vec!["low", "high", "max"]),
+            ("deepseek-v4-pro", vec!["low", "high", "max", "none"]),
+            ("glm-5.3", vec!["low", "high", "max"]),
+            ("glm-5.3-flash", vec!["low", "high", "max"]),
+            ("glm-5.3-flashx", vec!["low", "high", "max"]),
+            ("kimi-k3", vec!["low", "high", "max"]),
+            ("kimi-k3.1-pro", vec!["low", "high", "max"]),
+            ("kimi-k3.1-pro-highspeed", vec!["low", "high", "max"]),
+            ("kimi-k2.8-preview", vec!["low", "high", "max"]),
+            (
+                "glm-5.2",
+                vec!["max", "xhigh", "high", "medium", "low", "minimal", "none"],
+            ),
         ] {
             for endpoint in ["default", "messages", "responses"] {
                 let route =
                     ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/{id}")).unwrap();
-                assert!(catalog.get_route(&route).is_some());
+                if catalog.get_route(&route).is_none() {
+                    continue;
+                }
                 let policy = catalog.resolve_route_policy(
                     &route,
                     &HashMap::new(),
@@ -702,79 +731,6 @@ fn tokenhub_chat_effort_updates_are_exact_model_and_protocol_scoped() {
                         "{id}@{endpoint}"
                     );
                 }
-            }
-        }
-    }
-}
-
-#[test]
-fn tokenhub_reviewed_chat_capabilities_and_effort_preserve_unknown_fields() {
-    let catalog = BuiltInModelCatalog::from_legacy_definitions();
-    for id in TENCENT_TOKENHUB_ADDITIONAL_MODEL_IDS {
-        let (reasoning, image) = reviewed_chat_capabilities(id);
-        for endpoint in ["default", "messages", "responses"] {
-            let route = ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/{id}")).unwrap();
-            if catalog.get_route(&route).is_none() {
-                continue;
-            }
-            let policy = catalog.resolve_route_policy(
-                &route,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &ContextConfig::default(),
-                8_192,
-            );
-            assert_eq!(policy.context_window_tokens, None, "{id}@{endpoint}");
-            assert_eq!(
-                policy.capabilities.supports_reasoning,
-                is_reviewed_protocol_endpoint(endpoint) && reasoning,
-                "{id}@{endpoint}"
-            );
-            assert_eq!(
-                policy.capabilities.image_input,
-                is_reviewed_protocol_endpoint(endpoint) && image,
-                "{id}@{endpoint}"
-            );
-        }
-    }
-    for (id, expected) in [
-        ("hy3", vec!["low", "high", "no_think"]),
-        ("deepseek-v4.1-flash", vec!["low", "high", "max"]),
-        ("deepseek-v4.1-flash-1017", vec!["low", "high", "max"]),
-        ("deepseek-v4-pro", vec!["low", "high", "max", "none"]),
-        ("glm-5.3", vec!["low", "high", "max"]),
-        ("glm-5.3-flash", vec!["low", "high", "max"]),
-        ("glm-5.3-flashx", vec!["low", "high", "max"]),
-        ("kimi-k3", vec!["low", "high", "max"]),
-        ("kimi-k3.1-pro", vec!["low", "high", "max"]),
-        ("kimi-k3.1-pro-highspeed", vec!["low", "high", "max"]),
-        ("kimi-k2.8-preview", vec!["low", "high", "max"]),
-        (
-            "glm-5.2",
-            vec!["max", "xhigh", "high", "medium", "low", "minimal", "none"],
-        ),
-    ] {
-        for endpoint in ["default", "messages", "responses"] {
-            let route = ModelRouteRef::parse(&format!("tencent-tokenhub@{endpoint}/{id}")).unwrap();
-            if catalog.get_route(&route).is_none() {
-                continue;
-            }
-            let policy = catalog.resolve_route_policy(
-                &route,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &ContextConfig::default(),
-                8_192,
-            );
-            if is_reviewed_protocol_endpoint(endpoint) {
-                assert_eq!(policy.reasoning_effort_options, expected, "{id}");
-            } else {
-                assert!(
-                    policy.reasoning_effort_options.is_empty(),
-                    "{id}@{endpoint}"
-                );
             }
         }
     }

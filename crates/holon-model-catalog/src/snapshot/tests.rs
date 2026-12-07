@@ -54,48 +54,58 @@ fn built_in_catalog_includes_checked_in_supplement() {
 }
 
 #[test]
-fn rejects_unknown_schema_version() {
-    let raw = BUILT_IN_SNAPSHOT.replacen("\"schema_version\": 1", "\"schema_version\": 999", 1);
-    let error = parse_and_validate(&raw).expect_err("unknown version must fail");
-    assert!(error.contains("unsupported schema version"));
-}
+fn rejects_invalid_registry_snapshots() {
+    let duplicate_models = {
+        let mut snapshot =
+            serde_json::from_str::<RegistrySnapshot>(BUILT_IN_SNAPSHOT).expect("valid fixture");
+        snapshot.models.push(snapshot.models[0].clone());
+        serde_json::to_string(&snapshot).expect("snapshot must serialize")
+    };
+    let capability_expansion = {
+        let mut snapshot =
+            serde_json::from_str::<RegistrySnapshot>(BUILT_IN_SNAPSHOT).expect("valid fixture");
+        let route = snapshot
+            .routes
+            .iter_mut()
+            .find(|route| {
+                let model = snapshot
+                    .models
+                    .iter()
+                    .find(|model| model.model_ref == route.route_ref.model_ref())
+                    .expect("route model");
+                !model.capabilities.image_generation
+            })
+            .expect("route with unsupported image generation");
+        route.policy.capabilities.image_generation = Some(true);
+        serde_json::to_string(&snapshot).expect("snapshot must serialize")
+    };
 
-#[test]
-fn rejects_unknown_fields() {
-    let raw =
-        BUILT_IN_SNAPSHOT.replacen("\"revision\":", "\"unexpected\": true,\n  \"revision\":", 1);
-    let error = parse_and_validate(&raw).expect_err("unknown fields must fail");
-    assert!(error.contains("unknown field"));
-}
-
-#[test]
-fn rejects_duplicate_models() {
-    let mut snapshot =
-        serde_json::from_str::<RegistrySnapshot>(BUILT_IN_SNAPSHOT).expect("valid fixture");
-    snapshot.models.push(snapshot.models[0].clone());
-    let raw = serde_json::to_string(&snapshot).expect("snapshot must serialize");
-    let error = parse_and_validate(&raw).expect_err("duplicate model must fail");
-    assert!(error.contains("duplicate model"));
-}
-
-#[test]
-fn rejects_route_capability_expansion() {
-    let mut snapshot =
-        serde_json::from_str::<RegistrySnapshot>(BUILT_IN_SNAPSHOT).expect("valid fixture");
-    let route = snapshot
-        .routes
-        .iter_mut()
-        .find(|route| {
-            let model = snapshot
-                .models
-                .iter()
-                .find(|model| model.model_ref == route.route_ref.model_ref())
-                .expect("route model");
-            !model.capabilities.image_generation
-        })
-        .expect("route with unsupported image generation");
-    route.policy.capabilities.image_generation = Some(true);
-    let raw = serde_json::to_string(&snapshot).expect("snapshot must serialize");
-    let error = parse_and_validate(&raw).expect_err("capability expansion must fail");
-    assert!(error.contains("cannot enable intrinsic capability image_generation"));
+    for (case, raw, expected_error) in [
+        (
+            "unknown_schema_version",
+            BUILT_IN_SNAPSHOT.replacen("\"schema_version\": 1", "\"schema_version\": 999", 1),
+            "unsupported schema version",
+        ),
+        (
+            "unknown_fields",
+            BUILT_IN_SNAPSHOT.replacen(
+                "\"revision\":",
+                "\"unexpected\": true,\n  \"revision\":",
+                1,
+            ),
+            "unknown field",
+        ),
+        ("duplicate_models", duplicate_models, "duplicate model"),
+        (
+            "route_capability_expansion",
+            capability_expansion,
+            "cannot enable intrinsic capability image_generation",
+        ),
+    ] {
+        let error = parse_and_validate(&raw).expect_err(case);
+        assert!(
+            error.contains(expected_error),
+            "case={case} expected {expected_error:?} in {error:?}"
+        );
+    }
 }
