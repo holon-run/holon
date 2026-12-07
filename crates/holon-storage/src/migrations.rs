@@ -4772,6 +4772,11 @@ CREATE TABLE acp_model_requests (
         name: "canonical_task_ownership",
         sql: CANONICAL_TASK_OWNERSHIP_SCHEMA,
     },
+    Migration {
+        version: 132,
+        name: "repair_input_evidence_ownership",
+        sql: "",
+    },
 ];
 
 const CANONICAL_TASK_OWNERSHIP_SCHEMA: &str = r#"
@@ -5128,6 +5133,7 @@ pub enum RuntimeBackfill {
     CanonicalCurrentReadOwnership,
     CanonicalInputEvidenceOwnership,
     CanonicalTaskOwnership,
+    RepairInputEvidenceOwnership,
     DispatchMemory,
 }
 
@@ -5315,6 +5321,7 @@ fn apply_migration_transaction(
             Some(RuntimeBackfill::CanonicalInputEvidenceOwnership)
         }
         "canonical_task_ownership" => Some(RuntimeBackfill::CanonicalTaskOwnership),
+        "repair_input_evidence_ownership" => Some(RuntimeBackfill::RepairInputEvidenceOwnership),
         "actual_dispatch_memory_responsibility" => Some(RuntimeBackfill::DispatchMemory),
         _ => None,
     };

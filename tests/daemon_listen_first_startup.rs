@@ -229,6 +229,10 @@ impl Fixture {
     /// readiness: the whole point of this suite is to observe the pre-ready
     /// window.
     fn spawn_serve(&mut self) {
+        self.spawn_serve_as(AGENT_ID);
+    }
+
+    fn spawn_serve_as(&mut self, agent_id: &str) {
         let address = free_address();
         self.stdout = self.path("serve.stdout");
         self.stderr = self.path("serve.stderr");
@@ -240,7 +244,7 @@ impl Fixture {
             .env("HOLON_HOME", self.home.path())
             .env("HOLON_WORKSPACE_DIR", self.home.path())
             .env("HOLON_SOCKET_PATH", self.path("run/control.sock"))
-            .env("HOLON_AGENT_ID", AGENT_ID)
+            .env("HOLON_AGENT_ID", agent_id)
             .env("HOLON_DAEMON_START_TIMEOUT_SECS", "60")
             .env("RUST_LOG", "info")
             .envs(self.provider_env.iter().cloned())
@@ -444,6 +448,119 @@ fn wait_readiness(fixture: &mut Fixture, provider: &MockProvider) {
             );
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn legacy_tombstone_allows_daemon_startup_without_rebinding_history() {
+    use rusqlite::{Connection, OpenFlags};
+
+    const LEGACY_AGENT: &str = "golden-agent-v123";
+    const HISTORY_MESSAGE: &str = "golden-history-v123";
+    let _guard = server_lock();
+    let provider = MockProvider::start(Duration::ZERO);
+    for tombstoned in [true, false] {
+        let mut fixture = Fixture::new(&provider);
+        let path = fixture.path("state/runtime.sqlite");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/golden_db/v125_pre_canonical_scheduling.sqlite"
+            ),
+            &path,
+        )
+        .unwrap();
+        let original_body: String = {
+            let db = Connection::open(&path).unwrap();
+            let scalar = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+            assert_eq!(scalar("SELECT MAX(version) FROM schema_migrations"), 125);
+            assert_eq!(
+                scalar("SELECT COUNT(*) FROM queue_entries WHERE message_id='golden-history-v123'"),
+                0
+            );
+            // The completed golden Turn selects this Message via its trigger and
+            // input_message_ids. Keep its physical body in both copies.
+            let mutation = if tombstoned {
+                "UPDATE input_evidence_current SET availability='pruned'"
+            } else {
+                "DELETE FROM input_evidence_current"
+            };
+            assert_eq!(
+                db.execute(
+                    &format!(
+                        "{mutation} WHERE agent_id=?1 AND identity_incarnation=1
+                         AND family='message' AND record_id=?2
+                         AND revision=2 AND availability='present'"
+                    ),
+                    [LEGACY_AGENT, HISTORY_MESSAGE],
+                )
+                .unwrap(),
+                1
+            );
+            db.query_row(
+                "SELECT payload_json FROM messages WHERE agent_id=?1 AND message_id=?2",
+                [LEGACY_AGENT, HISTORY_MESSAGE],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        fixture.spawn_serve_as(LEGACY_AGENT);
+        if tombstoned {
+            wait_readiness(&mut fixture, &provider);
+            let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let retained: (String, Option<i64>, Option<i64>, i64) = db
+                .query_row(
+                    "SELECT m.payload_json,m.identity_incarnation,m.input_evidence_revision,
+                            p.prune_revision
+                     FROM messages m JOIN input_evidence_prune_tombstones p
+                       ON p.agent_id=m.agent_id AND p.record_id=m.message_id
+                     WHERE m.agent_id=?1 AND m.message_id=?2
+                       AND p.identity_incarnation=1 AND p.family='message'",
+                    [LEGACY_AGENT, HISTORY_MESSAGE],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(retained, (original_body, None, None, 2));
+            let repaired: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=132)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(repaired);
+        } else {
+            // A successful start would not demonstrate that the historical
+            // Message was selected by startup evidence preparation.
+            let deadline = Instant::now() + DEADLINE;
+            loop {
+                if let Some(status) = fixture.child.as_mut().unwrap().try_wait().unwrap() {
+                    fixture.child = None;
+                    let diagnostics = fixture.diagnostics();
+                    assert!(
+                        !status.success()
+                            && diagnostics.contains(
+                                "input evidence needs qualified preparation: golden-history-v123"
+                            ),
+                        "expected startup preparation to fail on {HISTORY_MESSAGE}:\n{diagnostics}"
+                    );
+                    break;
+                }
+                assert!(
+                    !matches!(fixture.probe_json("/health", false), Ok((200, body))
+                        if body["startup"]["phase"] == "ready"),
+                    "missing tombstone did not prevent readiness:\n{}",
+                    fixture.diagnostics()
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "no startup preparation failure:\n{}",
+                    fixture.diagnostics()
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 }
 
