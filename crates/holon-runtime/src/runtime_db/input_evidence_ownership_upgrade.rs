@@ -1,4 +1,6 @@
 //! v130-only handoff. No current runtime path should use these proofs.
+use std::time::Instant;
+
 use anyhow::{ensure, Result};
 use holon_storage::episode_continuity::{bytes_digest, UPGRADE_BOUNDARY_KEY};
 use rusqlite::{params, OptionalExtension, Row, Transaction};
@@ -68,7 +70,9 @@ fn historical<T>(value: Result<T>, skipped: &mut usize) -> Result<Option<T>> {
 
 pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
     let mut counts = Counts::default();
-    backfill_tombstones(tx, &mut counts)?;
+    time_phase("tombstone_backfill", || {
+        backfill_tombstones(tx, &mut counts)
+    })?;
     // Keep the allocation floor even if the last allocated record (or all
     // members) was removed. This does not qualify any canonical row.
     tx.execute(
@@ -90,8 +94,10 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
         |r| r.get(0),
     )?;
     if registry {
-        backfill_scopes(tx, &mut counts)?;
-        backfill_recovery_outcomes(tx, &mut counts)?;
+        time_phase("scope_backfill", || backfill_scopes(tx, &mut counts))?;
+        time_phase("recovery_outcome_backfill", || {
+            backfill_recovery_outcomes(tx, &mut counts)
+        })?;
     }
 
     if counts.skipped_records + counts.skipped_captures + counts.skipped_seeds > 0 {
@@ -118,6 +124,26 @@ pub(super) fn backfill_tx(tx: &Transaction<'_>) -> Result<()> {
          ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
         params![AUDIT_KEY, serde_json::to_string(&counts)?, now],
     )?;
+    Ok(())
+}
+
+fn time_phase(phase: &'static str, backfill: impl FnOnce() -> Result<()>) -> Result<()> {
+    let started = Instant::now();
+    tracing::info!(
+        migration_version = 130,
+        phase,
+        elapsed_ms = 0_u64,
+        committed = false,
+        "v130 backfill phase started"
+    );
+    backfill()?;
+    tracing::info!(
+        migration_version = 130,
+        phase,
+        elapsed_ms = started.elapsed().as_millis(),
+        committed = false,
+        "v130 backfill phase finished"
+    );
     Ok(())
 }
 
