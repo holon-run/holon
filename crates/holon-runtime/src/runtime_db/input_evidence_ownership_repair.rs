@@ -362,9 +362,9 @@ fn captured_body_tx(
         };
         let body_matches = if let Some(frozen) = fingerprint["frozen_payload_digest"].as_str() {
             frozen == digest
-        } else if family == Family::Brief {
-            // Brief.content_hash hashes brief text rather than payload_json, so
-            // legacy Brief eligibility records omit frozen_payload_digest.
+        } else if matches!(family, Family::Brief | Family::ToolExecution) {
+            // Brief.content_hash hashes brief text rather than payload_json, and
+            // legacy hashless ToolExecution fingerprints omit both hashes.
             serde_json::from_value::<super::input_evidence_ownership_upgrade::Fingerprint>(
                 fingerprint,
             )
@@ -564,21 +564,33 @@ struct ResealCounts {
     removed_tombstones: usize,
 }
 
+#[derive(Default)]
+struct RepairBudget {
+    total: u64,
+    repaired_turn: bool,
+    repaired_work_execution: bool,
+}
+
 /// v133: recover captures whose `input_evidence_captures.metadata_digest` went
 /// stale because an earlier schema migration (`v123` / `v124`) updated
 /// `input_evidence_eligibility.fingerprint_json` in place without resealing.
 ///
-/// Strictly fail-closed:
-/// 1. Requires a non-zero recorded eligibility repair count in `runtime_metadata`
-///    and bounds mismatched captures by that count.
-/// 2. Requires every structural/boundary invariant, source metadata digest, and
-///    canonical record check (`validate_canonical`) to pass for the capture.
-/// 3. Removes only `v132_unproven_historical_ownership` tombstones for proven
-///    records and restores canonical ownership on `identity_incarnation IS NULL`
-///    rows.
+/// Pragmatic fail-closed recovery:
+/// 1. Requires a non-zero recorded eligibility repair count in `runtime_metadata`,
+///    bounds total mismatched captures by that count, and requires each resealed
+///    capture to contain eligibility rows for a repaired family (`turn` / `work_execution`).
+/// 2. Restricts continuity bindings to the validated current incarnation, verifies
+///    boundary/policy/phase invariants, verifies the exact source observations hashed
+///    by the replacement seal (including reused `first_import` observations), and
+///    validates phase-local `legacy_prepared` current rows via `validate_canonical`.
+/// 3. Recovers `legacy_prepared` current and seed-membership records across all proven
+///    phases and `input_evidence_seed_recovery_current`, only deleting a
+///    `v132_unproven_historical_ownership` tombstone when the canonical row is unowned
+///    (`identity_incarnation IS NULL`).
 pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
     use super::input_evidence_ownership_upgrade::{
-        is_digest, table as family_table, validate_canonical, validate_capture_digest, Fingerprint,
+        has_fixed_member, is_digest, table as family_table, validate_canonical,
+        validate_capture_digest, validate_recovery_origin, CapturePhases, Fingerprint, Seed,
     };
     use holon_storage::episode_continuity::UPGRADE_BOUNDARY_KEY;
 
@@ -604,7 +616,7 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
     }
 
     let budget = attributable_eligibility_repair_budget_tx(tx)?;
-    if budget == 0 {
+    if budget.total == 0 {
         return Ok(());
     }
 
@@ -619,26 +631,37 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
         return Ok(());
     };
 
+    let has_recovery_current: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_evidence_seed_recovery_current')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_seed_membership: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='input_evidence_seed_membership')",
+        [],
+        |row| row.get(0),
+    )?;
+
     let now = Utc::now();
     let mut counts = ResealCounts {
-        budget,
+        budget: budget.total,
         ..Default::default()
     };
 
-    struct CandidateCapture {
+    struct SeedGroup {
         agent: String,
         incarnation: i64,
         seed_id: String,
-        phase: String,
-        includes_tails: bool,
-        import_required: bool,
+        source_kind: String,
+        boundary_id: String,
         imported: bool,
-        stored_digest: String,
+        valid_phases: CapturePhases,
+        mismatched_phases: Vec<String>,
     }
 
     let mut stmt = tx.prepare(
         "SELECT i.agent_id, i.status, i.payload_json,
-                e.mode, e.seed_id,
+                e.identity_incarnation, e.mode, e.seed_id,
                 s.boundary_id, s.policy_version, s.source_kind, s.identity_incarnation,
                 s.import_required,
                 imp.seed_id IS NOT NULL AS imported,
@@ -658,7 +681,9 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
            AND e.seed_id IS NOT NULL",
     )?;
     let mut rows = stmt.query([])?;
-    let mut mismatched = Vec::new();
+    let mut groups: std::collections::BTreeMap<(String, i64, String), SeedGroup> =
+        std::collections::BTreeMap::new();
+    let mut mismatched_total = 0_usize;
     while let Some(row) = rows.next()? {
         let agent: String = row.get(0)?;
         let status: String = row.get(1)?;
@@ -678,18 +703,22 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
             continue;
         }
         let incarnation = i64::try_from(identity.incarnation)?;
-        let seed_id: String = row.get(4)?;
-        let seed_boundary: String = row.get(5)?;
-        let seed_policy: i64 = row.get(6)?;
-        let source_kind: String = row.get(7)?;
-        let seed_incarnation: Option<i64> = row.get(8)?;
-        let import_required: bool = row.get(9)?;
-        let imported: bool = row.get(10)?;
-        let checkpoint_digest: Option<String> = row.get(11)?;
-        let phase: String = row.get(12)?;
-        let capture_policy: i64 = row.get(13)?;
-        let includes_tails: bool = row.get(14)?;
-        let stored_digest: String = row.get(15)?;
+        let binding_incarnation: i64 = row.get(3)?;
+        if binding_incarnation != incarnation {
+            continue;
+        }
+        let seed_id: String = row.get(5)?;
+        let seed_boundary: String = row.get(6)?;
+        let seed_policy: i64 = row.get(7)?;
+        let source_kind: String = row.get(8)?;
+        let seed_incarnation: Option<i64> = row.get(9)?;
+        let import_required: bool = row.get(10)?;
+        let imported: bool = row.get(11)?;
+        let checkpoint_digest: Option<String> = row.get(12)?;
+        let phase: String = row.get(13)?;
+        let capture_policy: i64 = row.get(14)?;
+        let includes_tails: bool = row.get(15)?;
+        let stored_digest: String = row.get(16)?;
 
         let owner_ok = match source_kind.as_str() {
             "upgrade_identity" | "legacy_identity_import" => seed_incarnation == Some(incarnation),
@@ -714,58 +743,177 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
         {
             continue;
         }
+        let group = groups
+            .entry((agent.clone(), incarnation, seed_id.clone()))
+            .or_insert_with(|| SeedGroup {
+                agent,
+                incarnation,
+                seed_id: seed_id.clone(),
+                source_kind,
+                boundary_id: seed_boundary,
+                imported,
+                valid_phases: CapturePhases::new(),
+                mismatched_phases: Vec::new(),
+            });
         if validate_capture_digest(tx, &seed_id, &phase, &stored_digest).is_ok() {
-            continue;
+            group.valid_phases.insert(phase);
+        } else {
+            group.mismatched_phases.push(phase);
+            mismatched_total += 1;
         }
-        mismatched.push(CandidateCapture {
-            agent,
-            incarnation,
-            seed_id,
-            phase,
-            includes_tails,
-            import_required,
-            imported,
-            stored_digest,
-        });
     }
     drop(rows);
     drop(stmt);
 
-    counts.mismatched_captures = mismatched.len();
-    if mismatched.is_empty() {
+    counts.mismatched_captures = mismatched_total;
+    if mismatched_total == 0 {
         write_reseal_metadata_tx(tx, &counts, now)?;
         return Ok(());
     }
-    if (mismatched.len() as u64) > budget {
-        counts.skipped_captures = mismatched.len();
+    if (mismatched_total as u64) > budget.total {
+        counts.skipped_captures = mismatched_total;
         tracing::warn!(
             schema_version = 133,
-            mismatched_captures = mismatched.len(),
-            budget,
+            mismatched_captures = mismatched_total,
+            budget = budget.total,
             "mismatched input_evidence_captures exceed recorded eligibility repair count; leaving captures unchanged"
         );
         write_reseal_metadata_tx(tx, &counts, now)?;
         return Ok(());
     }
 
-    for candidate in mismatched {
-        let _ = (
-            candidate.includes_tails,
-            candidate.import_required,
-            candidate.imported,
-            &candidate.stored_digest,
-        );
-        if !verify_capture_sources_intact_tx(tx, &candidate.seed_id, &candidate.phase)? {
-            counts.skipped_captures += 1;
+    for group in groups.into_values() {
+        if group.mismatched_phases.is_empty() {
+            continue;
+        }
+        let mut proven_phases = group.valid_phases;
+        let mut resealed_any = false;
+
+        for phase in group.mismatched_phases {
+            if !capture_has_repaired_family_tx(tx, &group.seed_id, &phase, &budget)? {
+                counts.skipped_captures += 1;
+                continue;
+            }
+            let Some(verified_sources) =
+                load_verified_capture_sources_tx(tx, &group.seed_id, &phase)?
+            else {
+                counts.skipped_captures += 1;
+                continue;
+            };
+
+            // Verify every non-tombstoned legacy_prepared current record that
+            // belongs to THIS capture phase matches both eligibility and its
+            // canonical table row byte-for-byte. Records belonging only to
+            // another phase or to input_evidence_seed_recovery_current are
+            // validated below at the seed level.
+            let mut phase_current_stmt = tx.prepare_cached(
+                "SELECT c.family, c.record_id, c.content_digest,
+                        e.fingerprint_json,
+                        EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
+                               WHERE p.agent_id = c.agent_id
+                                 AND p.identity_incarnation = c.identity_incarnation
+                                 AND p.family = c.family AND p.record_id = c.record_id) AS has_tombstone,
+                        EXISTS(SELECT 1 FROM input_evidence_ownership_audit a
+                               WHERE a.agent_id = c.agent_id
+                                 AND a.identity_incarnation = c.identity_incarnation
+                                 AND a.family = c.family AND a.record_id = c.record_id
+                                 AND a.disposition = 'degraded'
+                                 AND a.reason = 'v132_unproven_historical_ownership') AS v132_degraded
+                 FROM input_evidence_current c
+                 JOIN input_evidence_eligibility e
+                   ON e.seed_id = ?3 AND e.capture_phase = ?4
+                  AND e.family = c.family AND e.record_id = c.record_id
+                 WHERE c.agent_id = ?1 AND c.identity_incarnation = ?2
+                   AND c.availability = 'present'
+                   AND c.qualification = 'legacy_prepared'
+                   AND c.seed_id = ?3
+                   AND typeof(c.revision) = 'integer' AND c.revision > 0
+                   AND c.record_id <> ''",
+            )?;
+            let phase_rows = phase_current_stmt
+                .query_map(
+                    params![group.agent, group.incarnation, group.seed_id, phase],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, bool>(4)?,
+                            row.get::<_, bool>(5)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut phase_valid = true;
+            for (fam_str, record_id, current_digest, elig_fp, has_tombstone, v132_degraded) in
+                phase_rows
+            {
+                if has_tombstone && !v132_degraded {
+                    continue;
+                }
+                let Ok(family) = Family::from_str(&fam_str) else {
+                    phase_valid = false;
+                    break;
+                };
+                let Some(current_digest) = current_digest else {
+                    phase_valid = false;
+                    break;
+                };
+                let Ok(parsed_fp) = serde_json::from_str::<Fingerprint>(&elig_fp) else {
+                    phase_valid = false;
+                    break;
+                };
+                if validate_canonical(
+                    tx,
+                    &group.agent,
+                    family,
+                    &record_id,
+                    &parsed_fp,
+                    Some(&current_digest),
+                )
+                .is_err()
+                {
+                    phase_valid = false;
+                    break;
+                }
+            }
+
+            if !phase_valid {
+                counts.skipped_captures += 1;
+                continue;
+            }
+
+            let new_digest =
+                compute_canonical_capture_digest_tx(tx, &group.seed_id, &phase, &verified_sources)?;
+            tx.execute(
+                "UPDATE input_evidence_captures
+                 SET metadata_digest = ?3
+                 WHERE seed_id = ?1 AND capture_phase = ?2",
+                params![group.seed_id, phase, new_digest],
+            )?;
+            validate_capture_digest(tx, &group.seed_id, &phase, &new_digest)?;
+            counts.resealed_captures += 1;
+            proven_phases.insert(phase);
+            resealed_any = true;
+        }
+
+        if !resealed_any {
             continue;
         }
 
-        // Verify EVERY legacy_prepared current record bound to this seed either
-        // already has a non-v132 tombstone or matches both eligibility and its
-        // canonical table row byte-for-byte.
+        let upgrade_seed = Seed {
+            id: &group.seed_id,
+            source: &group.source_kind,
+            boundary: &group.boundary_id,
+            imported: group.imported,
+        };
+
+        // Recover legacy_prepared current records for this seed across all
+        // proven phases and input_evidence_seed_recovery_current (mirroring v130).
         let mut current_stmt = tx.prepare_cached(
-            "SELECT c.family, c.record_id, c.revision, c.content_digest,
-                    e.fingerprint_json,
+            "SELECT c.family, c.record_id, c.revision, c.content_digest, c.fingerprint_json,
                     EXISTS(SELECT 1 FROM input_evidence_prune_tombstones p
                            WHERE p.agent_id = c.agent_id
                              AND p.identity_incarnation = c.identity_incarnation
@@ -777,9 +925,6 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
                              AND a.disposition = 'degraded'
                              AND a.reason = 'v132_unproven_historical_ownership') AS v132_degraded
              FROM input_evidence_current c
-             LEFT JOIN input_evidence_eligibility e
-               ON e.seed_id = ?3 AND e.capture_phase = ?4
-              AND e.family = c.family AND e.record_id = c.record_id
              WHERE c.agent_id = ?1 AND c.identity_incarnation = ?2
                AND c.availability = 'present'
                AND c.qualification = 'legacy_prepared'
@@ -789,19 +934,14 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
         )?;
         let current_rows = current_stmt
             .query_map(
-                params![
-                    candidate.agent,
-                    candidate.incarnation,
-                    candidate.seed_id,
-                    candidate.phase
-                ],
+                params![group.agent, group.incarnation, group.seed_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(4)?,
                         row.get::<_, bool>(5)?,
                         row.get::<_, bool>(6)?,
                     ))
@@ -809,60 +949,78 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let mut all_valid = true;
-        let mut recoverable_current: Vec<(Family, String, i64, bool)> = Vec::new();
-        for (fam_str, record_id, revision, current_digest, elig_fp, has_tombstone, v132_degraded) in
-            current_rows
+        for (
+            fam_str,
+            record_id,
+            revision,
+            current_digest,
+            current_fp_json,
+            has_tombstone,
+            v132_degraded,
+        ) in current_rows
         {
             if has_tombstone && !v132_degraded {
                 // Respect pre-existing non-v132 prune tombstones.
                 continue;
             }
             let Ok(family) = Family::from_str(&fam_str) else {
-                all_valid = false;
-                break;
+                continue;
             };
-            let (Some(current_digest), Some(elig_fp)) = (current_digest, elig_fp) else {
-                all_valid = false;
-                break;
+            let Some(current_digest) = current_digest else {
+                continue;
             };
-            let Ok(parsed_fp) = serde_json::from_str::<Fingerprint>(&elig_fp) else {
-                all_valid = false;
-                break;
+            let Ok(current_fp) = serde_json::from_str::<Fingerprint>(&current_fp_json) else {
+                continue;
             };
+            let in_recovery_current = has_recovery_current
+                && tx
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM input_evidence_seed_recovery_current
+                                       WHERE seed_id = ?1 AND family = ?2 AND record_id = ?3)",
+                    )?
+                    .query_row(params![group.seed_id, family.as_str(), record_id], |row| {
+                        row.get::<_, bool>(0)
+                    })?;
+            let proven_member = if in_recovery_current {
+                validate_recovery_origin(
+                    tx,
+                    &group.agent,
+                    &upgrade_seed,
+                    &proven_phases,
+                    family,
+                    &record_id,
+                )
+                .is_ok()
+            } else {
+                has_fixed_member(tx, &group.seed_id, family, &record_id, &proven_phases)?
+            };
+            if !proven_member {
+                continue;
+            }
             if validate_canonical(
                 tx,
-                &candidate.agent,
+                &group.agent,
                 family,
                 &record_id,
-                &parsed_fp,
+                &current_fp,
                 Some(&current_digest),
             )
             .is_err()
             {
-                all_valid = false;
-                break;
+                continue;
             }
-            recoverable_current.push((family, record_id, revision, v132_degraded));
-        }
-
-        if !all_valid {
-            counts.skipped_captures += 1;
-            continue;
-        }
-
-        let new_digest =
-            compute_canonical_capture_digest_tx(tx, &candidate.seed_id, &candidate.phase)?;
-        tx.execute(
-            "UPDATE input_evidence_captures
-             SET metadata_digest = ?3
-             WHERE seed_id = ?1 AND capture_phase = ?2",
-            params![candidate.seed_id, candidate.phase, new_digest],
-        )?;
-        validate_capture_digest(tx, &candidate.seed_id, &candidate.phase, &new_digest)?;
-        counts.resealed_captures += 1;
-
-        for (family, record_id, revision, v132_degraded) in recoverable_current {
+            let (table, key) = family_table(family);
+            // Only remove a v132 tombstone if the canonical row is still unowned;
+            // if another incarnation owns it, preserve the tombstone.
+            let is_unowned: bool = tx
+                .prepare_cached(&format!(
+                    "SELECT EXISTS(SELECT 1 FROM {table}
+                       WHERE agent_id = ?1 AND {key} = ?2 AND identity_incarnation IS NULL)"
+                ))?
+                .query_row(params![group.agent, record_id], |row| row.get(0))?;
+            if !is_unowned {
+                continue;
+            }
             if v132_degraded {
                 let removed = tx
                     .prepare_cached(
@@ -871,14 +1029,13 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
                            AND family = ?3 AND record_id = ?4",
                     )?
                     .execute(params![
-                        candidate.agent,
-                        candidate.incarnation,
+                        group.agent,
+                        group.incarnation,
                         family.as_str(),
                         record_id
                     ])?;
                 counts.removed_tombstones += removed;
             }
-            let (table, key) = family_table(family);
             let changed = tx
                 .prepare_cached(&format!(
                     "UPDATE {table}
@@ -898,8 +1055,8 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
                              AND p.family = ?5 AND p.record_id = ?3)"
                 ))?
                 .execute(params![
-                    candidate.agent,
-                    candidate.incarnation,
+                    group.agent,
+                    group.incarnation,
                     record_id,
                     revision,
                     family.as_str()
@@ -908,8 +1065,8 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
                 counts.recovered_current += 1;
                 record_audit_tx(
                     tx,
-                    &candidate.agent,
-                    candidate.incarnation,
+                    &group.agent,
+                    group.incarnation,
                     family.as_str(),
                     &record_id,
                     revision,
@@ -920,66 +1077,139 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
             }
         }
 
-        // Also backfill non-current fixed historical records from eligibility
-        // that v130 skipped because of the stale capture seal.
-        let mut elig_stmt = tx.prepare_cached(
-            "SELECT family, record_id, fingerprint_json
-             FROM input_evidence_eligibility
-             WHERE seed_id = ?1 AND capture_phase = ?2",
-        )?;
-        let elig_rows = elig_stmt
-            .query_map(params![candidate.seed_id, candidate.phase], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (fam_str, record_id, fp_json) in elig_rows {
+        // Also backfill non-current historical records from seed membership
+        // (fixed phases + startup_recovery) that v130 skipped due to the stale seal.
+        let membership_rows: Vec<(String, String, String, String, i64)> = if has_seed_membership
+            && has_recovery_current
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT m.family, m.record_id, m.fingerprint_json, m.capture_phase, COALESCE(r.revision, 1)
+                 FROM input_evidence_seed_membership m
+                 LEFT JOIN input_evidence_seed_recovery_current r
+                   ON r.seed_id = m.seed_id AND r.family = m.family AND r.record_id = m.record_id
+                 WHERE m.seed_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM input_evidence_current c
+                       WHERE c.agent_id = ?2 AND c.family = m.family AND c.record_id = m.record_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM input_query_birth_members b
+                       WHERE b.agent_id = ?2 AND b.identity_incarnation <> ?3
+                         AND b.family = m.family AND b.record_id = m.record_id
+                   )
+                 ORDER BY m.family, m.record_id, m.capture_phase",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![group.seed_id, group.agent, group.incarnation],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        } else {
+            let mut stmt = tx.prepare_cached(
+                "SELECT e.family, e.record_id, e.fingerprint_json, e.capture_phase, 1
+                 FROM input_evidence_eligibility e
+                 WHERE e.seed_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM input_evidence_current c
+                       WHERE c.agent_id = ?2 AND c.family = e.family AND c.record_id = e.record_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM input_query_birth_members b
+                       WHERE b.agent_id = ?2 AND b.identity_incarnation <> ?3
+                         AND b.family = e.family AND b.record_id = e.record_id
+                   )
+                 ORDER BY e.family, e.record_id, e.capture_phase",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![group.seed_id, group.agent, group.incarnation],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        for (fam_str, record_id, fp_json, phase, revision) in membership_rows {
             let Ok(family) = Family::from_str(&fam_str) else {
                 continue;
             };
+            if revision <= 0 || record_id.is_empty() {
+                continue;
+            }
+            if phase == "startup_recovery" {
+                if !has_recovery_current
+                    || validate_recovery_origin(
+                        tx,
+                        &group.agent,
+                        &upgrade_seed,
+                        &proven_phases,
+                        family,
+                        &record_id,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+            } else if !proven_phases.contains(phase.as_str()) {
+                continue;
+            }
             let (table, key) = family_table(family);
             let is_unbound: bool = tx
                 .prepare_cached(&format!(
                     "SELECT EXISTS(SELECT 1 FROM {table}
                        WHERE agent_id = ?1 AND {key} = ?2 AND identity_incarnation IS NULL)"
                 ))?
-                .query_row(params![candidate.agent, record_id], |row| row.get(0))?;
+                .query_row(params![group.agent, record_id], |row| row.get(0))?;
             if !is_unbound {
                 continue;
             }
             let Ok(parsed_fp) = serde_json::from_str::<Fingerprint>(&fp_json) else {
                 continue;
             };
-            if validate_canonical(tx, &candidate.agent, family, &record_id, &parsed_fp, None)
-                .is_err()
-            {
+            if validate_canonical(tx, &group.agent, family, &record_id, &parsed_fp, None).is_err() {
                 continue;
             }
             let changed = tx
                 .prepare_cached(&format!(
                     "UPDATE {table}
                      SET identity_incarnation = ?2,
-                         input_evidence_revision = 1,
+                         input_evidence_revision = ?4,
                          input_evidence_birth_seq = (
                              SELECT b.birth_seq
                              FROM input_query_birth_members b
                              JOIN input_query_birth_cursors c USING(agent_id, identity_incarnation)
                              WHERE b.agent_id = ?1 AND b.identity_incarnation = ?2
-                               AND b.family = ?4 AND b.record_id = ?3
+                               AND b.family = ?5 AND b.record_id = ?3
                                AND b.birth_seq > 0 AND b.birth_seq <= c.high_water)
                      WHERE agent_id = ?1 AND {key} = ?3 AND identity_incarnation IS NULL
                        AND NOT EXISTS (
                            SELECT 1 FROM input_evidence_prune_tombstones p
                            WHERE p.agent_id = ?1 AND p.identity_incarnation = ?2
-                             AND p.family = ?4 AND p.record_id = ?3)"
+                             AND p.family = ?5 AND p.record_id = ?3)"
                 ))?
                 .execute(params![
-                    candidate.agent,
-                    candidate.incarnation,
+                    group.agent,
+                    group.incarnation,
                     record_id,
+                    revision,
                     family.as_str()
                 ])?;
             counts.recovered_fixed += changed;
@@ -1001,8 +1231,8 @@ pub(super) fn reseal_repaired_captures_tx(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn attributable_eligibility_repair_budget_tx(tx: &Transaction<'_>) -> Result<u64> {
-    let mut budget = 0_u64;
+fn attributable_eligibility_repair_budget_tx(tx: &Transaction<'_>) -> Result<RepairBudget> {
+    let mut budget = RepairBudget::default();
     if let Some(raw) = tx
         .query_row(
             "SELECT value FROM runtime_metadata
@@ -1013,11 +1243,13 @@ fn attributable_eligibility_repair_budget_tx(tx: &Transaction<'_>) -> Result<u64
         .optional()?
     {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
-            budget = budget.saturating_add(
-                parsed["repaired"]["input_evidence_eligibility"]
-                    .as_u64()
-                    .unwrap_or(0),
-            );
+            let v123_turns = parsed["repaired"]["input_evidence_eligibility"]
+                .as_u64()
+                .unwrap_or(0);
+            if v123_turns > 0 {
+                budget.repaired_turn = true;
+                budget.total = budget.total.saturating_add(v123_turns);
+            }
         }
     }
     if let Some(raw) = tx
@@ -1030,46 +1262,102 @@ fn attributable_eligibility_repair_budget_tx(tx: &Transaction<'_>) -> Result<u64
         .optional()?
     {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
-            budget = budget.saturating_add(
-                parsed["repaired_terminal_turn"]["input_evidence_eligibility"]
-                    .as_u64()
-                    .unwrap_or(0),
-            );
-            budget = budget.saturating_add(
-                parsed["repaired_repair_tool_work_execution"]["input_evidence_eligibility"]
-                    .as_u64()
-                    .unwrap_or(0),
-            );
+            let v124_turns = parsed["repaired_terminal_turn"]["input_evidence_eligibility"]
+                .as_u64()
+                .unwrap_or(0);
+            if v124_turns > 0 {
+                budget.repaired_turn = true;
+                budget.total = budget.total.saturating_add(v124_turns);
+            }
+            let v124_work = parsed["repaired_repair_tool_work_execution"]
+                ["input_evidence_eligibility"]
+                .as_u64()
+                .unwrap_or(0);
+            if v124_work > 0 {
+                budget.repaired_work_execution = true;
+                budget.total = budget.total.saturating_add(v124_work);
+            }
         }
     }
     Ok(budget)
 }
 
-fn verify_capture_sources_intact_tx(
+fn capture_has_repaired_family_tx(
     tx: &Transaction<'_>,
     seed_id: &str,
     capture_phase: &str,
+    budget: &RepairBudget,
 ) -> Result<bool> {
     let mut stmt = tx.prepare_cached(
-        "SELECT metadata_json, content_digest
-         FROM input_evidence_execution_seed_sources
-         WHERE seed_id = ?1 AND capture_phase = ?2",
+        "SELECT EXISTS(
+             SELECT 1 FROM input_evidence_eligibility
+             WHERE seed_id = ?1 AND capture_phase = ?2
+               AND ((?3 = 1 AND family = 'turn')
+                 OR (?4 = 1 AND family = 'work_execution'))
+         )",
     )?;
+    Ok(stmt.query_row(
+        params![
+            seed_id,
+            capture_phase,
+            i64::from(budget.repaired_turn),
+            i64::from(budget.repaired_work_execution),
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+/// Loads and verifies the exact source observations that belong to a capture's
+/// seal. For `first_import`, this spans all stored phases of `seed_id` because
+/// `first_import` reuses earlier `upgrade`/`legacy_import` source observations.
+fn load_verified_capture_sources_tx(
+    tx: &Transaction<'_>,
+    seed_id: &str,
+    capture_phase: &str,
+) -> Result<Option<Vec<(String, String)>>> {
+    let sql = if capture_phase == "first_import" {
+        "WITH selected AS (
+           SELECT e.record_id AS id
+           FROM input_evidence_eligibility e
+           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='message'
+           UNION
+           SELECT json_extract(CASE WHEN json_valid(a.payload_json) THEN a.payload_json END,'$.source_message_id')
+           FROM input_evidence_eligibility e
+           JOIN episode_continuity_seeds s ON s.seed_id=e.seed_id
+           JOIN execution_protocol_attempts a ON a.agent_id=s.agent_id AND a.attempt_id=e.record_id
+           WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='attempt'
+         )
+         SELECT o.source_message_id, o.metadata_json, o.content_digest
+         FROM input_evidence_execution_seed_sources o
+         JOIN selected ON selected.id = o.source_message_id
+         WHERE o.seed_id = ?1
+         ORDER BY o.source_message_id"
+    } else {
+        "SELECT source_message_id, metadata_json, content_digest
+         FROM input_evidence_execution_seed_sources
+         WHERE seed_id = ?1 AND capture_phase = ?2
+         ORDER BY source_message_id"
+    };
+    let mut stmt = tx.prepare_cached(sql)?;
     let mut rows = stmt.query(params![seed_id, capture_phase])?;
+    let mut verified = Vec::new();
     while let Some(row) = rows.next()? {
-        let metadata_json = row.get_ref(0)?.as_str()?;
-        let content_digest = row.get_ref(1)?.as_str()?;
+        let source_message_id: String = row.get(0)?;
+        let metadata_json = row.get_ref(1)?.as_str()?;
+        let content_digest: String = row.get(2)?;
         if bytes_digest(metadata_json.as_bytes()) != content_digest {
-            return Ok(false);
+            return Ok(None);
         }
+        verified.push((source_message_id, content_digest));
     }
-    Ok(true)
+    Ok(Some(verified))
 }
 
 fn compute_canonical_capture_digest_tx(
     tx: &Transaction<'_>,
     seed_id: &str,
     capture_phase: &str,
+    verified_sources: &[(String, String)],
 ) -> Result<String> {
     let mut stmt = tx.prepare_cached(
         "SELECT e.family, e.record_id, e.fingerprint_json, a.proof_json
@@ -1101,24 +1389,8 @@ fn compute_canonical_capture_digest_tx(
             })?
             .collect::<rusqlite::Result<_>>()?)
     };
-    let (sources, work) = if capture_phase == "first_import" {
-        let sources = pairs(
-            "WITH selected AS (
-               SELECT e.record_id AS id
-               FROM input_evidence_eligibility e
-               WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='message'
-               UNION
-               SELECT json_extract(CASE WHEN json_valid(a.payload_json) THEN a.payload_json END,'$.source_message_id')
-               FROM input_evidence_eligibility e
-               JOIN episode_continuity_seeds s ON s.seed_id=e.seed_id
-               JOIN execution_protocol_attempts a ON a.agent_id=s.agent_id AND a.attempt_id=e.record_id
-               WHERE e.seed_id=?1 AND e.capture_phase=?2 AND e.mandatory=1 AND e.family='attempt'
-             )
-             SELECT o.source_message_id,o.content_digest
-             FROM input_evidence_execution_seed_sources o JOIN selected ON selected.id=o.source_message_id
-             WHERE o.seed_id=?1 ORDER BY o.source_message_id",
-        )?;
-        let work = pairs(
+    let work = if capture_phase == "first_import" {
+        pairs(
             "WITH selected AS (
                SELECT j.value AS id
                FROM episode_continuity_imports i JOIN json_each(
@@ -1138,20 +1410,14 @@ fn compute_canonical_capture_digest_tx(
              SELECT o.work_item_id,o.presence
              FROM input_evidence_execution_seed_work o JOIN selected ON selected.id=o.work_item_id
              WHERE o.seed_id=?1 ORDER BY o.work_item_id",
-        )?;
-        (sources, work)
+        )?
     } else {
-        let sources = pairs(
-            "SELECT source_message_id,content_digest FROM input_evidence_execution_seed_sources
-             WHERE seed_id=?1 AND capture_phase=?2 ORDER BY source_message_id",
-        )?;
-        let work = pairs(
+        pairs(
             "SELECT work_item_id,presence FROM input_evidence_execution_seed_work
              WHERE seed_id=?1 AND capture_phase=?2 ORDER BY work_item_id",
-        )?;
-        (sources, work)
+        )?
     };
-    let sources_digest = bytes_digest(&serde_json::to_vec(&sources)?);
+    let sources_digest = bytes_digest(&serde_json::to_vec(verified_sources)?);
     let work_digest = bytes_digest(&serde_json::to_vec(&work)?);
     Ok(bytes_digest(&serde_json::to_vec(&(
         &members,
@@ -2167,7 +2433,7 @@ mod tests {
         let seal = if with_stale_seal {
             bytes_digest(b"stale-pre-v123-capture-seal")
         } else {
-            compute_canonical_capture_digest_tx(tx, seed_id, "upgrade")?
+            compute_canonical_capture_digest_tx(tx, seed_id, "upgrade", &[])?
         };
         tx.execute(
             "INSERT INTO input_evidence_captures (seed_id,capture_phase,policy_version,includes_tails,metadata_digest)
@@ -2417,6 +2683,549 @@ mod tests {
             )?;
             assert_eq!(tombstones, 3, "tamper_body={tamper_body}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v133_ignores_retained_binding_from_older_incarnation() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        start_v129_fixture(&mut db)?;
+        let tx = db.transaction()?;
+        // Current identity is incarnation 2, while an older incarnation 1 retains a
+        // legacy_adopted binding to an unbound seed with a stale capture seal.
+        let mut identity = AgentIdentityRecord::new(
+            "v133-recreated-agent",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        identity.incarnation = 2;
+        upsert_agent_identity_tx(&tx, &identity)?;
+        let (_, fixed_msg_id, _, _) = insert_sealed_upgrade_fixture(
+            &tx,
+            &identity.agent_id,
+            1,
+            "seed-old-unbound",
+            false,
+            true,
+        )?;
+        // Switch seed to upgrade_unbound (identity_incarnation IS NULL) and give
+        // incarnation 2 a fresh_empty binding while leaving incarnation 1's binding.
+        tx.execute(
+            "UPDATE episode_continuity_seeds
+             SET source_kind='upgrade_unbound', identity_incarnation=NULL
+             WHERE seed_id='seed-old-unbound'",
+            [],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO agent_episode_continuity
+               (agent_id,identity_incarnation,policy_version,mode,seed_id,bound_at)
+             VALUES (?1,2,1,'fresh_empty',NULL,'2026-11-29T00:00:00Z')",
+            [&identity.agent_id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO runtime_metadata (key,value,created_at,updated_at)
+             VALUES ('repair_retired_destructive_operation_turn_fingerprints',
+                     '{\"repaired\":{\"input_evidence_current\":0,\"input_evidence_eligibility\":1,\"input_evidence_seed_recovery_current\":0}}',
+                     '2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+            [],
+        )?;
+        tx.commit()?;
+
+        migrate_through(&mut db, 133)?;
+        let owner: Option<u64> = db.query_row(
+            "SELECT identity_incarnation FROM messages WHERE evidence_id=?1",
+            [&fixed_msg_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            owner, None,
+            "fresh incarnation must not acquire history from a retained older incarnation binding"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v133_preserves_tombstone_when_canonical_row_belongs_to_conflicting_incarnation() -> Result<()>
+    {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        start_v129_fixture(&mut db)?;
+        let tx = db.transaction()?;
+        let identity = AgentIdentityRecord::new(
+            "v133-conflict-agent",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        upsert_agent_identity_tx(&tx, &identity)?;
+        let (msg_id, _, turn_id, _) = insert_sealed_upgrade_fixture(
+            &tx,
+            &identity.agent_id,
+            identity.incarnation,
+            "seed-conflict",
+            false,
+            true,
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO runtime_metadata (key,value,created_at,updated_at)
+             VALUES ('repair_retired_destructive_operation_turn_fingerprints',
+                     '{\"repaired\":{\"input_evidence_current\":1,\"input_evidence_eligibility\":1,\"input_evidence_seed_recovery_current\":0}}',
+                     '2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+            [],
+        )?;
+        tx.commit()?;
+
+        // Run v130, then mark msg_id as owned by a conflicting incarnation before v132.
+        migrate_through(&mut db, 130)?;
+        db.execute(
+            "UPDATE messages SET identity_incarnation=99, input_evidence_revision=1 WHERE evidence_id=?1",
+            [&msg_id],
+        )?;
+        migrate_through(&mut db, 132)?;
+
+        // v133 reseals the capture and recovers turn_id, but must keep msg_id's tombstone intact.
+        migrate_through(&mut db, 133)?;
+        let msg_owner: Option<u64> = db.query_row(
+            "SELECT identity_incarnation FROM messages WHERE evidence_id=?1",
+            [&msg_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(msg_owner, Some(99));
+        let msg_tombstone: i64 = db.query_row(
+            "SELECT COUNT(*) FROM input_evidence_prune_tombstones
+             WHERE agent_id=?1 AND identity_incarnation=?2 AND family='message' AND record_id=?3",
+            params![identity.agent_id, identity.incarnation, msg_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            msg_tombstone, 1,
+            "tombstone for canonical row owned by another incarnation must be preserved"
+        );
+        let turn_owner: Option<u64> = db.query_row(
+            "SELECT identity_incarnation FROM turn_records WHERE turn_id=?1",
+            [&turn_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(turn_owner, Some(identity.incarnation));
+        Ok(())
+    }
+
+    #[test]
+    fn v133_rejects_first_import_capture_with_corrupted_reused_source_observation() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        start_v129_fixture(&mut db)?;
+        let tx = db.transaction()?;
+        let identity = AgentIdentityRecord::new(
+            "v133-first-import-source-agent",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        upsert_agent_identity_tx(&tx, &identity)?;
+        let (msg_id, _, turn_id, _) = insert_sealed_upgrade_fixture(
+            &tx,
+            &identity.agent_id,
+            identity.incarnation,
+            "seed-first-import",
+            false,
+            false,
+        )?;
+        let checkpoint = bytes_digest(b"import-checkpoint");
+        tx.execute(
+            "INSERT INTO episode_continuity_imports (seed_id,roots_json,checkpoint_digest,captured_at)
+             VALUES ('seed-first-import','{\"work_item_ids\":[]}',''||?1,'2026-11-28T00:00:00Z')",
+            [&checkpoint],
+        )?;
+        // Store source observation under 'upgrade' phase with corrupted metadata_json.
+        tx.execute(
+            "INSERT INTO input_evidence_execution_seed_sources
+               (seed_id,capture_phase,source_message_id,metadata_json,content_digest)
+             VALUES ('seed-first-import','upgrade',?1,'{\"corrupted\":true}',?2)",
+            params![msg_id, bytes_digest(b"{\"original\":true}")],
+        )?;
+        // Add a stale 'first_import' capture reusing the 'upgrade' source observation.
+        tx.execute(
+            "INSERT INTO input_evidence_eligibility
+               (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
+             SELECT seed_id,'first_import',family,record_id,fingerprint_json,mandatory
+             FROM input_evidence_eligibility
+             WHERE seed_id='seed-first-import' AND capture_phase='upgrade' AND record_id IN (?1,?2)",
+            params![msg_id, turn_id],
+        )?;
+        let stale_first_import = bytes_digest(b"stale-first-import-seal");
+        tx.execute(
+            "INSERT INTO input_evidence_captures
+               (seed_id,capture_phase,policy_version,includes_tails,metadata_digest)
+             VALUES ('seed-first-import','first_import',1,0,?1)",
+            [&stale_first_import],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO runtime_metadata (key,value,created_at,updated_at)
+             VALUES ('repair_retired_destructive_operation_turn_fingerprints',
+                     '{\"repaired\":{\"input_evidence_current\":0,\"input_evidence_eligibility\":1,\"input_evidence_seed_recovery_current\":0}}',
+                     '2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+            [],
+        )?;
+        tx.commit()?;
+
+        migrate_through(&mut db, 133)?;
+        let seal_after: String = db.query_row(
+            "SELECT metadata_digest FROM input_evidence_captures
+             WHERE seed_id='seed-first-import' AND capture_phase='first_import'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            seal_after, stale_first_import,
+            "first_import capture with corrupted reused upgrade-phase source must not be resealed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v132_recovers_hashless_legacy_tool_execution_without_false_tombstone() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        start_v129_fixture(&mut db)?;
+        let tx = db.transaction()?;
+        let identity = AgentIdentityRecord::new(
+            "v132-hashless-tool-agent",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        upsert_agent_identity_tx(&tx, &identity)?;
+        let (msg_id, _, turn_id, _) = insert_sealed_upgrade_fixture(
+            &tx,
+            &identity.agent_id,
+            identity.incarnation,
+            "seed-hashless-tool",
+            false,
+            false,
+        )?;
+        let created = "2026-10-30T20:31:49.157Z";
+        let tool_id = "tool-hashless-1";
+        let tool_payload = serde_json::json!({
+            "evidence_id": tool_id,
+            "agent_id": identity.agent_id,
+            "turn_id": turn_id,
+            "tool_name": "ReadFile"
+        })
+        .to_string();
+        let tool_digest = bytes_digest(tool_payload.as_bytes());
+        tx.execute(
+            "INSERT INTO tool_executions
+               (evidence_id,agent_id,turn_id,message_id,created_at,kind,content_hash,payload_json)
+             VALUES (?1,?2,?3,?4,?5,'tool_execution',NULL,?6)",
+            params![
+                tool_id,
+                identity.agent_id,
+                turn_id,
+                msg_id,
+                created,
+                tool_payload
+            ],
+        )?;
+        let tool_fp = serde_json::json!({
+            "content_hash": null,
+            "sequence": null,
+            "turn_index": null,
+            "created_at": created,
+            "owner_kind": null,
+            "owner_id": null,
+            "revision_marker": "canonical_body",
+            "payload_bytes": tool_payload.len(),
+            "related_turn_id": null,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO input_evidence_eligibility
+               (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
+             VALUES ('seed-hashless-tool','upgrade','tool_execution',?1,?2,1)",
+            params![tool_id, tool_fp],
+        )?;
+        let resealed =
+            compute_canonical_capture_digest_tx(&tx, "seed-hashless-tool", "upgrade", &[])?;
+        tx.execute(
+            "UPDATE input_evidence_captures SET metadata_digest=?1
+             WHERE seed_id='seed-hashless-tool' AND capture_phase='upgrade'",
+            [&resealed],
+        )?;
+        tx.execute(
+            "INSERT INTO input_evidence_current
+               (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+                fingerprint_json,availability,qualification,seed_id)
+             VALUES (?1,?2,'tool_execution',?3,1,?4,?5,'present','legacy_prepared','seed-hashless-tool')",
+            params![
+                identity.agent_id,
+                identity.incarnation,
+                tool_id,
+                tool_digest,
+                tool_fp
+            ],
+        )?;
+        tx.commit()?;
+
+        // Run v130, then clear ownership to force v132 repair_history_tx to re-verify via captured_body_tx.
+        migrate_through(&mut db, 130)?;
+        db.execute(
+            "UPDATE tool_executions SET identity_incarnation=NULL, input_evidence_revision=NULL WHERE evidence_id=?1",
+            [tool_id],
+        )?;
+        migrate_through(&mut db, 132)?;
+
+        let owner: Option<u64> = db.query_row(
+            "SELECT identity_incarnation FROM tool_executions WHERE evidence_id=?1",
+            [tool_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(owner, Some(identity.incarnation));
+        let tombstones: i64 = db.query_row(
+            "SELECT COUNT(*) FROM input_evidence_prune_tombstones
+             WHERE agent_id=?1 AND family='tool_execution' AND record_id=?2",
+            params![identity.agent_id, tool_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(tombstones, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn v133_recovers_multi_phase_and_recovery_origin_records() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        start_v129_fixture(&mut db)?;
+        let tx = db.transaction()?;
+        let identity = AgentIdentityRecord::new(
+            "v133-multiphase-agent",
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        upsert_agent_identity_tx(&tx, &identity)?;
+        let (msg_id, _, turn_id, _) = insert_sealed_upgrade_fixture(
+            &tx,
+            &identity.agent_id,
+            identity.incarnation,
+            "seed-multi",
+            false,
+            true,
+        )?;
+        let created = "2026-10-30T20:31:49.157Z";
+        let checkpoint = bytes_digest(b"multi-phase-checkpoint");
+        tx.execute(
+            "INSERT INTO episode_continuity_imports (seed_id,roots_json,checkpoint_digest,captured_at)
+             VALUES ('seed-multi','{\"work_item_ids\":[]}',''||?1,?2)",
+            params![checkpoint, created],
+        )?;
+
+        // Add a second message present ONLY in the valid 'first_import' phase.
+        let fi_msg_id = "msg-first-import-only";
+        let fi_payload = serde_json::json!({
+            "id": fi_msg_id,
+            "agent_id": identity.agent_id,
+            "content": "from first_import"
+        })
+        .to_string();
+        let fi_digest = bytes_digest(fi_payload.as_bytes());
+        let fi_hash = format!("sha256:{fi_digest}");
+        tx.execute(
+            "INSERT INTO messages
+               (evidence_id,message_id,agent_id,message_seq,created_at,kind,content_hash,payload_json)
+             VALUES (?1,?1,?2,20,?3,'operator',?4,?5)",
+            params![fi_msg_id, identity.agent_id, created, fi_hash, fi_payload],
+        )?;
+        let fi_fp = serde_json::json!({
+            "content_hash": fi_hash,
+            "sequence": 20,
+            "turn_index": null,
+            "created_at": created,
+            "owner_kind": null,
+            "owner_id": null,
+            "revision_marker": "canonical_body",
+            "payload_bytes": fi_payload.len(),
+            "related_turn_id": null,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO input_evidence_eligibility
+               (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
+             VALUES ('seed-multi','first_import','message',?1,?2,1)",
+            params![fi_msg_id, fi_fp],
+        )?;
+        let fi_seal = compute_canonical_capture_digest_tx(&tx, "seed-multi", "first_import", &[])?;
+        tx.execute(
+            "INSERT INTO input_evidence_captures
+               (seed_id,capture_phase,policy_version,includes_tails,metadata_digest)
+             VALUES ('seed-multi','first_import',1,0,?1)",
+            [&fi_seal],
+        )?;
+        tx.execute(
+            "INSERT INTO input_evidence_current
+               (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+                fingerprint_json,availability,qualification,seed_id)
+             VALUES (?1,?2,'message',?3,1,?4,?5,'present','legacy_prepared','seed-multi')",
+            params![
+                identity.agent_id,
+                identity.incarnation,
+                fi_msg_id,
+                fi_digest,
+                fi_fp
+            ],
+        )?;
+
+        // Add an Attempt in the stale 'upgrade' phase and a recovery_created Outcome
+        // whose proof lives ONLY in input_evidence_seed_recovery_current.
+        let attempt_id = "att-multi-1";
+        let attempt_payload = serde_json::json!({
+            "attempt_id": attempt_id,
+            "agent_id": identity.agent_id,
+            "admitted_at": created
+        })
+        .to_string();
+        let attempt_digest = bytes_digest(attempt_payload.as_bytes());
+        tx.execute(
+            "INSERT INTO execution_protocol_attempts
+               (agent_id,attempt_id,lifecycle_state,source_identity_json,source_generation,payload_json)
+             VALUES (?1,?2,'settled','{}',1,?3)",
+            params![identity.agent_id, attempt_id, attempt_payload],
+        )?;
+        let attempt_fp = serde_json::json!({
+            "content_hash": null,
+            "sequence": null,
+            "turn_index": null,
+            "created_at": created,
+            "owner_kind": null,
+            "owner_id": null,
+            "revision_marker": "settled:1::",
+            "payload_bytes": attempt_payload.len(),
+            "related_turn_id": null,
+            "frozen_payload_digest": attempt_digest,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO input_evidence_eligibility
+               (seed_id,capture_phase,family,record_id,fingerprint_json,mandatory)
+             VALUES ('seed-multi','upgrade','attempt',?1,?2,1)",
+            params![attempt_id, attempt_fp],
+        )?;
+
+        let outcome_id = "out-recovery-1";
+        let outcome_payload = serde_json::json!({
+            "outcome_id": outcome_id,
+            "attempt_id": attempt_id,
+            "created_at": created
+        })
+        .to_string();
+        let outcome_digest = bytes_digest(outcome_payload.as_bytes());
+        tx.execute(
+            "INSERT INTO execution_protocol_outcomes
+               (agent_id,outcome_id,attempt_id,payload_json)
+             VALUES (?1,?2,?3,?4)",
+            params![identity.agent_id, outcome_id, attempt_id, outcome_payload],
+        )?;
+        let cmd_hash = bytes_digest(b"recovery-cmd");
+        tx.execute(
+            "INSERT INTO execution_protocol_command_results
+               (agent_id,command_kind,command_identity,payload_hash,references_json,created_at)
+             VALUES (?1,'record_outcome','cmd-1',?2,'{}',?3)",
+            params![identity.agent_id, cmd_hash, created],
+        )?;
+        let outcome_fp_current = serde_json::json!({
+            "content_hash": null,
+            "sequence": null,
+            "turn_index": null,
+            "created_at": created,
+            "owner_kind": null,
+            "owner_id": null,
+            "revision_marker": attempt_id,
+            "payload_bytes": outcome_payload.len(),
+            "related_turn_id": null,
+        })
+        .to_string();
+        let outcome_fp_recovery = serde_json::json!({
+            "content_hash": null,
+            "sequence": null,
+            "turn_index": null,
+            "created_at": created,
+            "owner_kind": null,
+            "owner_id": null,
+            "revision_marker": attempt_id,
+            "payload_bytes": outcome_payload.len(),
+            "related_turn_id": null,
+            "frozen_payload_digest": outcome_digest,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO input_evidence_seed_recovery_current
+               (seed_id,family,record_id,revision,fingerprint_json,
+                origin_kind,origin_attempt_id,command_kind,command_identity,command_hash)
+             VALUES ('seed-multi','outcome',?1,1,?2,'recovery_created',?3,'record_outcome','cmd-1',?4)",
+            params![
+                outcome_id,
+                outcome_fp_recovery,
+                attempt_id,
+                cmd_hash
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO input_evidence_current
+               (agent_id,identity_incarnation,family,record_id,revision,content_digest,
+                fingerprint_json,availability,qualification,seed_id)
+             VALUES (?1,?2,'outcome',?3,1,?4,?5,'present','legacy_prepared','seed-multi')",
+            params![
+                identity.agent_id,
+                identity.incarnation,
+                outcome_id,
+                outcome_digest,
+                outcome_fp_current
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO runtime_metadata (key,value,created_at,updated_at)
+             VALUES ('repair_retired_destructive_operation_turn_fingerprints',
+                     '{\"repaired\":{\"input_evidence_current\":1,\"input_evidence_eligibility\":1,\"input_evidence_seed_recovery_current\":0}}',
+                     '2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+            [],
+        )?;
+        tx.commit()?;
+
+        migrate_through(&mut db, 132)?;
+        migrate_through(&mut db, 133)?;
+
+        for (table, key, id) in [
+            ("messages", "evidence_id", msg_id.as_str()),
+            ("messages", "evidence_id", fi_msg_id),
+            ("turn_records", "turn_id", turn_id.as_str()),
+            ("execution_protocol_attempts", "attempt_id", attempt_id),
+            ("execution_protocol_outcomes", "outcome_id", outcome_id),
+        ] {
+            let owner: Option<u64> = db.query_row(
+                &format!("SELECT identity_incarnation FROM {table} WHERE {key}=?1"),
+                [id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(owner, Some(identity.incarnation), "{table}:{id}");
+        }
+        let tombstones: i64 = db.query_row(
+            "SELECT COUNT(*) FROM input_evidence_prune_tombstones WHERE agent_id=?1",
+            [&identity.agent_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(tombstones, 0);
         Ok(())
     }
 }

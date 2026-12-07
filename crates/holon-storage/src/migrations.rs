@@ -7420,9 +7420,10 @@ enum CaptureSealStyle {
 /// Reseals `input_evidence_captures.metadata_digest` for captures whose
 /// `input_evidence_eligibility` rows are rewritten in place by a schema
 /// migration. Only captures whose pre-mutation digest already matched are
-/// resealed (fail-closed).
+/// resealed (fail-closed); initial failures (`None`) are also cached so a
+/// later rewrite inside the same migration cannot match an intermediate state.
 struct InputEvidenceCaptureResealer {
-    captures: std::collections::BTreeMap<(String, String), CaptureSealStyle>,
+    captures: std::collections::BTreeMap<(String, String), Option<CaptureSealStyle>>,
 }
 
 impl InputEvidenceCaptureResealer {
@@ -7442,14 +7443,16 @@ impl InputEvidenceCaptureResealer {
         if self.captures.contains_key(&key) {
             return Ok(());
         }
-        if let Some(style) = matching_capture_seal_style_tx(transaction, seed_id, capture_phase)? {
-            self.captures.insert(key, style);
-        }
+        let style = matching_capture_seal_style_tx(transaction, seed_id, capture_phase)?;
+        self.captures.insert(key, style);
         Ok(())
     }
 
     fn reseal_all(&self, transaction: &Transaction<'_>) -> Result<()> {
         for ((seed_id, capture_phase), style) in &self.captures {
+            let Some(style) = style else {
+                continue;
+            };
             let Some(next) =
                 compute_capture_digest_for_style_tx(transaction, seed_id, capture_phase, *style)?
             else {

@@ -875,3 +875,80 @@ fn repair_retired_destructive_operation_turn_fingerprints_accepts_compacted_base
     }
     Ok(())
 }
+
+#[test]
+fn capture_resealer_caches_initial_seal_failure_across_multiple_row_rewrites() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    ensure_migration_table(&db)?;
+    for migration in MIGRATIONS.iter().filter(|m| m.version <= 122) {
+        apply_migration(&mut db, migration, |_, _| Ok(()))?;
+    }
+
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO episode_continuity_seeds
+           (seed_id, agent_id, policy_version, boundary_id, identity_incarnation, source_kind,
+            roots_json, candidate_payloads_json, import_required, captured_at)
+         VALUES ('seed-inter', 'agent-a', 1, 'b1', 1, 'upgrade_identity', '{}', '{}', 0, '2026-11-01T00:00:00Z')",
+        [],
+    )?;
+    let fp1_before = r#"{"payload_bytes":10,"frozen_payload_digest":"aaa"}"#;
+    let fp1_after = r#"{"payload_bytes":12,"frozen_payload_digest":"bbb"}"#;
+    let fp2_before = r#"{"payload_bytes":20,"frozen_payload_digest":"ccc"}"#;
+    let fp2_after = r#"{"payload_bytes":22,"frozen_payload_digest":"ddd"}"#;
+
+    // Insert the intermediate state (r1 already rewritten, r2 not yet) just to compute its seal.
+    tx.execute(
+        "INSERT INTO input_evidence_eligibility (seed_id, capture_phase, family, record_id, fingerprint_json, mandatory)
+         VALUES ('seed-inter', 'upgrade', 'turn', 't1', ?1, 1),
+                ('seed-inter', 'upgrade', 'turn', 't2', ?2, 1)",
+        params![fp1_after, fp2_before],
+    )?;
+    let intermediate_seal = compute_capture_digest_for_style_tx(
+        &tx,
+        "seed-inter",
+        "upgrade",
+        CaptureSealStyle::WithProofs,
+    )?
+    .expect("intermediate seal");
+
+    // Reset r1 back to pre-mutation state while keeping the stored seal equal to the intermediate state.
+    tx.execute(
+        "UPDATE input_evidence_eligibility SET fingerprint_json = ?1
+         WHERE seed_id = 'seed-inter' AND capture_phase = 'upgrade' AND family = 'turn' AND record_id = 't1'",
+        [fp1_before],
+    )?;
+    tx.execute(
+        "INSERT INTO input_evidence_captures (seed_id, capture_phase, policy_version, includes_tails, metadata_digest)
+         VALUES ('seed-inter', 'upgrade', 1, 1, ?1)",
+        [&intermediate_seal],
+    )?;
+
+    let mut resealer = InputEvidenceCaptureResealer::new();
+    // First observation before mutating t1 sees a mismatch and must cache None.
+    resealer.observe_before_mutation(&tx, "seed-inter", "upgrade")?;
+    tx.execute(
+        "UPDATE input_evidence_eligibility SET fingerprint_json = ?1
+         WHERE seed_id = 'seed-inter' AND capture_phase = 'upgrade' AND family = 'turn' AND record_id = 't1'",
+        [fp1_after],
+    )?;
+    // Now the manifest matches intermediate_seal, but second observation must reuse the cached failure.
+    resealer.observe_before_mutation(&tx, "seed-inter", "upgrade")?;
+    tx.execute(
+        "UPDATE input_evidence_eligibility SET fingerprint_json = ?1
+         WHERE seed_id = 'seed-inter' AND capture_phase = 'upgrade' AND family = 'turn' AND record_id = 't2'",
+        [fp2_after],
+    )?;
+    resealer.reseal_all(&tx)?;
+
+    let stored_after: String = tx.query_row(
+        "SELECT metadata_digest FROM input_evidence_captures WHERE seed_id = 'seed-inter' AND capture_phase = 'upgrade'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        stored_after, intermediate_seal,
+        "capture whose initial seal failed must not be resealed after matching an intermediate state"
+    );
+    Ok(())
+}

@@ -225,11 +225,11 @@ fn backfill_scopes(tx: &Transaction<'_>, counts: &mut Counts) -> Result<()> {
     Ok(())
 }
 
-struct Seed<'a> {
-    id: &'a str,
-    source: &'a str,
-    boundary: &'a str,
-    imported: bool,
+pub(super) struct Seed<'a> {
+    pub(super) id: &'a str,
+    pub(super) source: &'a str,
+    pub(super) boundary: &'a str,
+    pub(super) imported: bool,
 }
 
 fn validate_seed<'a>(
@@ -274,7 +274,7 @@ fn validate_seed<'a>(
     }))
 }
 
-type CapturePhases = std::collections::BTreeSet<String>;
+pub(super) type CapturePhases = std::collections::BTreeSet<String>;
 
 fn capture_phases(
     tx: &Transaction<'_>,
@@ -836,7 +836,7 @@ fn backfill_seed_members(
     Ok(())
 }
 
-fn has_fixed_member(
+pub(super) fn has_fixed_member(
     tx: &Transaction<'_>,
     seed: &str,
     family: Family,
@@ -873,7 +873,7 @@ struct MaintenancePredecessor {
     source_message_id: Option<String>,
 }
 
-fn validate_recovery_origin(
+pub(super) fn validate_recovery_origin(
     tx: &Transaction<'_>,
     agent: &str,
     seed: &Seed<'_>,
