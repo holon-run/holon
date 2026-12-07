@@ -1,10 +1,11 @@
-//! MCP plugin installation registry and per-agent operator grant configuration.
+//! Connector installation registry and per-agent operator grant configuration.
 //!
-//! All MCP plugin installations and grants live in Holon's configuration
+//! Connector installations and grants live in Holon's configuration
 //! (`$HOLON_HOME/config.toml`), while secrets live in `$HOLON_HOME/credentials.json`.
 //! Agents never supply executable paths, HTTP URLs, or credential profile names.
 
 use super::*;
+use anyhow::bail;
 use std::collections::BTreeSet;
 use thiserror::Error;
 use url::Url;
@@ -21,16 +22,65 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct McpConfigFile {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub installations: BTreeMap<String, McpInstallationConfigFile>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub grants: Vec<McpAgentGrantConfigFile>,
+#[serde(try_from = "UnvalidatedConnectorConfigFile")]
+pub struct ConnectorConfigFile {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub installations: BTreeMap<String, ConnectorInstallationConfigFile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<ConnectorAgentGrantConfigFile>,
 }
 
-impl McpConfigFile {
+#[derive(Deserialize)]
+struct UnvalidatedConnectorConfigFile {
+    #[serde(default)]
+    installations: BTreeMap<String, ConnectorInstallationConfigFile>,
+    #[serde(default)]
+    grants: Vec<ConnectorAgentGrantConfigFile>,
+}
+
+impl TryFrom<UnvalidatedConnectorConfigFile> for ConnectorConfigFile {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: UnvalidatedConnectorConfigFile) -> Result<Self> {
+        let config = Self {
+            installations: raw.installations,
+            grants: raw.grants,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+pub type McpConfigFile = ConnectorConfigFile;
+pub type McpInstallationConfigFile = ConnectorInstallationConfigFile;
+pub type McpTransportConfigFile = ConnectorTransportConfigFile;
+pub type McpAgentGrantConfigFile = ConnectorAgentGrantConfigFile;
+
+impl ConnectorConfigFile {
     pub fn is_empty(&self) -> bool {
         self.installations.is_empty() && self.grants.is_empty()
+    }
+
+    /// Validate the complete registry after editing, including grants that
+    /// may have been affected by replacing an installation's transport.
+    pub fn validate(&self) -> Result<()> {
+        for (connector_id, installation) in &self.installations {
+            installation.validate(connector_id)?;
+        }
+        for grant in &self.grants {
+            if !grant.events.is_empty()
+                && self
+                    .installations
+                    .get(&grant.connector_id)
+                    .is_some_and(|cfg| !cfg.transport.is_mcp())
+            {
+                bail!(
+                    "connector '{}' does not support event grants (MCP only)",
+                    grant.connector_id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a single granted installation and the delivery modes admitted
@@ -59,10 +109,10 @@ impl McpConfigFile {
             let Some(installation) = self
                 .installations
                 .get(explicit_id)
-                .filter(|cfg| cfg.enabled)
+                .filter(|cfg| cfg.enabled && cfg.transport.is_mcp())
             else {
                 return Err(McpGrantError::SourceUnavailable(format!(
-                    "MCP installation '{explicit_id}' is not configured or disabled"
+                    "MCP installation '{explicit_id}' is not configured, disabled, or not an MCP connector"
                 )));
             };
             let matching_grants: Vec<&McpEventGrantConfigFile> = self
@@ -102,13 +152,13 @@ impl McpConfigFile {
         for grant in self.grants.iter().filter(|g| g.matches_agent(agent_id)) {
             if !self
                 .installations
-                .get(&grant.installation_id)
-                .is_some_and(|cfg| cfg.enabled)
+                .get(&grant.connector_id)
+                .is_some_and(|cfg| cfg.enabled && cfg.transport.is_mcp())
             {
                 continue;
             }
             if grant.events.iter().any(|ev| ev.event_name == event_name) {
-                candidate_ids.insert(grant.installation_id.clone());
+                candidate_ids.insert(grant.connector_id.clone());
             }
         }
 
@@ -134,7 +184,7 @@ impl McpConfigFile {
         agent_id: &str,
         installation_id: &str,
         tool_name: &str,
-    ) -> std::result::Result<&'a McpInstallationConfigFile, McpGrantError> {
+    ) -> std::result::Result<&'a ConnectorInstallationConfigFile, McpGrantError> {
         let installation_id = installation_id.trim();
         let tool_name = tool_name.trim();
         let Some(installation) = self
@@ -168,8 +218,13 @@ impl McpConfigFile {
         &'a self,
         agent_id: &str,
         installation_id: &str,
-    ) -> std::result::Result<(&'a McpInstallationConfigFile, Option<BTreeSet<String>>), McpGrantError>
-    {
+    ) -> std::result::Result<
+        (
+            &'a ConnectorInstallationConfigFile,
+            Option<BTreeSet<String>>,
+        ),
+        McpGrantError,
+    > {
         let installation_id = installation_id.trim();
         let Some(installation) = self
             .installations
@@ -209,23 +264,29 @@ impl McpConfigFile {
         for grant in self.grants.iter().filter(|g| g.matches_agent(agent_id)) {
             let Some(installation) = self
                 .installations
-                .get(&grant.installation_id)
+                .get(&grant.connector_id)
                 .filter(|cfg| cfg.enabled)
             else {
                 continue;
             };
-            let entry = by_id
-                .entry(grant.installation_id.clone())
-                .or_insert_with(|| GrantedMcpInstallationSummary {
-                    installation_id: grant.installation_id.clone(),
+            let supports_events = installation.transport.is_mcp();
+            if grant.tools.is_empty() && (!supports_events || grant.events.is_empty()) {
+                continue;
+            }
+            let entry = by_id.entry(grant.connector_id.clone()).or_insert_with(|| {
+                GrantedMcpInstallationSummary {
+                    installation_id: grant.connector_id.clone(),
                     transport: installation.transport.kind_str().to_string(),
                     has_credential_profile: installation.credential_profile.is_some(),
                     granted_events: Vec::new(),
                     granted_tools: Vec::new(),
-                });
-            for ev in &grant.events {
-                if !entry.granted_events.contains(&ev.event_name) {
-                    entry.granted_events.push(ev.event_name.clone());
+                }
+            });
+            if supports_events {
+                for ev in &grant.events {
+                    if !entry.granted_events.contains(&ev.event_name) {
+                        entry.granted_events.push(ev.event_name.clone());
+                    }
                 }
             }
             for tool in &grant.tools {
@@ -241,13 +302,13 @@ impl McpConfigFile {
         &'a self,
         agent_id: &'b str,
         installation_id: &'b str,
-    ) -> impl Iterator<Item = &'a McpAgentGrantConfigFile> + 'b
+    ) -> impl Iterator<Item = &'a ConnectorAgentGrantConfigFile> + 'b
     where
         'a: 'b,
     {
         self.grants
             .iter()
-            .filter(move |g| g.installation_id == installation_id && g.matches_agent(agent_id))
+            .filter(move |g| g.connector_id == installation_id && g.matches_agent(agent_id))
     }
 }
 
@@ -269,13 +330,13 @@ impl McpSessionScope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct McpInstallationConfigFile {
+pub struct ConnectorInstallationConfigFile {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(flatten)]
-    pub transport: McpTransportConfigFile,
+    pub transport: ConnectorTransportConfigFile,
     /// Optional Holon credential profile ID in `$HOLON_HOME/credentials.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_profile: Option<String>,
@@ -306,7 +367,7 @@ pub struct McpInstallationConfigFile {
     pub exclusive_keys: Vec<String>,
 }
 
-impl McpInstallationConfigFile {
+impl ConnectorInstallationConfigFile {
     pub fn validate(&self, installation_id: &str) -> Result<()> {
         let trimmed = installation_id.trim();
         if trimmed.is_empty()
@@ -317,25 +378,45 @@ impl McpInstallationConfigFile {
             return Err(anyhow!("invalid MCP installation id '{installation_id}'"));
         }
         match &self.transport {
-            McpTransportConfigFile::Stdio { program, .. } => {
+            ConnectorTransportConfigFile::Stdio { program, .. } => {
                 if program.trim().is_empty() {
                     return Err(anyhow!(
                         "MCP stdio installation '{installation_id}' requires non-empty program"
                     ));
                 }
             }
-            McpTransportConfigFile::StreamableHttp { url } => {
-                let parsed = Url::parse(url).map_err(|_| {
-                    anyhow!("MCP streamable_http installation '{installation_id}' has invalid url")
-                })?;
-                if !matches!(parsed.scheme(), "http" | "https")
-                    || !parsed.username().is_empty()
-                    || parsed.password().is_some()
-                    || parsed.fragment().is_some()
-                {
-                    return Err(anyhow!(
-                        "MCP streamable_http installation '{installation_id}' url must be http/https without embedded credentials or fragment"
-                    ));
+            ConnectorTransportConfigFile::StreamableHttp { url }
+            | ConnectorTransportConfigFile::Graphql { url } => {
+                validate_connector_http_url(url, installation_id, "url")?;
+            }
+            ConnectorTransportConfigFile::Jsonrpc { url, schema_url } => {
+                validate_connector_http_url(url, installation_id, "url")?;
+                validate_connector_schema_url(schema_url.as_deref(), installation_id)?;
+            }
+            ConnectorTransportConfigFile::Openapi {
+                url,
+                schema_url,
+                headers,
+            } => {
+                validate_connector_http_url(url, installation_id, "url")?;
+                validate_connector_schema_url(schema_url.as_deref(), installation_id)?;
+                for (name, value) in headers {
+                    validate_connector_request_header_name(name)?;
+                    if http::header::HeaderValue::from_str(value).is_err() {
+                        bail!("connector '{installation_id}' contains an invalid static header");
+                    }
+                }
+            }
+        }
+        if !self.transport.is_mcp() {
+            for (present, field) in [
+                (!self.env.is_empty(), "env"),
+                (self.idle_ttl_secs() > 0, "idle_ttl_secs"),
+                (!self.exclusive_keys.is_empty(), "exclusive_keys"),
+                (self.session_scope.is_some(), "session_scope"),
+            ] {
+                if present {
+                    bail!("connector '{installation_id}' does not support {field} (MCP only)");
                 }
             }
         }
@@ -386,9 +467,68 @@ impl McpInstallationConfigFile {
     }
 }
 
+/// Validate request header names supplied by a connector config or schema.
+/// Transport-owned authentication is not part of this input surface.
+pub fn validate_connector_request_header_name(name: &str) -> Result<()> {
+    let token = name.strip_prefix(':').unwrap_or(name);
+    if http::header::HeaderName::from_bytes(token.as_bytes()).is_err() {
+        bail!("invalid connector request header name");
+    }
+    if name.starts_with(':')
+        || [
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "upgrade",
+            "te",
+            "trailer",
+            "proxy-authorization",
+            "authorization",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    {
+        bail!("connector request header {name:?} is reserved");
+    }
+    Ok(())
+}
+
+fn validate_connector_http_url(raw: &str, connector_id: &str, field: &str) -> Result<()> {
+    if Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    }) {
+        return Ok(());
+    }
+    bail!("connector '{connector_id}' {field} must be http/https without embedded credentials or fragment")
+}
+
+fn validate_connector_schema_url(raw: Option<&str>, connector_id: &str) -> Result<()> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    // Validate the operator's locator without opening it.
+    if std::path::Path::new(raw).is_absolute() && !raw.chars().any(char::is_control) {
+        return Ok(());
+    }
+    if Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "file"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.to_file_path().is_ok_and(|path| path.is_absolute())
+    }) {
+        return Ok(());
+    }
+    validate_connector_http_url(raw, connector_id, "schema_url")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "transport", rename_all = "snake_case")]
-pub enum McpTransportConfigFile {
+pub enum ConnectorTransportConfigFile {
     Stdio {
         program: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -397,29 +537,52 @@ pub enum McpTransportConfigFile {
     StreamableHttp {
         url: String,
     },
+    Openapi {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_url: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+    },
+    Graphql {
+        url: String,
+    },
+    Jsonrpc {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_url: Option<String>,
+    },
 }
 
-impl McpTransportConfigFile {
+impl ConnectorTransportConfigFile {
+    pub fn is_mcp(&self) -> bool {
+        matches!(self, Self::Stdio { .. } | Self::StreamableHttp { .. })
+    }
+
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::Stdio { .. } => "stdio",
             Self::StreamableHttp { .. } => "streamable_http",
+            Self::Openapi { .. } => "openapi",
+            Self::Graphql { .. } => "graphql",
+            Self::Jsonrpc { .. } => "jsonrpc",
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct McpAgentGrantConfigFile {
+pub struct ConnectorAgentGrantConfigFile {
     /// Exact agent ID, or `"*"` for an explicit operator-wide grant.
     pub agent_id: String,
-    pub installation_id: String,
+    #[serde(alias = "installation_id")]
+    pub connector_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<McpEventGrantConfigFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
 }
 
-impl McpAgentGrantConfigFile {
+impl ConnectorAgentGrantConfigFile {
     pub fn matches_agent(&self, agent_id: &str) -> bool {
         self.agent_id == "*" || self.agent_id == agent_id
     }
@@ -463,7 +626,7 @@ impl McpEventGrantConfigFile {
 #[derive(Debug, Clone)]
 pub struct ResolvedMcpEventGrant<'a> {
     pub installation_id: String,
-    pub installation: &'a McpInstallationConfigFile,
+    pub installation: &'a ConnectorInstallationConfigFile,
     poll: bool,
     stream: bool,
 }
@@ -537,14 +700,99 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sample_config() -> McpConfigFile {
-        let mut cfg = McpConfigFile::default();
+    #[test]
+    fn legacy_connector_config_reads_toml_and_json_and_writes_new_keys() {
+        let legacy_toml = r#"
+[mcp.installations.demo]
+transport = "streamable_http"
+url = "https://example.test/mcp"
+
+[[mcp.grants]]
+agent_id = "reader"
+installation_id = "demo"
+tools = ["list"]
+"#;
+        let legacy_json = json!({
+            "mcp": {
+                "installations": {
+                    "demo": { "transport": "streamable_http", "url": "https://example.test/mcp" }
+                },
+                "grants": [{ "agent_id": "reader", "installation_id": "demo", "tools": ["list"] }]
+            }
+        });
+        let from_toml: HolonConfigFile = toml::from_str(legacy_toml).unwrap();
+        let from_json: HolonConfigFile = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(from_toml.connectors, from_json.connectors);
+        assert!(from_toml
+            .connectors
+            .resolve_tool_grant("reader", "demo", "list")
+            .is_ok());
+        assert!(from_toml
+            .connectors
+            .resolve_tool_grant("other", "demo", "list")
+            .is_err());
+        let json = serde_json::to_value(&from_json).unwrap();
+        assert!(json.get("mcp").is_none());
+        let grant = &json["connectors"]["grants"][0];
+        assert_eq!(grant["connector_id"], "demo");
+        assert!(grant.get("installation_id").is_none());
+        let toml = toml::to_string(&from_toml).unwrap();
+        assert!(toml.contains("[connectors.installations.demo]"));
+        assert!(toml.contains("connector_id = \"demo\""));
+        assert!(!toml.contains("installation_id"));
+    }
+
+    #[test]
+    fn connector_registry_rejects_invalid_transport_options() {
+        let valid = json!({
+            "transport": "openapi",
+            "url": "https://example.test/api",
+            "schema_url": "file:///operator/approved-schema.json",
+            "headers": {"X-Api-Version": "1"},
+            "idle_ttl_secs": 0
+        });
+        let deserialize = |install: Value| {
+            serde_json::from_value::<ConnectorConfigFile>(json!({
+                "installations": { "demo": install }
+            }))
+        };
+        assert!(deserialize(valid.clone()).is_ok());
+
+        for (field, invalid) in [
+            ("url", json!("ftp://example.test/api")),
+            ("url", json!("https://example.test/api#fragment")),
+            ("url", json!("https://user:fixture@example.test/api")),
+            ("schema_url", json!("relative/schema.json")),
+            ("schema_url", json!("https://example.test/schema#fragment")),
+            ("headers", json!({"": "v"})),
+            ("headers", json!({"X-Version": "line\r\nbreak"})),
+            ("env", json!({"K": "V"})),
+            ("idle_ttl_secs", json!(1)),
+            ("exclusive_keys", json!(["resource"])),
+            ("session_scope", json!("shared")),
+        ] {
+            let mut raw = valid.clone();
+            raw[field] = invalid;
+            assert!(deserialize(raw).is_err(), "accepted invalid {field}");
+        }
+
+        for transport in ["openapi", "graphql", "jsonrpc"] {
+            let parsed = serde_json::from_value::<ConnectorConfigFile>(json!({
+                "installations": { "demo": { "transport": transport, "url": "https://example.test" } },
+                "grants": [{ "agent_id": "reader", "connector_id": "demo", "events": [{"event_name": "changed"}] }]
+            }));
+            assert!(parsed.unwrap_err().to_string().contains("MCP only"));
+        }
+    }
+
+    fn sample_config() -> ConnectorConfigFile {
+        let mut cfg = ConnectorConfigFile::default();
         cfg.installations.insert(
             "github-work".into(),
-            McpInstallationConfigFile {
+            ConnectorInstallationConfigFile {
                 enabled: true,
                 description: None,
-                transport: McpTransportConfigFile::StreamableHttp {
+                transport: ConnectorTransportConfigFile::StreamableHttp {
                     url: "https://mcp.work.example/mcp".into(),
                 },
                 credential_profile: Some("github-work".into()),
@@ -560,10 +808,10 @@ mod tests {
         );
         cfg.installations.insert(
             "github-personal".into(),
-            McpInstallationConfigFile {
+            ConnectorInstallationConfigFile {
                 enabled: true,
                 description: None,
-                transport: McpTransportConfigFile::Stdio {
+                transport: ConnectorTransportConfigFile::Stdio {
                     program: "/usr/local/bin/github-mcp".into(),
                     args: vec!["--stdio".into()],
                 },
@@ -578,9 +826,9 @@ mod tests {
                 exclusive_keys: Vec::new(),
             },
         );
-        cfg.grants.push(McpAgentGrantConfigFile {
+        cfg.grants.push(ConnectorAgentGrantConfigFile {
             agent_id: "agent-1".into(),
-            installation_id: "github-work".into(),
+            connector_id: "github-work".into(),
             events: vec![McpEventGrantConfigFile {
                 event_name: "github.repo.events".into(),
                 allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),
@@ -588,9 +836,9 @@ mod tests {
             }],
             tools: vec!["get_pr".into()],
         });
-        cfg.grants.push(McpAgentGrantConfigFile {
+        cfg.grants.push(ConnectorAgentGrantConfigFile {
             agent_id: "agent-1".into(),
-            installation_id: "github-personal".into(),
+            connector_id: "github-personal".into(),
             events: vec![McpEventGrantConfigFile {
                 event_name: "github.repo.events".into(),
                 allowed_arguments: BTreeMap::from([("repo".into(), json!("me/personal"))]),
@@ -634,7 +882,7 @@ mod tests {
         let exact = cfg
             .grants
             .iter_mut()
-            .find(|grant| grant.agent_id == agent_id && grant.installation_id == installation_id)
+            .find(|grant| grant.agent_id == agent_id && grant.connector_id == installation_id)
             .unwrap();
         exact.events[0].allowed_delivery = vec!["poll".into()];
         let mut wildcard = exact.clone();
@@ -725,7 +973,7 @@ mod tests {
             "transport": "stdio",
             "program": "/usr/local/bin/playwright-mcp"
         });
-        let parsed: McpInstallationConfigFile = serde_json::from_value(raw).unwrap();
+        let parsed: ConnectorInstallationConfigFile = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.idle_ttl_secs(), 0);
         assert_eq!(parsed.session_scope(), McpSessionScope::PerAgent);
         assert!(parsed.exclusive_keys.is_empty());
@@ -738,7 +986,7 @@ mod tests {
             "session_scope": "shared",
             "exclusive_keys": ["chrome-profile:/tmp/profile-a"]
         });
-        let pooled: McpInstallationConfigFile = serde_json::from_value(pooled_raw).unwrap();
+        let pooled: ConnectorInstallationConfigFile = serde_json::from_value(pooled_raw).unwrap();
         assert_eq!(pooled.idle_ttl_secs(), 300);
         assert_eq!(pooled.session_scope(), McpSessionScope::Shared);
         assert_eq!(pooled.exclusive_keys, vec!["chrome-profile:/tmp/profile-a"]);

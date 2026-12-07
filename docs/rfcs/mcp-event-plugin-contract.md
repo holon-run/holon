@@ -251,24 +251,63 @@ Under `HOLON_CALLER_*` / `x-holon-caller-agent-id`, an agent subprocess may
 manage subscriptions and invoke plugin tools **only** for `self` and only within
 operator-granted installations (fail closed).
 
+`holon connector` and `holon config connector` are the protocol-neutral
+spellings; the legacy `mcp` spellings remain aliases. Agent discovery requires
+a tool grant and returns only matching operations; `holon config connector
+sync` is the explicit operator refresh. A remote schema document must be
+retrieved anonymously, even when the connector has a credential profile.
+If the document cannot be obtained anonymously, Holon rejects it without
+retrying with installation credentials. Holon checks the initial request
+origin (scheme, host, and effective port) derived from Swagger 2.0 or the
+first OpenRPC server against the installation URL. A mismatch fails before
+any operation request. Holon gives UXC a private local snapshot of the
+document it checked rather than fetching it again. With that snapshot,
+relative OpenRPC server URLs resolve against the installation URL.
+
+Non-MCP connector installs and grants reject credential profiles containing
+header templates before saving the configuration. Static OpenAPI headers are
+for non-sensitive metadata only. Static headers and schema-declared request
+headers may not override transport-owned headers. OpenAPI operations must
+use a supported HTTP method. Apply the operation checks both when building
+the catalog and immediately before invoking against a checked snapshot.
+Explicit sync reports skipped operations without exposing them as tools.
+
+Bearer and Basic calls, including GraphQL introspection, use UXC's origin-bound
+transport. It checks the final request URL against the installation's scheme,
+host, and effective port, rejects redirects, and does not use system proxies.
+OpenAPI and OpenRPC documents are fetched without credentials and used from a
+validated local snapshot. Custom credential profile headers remain unsupported.
+Anonymous requests do not use the origin-bound transport: a method-preserving
+redirect can forward the body and static headers, so neither should carry
+secrets. MCP credential behavior is unchanged.
+
+OpenAPI connector arguments are ordinary values, not host file paths. An
+operation that declares file or binary inputs is unsupported and must be
+rejected rather than opening a host file. This does not affect an operator's
+ability to configure a local schema file. GraphQL calls require a grant for
+the named operation and accept structured variables, not raw selection
+overrides.
+Only MCP installations support inbox event subscriptions.
+
 ---
 
 ## Local Schema Materialization & Granted Prompt Catalog (`#4914`)
 
-Public tool and event declarations are materialized once per installation under
-`$HOLON_HOME/mcp/<installation_id>/` (`manifest.json`, `index.md`,
+Public tool and event declarations are materialized once per connector under
+`$HOLON_HOME/connectors/<connector_id>/` (`manifest.json`, `index.md`,
 `tools/<safe_name>.json`, `events/<safe_name>.json`). Unsafe or colliding names
 map to `<slug>-<8hex>.json`; replacement is an atomic staged-directory swap
 under a cache write lock; no credential, URL, or environment material ever
 enters a snapshot. `manifest.json` records `events_state = complete |
 not_enumerated`:
 
-- `holon config mcp add` saves the installation, then attempts one sync;
+- `holon config connector add` saves the installation, then attempts one sync;
   failure is non-fatal and never rolls the config write back.
-  `holon config mcp sync [<installation_id>]` reconnects explicitly **outside
-  the runtime session pool** and enumerates `events/list` when the server
-  declares the capability; `holon config mcp remove` deletes the cache
-  directory.
+  For MCP, `holon config connector sync [<connector_id>]` reconnects explicitly
+  **outside the runtime session pool** and enumerates `events/list` when the
+  server declares the capability. Existing installations can rebuild their
+  catalogs by running `sync`; `holon config connector remove` deletes both
+  the current cache and any legacy `$HOLON_HOME/mcp/<installation_id>/` cache.
 - Runtime self-heal maintains **tools only** and never opens extra connections
   for events. Pooled sessions refresh through the pool (so `list_changed`
   invalidation applies, compared by digest); non-pooled calls materialize only
@@ -276,19 +315,20 @@ not_enumerated`:
   events section and its state.
 
 Agents consume schemas through files, not through the prompt. The
-`mcp_usage_contract` section (`PromptStability::AgentScoped`) is injected only
+`connector_usage_contract` section (`PromptStability::AgentScoped`), titled
+`Granted Connectors`, is injected only
 for agents holding at least one enabled grant when `ExecCommand` is available,
 is pruned to the agent's grants, inlines entries at `<= 10` visible tools, and
 folds larger sets into an index reference. With `tools = ["*"]` the global
 `index.md` is referenced only when every materialized event is also granted (no
 materialized events counts as satisfied); otherwise the host writes a pruned
-`$AGENT_HOME/.holon/mcp/<id>/index.md` whose schema links still point at the
+`$AGENT_HOME/.holon/connectors/<id>/index.md` whose schema links still point at the
 global JSON. Shrunk grants remove stale scoped indexes, and unenumerated events
-are listed by granted name with a `holon config mcp sync` hint instead of a
+are listed by granted name with a `holon config connector sync` hint instead of a
 fabricated schema path. Prompt rebuilds are byte-stable: no timestamps and no
 connectivity state.
 
-`holon mcp call --args-stdin` reads one JSON object from stdin (mutually
+`holon connector call --args-stdin` reads one JSON object from stdin (mutually
 exclusive with `--arg`/`--args-json`), and returned base64 `image` blocks are
 decoded into `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` and replaced with
 `{ type, mime_type, byte_len, saved_path }` references.
@@ -325,4 +365,4 @@ decoded into `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` and replaced with
 | **Wake-gate hints & terminal auto-retire** | `_meta` `record_only` / `windowed` / `immediate` drive `inbox_agent_state` watermarks without overriding `Quiet` policy or owner scope; `lifecycle.terminal == true` commits the final event, wakes/matches once, and stops further polling. |
 | **Clean child lifecycle & credential safety** | Removing a `Stdio` subscription or shutting down `RuntimeHost` closes and reaps child processes within `McpTimeouts::close`; `McpError` and binding `last_error` never leak credential secrets or raw auth headers. |
 | **Local schema materialization** | `config mcp add/sync` produce `manifest.json`, `index.md`, and per-entry JSON with sanitized names and zero secret material; `remove` deletes the cache; sync failures never roll back the config write. |
-| **Granted prompt catalog** | Ungranted agents get no `mcp_usage_contract`; granted agents see only granted entries, inline `<= 10` tools, folded indexes (pruned scoped index for partial event grants), byte-stable rebuilds, and sync hints instead of fabricated paths for unenumerated events. |
+| **Granted prompt catalog** | Ungranted agents get no `connector_usage_contract`; granted agents see only granted entries, inline `<= 10` tools, folded indexes (pruned scoped index for partial event grants), byte-stable rebuilds, and sync hints instead of fabricated paths for unenumerated events. |

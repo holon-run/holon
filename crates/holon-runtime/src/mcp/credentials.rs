@@ -34,6 +34,7 @@ pub(crate) struct HolonMcpCredentialProvider {
     profile_id: String,
     lock: Arc<AsyncMutex<()>>,
     http: reqwest::Client,
+    allow_custom_headers: bool,
 }
 
 impl HolonMcpCredentialProvider {
@@ -52,6 +53,7 @@ impl HolonMcpCredentialProvider {
             profile_id,
             lock,
             http,
+            allow_custom_headers: true,
         })
     }
 
@@ -64,7 +66,7 @@ impl HolonMcpCredentialProvider {
             .map_err(|_| {
                 CredentialError::Message("failed to load Holon credential store".into())
             })?;
-        store
+        let profile = store
             .profiles
             .get(&profile_id)
             .cloned()
@@ -73,7 +75,13 @@ impl HolonMcpCredentialProvider {
                 CredentialError::Message(format!(
                     "credential profile '{profile_id}' is not configured in Holon"
                 ))
-            })
+            })?;
+        if !self.allow_custom_headers && !profile.headers.is_empty() {
+            return Err(CredentialError::Message(
+                "custom credential headers are not supported for schema HTTP connectors".into(),
+            ));
+        }
+        Ok(profile)
     }
 
     async fn maybe_refresh_oauth(
@@ -207,6 +215,37 @@ impl HolonMcpCredentialProvider {
         }
         Ok(profile)
     }
+}
+
+pub(super) fn unsupported_connector_credential_headers(id: &str) -> McpHostError {
+    McpHostError::UnsupportedCapability(format!(
+        "connector `{id}`: custom credential headers are not supported"
+    ))
+}
+
+pub(super) async fn schema_http_auth(
+    home: &Path,
+    id: &str,
+    installation: &McpInstallationConfigFile,
+    lock: Arc<AsyncMutex<()>>,
+) -> Result<uxc_client::ClientAuth, McpHostError> {
+    let Some(profile_id) = &installation.credential_profile else {
+        return Ok(uxc_client::ClientAuth::Anonymous);
+    };
+    let mut provider = HolonMcpCredentialProvider::new(home, profile_id.clone(), lock)?;
+    // Fail before anonymous schema discovery if the profile is incompatible.
+    // The provider then repeats the guard on every load, before any OAuth refresh.
+    let profile = provider
+        .load_profile()
+        .await
+        .map_err(|_| uxc_mcp::McpError::Authentication)?;
+    if !profile.headers.is_empty() {
+        return Err(unsupported_connector_credential_headers(id));
+    }
+    provider.allow_custom_headers = false;
+    Ok(uxc_client::ClientAuth::Managed(
+        ManagedCredentials::default().with_provider(provider),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,6 +424,13 @@ pub(crate) async fn build_connect_options_with_fingerprint(
                 },
                 fingerprint,
             )
+        }
+        McpTransportConfigFile::Openapi { .. }
+        | McpTransportConfigFile::Graphql { .. }
+        | McpTransportConfigFile::Jsonrpc { .. } => {
+            return Err(McpHostError::UnsupportedCapability(
+                "non-MCP connector cannot use the MCP client".into(),
+            ));
         }
     };
 

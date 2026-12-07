@@ -18,6 +18,27 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum ConnectorSessionScope {
+    PerAgent,
+    Shared,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("grant_agent").required(true).args(["agent", "agent_id"])))]
+#[command(group(ArgGroup::new("grant_connector").required(true).args(["connector", "installation_id"])))]
+pub struct ConnectorGrantTarget {
+    #[arg(long, requires = "connector", value_name = "AGENT_ID")]
+    pub agent: Option<String>,
+    #[arg(long, requires = "agent", value_name = "CONNECTOR_ID")]
+    pub connector: Option<String>,
+    /// Legacy positional agent selector.
+    pub agent_id: Option<String>,
+    /// Legacy positional connector ID.
+    pub installation_id: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ConfigCredentialOauthCommands {
     /// Begin a headless PKCE login and print the authorization URL.
@@ -139,38 +160,48 @@ pub enum InboxCommands {
         #[command(subcommand)]
         command: InboxSubCommands,
     },
+    /// Open or idempotently resume an MCP event subscription
+    Subscribe {
+        #[arg(long)]
+        agent: Option<String>,
+        #[command(flatten)]
+        subscription: InboxSubscribeArgs,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum InboxSubCommands {
     /// Open or idempotently resume an MCP event subscription
-    Add {
-        event_name: String,
-        #[arg(long = "installation", value_name = "ID")]
-        installation: Option<String>,
-        #[arg(long = "arg", value_name = "KEY=VALUE")]
-        args: Vec<String>,
-        #[arg(long = "args-json", value_name = "JSON")]
-        args_json: Option<String>,
-        #[arg(long = "policy")]
-        policy: Option<InboxWebhookPolicy>,
-        #[arg(long, value_name = "MS")]
-        quiet_window_ms: Option<u64>,
-        #[arg(long, value_name = "MS")]
-        max_hold_ms: Option<u64>,
-        #[arg(long, value_enum)]
-        delivery: Option<InboxSubDelivery>,
-        #[arg(long)]
-        retire_on_terminal: Option<bool>,
-        #[arg(long, value_name = "DURATION")]
-        ttl: Option<String>,
-    },
+    Add(InboxSubscribeArgs),
     /// List MCP event subscriptions for this agent
     List,
     /// Show status and health for one MCP event subscription
     Status { binding_id: String },
     /// Remove an MCP event subscription (fences generation before stopping worker)
     Remove { binding_id: String },
+}
+
+#[derive(Debug, Args)]
+pub struct InboxSubscribeArgs {
+    pub event_name: String,
+    #[arg(long, visible_alias = "installation", value_name = "ID")]
+    pub connector: Option<String>,
+    #[arg(long = "arg", value_name = "KEY=VALUE")]
+    pub args: Vec<String>,
+    #[arg(long = "args-json", value_name = "JSON")]
+    pub args_json: Option<String>,
+    #[arg(long = "policy")]
+    pub policy: Option<InboxWebhookPolicy>,
+    #[arg(long, value_name = "MS")]
+    pub quiet_window_ms: Option<u64>,
+    #[arg(long, value_name = "MS")]
+    pub max_hold_ms: Option<u64>,
+    #[arg(long, value_enum)]
+    pub delivery: Option<InboxSubDelivery>,
+    #[arg(long)]
+    pub retire_on_terminal: Option<bool>,
+    #[arg(long, value_name = "DURATION")]
+    pub ttl: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum, serde::Serialize)]
@@ -182,21 +213,21 @@ pub enum InboxSubDelivery {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum McpCommands {
-    /// List granted MCP plugin installations for an agent
+pub enum ConnectorCommands {
+    /// List connectors granted to an agent
     List {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// List granted tools on an MCP plugin installation
+    /// List granted tools on a connector
     Tools {
-        installation_id: String,
+        connector_id: String,
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Invoke a granted tool on an MCP plugin installation through the runtime host
+    /// Invoke a granted tool on a connector through the runtime host
     Call {
-        installation_id: String,
+        connector_id: String,
         tool_name: String,
         #[arg(long = "arg", value_name = "KEY=VALUE")]
         args: Vec<String>,
@@ -566,10 +597,13 @@ pub enum Commands {
         #[command(subcommand)]
         command: InboxCommands,
     },
-    #[command(about = "Discover and invoke host-managed MCP plugin tools")]
-    Mcp {
+    #[command(
+        visible_alias = "mcp",
+        about = "Discover and invoke host-managed connector tools"
+    )]
+    Connector {
         #[command(subcommand)]
-        command: McpCommands,
+        command: ConnectorCommands,
     },
     Skills {
         #[command(subcommand)]
@@ -836,10 +870,11 @@ pub enum ConfigCommands {
         #[command(subcommand)]
         command: ConfigCredentialCommands,
     },
-    /// Manage MCP installations and grants (local operator only).
-    Mcp {
+    /// Manage connector installations and grants (local operator only).
+    #[command(visible_alias = "mcp")]
+    Connector {
         #[command(subcommand)]
-        command: ConfigMcpCommands,
+        command: ConfigConnectorCommands,
     },
     Models {
         #[command(subcommand)]
@@ -957,20 +992,39 @@ impl std::fmt::Debug for ConfigProviderHeaderCommands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ConfigMcpCommands {
+pub enum ConfigConnectorCommands {
     /// Register or update an installation without changing its grants.
+    #[command(group(
+        ArgGroup::new("transport")
+            .required(true)
+            .args(["mcp_stdio", "mcp_http", "openapi", "graphql", "jsonrpc"])
+    ))]
     Add {
-        installation_id: String,
-        #[arg(long, required_unless_present = "http", conflicts_with = "http")]
-        stdio: Option<String>,
+        connector_id: String,
+        #[arg(long, visible_alias = "stdio", value_name = "PROGRAM")]
+        mcp_stdio: Option<String>,
+        #[arg(long, visible_alias = "http", value_name = "URL")]
+        mcp_http: Option<String>,
+        #[arg(long, value_name = "URL")]
+        openapi: Option<String>,
+        #[arg(long, value_name = "URL")]
+        graphql: Option<String>,
+        #[arg(long, value_name = "URL")]
+        jsonrpc: Option<String>,
+        #[arg(long, value_name = "URL_OR_PATH", conflicts_with_all = ["mcp_stdio", "mcp_http", "graphql"])]
+        schema_url: Option<String>,
+        /// Non-sensitive static HTTP header (OpenAPI only).
+        #[arg(long = "header", requires = "openapi", value_name = "KEY=VALUE")]
+        headers: Vec<String>,
+        /// Save the connector without enabling it.
         #[arg(long)]
-        http: Option<String>,
-        /// A short description for the MCP catalog.
+        disabled: bool,
+        /// A short description for the connector catalog.
         #[arg(long)]
         description: Option<String>,
-        #[arg(long = "arg", requires = "stdio", allow_hyphen_values = true)]
+        #[arg(long = "arg", requires = "mcp_stdio", allow_hyphen_values = true)]
         args: Vec<String>,
-        #[arg(long, requires = "stdio", value_name = "KEY=TEMPLATE")]
+        #[arg(long, requires = "mcp_stdio", value_name = "KEY=TEMPLATE")]
         env: Vec<String>,
         #[arg(long)]
         credential: Option<String>,
@@ -982,31 +1036,37 @@ pub enum ConfigMcpCommands {
         request_timeout_ms: Option<u64>,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         close_timeout_ms: Option<u64>,
+        #[arg(long, value_name = "SECONDS", conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
+        idle_ttl_secs: Option<u64>,
+        #[arg(long, value_enum, conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
+        session_scope: Option<ConnectorSessionScope>,
+        #[arg(long = "exclusive-key", value_name = "KEY", conflicts_with_all = ["openapi", "graphql", "jsonrpc"])]
+        exclusive_keys: Vec<String>,
     },
-    /// Fetch local schemas by connecting directly outside the runtime session pool.
+    /// Refresh local connector schemas outside the runtime session pool.
     Sync {
-        installation_id: Option<String>,
+        connector_id: Option<String>,
     },
     /// List installations without credentials, arguments or environment values.
     List,
     /// Show an installation and its grants.
     Show {
-        installation_id: String,
+        connector_id: String,
     },
     Enable {
-        installation_id: String,
+        connector_id: String,
     },
     Disable {
-        installation_id: String,
+        connector_id: String,
     },
     /// Delete an installation and all of its grants.
     Remove {
-        installation_id: String,
+        connector_id: String,
     },
     /// Add tool rights or replace constraints for named events.
     Grant {
-        agent_id: String,
-        installation_id: String,
+        #[command(flatten)]
+        target: ConnectorGrantTarget,
         #[arg(long = "tool")]
         tools: Vec<String>,
         #[arg(long = "event")]
@@ -1022,8 +1082,8 @@ pub enum ConfigMcpCommands {
     },
     /// Remove exact rights; fail without writing if another grant still covers them.
     Revoke {
-        agent_id: String,
-        installation_id: String,
+        #[command(flatten)]
+        target: ConnectorGrantTarget,
         #[arg(long = "tool")]
         tools: Vec<String>,
         #[arg(long = "event")]

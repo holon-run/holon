@@ -471,7 +471,7 @@ async fn operator_mcp_catalog_add_sync_and_remove() -> Result<()> {
         "catalog-test",
     ])
     .await?;
-    let catalog = home.path().join("mcp/catalog");
+    let catalog = home.path().join("connectors/catalog");
     let manifest: Value = serde_json::from_slice(&std::fs::read(catalog.join("manifest.json"))?)?;
     assert_eq!(manifest["events_state"], "complete");
     assert_eq!(manifest["events"].as_array().unwrap().len(), 2);
@@ -500,8 +500,11 @@ async fn operator_mcp_catalog_add_sync_and_remove() -> Result<()> {
     std::fs::write(&stale, b"{}")?;
     assert_eq!(run(&["sync"]).await?["installations"][0]["synced"], true);
     assert!(!stale.exists());
+    let legacy = home.path().join("mcp/catalog");
+    std::fs::create_dir_all(&legacy)?;
     run(&["remove", "catalog"]).await?;
     assert!(!catalog.exists());
+    assert!(!legacy.exists());
     server.abort();
     Ok(())
 }
@@ -772,7 +775,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "mock-http".into(),
+        connector_id: "mock-http".into(),
         events: vec![],
         tools: vec!["echo".into()],
     });
@@ -780,7 +783,7 @@ async fn mcp_tools_grant_enforcement_and_oauth_refresh_in_holon_home() -> Result
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.mcp = mcp_cfg;
+    config.stored_config.connectors = mcp_cfg;
 
     // Persist an expired OAuth credential exclusively in `$HOLON_HOME/credentials.json`.
     let cred_path = credential_store_path(&config.home_dir);
@@ -980,7 +983,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     }
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "github-work".into(),
+        connector_id: "github-work".into(),
         events: vec![McpEventGrantConfigFile {
             event_name: "github.pr.checks".into(),
             allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),
@@ -990,7 +993,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     });
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "github-personal".into(),
+        connector_id: "github-personal".into(),
         events: vec![McpEventGrantConfigFile {
             event_name: "github.pr.checks".into(),
             allowed_arguments: BTreeMap::from([("repo".into(), json!("me/personal"))]),
@@ -1000,7 +1003,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     });
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "no-events".into(),
+        connector_id: "no-events".into(),
         events: vec![McpEventGrantConfigFile {
             event_name: "github.pr.checks".into(),
             allowed_arguments: BTreeMap::new(),
@@ -1012,7 +1015,7 @@ async fn mcp_subscription_poll_grants_ambiguity_checkpoint_and_terminal_retire()
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.mcp = mcp_cfg;
+    config.stored_config.connectors = mcp_cfg;
 
     let (host, base, server) = spawn_server_with_config(config).await?;
     host.mount_inbox().await?;
@@ -1210,7 +1213,7 @@ async fn mcp_subscription_stream_push_and_remove_fencing() -> Result<()> {
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "feishu".into(),
+        connector_id: "feishu".into(),
         events: vec![McpEventGrantConfigFile {
             event_name: "feishu.mentions".into(),
             allowed_arguments: BTreeMap::new(),
@@ -1222,7 +1225,7 @@ async fn mcp_subscription_stream_push_and_remove_fencing() -> Result<()> {
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.mcp = mcp_cfg;
+    config.stored_config.connectors = mcp_cfg;
 
     let (host, base, server) = spawn_server_with_config(config).await?;
     host.mount_inbox().await?;
@@ -1374,7 +1377,7 @@ for line in sys.stdin:
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "py-stdio".into(),
+        connector_id: "py-stdio".into(),
         events: vec![],
         tools: vec!["check_env".into()],
     });
@@ -1382,7 +1385,7 @@ for line in sys.stdin:
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.mcp = mcp_cfg;
+    config.stored_config.connectors = mcp_cfg;
 
     let cred_path = credential_store_path(&config.home_dir);
     let mut store = CredentialStoreFile::default();
@@ -1484,7 +1487,7 @@ for line in sys.stdin:
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "py-fields".into(),
+        connector_id: "py-fields".into(),
         events: vec![],
         tools: vec!["check_fields".into()],
     });
@@ -1492,7 +1495,7 @@ for line in sys.stdin:
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.mcp = mcp_cfg;
+    config.stored_config.connectors = mcp_cfg;
 
     let cred_path = credential_store_path(&config.home_dir);
     let mut store = CredentialStoreFile::default();
@@ -1554,7 +1557,7 @@ async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "github-work".into(),
+        connector_id: "github-work".into(),
         events: vec![],
         tools: vec!["list_issues".into()],
     });
@@ -1562,7 +1565,7 @@ async fn persisted_empty_mcp_config_overrides_startup_grants() -> Result<()> {
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.mcp = mcp_cfg;
+    config.stored_config.connectors = mcp_cfg;
     // Simulate removing all MCP grants/installations via persisted config.json while running.
     save_persisted_config_at(
         &persisted_config_path(&config.home_dir),
@@ -1646,7 +1649,7 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "github-work".into(),
+        connector_id: "github-work".into(),
         events: vec![McpEventGrantConfigFile {
             event_name: "github.pr.checks".into(),
             allowed_arguments: BTreeMap::from([("repo".into(), json!("holon-run/holon"))]),
@@ -1658,7 +1661,7 @@ async fn readding_active_subscription_with_updated_options_restarts_worker() -> 
     let mut config = TestConfigBuilder::new()
         .with_control_token(CONTROL_TOKEN)
         .build_retained();
-    config.stored_config.mcp = mcp_cfg;
+    config.stored_config.connectors = mcp_cfg;
 
     let (host, base, server) = spawn_server_with_config(config).await?;
     let client = Client::new();
@@ -1894,25 +1897,25 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     );
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "*".into(),
-        installation_id: "ephemeral-stdio".into(),
+        connector_id: "ephemeral-stdio".into(),
         events: vec![],
         tools: vec!["bump".into()],
     });
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "*".into(),
-        installation_id: "pooled-per-agent".into(),
+        connector_id: "pooled-per-agent".into(),
         events: vec![],
         tools: vec!["bump".into()],
     });
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "pooled-shared".into(),
+        connector_id: "pooled-shared".into(),
         events: vec![],
         tools: vec!["*".into()],
     });
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "agent-b".into(),
-        installation_id: "pooled-shared".into(),
+        connector_id: "pooled-shared".into(),
         events: vec![],
         tools: vec!["bump".into()],
     });
@@ -1922,7 +1925,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
         .build_retained();
     let home = config.home_dir.clone();
     let pooled = mcp_cfg.installations["pooled-per-agent"].clone();
-    config.stored_config.mcp = mcp_cfg;
+    config.stored_config.connectors = mcp_cfg;
 
     let (host, base, server) = spawn_server_with_config(config).await?;
     let client = Client::new();
@@ -1964,7 +1967,7 @@ async fn mcp_stdio_session_pool_reuses_state_enforces_scope_and_evicts_on_stop()
     let pa1 = host
         .mcp_call_tool("default", "pooled-per-agent", "bump", None)
         .await?;
-    let catalog = home.join("mcp/pooled-per-agent");
+    let catalog = home.join("connectors/pooled-per-agent");
     let read_manifest = || -> Result<Value> {
         Ok(serde_json::from_slice(&std::fs::read(
             catalog.join("manifest.json"),
@@ -2058,13 +2061,13 @@ async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disabl
         .insert("pooled-b".into(), make_pooled("browser-profile:alpha"));
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "pooled-a".into(),
+        connector_id: "pooled-a".into(),
         events: vec![],
         tools: vec!["bump".into()],
     });
     mcp_cfg.grants.push(McpAgentGrantConfigFile {
         agent_id: "default".into(),
-        installation_id: "pooled-b".into(),
+        connector_id: "pooled-b".into(),
         events: vec![],
         tools: vec!["bump".into()],
     });
@@ -2074,7 +2077,7 @@ async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disabl
         .build_retained();
     let cfg_path = persisted_config_path(&config.home_dir);
     let mut persisted = HolonConfigFile::default();
-    persisted.mcp = mcp_cfg;
+    persisted.connectors = mcp_cfg;
     save_persisted_config_at(&cfg_path, &persisted)?;
 
     let cred_path = credential_store_path(&config.home_dir);
@@ -2141,7 +2144,7 @@ async fn mcp_session_pool_evicts_on_credential_rotation_exclusive_key_and_disabl
 
     // Disabling pooled-b in config.json immediately rejects calls and evicts the lingering session.
     persisted
-        .mcp
+        .connectors
         .installations
         .get_mut("pooled-b")
         .unwrap()

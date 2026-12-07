@@ -19,6 +19,16 @@ pub fn credential_store_path(home_dir: &Path) -> PathBuf {
     home_dir.join("credentials.json")
 }
 
+pub fn validate_http_connector_credential_profile(profile: &CredentialProfileFile) -> Result<()> {
+    if !profile.headers.is_empty() {
+        return Err(anyhow!(
+            "non-MCP connectors do not support credential profile header templates; \
+             select a Bearer or Basic profile without headers"
+        ));
+    }
+    Ok(())
+}
+
 pub fn set_credential_profile_at(
     path: &Path,
     profile: &str,
@@ -132,7 +142,7 @@ pub fn config_uses_credential_profiles(config: &HolonConfigFile) -> bool {
             .credential_profile
             .is_some()
         || config
-            .mcp
+            .connectors
             .installations
             .values()
             .any(|installation| installation.credential_profile.is_some())

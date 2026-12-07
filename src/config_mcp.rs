@@ -1,18 +1,20 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
-    cli::ConfigMcpCommands,
+    cli::{ConfigConnectorCommands, ConnectorSessionScope},
     config::{
-        load_persisted_config_at, normalize_credential_profile_id, McpAgentGrantConfigFile,
-        McpConfigFile, McpEventGrantConfigFile, McpInstallationConfigFile, McpTransportConfigFile,
-        PersistedConfigTransaction,
+        credential_store_path, load_credential_store_at, load_persisted_config_at,
+        normalize_credential_profile_id, validate_http_connector_credential_profile,
+        McpAgentGrantConfigFile, McpConfigFile, McpEventGrantConfigFile, McpInstallationConfigFile,
+        McpSessionScope, McpTransportConfigFile, PersistedConfigTransaction,
     },
     mcp::schema,
     types::ids::validate_agent_id_format,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-pub(super) async fn handle(command: ConfigMcpCommands) -> Result<()> {
+pub(super) async fn handle(command: ConfigConnectorCommands) -> Result<()> {
     if super::cli_invocation_context()?.is_some() {
         bail!("holon config mcp is a local operator-only command");
     }
@@ -21,8 +23,8 @@ pub(super) async fn handle(command: ConfigMcpCommands) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow!("invalid config path"))?;
     let response = match command {
-        ConfigMcpCommands::List => {
-            let mcp = load_persisted_config_at(&path)?.mcp;
+        ConfigConnectorCommands::List => {
+            let mcp = load_persisted_config_at(&path)?.connectors;
             let installations: Vec<_> = mcp
                 .installations
                 .iter()
@@ -30,13 +32,15 @@ pub(super) async fn handle(command: ConfigMcpCommands) -> Result<()> {
                 .collect();
             json!({ "installations": installations })
         }
-        ConfigMcpCommands::Show { installation_id } => {
-            let mcp = load_persisted_config_at(&path)?.mcp;
+        ConfigConnectorCommands::Show {
+            connector_id: installation_id,
+        } => {
+            let mcp = load_persisted_config_at(&path)?.connectors;
             let installation = get_installation(&mcp, &installation_id)?;
             let grants: Vec<_> = mcp
                 .grants
                 .iter()
-                .filter(|grant| grant.installation_id == installation_id)
+                .filter(|grant| grant.connector_id == installation_id)
                 .map(grant_summary)
                 .collect();
             json!({
@@ -44,8 +48,10 @@ pub(super) async fn handle(command: ConfigMcpCommands) -> Result<()> {
                 "grants": grants,
             })
         }
-        ConfigMcpCommands::Sync { installation_id } => {
-            let mcp = load_persisted_config_at(&path)?.mcp;
+        ConfigConnectorCommands::Sync {
+            connector_id: installation_id,
+        } => {
+            let mcp = load_persisted_config_at(&path)?.connectors;
             let chosen = match installation_id.as_deref() {
                 Some(id) => {
                     let installation = get_installation(&mcp, id)?;
@@ -63,31 +69,38 @@ pub(super) async fn handle(command: ConfigMcpCommands) -> Result<()> {
             };
             let mut rows = Vec::new();
             for (id, installation) in chosen {
-                let synced = match schema::sync_installation(home, id, installation).await {
-                    Ok(()) => true,
+                let row = match schema::sync_installation(home, id, installation).await {
+                    Ok(skipped) if !skipped.is_empty() => {
+                        json!({ "installation_id": id, "synced": true, "skipped_operations": skipped })
+                    }
+                    Ok(_) => json!({ "installation_id": id, "synced": true }),
                     Err(error) => {
                         eprintln!("warning: MCP schema sync for {id:?} failed: {error}");
-                        false
+                        json!({ "installation_id": id, "synced": false })
                     }
                 };
-                rows.push(json!({ "installation_id": id, "synced": synced }));
+                rows.push(row);
             }
             json!({ "installations": rows })
         }
         command => {
             let addition = match &command {
-                ConfigMcpCommands::Add {
-                    installation_id, ..
+                ConfigConnectorCommands::Add {
+                    connector_id: installation_id,
+                    ..
                 } => Some(installation_id.clone()),
                 _ => None,
             };
             let removal = match &command {
-                ConfigMcpCommands::Remove { installation_id } => Some(installation_id.clone()),
+                ConfigConnectorCommands::Remove {
+                    connector_id: installation_id,
+                } => Some(installation_id.clone()),
                 _ => None,
             };
             let transaction = PersistedConfigTransaction::begin(&path)?;
             let mut config = transaction.load()?;
-            let response = edit(&mut config.mcp, command)?;
+            let response = edit(home, &mut config.connectors, command)?;
+            config.connectors.validate()?;
             transaction.save(&config)?;
             if let Some(id) = removal {
                 schema::remove_installation_cache(home, &id)?;
@@ -95,8 +108,14 @@ pub(super) async fn handle(command: ConfigMcpCommands) -> Result<()> {
             drop(transaction);
             if let Some((id, installation)) = addition
                 .as_deref()
-                .and_then(|id| config.mcp.installations.get(id).map(|config| (id, config)))
-                .filter(|(_, config)| config.enabled)
+                .and_then(|id| {
+                    config
+                        .connectors
+                        .installations
+                        .get(id)
+                        .map(|config| (id, config))
+                })
+                .filter(|(_, config)| config.enabled && config.transport.is_mcp())
             {
                 if let Err(error) = schema::sync_installation(home, id, installation).await {
                     eprintln!(
@@ -110,12 +129,18 @@ pub(super) async fn handle(command: ConfigMcpCommands) -> Result<()> {
     super::print_json(&response)
 }
 
-fn edit(mcp: &mut McpConfigFile, command: ConfigMcpCommands) -> Result<Value> {
+fn edit(home: &Path, mcp: &mut McpConfigFile, command: ConfigConnectorCommands) -> Result<Value> {
     match command {
-        ConfigMcpCommands::Add {
-            installation_id,
-            stdio,
-            http,
+        ConfigConnectorCommands::Add {
+            connector_id: installation_id,
+            mcp_stdio,
+            mcp_http,
+            openapi,
+            graphql,
+            jsonrpc,
+            schema_url,
+            headers,
+            disabled,
             description,
             args,
             env,
@@ -124,18 +149,35 @@ fn edit(mcp: &mut McpConfigFile, command: ConfigMcpCommands) -> Result<Value> {
             connect_timeout_ms,
             request_timeout_ms,
             close_timeout_ms,
+            idle_ttl_secs,
+            session_scope,
+            exclusive_keys,
         } => {
             super::mcp::validate_segment(&installation_id, "installation ID")?;
-            let transport = match (stdio, http) {
-                (Some(program), None) => McpTransportConfigFile::Stdio { program, args },
-                (None, Some(url)) => McpTransportConfigFile::StreamableHttp { url },
-                _ => bail!("specify exactly one of --stdio or --http"),
+            let transport = match (mcp_stdio, mcp_http, openapi, graphql, jsonrpc) {
+                (Some(program), None, None, None, None) => {
+                    McpTransportConfigFile::Stdio { program, args }
+                }
+                (None, Some(url), None, None, None) => {
+                    McpTransportConfigFile::StreamableHttp { url }
+                }
+                (None, None, Some(url), None, None) => McpTransportConfigFile::Openapi {
+                    url,
+                    schema_url,
+                    headers: parse_pairs(&headers, "--header", str::to_owned)?,
+                },
+                (None, None, None, Some(url), None) => McpTransportConfigFile::Graphql { url },
+                (None, None, None, None, Some(url)) => {
+                    McpTransportConfigFile::Jsonrpc { url, schema_url }
+                }
+                _ => bail!("specify exactly one connector transport"),
             };
             let installation = McpInstallationConfigFile {
-                enabled: mcp
-                    .installations
-                    .get(&installation_id)
-                    .is_none_or(|old| old.enabled),
+                enabled: !disabled
+                    && mcp
+                        .installations
+                        .get(&installation_id)
+                        .is_none_or(|old| old.enabled),
                 description,
                 transport,
                 credential_profile: credential
@@ -147,37 +189,50 @@ fn edit(mcp: &mut McpConfigFile, command: ConfigMcpCommands) -> Result<Value> {
                 connect_timeout_ms,
                 request_timeout_ms,
                 close_timeout_ms,
-                idle_ttl_secs: None,
-                session_scope: None,
-                exclusive_keys: Vec::new(),
+                idle_ttl_secs,
+                session_scope: session_scope.map(|scope| match scope {
+                    ConnectorSessionScope::PerAgent => McpSessionScope::PerAgent,
+                    ConnectorSessionScope::Shared => McpSessionScope::Shared,
+                }),
+                exclusive_keys,
             };
             installation.validate(&installation_id)?;
+            validate_credential_binding(home, &installation)?;
             let response = installation_summary(&installation_id, &installation);
             mcp.installations.insert(installation_id, installation);
             Ok(response)
         }
-        ConfigMcpCommands::Enable { installation_id } => set_enabled(mcp, &installation_id, true),
-        ConfigMcpCommands::Disable { installation_id } => set_enabled(mcp, &installation_id, false),
-        ConfigMcpCommands::Remove { installation_id } => {
+        ConfigConnectorCommands::Enable {
+            connector_id: installation_id,
+        } => set_enabled(mcp, &installation_id, true),
+        ConfigConnectorCommands::Disable {
+            connector_id: installation_id,
+        } => set_enabled(mcp, &installation_id, false),
+        ConfigConnectorCommands::Remove {
+            connector_id: installation_id,
+        } => {
             get_installation(mcp, &installation_id)?;
             mcp.installations.remove(&installation_id);
             let before = mcp.grants.len();
             mcp.grants
-                .retain(|grant| grant.installation_id != installation_id);
+                .retain(|grant| grant.connector_id != installation_id);
             Ok(json!({
                 "installation_id": installation_id,
                 "removed": true,
                 "removed_grants": before - mcp.grants.len(),
             }))
         }
-        ConfigMcpCommands::Grant {
-            agent_id,
-            installation_id,
+        ConfigConnectorCommands::Grant {
+            target,
             tools,
             events,
             allow_args,
             delivery,
         } => {
+            let (agent_id, installation_id) = match (target.agent, target.connector, target.agent_id, target.installation_id) {
+                (Some(agent), Some(id), None, None) | (None, None, Some(agent), Some(id)) => (agent, id),
+                _ => bail!("specify --agent and --connector together, or use both legacy positional arguments"),
+            };
             validate_agent_selector(&agent_id)?;
             if events.is_empty() && (!allow_args.is_empty() || !delivery.is_empty()) {
                 bail!("--allow-arg and --delivery require --event");
@@ -198,23 +253,46 @@ fn edit(mcp: &mut McpConfigFile, command: ConfigMcpCommands) -> Result<Value> {
                     allowed_delivery: allowed_delivery.clone(),
                 })
                 .collect();
+            validate_credential_binding(home, get_installation(mcp, &installation_id)?)?;
             mcp.upsert_grant(&agent_id, &installation_id, &tools, &grants)?;
             Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "granted": true }))
         }
-        ConfigMcpCommands::Revoke {
-            agent_id,
-            installation_id,
+        ConfigConnectorCommands::Revoke {
+            target,
             tools,
             events,
         } => {
+            let (agent_id, installation_id) = match (target.agent, target.connector, target.agent_id, target.installation_id) {
+                (Some(agent), Some(id), None, None) | (None, None, Some(agent), Some(id)) => (agent, id),
+                _ => bail!("specify --agent and --connector together, or use both legacy positional arguments"),
+            };
             validate_agent_selector(&agent_id)?;
             mcp.revoke_grant(&agent_id, &installation_id, &tools, &events)?;
             Ok(json!({ "agent_id": agent_id, "installation_id": installation_id, "revoked": true }))
         }
-        ConfigMcpCommands::List
-        | ConfigMcpCommands::Show { .. }
-        | ConfigMcpCommands::Sync { .. } => unreachable!(),
+        ConfigConnectorCommands::List
+        | ConfigConnectorCommands::Show { .. }
+        | ConfigConnectorCommands::Sync { .. } => unreachable!(),
     }
+}
+
+fn validate_credential_binding(
+    home: &Path,
+    installation: &McpInstallationConfigFile,
+) -> Result<()> {
+    if installation.transport.is_mcp() {
+        return Ok(());
+    }
+    let Some(profile_id) = &installation.credential_profile else {
+        return Ok(());
+    };
+    let store = load_credential_store_at(&credential_store_path(home)).map_err(|_| {
+        anyhow!("cannot validate connector credentials; check the Holon credential store")
+    })?;
+    let profile = store.profiles.get(profile_id).ok_or_else(|| {
+        anyhow!("connector credential profile is missing; configure it before installing or granting the connector")
+    })?;
+    validate_http_connector_credential_profile(profile)
 }
 
 fn get_installation<'a>(mcp: &'a McpConfigFile, id: &str) -> Result<&'a McpInstallationConfigFile> {
@@ -289,4 +367,127 @@ fn parse_pairs<T>(
         }
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use holon::config::{write_credential_profile_at, CredentialKind, CredentialProfileFile};
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: ConfigConnectorCommands,
+    }
+
+    fn command(args: &[&str]) -> ConfigConnectorCommands {
+        TestCli::try_parse_from(std::iter::once("connector").chain(args.iter().copied()))
+            .expect("valid connector command")
+            .command
+    }
+
+    #[test]
+    fn openapi_add_rejects_reserved_static_header_names_without_echoing_values() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut config = McpConfigFile::default();
+        let error = edit(
+            home.path(),
+            &mut config,
+            command(&[
+                "add",
+                "service",
+                "--openapi",
+                "https://api.example.invalid",
+                "--header",
+                "hOsT=fixture-value",
+            ]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("hOsT"));
+        assert!(error.contains("reserved"));
+        assert!(!error.contains("fixture-value"));
+        assert!(config.installations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn credential_header_templates_are_rejected_on_add_and_grant_for_non_mcp() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = credential_store_path(home.path());
+        let mut profile =
+            CredentialProfileFile::new(CredentialKind::BearerToken, "test-secret".into());
+        for transport in ["--openapi", "--graphql", "--jsonrpc"] {
+            let mut config = McpConfigFile::default();
+            let add = [
+                "add",
+                "service",
+                transport,
+                "https://api.example.invalid",
+                "--credential",
+                "test",
+            ];
+            let grant = [
+                "grant",
+                "--agent",
+                "agent-a",
+                "--connector",
+                "service",
+                "--tool",
+                "read",
+            ];
+
+            profile
+                .headers
+                .insert("x-test-header".into(), "test-template".into());
+            write_credential_profile_at(&path, "test", profile.clone())?;
+            let error = edit(home.path(), &mut config, command(&add))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("select a Bearer or Basic profile without headers"));
+            for value in ["test-secret", "test-template", "x-test-header"] {
+                assert!(!error.contains(value));
+            }
+            assert!(config.installations.is_empty());
+
+            // An operator can add a valid profile, then rotate it before granting.
+            let templates = std::mem::take(&mut profile.headers);
+            write_credential_profile_at(&path, "test", profile.clone())?;
+            edit(home.path(), &mut config, command(&add))?;
+            profile.headers = templates;
+            write_credential_profile_at(&path, "test", profile.clone())?;
+            let error = edit(home.path(), &mut config, command(&grant))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("select a Bearer or Basic profile without headers"));
+            for value in ["test-secret", "test-template", "x-test-header"] {
+                assert!(!error.contains(value));
+            }
+            assert!(config.grants.is_empty());
+        }
+
+        let mut config = McpConfigFile::default();
+        let add = [
+            "add",
+            "service",
+            "--mcp-http",
+            "https://api.example.invalid",
+            "--credential",
+            "test",
+        ];
+        let grant = [
+            "grant",
+            "--agent",
+            "agent-a",
+            "--connector",
+            "service",
+            "--tool",
+            "read",
+        ];
+        edit(home.path(), &mut config, command(&add))?;
+        edit(home.path(), &mut config, command(&grant))?;
+        assert_eq!(config.grants.len(), 1);
+        Ok(())
+    }
 }

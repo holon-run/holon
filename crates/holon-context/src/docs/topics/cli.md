@@ -96,6 +96,31 @@ Use the local `holon` CLI as a machine-readable control-plane surface only when 
    grant still covers the removed rights. Affected subscriptions stop and
    must be added again after restoring access.
 
+### Schema-based connectors
+
+Connector tool arguments are data. OpenAPI file and binary inputs are not
+supported: Holon does not interpret an argument as a local path, expand `~`
+or globs, or open a file to populate the request. An operator can still
+specify a local schema document with `--schema-url`. Remote schema documents
+must be accessible without the installation's credentials. Holon checks
+the initial target declared by Swagger 2.0 or the first OpenRPC server
+against the installation URL's origin before using the checked document.
+
+For OpenAPI, GraphQL, and JSON-RPC, `holon config connector add` and `grant`
+reject a credential profile with header templates. Use static OpenAPI headers
+only for non-sensitive values. Reserved request headers are rejected in both
+static configuration and OpenAPI operations; unsupported HTTP methods are not
+exposed. `holon config connector sync` reports skipped operations.
+
+Bearer and Basic profiles work with all three protocols, including GraphQL
+discovery. UXC binds managed requests to the installed origin (scheme, host,
+and effective port) and rejects redirects, even on that origin. Configure the
+final endpoint URL. OpenAPI and OpenRPC schema discovery remains anonymous, and
+profiles with custom credential headers are not supported. Anonymous requests
+can follow redirects; a redirect that preserves the method can forward the
+request body and static headers. Do not put secrets in either. MCP credential
+behavior is unchanged.
+
 ### OAuth for remote MCP servers
 
 On a desktop, run `holon config credentials oauth login <profile>

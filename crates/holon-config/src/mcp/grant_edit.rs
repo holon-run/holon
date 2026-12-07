@@ -5,8 +5,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn config() -> McpConfigFile {
-        let mut config = McpConfigFile::default();
+    fn config() -> ConnectorConfigFile {
+        let mut config = ConnectorConfigFile::default();
         config.installations.insert(
             "plugin".into(),
             serde_json::from_value(json!({"transport": "stdio", "program": "mock"})).unwrap(),
@@ -85,7 +85,7 @@ mod tests {
 }
 use anyhow::bail;
 
-impl McpConfigFile {
+impl ConnectorConfigFile {
     /// Upsert the named rights without changing unrelated rights, even in
     /// configs with historical duplicate exact-agent rows.
     pub fn upsert_grant(
@@ -113,13 +113,13 @@ impl McpConfigFile {
             }
         }
 
-        let exact = |grant: &McpAgentGrantConfigFile| {
-            grant.agent_id == agent_id && grant.installation_id == installation_id
+        let exact = |grant: &ConnectorAgentGrantConfigFile| {
+            grant.agent_id == agent_id && grant.connector_id == installation_id
         };
         let first = self.grants.iter().position(exact).unwrap_or_else(|| {
-            self.grants.push(McpAgentGrantConfigFile {
+            self.grants.push(ConnectorAgentGrantConfigFile {
                 agent_id: agent_id.into(),
-                installation_id: installation_id.into(),
+                connector_id: installation_id.into(),
                 tools: Vec::new(),
                 events: Vec::new(),
             });
@@ -171,8 +171,8 @@ impl McpConfigFile {
         for event in events {
             check_name(event, "event", false)?;
         }
-        let exact = |grant: &McpAgentGrantConfigFile| {
-            grant.agent_id == agent_id && grant.installation_id == installation_id
+        let exact = |grant: &ConnectorAgentGrantConfigFile| {
+            grant.agent_id == agent_id && grant.connector_id == installation_id
         };
         if !self.grants.iter().any(exact) {
             bail!("no exact MCP grant for agent '{agent_id}' on '{installation_id}'");
@@ -225,7 +225,7 @@ impl McpConfigFile {
         }
         candidate.retain(|grant| !exact(grant) || !is_empty(grant));
         for grant in candidate.iter().filter(|grant| {
-            grant.installation_id == installation_id
+            grant.connector_id == installation_id
                 && (agent_id == "*" || grant.matches_agent(agent_id))
         }) {
             let tool_overlap = removed_tools.iter().any(|removed| {
@@ -273,7 +273,7 @@ fn check_name(value: &str, kind: &str, allow_wildcard: bool) -> Result<()> {
     Ok(())
 }
 
-fn is_empty(grant: &McpAgentGrantConfigFile) -> bool {
+fn is_empty(grant: &ConnectorAgentGrantConfigFile) -> bool {
     grant.tools.is_empty() && grant.events.is_empty()
 }
 

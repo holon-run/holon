@@ -1,6 +1,6 @@
 //! Local public MCP catalogs. Connection options are never part of a snapshot.
 
-use super::{credentials::build_connect_options, McpHostError, McpToolSummary};
+use super::{credentials::build_connect_options, http_catalog, McpHostError, McpToolSummary};
 use anyhow::{ensure, Context, Result};
 use holon_config::{load_persisted_config_at, persisted_config_path, McpInstallationConfigFile};
 use serde::{Deserialize, Serialize};
@@ -84,8 +84,10 @@ pub(crate) fn installation_component(id: &str) -> String {
     }
 }
 
+pub(super) const CATALOG_ROOT: &str = "connectors";
+
 pub(crate) fn catalog_dir(home: &Path, id: &str) -> PathBuf {
-    home.join("mcp").join(installation_component(id))
+    home.join(CATALOG_ROOT).join(installation_component(id))
 }
 
 pub(crate) fn read_manifest(home: &Path, id: &str) -> Result<Option<Manifest>> {
@@ -210,7 +212,7 @@ pub(crate) fn render_index<'a>(
 }
 
 fn cache_lock(home: &Path) -> Result<File> {
-    let root = home.join("mcp");
+    let root = home.join(CATALOG_ROOT);
     fs::create_dir_all(&root)?;
     let file = OpenOptions::new()
         .create(true)
@@ -264,11 +266,15 @@ fn swap_dirs(_: &Path, _: &Path) -> std::io::Result<()> {
 
 pub fn remove_installation_cache(home: &Path, id: &str) -> Result<()> {
     let _lock = cache_lock(home)?;
-    match fs::remove_dir_all(catalog_dir(home, id)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+    let legacy = home.join("mcp").join(installation_component(id));
+    for dir in [catalog_dir(home, id), legacy] {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
+    Ok(())
 }
 
 fn tool_definitions(tools: &[McpTool]) -> Result<BTreeMap<String, Value>> {
@@ -282,9 +288,20 @@ fn tool_definitions(tools: &[McpTool]) -> Result<BTreeMap<String, Value>> {
                 input_schema: tool.input_schema.clone(),
                 output_schema: tool.output_schema.clone(),
             };
-            Ok((tool.name.clone(), serde_json::to_value(schema)?))
+            summary_definition(&schema)
         })
         .collect()
+}
+
+fn summary_definition(tool: &McpToolSummary) -> Result<(String, Value)> {
+    Ok((tool.name.clone(), serde_json::to_value(tool)?))
+}
+
+fn mcp_server_info(discovery: &McpDiscovery) -> Option<ServerInfo> {
+    discovery.server_info.as_ref().map(|info| ServerInfo {
+        name: info.name.clone(),
+        version: info.version.clone(),
+    })
 }
 
 pub(super) fn tools_need_refresh(home: &Path, id: &str, tools: &[McpTool]) -> Result<bool> {
@@ -305,7 +322,7 @@ pub(super) fn write_tools(
         home,
         id,
         installation,
-        discovery,
+        mcp_server_info(discovery),
         tool_definitions(tools)?,
         None,
     )
@@ -315,7 +332,7 @@ fn write_catalog(
     home: &Path,
     id: &str,
     installation: &McpInstallationConfigFile,
-    discovery: &McpDiscovery,
+    server_info: Option<ServerInfo>,
     tools: BTreeMap<String, Value>,
     events: Option<BTreeMap<String, Value>>,
 ) -> Result<()> {
@@ -323,16 +340,16 @@ fn write_catalog(
     let config = persisted_config_path(home);
     if config.try_exists()? {
         ensure!(
-            load_persisted_config_at(&config)?.mcp.installations.get(id) == Some(installation),
-            "MCP installation changed during schema discovery"
+            load_persisted_config_at(&config)?
+                .connectors
+                .installations
+                .get(id)
+                == Some(installation),
+            "connector installation changed during schema discovery"
         );
     }
     let dir = catalog_dir(home, id);
     let old = read_manifest(home, id).ok().flatten();
-    let server_info = discovery.server_info.as_ref().map(|info| ServerInfo {
-        name: info.name.clone(),
-        version: info.version.clone(),
-    });
     let tools_digest = digest(serde_json::to_vec(&tools)?);
     let transport = installation.transport.kind_str();
     let same_server = old
@@ -414,12 +431,41 @@ pub async fn sync_installation(
     home: &Path,
     id: &str,
     installation: &McpInstallationConfigFile,
-) -> Result<(), McpHostError> {
+) -> Result<BTreeMap<String, String>, McpHostError> {
+    if !installation.transport.is_mcp() {
+        let discovery = http_catalog::discover(home, id, installation, Arc::default()).await?;
+        write_http_catalog(home, id, installation, discovery.service, &discovery.tools)?;
+        return Ok(discovery.skipped_operations);
+    }
     let options = build_connect_options(home, id, installation, Arc::default()).await?;
     let mut client = McpClient::connect(options).await?;
     let result = sync_connected(home, id, installation, &mut client).await;
     let _ = client.close().await;
-    result
+    result.map(|()| BTreeMap::new())
+}
+
+pub(super) fn write_http_catalog(
+    home: &Path,
+    id: &str,
+    installation: &McpInstallationConfigFile,
+    service: uxc_client::ServiceInfo,
+    tools: &[McpToolSummary],
+) -> Result<()> {
+    let server_info = service.title.map(|name| ServerInfo {
+        name,
+        version: service.version.unwrap_or_default(),
+    });
+    write_catalog(
+        home,
+        id,
+        installation,
+        server_info,
+        tools
+            .iter()
+            .map(summary_definition)
+            .collect::<Result<_>>()?,
+        Some(BTreeMap::new()),
+    )
 }
 
 async fn sync_connected(
@@ -438,7 +484,7 @@ async fn sync_connected(
         home,
         id,
         installation,
-        &discovery,
+        mcp_server_info(&discovery),
         tool_definitions(&tools)?,
         Some(events),
     )?;
