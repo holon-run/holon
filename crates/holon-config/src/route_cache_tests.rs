@@ -245,41 +245,26 @@ fn route_cache_precedence_covers_both_boolean_directions_and_null_inheritance() 
     }
 }
 
-#[test]
-fn route_cache_dashscope_glm53_default_is_scoped_and_overridable() {
+fn assert_builtin_cache_disabled_and_overridable(route: &str, legacy_provider: &str) {
     let mut catalog = cache_catalog();
-    let route = "dashscope@token-plan/glm-5.3";
     assert_eq!(
         cache_policy(&catalog, route),
         ResolvedAnthropicCachePolicy {
             cache_control: false,
             source: AnthropicCacheControlSource::RouteBuiltin,
-        }
+        },
+        "case=route_builtin:{route}"
     );
-    for peer in [
-        "dashscope@default/glm-5.3",
-        "dashscope@token-plan/glm-5.1",
-        "dashscope@token-plan/glm-5.2",
-        "dashscope@token-plan/qwen3.7-max",
-    ] {
-        assert_eq!(
-            cache_policy(&catalog, peer),
-            ResolvedAnthropicCachePolicy {
-                cache_control: true,
-                source: AnthropicCacheControlSource::EndpointBuiltin,
-            },
-            "{peer}"
-        );
-    }
     catalog
         .provider_cache_overrides
-        .insert(ProviderId::parse("dashscope-token-plan").unwrap(), true);
+        .insert(ProviderId::parse(legacy_provider).unwrap(), true);
     assert_eq!(
         cache_policy(&catalog, route),
         ResolvedAnthropicCachePolicy {
             cache_control: true,
             source: AnthropicCacheControlSource::ProviderOverride,
-        }
+        },
+        "case=provider_override:{route}"
     );
     for enabled in [false, true] {
         catalog.model_route_overrides.insert(
@@ -291,127 +276,62 @@ fn route_cache_dashscope_glm53_default_is_scoped_and_overridable() {
             ResolvedAnthropicCachePolicy {
                 cache_control: enabled,
                 source: AnthropicCacheControlSource::RouteOverride,
-            }
+            },
+            "case=route_override_{enabled}:{route}"
         );
     }
 }
 
 #[test]
-fn route_cache_dashscope_deepseek_defaults_are_exact_and_overridable() {
-    for route in [
-        "dashscope@token-plan/deepseek-v4.1-flash",
-        "dashscope@token-plan/deepseek-v4-flash-0731",
-        "dashscope@token-plan/deepseek-v4.1-flash-1017",
+fn route_cache_builtin_route_defaults_are_scoped_and_overridable() {
+    for (route, legacy_provider) in [
+        ("dashscope@token-plan/glm-5.3", "dashscope-token-plan"),
+        (
+            "dashscope@token-plan/deepseek-v4.1-flash",
+            "dashscope-token-plan",
+        ),
+        (
+            "dashscope@token-plan/deepseek-v4-flash-0731",
+            "dashscope-token-plan",
+        ),
+        (
+            "dashscope@token-plan/deepseek-v4.1-flash-1017",
+            "dashscope-token-plan",
+        ),
+        ("minimax@default/MiniMax-M3", "minimax"),
+        ("minimax@default/MiniMax-M3.1-Flash", "minimax"),
+        ("minimax@m-plan/MiniMax-M3.1-Flash", "minimax-m-plan"),
+        (
+            "minimax@m-plan/MiniMax-M3.1-Flash-Preview",
+            "minimax-m-plan",
+        ),
+        ("minimax-cn@default/MiniMax-M3", "minimax-cn"),
+        ("minimax-cn@default/MiniMax-M3.1-Flash", "minimax-cn"),
+        ("minimax-cn@m-plan/MiniMax-M3.1-Flash", "minimax-cn-m-plan"),
+        (
+            "minimax-cn@m-plan/MiniMax-M3.1-Flash-Preview",
+            "minimax-cn-m-plan",
+        ),
     ] {
-        let mut catalog = cache_catalog();
-        assert_eq!(
-            cache_policy(&catalog, route),
-            ResolvedAnthropicCachePolicy {
-                cache_control: false,
-                source: AnthropicCacheControlSource::RouteBuiltin,
-            }
-        );
-        for peer in [
-            "dashscope@default/deepseek-v4.1-flash",
-            "dashscope@default/deepseek-v4-flash-0731",
-            "dashscope@default/deepseek-v4.1-flash-1017",
-            "dashscope@token-plan/deepseek-v4-flash",
-            "dashscope@token-plan/deepseek-v3.2",
-            "dashscope@token-plan/qwen3.8-flash",
-        ] {
-            assert_eq!(
-                cache_policy(&catalog, peer),
-                ResolvedAnthropicCachePolicy {
-                    cache_control: true,
-                    source: AnthropicCacheControlSource::EndpointBuiltin,
-                },
-                "{peer}"
-            );
-        }
-        catalog
-            .provider_cache_overrides
-            .insert(ProviderId::parse("dashscope-token-plan").unwrap(), true);
-        assert_eq!(
-            cache_policy(&catalog, route),
-            ResolvedAnthropicCachePolicy {
-                cache_control: true,
-                source: AnthropicCacheControlSource::ProviderOverride,
-            }
-        );
-        for enabled in [false, true] {
-            catalog.model_route_overrides.insert(
-                ModelRouteRef::parse(route).unwrap(),
-                cache_override(Some(enabled)),
-            );
-            assert_eq!(
-                cache_policy(&catalog, route),
-                ResolvedAnthropicCachePolicy {
-                    cache_control: enabled,
-                    source: AnthropicCacheControlSource::RouteOverride,
-                }
-            );
-        }
+        assert_builtin_cache_disabled_and_overridable(route, legacy_provider);
     }
-}
 
-#[test]
-fn route_cache_minimax_m3_defaults_are_exact_and_overridable() {
-    for (provider, subscription_provider) in [
-        ("minimax", "minimax-m-plan"),
-        ("minimax-cn", "minimax-cn-m-plan"),
-    ] {
-        for (endpoint, legacy_provider, model) in [
-            ("default", provider, "MiniMax-M3"),
-            ("default", provider, "MiniMax-M3.1-Flash"),
-            ("m-plan", subscription_provider, "MiniMax-M3.1-Flash"),
-            (
-                "m-plan",
-                subscription_provider,
-                "MiniMax-M3.1-Flash-Preview",
-            ),
-        ] {
-            let mut catalog = cache_catalog();
-            let route = format!("{provider}@{endpoint}/{model}");
-            assert_eq!(
-                cache_policy(&catalog, &route),
-                ResolvedAnthropicCachePolicy {
-                    cache_control: false,
-                    source: AnthropicCacheControlSource::RouteBuiltin,
-                },
-                "{route}"
-            );
-            catalog
-                .provider_cache_overrides
-                .insert(ProviderId::parse(legacy_provider).unwrap(), true);
-            assert_eq!(
-                cache_policy(&catalog, &route),
-                ResolvedAnthropicCachePolicy {
-                    cache_control: true,
-                    source: AnthropicCacheControlSource::ProviderOverride,
-                }
-            );
-            for enabled in [false, true] {
-                catalog.model_route_overrides.insert(
-                    ModelRouteRef::parse(&route).unwrap(),
-                    cache_override(Some(enabled)),
-                );
-                assert_eq!(
-                    cache_policy(&catalog, &route),
-                    ResolvedAnthropicCachePolicy {
-                        cache_control: enabled,
-                        source: AnthropicCacheControlSource::RouteOverride,
-                    }
-                );
-            }
-        }
-    }
     let catalog = cache_catalog();
     for peer in [
+        "dashscope@default/glm-5.3",
+        "dashscope@token-plan/glm-5.1",
+        "dashscope@token-plan/glm-5.2",
+        "dashscope@token-plan/qwen3.7-max",
+        "dashscope@default/deepseek-v4.1-flash",
+        "dashscope@default/deepseek-v4-flash-0731",
+        "dashscope@default/deepseek-v4.1-flash-1017",
+        "dashscope@token-plan/deepseek-v4-flash",
+        "dashscope@token-plan/deepseek-v3.2",
+        "dashscope@token-plan/qwen3.8-flash",
         "minimax@default/MiniMax-M2.5",
         "minimax@default/MiniMax-M2.7",
         "minimax-cn@default/unreviewed",
         "minimax@m-plan/unreviewed",
-        "dashscope@token-plan/glm-5.1",
     ] {
         assert_eq!(
             cache_policy(&catalog, peer),
@@ -419,7 +339,7 @@ fn route_cache_minimax_m3_defaults_are_exact_and_overridable() {
                 cache_control: true,
                 source: AnthropicCacheControlSource::EndpointBuiltin,
             },
-            "{peer}"
+            "case=peer_endpoint_builtin:{peer}"
         );
     }
 }
@@ -544,10 +464,14 @@ fn checked_route_resolution_reports_unknown_endpoint_with_available_list() {
     let message = error.to_string();
     assert!(message.contains("acme@nope/qwen3.8-flash"), "{message}");
     assert!(message.contains("magpie"), "{message}");
-    // The checked Option entry stays a lossy probe for capability discovery.
+    // The checked Option entry stays a lossy probe for capability discovery,
+    // and model_override_unresolved flags only missing endpoints.
     assert!(catalog
         .resolve_explicit_model_metadata(&context, &missing)
         .is_none());
+    assert!(!catalog.model_override_unresolved(&context, None));
+    assert!(!catalog.model_override_unresolved(&context, Some(&valid)));
+    assert!(catalog.model_override_unresolved(&context, Some(&missing)));
 }
 
 #[test]
@@ -580,17 +504,6 @@ fn checked_route_resolution_flags_plan_alias_provider() {
     let message = error.to_string();
     assert!(message.contains("plan alias"), "{message}");
     assert!(message.contains("acme@magpie/qwen3.8-flash"), "{message}");
-}
-
-#[test]
-fn model_override_unresolved_only_flags_missing_endpoints() {
-    let catalog = catalog_with_custom_endpoint();
-    let context = ContextConfig::default();
-    assert!(!catalog.model_override_unresolved(&context, None));
-    let valid = ModelRouteRef::parse("acme@magpie/qwen3.8-flash").unwrap();
-    assert!(!catalog.model_override_unresolved(&context, Some(&valid)));
-    let missing = ModelRouteRef::parse("acme@nope/qwen3.8-flash").unwrap();
-    assert!(catalog.model_override_unresolved(&context, Some(&missing)));
 }
 
 #[test]

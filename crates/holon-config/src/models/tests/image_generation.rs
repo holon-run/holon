@@ -2,85 +2,99 @@ use super::*;
 use holon_model_catalog::ModelCapabilityOverride;
 
 #[test]
-fn runtime_model_catalog_resolves_image_generation_route() {
-    let fixture = catalog_fixture("arcee/trinity-mini", &["openai/gpt-image-2"]);
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let route = catalog
-        .select_generate_image_route(&ContextConfig::default(), None, None)
-        .unwrap();
-
-    assert_eq!(route.model_ref.as_string(), "openai/gpt-image-2");
-    assert_eq!(
-        route.requested_capability,
-        ModelRouteCapability::ImageGeneration
-    );
-    assert_eq!(route.endpoint.provider.as_str(), "openai");
-    assert_eq!(route.endpoint.endpoint.as_str(), "default");
-}
-
-#[test]
-fn runtime_model_catalog_resolves_xai_imagine_image_generation_route() {
-    let mut fixture = catalog_fixture("openai/gpt-5.4", &[]);
-    let xai = ProviderId::parse("xai").unwrap();
+fn select_generate_image_resolves_turn_chain_and_builtin_provider_routes() {
     let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
-    fixture
-        .providers
-        .insert(xai.clone(), built_ins.get(&xai).unwrap().clone());
-    fixture.image_generation_model = Some(route_ref("xai@default/grok-imagine-image-2.0"));
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
+    for (
+        case,
+        default_model,
+        fallbacks,
+        extra_provider,
+        explicit_image_model,
+        expected_model_route,
+        expected_legacy_ref,
+        expected_provider,
+    ) in [
+        (
+            "openai_turn_chain",
+            "arcee/trinity-mini",
+            &["openai/gpt-image-2"][..],
+            None,
+            None,
+            "openai@default/gpt-image-2",
+            "openai/gpt-image-2",
+            "openai",
+        ),
+        (
+            "xai_explicit_imagine",
+            "openai/gpt-5.4",
+            &[][..],
+            Some("xai"),
+            Some("xai@default/grok-imagine-image-2.0"),
+            "xai@default/grok-imagine-image-2.0",
+            "xai/grok-imagine-image-2.0",
+            "xai",
+        ),
+        (
+            "volcengine_turn_chain_seedream",
+            "openai/gpt-5.4",
+            &["volcengine/doubao-seedream-5.0-lite"][..],
+            Some("volcengine"),
+            None,
+            "volcengine@default/doubao-seedream-5.0-lite",
+            "volcengine/doubao-seedream-5.0-lite",
+            "volcengine",
+        ),
+        (
+            "volcengine_explicit_canonical_seedream",
+            "openai@default/gpt-5.4",
+            &[][..],
+            Some("volcengine"),
+            Some("volcengine@default/doubao-seedream-5.0-lite"),
+            "volcengine@default/doubao-seedream-5.0-lite",
+            "volcengine/doubao-seedream-5.0-lite",
+            "volcengine",
+        ),
+    ] {
+        let mut fixture = catalog_fixture(default_model, fallbacks);
+        if let Some(provider_name) = extra_provider {
+            let provider_id = ProviderId::parse(provider_name).unwrap();
+            fixture
+                .providers
+                .insert(provider_id.clone(), built_ins[&provider_id].clone());
+        }
+        fixture.image_generation_model = explicit_image_model.map(route_ref);
+        let catalog = RuntimeModelCatalog::from_config(&fixture);
 
-    let route = catalog
-        .select_generate_image_route(&ContextConfig::default(), None, None)
-        .unwrap();
+        let selected = catalog
+            .select_generate_image_model(&ContextConfig::default(), None, None)
+            .unwrap_or_else(|| panic!("case={case}: expected selected model"));
+        assert_eq!(selected.as_string(), expected_model_route, "case={case}");
 
-    assert_eq!(route.model_ref.as_string(), "xai/grok-imagine-image-2.0");
-    assert_eq!(
-        route.requested_capability,
-        ModelRouteCapability::ImageGeneration
-    );
-    assert_eq!(route.endpoint.provider.as_str(), "xai");
-    assert_eq!(route.endpoint.endpoint.as_str(), "default");
-}
-
-#[test]
-fn runtime_model_catalog_resolves_legacy_multi_endpoint_provider_identity() {
-    let mut fixture = catalog_fixture("openai/gpt-5.4", &["volcengine/doubao-seedream-5.0-lite"]);
-    let legacy_provider = ProviderId::parse("volcengine").unwrap();
-    let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
-    fixture.providers.insert(
-        legacy_provider.clone(),
-        built_ins.get(&legacy_provider).unwrap().clone(),
-    );
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let route = catalog
-        .select_generate_image_route(&ContextConfig::default(), None, None)
-        .unwrap();
-
-    assert_eq!(
-        route.model_ref.as_string(),
-        "volcengine/doubao-seedream-5.0-lite"
-    );
-    assert_eq!(
-        route.requested_capability,
-        ModelRouteCapability::ImageGeneration
-    );
-    assert_eq!(route.endpoint.provider.as_str(), "volcengine");
-    assert_eq!(route.endpoint.endpoint.as_str(), "default");
-    assert_eq!(route.endpoint.runtime_config.id.as_str(), "volcengine");
-}
-
-#[test]
-fn generate_image_selection_auto_uses_turn_chain() {
-    let fixture = catalog_fixture("arcee/trinity-mini", &["openai/gpt-image-2"]);
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let selected = catalog
-        .select_generate_image_model(&ContextConfig::default(), None, None)
-        .unwrap();
-
-    assert_eq!(selected.as_string(), "openai@default/gpt-image-2");
+        let route = catalog
+            .select_generate_image_route(&ContextConfig::default(), None, None)
+            .unwrap_or_else(|| panic!("case={case}: expected selected route"));
+        assert_eq!(
+            route.model_ref.as_string(),
+            expected_legacy_ref,
+            "case={case}"
+        );
+        assert_eq!(
+            route.requested_capability,
+            ModelRouteCapability::ImageGeneration,
+            "case={case}"
+        );
+        assert_eq!(
+            route.endpoint.provider.as_str(),
+            expected_provider,
+            "case={case}"
+        );
+        assert_eq!(route.endpoint.endpoint.as_str(), "default", "case={case}");
+        assert_eq!(
+            route.endpoint.runtime_config.id.as_str(),
+            expected_provider,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -116,27 +130,24 @@ fn generate_image_selection_uses_current_turn_fallback_model() {
 }
 
 #[test]
-fn generate_image_selection_uses_explicit_image_generation_model() {
-    let mut fixture = catalog_fixture("openai@default/gpt-image-2", &[]);
-    fixture.image_generation_model = Some(route_ref("openai-codex@default/gpt-6-sol"));
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
+fn generate_image_selection_explicit_model_requires_image_generation_capability() {
+    for (case, explicit_model, expected) in [
+        (
+            "capable_explicit_model",
+            "openai-codex@default/gpt-6-sol",
+            Some("openai-codex@default/gpt-6-sol"),
+        ),
+        ("incapable_explicit_model", "openai@default/gpt-5.4", None),
+    ] {
+        let mut fixture = catalog_fixture("openai@default/gpt-image-2", &[]);
+        fixture.image_generation_model = Some(route_ref(explicit_model));
+        let catalog = RuntimeModelCatalog::from_config(&fixture);
 
-    let selected = catalog
-        .select_generate_image_model(&ContextConfig::default(), None, None)
-        .unwrap();
-
-    assert_eq!(selected.as_string(), "openai-codex@default/gpt-6-sol");
-}
-
-#[test]
-fn generate_image_selection_requires_explicit_model_capability() {
-    let mut fixture = catalog_fixture("openai@default/gpt-image-2", &[]);
-    fixture.image_generation_model = Some(route_ref("openai@default/gpt-5.4"));
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    assert!(catalog
-        .select_generate_image_model(&ContextConfig::default(), None, None)
-        .is_none());
+        let selected = catalog
+            .select_generate_image_model(&ContextConfig::default(), None, None)
+            .map(|route| route.as_string());
+        assert_eq!(selected.as_deref(), expected, "case={case}");
+    }
 }
 
 #[test]
@@ -174,51 +185,4 @@ fn generate_image_selection_accepts_volcengine_image_openai_seedream() {
         selected.as_string(),
         "volcengine@default/doubao-seedream-5.0-lite"
     );
-}
-
-#[test]
-fn generate_image_selection_accepts_canonical_volcengine_seedream() {
-    let mut fixture = catalog_fixture("openai@default/gpt-5.4", &[]);
-    fixture.image_generation_model = Some(route_ref("volcengine@default/doubao-seedream-5.0-lite"));
-    let legacy_provider = ProviderId::parse("volcengine").unwrap();
-    let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
-    fixture.providers.insert(
-        legacy_provider.clone(),
-        built_ins.get(&legacy_provider).unwrap().clone(),
-    );
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let selected = catalog
-        .select_generate_image_model(&ContextConfig::default(), None, None)
-        .unwrap();
-
-    assert_eq!(
-        selected.as_string(),
-        "volcengine@default/doubao-seedream-5.0-lite"
-    );
-}
-
-#[test]
-fn runtime_model_catalog_resolves_canonical_seedream_route_endpoint() {
-    let mut fixture = catalog_fixture("openai@default/gpt-5.4", &[]);
-    fixture.image_generation_model = Some(route_ref("volcengine@default/doubao-seedream-5.0-lite"));
-    let legacy_provider = ProviderId::parse("volcengine").unwrap();
-    let built_ins = built_in_provider_registry_with_settings(&HashMap::new()).unwrap();
-    fixture.providers.insert(
-        legacy_provider.clone(),
-        built_ins.get(&legacy_provider).unwrap().clone(),
-    );
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let route = catalog
-        .select_generate_image_route(&ContextConfig::default(), None, None)
-        .unwrap();
-
-    assert_eq!(
-        route.model_ref.as_string(),
-        "volcengine/doubao-seedream-5.0-lite"
-    );
-    assert_eq!(route.endpoint.provider.as_str(), "volcengine");
-    assert_eq!(route.endpoint.endpoint.as_str(), "default");
-    assert_eq!(route.endpoint.runtime_config.id.as_str(), "volcengine");
 }

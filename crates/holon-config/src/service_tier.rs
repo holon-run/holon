@@ -244,8 +244,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_fast_mode_is_limited_to_supported_models_on_the_official_endpoint() {
-        let official = official_codex();
+    fn supported_service_tiers_restricts_models_to_official_endpoints() {
+        let official_codex = official_codex();
         // Fast availability is per model, not per provider: newer generations
         // keep arriving after the original list.
         for model in [
@@ -260,30 +260,32 @@ mod tests {
         ] {
             let route = route(&format!("openai-codex@default/{model}"));
             assert_eq!(
-                supported_service_tiers(&route, &official),
+                supported_service_tiers(&route, &official_codex),
                 SupportedServiceTiers {
                     fast: true,
                     ultrafast: false
                 },
-                "{model} should declare Fast but not Ultrafast"
+                "case=codex_fast_{model}"
             );
         }
         assert!(
-            supported_service_tiers(&route("openai-codex@default/gpt-9-unknown"), &official)
-                .is_empty()
+            supported_service_tiers(
+                &route("openai-codex@default/gpt-9-unknown"),
+                &official_codex
+            )
+            .is_empty(),
+            "case=codex_unknown_model"
         );
-
-        let proxy = runtime_config(
+        let codex_proxy = runtime_config(
             ProviderTransportKind::OpenAiCodexResponses,
             "https://gateway.example/v1",
         );
         assert!(
-            supported_service_tiers(&route("openai-codex@default/gpt-6.2-sol"), &proxy).is_empty()
+            supported_service_tiers(&route("openai-codex@default/gpt-6.2-sol"), &codex_proxy)
+                .is_empty(),
+            "case=codex_proxy"
         );
-    }
 
-    #[test]
-    fn openai_api_advertises_fast_and_ultrafast_per_model_on_the_official_endpoint() {
         for transport in [
             ProviderTransportKind::OpenAiResponses,
             ProviderTransportKind::OpenAiChatCompletions,
@@ -294,7 +296,8 @@ mod tests {
                 SupportedServiceTiers {
                     fast: true,
                     ultrafast: true
-                }
+                },
+                "case=openai_ultrafast_{transport:?}"
             );
             // Fast-only: Ultrafast must not leak onto routes that do not list it.
             assert_eq!(
@@ -302,18 +305,23 @@ mod tests {
                 SupportedServiceTiers {
                     fast: true,
                     ultrafast: false
-                }
+                },
+                "case=openai_fast_only_{transport:?}"
             );
             assert!(
                 supported_service_tiers(&route("openai@default/gpt-9-unknown"), &official)
-                    .is_empty()
+                    .is_empty(),
+                "case=openai_unknown_{transport:?}"
             );
         }
-        let proxy = runtime_config(
+        let openai_proxy = runtime_config(
             ProviderTransportKind::OpenAiResponses,
             "https://api.openai.com.evil.example/v1",
         );
-        assert!(supported_service_tiers(&route("openai@default/gpt-6.2-sol"), &proxy).is_empty());
+        assert!(
+            supported_service_tiers(&route("openai@default/gpt-6.2-sol"), &openai_proxy).is_empty(),
+            "case=openai_proxy"
+        );
     }
 
     #[test]
@@ -334,7 +342,10 @@ mod tests {
             .allowed_values(),
             vec!["default", "fast"]
         );
-        assert!(SupportedServiceTiers::default().allowed_values() == vec!["default"]);
+        assert_eq!(
+            SupportedServiceTiers::default().allowed_values(),
+            vec!["default"]
+        );
     }
 
     fn advertised(
@@ -347,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_values_the_route_does_not_advertise() {
+    fn validate_declared_service_tier_enforces_advertised_values_and_presence() {
         let openai = advertised(
             "openai@default/gpt-6.2-sol",
             ProviderTransportKind::OpenAiResponses,
@@ -361,7 +372,7 @@ mod tests {
             assert!(
                 validate_declared_service_tier("openai@default/gpt-6.2-sol", Some(&openai), tier)
                     .is_ok(),
-                "{tier:?} should be accepted on the Ultrafast route"
+                "case=openai_ultrafast_{tier:?}"
             );
         }
 
@@ -381,7 +392,7 @@ mod tests {
             Some(&fast_only),
             ServiceTier::Ultrafast,
         )
-        .expect_err("Fast-only route must reject ultrafast");
+        .expect_err("case=fast_only_rejects_ultrafast");
         let message = error.to_string();
         assert!(message.contains("ultrafast"), "{message}");
         assert!(message.contains("gpt-5.5"), "{message}");
@@ -404,10 +415,7 @@ mod tests {
             ServiceTier::Ultrafast
         )
         .is_err());
-    }
 
-    #[test]
-    fn validation_rejects_routes_without_the_parameter() {
         let proxy = advertised(
             "openai@default/gpt-6.2-sol",
             ProviderTransportKind::OpenAiResponses,

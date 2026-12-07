@@ -83,71 +83,44 @@ fn github_copilot_endpoint_client_id_inherits_oauth_auth() {
 }
 
 #[test]
-fn named_endpoint_client_id_inherits_default_endpoint_auth() {
-    let mut config = HolonConfigFile::default();
-    set_provider_config_key(
-        &mut config,
-        "providers.github-copilot.auth.client_id",
-        "Iv1.root-client",
-    )
-    .unwrap();
+fn endpoint_client_id_inherits_default_or_preserves_existing_endpoint_auth() {
     let id = ProviderId::parse("github-copilot").unwrap();
-    let provider = config.providers.get_mut(&id).unwrap();
-    let mut default_auth = provider.auth.clone();
-    default_auth.profile = Some("copilot-work".into());
-    provider
-        .endpoints
-        .entry(ProviderEndpointId::default_endpoint())
-        .or_default()
-        .auth = Some(default_auth);
-    set_provider_config_key(
-        &mut config,
-        "providers.github-copilot.endpoints.coding.auth.client_id",
-        "Iv1.coding-client",
-    )
-    .unwrap();
-    let endpoint_id = ProviderEndpointId::parse("coding").unwrap();
-    assert_copilot_oauth_auth(
-        config.providers[&id].endpoints[&endpoint_id]
+    let coding_id = ProviderEndpointId::parse("coding").unwrap();
+    for (case, seed_endpoint, profile, new_client_id) in [
+        (
+            "inherits_default_endpoint_auth",
+            ProviderEndpointId::default_endpoint(),
+            "copilot-work",
+            "Iv1.coding-client",
+        ),
+        (
+            "preserves_existing_named_endpoint_auth",
+            coding_id.clone(),
+            "copilot-personal",
+            "Iv1.updated-client",
+        ),
+    ] {
+        let mut config = HolonConfigFile::default();
+        set_provider_config_key(
+            &mut config,
+            "providers.github-copilot.auth.client_id",
+            "Iv1.root-client",
+        )
+        .unwrap();
+        let provider = config.providers.get_mut(&id).unwrap();
+        let mut seeded_auth = provider.auth.clone();
+        seeded_auth.profile = Some(profile.into());
+        provider.endpoints.entry(seed_endpoint).or_default().auth = Some(seeded_auth);
+        set_provider_config_key(
+            &mut config,
+            "providers.github-copilot.endpoints.coding.auth.client_id",
+            new_client_id,
+        )
+        .unwrap();
+        let auth = config.providers[&id].endpoints[&coding_id]
             .auth
             .as_ref()
-            .unwrap(),
-        "copilot-work",
-        "Iv1.coding-client",
-    );
-}
-
-#[test]
-fn endpoint_client_id_preserves_existing_auth() {
-    let mut config = HolonConfigFile::default();
-    set_provider_config_key(
-        &mut config,
-        "providers.github-copilot.auth.client_id",
-        "Iv1.root-client",
-    )
-    .unwrap();
-    let id = ProviderId::parse("github-copilot").unwrap();
-    let endpoint_id = ProviderEndpointId::parse("coding").unwrap();
-    let provider = config.providers.get_mut(&id).unwrap();
-    let mut endpoint_auth = provider.auth.clone();
-    endpoint_auth.profile = Some("copilot-personal".into());
-    provider
-        .endpoints
-        .entry(endpoint_id.clone())
-        .or_default()
-        .auth = Some(endpoint_auth);
-    set_provider_config_key(
-        &mut config,
-        "providers.github-copilot.endpoints.coding.auth.client_id",
-        "Iv1.updated-client",
-    )
-    .unwrap();
-    assert_copilot_oauth_auth(
-        config.providers[&id].endpoints[&endpoint_id]
-            .auth
-            .as_ref()
-            .unwrap(),
-        "copilot-personal",
-        "Iv1.updated-client",
-    );
+            .unwrap_or_else(|| panic!("case={case}: expected endpoint auth"));
+        assert_copilot_oauth_auth(auth, profile, new_client_id);
+    }
 }
