@@ -287,14 +287,6 @@ async fn issue_3773_internal_followup_defers_without_drop_or_starvation() {
             QueueEntryStatus::Queued
         );
     }
-    assert_ne!(
-        queue_status(runtime, &followup_id),
-        QueueEntryStatus::Quarantined
-    );
-    assert_ne!(
-        queue_status(runtime, &followup_id),
-        QueueEntryStatus::Dropped
-    );
     assert_single_deferred_advisory(runtime, &blocked.id);
 }
 

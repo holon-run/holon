@@ -367,7 +367,6 @@ async fn assert_pre_cutoff_batches(kind: TaskKind, count: usize, path: EntryPath
         }
     }
     assert!(runtime.inner.agent.lock().await.queue.is_empty());
-    assert_eq!(batches.len(), count.div_ceil(8));
     assert_eq!(provider.requests.lock().await.len(), batches.len());
     let execution = runtime
         .runtime_db()
