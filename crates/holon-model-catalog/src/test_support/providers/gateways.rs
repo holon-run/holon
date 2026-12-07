@@ -5,7 +5,7 @@ use super::super::*;
 // runtime. Each pair records that a reviewed (model, preferred endpoint)
 // translation permission exists; new or renamed IDs never inherit it. IDs no
 // longer present in the listing (crouton-alpha-free, longcat-2.0,
-// longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro) are dropped.
+// longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro, hy4-preview) are dropped.
 // The responses-only models keep their reviewed translation permission but
 // record `messages` as the translated endpoint: no `opencode-go@responses`
 // endpoint is registered, so a responses route could never resolve and would
@@ -33,7 +33,6 @@ pub(crate) const OPENCODE_GO_TRANSLATION_OPT_IN: &[(&str, &str)] = &[
     ("qwen3.8-flash", "messages"),
     ("qwen3.7-plus", "messages"),
     ("hy4", "default"),
-    ("hy4-preview", "default"),
     ("hy3", "default"),
     ("step-5", "default"),
     ("beam-free", "default"),

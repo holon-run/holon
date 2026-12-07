@@ -5,6 +5,60 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-08
+
+Pinned payload: SHA-256
+`81f2c06686d7c05574fbd82e08ee2dea88417585d934df73f3def742c8fb4b68`,
+6,794,579 bytes, sampled December 7, 2026 20:32 UTC, against main
+`9229f71f0`. Pinned refresh (with `--supplement-path`): 11 drafted / 59
+retained / 2 removed / 139 deferred.
+
+**New model metadata — GLM-5.4 (`dashscope@default/glm-5.4`,
+`dashscope@token-plan/glm-5.4`).** Adopted on official Alibaba Model Studio
+listing evidence: the Token Plan personal overview capability table lists the
+plain id `glm-5.4` with 推理模型、视觉理解、文本生成 (the glm-5.3 row carries
+no vision), and the OpenCode integration page publishes an official model
+config for plain `glm-5.4` (text+image input, 1,048,576-token context). The
+pinned upstream `alibaba` and `alibaba-token-plan-cn` providers both list
+`glm-5.4` with the same limits. Reviewed values: context_window_tokens
+1,048,576, effective_context_window_percent 95, auto_compact_token_limit
+996,147, default_max_output_tokens 131,072,
+max_output_tokens_upper_limit 131,072, supports_reasoning true,
+image_input true, reasoning_effort_options low/high/max. Field sources are
+`model_builtin` for reviewed fields and `derived` for budget fields. Supplement
+ledger 61→62 models; coverage routes 584→584 (−2 retired opencode-go
+hy4-preview routes, +2 adopted); docs tables gain the GLM-5.4 row.
+`metadata-review.json` gains the `dashscope@default/glm-5.4` and
+`dashscope@token-plan/glm-5.4` baseline entries and drops the two stale
+opencode-go hy4-preview entries; `coverage --check` passes against it.
+
+**Capability flip — `mistral/zai-glm-5-4` image_input false→true.** The
+official Mistral model page https://docs.mistral.ai/models/zai-glm-5-4
+(archived 2026-12-02, GA) states "GLM 5.4 also takes images, so your agents
+can work from UI screenshots and architecture diagrams"; the flip follows the
+official page over the prior conservative default.
+
+**Retired routes — opencode-go hy4-preview (default/messages).** The official
+opencode Go listing removed hy4-preview (38→36 members, pricing row dropped),
+completing the double evidence with the Tencent announcement 2559 retirement
+effective 2026-12-07 00:00 Beijing time; the builtin snapshot regenerates
+without the model and its 2 routes (−69 snapshot lines).
+
+Declined / deferred metadata signals: the ten repeat drafted candidates
+carry no new official evidence (macaron Singapore-scope, healthcare absent
+from the public OpenAI index, stepfun step-5, volcengine internal dated
+ids aliasing routed models); `dashscope/kimi-k3.1-pro-prime` capacity
+backfill remains an untrusted aggregator claim; description drift for
+`dashscope/kimi-k3`, `moonshot/kimi-k3.1-pro-highspeed`, and
+`gemini/gemini-flash-latest` and the six volcengine reasoning-effort
+vocabulary changes have no independent official evidence;
+`dashscope/qwen4-35b-a3b` default output stays 131,072 (the 2026-12-07
+conservative non-thinking default) rather than the aggregator's 262,144; the
+two MissingUpstream removals remain preserved per prior official-page
+listings; official qwen4-max-preview retirement (auto-route to qwen4-max,
+standard pricing) has no in-catalog routes; Tencent Token Plan retirement
+marks (Hy3 2026-12-30, Kimi K2.7 Code 2027-01-07) are scheduled retirements.
+
 ## Incremental review: 2026-12-07
 
 Pinned payload: SHA-256

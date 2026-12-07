@@ -9,6 +9,72 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-08 incremental review
+
+The December 8 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `81f2c06686d7c05574fbd82e08ee2dea88417585d934df73f3def742c8fb4b68`,
+6,794,579 bytes, sampled **December 7, 2026 20:32 UTC**) against main
+`9229f71f0`. The pinned refresh (with `--supplement-path`) reported 11 drafted,
+59 retained, 2 removed, 139 deferred.
+
+Two route changes were adopted. **Retired: `opencode-go@{default,messages}/
+hy4-preview` (2 routes).** The official opencode Go inference listing dropped
+hy4-preview (38→36 callable members) and removed its pricing row, completing
+the double evidence with the Tencent announcement 2559 retirement that took
+effect 2026-12-07 00:00 Beijing time; the 2026-12-07 retention of these two
+routes is resolved. The pair is dropped from
+`OPENCODE_GO_TRANSLATION_OPT_IN`, the builtin snapshot regenerates without the
+model, its 2 route policies, and its preferred-route reference (−69 snapshot
+lines), and `metadata-review.json` drops the two stale baseline entries.
+
+**Adopted: `dashscope@default/glm-5.4` and `dashscope@token-plan/glm-5.4`.**
+The plain id is now officially listed by Alibaba Model Studio: the Token Plan
+personal overview capability table lists `glm-5.4` (推理模型、视觉理解、文本生成
+— vision, unlike the glm-5.3 row), and the OpenCode integration page ships an
+official model config for plain `glm-5.4` (text+image input, 1,048,576-token
+context). The pinned upstream `alibaba` and `alibaba-token-plan-cn` providers
+both list `glm-5.4` (1M context, 131,072 output, image input, effort
+low/high/max), resolving the 2026-12-05→2026-12-07 defer that lacked an
+official plain-id listing (only the marketplace id `glm-5-4-by-zhipu` was
+visible). The supplement gains the model entry plus the token-plan route;
+the default route derives from the alibaba mapping. The marketplace id
+relationship stays unregistered: only the plain id carries official
+Token-Plan/OpenCode listing evidence.
+
+A capability flip was adopted. **`mistral/zai-glm-5-4` image_input
+false→true**: the official Mistral model page
+https://docs.mistral.ai/models/zai-glm-5-4 (archived 2026-12-02) states
+"GLM 5.4 also takes images, so your agents can work from UI screenshots and
+architecture diagrams."
+
+Other signals, all deferred or declined: the ten repeat drafted candidates
+(3 macaron v1.1, 4 openai healthcare, stepfun step-5, and the two volcengine
+internal dated ids — the latter alias already-routed `glm-5.4` and
+`kimi-k3.1-pro`) carry no new official listing evidence; the two
+MissingUpstream removals (`openai/gpt-realtime-2.1`,
+`xiaomi/mimo-v2.5-pro-ultraspeed`) are again preserved (the OpenAI platform
+API index still lists gpt-realtime-2.1); retained-entry drift is declined
+without independent official evidence (kimi-k3.1-pro-prime aggregator
+capacity claim, kimi-k3 / kimi-k3.1-pro-highspeed / gemini-flash-latest
+descriptions, qwen4-35b-a3b default-output flip keeps the 2026-12-07
+conservative non-thinking default — the docs row is realigned to the
+default_max_output_tokens semantics with 131,072 — and the six volcengine
+reasoning-effort vocabulary changes). Official retirement evidence for
+`dashscope/qwen4-max-preview` (requests auto-route to qwen4-max at standard
+pricing) is documented with no in-catalog routes to remove; the Tencent Token
+Plan page retirement marks (Hy3 2026-12-30, Kimi K2.7 Code 2027-01-07,
+MiniMax-M2.7) are recorded as scheduled retirements to action on their dates.
+
+Follow-up (listing member baseline): the 12-07 listing archive was cleaned up
+with the round's evidence directory, so beyond the confirmed hy4-preview
+removal the 38→36 member delta cannot be recomputed member-by-member. `hy3`
+and `beam-free` are currently absent from the Go listing and deprecated in
+the pinned payload; their opt-in pairs are retained this round pending a
+member-level baseline check next cycle (Tencent's scheduled 2026-12-30 hy3
+retirement is expected to complete that evidence), while six listing-only
+callable ids (embedding/decision variants, jev-1.14) stay runtime-derived
+per #4760.
+
 ## 2026-12-07 incremental review
 
 The December 7 Beijing cycle pinned the live `models.dev` payload

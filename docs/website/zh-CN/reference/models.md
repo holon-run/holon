@@ -11,7 +11,7 @@ summary: Holon 内置支持的所有模型和提供商的完整参考。
 # Supported Models
 
 Holon includes built-in configuration for **39 provider accounts**
-across **53 endpoints** and **434 models**.
+across **53 endpoints** and **435 models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -178,6 +178,7 @@ and capabilities.
 | `dashscope` | `glm-5.2` | `dashscope/glm-5.2` | 204800 | 128000 | ✅ | — |
 | `dashscope` | `glm-5.3` | `dashscope/glm-5.3` | 1000000 | 131072 | ✅ | — |
 | `dashscope` | `glm-5.3-prime` | `dashscope/glm-5.3-prime` | 1000000 | 131072 | ✅ | — |
+| `dashscope` | `glm-5.4` | `dashscope/glm-5.4` | 1048576 | 131072 | ✅ | ✅ |
 | `dashscope` | `kimi-k2.5` | `dashscope/kimi-k2.5` | 262144 | 32768 | ✅ | ✅ |
 | `dashscope` | `kimi-k2.6` | `dashscope/kimi-k2.6` | 262144 | 98304 | ✅ | ✅ |
 | `dashscope` | `kimi-k2.7-code` | `dashscope/kimi-k2.7-code` | 262144 | 98304 | ✅ | ✅ |
@@ -214,7 +215,7 @@ and capabilities.
 | `dashscope` | `qwen3.8-max-0902` | `dashscope/qwen3.8-max-0902` | 1000000 | 131072 | ✅ | ✅ |
 | `dashscope` | `qwen3.8-max-preview` | `dashscope/qwen3.8-max-preview` | 1000000 | 65536 | ✅ | ✅ |
 | `dashscope` | `qwen3.8-omni-flash` | `dashscope/qwen3.8-omni-flash` | 1000000 | 131072 | ✅ | ✅ |
-| `dashscope` | `qwen4-35b-a3b` | `dashscope/qwen4-35b-a3b` | 1000000 | 262144 | ✅ | ✅ |
+| `dashscope` | `qwen4-35b-a3b` | `dashscope/qwen4-35b-a3b` | 1000000 | 131072 | ✅ | ✅ |
 | `dashscope` | `qwen4-max` | `dashscope/qwen4-max` | 1000000 | — | ✅ | ✅ |
 | `deepseek` | `deepseek-flash` | `deepseek/deepseek-flash` | 1000000 | — | ✅ | ✅ |
 | `deepseek` | `deepseek-v4-flash` | `deepseek/deepseek-v4-flash` | 1000000 | 384000 | ✅ | — |
@@ -268,7 +269,7 @@ and capabilities.
 | `mistral` | `mistral-small-latest` | `mistral/mistral-small-latest` | 256000 | 16384 | — | ✅ |
 | `mistral` | `zai-glm-5-3` | `mistral/zai-glm-5-3` | 1048576 | 131072 | ✅ | — |
 | `mistral` | `zai-glm-5-3-flash` | `mistral/zai-glm-5-3-flash` | 1048576 | 131072 | ✅ | ✅ |
-| `mistral` | `zai-glm-5-4` | `mistral/zai-glm-5-4` | 1048576 | 128000 | ✅ | — |
+| `mistral` | `zai-glm-5-4` | `mistral/zai-glm-5-4` | 1048576 | 128000 | ✅ | ✅ |
 | `moonshot` | `kimi-k2.6` | `moonshot/kimi-k2.6` | 262144 | 262144 | ✅ | ✅ |
 | `moonshot` | `kimi-k2.7-code` | `moonshot/kimi-k2.7-code` | 262144 | 262144 | ✅ | ✅ |
 | `moonshot` | `kimi-k2.7-code-highspeed` | `moonshot/kimi-k2.7-code-highspeed` | 262144 | 262144 | ✅ | ✅ |
