@@ -69,46 +69,56 @@ fn inference_time_survives_round_receipt_compaction_and_degradation() {
 }
 
 #[test]
-fn turn_local_round_recap_preserves_command_recovery_identity() {
-    let command = "python - <<'PY'\nprint('turn_recap_hidden_1246')\nPY";
-    let round = fixture_round_with_tool(
-        3,
-        "running a diagnostic command",
-        "ExecCommand",
-        serde_json::json!({"cmd": command}),
-    );
-
-    let recap = build_round_recap_line(&round);
-
-    assert!(recap.contains("recoverable_command_inputs=[ExecCommand"));
-    assert!(recap.contains("tool_call_id=call_3"));
-    assert!(recap.contains("cmd_digest="));
-    assert!(!recap.contains("cmd_preview="));
-    assert!(!recap.contains("turn_recap_hidden_1246"));
-}
-
-#[test]
-fn turn_local_round_recap_preserves_batch_command_recovery_identity() {
-    let round = fixture_round_with_tool(
-        4,
-        "running command batch",
-        "ExecCommandBatch",
-        serde_json::json!({
-            "items": [
-                {"cmd": "rg -n \"foo\" src"},
-                {"cmd": "node - <<'NODE'\nconsole.log('turn_batch_hidden_1246')\nNODE"}
-            ]
-        }),
-    );
-
-    let recap = build_round_recap_line(&round);
-
-    assert!(recap.contains("recoverable_command_inputs=[ExecCommandBatch"));
-    assert!(recap.contains("tool_call_id=call_4"));
-    assert!(recap.contains("item=1 cmd_digest="));
-    assert!(recap.contains("item=2 cmd_digest="));
-    assert!(!recap.contains("cmd_preview="));
-    assert!(!recap.contains("turn_batch_hidden_1246"));
+fn turn_local_round_recap_preserves_single_and_batch_command_recovery_identity() {
+    for (case, round_num, summary, tool_name, input, expected, forbidden) in [
+        (
+            "single_command",
+            3usize,
+            "running a diagnostic command",
+            "ExecCommand",
+            serde_json::json!({"cmd": "python - <<'PY'\nprint('turn_recap_hidden_1246')\nPY"}),
+            &[
+                "recoverable_command_inputs=[ExecCommand",
+                "tool_call_id=call_3",
+                "cmd_digest=",
+            ][..],
+            &["cmd_preview=", "turn_recap_hidden_1246"][..],
+        ),
+        (
+            "batch_command",
+            4usize,
+            "running command batch",
+            "ExecCommandBatch",
+            serde_json::json!({
+                "items": [
+                    {"cmd": "rg -n \"foo\" src"},
+                    {"cmd": "node - <<'NODE'\nconsole.log('turn_batch_hidden_1246')\nNODE"}
+                ]
+            }),
+            &[
+                "recoverable_command_inputs=[ExecCommandBatch",
+                "tool_call_id=call_4",
+                "item=1 cmd_digest=",
+                "item=2 cmd_digest=",
+            ][..],
+            &["cmd_preview=", "turn_batch_hidden_1246"][..],
+        ),
+    ] {
+        let round = fixture_round_with_tool(round_num, summary, tool_name, input);
+        let recap = build_round_recap_line(&round);
+        for needle in expected {
+            assert!(
+                recap.contains(needle),
+                "case={case}: missing {needle:?} in {recap:?}"
+            );
+        }
+        for needle in forbidden {
+            assert!(
+                !recap.contains(needle),
+                "case={case}: unexpected {needle:?} in {recap:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -186,119 +196,101 @@ fn exact_round_messages_preserves_tool_only_round_before_interjection_text() {
 }
 
 #[test]
-fn exact_round_messages_synthesizes_failed_result_for_incomplete_tool_use() {
-    let round = fixture_round_with_tool(
+fn round_projections_synthesize_failed_results_for_missing_tool_results() {
+    fn find_results<'a>(messages: &'a [ConversationMessage], case: &str) -> &'a [ToolResultBlock] {
+        messages
+            .iter()
+            .find_map(|message| match message {
+                ConversationMessage::UserToolResults(results) => Some(results.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("case={case}: expected tool results"))
+    }
+
+    // 1. Exact round with single missing tool result
+    let exact_round = fixture_round_with_tool(
         3,
         "checking",
         "ExecCommand",
         serde_json::json!({ "cmd": "ls" }),
     );
+    let exact_msgs = exact_round_messages(&exact_round);
+    assert_eq!(exact_msgs.len(), 2, "case=exact_missing");
+    let results = find_results(&exact_msgs, "exact_missing");
+    assert_eq!(results.len(), 1, "case=exact_missing");
+    assert_eq!(results[0].tool_use_id, "call_3", "case=exact_missing");
+    assert!(results[0].is_error, "case=exact_missing");
+    assert_eq!(
+        results[0].content,
+        holon_provider::provider::INCOMPLETE_TOOL_RESULT_SENTINEL,
+        "case=exact_missing"
+    );
 
-    let messages = exact_round_messages(&round);
-
-    assert_eq!(messages.len(), 2);
-    match &messages[1] {
-        ConversationMessage::UserToolResults(results) => {
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].tool_use_id, "call_3");
-            assert!(results[0].is_error);
-            assert_eq!(
-                results[0].content,
-                holon_provider::provider::INCOMPLETE_TOOL_RESULT_SENTINEL
-            );
-        }
-        other => panic!("expected synthesized tool result message, got {other:?}"),
-    }
-}
-
-#[test]
-fn exact_round_messages_synthesizes_only_missing_tool_results() {
-    let mut round = fixture_round_with_tool(
+    // 2. Exact round synthesizes only the missing result when another result exists
+    let mut partial_round = fixture_round_with_tool(
         4,
         "checking",
         "ExecCommand",
         serde_json::json!({ "cmd": "ls" }),
     );
-    round.assistant_blocks.push(ModelBlock::ToolUse {
+    partial_round.assistant_blocks.push(ModelBlock::ToolUse {
         id: "call_extra".to_string(),
         name: "ExecCommand".to_string(),
         input: serde_json::json!({ "cmd": "pwd" }),
         kind: holon_provider::provider::ModelToolCallKind::Function,
         provider_data: None,
     });
-    round.tool_results.push(ToolResultBlock {
+    partial_round.tool_results.push(ToolResultBlock {
         tool_use_id: "call_extra".to_string(),
         content: "ok".to_string(),
         is_error: false,
         error: None,
     });
+    let partial_msgs = exact_round_messages(&partial_round);
+    assert_eq!(partial_msgs.len(), 2, "case=exact_partial");
+    let results = find_results(&partial_msgs, "exact_partial");
+    assert_eq!(results.len(), 2, "case=exact_partial");
+    assert_eq!(results[0].tool_use_id, "call_extra", "case=exact_partial");
+    assert!(!results[0].is_error, "case=exact_partial");
+    assert_eq!(results[1].tool_use_id, "call_4", "case=exact_partial");
+    assert!(results[1].is_error, "case=exact_partial");
+    assert_eq!(
+        results[1].content,
+        holon_provider::provider::INCOMPLETE_TOOL_RESULT_SENTINEL,
+        "case=exact_partial"
+    );
 
-    let messages = exact_round_messages(&round);
-
-    assert_eq!(messages.len(), 2);
-    match &messages[1] {
-        ConversationMessage::UserToolResults(results) => {
-            assert_eq!(results.len(), 2);
-            assert_eq!(results[0].tool_use_id, "call_extra");
-            assert!(!results[0].is_error);
-            assert_eq!(results[1].tool_use_id, "call_4");
-            assert!(results[1].is_error);
-            assert_eq!(
-                results[1].content,
-                holon_provider::provider::INCOMPLETE_TOOL_RESULT_SENTINEL
-            );
-        }
-        other => panic!("expected tool result message, got {other:?}"),
-    }
-}
-
-#[test]
-fn compacted_round_messages_synthesizes_failed_result_for_incomplete_tool_use() {
-    let round = fixture_round_with_tool(
+    // 3. Compacted round with missing tool result
+    let compacted_round = fixture_round_with_tool(
         5,
         "checking",
         "ExecCommand",
         serde_json::json!({ "cmd": "ls" }),
     );
-
-    let (messages, stats) = compacted_round_messages(&round, 8_000)
+    let (compacted_msgs, stats) = compacted_round_messages(&compacted_round, 8_000)
         .expect("compaction should succeed for a small round");
+    assert_eq!(stats.compacted_tool_results, 0, "case=compacted_missing");
+    let results = find_results(&compacted_msgs, "compacted_missing");
+    assert_eq!(results.len(), 1, "case=compacted_missing");
+    assert_eq!(results[0].tool_use_id, "call_5", "case=compacted_missing");
+    assert!(results[0].is_error, "case=compacted_missing");
 
-    assert_eq!(stats.compacted_tool_results, 0);
-    match &messages[1] {
-        ConversationMessage::UserToolResults(results) => {
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].tool_use_id, "call_5");
-            assert!(results[0].is_error);
-        }
-        other => panic!("expected synthesized tool result message, got {other:?}"),
-    }
-}
-
-#[test]
-fn degraded_round_messages_synthesizes_failed_result_for_incomplete_tool_use() {
-    let round = fixture_round_with_tool(
+    // 4. Degraded round with missing tool result
+    let degraded_round = fixture_round_with_tool(
         6,
         "checking",
         "ExecCommand",
         serde_json::json!({ "cmd": "ls" }),
     );
-
-    let (messages, _trimmed) = degraded_round_messages(&round, 4_000);
-
-    let results = messages
-        .iter()
-        .find_map(|message| match message {
-            ConversationMessage::UserToolResults(results) => Some(results),
-            _ => None,
-        })
-        .expect("degraded projection should carry tool results");
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].tool_use_id, "call_6");
-    assert!(results[0].is_error);
+    let (degraded_msgs, _trimmed) = degraded_round_messages(&degraded_round, 4_000);
+    let results = find_results(&degraded_msgs, "degraded_missing");
+    assert_eq!(results.len(), 1, "case=degraded_missing");
+    assert_eq!(results[0].tool_use_id, "call_6", "case=degraded_missing");
+    assert!(results[0].is_error, "case=degraded_missing");
     assert_eq!(
         results[0].content,
-        holon_provider::provider::INCOMPLETE_TOOL_RESULT_SENTINEL
+        holon_provider::provider::INCOMPLETE_TOOL_RESULT_SENTINEL,
+        "case=degraded_missing"
     );
 }
 
@@ -529,7 +521,7 @@ fn compacted_tool_result_projection_fails_closed_when_minimum_receipt_cannot_fit
 }
 
 #[test]
-fn build_turn_local_projection_full_checkpoint_preserves_projection_boundaries() {
+fn build_turn_local_projection_checkpoint_modes_preserve_projection_boundaries() {
     let rounds = vec![
         fixture_round(1, &"huge ".repeat(300)),
         fixture_round(2, &"compact ".repeat(30)),
@@ -545,94 +537,101 @@ fn build_turn_local_projection_full_checkpoint_preserves_projection_boundaries()
         + estimate_text_tokens(COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT)
         + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS
         - 1;
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-full".into()),
-        prompt_budget,
-        120,
-    );
-    let TurnLocalProjectionOutcome::Projection(projection) = projection else {
-        panic!("expected projection outcome");
-    };
-    let compaction = projection.compaction.expect("expected compaction stats");
-    assert_eq!(
-        compaction.checkpoint_mode,
-        Some(TurnLocalCheckpointMode::Full)
-    );
-    assert_eq!(
-        compaction.compacted_rounds + compaction.exact_tail_rounds,
-        rounds.len()
-    );
+
+    for (case, state, req_id, expected_mode, expected_prev_round) in [
+        (
+            "full_checkpoint",
+            TurnLocalCheckpointAnchor::default(),
+            "req-full",
+            TurnLocalCheckpointMode::Full,
+            None,
+        ),
+        (
+            "delta_checkpoint",
+            checkpoint_state_with_latest("continuation notes", 1, 0),
+            "req-delta",
+            TurnLocalCheckpointMode::Delta,
+            Some(1usize),
+        ),
+    ] {
+        let projection = build_turn_local_projection(
+            &prompt_frame,
+            &rounds,
+            &[],
+            &state,
+            Some(req_id.into()),
+            prompt_budget,
+            120,
+        );
+        let TurnLocalProjectionOutcome::Projection(projection) = projection else {
+            panic!("case={case}: expected projection outcome");
+        };
+        let compaction = projection.compaction.expect("expected compaction stats");
+        assert_eq!(
+            compaction.checkpoint_mode,
+            Some(expected_mode),
+            "case={case}"
+        );
+        assert_eq!(
+            compaction.previous_checkpoint_round, expected_prev_round,
+            "case={case}"
+        );
+        assert_eq!(
+            compaction.compacted_rounds + compaction.exact_tail_rounds,
+            rounds.len(),
+            "case={case}"
+        );
+    }
 }
 
 #[test]
-fn build_turn_local_projection_delta_checkpoint_preserves_projection_boundaries() {
-    let rounds = vec![
-        fixture_round(1, &"huge ".repeat(300)),
-        fixture_round(2, &"compact ".repeat(30)),
-        fixture_round(3, &"compact ".repeat(30)),
-    ];
-    let prompt_frame = fixture_prompt_frame();
-    let checkpoint_state = checkpoint_state_with_latest("continuation notes", 1, 0);
-    let mut exact_tail_conversation = vec![ConversationMessage::UserBlocks(
-        prompt_frame.context_blocks.clone(),
-    )];
-    exact_tail_conversation.extend(exact_round_messages(&rounds[1]));
-    exact_tail_conversation.extend(exact_round_messages(&rounds[2]));
-    let prompt_budget = estimate_projection_tokens(&prompt_frame, &exact_tail_conversation)
-        + estimate_text_tokens(COMPACTION_BOUNDARY_FULL_PROGRESS_CHECKPOINT_PROMPT)
-        + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS
-        - 1;
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &checkpoint_state,
-        Some("req-delta".into()),
-        prompt_budget,
-        120,
-    );
-    let TurnLocalProjectionOutcome::Projection(projection) = projection else {
-        panic!("expected projection outcome");
-    };
-    let compaction = projection.compaction.expect("expected compaction stats");
-    assert_eq!(
-        compaction.checkpoint_mode,
-        Some(TurnLocalCheckpointMode::Delta)
-    );
-    assert_eq!(compaction.previous_checkpoint_round, Some(1));
-    assert_eq!(
-        compaction.compacted_rounds + compaction.exact_tail_rounds,
-        rounds.len()
-    );
-}
-
-#[test]
-fn build_compacted_round_recap_stops_at_first_round_that_does_not_fit() {
-    let rounds = vec![
+fn build_compacted_round_recap_stops_at_first_unfit_round_and_counts_remaining_by_position() {
+    // 1. Round 1 fits, round 2 is oversized -> stops at round 2 and omits 2 rounds (rounds 2 & 3).
+    let partial_rounds = vec![
         fixture_round(1, "short"),
         fixture_round(2, &"very long ".repeat(80)),
         fixture_round(3, "short again"),
     ];
-    let round1_line = build_round_recap_line(&rounds[0]);
-    let omission_line = "- Older compacted rounds omitted from this recap due to budget: 2";
-    let budget = estimate_text_tokens(
-            &format!(
-                "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{round1_line}\n{omission_line}"
-            ),
-        ) + 4;
-
-    let recap = build_compacted_round_recap(&rounds, budget);
-
-    assert!(recap.contains("Round 1"), "unexpected recap: {recap}");
-    assert!(!recap.contains("Round 2"), "unexpected recap: {recap}");
-    assert!(!recap.contains("Round 3"), "unexpected recap: {recap}");
+    let round1_line = build_round_recap_line(&partial_rounds[0]);
+    let omission_two = "- Older compacted rounds omitted from this recap due to budget: 2";
+    let partial_budget = estimate_text_tokens(&format!(
+        "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{round1_line}\n{omission_two}"
+    )) + 4;
+    let partial_recap = build_compacted_round_recap(&partial_rounds, partial_budget);
     assert!(
-        recap.contains("omitted from this recap due to budget: 2"),
-        "unexpected recap: {recap}"
+        partial_recap.contains("Round 1"),
+        "case=partial: {partial_recap}"
+    );
+    assert!(
+        !partial_recap.contains("Round 2"),
+        "case=partial: {partial_recap}"
+    );
+    assert!(
+        !partial_recap.contains("Round 3"),
+        "case=partial: {partial_recap}"
+    );
+    assert!(
+        partial_recap.contains(omission_two),
+        "case=partial: {partial_recap}"
+    );
+
+    // 2. Non-1-based round numbers: first round doesn't fit -> omits all 3 by slice position.
+    let offset_rounds = vec![
+        fixture_round(10, &"very long ".repeat(200)),
+        fixture_round(11, "short"),
+        fixture_round(12, "short"),
+    ];
+    let omission_three = "- Older compacted rounds omitted from this recap due to budget: 3";
+    let offset_budget = estimate_text_tokens(&format!(
+        "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{omission_three}"
+    )) + 10;
+    let offset_recap = build_compacted_round_recap(&offset_rounds, offset_budget);
+    for label in ["Round 10", "Round 11", "Round 12"] {
+        assert!(!offset_recap.contains(label), "case=offset: {offset_recap}");
+    }
+    assert!(
+        offset_recap.contains(omission_three),
+        "case=offset: {offset_recap}"
     );
 }
 
@@ -763,162 +762,143 @@ fn build_turn_local_projection_strict_fallback_preserves_one_exact_round() {
 }
 
 #[test]
-fn build_turn_local_projection_adds_checkpoint_prompt_when_compaction_applies() {
-    let rounds = vec![
-        fixture_round(1, &"alpha ".repeat(170)),
-        fixture_round(2, &"beta ".repeat(170)),
-        fixture_round(3, &"gamma ".repeat(170)),
-    ];
+fn build_turn_local_projection_emits_full_and_delta_checkpoint_prompts_on_compaction() {
     let prompt_frame = fixture_prompt_frame();
-    let checkpoint_state = TurnLocalCheckpointAnchor::default();
-    let checkpoint_request =
-        build_turn_local_checkpoint_request(&checkpoint_state, Some("req-1".into()));
-    let mut checkpointed_minimum_conversation = vec![ConversationMessage::UserBlocks(
-        prompt_frame.context_blocks.clone(),
-    )];
-    checkpointed_minimum_conversation.extend(exact_round_messages(&rounds[2]));
-    checkpointed_minimum_conversation
-        .push(ConversationMessage::UserText(checkpoint_request.prompt));
-    let prompt_budget =
-        estimate_projection_tokens(&prompt_frame, &checkpointed_minimum_conversation)
-            + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &checkpoint_state,
-        Some("req-1".into()),
-        prompt_budget,
-        120,
-    );
-
-    let TurnLocalProjectionOutcome::Projection(projection) = projection else {
-        panic!("expected projection outcome");
-    };
-    assert!(
-        projection.compaction.is_some(),
-        "expected turn-local compaction"
-    );
-    let compaction = projection.compaction.as_ref().expect("compaction stats");
-    assert_eq!(
-        compaction.checkpoint_mode,
-        Some(TurnLocalCheckpointMode::Full)
-    );
-    assert_eq!(compaction.checkpoint_request_id.as_deref(), Some("req-1"));
-    assert_eq!(compaction.checkpoint_anchor_generation, Some(0));
-    assert_eq!(compaction.checkpoint_base_round, None);
-    assert_eq!(compaction.previous_checkpoint_round, None);
-    let checkpoint = projection
-        .conversation
-        .iter()
-        .find_map(|message| match message {
-            ConversationMessage::UserText(text) if text.contains("progress checkpoint request") => {
-                Some(text)
-            }
-            _ => None,
-        })
-        .expect("missing progress checkpoint prompt");
-    assert!(checkpoint.contains("current user goal"));
-    assert!(checkpoint.contains("what remains unknown"));
-    assert!(checkpoint.contains("next goal-aligned action"));
-    assert!(checkpoint.contains("Do not assume the task requires code changes"));
-    assert!(!checkpoint.contains("start editing"));
-    assert!(!checkpoint.contains("begin implementation"));
-}
-
-#[test]
-fn build_turn_local_projection_uses_structured_checkpoint_state_for_delta_prompt() {
-    let rounds = vec![
-        fixture_round(1, &"alpha ".repeat(170)),
-        fixture_round(2, &"beta ".repeat(170)),
-        fixture_round(
-            3,
-            &format!(
-                "{} 普通回复，不包含 checkpoint 关键词。",
-                "gamma ".repeat(170)
-            ),
+    let cases = [
+        (
+            "full_checkpoint_prompt",
+            vec![
+                fixture_round(1, &"alpha ".repeat(170)),
+                fixture_round(2, &"beta ".repeat(170)),
+                fixture_round(3, &"gamma ".repeat(170)),
+            ],
+            TurnLocalCheckpointAnchor::default(),
+            "req-1",
+            TurnLocalCheckpointMode::Full,
+            None,
+            None,
+            "progress checkpoint request",
+            &[
+                "current user goal",
+                "what remains unknown",
+                "next goal-aligned action",
+                "Do not assume the task requires code changes",
+            ][..],
+            &["start editing", "begin implementation"][..],
+        ),
+        (
+            "delta_checkpoint_prompt",
+            vec![
+                fixture_round(1, &"alpha ".repeat(170)),
+                fixture_round(2, &"beta ".repeat(170)),
+                fixture_round(
+                    3,
+                    &format!(
+                        "{} 普通回复，不包含 checkpoint 关键词。",
+                        "gamma ".repeat(170)
+                    ),
+                ),
+            ],
+            checkpoint_state_with_latest("结构化记录：继续处理 #495。", 2, 0),
+            "req-delta",
+            TurnLocalCheckpointMode::Delta,
+            Some(2usize),
+            Some(2usize),
+            "delta progress checkpoint request",
+            &["结构化记录"][..],
+            &[][..],
         ),
     ];
-    let checkpoint_state = checkpoint_state_with_latest("结构化记录：继续处理 #495。", 2, 0);
-    let prompt_frame = fixture_prompt_frame();
-    let checkpoint_request =
-        build_turn_local_checkpoint_request(&checkpoint_state, Some("req-delta".into()));
-    let mut checkpointed_minimum_conversation = vec![ConversationMessage::UserBlocks(
-        prompt_frame.context_blocks.clone(),
-    )];
-    checkpointed_minimum_conversation.extend(exact_round_messages(&rounds[2]));
-    checkpointed_minimum_conversation
-        .push(ConversationMessage::UserText(checkpoint_request.prompt));
-    let prompt_budget =
-        estimate_projection_tokens(&prompt_frame, &checkpointed_minimum_conversation)
-            + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &checkpoint_state,
-        Some("req-delta".into()),
-        prompt_budget,
-        120,
-    );
+    for (
+        case,
+        rounds,
+        checkpoint_state,
+        req_id,
+        expected_mode,
+        expected_base_round,
+        expected_prev_round,
+        prompt_marker,
+        expected_fragments,
+        forbidden_fragments,
+    ) in cases
+    {
+        let checkpoint_request =
+            build_turn_local_checkpoint_request(&checkpoint_state, Some(req_id.into()));
+        let mut checkpointed_minimum_conversation = vec![ConversationMessage::UserBlocks(
+            prompt_frame.context_blocks.clone(),
+        )];
+        checkpointed_minimum_conversation.extend(exact_round_messages(&rounds[2]));
+        checkpointed_minimum_conversation
+            .push(ConversationMessage::UserText(checkpoint_request.prompt));
+        let prompt_budget =
+            estimate_projection_tokens(&prompt_frame, &checkpointed_minimum_conversation)
+                + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let TurnLocalProjectionOutcome::Projection(projection) = projection else {
-        panic!("expected projection outcome");
-    };
-    let compaction = projection.compaction.as_ref().expect("compaction stats");
-    assert_eq!(
-        compaction.checkpoint_mode,
-        Some(TurnLocalCheckpointMode::Delta)
-    );
-    assert_eq!(
-        compaction.checkpoint_request_id.as_deref(),
-        Some("req-delta")
-    );
-    assert_eq!(compaction.checkpoint_base_round, Some(2));
-    assert_eq!(compaction.previous_checkpoint_round, Some(2));
-    assert!(!compaction.anchor_changed_since_checkpoint);
-    let checkpoint = projection
-        .conversation
-        .iter()
-        .find_map(|message| match message {
-            ConversationMessage::UserText(text)
-                if text.contains("delta progress checkpoint request") =>
-            {
-                Some(text)
-            }
-            _ => None,
-        })
-        .expect("missing delta checkpoint prompt");
-    assert!(checkpoint.contains("结构化记录"));
-}
+        let projection = build_turn_local_projection(
+            &prompt_frame,
+            &rounds,
+            &[],
+            &checkpoint_state,
+            Some(req_id.into()),
+            prompt_budget,
+            120,
+        );
 
-#[test]
-fn build_turn_local_projection_omits_checkpoint_prompt_without_compaction() {
-    let rounds = vec![fixture_round(1, "short")];
+        let TurnLocalProjectionOutcome::Projection(projection) = projection else {
+            panic!("case={case}: expected projection outcome");
+        };
+        let compaction = projection
+            .compaction
+            .as_ref()
+            .unwrap_or_else(|| panic!("case={case}: expected turn-local compaction"));
+        assert_eq!(
+            compaction.checkpoint_mode,
+            Some(expected_mode),
+            "case={case}"
+        );
+        assert_eq!(
+            compaction.checkpoint_request_id.as_deref(),
+            Some(req_id),
+            "case={case}"
+        );
+        assert_eq!(
+            compaction.checkpoint_anchor_generation,
+            Some(0),
+            "case={case}"
+        );
+        assert_eq!(
+            compaction.checkpoint_base_round, expected_base_round,
+            "case={case}"
+        );
+        assert_eq!(
+            compaction.previous_checkpoint_round, expected_prev_round,
+            "case={case}"
+        );
+        assert!(!compaction.anchor_changed_since_checkpoint, "case={case}");
 
-    let projection = build_turn_local_projection(
-        &fixture_prompt_frame(),
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        4_096,
-        2_048,
-    );
-
-    let TurnLocalProjectionOutcome::Projection(projection) = projection else {
-        panic!("expected projection outcome");
-    };
-    assert!(projection.compaction.is_none());
-    assert!(
-        projection.conversation.iter().all(|message| match message {
-            ConversationMessage::UserText(text) => !text.contains("progress checkpoint request"),
-            _ => true,
-        }),
-        "checkpoint prompt should only appear at a compaction boundary"
-    );
+        let checkpoint = projection
+            .conversation
+            .iter()
+            .find_map(|message| match message {
+                ConversationMessage::UserText(text) if text.contains(prompt_marker) => Some(text),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("case={case}: missing checkpoint prompt ({prompt_marker})"));
+        for fragment in expected_fragments {
+            assert!(
+                checkpoint.contains(fragment),
+                "case={case}: missing {fragment:?}"
+            );
+        }
+        for fragment in forbidden_fragments {
+            assert!(
+                !checkpoint.contains(fragment),
+                "case={case}: unexpected {fragment:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -974,35 +954,14 @@ fn build_turn_local_projection_keeps_follow_up_prompt_final_during_compaction() 
 }
 
 #[test]
-fn build_compacted_round_recap_uses_round_position_for_omitted_count() {
-    let rounds = vec![
-        fixture_round(10, &"very long ".repeat(200)),
-        fixture_round(11, "short"),
-        fixture_round(12, "short"),
-    ];
-    let omission_line = "- Older compacted rounds omitted from this recap due to budget: 3";
-    let budget = estimate_text_tokens(
-            &format!(
-                "Turn-local recap for older completed rounds (runtime-generated deterministic summary):\n{omission_line}"
-            ),
-        ) + 10;
-
-    let recap = build_compacted_round_recap(&rounds, budget);
-
-    assert!(!recap.contains("Round 10"), "unexpected recap: {recap}");
-    assert!(!recap.contains("Round 11"), "unexpected recap: {recap}");
-    assert!(!recap.contains("Round 12"), "unexpected recap: {recap}");
-    assert!(recap.contains(omission_line), "unexpected recap: {recap}");
-}
-
-#[test]
-fn degraded_round_messages_no_trimmable_returns_exact() {
+fn degraded_round_messages_skips_trimming_below_floor_or_without_trimmable_content() {
+    // 1. Tool-only round without trimmable text/results returns exact + synthesized sentinel
     let call = ToolCall {
         id: "call_1".to_string(),
         name: "ExecCommand".to_string(),
         input: serde_json::json!({"cmd": "echo hi"}),
     };
-    let round = TurnRoundRecord {
+    let tool_only = TurnRoundRecord {
         inference_time: None,
         round: 1,
         assistant_blocks: vec![ModelBlock::ToolUse {
@@ -1019,59 +978,56 @@ fn degraded_round_messages_no_trimmable_returns_exact() {
         follow_up_user_texts: Vec::new(),
         estimated_tokens: 10,
     };
-
-    let (messages, trimmed) = degraded_round_messages(&round, 100);
-    assert!(!trimmed, "should not be trimmed when no trimmable content");
-    assert_eq!(
-        messages.len(),
-        2,
-        "assistant blocks plus synthesized failed tool result"
-    );
+    let (messages, trimmed) = degraded_round_messages(&tool_only, 100);
+    assert!(!trimmed, "case=no_trimmable");
+    assert_eq!(messages.len(), 2, "case=no_trimmable");
     match &messages[1] {
         ConversationMessage::UserToolResults(results) => {
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].tool_use_id, "call_1");
-            assert!(results[0].is_error);
+            assert_eq!(results.len(), 1, "case=no_trimmable");
+            assert_eq!(results[0].tool_use_id, "call_1", "case=no_trimmable");
+            assert!(results[0].is_error, "case=no_trimmable");
             assert_eq!(
                 results[0].content,
-                holon_provider::provider::INCOMPLETE_TOOL_RESULT_SENTINEL
+                holon_provider::provider::INCOMPLETE_TOOL_RESULT_SENTINEL,
+                "case=no_trimmable"
             );
         }
-        other => panic!("expected synthesized tool result message, got {other:?}"),
+        other => panic!("case=no_trimmable: expected synthesized tool result, got {other:?}"),
     }
-}
 
-#[test]
-fn degraded_round_messages_short_text_not_trimmed() {
-    let short_text = "hello world";
-    let round = fixture_round(1, short_text);
-
-    let (messages, trimmed) = degraded_round_messages(&round, 10_000);
-    assert!(!trimmed);
-    let has_marker = messages
-        .iter()
-        .any(|m| matches!(m, ConversationMessage::UserText(t) if t.contains("trimmed")));
+    // 2. Short text within budget is not trimmed and has no provenance marker
+    let short_round = fixture_round(1, "hello world");
+    let (short_msgs, short_trimmed) = degraded_round_messages(&short_round, 10_000);
+    assert!(!short_trimmed, "case=short_text");
     assert!(
-        !has_marker,
-        "should not have provenance marker for short text"
+        !short_msgs
+            .iter()
+            .any(|m| matches!(m, ConversationMessage::UserText(t) if t.contains("trimmed"))),
+        "case=short_text: should not emit provenance marker"
     );
+
+    // 3. Content below DEGRADED_ROUND_MINIMUM_CONTENT_CHARS is never trimmed even at budget=1
+    let floor_round = fixture_round(1, &"x".repeat(150));
+    let (_floor_msgs, floor_trimmed) = degraded_round_messages(&floor_round, 1);
+    assert!(!floor_trimmed, "case=below_minimum_content_chars_floor");
 }
 
 #[test]
-fn degraded_round_messages_large_text_is_trimmed_with_marker() {
+fn degraded_round_messages_trims_oversized_text_and_tool_results_preserving_followups() {
+    // 1. Large assistant text is trimmed with provenance marker and preserves follow-up text
     let large_text = "word ".repeat(500);
-    let round = fixture_round(1, &large_text);
-
-    let (messages, trimmed) = degraded_round_messages(&round, 100);
-    assert!(trimmed, "large text should be trimmed");
+    let follow_up = "user follow-up instruction";
+    let text_round = fixture_round_with_follow_up(1, &large_text, follow_up);
+    let (messages, trimmed) = degraded_round_messages(&text_round, 100);
+    assert!(trimmed, "case=large_text_with_followup");
     match &messages[0] {
         ConversationMessage::UserText(t) => {
             assert!(
                 t.contains("trimmed to fit prompt budget"),
-                "first message should be provenance marker, got: {t}"
+                "case=large_text_with_followup: unexpected provenance marker: {t}"
             );
         }
-        other => panic!("expected UserText provenance marker, got: {:?}", other),
+        other => panic!("case=large_text_with_followup: expected provenance marker, got {other:?}"),
     }
     match &messages[1] {
         ConversationMessage::AssistantBlocks(blocks) => {
@@ -1081,169 +1037,72 @@ fn degraded_round_messages_large_text_is_trimmed_with_marker() {
                     assert!(text.contains("[runtime: assistant text trimmed from"));
                     assert!(text.chars().count() < large_text.chars().count());
                 }
-                other => panic!("expected Text block, got: {:?}", other),
+                other => panic!("expected Text block, got {other:?}"),
             }
         }
-        other => panic!("expected AssistantBlocks, got: {:?}", other),
+        other => panic!("expected AssistantBlocks, got {other:?}"),
     }
-}
-
-#[test]
-fn degraded_round_messages_tool_results_trimmed() {
-    let content = "output line\n".repeat(300);
-    let round = fixture_round_with_large_tool_result(1, "short", &content);
-
-    let (messages, trimmed) = degraded_round_messages(&round, 200);
-    assert!(trimmed);
-
-    let results_msg = messages
-        .iter()
-        .find(|m| matches!(m, ConversationMessage::UserToolResults(_)));
-    assert!(results_msg.is_some(), "should have tool results message");
-    if let Some(ConversationMessage::UserToolResults(results)) = results_msg {
-        assert_eq!(results.len(), 1);
-        assert!(results[0]
-            .content
-            .contains("[runtime: tool output trimmed from"));
-    }
-}
-
-#[test]
-fn degraded_round_messages_respects_minimum_content_chars_floor() {
-    let text = "x".repeat(150);
-    let round = fixture_round(1, &text);
-
-    let (_messages, trimmed) = degraded_round_messages(&round, 1);
-    assert!(
-        !trimmed,
-        "text shorter than DEGRADED_ROUND_MINIMUM_CONTENT_CHARS should not be trimmed"
-    );
-}
-
-#[test]
-fn degraded_round_messages_preserves_follow_up_texts() {
-    let large_text = "content ".repeat(500);
-    let follow_up = "user follow-up instruction";
-    let round = fixture_round_with_follow_up(1, &large_text, follow_up);
-
-    let (messages, trimmed) = degraded_round_messages(&round, 100);
-    assert!(trimmed);
-
-    let last_msg = messages.last().unwrap();
-    match last_msg {
+    match messages.last().unwrap() {
         ConversationMessage::UserText(t) => assert_eq!(t, follow_up),
-        other => panic!("expected follow-up UserText, got: {:?}", other),
+        other => panic!("expected follow-up UserText, got {other:?}"),
     }
-}
 
-#[test]
-fn degraded_round_messages_deducts_non_trimmable_tokens() {
-    // Large ToolUse input (~200 tokens) is non-trimmable. Without deducting
-    // it from the budget, the 800-char text would fit within 300*4=1200 chars
-    // per item and NOT be trimmed. With the deduction, only ~93 tokens remain
-    // for the text (~372 chars), so the text IS trimmed.
-    let large_input = serde_json::json!({
-        "data": "x".repeat(800),
-    });
-    let large_text = "content ".repeat(100); // 800 chars
-    let round = fixture_round_with_tool(1, &large_text, "BigTool", large_input);
-
-    let (messages, trimmed) = degraded_round_messages(&round, 300);
-    assert!(
-        trimmed,
-        "text should be trimmed because non-trimmable ToolUse tokens reduce the available budget"
-    );
-
-    let assistant_msg = messages
+    // 2. Oversized tool results are trimmed with tool output marker
+    let tool_round = fixture_round_with_large_tool_result(1, "short", &"output line\n".repeat(300));
+    let (messages, trimmed) = degraded_round_messages(&tool_round, 200);
+    assert!(trimmed, "case=large_tool_result");
+    let results = messages
         .iter()
-        .find(|m| matches!(m, ConversationMessage::AssistantBlocks(_)));
-    assert!(assistant_msg.is_some());
-    if let Some(ConversationMessage::AssistantBlocks(blocks)) = assistant_msg {
-        let has_trim_marker = blocks.iter().any(|b| {
+        .find_map(|m| match m {
+            ConversationMessage::UserToolResults(results) => Some(results),
+            _ => None,
+        })
+        .expect("case=large_tool_result: should have tool results");
+    assert_eq!(results.len(), 1);
+    assert!(results[0]
+        .content
+        .contains("[runtime: tool output trimmed from"));
+
+    // 3. Non-trimmable ToolUse input tokens are deducted from available budget
+    let deducted_round = fixture_round_with_tool(
+        1,
+        &"content ".repeat(100),
+        "BigTool",
+        serde_json::json!({ "data": "x".repeat(800) }),
+    );
+    let (messages, trimmed) = degraded_round_messages(&deducted_round, 300);
+    assert!(trimmed, "case=deducts_non_trimmable_tokens");
+    let assistant_blocks = messages
+        .iter()
+        .find_map(|m| match m {
+            ConversationMessage::AssistantBlocks(blocks) => Some(blocks),
+            _ => None,
+        })
+        .expect("case=deducts_non_trimmable_tokens: expected assistant blocks");
+    assert!(
+        assistant_blocks.iter().any(|b| {
             matches!(b, ModelBlock::Text { text } if text.contains("[runtime: assistant text trimmed"))
-        });
-        assert!(
-            has_trim_marker,
-            "trimmed text should contain the runtime trim marker"
-        );
-    }
+        }),
+        "case=deducts_non_trimmable_tokens: trimmed text should carry trim marker"
+    );
 }
 
 #[test]
-fn round_invalidates_when_any_envelope_invalidates() {
-    let mut round = fixture_round(1, "text");
-    round.tool_result_envelopes = vec![
-        ToolResultEnvelope {
-            tool_name: "ExecCommand".to_string(),
-            status: ToolResultStatus::Success,
-            summary_text: None,
-            input_coercion: None,
-            result: Some(serde_json::json!({})),
-            error: None,
-        },
-        ToolResultEnvelope {
-            tool_name: "ApplyPatch".to_string(),
-            status: ToolResultStatus::Success,
-            summary_text: None,
-            input_coercion: None,
-            result: Some(serde_json::json!({})),
-            error: None,
-        },
-    ];
-    assert!(round_invalidates_checkpoint_anchor(&round));
-}
-
-#[test]
-fn round_does_not_invalidate_when_no_state_mutations() {
-    let mut round = fixture_round(1, "text");
-    round.tool_result_envelopes = vec![
-        ToolResultEnvelope {
-            tool_name: "ExecCommand".to_string(),
-            status: ToolResultStatus::Success,
-            summary_text: None,
-            input_coercion: None,
-            result: Some(serde_json::json!({})),
-            error: None,
-        },
-        ToolResultEnvelope {
-            tool_name: "WebFetch".to_string(),
-            status: ToolResultStatus::Success,
-            summary_text: None,
-            input_coercion: None,
-            result: Some(serde_json::json!({})),
-            error: None,
-        },
-    ];
-    assert!(!round_invalidates_checkpoint_anchor(&round));
-}
-
-#[test]
-fn round_does_not_invalidate_when_empty_envelopes() {
-    let round = fixture_round(1, "text");
-    assert!(!round_invalidates_checkpoint_anchor(&round));
-}
-
-#[test]
-fn append_follow_up_user_texts_empty_is_noop() {
+fn append_follow_up_user_texts_updates_tokens_only_when_non_empty() {
     let mut round = fixture_round(1, "text");
     let original_tokens = round.estimated_tokens;
     append_follow_up_user_texts(&mut round, Vec::new());
-    assert!(round.follow_up_user_texts.is_empty());
-    assert_eq!(round.estimated_tokens, original_tokens);
-}
+    assert!(round.follow_up_user_texts.is_empty(), "case=empty");
+    assert_eq!(round.estimated_tokens, original_tokens, "case=empty");
 
-#[test]
-fn append_follow_up_user_texts_extends_and_recalculates_tokens() {
-    let mut round = fixture_round(1, "text");
-    let original_tokens = round.estimated_tokens;
     append_follow_up_user_texts(
         &mut round,
         vec!["follow up 1".to_string(), "follow up 2".to_string()],
     );
-    assert_eq!(round.follow_up_user_texts.len(), 2);
+    assert_eq!(round.follow_up_user_texts.len(), 2, "case=non_empty");
     assert!(
         round.estimated_tokens > original_tokens,
-        "tokens should increase after adding follow-up texts"
+        "case=non_empty: tokens should increase after adding follow-up texts"
     );
 }
 

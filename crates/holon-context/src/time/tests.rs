@@ -16,28 +16,49 @@ fn all_supported_timezones_fit_initial_time_reservation() {
 }
 
 #[test]
-fn local_midnight_and_year_boundaries() {
-    assert_eq!(
-        sample("2025-12-31T16:00:00.999Z", "Asia/Shanghai").current_time(),
-        "2026-01-01T00:00:00+08:00"
-    );
-    assert_eq!(
-        sample("2026-01-01T00:00:00Z", "America/Los_Angeles").current_time(),
-        "2025-12-31T16:00:00-08:00"
-    );
-}
-
-#[test]
-fn los_angeles_dst_transitions() {
-    for (instant, expected) in [
-        ("2026-03-08T09:59:59Z", "2026-03-08T01:59:59-08:00"),
-        ("2026-03-08T10:00:00Z", "2026-03-08T03:00:00-07:00"),
-        ("2026-11-01T08:59:59Z", "2026-11-01T01:59:59-07:00"),
-        ("2026-11-01T09:00:00Z", "2026-11-01T01:00:00-08:00"),
+fn formats_local_midnight_year_and_dst_boundaries() {
+    for (case, instant, timezone, expected) in [
+        (
+            "shanghai_new_year",
+            "2025-12-31T16:00:00.999Z",
+            "Asia/Shanghai",
+            "2026-01-01T00:00:00+08:00",
+        ),
+        (
+            "la_previous_year",
+            "2026-01-01T00:00:00Z",
+            "America/Los_Angeles",
+            "2025-12-31T16:00:00-08:00",
+        ),
+        (
+            "la_dst_spring_before",
+            "2026-03-08T09:59:59Z",
+            "America/Los_Angeles",
+            "2026-03-08T01:59:59-08:00",
+        ),
+        (
+            "la_dst_spring_after",
+            "2026-03-08T10:00:00Z",
+            "America/Los_Angeles",
+            "2026-03-08T03:00:00-07:00",
+        ),
+        (
+            "la_dst_fall_before",
+            "2026-11-01T08:59:59Z",
+            "America/Los_Angeles",
+            "2026-11-01T01:59:59-07:00",
+        ),
+        (
+            "la_dst_fall_after",
+            "2026-11-01T09:00:00Z",
+            "America/Los_Angeles",
+            "2026-11-01T01:00:00-08:00",
+        ),
     ] {
         assert_eq!(
-            sample(instant, "America/Los_Angeles").current_time(),
-            expected
+            sample(instant, timezone).current_time(),
+            expected,
+            "case={case}"
         );
     }
 }

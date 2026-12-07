@@ -48,51 +48,63 @@ fn work_item_scoped_window_policy_parses_caps_and_falls_back() {
 }
 
 #[test]
-fn history_selector_prefers_agent_then_model_then_provider_then_global() {
+fn history_selector_precedence_and_invalid_fallback() {
     let model = ModelRouteRef::parse("openai@default/gpt-5").unwrap();
-    let mut values = BTreeMap::from([
-        (
-            "HOLON_CONTEXT_HISTORY_SELECTOR".to_string(),
-            "work_item_scoped".to_string(),
-        ),
-        (
-            "HOLON_CONTEXT_HISTORY_SELECTOR_PROVIDER_OPENAI".to_string(),
-            "recent_turns".to_string(),
-        ),
-        (
-            "HOLON_CONTEXT_HISTORY_SELECTOR_MODEL_OPENAI_DEFAULT_GPT_5".to_string(),
-            "work_item_scoped".to_string(),
-        ),
-        (
-            "HOLON_CONTEXT_HISTORY_SELECTOR_AGENT_AGENT_1".to_string(),
-            "recent_turns".to_string(),
-        ),
-    ]);
-    let lookup = |key: &str| values.remove(key);
-    assert_eq!(
-        configured_history_selector_with_lookup("agent-1", &model, lookup),
-        HistorySelector::RecentTurns
-    );
-}
+    let agent_key = "HOLON_CONTEXT_HISTORY_SELECTOR_AGENT_AGENT_1";
+    let model_key = "HOLON_CONTEXT_HISTORY_SELECTOR_MODEL_OPENAI_DEFAULT_GPT_5";
+    let provider_key = "HOLON_CONTEXT_HISTORY_SELECTOR_PROVIDER_OPENAI";
+    let global_key = "HOLON_CONTEXT_HISTORY_SELECTOR";
 
-#[test]
-fn invalid_higher_priority_selector_falls_back_to_valid_lower_priority_value() {
-    let model = ModelRouteRef::parse("openai@default/gpt-5").unwrap();
-    let values = BTreeMap::from([
+    let cases: &[(&str, &[(&str, &str)], HistorySelector)] = &[
         (
-            "HOLON_CONTEXT_HISTORY_SELECTOR_AGENT_AGENT_1".to_string(),
-            "typo".to_string(),
+            "agent_beats_model_provider_global",
+            &[
+                (agent_key, "recent_turns"),
+                (model_key, "work_item_scoped"),
+                (provider_key, "work_item_scoped"),
+                (global_key, "work_item_scoped"),
+            ],
+            HistorySelector::RecentTurns,
         ),
         (
-            "HOLON_CONTEXT_HISTORY_SELECTOR".to_string(),
-            "work_item_scoped".to_string(),
+            "model_beats_provider_global",
+            &[
+                (model_key, "recent_turns"),
+                (provider_key, "work_item_scoped"),
+                (global_key, "work_item_scoped"),
+            ],
+            HistorySelector::RecentTurns,
         ),
-    ]);
-    let lookup = |key: &str| values.get(key).cloned();
-    assert_eq!(
-        configured_history_selector_with_lookup("agent-1", &model, lookup),
-        HistorySelector::WorkItemScoped
-    );
+        (
+            "provider_beats_global",
+            &[
+                (provider_key, "recent_turns"),
+                (global_key, "work_item_scoped"),
+            ],
+            HistorySelector::RecentTurns,
+        ),
+        (
+            "global_overrides_default",
+            &[(global_key, "recent_turns")],
+            HistorySelector::RecentTurns,
+        ),
+        (
+            "invalid_higher_priority_falls_back_to_lower_non_default",
+            &[(agent_key, "typo"), (global_key, "recent_turns")],
+            HistorySelector::RecentTurns,
+        ),
+    ];
+
+    for &(case, entries, expected) in cases {
+        let values: BTreeMap<String, String> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let actual = configured_history_selector_with_lookup("agent-1", &model, |key| {
+            values.get(key).cloned()
+        });
+        assert_eq!(actual, expected, "case={case}");
+    }
 }
 
 struct NoPromptProjectionProvider;

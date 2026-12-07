@@ -302,27 +302,6 @@ fn turn_record_matches_message_requires_matching_non_empty_turn_id() {
     assert!(turn_record_matches_message(&record, &message));
 }
 #[test]
-fn turn_record_matches_message_ignores_sequence_collision() {
-    let mut message = MessageEnvelope::new(
-        "default",
-        MessageKind::OperatorPrompt,
-        MessageOrigin::Operator {
-            actor_id: None,
-            actor_display_name: None,
-        },
-        AuthorityClass::OperatorInstruction,
-        Priority::Normal,
-        MessageBody::Text {
-            text: "run tests".into(),
-        },
-    );
-    message.message_seq = Some(4);
-
-    let record = TurnRecord::new("default", "turn-current", 4);
-
-    assert!(!turn_record_matches_message(&record, &message));
-}
-#[test]
 fn latest_trusted_operator_input_ignores_legacy_null_sequence() {
     let mut sequenced = MessageEnvelope::new(
         "default",

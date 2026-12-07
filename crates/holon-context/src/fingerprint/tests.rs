@@ -215,106 +215,17 @@ fn layout_and_tool_schema_changes_invalidate_full_and_scoped_identity() {
 }
 
 #[test]
-fn prompt_cache_key_ignores_turn_scoped_context_changes() {
+fn prompt_cache_scope_and_diagnostics_separate_stable_agent_and_turn_scoped_sections() {
     let mut session = AgentState::new("default");
     session.turn_index = 1;
     let execution = sample_execution_snapshot();
-    let first_system_sections = vec![
-        section("identity", PromptStability::Stable, "stable system".into()),
-        section(
-            "constrained_repair",
-            PromptStability::TurnScoped,
-            "fix only file: src/lib.rs".into(),
-        ),
-    ];
-    let first_context_sections = vec![
-        section(
-            "working_memory",
-            PromptStability::AgentScoped,
-            "durable plan".into(),
-        ),
-        section(
-            "current_input",
-            PromptStability::TurnScoped,
-            "first operator prompt".into(),
-        ),
-    ];
     let tools = vec![ToolSpec {
         name: "ExecCommand".into(),
         description: "Run a command".into(),
         input_schema: serde_json::json!({"type": "object"}),
         freeform_grammar: None,
     }];
-    let first_scope = prompt_cache_scope_fingerprint(
-        &session,
-        &execution,
-        &first_system_sections,
-        &first_context_sections,
-        &tools,
-    );
-    let first_context = prompt_context_fingerprint(
-        &session,
-        &execution,
-        &first_system_sections,
-        &first_context_sections,
-        &tools,
-    );
-
-    session.turn_index = 2;
-    let second_system_sections = vec![
-        section("identity", PromptStability::Stable, "stable system".into()),
-        section(
-            "constrained_repair",
-            PromptStability::TurnScoped,
-            "fix only file: src/main.rs".into(),
-        ),
-    ];
-    let second_context_sections = vec![
-        section(
-            "working_memory",
-            PromptStability::AgentScoped,
-            "durable plan".into(),
-        ),
-        section(
-            "current_input",
-            PromptStability::TurnScoped,
-            "second operator prompt".into(),
-        ),
-    ];
-    let second_scope = prompt_cache_scope_fingerprint(
-        &session,
-        &execution,
-        &second_system_sections,
-        &second_context_sections,
-        &tools,
-    );
-    let second_context = prompt_context_fingerprint(
-        &session,
-        &execution,
-        &second_system_sections,
-        &second_context_sections,
-        &tools,
-    );
-
-    assert_ne!(first_context, second_context);
-    assert_eq!(first_scope, second_scope);
-    assert_eq!(
-        prompt_cache_key(&session.id, &first_scope),
-        prompt_cache_key(&session.id, &second_scope)
-    );
-}
-
-#[test]
-fn prompt_cache_scope_diagnostics_document_stable_and_turn_scoped_boundary() {
-    let session = AgentState::new("default");
-    let execution = sample_execution_snapshot();
-    let tools = vec![ToolSpec {
-        name: "ExecCommand".into(),
-        description: "Run a command".into(),
-        input_schema: serde_json::json!({"type": "object"}),
-        freeform_grammar: None,
-    }];
-    let first_system_sections = vec![
+    let first_system = vec![
         section("identity", PromptStability::Stable, "stable system".into()),
         section(
             "event_turn",
@@ -322,11 +233,11 @@ fn prompt_cache_scope_diagnostics_document_stable_and_turn_scoped_boundary() {
             "first event metadata".into(),
         ),
     ];
-    let first_context_sections = vec![
+    let first_context = vec![
         section(
             "working_memory",
             PromptStability::AgentScoped,
-            "durable work summary".into(),
+            "durable plan one".into(),
         ),
         section(
             "current_input",
@@ -334,7 +245,16 @@ fn prompt_cache_scope_diagnostics_document_stable_and_turn_scoped_boundary() {
             "first operator prompt".into(),
         ),
     ];
-    let second_system_sections = vec![
+    let first_scope =
+        prompt_cache_scope_fingerprint(&session, &execution, &first_system, &first_context, &tools);
+    let first_full =
+        prompt_context_fingerprint(&session, &execution, &first_system, &first_context, &tools);
+    let first_diag = prompt_cache_scope_diagnostics(&first_system, &first_context);
+
+    // Changing only TurnScoped sections and turn_index changes the full context
+    // fingerprint and turn-scoped diagnostics, but keeps cache scope stable.
+    session.turn_index = 2;
+    let second_system = vec![
         section("identity", PromptStability::Stable, "stable system".into()),
         section(
             "event_turn",
@@ -342,11 +262,11 @@ fn prompt_cache_scope_diagnostics_document_stable_and_turn_scoped_boundary() {
             "second event metadata".into(),
         ),
     ];
-    let second_context_sections = vec![
+    let second_context = vec![
         section(
             "working_memory",
             PromptStability::AgentScoped,
-            "durable work summary".into(),
+            "durable plan one".into(),
         ),
         section(
             "current_input",
@@ -354,124 +274,82 @@ fn prompt_cache_scope_diagnostics_document_stable_and_turn_scoped_boundary() {
             "second operator prompt".into(),
         ),
     ];
-
-    let first_scope = prompt_cache_scope_fingerprint(
-        &session,
-        &execution,
-        &first_system_sections,
-        &first_context_sections,
-        &tools,
-    );
     let second_scope = prompt_cache_scope_fingerprint(
         &session,
         &execution,
-        &second_system_sections,
-        &second_context_sections,
+        &second_system,
+        &second_context,
         &tools,
     );
-    let first_diagnostics =
-        prompt_cache_scope_diagnostics(&first_system_sections, &first_context_sections);
-    let second_diagnostics =
-        prompt_cache_scope_diagnostics(&second_system_sections, &second_context_sections);
+    let second_full = prompt_context_fingerprint(
+        &session,
+        &execution,
+        &second_system,
+        &second_context,
+        &tools,
+    );
+    let second_diag = prompt_cache_scope_diagnostics(&second_system, &second_context);
 
+    assert_ne!(first_full, second_full);
     assert_eq!(first_scope, second_scope);
     assert_eq!(
         prompt_cache_key(&session.id, &first_scope),
         prompt_cache_key(&session.id, &second_scope)
     );
-    assert_eq!(first_diagnostics.cacheable_system_sections, 1);
-    assert_eq!(first_diagnostics.cacheable_context_sections, 1);
-    assert_eq!(first_diagnostics.turn_scoped_system_sections, 1);
-    assert_eq!(first_diagnostics.turn_scoped_context_sections, 1);
+    assert_eq!(first_diag.cacheable_system_sections, 1);
+    assert_eq!(first_diag.cacheable_context_sections, 1);
+    assert_eq!(first_diag.turn_scoped_system_sections, 1);
+    assert_eq!(first_diag.turn_scoped_context_sections, 1);
     assert_eq!(
-        first_diagnostics.cacheable_system_fingerprint,
-        second_diagnostics.cacheable_system_fingerprint
+        first_diag.cacheable_system_fingerprint,
+        second_diag.cacheable_system_fingerprint
     );
     assert_eq!(
-        first_diagnostics.cacheable_context_fingerprint,
-        second_diagnostics.cacheable_context_fingerprint
+        first_diag.cacheable_context_fingerprint,
+        second_diag.cacheable_context_fingerprint
     );
     assert_ne!(
-        first_diagnostics.turn_scoped_fingerprint,
-        second_diagnostics.turn_scoped_fingerprint
+        first_diag.turn_scoped_fingerprint,
+        second_diag.turn_scoped_fingerprint
     );
 
-    let changed_system_sections = vec![
-        section(
-            "identity",
-            PromptStability::Stable,
-            "changed stable system".into(),
-        ),
-        section(
-            "event_turn",
-            PromptStability::TurnScoped,
-            "second event metadata".into(),
-        ),
-    ];
-    let changed_scope = prompt_cache_scope_fingerprint(
+    // Changing either a Stable system section or an AgentScoped context section invalidates scope.
+    let mut changed_stable = second_system.clone();
+    changed_stable[0].content = "changed stable system".into();
+    let changed_stable_scope = prompt_cache_scope_fingerprint(
         &session,
         &execution,
-        &changed_system_sections,
-        &second_context_sections,
+        &changed_stable,
+        &second_context,
         &tools,
     );
-
-    assert_ne!(second_scope, changed_scope);
+    assert_ne!(second_scope, changed_stable_scope, "case=stable_system");
     assert_ne!(
         prompt_cache_key(&session.id, &second_scope),
-        prompt_cache_key(&session.id, &changed_scope)
+        prompt_cache_key(&session.id, &changed_stable_scope),
+        "case=stable_system"
     );
-}
 
-#[test]
-fn prompt_cache_key_changes_when_agent_scoped_context_changes() {
-    let session = AgentState::new("default");
-    let execution = sample_execution_snapshot();
-    let system_sections = vec![section(
-        "identity",
-        PromptStability::Stable,
-        "stable system".into(),
-    )];
-    let first_context_sections = vec![section(
-        "working_memory",
-        PromptStability::AgentScoped,
-        "durable plan one".into(),
-    )];
-    let second_context_sections = vec![section(
-        "working_memory",
-        PromptStability::AgentScoped,
-        "durable plan two".into(),
-    )];
-    let tools = Vec::new();
-
-    let first_scope = prompt_cache_scope_fingerprint(
+    let mut changed_agent = second_context.clone();
+    changed_agent[0].content = "durable plan two".into();
+    let changed_agent_scope = prompt_cache_scope_fingerprint(
         &session,
         &execution,
-        &system_sections,
-        &first_context_sections,
+        &second_system,
+        &changed_agent,
         &tools,
     );
-    let second_scope = prompt_cache_scope_fingerprint(
-        &session,
-        &execution,
-        &system_sections,
-        &second_context_sections,
-        &tools,
-    );
-
+    assert_ne!(second_scope, changed_agent_scope, "case=agent_context");
     assert_ne!(
-        prompt_cache_key(&session.id, &first_scope),
-        prompt_cache_key(&session.id, &second_scope)
+        prompt_cache_key(&session.id, &second_scope),
+        prompt_cache_key(&session.id, &changed_agent_scope),
+        "case=agent_context"
     );
 }
 
 #[test]
-fn prompt_cache_key_ignores_execution_root_bookkeeping_id_changes() {
+fn prompt_cache_key_tracks_workspace_path_semantics_but_ignores_root_bookkeeping_id() {
     let session = AgentState::new("default");
-    let mut first_execution = sample_execution_snapshot();
-    let mut second_execution = sample_execution_snapshot();
-    first_execution.execution_root_id = Some("canonical_root:workspace-1".into());
-    second_execution.execution_root_id = Some("canonical_root:workspace-2".into());
     let system_sections = vec![section(
         "identity",
         PromptStability::Stable,
@@ -482,60 +360,36 @@ fn prompt_cache_key_ignores_execution_root_bookkeeping_id_changes() {
         PromptStability::AgentScoped,
         "durable plan".into(),
     )];
-    let tools = Vec::new();
-
-    let first_scope = prompt_cache_scope_fingerprint(
+    let base_execution = sample_execution_snapshot();
+    let base_scope = prompt_cache_scope_fingerprint(
         &session,
-        &first_execution,
+        &base_execution,
         &system_sections,
         &context_sections,
-        &tools,
+        &[],
     );
-    let second_scope = prompt_cache_scope_fingerprint(
+
+    let mut bookkeeping_only = base_execution.clone();
+    bookkeeping_only.execution_root_id = Some("canonical_root:workspace-2".into());
+    let bookkeeping_scope = prompt_cache_scope_fingerprint(
         &session,
-        &second_execution,
+        &bookkeeping_only,
         &system_sections,
         &context_sections,
-        &tools,
+        &[],
     );
+    assert_eq!(base_scope, bookkeeping_scope, "case=bookkeeping_id_only");
 
-    assert_eq!(first_scope, second_scope);
-}
-
-#[test]
-fn prompt_cache_key_changes_when_workspace_path_semantics_change() {
-    let session = AgentState::new("default");
-    let first_execution = sample_execution_snapshot();
-    let mut second_execution = sample_execution_snapshot();
-    second_execution.workspace_anchor = PathBuf::from("/other-repo");
-    second_execution.execution_root = PathBuf::from("/other-repo");
-    second_execution.cwd = PathBuf::from("/other-repo/src");
-    let system_sections = vec![section(
-        "identity",
-        PromptStability::Stable,
-        "stable system".into(),
-    )];
-    let context_sections = vec![section(
-        "working_memory",
-        PromptStability::AgentScoped,
-        "durable plan".into(),
-    )];
-    let tools = Vec::new();
-
-    let first_scope = prompt_cache_scope_fingerprint(
+    let mut changed_paths = base_execution;
+    changed_paths.workspace_anchor = PathBuf::from("/other-repo");
+    changed_paths.execution_root = PathBuf::from("/other-repo");
+    changed_paths.cwd = PathBuf::from("/other-repo/src");
+    let changed_paths_scope = prompt_cache_scope_fingerprint(
         &session,
-        &first_execution,
+        &changed_paths,
         &system_sections,
         &context_sections,
-        &tools,
+        &[],
     );
-    let second_scope = prompt_cache_scope_fingerprint(
-        &session,
-        &second_execution,
-        &system_sections,
-        &context_sections,
-        &tools,
-    );
-
-    assert_ne!(first_scope, second_scope);
+    assert_ne!(base_scope, changed_paths_scope, "case=workspace_paths");
 }

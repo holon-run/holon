@@ -15,91 +15,83 @@ fn inference_time_cannot_be_silently_dropped_to_fit_budget() {
 }
 
 #[test]
-fn select_exact_tail_start_with_empty_rounds_returns_zero() {
-    let rounds = Vec::new();
-    assert_eq!(select_exact_tail_start(&rounds, 120), 0);
-}
+fn select_exact_tail_start_respects_budget_and_minimum_tail_boundaries() {
+    assert_eq!(select_exact_tail_start(&[], 120), 0, "case=empty");
 
-#[test]
-fn select_exact_tail_start_with_zero_keep_recent_budget_keeps_minimum_tail() {
-    let rounds = vec![
+    let four_rounds = vec![
         fixture_round(1, "recent alpha"),
         fixture_round(2, "recent beta"),
         fixture_round(3, "recent gamma"),
         fixture_round(4, "recent delta"),
     ];
-
     assert_eq!(
-        select_exact_tail_start(&rounds, 0),
-        rounds.len() - MIN_EXACT_TAIL_ROUNDS
+        select_exact_tail_start(&four_rounds, 0),
+        four_rounds.len() - MIN_EXACT_TAIL_ROUNDS,
+        "case=zero_budget"
     );
-}
 
-#[test]
-fn select_exact_tail_start_keeps_boundary_when_budget_equals_newest_round() {
-    let rounds = vec![
+    let equal_newest = vec![
         fixture_round(1, &"older ".repeat(10)),
         fixture_round(2, &"older ".repeat(11)),
         fixture_round(3, &"newest ".repeat(12)),
     ];
-    let keep_recent_budget = estimate_round_tokens(rounds.last().unwrap());
-
     assert_eq!(
-        select_exact_tail_start(&rounds, keep_recent_budget),
-        rounds.len() - MIN_EXACT_TAIL_ROUNDS
+        select_exact_tail_start(
+            &equal_newest,
+            estimate_round_tokens(equal_newest.last().unwrap()),
+        ),
+        equal_newest.len() - MIN_EXACT_TAIL_ROUNDS,
+        "case=equals_newest_round"
     );
-}
 
-#[test]
-fn select_exact_tail_start_one_oversized_newest_round_stays_minimum_tail() {
-    let rounds = vec![
+    let oversized_newest = vec![
         fixture_round(1, &"alpha ".repeat(20)),
         fixture_round(2, &"beta ".repeat(20)),
         fixture_round(3, &"oversized ".repeat(600)),
     ];
-    let keep_recent_budget = estimate_round_tokens(rounds.last().unwrap()).saturating_sub(1);
-
     assert_eq!(
-        select_exact_tail_start(&rounds, keep_recent_budget),
-        rounds.len() - MIN_EXACT_TAIL_ROUNDS
+        select_exact_tail_start(
+            &oversized_newest,
+            estimate_round_tokens(oversized_newest.last().unwrap()).saturating_sub(1),
+        ),
+        oversized_newest.len() - MIN_EXACT_TAIL_ROUNDS,
+        "case=oversized_newest"
     );
-}
 
-#[test]
-fn select_exact_tail_start_huge_old_round_excluded_before_recent_tail() {
-    let rounds = vec![
+    let huge_oldest = vec![
         fixture_round(1, &"huge oldest ".repeat(800)),
         fixture_round(2, &"recent one ".repeat(6)),
         fixture_round(3, &"recent two ".repeat(6)),
         fixture_round(4, &"recent three ".repeat(6)),
     ];
-    let keep_recent_budget = estimate_round_tokens(&rounds[1])
-        + estimate_round_tokens(&rounds[2])
-        + estimate_round_tokens(&rounds[3]);
+    let recent_three_budget = estimate_round_tokens(&huge_oldest[1])
+        + estimate_round_tokens(&huge_oldest[2])
+        + estimate_round_tokens(&huge_oldest[3]);
+    assert_eq!(
+        select_exact_tail_start(&huge_oldest, recent_three_budget),
+        1,
+        "case=huge_old_round_excluded"
+    );
 
-    assert_eq!(select_exact_tail_start(&rounds, keep_recent_budget), 1);
-}
-
-#[test]
-fn select_exact_tail_start_respects_single_token_boundary_step() {
-    let rounds = vec![
+    let boundary_rounds = vec![
         fixture_round(1, &"older ".repeat(4)),
         fixture_round(2, &"older ".repeat(8)),
         fixture_round(3, &"boundary ".repeat(16)),
         fixture_round(4, &"boundary ".repeat(16)),
         fixture_round(5, &"boundary ".repeat(16)),
     ];
-    let boundary_keep_recent_budget = estimate_round_tokens(&rounds[2])
-        + estimate_round_tokens(&rounds[3])
-        + estimate_round_tokens(&rounds[4]);
-
+    let boundary_budget = estimate_round_tokens(&boundary_rounds[2])
+        + estimate_round_tokens(&boundary_rounds[3])
+        + estimate_round_tokens(&boundary_rounds[4]);
     assert_eq!(
-        select_exact_tail_start(&rounds, boundary_keep_recent_budget.saturating_sub(1)),
-        3
+        select_exact_tail_start(&boundary_rounds, boundary_budget.saturating_sub(1)),
+        3,
+        "case=single_token_below_boundary"
     );
     assert_eq!(
-        select_exact_tail_start(&rounds, boundary_keep_recent_budget),
-        2
+        select_exact_tail_start(&boundary_rounds, boundary_budget),
+        2,
+        "case=exact_boundary"
     );
 }
 
@@ -689,99 +681,85 @@ fn build_turn_local_projection_checkpoint_mode_overhead_boundary() {
 }
 
 #[test]
-fn build_turn_local_projection_reports_baseline_over_budget_when_min_tail_still_exceeds_budget() {
-    let rounds = vec![fixture_round(1, &"alpha ".repeat(300))];
+fn build_turn_local_projection_reports_baseline_over_budget_when_min_tail_or_degraded_round_unfit()
+{
     let prompt_frame = fixture_prompt_frame();
-    let exact_projection = vec![ConversationMessage::UserBlocks(
-        prompt_frame.context_blocks.clone(),
-    )]
-    .into_iter()
-    .chain(exact_round_messages(&rounds[0]))
-    .collect::<Vec<_>>();
-    let exact_estimated_tokens = estimate_projection_tokens(&prompt_frame, &exact_projection);
-
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        320,
-        120,
-    );
-
-    match projection {
-        TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics) => {
-            assert!(
-                diagnostics.reason == "minimum_exact_round_unfit"
-                    || diagnostics.reason == "baseline_unfit"
-            );
-            assert!(diagnostics.minimum_projection_estimated_tokens > exact_estimated_tokens / 2);
-            assert!(
-                diagnostics.minimum_projection_estimated_tokens
-                    > diagnostics.effective_budget_estimated_tokens
-            );
-        }
-        TurnLocalProjectionOutcome::Projection(_) => {
-            panic!("expected baseline-over-budget outcome");
-        }
-    }
-}
-
-#[test]
-fn build_turn_local_projection_degraded_last_round_still_fails_on_extreme_budget() {
-    // When even the degraded version cannot fit, should still report minimum_exact_round_unfit.
-    let rounds = vec![fixture_round(1, &"huge content ".repeat(500))];
-    let prompt_frame = fixture_prompt_frame();
-
-    // Very tight budget: just barely above baseline, but far below even a minimal degraded round.
     let baseline_conversation = vec![ConversationMessage::UserBlocks(
         prompt_frame.context_blocks.clone(),
     )];
     let baseline_tokens = estimate_projection_tokens(&prompt_frame, &baseline_conversation);
-    let prompt_budget = baseline_tokens + 10 + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS;
 
-    let projection = build_turn_local_projection(
-        &prompt_frame,
-        &rounds,
-        &[],
-        &TurnLocalCheckpointAnchor::default(),
-        Some("req-1".into()),
-        prompt_budget,
-        120,
-    );
+    let min_tail_rounds = vec![fixture_round(1, &"alpha ".repeat(300))];
+    let exact_projection = baseline_conversation
+        .into_iter()
+        .chain(exact_round_messages(&min_tail_rounds[0]))
+        .collect::<Vec<_>>();
+    let exact_estimated_tokens = estimate_projection_tokens(&prompt_frame, &exact_projection);
 
-    match projection {
-        TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics) => {
-            assert!(
-                diagnostics.reason == "minimum_exact_round_unfit"
-                    || diagnostics.reason == "baseline_unfit",
-                "expected minimum_exact_round_unfit or baseline_unfit, got: {}",
-                diagnostics.reason
-            );
-        }
-        TurnLocalProjectionOutcome::Projection(_) => {
-            panic!("expected BaselineOverBudget on extreme budget, got Projection");
+    for (case, rounds, prompt_budget, min_expected_tokens) in [
+        (
+            "min_tail_exceeds_budget",
+            min_tail_rounds,
+            320usize,
+            Some(exact_estimated_tokens / 2),
+        ),
+        (
+            "degraded_last_round_extreme_budget",
+            vec![fixture_round(1, &"huge content ".repeat(500))],
+            baseline_tokens + 10 + CONTINUATION_BUDGET_SAFETY_MARGIN_TOKENS,
+            None,
+        ),
+    ] {
+        let projection = build_turn_local_projection(
+            &prompt_frame,
+            &rounds,
+            &[],
+            &TurnLocalCheckpointAnchor::default(),
+            Some("req-1".into()),
+            prompt_budget,
+            120,
+        );
+        match projection {
+            TurnLocalProjectionOutcome::BaselineOverBudget(diagnostics) => {
+                assert!(
+                    diagnostics.reason == "minimum_exact_round_unfit"
+                        || diagnostics.reason == "baseline_unfit",
+                    "case={case}: unexpected reason {}",
+                    diagnostics.reason
+                );
+                if let Some(floor) = min_expected_tokens {
+                    assert!(
+                        diagnostics.minimum_projection_estimated_tokens > floor,
+                        "case={case}"
+                    );
+                }
+                assert!(
+                    diagnostics.minimum_projection_estimated_tokens
+                        > diagnostics.effective_budget_estimated_tokens,
+                    "case={case}"
+                );
+            }
+            TurnLocalProjectionOutcome::Projection(_) => {
+                panic!("case={case}: expected BaselineOverBudget outcome");
+            }
         }
     }
 }
 
 #[test]
-fn estimate_text_tokens_ascii() {
-    assert_eq!(estimate_text_tokens(""), 0);
-    assert_eq!(estimate_text_tokens("a"), 1);
-    assert_eq!(estimate_text_tokens("abcd"), 1);
-    assert_eq!(estimate_text_tokens("abcde"), 2);
-    assert_eq!(estimate_text_tokens(&"x".repeat(100)), 25);
-}
-
-#[test]
-fn estimate_text_tokens_multibyte() {
-    let chinese = "你好世界";
-    assert_eq!(estimate_text_tokens(chinese), 1);
-
-    let japanese = "こんにちは世界テスト";
-    assert_eq!(estimate_text_tokens(japanese), 3);
+fn estimate_text_tokens_counts_ascii_and_multibyte_chars() {
+    let hundred = "x".repeat(100);
+    for (case, text, expected) in [
+        ("empty", "", 0),
+        ("single_ascii", "a", 1),
+        ("four_ascii", "abcd", 1),
+        ("five_ascii", "abcde", 2),
+        ("hundred_ascii", hundred.as_str(), 25),
+        ("four_cjk", "你好世界", 1),
+        ("ten_japanese", "こんにちは世界テスト", 3),
+    ] {
+        assert_eq!(estimate_text_tokens(text), expected, "case={case}");
+    }
 }
 
 #[test]

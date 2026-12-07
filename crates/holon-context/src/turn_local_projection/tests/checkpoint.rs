@@ -39,64 +39,95 @@ fn inference_time_is_final_after_checkpoint_compaction() {
 }
 
 #[test]
-fn build_turn_local_checkpoint_request_uses_delta_checkpoint_when_anchor_is_unchanged() {
-    let state = checkpoint_state_with_latest(
-        "进度记录\n当前目标：修复 issue #495。\n下一步：继续检查结构化状态。",
-        2,
-        3,
-    );
+fn build_turn_local_checkpoint_request_selects_full_or_delta_by_anchor_state() {
+    let mut changed_anchor = checkpoint_state_with_latest("任意旧记录，不需要英文关键词。", 2, 3);
+    changed_anchor.anchor_generation = 4;
 
-    let checkpoint = build_turn_local_checkpoint_request(&state, Some("req-2".into()));
+    let cases = [
+        (
+            "no_latest_uses_full",
+            TurnLocalCheckpointAnchor::default(),
+            "req-1",
+            TurnLocalCheckpointMode::Full,
+            None,
+            None,
+            0u64,
+            false,
+            &["full progress checkpoint request"][..],
+        ),
+        (
+            "unchanged_anchor_uses_delta",
+            checkpoint_state_with_latest(
+                "进度记录\n当前目标：修复 issue #495。\n下一步：继续检查结构化状态。",
+                2,
+                3,
+            ),
+            "req-2",
+            TurnLocalCheckpointMode::Delta,
+            Some(2usize),
+            Some(2usize),
+            3u64,
+            false,
+            &[
+                "delta progress checkpoint request",
+                "Base checkpoint round: 2",
+                "修复 issue #495",
+                "Do not restate the full checkpoint",
+                "If no material facts changed",
+            ][..],
+        ),
+        (
+            "changed_anchor_generation_uses_full",
+            changed_anchor,
+            "req-3",
+            TurnLocalCheckpointMode::Full,
+            Some(2usize),
+            Some(2usize),
+            4u64,
+            true,
+            &["full progress checkpoint request"][..],
+        ),
+    ];
 
-    assert_eq!(checkpoint.mode, TurnLocalCheckpointMode::Delta);
-    assert_eq!(checkpoint.request_id.as_deref(), Some("req-2"));
-    assert_eq!(checkpoint.previous_checkpoint_round, Some(2));
-    assert_eq!(checkpoint.base_round, Some(2));
-    assert_eq!(checkpoint.anchor_generation, 3);
-    assert!(!checkpoint.anchor_changed_since_checkpoint);
-    assert!(checkpoint
-        .prompt
-        .contains("delta progress checkpoint request"));
-    assert!(checkpoint.prompt.contains("Base checkpoint round: 2"));
-    assert!(checkpoint.prompt.contains("修复 issue #495"));
-    assert!(checkpoint
-        .prompt
-        .contains("Do not restate the full checkpoint"));
-    assert!(checkpoint.prompt.contains("If no material facts changed"));
-}
-
-#[test]
-fn build_turn_local_checkpoint_request_uses_full_checkpoint_without_latest() {
-    let state = TurnLocalCheckpointAnchor::default();
-
-    let checkpoint = build_turn_local_checkpoint_request(&state, Some("req-1".into()));
-
-    assert_eq!(checkpoint.mode, TurnLocalCheckpointMode::Full);
-    assert_eq!(checkpoint.request_id.as_deref(), Some("req-1"));
-    assert_eq!(checkpoint.previous_checkpoint_round, None);
-    assert_eq!(checkpoint.base_round, None);
-    assert_eq!(checkpoint.anchor_generation, 0);
-    assert!(!checkpoint.anchor_changed_since_checkpoint);
-    assert!(
-        checkpoint
-            .prompt
-            .contains("full progress checkpoint request"),
-        "expected a new full checkpoint prompt"
-    );
-}
-
-#[test]
-fn build_turn_local_checkpoint_request_uses_full_checkpoint_after_anchor_generation_change() {
-    let mut state = checkpoint_state_with_latest("任意旧记录，不需要英文关键词。", 2, 3);
-    state.anchor_generation = 4;
-
-    let checkpoint = build_turn_local_checkpoint_request(&state, Some("req-3".into()));
-
-    assert_eq!(checkpoint.mode, TurnLocalCheckpointMode::Full);
-    assert_eq!(checkpoint.previous_checkpoint_round, Some(2));
-    assert_eq!(checkpoint.base_round, Some(2));
-    assert_eq!(checkpoint.anchor_generation, 4);
-    assert!(checkpoint.anchor_changed_since_checkpoint);
+    for (
+        case,
+        state,
+        req_id,
+        expected_mode,
+        expected_prev_round,
+        expected_base_round,
+        expected_generation,
+        expected_changed,
+        expected_fragments,
+    ) in cases
+    {
+        let checkpoint = build_turn_local_checkpoint_request(&state, Some(req_id.into()));
+        assert_eq!(checkpoint.mode, expected_mode, "case={case}");
+        assert_eq!(
+            checkpoint.request_id.as_deref(),
+            Some(req_id),
+            "case={case}"
+        );
+        assert_eq!(
+            checkpoint.previous_checkpoint_round, expected_prev_round,
+            "case={case}"
+        );
+        assert_eq!(checkpoint.base_round, expected_base_round, "case={case}");
+        assert_eq!(
+            checkpoint.anchor_generation, expected_generation,
+            "case={case}"
+        );
+        assert_eq!(
+            checkpoint.anchor_changed_since_checkpoint, expected_changed,
+            "case={case}"
+        );
+        for fragment in expected_fragments {
+            assert!(
+                checkpoint.prompt.contains(fragment),
+                "case={case}: missing {fragment:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -184,63 +215,103 @@ fn checkpoint_resume_replays_inference_time_before_assistant_response() {
 
 #[test]
 fn round_invalidates_checkpoint_anchor_for_successful_state_mutation_tools_only() {
-    assert!(round_invalidates_checkpoint_anchor(
-        &fixture_round_with_tool_result(
-            1,
-            "patch",
-            "ApplyPatch",
-            serde_json::json!({ "patch": "--- a/app.txt\n+++ b/app.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n" }),
-            ToolResultStatus::Success,
-        )
-    ));
-    assert!(round_invalidates_checkpoint_anchor(
-        &fixture_round_with_tool_result(
-            2,
-            "plan",
-            "UpdateWorkItem",
-            serde_json::json!({ "work_item_id": "item-1", "plan": [] }),
-            ToolResultStatus::Success,
-        )
-    ));
-    assert!(round_invalidates_checkpoint_anchor(
-        &fixture_round_with_tool_result(
-            3,
-            "complete work item",
-            "CompleteWorkItem",
-            serde_json::json!({ "work_item_id": "item-1" }),
-            ToolResultStatus::Success,
-        )
-    ));
-    assert!(!round_invalidates_checkpoint_anchor(
-        &fixture_round_with_tool_result(
-            4,
-            "verify",
-            "ExecCommand",
-            serde_json::json!({ "cmd": "cargo test --test runtime_compaction" }),
-            ToolResultStatus::Success,
-        )
-    ));
-    assert!(!round_invalidates_checkpoint_anchor(
-        &fixture_round_with_tool_result(
-            5,
-            "failed plan",
-            "UpdateWorkItem",
-            serde_json::json!({ "work_item_id": "item-1", "plan": [] }),
-            ToolResultStatus::Error,
-        )
-    ));
-    assert!(!round_invalidates_checkpoint_anchor(
-        &fixture_round_with_tool(
-            6,
-            "call without result",
-            "ApplyPatch",
-            serde_json::json!({})
-        )
-    ));
+    let ok_envelope = |tool_name: &str| ToolResultEnvelope {
+        tool_name: tool_name.to_string(),
+        status: ToolResultStatus::Success,
+        summary_text: None,
+        input_coercion: None,
+        result: Some(serde_json::json!({})),
+        error: None,
+    };
+    let mut mixed_with_mutation = fixture_round(7, "text");
+    mixed_with_mutation.tool_result_envelopes =
+        vec![ok_envelope("ExecCommand"), ok_envelope("ApplyPatch")];
+    let mut mixed_without_mutation = fixture_round(8, "text");
+    mixed_without_mutation.tool_result_envelopes =
+        vec![ok_envelope("ExecCommand"), ok_envelope("WebFetch")];
+
+    let cases = [
+        (
+            "apply_patch_ok",
+            fixture_round_with_tool_result(
+                1,
+                "patch",
+                "ApplyPatch",
+                serde_json::json!({ "patch": "--- a/app.txt\n+++ b/app.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n" }),
+                ToolResultStatus::Success,
+            ),
+            true,
+        ),
+        (
+            "update_work_item_ok",
+            fixture_round_with_tool_result(
+                2,
+                "plan",
+                "UpdateWorkItem",
+                serde_json::json!({ "work_item_id": "item-1", "plan": [] }),
+                ToolResultStatus::Success,
+            ),
+            true,
+        ),
+        (
+            "complete_work_item_ok",
+            fixture_round_with_tool_result(
+                3,
+                "complete work item",
+                "CompleteWorkItem",
+                serde_json::json!({ "work_item_id": "item-1" }),
+                ToolResultStatus::Success,
+            ),
+            true,
+        ),
+        (
+            "exec_command_ok",
+            fixture_round_with_tool_result(
+                4,
+                "verify",
+                "ExecCommand",
+                serde_json::json!({ "cmd": "cargo test --test runtime_compaction" }),
+                ToolResultStatus::Success,
+            ),
+            false,
+        ),
+        (
+            "update_work_item_error",
+            fixture_round_with_tool_result(
+                5,
+                "failed plan",
+                "UpdateWorkItem",
+                serde_json::json!({ "work_item_id": "item-1", "plan": [] }),
+                ToolResultStatus::Error,
+            ),
+            false,
+        ),
+        (
+            "call_without_result",
+            fixture_round_with_tool(
+                6,
+                "call without result",
+                "ApplyPatch",
+                serde_json::json!({}),
+            ),
+            false,
+        ),
+        ("mixed_with_mutation", mixed_with_mutation, true),
+        ("mixed_without_mutation", mixed_without_mutation, false),
+        ("empty_envelopes", fixture_round(9, "text"), false),
+    ];
+
+    for (case, round, expected) in cases {
+        assert_eq!(
+            round_invalidates_checkpoint_anchor(&round),
+            expected,
+            "case={case}"
+        );
+    }
 }
 
 #[test]
-fn invalidates_checkpoint_for_successful_state_mutation_tools() {
+fn tool_result_invalidates_checkpoint_anchor_only_for_successful_state_mutations() {
     for tool_name in [
         "CreateWorkItem",
         "PickWorkItem",
@@ -258,14 +329,11 @@ fn invalidates_checkpoint_for_successful_state_mutation_tools() {
         };
         assert!(
             tool_result_invalidates_checkpoint_anchor(&envelope),
-            "{tool_name} success should invalidate checkpoint"
+            "case=mutation_success:{tool_name}"
         );
     }
-}
 
-#[test]
-fn does_not_invalidate_checkpoint_for_failed_state_mutation() {
-    let envelope = ToolResultEnvelope {
+    let failed_mutation = ToolResultEnvelope {
         tool_name: "CreateWorkItem".to_string(),
         status: ToolResultStatus::Error,
         summary_text: None,
@@ -281,11 +349,11 @@ fn does_not_invalidate_checkpoint_for_failed_state_mutation() {
             source_chain: Vec::new(),
         }),
     };
-    assert!(!tool_result_invalidates_checkpoint_anchor(&envelope));
-}
+    assert!(
+        !tool_result_invalidates_checkpoint_anchor(&failed_mutation),
+        "case=failed_mutation"
+    );
 
-#[test]
-fn does_not_invalidate_checkpoint_for_non_state_tools() {
     for tool_name in [
         "ExecCommand",
         "WebFetch",
@@ -304,7 +372,7 @@ fn does_not_invalidate_checkpoint_for_non_state_tools() {
         };
         assert!(
             !tool_result_invalidates_checkpoint_anchor(&envelope),
-            "{tool_name} success should NOT invalidate checkpoint"
+            "case=non_state_tool:{tool_name}"
         );
     }
 }

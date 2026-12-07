@@ -148,13 +148,22 @@ fn prompt_dump_includes_topology_and_ids() {
         .into(),
         rendered: RenderedPrompt {
             cache_identity: sample_cache_identity(),
-            system_sections: vec![PromptSection {
-                name: "test_section".to_string(),
-                id: "test-stable-id-123".to_string(),
-                content: "Test content here".to_string(),
-                stability: PromptStability::Stable,
-                layout: PromptLayout::SharedPrefix,
-            }],
+            system_sections: vec![
+                PromptSection {
+                    name: "test_section".to_string(),
+                    id: "test-stable-id-123".to_string(),
+                    content: "Test content here".to_string(),
+                    stability: PromptStability::Stable,
+                    layout: PromptLayout::SharedPrefix,
+                },
+                PromptSection {
+                    name: "agent_agents_md".to_string(),
+                    id: "agent_agents_md".to_string(),
+                    content: "agent guidance".to_string(),
+                    stability: PromptStability::AgentScoped,
+                    layout: PromptLayout::ScopedSuffix,
+                },
+            ],
             context_sections: vec![PromptSection {
                 name: "context_section".to_string(),
                 id: "ctx-id-456".to_string(),
@@ -197,7 +206,7 @@ fn prompt_dump_includes_topology_and_ids() {
     assert!(dump.contains("Agent AGENTS.md: /tmp/agent-home/AGENTS.md (AGENTS.md)"));
     assert!(dump.contains("Workspace AGENTS.md: /repo/CLAUDE.md (CLAUDE.md fallback)"));
     assert!(dump.contains("Section inventory:"));
-    assert!(dump.contains("  - system: total=1, stable=1, agent_scoped=0, turn_scoped=0"));
+    assert!(dump.contains("  - system: total=2, stable=1, agent_scoped=1, turn_scoped=0"));
     assert!(dump.contains("  - context: total=1, stable=0, agent_scoped=1, turn_scoped=0"));
     assert!(dump.contains("Rendered system chars: 15"));
     assert!(dump.contains("Rendered context chars: 16"));
@@ -215,6 +224,7 @@ fn prompt_dump_includes_topology_and_ids() {
     assert!(dump.contains("Shared system prefix: sections=1, chars="));
     assert!(dump.contains("[test_section][id: test-stable-id-123][Stable][SharedPrefix]"));
     assert!(dump.contains("[context_section][id: ctx-id-456][AgentScoped][ScopedSuffix]"));
+    assert!(dump.contains("agent guidance"));
 }
 
 #[test]
@@ -433,62 +443,4 @@ fn prompt_dump_marks_turn_scoped_sections_as_turn_only() {
     assert!(dump.contains(
         "#1 [current_input] (id: current_input, stability: TurnScoped, cache scope: turn-only"
     ));
-}
-
-#[test]
-fn prompt_dump_includes_agents_md_content_for_debugging() {
-    let prompt = PromptFixture {
-        identity: sample_identity(),
-        agent_home: PathBuf::from("/tmp/agent-home"),
-        execution: ExecutionSnapshot {
-            profile: holon_system::ExecutionProfile::default(),
-            policy: holon_system::ExecutionProfile::default().policy_snapshot(),
-            attached_workspaces: vec![],
-            workspace_id: Some("workspace-1".into()),
-            workspace_anchor: PathBuf::from("/repo"),
-            execution_root: PathBuf::from("/repo"),
-            cwd: PathBuf::from("/repo"),
-            execution_root_id: Some("canonical_root:workspace-1".into()),
-            projection_kind: Some(holon_system::types::WorkspaceProjectionKind::CanonicalRoot),
-            access_mode: Some(holon_system::types::WorkspaceAccessMode::SharedRead),
-            worktree_root: None,
-            execution_roots: Vec::new(),
-        },
-        loaded_agents_md: LoadedAgentsMd {
-            user_global_source: None,
-            agent_source: Some(AgentsMdSource {
-                scope: holon_domain::AgentsMdScope::Agent,
-                kind: AgentsMdKind::AgentsMd,
-                path: PathBuf::from("/tmp/agent-home/AGENTS.md"),
-                content: "very secret agent guidance".into(),
-            }),
-            workspace_source: None,
-            ..LoadedAgentsMd::default()
-        }
-        .into(),
-        rendered: RenderedPrompt {
-            cache_identity: sample_cache_identity(),
-            system_sections: vec![PromptSection {
-                name: "agent_agents_md".to_string(),
-                id: "agent_agents_md".to_string(),
-                content: "very secret agent guidance".to_string(),
-                stability: PromptStability::Stable,
-                layout: PromptLayout::ScopedSuffix,
-            }],
-            context_sections: vec![],
-            rendered_system_prompt: "very secret agent guidance".to_string(),
-            rendered_context_attachment: String::new(),
-            projection_owner: ProjectionOwner::AgentLifecycle {
-                agent_id: "default".into(),
-            },
-            projection_binding: None,
-            projection_turn_id: None,
-            projection_evidence: ProjectionEvidenceIndex::new(),
-            context_plan_evidence: ContextPlanEvidence::default(),
-        },
-    };
-
-    let dump = prompt.render_dump();
-
-    assert!(dump.contains("very secret agent guidance"));
 }

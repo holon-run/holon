@@ -161,23 +161,6 @@ fn selector_comparison_requires_same_activation() {
 }
 
 #[test]
-fn canonical_json_is_byte_stable() {
-    let manifest = manifest(vec![evidence(
-        "message:current",
-        ProjectionEvidenceRole::CurrentInput,
-    )]);
-
-    assert_eq!(
-        manifest.canonical_json().unwrap(),
-        manifest.canonical_json().unwrap()
-    );
-    assert_eq!(
-        manifest.byte_sha256().unwrap(),
-        manifest.byte_sha256().unwrap()
-    );
-}
-
-#[test]
 fn restart_rebuild_is_byte_equivalent() {
     let before = manifest(vec![
         evidence("message:current", ProjectionEvidenceRole::CurrentInput),
@@ -197,88 +180,80 @@ fn restart_rebuild_is_byte_equivalent() {
 }
 
 #[test]
-fn self_test_detects_duplicate_ref() {
-    let current = evidence("message:current", ProjectionEvidenceRole::CurrentInput);
-    let manifest = manifest(vec![current.clone(), current]);
-
-    assert!(manifest.invariant_results.iter().any(|result| {
-        result.code == "canonical_evidence_unique"
-            && result.status == ProjectionInvariantStatus::Fail
-    }));
-}
-
-#[test]
-fn self_test_detects_wrong_owner() {
-    let mut current = evidence("message:current", ProjectionEvidenceRole::CurrentInput);
-    current.owner = ProjectionOwner::WorkItem {
-        work_item_id: "other".into(),
+fn evaluate_detects_manifest_invariant_violations() {
+    let duplicate_ref = {
+        let current = evidence("message:current", ProjectionEvidenceRole::CurrentInput);
+        manifest(vec![current.clone(), current])
     };
-    let manifest = manifest(vec![current]);
-
-    assert!(manifest.invariant_results.iter().any(|result| {
-        result.code == "evidence_owner_consistent"
-            && result.status == ProjectionInvariantStatus::Fail
-    }));
-}
-
-#[test]
-fn self_test_detects_owner_binding_mismatch() {
-    let mut manifest = manifest(vec![evidence(
-        "message:current",
-        ProjectionEvidenceRole::CurrentInput,
-    )]);
-    manifest.activation_binding = Some(ProjectionBindingSummary {
-        source_message_id: "message:current".into(),
-        turn_id: "turn-1".into(),
-        owner: None,
-        work_item_id: Some("work-1".into()),
-        claimed_work_revision: Some(1),
-    });
-    let manifest = manifest.evaluate();
-
-    assert!(manifest.invariant_results.iter().any(|result| {
-        result.code == "activation_binding_consistent"
-            && result.status == ProjectionInvariantStatus::Fail
-    }));
-}
-
-#[test]
-fn self_test_detects_missing_current_input() {
-    let manifest = manifest(vec![evidence("turn:prior", ProjectionEvidenceRole::Turn)]);
-
-    assert!(manifest.invariant_results.iter().any(|result| {
-        result.code == "current_input_retained" && result.status == ProjectionInvariantStatus::Fail
-    }));
-}
-
-#[test]
-fn self_test_detects_missing_direct_predecessor() {
-    let manifest = omitted_manifest(vec![evidence(
+    let wrong_owner = {
+        let mut current = evidence("message:current", ProjectionEvidenceRole::CurrentInput);
+        current.owner = ProjectionOwner::WorkItem {
+            work_item_id: "other".into(),
+        };
+        manifest(vec![current])
+    };
+    let owner_binding_mismatch = {
+        let mut built = manifest(vec![evidence(
+            "message:current",
+            ProjectionEvidenceRole::CurrentInput,
+        )]);
+        built.activation_binding = Some(ProjectionBindingSummary {
+            source_message_id: "message:current".into(),
+            turn_id: "turn-1".into(),
+            owner: None,
+            work_item_id: Some("work-1".into()),
+            claimed_work_revision: Some(1),
+        });
+        built.evaluate()
+    };
+    let missing_current_input =
+        manifest(vec![evidence("turn:prior", ProjectionEvidenceRole::Turn)]);
+    let missing_direct_predecessor = omitted_manifest(vec![evidence(
         "message:prior",
         ProjectionEvidenceRole::DirectPredecessor,
     )]);
-
-    assert!(manifest.invariant_results.iter().any(|result| {
-        result.code == "direct_predecessor_retained"
-            && result.status == ProjectionInvariantStatus::Fail
-    }));
-}
-
-#[test]
-fn self_test_detects_cross_owner_leakage() {
-    let mut leaked = evidence("message:foreign", ProjectionEvidenceRole::Supporting);
-    leaked.owner = ProjectionOwner::Conversation {
-        interaction_id: "other-interaction".into(),
+    let cross_owner_leakage = {
+        let mut leaked = evidence("message:foreign", ProjectionEvidenceRole::Supporting);
+        leaked.owner = ProjectionOwner::Conversation {
+            interaction_id: "other-interaction".into(),
+        };
+        manifest(vec![
+            evidence("message:current", ProjectionEvidenceRole::CurrentInput),
+            leaked,
+        ])
     };
-    let manifest = manifest(vec![
-        evidence("message:current", ProjectionEvidenceRole::CurrentInput),
-        leaked,
-    ]);
 
-    assert!(manifest.invariant_results.iter().any(|result| {
-        result.code == "evidence_owner_consistent"
-            && result.status == ProjectionInvariantStatus::Fail
-    }));
+    for (case, evaluated, expected_code) in [
+        ("duplicate_ref", duplicate_ref, "canonical_evidence_unique"),
+        ("wrong_owner", wrong_owner, "evidence_owner_consistent"),
+        (
+            "owner_binding_mismatch",
+            owner_binding_mismatch,
+            "activation_binding_consistent",
+        ),
+        (
+            "missing_current_input",
+            missing_current_input,
+            "current_input_retained",
+        ),
+        (
+            "missing_direct_predecessor",
+            missing_direct_predecessor,
+            "direct_predecessor_retained",
+        ),
+        (
+            "cross_owner_leakage",
+            cross_owner_leakage,
+            "evidence_owner_consistent",
+        ),
+    ] {
+        assert!(
+            evaluated.invariant_results.iter().any(|result| {
+                result.code == expected_code && result.status == ProjectionInvariantStatus::Fail
+            }),
+            "case={case}: expected failing invariant {expected_code}"
+        );
+    }
 }
 
 #[test]
