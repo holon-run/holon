@@ -2671,7 +2671,11 @@ fn certify_derived_constructor_failure(
     };
     let persistence = error.downcast_ref::<PersistenceFailure>();
     let certain = match attempt {
-        DerivedAttempt::QueryOnly => persistence.is_none(),
+        // Reader cleanup can replace the callback error. Certify only if the
+        // final error still proves the same scope and invariant.
+        DerivedAttempt::QueryOnly => {
+            derived_constructor_evidence(&error, agent_id, incarnation) == Some(kind)
+        }
         DerivedAttempt::DeferredWriter => persistence.is_some_and(|failure| {
             failure.certainty() == PersistenceCertainty::DefinitelyNotCommitted
                 && failure.phase() == PersistenceFailurePhase::Callback
@@ -4913,6 +4917,47 @@ mod derived_bootstrap_snapshot_tests {
             assert_eq!(rows, 0);
         }
         Ok(())
+    }
+
+    #[test]
+    fn query_only_constructor_proof_must_survive_reader_cleanup() {
+        use crate::runtime_db::input_evidence_snapshot::{
+            ConstructorQuarantineSource, ScopedConstructorFailure,
+        };
+        use crate::runtime_db::{RuntimeDbProtectionError, RuntimeDbRetryableError};
+
+        let captured = derived_constructor_evidence(&projection_conflict("agent", 2), "agent", 2);
+        assert_eq!(
+            captured,
+            Some(ConstructorQuarantineSource::WorkProjectionConflict)
+        );
+
+        let path = std::path::Path::new("runtime.sqlite");
+        for error in [
+            RuntimeDbProtectionError::new(path, "fixture protection failure").into(),
+            RuntimeDbRetryableError::new("reader check scope", path, "fixture cancellation").into(),
+            projection_conflict("foreign", 2),
+            projection_conflict("agent", 1),
+            anyhow::Error::new(ScopedConstructorFailure {
+                agent_id: "agent".into(),
+                incarnation: 2,
+                kind: ConstructorQuarantineSource::TaskProjectionConflict,
+            }),
+        ] {
+            let original = format!("{error:#}");
+            let returned = certify_derived_constructor_failure(
+                error,
+                "agent",
+                2,
+                DerivedAttempt::QueryOnly,
+                captured,
+            );
+            assert!(
+                AgentRecoveryConstructorQuarantine::from_error(&returned).is_none(),
+                "reader returned a different error: {original}"
+            );
+            assert_eq!(format!("{returned:#}"), original);
+        }
     }
 
     #[test]
