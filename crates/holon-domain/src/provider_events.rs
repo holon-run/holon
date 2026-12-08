@@ -163,4 +163,7 @@ pub struct ProviderRequestFinishedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_kind: Option<String>,
     pub route_known: bool,
+    /// Optional token counts and estimate provenance, never request content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_input_budget: Option<serde_json::Value>,
 }

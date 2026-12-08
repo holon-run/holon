@@ -490,7 +490,13 @@ If implemented correctly, this should:
   a handoff based on recorded results, not another model call.
 - Settle an explicit non-streaming HTTP 400 context rejection as a failed
   request, not a failed route. The dispatch still counts against its original
-  episode budget, and any retry goes through ordinary admission.
+  episode budget, and any retry goes through ordinary admission. If admission
+  refuses the retry, hand off from the recorded results without another
+  provider request. A canonical overflow from local preflight or a response
+  stream still gets the context-specific handoff but does not permit a retry.
+- Attach request budget counts and estimate provenance to the existing
+  request-finished audit record, keyed by its request ID; do not emit a
+  separate event or record prompt content.
 
 ## 18. Open Questions
 

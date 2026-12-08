@@ -109,6 +109,7 @@ pub(super) fn observed_input(response: &ProviderTurnResponse) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[cfg(holon_lib_test_shard = "a")]
 mod tests {
     use super::*;
     use holon_provider::provider::{AttemptTokenUsage, ProviderPromptFrame};

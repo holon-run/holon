@@ -699,6 +699,12 @@ pub fn classify_status_error_with_trace(
             kind: ProviderFailureKind::RateLimited,
             disposition: RetryDisposition::Retryable,
         },
+        StatusCode::BAD_REQUEST if is_upstream_auth_error(detail.as_ref()) => {
+            ProviderFailureClassification {
+                kind: ProviderFailureKind::AuthError,
+                disposition: RetryDisposition::FailFast,
+            }
+        }
         _ if deterministic_error => ProviderFailureClassification {
             kind: ProviderFailureKind::ContractError,
             disposition: RetryDisposition::FailFast,
@@ -782,12 +788,36 @@ pub struct UpstreamErrorDetail {
     pub message: Option<String>,
 }
 
+pub(super) fn is_upstream_auth_error(detail: Option<&UpstreamErrorDetail>) -> bool {
+    detail.is_some_and(|detail| {
+        [detail.code.as_deref(), detail.error_type.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                matches!(
+                    value,
+                    "authentication_error" | "invalid_api_key" | "invalid_authentication"
+                )
+            })
+    })
+}
+
 pub(super) fn canonical_context_length_status_code(
     status: StatusCode,
     detail: Option<&UpstreamErrorDetail>,
     raw_text: Option<&str>,
 ) -> Option<&'static str> {
-    if status != StatusCode::BAD_REQUEST {
+    // Explicit authentication or account errors take precedence over wording
+    // in the upstream message, which might mention the rejected prompt.
+    if status != StatusCode::BAD_REQUEST
+        || is_upstream_auth_error(detail)
+        || detail.is_some_and(|detail| {
+            matches!(
+                detail.code.as_deref(),
+                Some("insufficient_quota" | "quota_exceeded")
+            )
+        })
+    {
         return None;
     }
 

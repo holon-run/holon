@@ -32,9 +32,9 @@ use crate::provider::retry::{
     classify_reqwest_transport_error_with_trace, classify_status_error_with_trace,
     empty_response_error_with_trace, invalid_response_error_with_trace, parse_retry_after,
     provider_transport_error_with_code, provider_transport_error_with_evidence,
-    sanitize_transport_url, set_provider_transport_usage_evidence,
-    timeout_transport_error_with_trace, ProviderFailureClassification, ProviderFailureKind,
-    RetryDisposition,
+    sanitize_transport_url, set_provider_transport_streaming,
+    set_provider_transport_usage_evidence, timeout_transport_error_with_trace,
+    ProviderFailureClassification, ProviderFailureKind, RetryDisposition,
 };
 use crate::types::TokenUsage;
 
@@ -339,16 +339,19 @@ impl GeminiProvider {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
             let body = super::read_error_response_body(response, request_trace.as_ref()).await?;
-            return Err(classify_status_error_with_trace(
-                "Gemini request failed",
-                "response_status",
-                Some("gemini"),
-                Some(&self.model_ref),
-                Some(url.as_str()),
-                status,
-                body,
-                request_trace.as_ref(),
-                retry_after,
+            return Err(set_provider_transport_streaming(
+                classify_status_error_with_trace(
+                    "Gemini request failed",
+                    "response_status",
+                    Some("gemini"),
+                    Some(&self.model_ref),
+                    Some(url.as_str()),
+                    status,
+                    body,
+                    request_trace.as_ref(),
+                    retry_after,
+                ),
+                false,
             ));
         }
         let text = match tokio::time::timeout(response_body_timeout(), response.text()).await {
@@ -521,16 +524,19 @@ impl AgentProvider for GeminiProvider {
                     let status = response.status();
                     let retry_after = parse_retry_after(response.headers());
                     let body = super::read_error_response_body(response, request_trace.as_ref()).await?;
-                    return Err(classify_status_error_with_trace(
-                        "Gemini request failed",
-                        "response_status",
-                        Some("gemini"),
-                        Some(&model_ref),
-                        Some(url.as_str()),
-                        status,
-                        body,
-                        request_trace.as_ref(),
-                        retry_after,
+                    return Err(set_provider_transport_streaming(
+                        classify_status_error_with_trace(
+                            "Gemini request failed",
+                            "response_status",
+                            Some("gemini"),
+                            Some(&model_ref),
+                            Some(url.as_str()),
+                            status,
+                            body,
+                            request_trace.as_ref(),
+                            retry_after,
+                        ),
+                        false,
                     ));
                 }
 

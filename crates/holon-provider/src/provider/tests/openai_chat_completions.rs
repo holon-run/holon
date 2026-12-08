@@ -990,8 +990,10 @@ fn chat_completion_provider_classifies_context_length_errors() {
 
 #[tokio::test]
 async fn chat_http_400_normalizes_context_overflow_without_relabeling_other_errors() {
-    use crate::provider::provider_error_is_context_length_exceeded;
     use crate::provider::transports::openai::chat::send_chat_completion_request;
+    use crate::provider::{
+        provider_error_is_context_length_exceeded, provider_error_is_http_context_length_exceeded,
+    };
     use axum::{http::StatusCode, routing::post, Router};
 
     for (status, body, overflow) in [
@@ -1057,6 +1059,11 @@ async fn chat_http_400_normalizes_context_overflow_without_relabeling_other_erro
             overflow,
             "{body}"
         );
+        assert_eq!(
+            provider_error_is_http_context_length_exceeded(&error),
+            overflow,
+            "{body}"
+        );
         let classification = classify_provider_error(&error);
         if status == StatusCode::BAD_REQUEST {
             assert_eq!(classification.kind, ProviderFailureKind::ContractError);
@@ -1073,6 +1080,48 @@ async fn chat_http_400_normalizes_context_overflow_without_relabeling_other_erro
             provider_transport_diagnostics(&error).and_then(|diag| diag.streaming),
             Some(false)
         );
+    }
+}
+
+#[tokio::test]
+async fn chat_stream_http_400_preserves_streaming_metadata_and_auth_errors() {
+    use crate::provider::provider_error_is_http_context_length_exceeded;
+    use axum::{http::StatusCode, routing::post, Router};
+
+    for (body, expected_kind) in [
+        (
+            r#"{"error":{"code":"context_length_exceeded","message":"request rejected"}}"#,
+            ProviderFailureKind::ContractError,
+        ),
+        (
+            r#"{"error":{"type":"authentication_error","message":"Request not authenticated; prompt is too long."}}"#,
+            ProviderFailureKind::AuthError,
+        ),
+    ] {
+        let base_url = spawn_test_server(Router::new().route(
+            "/chat/completions",
+            post(move || async move { (StatusCode::BAD_REQUEST, body) }),
+        ))
+        .await;
+        let error = send_chat_completion_stream_request(
+            &reqwest::Client::new(),
+            format!("{base_url}/chat/completions"),
+            json!({"model": "test", "messages": [{"role": "user", "content": "test"}]}),
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        let classification = classify_provider_error(&error);
+        assert_eq!(classification.kind, expected_kind, "{body}");
+        assert_eq!(classification.disposition, RetryDisposition::FailFast);
+        assert_eq!(
+            provider_error_is_http_context_length_exceeded(&error),
+            expected_kind == ProviderFailureKind::ContractError,
+            "{body}"
+        );
+        let diagnostics = provider_transport_diagnostics(&error).unwrap();
+        assert_eq!(diagnostics.status, Some(400));
+        assert_eq!(diagnostics.streaming, Some(true));
     }
 }
 

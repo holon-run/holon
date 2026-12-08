@@ -10,7 +10,7 @@ use crate::{
     config::{ModelRouteCapability, ModelRouteRef},
     domain::execution_protocol::{ExecutionAttempt, ExecutionProtocolState},
     provider::{
-        build_candidate, classify_provider_error, provider_error_is_context_length_exceeded,
+        build_candidate, classify_provider_error, provider_error_is_http_context_length_exceeded,
         provider_transport_diagnostics, ProviderDispatchGuard, ProviderFailureKind,
         ProviderThrottleKind, ProviderTurnResponse,
     },
@@ -39,7 +39,7 @@ fn is_pre_output_context_rejection(error: &anyhow::Error) -> bool {
         provider_error_normalized_token_usage, provider_error_token_usage,
     };
 
-    provider_error_is_context_length_exceeded(error)
+    provider_error_is_http_context_length_exceeded(error)
         && classify_provider_error(error).kind == ProviderFailureKind::ContractError
         && provider_transport_diagnostics(error).is_some_and(|diagnostics| {
             diagnostics.stage == "response_status"

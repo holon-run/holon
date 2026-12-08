@@ -19,8 +19,9 @@ use sha2::{Digest, Sha256};
 use crate::config::ModelRouteRef;
 use crate::prompt::{time::RuntimeTime, EffectivePrompt};
 use crate::provider::{
-    provider_attempt_timeline, provider_error_is_context_length_exceeded, AgentProvider,
-    ModelBlock, ProviderAttemptOutcome, ProviderAttemptTimeline, ProviderFallbackDisposition,
+    provider_attempt_timeline, provider_error_is_context_length_exceeded,
+    provider_error_is_http_context_length_exceeded, AgentProvider, ModelBlock,
+    ProviderAttemptOutcome, ProviderAttemptTimeline, ProviderFallbackDisposition,
     ProviderQuotaIdentity, ProviderTurnRequest, ProviderTurnResponse, ToolResultBlock,
     PROVIDER_RECOVERY_BASE_BACKOFF_MS, PROVIDER_RECOVERY_MAX_BACKOFF_MS,
     PROVIDER_RECOVERY_MAX_FALLBACKS,
@@ -400,12 +401,11 @@ fn provider_error_is_safe_for_context_recovery(error: &anyhow::Error) -> bool {
     let Some(timeline) = provider_attempt_timeline(error) else {
         return false;
     };
-    // An earlier attempt with an ambiguous outcome is not evidence that a
-    // request can be repeated, even if the last attempt was a clear rejection.
+    // Count dispatched attempts, not fallback candidates merely marked pending.
+    // An earlier attempt may already have produced side effects.
     timeline.attempts.len() == 1
         && timeline.attempts.iter().all(|attempt| {
             attempt.provider_message_id.is_none()
-                && !attempt.advanced_to_fallback
                 && attempt.outcome == crate::provider::ProviderAttemptOutcome::FailFastAborted
                 && attempt
                     .token_usage
@@ -462,14 +462,14 @@ impl PendingContextRetry {
 
 enum ContextRetryPath {
     TurnLocal,
-    RecentTurns,
+    RecentTurns { previous: usize, next: usize },
 }
 
 impl ContextRetryPath {
     fn as_str(&self) -> &'static str {
         match self {
             Self::TurnLocal => "turn_local",
-            Self::RecentTurns => "recent_turns",
+            Self::RecentTurns { .. } => "recent_turns",
         }
     }
 }
@@ -477,13 +477,18 @@ impl ContextRetryPath {
 fn smaller_history_projection(
     prompt: &EffectivePrompt,
     available_tools: &[ToolSpec],
-) -> Option<EffectivePrompt> {
+) -> Option<(EffectivePrompt, ContextRetryPath)> {
     let current_budget = prompt.recent_turns_initial_budget()?;
     let reduction = (current_budget / 4).max(CONTEXT_LENGTH_RECOVERY_MIN_REDUCTION_TOKENS);
     let next_budget = current_budget.saturating_sub(reduction);
-    (next_budget < current_budget)
-        .then(|| prompt.reproject_recent_turns(next_budget, available_tools))
-        .flatten()
+    let projected = prompt.reproject_recent_turns(next_budget, available_tools)?;
+    Some((
+        projected,
+        ContextRetryPath::RecentTurns {
+            previous: current_budget,
+            next: next_budget,
+        },
+    ))
 }
 
 impl RuntimeHandle {
@@ -493,17 +498,19 @@ impl RuntimeHandle {
         round: usize,
         recovery: &PendingContextRetry,
     ) -> Result<()> {
-        self.append_original_audit_event(AuditEvent::legacy(
-            "turn_context_length_recovery",
-            serde_json::json!({
+        let mut data = serde_json::json!({
                 "agent_id": agent_id,
                 "round": round,
                 "attempt": 1,
                 "path": recovery.path.as_str(),
                 "provider_attempt_timeline": provider_attempt_timeline(&recovery.rejection),
-            }),
-        ))
-        .await
+        });
+        if let ContextRetryPath::RecentTurns { previous, next } = recovery.path {
+            data["previous_recent_turns_budget"] = previous.into();
+            data["next_recent_turns_budget"] = next.into();
+        }
+        self.append_original_audit_event(AuditEvent::legacy("turn_context_length_recovery", data))
+            .await
     }
 
     pub(super) async fn maybe_handle_context_length_exceeded(
@@ -1314,6 +1321,7 @@ impl RuntimeHandle {
         timeline: Option<&ProviderAttemptTimeline>,
         completed_at: DateTime<Utc>,
         duration_ms: u64,
+        request_input_budget: serde_json::Value,
     ) -> Result<()> {
         let actual_model_ref = timeline.and_then(|timeline| {
             timeline
@@ -1368,6 +1376,7 @@ impl RuntimeHandle {
                 duration_ms,
                 failure_kind,
                 route_known,
+                request_input_budget: Some(request_input_budget),
             },
         )?;
         self.append_observation_audit_event(event).await?;
@@ -6008,14 +6017,15 @@ impl<'a> TurnExecution<'a> {
                             Ok::<_, anyhow::Error>((request, context_management, context_build_ms))
                         })
                         .await?;
+                    let mut context_retry_rejection = None;
                     let wire_budget = if let Some(recovery) = pending_context_retry.take() {
                         let preflight = recovery.preview(provider.as_ref(), &request);
                         if preflight.is_none() {
                             if matches!(recovery.path, ContextRetryPath::TurnLocal) {
-                                if let Some(reprojected) = smaller_history_projection(&effective_prompt, &request.tools) {
+                                if let Some((reprojected, path)) = smaller_history_projection(&effective_prompt, &request.tools) {
                                     effective_prompt = reprojected;
                                     pending_context_retry = Some(PendingContextRetry {
-                                        path: ContextRetryPath::RecentTurns,
+                                        path,
                                         ..recovery
                                     });
                                     continue 'provider_round;
@@ -6029,6 +6039,7 @@ impl<'a> TurnExecution<'a> {
                             return Ok(ProviderRoundResult::Terminal(outcome));
                         }
                         runtime.record_context_retry(agent_id, round, &recovery).await?;
+                        context_retry_rejection = Some(recovery.rejection);
                         context_length_recovery_attempts += 1;
                         next_dispatch_reason = ProviderDispatchReason::Retry;
                         preflight
@@ -6104,10 +6115,7 @@ impl<'a> TurnExecution<'a> {
                         turn_model.model.resolved_policy.runtime_max_output_tokens,
                         wire_budget,
                     );
-                    runtime.append_original_audit_event(AuditEvent::legacy(
-                        "turn_request_input_budget", request_input.clone(),
-                    )).await?;
-                    context_management["request_input_budget"] = request_input;
+                    context_management["request_input_budget"] = request_input.clone();
                     let dispatch_outcome = match &result {
                         ProviderRoundDispatch::Completed(Ok(_)) => {
                             ProviderRequestOutcome::Succeeded
@@ -6142,6 +6150,7 @@ impl<'a> TurnExecution<'a> {
                             dispatch_timeline.as_ref(),
                             provider_completed_at,
                             provider_round_ms,
+                            request_input,
                         )
                         .await?;
                     // Only an implicit fallback inside one dispatch is reported
@@ -6318,20 +6327,28 @@ impl<'a> TurnExecution<'a> {
                                 if let Some(timeline) = provider_attempt_timeline(&err) {
                                     runtime.append_provider_attempt_failure_events(agent_id, round, timeline).await?;
                                 }
+                                if let Some(rejection) = context_retry_rejection.as_ref() {
+                                    let outcome = runtime.maybe_handle_context_length_exceeded(
+                                        agent_id, round, rejection,
+                                        turn_started_at.elapsed().as_millis() as u64, persist_terminal,
+                                        &completed_rounds, "the smaller request was not admitted",
+                                    ).await?.expect("pending context retry requires a context rejection");
+                                    return Ok(ProviderRoundResult::Terminal(outcome));
+                                }
                                 return Err(err);
                             }
-                            if provider_error_is_context_length_exceeded(&err)
+                            if provider_error_is_http_context_length_exceeded(&err)
                                 && context_length_recovery_attempts < CONTEXT_LENGTH_RECOVERY_MAX_RETRIES
                                 && provider_error_is_safe_for_context_recovery(&err)
                             {
-                                if let Some(recovered_prompt) = smaller_history_projection(&effective_prompt, &available_tools) {
+                                if let Some((recovered_prompt, path)) = smaller_history_projection(&effective_prompt, &available_tools) {
                                     effective_prompt = recovered_prompt;
                                     pending_context_retry = Some(PendingContextRetry {
                                         previous_request: request,
                                         previous_input_tokens: projection_input.original_tokens,
                                         previous_wire_input_tokens: wire_budget.map(|budget| budget.candidate_input_tokens),
                                         rejection: err,
-                                        path: ContextRetryPath::RecentTurns,
+                                        path,
                                     });
                                     input_budget_sample = None;
                                     continue 'provider_round;
@@ -6480,12 +6497,12 @@ impl<'a> TurnExecution<'a> {
                                     let mut recovery = pending_context_retry.take()
                                         .expect("context retry was checked");
                                     if matches!(recovery.path, ContextRetryPath::TurnLocal) {
-                                        if let Some(reprojected) =
+                                        if let Some((reprojected, path)) =
                                             smaller_history_projection(&effective_prompt, &request_tools)
                                         {
                                             effective_prompt = reprojected;
                                             prompt_frame = build_provider_prompt_frame(&effective_prompt);
-                                            recovery.path = ContextRetryPath::RecentTurns;
+                                            recovery.path = path;
                                             pending_context_retry = Some(recovery);
                                             continue;
                                         }
@@ -6750,14 +6767,15 @@ impl<'a> TurnExecution<'a> {
                             return Ok(ProviderRoundResult::Terminal(outcome));
                         }
                     };
+                    let mut context_retry_rejection = None;
                     let wire_budget = if let Some(recovery) = pending_context_retry.take() {
                         let preflight = recovery.preview(provider.as_ref(), &request);
                         if preflight.is_none() {
                             if matches!(recovery.path, ContextRetryPath::TurnLocal) {
-                                if let Some(reprojected) = smaller_history_projection(&effective_prompt, &request.tools) {
+                                if let Some((reprojected, path)) = smaller_history_projection(&effective_prompt, &request.tools) {
                                     effective_prompt = reprojected;
                                     pending_context_retry = Some(PendingContextRetry {
-                                        path: ContextRetryPath::RecentTurns,
+                                        path,
                                         ..recovery
                                     });
                                     continue 'provider_round;
@@ -6771,6 +6789,7 @@ impl<'a> TurnExecution<'a> {
                             return Ok(ProviderRoundResult::Terminal(outcome));
                         }
                         runtime.record_context_retry(agent_id, round, &recovery).await?;
+                        context_retry_rejection = Some(recovery.rejection);
                         context_length_recovery_attempts += 1;
                         next_dispatch_reason = ProviderDispatchReason::Retry;
                         preflight
@@ -6852,10 +6871,7 @@ impl<'a> TurnExecution<'a> {
                         turn_model.model.resolved_policy.runtime_max_output_tokens,
                         wire_budget,
                     );
-                    runtime.append_original_audit_event(AuditEvent::legacy(
-                        "turn_request_input_budget", request_input.clone(),
-                    )).await?;
-                    context_management["request_input_budget"] = request_input;
+                    context_management["request_input_budget"] = request_input.clone();
                     let dispatch_outcome = match &result {
                         ProviderRoundDispatch::Completed(Ok(_)) => {
                             ProviderRequestOutcome::Succeeded
@@ -6890,6 +6906,7 @@ impl<'a> TurnExecution<'a> {
                             dispatch_timeline.as_ref(),
                             provider_completed_at,
                             provider_round_ms,
+                            request_input,
                         )
                         .await?;
                     // Only an implicit fallback inside one dispatch is reported
@@ -7033,9 +7050,17 @@ impl<'a> TurnExecution<'a> {
                                 if let Some(timeline) = provider_attempt_timeline(&err) {
                                     runtime.append_provider_attempt_failure_events(agent_id, round, timeline).await?;
                                 }
+                                if let Some(rejection) = context_retry_rejection.as_ref() {
+                                    let outcome = runtime.maybe_handle_context_length_exceeded(
+                                        agent_id, round, rejection,
+                                        turn_started_at.elapsed().as_millis() as u64, persist_terminal,
+                                        &completed_rounds, "the smaller request was not admitted",
+                                    ).await?.expect("pending context retry requires a context rejection");
+                                    return Ok(ProviderRoundResult::Terminal(outcome));
+                                }
                                 return Err(err);
                             }
-                            if provider_error_is_context_length_exceeded(&err)
+                            if provider_error_is_http_context_length_exceeded(&err)
                                 && context_length_recovery_attempts < CONTEXT_LENGTH_RECOVERY_MAX_RETRIES
                                 && provider_error_is_safe_for_context_recovery(&err)
                             {

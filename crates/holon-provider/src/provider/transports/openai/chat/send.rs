@@ -277,7 +277,14 @@ fn classify_openai_chat_completion_error_with_streaming(
         is_known_deterministic_provider_error(detail.as_ref(), error.as_str());
 
     let code = canonical_code.or(error_code);
-    let classification = match classify_error(code, error_type, deterministic_error) {
+    let kind = if status == reqwest::StatusCode::BAD_REQUEST
+        && crate::provider::retry::is_upstream_auth_error(detail.as_ref())
+    {
+        ChatFailureKind::AuthError
+    } else {
+        classify_error(code, error_type, deterministic_error)
+    };
+    let classification = match kind {
         ChatFailureKind::RateLimited => ProviderFailureClassification {
             kind: ProviderFailureKind::RateLimited,
             disposition: RetryDisposition::Retryable,

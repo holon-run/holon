@@ -2105,9 +2105,15 @@ fn task_result_continuation_parked_in_cooldown_survives_restart_and_finishes_onc
     );
 }
 
-fn start_context_case(case: ContextRecoveryCase) -> (Fixture, MockProvider, usize, String) {
+fn start_context_case(
+    case: ContextRecoveryCase,
+    fallback: Option<&MockProvider>,
+) -> (Fixture, MockProvider, usize, String) {
     let primary = MockProvider::start(MockMode::Initialize, "unused", false);
     let mut env = primary_env(&primary);
+    if let Some(fallback) = fallback {
+        env.extend(fallback_env(fallback));
+    }
     env.push((
         "RUST_LOG".into(),
         "info,holon_runtime::runtime::turn::execution=debug".into(),
@@ -2119,7 +2125,7 @@ fn start_context_case(case: ContextRecoveryCase) -> (Fixture, MockProvider, usiz
             "models": {"catalog": {
                 "openai/gpt-5.4": {"context_window_tokens": 131_072}
             }},
-            "runtime": {"max_output_tokens": 4_096, "disable_provider_fallback": true}
+            "runtime": {"max_output_tokens": 4_096, "disable_provider_fallback": fallback.is_none()}
         })
         .to_string(),
     )
@@ -2140,7 +2146,9 @@ fn round_audit_data(fixture: &Fixture, kind: &str, round: usize) -> Vec<Value> {
     let mut query = db
         .prepare(
             "SELECT json_extract(data_json, '$.data') FROM audit_events
-             WHERE agent_id = ?1 AND kind = ?2 AND json_extract(data_json, '$.data.round') = ?3
+             WHERE agent_id = ?1 AND kind = ?2 AND
+               coalesce(json_extract(data_json, '$.data.round'),
+                        json_extract(data_json, '$.data.request_input_budget.round')) = ?3
              ORDER BY event_seq",
         )
         .unwrap();
@@ -2155,7 +2163,9 @@ fn round_audit_data(fixture: &Fixture, kind: &str, round: usize) -> Vec<Value> {
 
 fn assert_context_recovery_after_completed_tools(case: ContextRecoveryCase) {
     let _lock = server_lock();
-    let (fixture, primary, serve, address) = start_context_case(case);
+    let fallback = matches!(case, ContextRecoveryCase::RetrySucceeds)
+        .then(|| MockProvider::start(MockMode::Success, "unexpected fallback", false));
+    let (fixture, primary, serve, address) = start_context_case(case, fallback.as_ref());
     let initial_turn_count = fixture.turn_count();
     let source = fixture.post_prompt(&address, "Run the three isolated probes and report back.");
     let stopped =
@@ -2254,7 +2264,18 @@ fn assert_context_recovery_after_completed_tools(case: ContextRecoveryCase) {
     drop(state);
 
     let round = CONTEXT_PROBE_CALLS.len() + 1;
-    let budgets = round_audit_data(&fixture, "turn_request_input_budget", round);
+    if let Some(fallback) = fallback.as_ref() {
+        assert_eq!(fallback.success_hits(), 0, "fallback was never dispatched");
+    }
+    let finished = round_audit_data(&fixture, "provider_request_finished", round);
+    let budgets = finished
+        .iter()
+        .map(|event| {
+            let budget = &event["request_input_budget"];
+            assert_eq!(budget["request_id"], event["request_id"]);
+            budget
+        })
+        .collect::<Vec<_>>();
     let [failed, retried] = budgets.as_slice() else {
         panic!("expected one budget diagnostic per attempted request: {budgets:?}");
     };
@@ -2294,9 +2315,12 @@ fn context_recovery_after_completed_tools_second_rejection_hands_off_same_turn()
 fn context_calibration_crosses_the_soft_line_and_sends_a_smaller_request() {
     let _lock = server_lock();
     let run = |reported_input_tokens| {
-        let (fixture, primary, _, address) = start_context_case(ContextRecoveryCase::Calibration {
-            reported_input_tokens,
-        });
+        let (fixture, primary, _, address) = start_context_case(
+            ContextRecoveryCase::Calibration {
+                reported_input_tokens,
+            },
+            None,
+        );
         let source =
             fixture.post_prompt(&address, "Run the three isolated probes and report back.");
         fixture.wait_input_completed(&source);
