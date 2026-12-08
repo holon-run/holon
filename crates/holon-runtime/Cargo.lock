@@ -5069,7 +5069,7 @@ dependencies = [
 [[package]]
 name = "uxc-client"
 version = "0.23.1"
-source = "git+https://github.com/holon-run/uxc.git?rev=a993f4ba5a88df450eca32d825a7d322c21f03c2#a993f4ba5a88df450eca32d825a7d322c21f03c2"
+source = "git+https://github.com/holon-run/uxc.git?rev=a57662463eb06a04a1f5ce3f9672b177018ca35e#a57662463eb06a04a1f5ce3f9672b177018ca35e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5088,7 +5088,7 @@ dependencies = [
 [[package]]
 name = "uxc-mcp"
 version = "0.23.1"
-source = "git+https://github.com/holon-run/uxc.git?rev=a993f4ba5a88df450eca32d825a7d322c21f03c2#a993f4ba5a88df450eca32d825a7d322c21f03c2"
+source = "git+https://github.com/holon-run/uxc.git?rev=a57662463eb06a04a1f5ce3f9672b177018ca35e#a57662463eb06a04a1f5ce3f9672b177018ca35e"
 dependencies = [
  "anyhow",
  "async-trait",

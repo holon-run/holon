@@ -22,7 +22,14 @@ impl InboxStore {
         progress: BatchProgress<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Receipt>> {
-        self.ingest_batch_inner(scope, events, progress, false, now)
+        self.ingest_batch_inner(
+            scope,
+            events,
+            progress.remote_checkpoint.map(Some),
+            progress.gap_detected,
+            false,
+            now,
+        )
     }
 
     /// Atomically transition an `opening` (or recover a `degraded`) binding to
@@ -35,14 +42,47 @@ impl InboxStore {
         progress: BatchProgress<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Receipt>> {
-        self.ingest_batch_inner(scope, events, progress, true, now)
+        self.ingest_batch_inner(
+            scope,
+            events,
+            progress.remote_checkpoint.map(Some),
+            progress.gap_detected,
+            true,
+            now,
+        )
+    }
+
+    /// Commit a successful poll page, including its health and checkpoint.
+    /// No cursor clears the checkpoint; an empty string leaves it unchanged.
+    pub fn ingest_poll_page(
+        &mut self,
+        scope: BindingScope<'_>,
+        events: &[IncomingEvent<'_>],
+        cursor: Option<&str>,
+        truncated: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Receipt>> {
+        let checkpoint = match cursor {
+            Some("") => None,
+            cursor => Some(cursor),
+        };
+        self.ingest_batch_inner(
+            scope,
+            events,
+            checkpoint,
+            truncated.then_some(true),
+            true,
+            now,
+        )
     }
 
     fn ingest_batch_inner(
         &mut self,
         scope: BindingScope<'_>,
         events: &[IncomingEvent<'_>],
-        progress: BatchProgress<'_>,
+        // None keeps the existing value; Some(None) explicitly clears it.
+        checkpoint: Option<Option<&str>>,
+        gap_detected: Option<bool>,
         activate_opening: bool,
         now: DateTime<Utc>,
     ) -> Result<Vec<Receipt>> {
@@ -72,14 +112,14 @@ impl InboxStore {
                     }
                 }
             }
-            if progress.remote_checkpoint.is_some() || progress.gap_detected.is_some() {
+            if checkpoint.is_some() || gap_detected.is_some() {
                 page.execute(
-                    "UPDATE inbox_bindings SET remote_checkpoint=COALESCE(?2,remote_checkpoint),
+                    "UPDATE inbox_bindings SET remote_checkpoint=?2,
                          gap_detected=COALESCE(?3,gap_detected),updated_at=?4 WHERE binding_id=?1",
                     params![
                         scope.binding_id,
-                        progress.remote_checkpoint,
-                        progress.gap_detected,
+                        checkpoint.unwrap_or(binding.remote_checkpoint.as_deref()),
+                        gap_detected,
                         stamp(now)
                     ],
                 )?;

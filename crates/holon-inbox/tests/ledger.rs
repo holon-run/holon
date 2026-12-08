@@ -796,6 +796,57 @@ fn retention_stops_at_active_claim_then_prunes_the_newly_eligible_prefix() {
 }
 
 #[test]
+fn empty_poll_cannot_clear_or_activate_a_paused_revoked_or_stale_binding() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind_with(
+        &mut store,
+        "alice",
+        "subscription",
+        BindingKind::McpSubscription,
+        NotifyPolicy::Coalesced,
+    );
+    store
+        .ingest_poll_page(scope, &[], Some("C1"), false, at(1))
+        .unwrap();
+    store
+        .set_binding_status(scope, BindingStatus::Paused, at(2))
+        .unwrap();
+    assert!(matches!(
+        store.ingest_poll_page(scope, &[], None, true, at(3)),
+        Err(InboxError::BindingInactive(BindingStatus::Paused))
+    ));
+    let binding = store
+        .get_binding("alice", scope.binding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.spec.status, BindingStatus::Paused);
+    assert_eq!(binding.remote_checkpoint.as_deref(), Some("C1"));
+    assert!(!binding.gap_detected);
+
+    let revoked = store
+        .bump_or_revoke_binding_generation(scope, BindingStatus::Revoked, at(4))
+        .unwrap();
+    assert!(matches!(
+        store.ingest_poll_page(scope, &[], None, true, at(5)),
+        Err(InboxError::StaleGeneration { .. })
+    ));
+    let current_scope = BindingScope {
+        generation: revoked.generation,
+        ..scope
+    };
+    assert!(matches!(
+        store.ingest_poll_page(current_scope, &[], None, true, at(6)),
+        Err(InboxError::BindingInactive(BindingStatus::Revoked))
+    ));
+    let binding = store
+        .get_binding("alice", scope.binding_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.spec.status, BindingStatus::Revoked);
+    assert!(!binding.gap_detected);
+}
+
+#[test]
 fn storage_error_mid_batch_rolls_back_entries_progress_wake_and_wait_match() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inbox.db");
