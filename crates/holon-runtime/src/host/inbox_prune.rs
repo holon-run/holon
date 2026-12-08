@@ -14,7 +14,7 @@ pub(super) struct InboxPruner {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 #[path = "inbox_prune_tests.rs"]
 mod tests;
 
