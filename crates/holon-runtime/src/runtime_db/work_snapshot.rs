@@ -349,6 +349,23 @@ fn publish_pruned(
     Ok(())
 }
 fn stored_on(tx: &Transaction<'_>, agent: &str, key: &WorkKey) -> Result<Option<StoredRecord>> {
+    stored_on_inner(tx, agent, key, None)
+}
+
+fn stored_for_load(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    key: &WorkKey,
+) -> Result<Option<StoredRecord>> {
+    stored_on_inner(tx, &scope.agent_id, key, Some(scope))
+}
+
+fn stored_on_inner(
+    tx: &Transaction<'_>,
+    agent: &str,
+    key: &WorkKey,
+    checked_scope: Option<&InputEvidenceScope>,
+) -> Result<Option<StoredRecord>> {
     let (table, id) = family_table(key.family);
     let row: Option<(String, String)> = tx
         .query_row(
@@ -389,14 +406,32 @@ fn stored_on(tx: &Transaction<'_>, agent: &str, key: &WorkKey) -> Result<Option<
     )?;
     let actual = normalized_projection(&payload_record, &projection)?;
     if actual != expected {
-        return Err(WorkSnapshotError::CanonicalChanged {
+        let error = WorkSnapshotError::CanonicalChanged {
             key: key.clone(),
             seed: None,
             record: key.id.clone(),
             expected: digest(&serde_json::to_vec(&expected)?),
             actual: digest(&serde_json::to_vec(&actual)?),
+        };
+        // The loader has checked the current identity but not this row's
+        // membership yet. Qualify this exact conflict before reporting it.
+        if let Some(scope) = checked_scope.filter(|_| key.family == WorkFamily::Work) {
+            if publication(tx, scope, key)?
+                .is_some_and(|p| p.availability == WorkAvailability::Present)
+                && !is_pruned_anywhere(tx, key)?
+            {
+                use super::input_evidence_snapshot::{
+                    ConstructorQuarantineSource, ScopedConstructorFailure,
+                };
+                return Err(anyhow::Error::new(error).context(
+                    ScopedConstructorFailure::for_scope(
+                        scope,
+                        ConstructorQuarantineSource::WorkProjectionConflict,
+                    ),
+                ));
+            }
         }
-        .into());
+        return Err(error.into());
     }
     Ok(Some(StoredRecord {
         fingerprint: Fingerprint {

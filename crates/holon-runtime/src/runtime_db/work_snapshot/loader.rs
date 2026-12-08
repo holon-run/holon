@@ -269,7 +269,7 @@ fn load_with_scope_facts(
         };
         bytes = bytes.saturating_add(length);
 
-        let stored = stored_on(tx, &scope.agent_id, &key)?
+        let stored = stored_for_load(tx, scope, &key)?
             .context("Work body disappeared in read transaction")?;
         let record_revision = validate_member(tx, scope, &key)?;
         if mode == WorkLoadMode::Publish {

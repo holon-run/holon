@@ -1377,11 +1377,20 @@ impl RuntimeHost {
             lease.path() == config.runtime_db_maintenance_lock_path(),
             "runtime maintenance lease path mismatch"
         );
+        let reader_config = config.stored_config.runtime.db_readers.resolve()?;
         let runtime_db = RuntimeDb::open_and_migrate_with_reader_config(
             config.runtime_db_path(),
             config.runtime_db_lock_path(),
-            config.stored_config.runtime.db_readers.resolve()?,
-        )?;
+            reader_config,
+        )
+        .inspect_err(|error| {
+            tracing::warn!(
+                target: "holon::startup",
+                runtime_db_path = %config.runtime_db_path().display(),
+                error = %error,
+                "could not open or migrate the runtime database during storage preparation"
+            );
+        })?;
         // Pre-server preparation targets the *resolved* default agent. A fresh
         // install has no agent yet, so there is nothing to prepare for the
         // configured fallback id: doing so would seed runtime/index rows for a
@@ -1408,12 +1417,15 @@ impl RuntimeHost {
                 },
             ) {
                 // Only default_activation may re-check and record the isolation.
+                let detail_code = (failure.kind
+                    == crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing)
+                    .then_some("input_evidence_reference_missing");
                 tracing::warn!(
                     target: "holon::daemon::lifecycle",
                     startup_id = %startup.startup_id,
                     agent_id = %failure.agent_id,
                     incarnation = failure.incarnation,
-                    detail_code = "input_evidence_reference_missing",
+                    detail_code,
                     "deferred to default_activation"
                 );
                 return Ok(());
@@ -1431,12 +1443,17 @@ impl RuntimeHost {
             input_evidence_snapshot::ConstructorQuarantineSource, persistence_certainty,
             PersistenceCertainty,
         };
-        let failure = error.downcast_ref::<crate::runtime::AgentRecoveryConstructorQuarantine>()?;
-        if failure.kind != ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing
-            || failure.agent_id != configured_default
-            || persistence_certainty(error) != Some(PersistenceCertainty::DefinitelyNotCommitted)
-        {
+        let failure = crate::runtime::AgentRecoveryConstructorQuarantine::from_error(error)?;
+        if failure.agent_id != configured_default {
             return None;
+        }
+        match failure.kind {
+            ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing
+                if persistence_certainty(error)
+                    == Some(PersistenceCertainty::DefinitelyNotCommitted) => {}
+            ConstructorQuarantineSource::WorkProjectionConflict
+            | ConstructorQuarantineSource::TaskProjectionConflict => {}
+            _ => return None,
         }
         let identity = read_identity().ok()??;
         (identity.agent_id == configured_default
@@ -8366,8 +8383,7 @@ impl RuntimeHost {
                     continue;
                 }
                 Err(error) => {
-                    let local_reason = error
-                        .downcast_ref::<crate::runtime::AgentRecoveryConstructorQuarantine>()
+                    let local_reason = crate::runtime::AgentRecoveryConstructorQuarantine::from_error(&error)
                         .filter(|failure| {
                             failure.agent_id == agent_id
                                 && failure.incarnation == identity.incarnation
@@ -8384,6 +8400,11 @@ impl RuntimeHost {
                                     Some(
                                         holon_daemon::quarantine::QuarantineDetailCode::InputEvidenceReferenceMissing,
                                     ),
+                                ),
+                                ConstructorQuarantineSource::WorkProjectionConflict
+                                | ConstructorQuarantineSource::TaskProjectionConflict => (
+                                    crate::daemon::QuarantineReason::BootstrapStateInconsistent,
+                                    None,
                                 ),
                             }
                         });
