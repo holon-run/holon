@@ -49,7 +49,7 @@ jobs:
     # (target, trigger) pair must resolve to a pre-created one.
     environment: >-
       ${{ vars.HOLON_RELEASE_MIRROR_TARGET == 'aliyun-oss-rehearsal' && 'aliyun-oss-rehearsal'
-          || (github.event_name == 'workflow_dispatch' && 'aliyun-oss-manual' || 'aliyun-oss') }}
+      || (github.event_name == 'workflow_dispatch' && 'aliyun-oss-manual' || 'aliyun-oss') }}
     permissions:
       actions: read
       contents: read
