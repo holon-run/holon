@@ -2596,6 +2596,103 @@ pub(crate) struct AgentRecoveryConstructorQuarantine {
     pub kind: crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource,
 }
 
+impl AgentRecoveryConstructorQuarantine {
+    pub(crate) fn from_error(error: &anyhow::Error) -> Option<&Self> {
+        if constructor_failure_veto(error) {
+            return None;
+        }
+        error.downcast_ref()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DerivedAttempt {
+    QueryOnly,
+    DeferredWriter,
+}
+
+fn constructor_failure_veto(error: &anyhow::Error) -> bool {
+    use crate::runtime_db::{persistence_certainty, PersistenceCertainty, PersistenceFailure};
+    persistence_certainty(error) == Some(PersistenceCertainty::Indeterminate)
+        || error.chain().any(|cause| {
+            // A canonical projection conflict does not produce a SQLite or
+            // system I/O error. Do not isolate on any such mixed error,
+            // including the extended forms of CORRUPT, IOERR, BUSY or LOCKED.
+            cause.is::<rusqlite::Error>()
+                || cause.is::<std::io::Error>()
+                || cause
+                    .downcast_ref::<PersistenceFailure>()
+                    .is_some_and(|failure| {
+                        failure.certainty() == PersistenceCertainty::Indeterminate
+                            || failure.sqlite_extended_code().is_some()
+                    })
+        })
+}
+
+fn derived_constructor_evidence(
+    error: &anyhow::Error,
+    agent_id: &str,
+    incarnation: u64,
+) -> Option<crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource> {
+    use crate::runtime_db::{
+        input_evidence_snapshot::{InputEvidenceSnapshotError, ScopedConstructorFailure},
+        PersistenceFailure,
+    };
+    // The writer's rollback must attest this callback, not an earlier or
+    // nested attempt. A pre-tagged error cannot provide that evidence.
+    if error.downcast_ref::<PersistenceFailure>().is_some() || constructor_failure_veto(error) {
+        return None;
+    }
+    let evidence = error
+        .downcast_ref::<ScopedConstructorFailure>()
+        .map(|proof| (proof.agent_id.as_str(), proof.incarnation, proof.kind))
+        .or_else(|| {
+            error
+                .downcast_ref::<InputEvidenceSnapshotError>()
+                .and_then(InputEvidenceSnapshotError::certified_constructor_scope)
+        })?;
+    let (owner, generation, kind) = evidence;
+    (owner == agent_id && generation == incarnation).then_some(kind)
+}
+
+fn certify_derived_constructor_failure(
+    error: anyhow::Error,
+    agent_id: &str,
+    incarnation: u64,
+    attempt: DerivedAttempt,
+    evidence: Option<crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource>,
+) -> anyhow::Error {
+    use crate::runtime_db::{PersistenceCertainty, PersistenceFailure, PersistenceFailurePhase};
+    if constructor_failure_veto(&error) {
+        return error;
+    }
+    let Some(kind) = evidence else {
+        return error;
+    };
+    let persistence = error.downcast_ref::<PersistenceFailure>();
+    let certain = match attempt {
+        // Reader cleanup can replace the callback error. Certify only if the
+        // final error still proves the same scope and invariant.
+        DerivedAttempt::QueryOnly => {
+            derived_constructor_evidence(&error, agent_id, incarnation) == Some(kind)
+        }
+        DerivedAttempt::DeferredWriter => persistence.is_some_and(|failure| {
+            failure.certainty() == PersistenceCertainty::DefinitelyNotCommitted
+                && failure.phase() == PersistenceFailurePhase::Callback
+                && failure.rollback_error().is_none()
+                && failure.sqlite_extended_code().is_none()
+        }),
+    };
+    if !certain {
+        return error;
+    }
+    error.context(AgentRecoveryConstructorQuarantine {
+        agent_id: agent_id.into(),
+        incarnation,
+        kind,
+    })
+}
+
 /// A pre-commit dispatch-memory resolution observed exactly one local scope
 /// whose original start is missing. This is failure-source evidence only: the
 /// bootstrap boundary must still match the activation target and confirm that
@@ -2662,16 +2759,31 @@ fn is_reader_write_rejected(error: &anyhow::Error) -> bool {
 fn load_derived_bootstrap_domains<T>(
     runtime_db: &RuntimeDb,
     agent_id: &str,
+    incarnation: u64,
     context: crate::runtime_db::write_queue::RuntimeDbWriteContext,
     body: impl Fn(&rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     let mut busy_snapshot_retried = false;
+    let run = |tx: &rusqlite::Transaction<'_>, evidence: &std::cell::Cell<_>| {
+        body(tx).inspect_err(|error| {
+            evidence.set(derived_constructor_evidence(error, agent_id, incarnation));
+        })
+    };
     loop {
-        match runtime_db.read_for_preparation(&body) {
+        // Independently collect evidence from each actual callback. A retry
+        // has a fresh transaction and may not reuse any earlier observation.
+        let reader_evidence = std::cell::Cell::new(None);
+        match runtime_db.read_for_preparation(|tx| run(tx, &reader_evidence)) {
             Ok(value) => return Ok(value),
             Err(error) => {
                 if !is_reader_write_rejected(&error) {
-                    return Err(error);
+                    return Err(certify_derived_constructor_failure(
+                        error,
+                        agent_id,
+                        incarnation,
+                        DerivedAttempt::QueryOnly,
+                        reader_evidence.get(),
+                    ));
                 }
                 tracing::debug!(
                     agent_id = %agent_id,
@@ -2680,7 +2792,10 @@ fn load_derived_bootstrap_domains<T>(
                 );
             }
         }
-        match runtime_db.transaction_deferred_once_with_context(context.clone(), &body) {
+        let writer_evidence = std::cell::Cell::new(None);
+        match runtime_db
+            .transaction_deferred_once_with_context(context.clone(), |tx| run(tx, &writer_evidence))
+        {
             Ok(value) => return Ok(value),
             Err(error) => {
                 if !busy_snapshot_retried
@@ -2696,7 +2811,13 @@ fn load_derived_bootstrap_domains<T>(
                     );
                     continue;
                 }
-                return Err(error);
+                return Err(certify_derived_constructor_failure(
+                    error,
+                    agent_id,
+                    incarnation,
+                    DerivedAttempt::DeferredWriter,
+                    writer_evidence.get(),
+                ));
             }
         }
     }
@@ -3269,42 +3390,14 @@ fn prepare_runtime_storage_owned(
     let (episodes, inputs, work, tasks, scheduling, pending) = load_derived_bootstrap_domains(
         &runtime_db,
         &agent_id,
+        durable_identity.incarnation,
         crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
             "runtime_db.bootstrap_derived",
             "unknown",
         )
         .with_agent_id(agent_id.clone()),
         &derived_body,
-    )
-    .map_err(|error| {
-        use crate::runtime_db::{
-            input_evidence_snapshot::InputEvidenceSnapshotError, persistence_certainty,
-            PersistenceCertainty,
-        };
-        // The certified-scope classifier is the single authority for which
-        // constructor-local inconsistencies may isolate one agent; every
-        // other failure stays fatal (#4962, #4976).
-        let Some((failed_agent, incarnation, source)) = error
-            .downcast_ref::<InputEvidenceSnapshotError>()
-            .and_then(InputEvidenceSnapshotError::certified_constructor_scope)
-        else {
-            return error;
-        };
-        if failed_agent != agent_id.as_str() || incarnation != durable_identity.incarnation {
-            return error;
-        }
-        if matches!(
-            persistence_certainty(&error),
-            Some(certainty) if certainty != PersistenceCertainty::DefinitelyNotCommitted
-        ) {
-            return error;
-        }
-        error.context(AgentRecoveryConstructorQuarantine {
-            agent_id: agent_id.clone(),
-            incarnation: durable_identity.incarnation,
-            kind: source,
-        })
-    })?;
+    )?;
     let (tasks, recovered_tasks) = tasks;
     let recovered_timers =
         scheduling.capture(&super::resident_scheduling::SchedulingCaptureRequest::current())?;
@@ -4782,6 +4875,144 @@ mod derived_bootstrap_snapshot_tests {
         )
     }
 
+    fn projection_conflict(agent_id: &str, incarnation: u64) -> anyhow::Error {
+        use crate::runtime_db::input_evidence_snapshot::{
+            ConstructorQuarantineSource, ScopedConstructorFailure,
+        };
+        anyhow!("fixture conflict").context(ScopedConstructorFailure {
+            agent_id: agent_id.into(),
+            incarnation,
+            kind: ConstructorQuarantineSource::WorkProjectionConflict,
+        })
+    }
+
+    #[test]
+    fn constructor_proof_is_bound_to_the_actual_query_or_rolled_back_callback() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let db = open_derived_db(&home)?;
+        db.transaction(|tx| {
+            tx.execute_batch("CREATE TABLE constructor_proof_probe (value INTEGER)")?;
+            Ok(())
+        })?;
+        for writes in [false, true] {
+            let before = write_admissions(&db);
+            let error =
+                load_derived_bootstrap_domains(&db, "agent", 2, derived_context("agent"), |tx| {
+                    if writes {
+                        tx.execute("INSERT INTO constructor_proof_probe VALUES (1)", [])?;
+                    }
+                    Err::<(), _>(projection_conflict("agent", 2))
+                })
+                .unwrap_err();
+            let claim = AgentRecoveryConstructorQuarantine::from_error(&error)
+                .expect("exact callback evidence with no durable write");
+            assert_eq!(claim.agent_id, "agent");
+            assert_eq!(claim.incarnation, 2);
+            assert_eq!(write_admissions(&db) - before, u64::from(writes));
+            let rows: u64 = db.connection()?.query_row(
+                "SELECT count(*) FROM constructor_proof_probe",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(rows, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn query_only_constructor_proof_must_survive_reader_cleanup() {
+        use crate::runtime_db::input_evidence_snapshot::{
+            ConstructorQuarantineSource, ScopedConstructorFailure,
+        };
+        use crate::runtime_db::{RuntimeDbProtectionError, RuntimeDbRetryableError};
+
+        let captured = derived_constructor_evidence(&projection_conflict("agent", 2), "agent", 2);
+        assert_eq!(
+            captured,
+            Some(ConstructorQuarantineSource::WorkProjectionConflict)
+        );
+
+        let path = std::path::Path::new("runtime.sqlite");
+        for error in [
+            RuntimeDbProtectionError::new(path, "fixture protection failure").into(),
+            RuntimeDbRetryableError::new("reader check scope", path, "fixture cancellation").into(),
+            projection_conflict("foreign", 2),
+            projection_conflict("agent", 1),
+            anyhow::Error::new(ScopedConstructorFailure {
+                agent_id: "agent".into(),
+                incarnation: 2,
+                kind: ConstructorQuarantineSource::TaskProjectionConflict,
+            }),
+        ] {
+            let original = format!("{error:#}");
+            let returned = certify_derived_constructor_failure(
+                error,
+                "agent",
+                2,
+                DerivedAttempt::QueryOnly,
+                captured,
+            );
+            assert!(
+                AgentRecoveryConstructorQuarantine::from_error(&returned).is_none(),
+                "reader returned a different error: {original}"
+            );
+            assert_eq!(format!("{returned:#}"), original);
+        }
+    }
+
+    #[test]
+    fn constructor_proof_cannot_override_foreign_scope_uncertainty_or_infrastructure() {
+        use crate::runtime_db::input_evidence_snapshot::{
+            ConstructorQuarantineSource, ScopedConstructorFailure,
+        };
+        use crate::runtime_db::persistence::{
+            mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase,
+        };
+        use rusqlite::ffi;
+        let evidence = |error| derived_constructor_evidence(&error, "agent", 2);
+        assert!(evidence(projection_conflict("agent", 1)).is_none());
+        assert!(evidence(projection_conflict("foreign", 2)).is_none());
+        let proof = evidence(projection_conflict("agent", 2));
+        assert!(proof.is_some());
+        for evidence in [None, proof] {
+            let error = certify_derived_constructor_failure(
+                projection_conflict("agent", 2),
+                "agent",
+                2,
+                DerivedAttempt::DeferredWriter,
+                evidence,
+            );
+            assert!(AgentRecoveryConstructorQuarantine::from_error(&error).is_none());
+        }
+        let uncertain = mark_persistence_failure(
+            projection_conflict("agent", 2),
+            PersistenceCertainty::Indeterminate,
+            PersistenceFailurePhase::Rollback,
+            Some("rollback error".into()),
+        );
+        assert!(evidence(uncertain).is_none());
+        for code in [
+            ffi::SQLITE_CORRUPT,
+            ffi::SQLITE_IOERR_READ,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_BUSY_SNAPSHOT,
+            ffi::SQLITE_LOCKED_SHAREDCACHE,
+        ] {
+            let error =
+                anyhow::Error::new(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+                    .context("nested storage failure")
+                    .context(ScopedConstructorFailure {
+                        agent_id: "agent".into(),
+                        incarnation: 2,
+                        kind: ConstructorQuarantineSource::WorkProjectionConflict,
+                    });
+            assert!(
+                evidence(error).is_none(),
+                "must not isolate on SQLite code {code}"
+            );
+        }
+    }
+
     /// A read-only derived snapshot must run entirely on the reserved
     /// preparation reader: zero write-channel turns (#4685 §4.2-2).
     #[test]
@@ -4796,6 +5027,7 @@ mod derived_bootstrap_snapshot_tests {
         load_derived_bootstrap_domains(
             &db,
             "steady-agent",
+            1,
             derived_context("steady-agent"),
             &body,
         )?;
@@ -4842,7 +5074,13 @@ mod derived_bootstrap_snapshot_tests {
             }
             Ok(())
         };
-        load_derived_bootstrap_domains(&db, "probe-agent", derived_context("probe-agent"), &body)?;
+        load_derived_bootstrap_domains(
+            &db,
+            "probe-agent",
+            1,
+            derived_context("probe-agent"),
+            &body,
+        )?;
         let body_elapsed = body_started.elapsed();
         stop.store(true, Ordering::SeqCst);
         probe_thread.join().expect("probe thread must join");
@@ -4878,9 +5116,14 @@ mod derived_bootstrap_snapshot_tests {
             tx.execute("INSERT INTO busy_probe(marker) VALUES (2)", [])?;
             Ok(())
         };
-        let error =
-            load_derived_bootstrap_domains(&db, "busy-agent", derived_context("busy-agent"), &body)
-                .expect_err("an exhausted bounded retry must surface the rejection");
+        let error = load_derived_bootstrap_domains(
+            &db,
+            "busy-agent",
+            1,
+            derived_context("busy-agent"),
+            &body,
+        )
+        .expect_err("an exhausted bounded retry must surface the rejection");
         assert_eq!(
             crate::runtime_db::persistence_certainty(&error),
             Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted),
@@ -4930,6 +5173,7 @@ mod derived_bootstrap_snapshot_tests {
         load_derived_bootstrap_domains(
             &db,
             "recover-agent",
+            1,
             derived_context("recover-agent"),
             &body,
         )?;

@@ -107,4 +107,5 @@ http_async_tests!(
     control_agent_create_returns_deletion_incomplete_until_job_completes,
     real_daemon_offline_non_default_constructor_quarantine_keeps_serving,
     real_daemon_offline_default_constructor_quarantine_keeps_serving,
+    real_daemon_offline_shared_db_corruption_fails_before_listening,
 );

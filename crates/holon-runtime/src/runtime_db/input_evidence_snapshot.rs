@@ -136,13 +136,34 @@ pub(crate) enum ConstructorQuarantineSource {
     /// A strictly referenced input-evidence record is missing with no
     /// prune tombstone (#4976).
     StrictInputEvidenceReferenceMissing,
+    WorkProjectionConflict,
+    TaskProjectionConflict,
+}
+
+/// Evidence minted at the canonical read point, before the bootstrap
+/// boundary independently certifies the result of that transaction attempt.
+#[derive(Debug, thiserror::Error)]
+#[error("canonical constructor projection disagrees with its payload")]
+pub(crate) struct ScopedConstructorFailure {
+    pub(crate) agent_id: String,
+    pub(crate) incarnation: u64,
+    pub(crate) kind: ConstructorQuarantineSource,
+}
+
+impl ScopedConstructorFailure {
+    pub(super) fn for_scope(scope: &InputEvidenceScope, kind: ConstructorQuarantineSource) -> Self {
+        Self {
+            agent_id: scope.agent_id.clone(),
+            incarnation: scope.identity_incarnation,
+            kind,
+        }
+    }
 }
 
 impl InputEvidenceSnapshotError {
     /// Typed proof that this failure is bound to one agent's current
-    /// incarnation inside the transaction that confirmed it. These are the
-    /// only constructor failures eligible for single-agent isolation;
-    /// everything else stays fatal (#4962, #4976).
+    /// incarnation inside the transaction that confirmed it. Adapt the
+    /// existing InputEvidence proofs to the constructor classifier.
     pub(crate) fn certified_constructor_scope(
         &self,
     ) -> Option<(&str, u64, ConstructorQuarantineSource)> {

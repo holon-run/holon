@@ -863,7 +863,13 @@ fn human_detail_lines(command: &str, data: &Value) -> Vec<String> {
                             entry.get("stage").and_then(Value::as_str),
                             entry.get("reason").and_then(Value::as_str),
                         ) {
-                            lines.push(format!("  {agent}: {stage} / {reason}"));
+                            let mut line = format!("  {agent}: {stage} / {reason}");
+                            if let Some(detail_code) =
+                                entry.get("detail_code").and_then(Value::as_str)
+                            {
+                                line.push_str(&format!(" (detail_code: {detail_code})"));
+                            }
+                            lines.push(line);
                         }
                     }
                 }
@@ -1142,6 +1148,41 @@ fn value_end_index(text: &str, from: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarantine_text_shows_detail_code_only_when_present() {
+        let data = serde_json::json!({
+            "status": "ok",
+            "summary": {
+                "current": {
+                    "omitted_entries": 0,
+                    "entries": [
+                        {
+                            "agent_id": "with-detail",
+                            "stage": "storage_constructor",
+                            "reason": "bootstrap_state_inconsistent",
+                            "detail_code": "input_evidence_reference_missing"
+                        },
+                        {
+                            "agent_id": "without-detail",
+                            "stage": "startup_recovery",
+                            "reason": "startup_recovery_timeout"
+                        }
+                    ]
+                }
+            }
+        });
+
+        assert_eq!(
+            human_detail_lines("daemon.quarantine", &data),
+            [
+                "status: ok",
+                "omitted_entries: 0",
+                "  with-detail: storage_constructor / bootstrap_state_inconsistent (detail_code: input_evidence_reference_missing)",
+                "  without-detail: startup_recovery / startup_recovery_timeout",
+            ]
+        );
+    }
 
     #[test]
     fn envelope_serializes_contract_fields() {

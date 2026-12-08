@@ -6640,6 +6640,186 @@ pub async fn real_daemon_offline_default_constructor_quarantine_keeps_serving() 
 }
 
 #[cfg(unix)]
+pub async fn real_daemon_offline_shared_db_corruption_fails_before_listening() -> Result<()> {
+    use anyhow::{ensure, Context as _};
+    use rusqlite::{Error as SqliteError, ErrorCode, OpenFlags};
+    use std::{
+        fs,
+        io::{ErrorKind, Seek, SeekFrom, Write},
+        process::Stdio,
+    };
+
+    const TOKEN: &str = "fixture-control-token";
+    const API_KEY: &str = "offline-fixture-key";
+    const EVIDENCE_BODY: &str = "historical corruption fixture input";
+    let home = tempdir()?;
+    let home = home.path();
+    let workspace = home.join("workspace");
+    let config = TestConfigBuilder::new()
+        .with_data_dir(home.to_path_buf())
+        .with_workspace_dir(workspace.clone())
+        .with_control_token(TOKEN)
+        .build_retained();
+    let db_path = config.runtime_db_path();
+    let evidence_id = {
+        let (host, _, server) = spawn_server_with_config(config.clone()).await?;
+        let runtime = host.get_or_create_agent("default").await?;
+        let evidence = runtime
+            .storage()
+            .commit_message_evidence(&MessageEnvelope::new(
+                "default",
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: EVIDENCE_BODY.into(),
+                },
+            ))?;
+        server.abort();
+        host.shutdown().await?;
+        evidence.id
+    };
+    {
+        let db = rusqlite::Connection::open(&db_path)?;
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        ensure!(busy == 0, "could not checkpoint the fixture");
+    }
+    {
+        // Page one's B-tree is shared schema state. Leave the SQLite file
+        // signature intact, but make the page type invalid.
+        let mut db = fs::OpenOptions::new().write(true).open(&db_path)?;
+        db.seek(SeekFrom::Start(100))?;
+        db.write_all(&[0])?;
+    }
+    let require_corrupt = || -> Result<()> {
+        let error = holon::daemon::prepare_runtime_before_server(&config)
+            .expect_err("shared database corruption unexpectedly passed pre-server preparation");
+        ensure!(
+            error.chain().any(|cause| matches!(
+                cause.downcast_ref::<SqliteError>(),
+                Some(SqliteError::SqliteFailure(code, _)) if code.code == ErrorCode::DatabaseCorrupt
+            )),
+            "expected SQLite DatabaseCorrupt, got {error:#}"
+        );
+        Ok(())
+    };
+    require_corrupt().context("before launching holon serve")?;
+
+    fs::create_dir_all(home.join("ui"))?;
+    fs::write(home.join("ui/index.html"), "offline-quarantine-fixture")?;
+    fs::write(home.join("control.token"), TOKEN)?;
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .to_string();
+    let log_path = home.join("serve.log");
+    let log = fs::File::create(&log_path)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"))
+        .kill_on_drop(true)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("HOLON_HOME", home)
+        .env("HOLON_WORKSPACE_DIR", &workspace)
+        .env("HOLON_SOCKET_PATH", home.join("run/control.sock"))
+        .env("HOLON_AGENT_ID", "default")
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env("OPENAI_API_KEY", API_KEY)
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:9")
+        .current_dir(home)
+        .args([
+            "serve",
+            "--listen",
+            &address,
+            "--token-file",
+            "control.token",
+            "--web-dist",
+            "ui",
+            "--desktop-integration=false",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
+
+    let check = tokio::time::timeout_at(deadline, async {
+        loop {
+            match tokio::net::TcpStream::connect(&address).await {
+                Ok(_) => anyhow::bail!("holon serve accepted a TCP connection"),
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
+                Err(error) => return Err(error).context("probing holon serve listener"),
+            }
+            if let Some(status) = child.try_wait()? {
+                ensure!(
+                    status.code().is_some_and(|code| code != 0),
+                    "expected a nonzero exit code from holon serve, got {status}"
+                );
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("holon serve did not exit within 60 seconds")
+    .and_then(|check| check);
+    if check.is_err() && child.try_wait()?.is_none() {
+        child.kill().await?;
+    }
+    let log = fs::read_to_string(&log_path)?;
+    ensure!(
+        [evidence_id.as_str(), EVIDENCE_BODY, TOKEN, API_KEY]
+            .into_iter()
+            .all(|value| !log.contains(value)),
+        "startup log exposed fixture evidence or credentials"
+    );
+    check.with_context(|| log.clone())?;
+    ensure!(
+        !log.contains("serving_ready") && !log.contains("Holon listening on"),
+        "holon serve reported readiness or bound its listener"
+    );
+    let lower_log = log.to_ascii_lowercase();
+    ensure!(
+        !lower_log.contains("quarantin") && !log.contains("NoActiveDefaultAgent"),
+        "shared corruption was reported as agent quarantine or default-agent unavailability"
+    );
+    ensure!(
+        log.contains(db_path.to_string_lossy().as_ref())
+            && lower_log.contains("database disk image is malformed"),
+        "startup log did not identify shared runtime DB corruption: {log}"
+    );
+    match fs::read(home.join("run/quarantine-summary.json")) {
+        Ok(bytes) => {
+            let summary: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let current = &summary["current"];
+            ensure!(
+                summary["version"] == 2
+                    && current["entries"].as_array().is_some_and(Vec::is_empty)
+                    && current["omitted_entries"] == 0,
+                "expected no quarantine entries in the v2 summary"
+            );
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("reading quarantine summary"),
+    }
+    let db = rusqlite::Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let error = db
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect_err("shared database corruption disappeared after holon serve exited");
+    ensure!(
+        matches!(&error, SqliteError::SqliteFailure(code, _) if code.code == ErrorCode::DatabaseCorrupt),
+        "expected SQLite DatabaseCorrupt after holon serve exited, got {error}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn offline_daemon_sample(isolated: &str) -> Result<()> {
     use anyhow::{ensure, Context as _};
     use holon::types::TurnTriggerSummary;
