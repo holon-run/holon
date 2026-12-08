@@ -355,9 +355,12 @@ struct HolonApp: App {
     @ViewBuilder
     private func destination(_ route: AppRoute, connection: ConnectionCoordinator) -> some View {
         switch route {
-        case .conversation(let agent):
+        case .conversation(let agent, let start):
             if reader.selectedAgentID == agent {
+                let visit = router.conversationVisit
                 ConversationReadingView(reader: reader, sender: sender?.selectedAgentID == agent ? sender : nil,
+                    start: start,
+                    isCurrentVisit: { router.isCurrentConversation(route, visit: visit) },
                     apiBaseURL: connection.selectedProfile?.apiBaseURL,
                     openReference: { reference in
                         guard files.selectedAgentID == agent else { return }
@@ -369,7 +372,7 @@ struct HolonApp: App {
                         load: { reference, scope in
                             try await files.loadConversationImage(reference, agentID: agent, scope: scope)
                         }))
-                    .id(agent)
+                    .id(visit)
             } else { ProgressView("reading.loadingConversation") }
         case .work(let agent), .workDetail(let agent, _):
             if work.selectedAgentID == agent {
@@ -406,7 +409,7 @@ struct HolonApp: App {
         case .tools:
             SystemExperienceView(connection: connection, reader: reader, sender: sender, imports: imports) { agent in
                 guard reader.status == .live, reader.agents.contains(where: { $0.id == agent }) else { return }
-                router.path = [.conversation(agent)]
+                router.openConversation(agent)
             }
         case .diagnostics:
             DiagnosticView(connection: connection, reader: reader, sender: sender)

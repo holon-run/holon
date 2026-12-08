@@ -355,6 +355,8 @@ struct ConversationReadingView: View {
     private enum ScrollRequest: Hashable { case latest }
     @Bindable var reader: ReadingCoordinator
     let sender: SendingCoordinator?
+    let start: AppRoute.ConversationStart
+    let isCurrentVisit: () -> Bool
     var apiBaseURL: URL?
     var openReference: (String) -> Void
     var openWork: (String) -> Void
@@ -412,10 +414,12 @@ struct ConversationReadingView: View {
                             if turnRange.lowerBound > 0 {
                                 showHistoryWindow(endingAt: ConversationTurnWindow.olderEnd(ids: turnIDs, current: turnRange))
                             } else {
+                                let agent = reader.selectedAgentID
+                                let epoch = reader.snapshot?.eventLogEpoch
+                                let previousFirst = turnIDs.first
                                 Task {
-                                    let agent = reader.selectedAgentID
-                                    let epoch = reader.snapshot?.eventLogEpoch
-                                    let previousFirst = turnIDs.first
+                                    guard isCurrentVisit(), reader.selectedAgentID == agent,
+                                          reader.snapshot?.eventLogEpoch == epoch else { return }
                                     await reader.loadHistory()
                                     guard reader.selectedAgentID == agent, reader.snapshot?.eventLogEpoch == epoch else { return }
                                     if let previousFirst, let index = turnIDs.firstIndex(of: previousFirst), index > 0 {
@@ -497,7 +501,7 @@ struct ConversationReadingView: View {
         .accessibilityIdentifier("conversation.viewport")
         .scrollPosition($scrollPosition)
         // Initial layout must not override a saved historical ID with the tail.
-        .defaultScrollAnchor(reader.readingPosition == nil ? .bottom : .top, for: .initialOffset)
+        .defaultScrollAnchor(follow.followsLatest ? .bottom : .top, for: .initialOffset)
         // Only tail following needs a resize anchor. Historical windows retain
         // their native offset/explicit ID instead of competing with a top anchor.
         .defaultScrollAnchor(follow.followsLatest && historyEndTurnID == nil ? .bottom : nil, for: .sizeChanges)
@@ -537,8 +541,10 @@ struct ConversationReadingView: View {
             if phase == .idle, userScrolling {
                 userScrolling = false
                 follow.userEndedScroll(nearBottom: nearBottom, newestWindow: historyEndTurnID == nil)
-                if let first = turnIDs.first(where: { visibleTurnIDs.contains($0) }) {
-                    reader.rememberPosition(turnID: first)
+                if follow.followsLatest {
+                    rememberPosition(turnID: nil)
+                } else if let first = turnIDs.first(where: { visibleTurnIDs.contains($0) }) {
+                    rememberPosition(turnID: first)
                 }
             }
         }
@@ -567,7 +573,7 @@ struct ConversationReadingView: View {
                 Button {
                     follow.showLatest()
                     historyEndTurnID = nil; scrollRequest = .latest; newContent = false
-                    if let latest = turnIDs.last { reader.rememberPosition(turnID: latest) }
+                    rememberPosition(turnID: nil)
                 } label: {
                     Label(newContent ? "reading.newContent" : "reading.latest", systemImage: "arrow.down")
                         .font(.caption.weight(.medium))
@@ -589,11 +595,12 @@ struct ConversationReadingView: View {
         }
         }
         .task(id: reader.snapshot?.agentID) {
+            guard isCurrentVisit() else { return }
             guard let agent = reader.snapshot?.agentID else { initializedAgent = nil; return }
             guard initializedAgent != agent else { return }
             // Mount the snapshot's window only after its initial native target
             // is ready. A post-layout scroll cannot define the first layout.
-            if let saved = reader.readingPosition, turnIDs.contains(saved) {
+            if start == .resume, let saved = reader.readingPosition, turnIDs.contains(saved) {
                 follow.reviewHistory()
                 historyEndTurnID = ConversationTurnWindow.restoringEnd(ids: turnIDs, turnID: saved)
                 scrollPosition = ScrollPosition(id: saved, anchor: .top)
@@ -602,6 +609,9 @@ struct ConversationReadingView: View {
                 historyEndTurnID = nil
                 scrollPosition = ScrollPosition(idType: String.self)
                 scrollPosition.scrollTo(edge: .bottom)
+                // A cached window may not contain the saved anchor. Only an
+                // explicit opening discards it when starting at the tail.
+                if start != .resume { rememberPosition(turnID: nil) }
             }
             scrollRequest = nil
             historyScrollIntent = nil
@@ -711,6 +721,8 @@ struct ConversationReadingView: View {
     }
 
     private func showHistoryWindow(endingAt end: String?) {
+        // A page may finish after a new visit has reset the same Agent's anchor.
+        guard isCurrentVisit() else { return }
         let ids = turnIDs
         let range = ConversationTurnWindow.range(ids: ids, endingAt: end)
         guard !range.isEmpty else { return }
@@ -723,6 +735,11 @@ struct ConversationReadingView: View {
         // positioning to the imperative proxy consumers above.
         historyScrollIntent = first
         reader.rememberPosition(turnID: first)
+    }
+
+    private func rememberPosition(turnID: String?) {
+        guard isCurrentVisit() else { return }
+        reader.rememberPosition(turnID: turnID)
     }
 
     private var latestContentKey: String {

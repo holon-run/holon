@@ -1712,6 +1712,7 @@ with fixture_directory(repo) as root:
                                 test_env["TEST_RUNNER_HOLON_UI_HISTORY_OLDER_TOP"] = turns[older_end - 20]["turn_id"]
                                 test_env["TEST_RUNNER_HOLON_UI_HISTORY_NEWER_TOP"] = turns[len(turns) - 20]["turn_id"]
                                 if method == "testOfflineReadingCacheColdLaunchAndRetry":
+                                    test_env["TEST_RUNNER_HOLON_UI_HISTORY_LATEST_TURN"] = turns[-1]["turn_id"]
                                     # Derive the oracle from a real brief in the older window.
                                     # Reading/cache population still happens only through UI.
                                     brief_ids = turns[older_end - 20].get("brief_ids", [])

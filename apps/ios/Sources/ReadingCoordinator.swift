@@ -1250,9 +1250,10 @@ final class ReadingCoordinator {
         return task
     }
 
-    func rememberPosition(turnID: String) {
-        guard selectedAgentID != nil, !turnID.isEmpty,
-              turnID.utf8.count <= 512, readingPosition != turnID else { return }
+    // A nil anchor means following the tail, not resuming a historical turn.
+    func rememberPosition(turnID: String?) {
+        guard selectedAgentID != nil, readingPosition != turnID else { return }
+        if let turnID, turnID.isEmpty || turnID.utf8.count > 512 { return }
         readingPosition = turnID
         persist()
     }

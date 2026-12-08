@@ -2,12 +2,15 @@ import Foundation
 import Observation
 
 enum AppRoute: Hashable {
-    case conversation(String), work(String), workDetail(String, WorkRoute), files(String), file(String, FilesRequest)
+    enum ConversationStart: Hashable { case latest(reopenID: UUID? = nil), resume }
+
+    case conversation(String, start: ConversationStart = .latest())
+    case work(String), workDetail(String, WorkRoute), files(String), file(String, FilesRequest)
     case settings, connections, tools, diagnostics
 
     var agentID: String? {
         switch self {
-        case .conversation(let id), .work(let id), .workDetail(let id, _), .files(let id), .file(let id, _): id
+        case .conversation(let id, _), .work(let id), .workDetail(let id, _), .files(let id), .file(let id, _): id
         default: nil
         }
     }
@@ -16,7 +19,13 @@ enum AppRoute: Hashable {
 /// Selection owns the Agent's coordinators; a child route never changes that selection.
 @MainActor @Observable
 final class AppRouter {
-    var path: [AppRoute] = []
+    var path: [AppRoute] = [] {
+        didSet {
+            // Pushing or popping a child leaves the reader visit intact.
+            if oldValue.first != path.first { conversationVisit &+= 1 }
+        }
+    }
+    private(set) var conversationVisit: UInt64 = 0
     private(set) var partition: ReadingPartition?
     @ObservationIgnored private let preferences: UserDefaults?
     @ObservationIgnored private var restoringAgent: String?
@@ -25,6 +34,15 @@ final class AppRouter {
 
     init(preferences: UserDefaults? = .standard) { self.preferences = preferences }
     var agentID: String? { path.compactMap(\.agentID).first }
+
+    func isCurrentConversation(_ route: AppRoute, visit: UInt64) -> Bool {
+        conversationVisit == visit && path.first == route
+    }
+
+    func openConversation(_ agentID: String) {
+        // An explicit opening from a child route is not a pop back to the existing reader.
+        path = [.conversation(agentID, start: .latest(reopenID: UUID()))]
+    }
 
     func activate(_ partition: ReadingPartition?) {
         path = []
@@ -43,7 +61,7 @@ final class AppRouter {
         guard path.isEmpty, let id = restoringAgent else { return }
         if agents.contains(where: { $0.id == id }) {
             restoringAgent = nil
-            path = [.conversation(id)]
+            path = [.conversation(id, start: .resume)]
         } else if authoritative {
             restoringAgent = nil
             preferences?.removeObject(forKey: key)

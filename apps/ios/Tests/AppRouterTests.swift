@@ -35,7 +35,7 @@ final class AppRouterTests: XCTestCase {
     func testCachedRosterHitRestoresSavedAgent() {
         withSavedRoute { router, _ in
             router.restore(agents: [agent()], authoritative: false)
-            XCTAssertEqual(router.path, [.conversation("saved")])
+            XCTAssertEqual(router.path, [.conversation("saved", start: .resume)])
             XCTAssertEqual(router.agentID, "saved")
         }
     }
@@ -46,7 +46,7 @@ final class AppRouterTests: XCTestCase {
             XCTAssertTrue(router.path.isEmpty)
             XCTAssertNotNil(preferences.data(forKey: bookmarkKey))
             router.restore(agents: [agent()], authoritative: true)
-            XCTAssertEqual(router.path, [.conversation("saved")])
+            XCTAssertEqual(router.path, [.conversation("saved", start: .resume)])
         }
     }
 
@@ -59,7 +59,7 @@ final class AppRouterTests: XCTestCase {
             let relaunched = AppRouter(preferences: preferences)
             relaunched.activate(partition())
             relaunched.restore(agents: [agent()], authoritative: false)
-            XCTAssertEqual(relaunched.path, [.conversation("saved")])
+            XCTAssertEqual(relaunched.path, [.conversation("saved", start: .resume)])
         }
     }
 
@@ -97,7 +97,7 @@ final class AppRouterTests: XCTestCase {
             XCTAssertNotNil(preferences.data(forKey: bookmarkKey))
             router.activate(partition())
             router.restore(agents: [agent()], authoritative: false)
-            XCTAssertEqual(router.path, [.conversation("saved")])
+            XCTAssertEqual(router.path, [.conversation("saved", start: .resume)])
         }
     }
 
@@ -110,7 +110,7 @@ final class AppRouterTests: XCTestCase {
             XCTAssertNotNil(preferences.data(forKey: bookmarkKey))
             router.path = []
             router.restore(agents: [agent()], authoritative: false)
-            XCTAssertEqual(router.path, [.conversation("saved")])
+            XCTAssertEqual(router.path, [.conversation("saved", start: .resume)])
         }
     }
 

@@ -2245,7 +2245,24 @@ final class HolonUITests: XCTestCase {
         XCTAssertEqual(agent.frame.minY - host.frame.minY, liveAgent.minY - liveHost.minY, accuracy: 2)
         capture(app, "offline-roster-stable-connection-and-agent-rows")
         reveal(agent, in: app); agent.tap()
-        XCTAssertTrue(body.waitForExistence(timeout: UIWaitScale.scaled(10)))
+        func assertReopenedAtLatest(_ turnID: String) {
+            let latestTurn = app.buttons["activities." + turnID]
+            let latestVisible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                latestTurn.exists && latestTurn.isHittable && !app.buttons["conversation.latest"].exists
+            }, object: nil)
+            let result = XCTWaiter.wait(for: [latestVisible], timeout: UIWaitScale.scaled(10))
+            if result != .completed { capture(app, "offline-reopen-position-failure") }
+            XCTAssertEqual(result, .completed,
+                           "Opening a conversation from Agents must show the latest turn without a scroll, even with a saved historical position")
+        }
+        try assertReopenedAtLatest(required("HISTORY_LATEST_TURN"))
+        for _ in 0..<40 {
+            if older.exists { break }
+            app.swipeDown()
+        }
+        reveal(older, in: app); older.tap()
+        assertRestoredPosition()
+        XCTAssertTrue(body.waitForExistence(timeout: UIWaitScale.scaled(10)), "Reopening at the latest message must not discard cached history")
         waitForConversationConnection("Cached content · offline", in: app).tap()
         XCTAssertTrue(app.staticTexts["conversation.readOnly"].waitForExistence(timeout: UIWaitScale.scaled(10)))
         let retry = app.buttons["conversation.retry"]
