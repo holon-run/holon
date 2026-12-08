@@ -3826,6 +3826,7 @@ async fn turn_local_compaction_rewrites_older_rounds_into_runtime_recap() {
         .collect::<Vec<_>>()
         .join("\n\n");
 
+    let before_turn_event_seq = runtime.storage().latest_event_seq().unwrap().unwrap_or(0);
     let outcome = runtime
         .run_agent_loop(
             "default",
@@ -3892,7 +3893,19 @@ async fn turn_local_compaction_rewrites_older_rounds_into_runtime_recap() {
         "continuation request should retain cacheable context anchors"
     );
     let serialized_conversation = format!("{:?}", continuation_request.conversation);
-    let events = runtime.storage().read_recent_events(50).unwrap();
+    // The six-round fixture checks both lineage at turn start and later checkpoint
+    // events. Read everything emitted by this run, not a trailing event window.
+    let events = runtime
+        .storage()
+        .read_event_page_matching(
+            None,
+            Some(before_turn_event_seq),
+            usize::MAX,
+            crate::storage::EventLogPageOrder::Asc,
+            |_| true,
+        )
+        .unwrap()
+        .events;
     let lineage_event = events
         .iter()
         .find(|event| event.kind == "lineage_selected")
