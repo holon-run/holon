@@ -591,6 +591,20 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
             allowed_values: vec![],
         },
         ConfigSchemaEntry {
+            key: "runtime.inbox_acked_retention_secs",
+            kind: "positive_integer",
+            description: "Seconds to retain inbox entries after acknowledgement.",
+            default: json!(DEFAULT_INBOX_ACKED_RETENTION_SECS),
+            allowed_values: vec![],
+        },
+        ConfigSchemaEntry {
+            key: "runtime.inbox_prune_interval_secs",
+            kind: "nonnegative_integer",
+            description: "Seconds between daemon inbox cleanup cycles. Zero disables cleanup.",
+            default: json!(DEFAULT_INBOX_PRUNE_INTERVAL_SECS),
+            allowed_values: vec![],
+        },
+        ConfigSchemaEntry {
             key: "runtime.daemon_disk_monitor_enabled",
             kind: "boolean",
             description: "Sample free space for the runtime state and command output filesystems in the daemon health loop.",
@@ -1363,6 +1377,10 @@ pub fn get_config_key(config: &HolonConfigFile, key: &str) -> Result<Value> {
             .command_task_min_free_disk_percent
             .map(|value| json!(value))
             .unwrap_or(Value::Null)),
+        "runtime.inbox_acked_retention_secs" => {
+            Ok(json!(config.runtime.inbox_acked_retention_secs))
+        }
+        "runtime.inbox_prune_interval_secs" => Ok(json!(config.runtime.inbox_prune_interval_secs)),
         "runtime.daemon_disk_monitor_enabled" => Ok(config
             .runtime
             .daemon_disk_monitor_enabled
@@ -2043,6 +2061,14 @@ pub fn set_config_key(config: &mut HolonConfigFile, key: &str, raw_value: &str) 
             config.runtime.command_task_min_free_disk_percent =
                 Some(parse_positive_u32_key(key, raw_value)?.min(100) as u8);
         }
+        "runtime.inbox_acked_retention_secs" => {
+            config.runtime.inbox_acked_retention_secs =
+                Some(parse_positive_u64_key(key, raw_value)?);
+        }
+        "runtime.inbox_prune_interval_secs" => {
+            config.runtime.inbox_prune_interval_secs =
+                Some(parse_nonnegative_u64_key(key, raw_value)?);
+        }
         "runtime.daemon_disk_monitor_enabled" => {
             config.runtime.daemon_disk_monitor_enabled = Some(
                 parse_bool_value(raw_value)?.ok_or_else(|| anyhow!("{key} expects a boolean"))?,
@@ -2583,6 +2609,12 @@ pub fn unset_config_key(config: &mut HolonConfigFile, key: &str) -> Result<()> {
         }
         "runtime.command_task_min_free_disk_percent" => {
             config.runtime.command_task_min_free_disk_percent = None;
+        }
+        "runtime.inbox_acked_retention_secs" => {
+            config.runtime.inbox_acked_retention_secs = None;
+        }
+        "runtime.inbox_prune_interval_secs" => {
+            config.runtime.inbox_prune_interval_secs = None;
         }
         "runtime.daemon_disk_monitor_enabled" => {
             config.runtime.daemon_disk_monitor_enabled = None;

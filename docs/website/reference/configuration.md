@@ -858,6 +858,28 @@ bytes (rounded up). Setting both components to zero keeps sampling on but
 disables low-space warnings. The effective per-filesystem threshold is
 reported in daemon health/status as `threshold_bytes`.
 
+## Inbox Retention
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `runtime.inbox_acked_retention_secs` | positive integer (seconds) | `604800` (7 days) | Age from acknowledgement. The resulting cutoff must fit a four-digit UTC year. |
+| `runtime.inbox_prune_interval_secs` | nonnegative integer (seconds) | `3600` (1 hour) | `0` disables periodic inbox cleanup; a positive value must fit the daemon timer on the host. |
+
+Invalid or out-of-range values are rejected at startup. These options take
+effect when the daemon mounts the inbox. The first cleanup runs only after a
+full interval; missed cycles are not replayed after a restart. Cleanup never
+passes an unread entry, an entry not yet old enough, or an active claim in an
+owner's sequence. Deduplication tombstones expire independently.
+
+**Before upgrading:** The defaults also apply to already acknowledged entries
+in existing inbox databases. Deleted historical payloads cannot be restored
+from the inbox. To keep them longer, increase `runtime.inbox_acked_retention_secs`
+in `config.json` **before starting the new daemon**, or set
+`runtime.inbox_prune_interval_secs` to `0` to disable periodic cleanup entirely.
+`holon inbox status` shows the owner's `retained_floor_position`, the last
+pruned position. A cursor below it returns `gap_detected`; a cursor equal to it
+can continue reading.
+
 ## Agent Template Remote Sources
 
 Configure remote Git repositories that Holon syncs to populate the agent

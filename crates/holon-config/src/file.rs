@@ -508,6 +508,18 @@ pub struct RuntimeConfigFile {
     pub daemon_disk_warn_free_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_disk_warn_free_percent: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_inbox_seconds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inbox_acked_retention_secs: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_inbox_seconds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inbox_prune_interval_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_provider_fallback: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1071,6 +1083,13 @@ impl RuntimeDbReadersConfigFile {
     }
 }
 
+fn deserialize_inbox_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    // Omission uses the default. Explicit null is not a seconds value.
+    u64::deserialize(deserializer).map(Some)
+}
+
 impl RuntimeConfigFile {
     pub(crate) fn is_empty(&self) -> bool {
         self.timezone.is_none()
@@ -1085,6 +1104,8 @@ impl RuntimeConfigFile {
             && self.daemon_disk_monitor_interval_secs.is_none()
             && self.daemon_disk_warn_free_bytes.is_none()
             && self.daemon_disk_warn_free_percent.is_none()
+            && self.inbox_acked_retention_secs.is_none()
+            && self.inbox_prune_interval_secs.is_none()
             && self.disable_provider_fallback.is_none()
             && self.scheduler.is_none()
             && self.db_readers.is_empty()

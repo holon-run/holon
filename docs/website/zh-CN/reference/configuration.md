@@ -744,6 +744,24 @@ daemon 独立于命令活动，对承载运行时状态存储与命令输出产�
 两个分量都设为零时仍继续采样，但不再产生低空间告警。daemon 健康与状态
 报告中的 `threshold_bytes` 为该文件系统的实际阈值。
 
+## Inbox 保留与清理
+
+| 键 | 类型 | 默认值 | 说明 |
+|-----|------|---------|-------------|
+| `runtime.inbox_acked_retention_secs` | 正整数（秒） | `604800`（7 天） | 从确认时间起算；算出的截止时间必须能用四位数 UTC 年份表示。 |
+| `runtime.inbox_prune_interval_secs` | 非负整数（秒） | `3600`（1 小时） | `0` 关闭周期清理；正值必须能由宿主机的 daemon 定时器表示。 |
+
+无效或超出可表示范围的值会导致启动报错。配置在 daemon 挂载 inbox 时生效，
+首次清理会等待一个完整周期；重启后不会补跑停机期间错过的轮次。对每个
+owner，清理不会跨过未读、未到龄或仍有活跃认领的条目。去重墓碑独立到期。
+
+**升级前请注意：** 默认策略同样适用于旧 inbox 库里已确认的条目。
+删除后的历史载荷不能通过 inbox 恢复。如需保留更久，请在**启动新版 daemon 前**
+在 `config.json` 中调大 `runtime.inbox_acked_retention_secs`，或将
+`runtime.inbox_prune_interval_secs` 设为 `0` 以关闭周期清理。
+`holon inbox status` 的 `retained_floor_position` 是该 owner 最后已清理的位置。
+游标小于该位置时返回 `gap_detected`，等于该位置时仍可继续读。
+
 ## Agent 模板远程源
 
 配置 Holon 同步以填充 Agent 模板目录的远程 Git 仓库：

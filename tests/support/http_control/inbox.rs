@@ -217,6 +217,9 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
         store.prune_retained(Utc::now() + TimeDelta::seconds(1), TimeDelta::zero())
     })
     .await?;
+    let status = expect_json(get("status").send().await?, ok).await?;
+    assert_eq!(status["retained_floor_position"], 2);
+    assert_eq!(status["unread_count"], 1);
     let gap = expect_json(get("entries?after_position=1").send().await?, conflict).await?;
     assert_eq!(gap["code"], "gap_detected");
     assert_eq!(gap["retained_floor_position"], 2);
