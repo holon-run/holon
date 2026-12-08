@@ -342,25 +342,31 @@ and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/put
    | `aliyun-oss` | `workflow_dispatch` (manual) | `aliyun-oss-manual` | Always on |
 
 2. Register the OIDC issuer `https://token.actions.githubusercontent.com`
-   in RAM with the dedicated audience `holon-cn-release-mirror`. Create
-   two separate roles scoped to their destinations and use the platform
-   default environment subject; do not customize the GitHub subject
-   template. `sub` is exactly
+   in RAM with the dedicated audience `holon-cn-release-mirror`. Use a
+   dedicated rehearsal role with no production access. The production role
+   is separate; leave it inactive pending step 5. The platform default
+   `sub` is exactly
    `repo:holon-run/holon:environment:<environment-name>` with no `ref` or
-   `workflow_ref` suffix. The production role's trust policy matches exactly
-   two subjects plus the audience (`environment:aliyun-oss` and
-   `environment:aliyun-oss-manual`); the rehearsal role's trust policy
-   matches only `environment:aliyun-oss-rehearsal`. Do not merge the two
-   policies. The environment deployment branch rules are the GitHub-side
-   restriction to `main`. The job-level `main` gate and the in-process claim
-   checks (`ref`, `workflow_ref`) are defense in depth, not RAM-side
-   restrictions. Default `sub` does not distinguish workflow files. A
-   custom subject would require a repository-wide template change affecting
-   other OIDC consumers; it is not enabled for production or rehearsal.
+   `workflow_ref` suffix. The rehearsal role matches only
+   `environment:aliyun-oss-rehearsal`. In the production default-subject
+   example below, the two distinct subjects are `environment:aliyun-oss`
+   and `environment:aliyun-oss-manual`; do not combine them with rehearsal.
+   Alibaba Cloud RAM's OIDC trust policy only exposes `oidc:iss`,
+   `oidc:aud`, and `oidc:sub`. With the default subject, RAM cannot tell
+   workflow files apart, even with GitHub deployment rules pinned to `main`.
+   The job-level `main` gate and in-process checks (including
+   `workflow_ref`) are defense in depth: a mismatch stops the exchange
+   without falling back to another audience, credential, or trust policy.
+   A custom subject with `job_workflow_ref` would require a reusable
+   workflow and a repository-wide subject template change affecting other
+   OIDC consumers. This PR validates only the default subject; a custom
+   subject needs a separate, operator-approved change.
 3. Use environment variables (GitHub Environment **Variables**, not secrets)
    from the following table. There is no long-lived key or fallback. Set
    `*_PROTECTED_READY=1` only after the three environments exist with their
-   branch rules and the corresponding RAM role matches the subjects above.
+   branch rules and the corresponding RAM role matches the verified
+   subjects. Leave the production readiness variable unset until step 5
+   is satisfied.
    GitHub repository
    variables `HOLON_RELEASE_MIRROR_TARGET` and
    `HOLON_RELEASE_MIRROR_AUTOMATIC` are separate: the job gate is evaluated
@@ -377,27 +383,34 @@ and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/put
    Production names start with `HOLON_OSS_`; rehearsal names start with
    `HOLON_OSS_REHEARSAL_`.
 4. With `HOLON_RELEASE_MIRROR_AUTOMATIC` unset, select `aliyun-oss-rehearsal`
-   and dispatch from `main`. Independently verify real GitHub token claims
-   (`iss`, `aud`, `sub`, `ref`, `workflow_ref`, `environment`) in the approved
-   rehearsal under the default environment subject, and record the
-   desensitized values in #5006 before any production setup. Decode in
-   memory and record only the selected claims or their equality checks;
-   never print the JWT. Prove create-only conflict handling, byte-for-byte
+   and dispatch from `main` only after authorization. The PR supplies
+   **simulated** offline evidence only. Before production enablement, an
+   authorized repository or environment administrator collects real
+   redacted claims in rehearsal using the release team's checklist and
+   records them in #5006: `iss`, `aud`, `sub`, `ref`, `environment`,
+   `workflow_ref`, `job_workflow_ref`, `repository`, and `event_name`.
+   Record `job_workflow_ref` as absent if the runner does not supply it;
+   do not substitute `workflow_ref`. Decode in memory and never print the
+   JWT, its signature, or the GitHub token-request credential.
+   Prove create-only conflict handling, byte-for-byte
    retries, pointer resolution after a lost receipt, and failure on denied
    STS or an unsupported target. Verify the role cannot delete objects,
-   manage ACLs or the bucket, or write outside its documented keys. Offline
-   fixtures simulate the publish and exchange; they do not prove a live
-   GitHub token or OSS response. If the real subject differs from the value
-   asserted here, keep production disabled and escalate to the release owner
-   and operator.
+   manage ACLs or the bucket, or write outside its documented keys. If the
+   rehearsal audience is not `holon-cn-release-mirror` or the subject does
+   not exactly match the rehearsal RAM trust policy, keep production
+   disabled and escalate to the release owner and operator.
 5. Before selecting `aliyun-oss` at all, complete rehearsal, review the
    real redacted claim evidence and exact RAM audience/subject policies,
    and confirm all three environments have been pre-created and pinned to
-   `main`. Obtain release-owner sign-off on these prerequisites and on the
-   remaining workflow-identity limitation. If server-side workflow binding
-   is still required and has not been demonstrated, keep production
-   disabled and escalate to the operator; matching default `sub` is not
-   evidence of such binding.
+   `main`. **Keep both manual and automatic production disabled** with
+   only the default `sub`. Production requires evidence that RAM can
+   exactly match a custom `sub` binding the environment, ref, and workflow
+   file, or evidence of equivalent server-side enforcement approved in
+   advance by the product owner. Release-owner sign-off, the environment
+   rules, and the in-process checks do not substitute for that evidence.
+   If neither mechanism is available, production stays disabled. Any
+   proposal to enable it by accepting the residual risk must go to the
+   operator for an explicit decision; this PR does not grant an exception.
 
    After those prerequisites are met, keep `HOLON_RELEASE_MIRROR_AUTOMATIC`
    unset, select `aliyun-oss`, and dispatch an already published stable
@@ -429,9 +442,9 @@ and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/put
    - Keep manual (`aliyun-oss-manual`) and automatic (`aliyun-oss`)
      verification evidence in separate records.
 
-Example production trust policy, with a placeholder ARN. The subject list is
-the closed production set; the actual claims must still be verified in
-rehearsal before production enablement:
+Illustrative production default-subject policy, with a placeholder ARN.
+This shows the two separate production subjects, not a workflow restriction
+or a policy to apply now. It does not satisfy the production gate in step 5:
 
 ```json
 {
