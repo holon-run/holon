@@ -1,11 +1,11 @@
 import { unified } from "unified";
 import remarkParse from "remark-parse";
-import remarkGfm from "remark-gfm";
 import { visit, SKIP } from "unist-util-visit";
 import type { Root, Nodes } from "mdast";
 import type { ResolvedFileLocation } from "../../runtime/types";
 import { classifyReference, createHeadingSlugger, isInlineReference, type Reference } from "./references";
 import { classifyWebReference, isAppPath } from "../../app/web-urls";
+import { remarkHolonGfm } from "../remark-holon-gfm";
 
 export interface MarkdownReference { key: string; raw: string; value: Reference }
 interface Options { base?: ResolvedFileLocation; prefix?: string; collect?: Map<string, MarkdownReference> }
@@ -102,7 +102,7 @@ export function remarkFileReferences(options: Options = {}) {
 
 export function collectMarkdownReferences(text: string, base?: ResolvedFileLocation): Map<string, MarkdownReference> {
   const collect = new Map<string, MarkdownReference>();
-  const parser = unified().use(remarkParse).use(remarkGfm, { singleTilde: false }).use(remarkFileReferences, { base, collect });
+  const parser = unified().use(remarkParse).use(remarkHolonGfm).use(remarkFileReferences, { base, collect });
   parser.runSync(parser.parse(text));
   return collect;
 }

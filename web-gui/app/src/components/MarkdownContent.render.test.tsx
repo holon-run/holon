@@ -62,6 +62,51 @@ describe("MarkdownContent GFM formatting", () => {
     expect(html).toContain('checked=""');
     expect(html).toContain('href="https://example.com"');
   });
+
+  it.each([["（", "）"], ["(", ")"]])("keeps the bare issue URL inside bold before %s", (open, close) => {
+    const url = "https://github.com/holon-run/holon/issues/5036";
+    const html = renderToStaticMarkup(
+      <MarkdownContent text={`- Issue：**${url}**${open}labels: \`bug\`, \`agent:human-led\`${close}`} />,
+    );
+
+    expect(html.match(/<strong><a\b[^>]*\shref="([^"]*)"[^>]*>([^<]*)<\/a><\/strong>/)?.slice(1)).toEqual([url, url]);
+    expect(html).toContain(`</strong>${open}labels: <code>bug</code>, <code>agent:human-led</code>${close}`);
+  });
+
+  it("preserves explicit links and bare links with common URL punctuation", () => {
+    const html = renderToStaticMarkup(
+      <MarkdownContent text={"[**https://example.com/label**](https://example.com/中文) <https://example.com/explicit>\n\n(https://example.com/中文_(part).md*detail)."} />,
+    );
+
+    expect(html).toMatch(/href="https:\/\/example\.com\/%E4%B8%AD%E6%96%87"[^>]*><strong>https:\/\/example\.com\/label<\/strong><\/a>/);
+    expect(html).toContain('href="https://example.com/explicit"');
+    expect(html).toContain('href="https://example.com/%E4%B8%AD%E6%96%87_(part).md*detail"');
+    expect(html).toContain("中文_(part).md*detail</a>).");
+  });
+
+  it("keeps www and email autolinks but leaves URLs in code alone", () => {
+    const html = renderToStaticMarkup(
+      <MarkdownContent text={"**www.example.com** **me@example.com** `curl https://example.com/code`\n\n```\nhttps://example.com/fenced\n```"} />,
+    );
+
+    expect(html).toContain('<strong><a href="http://www.example.com"');
+    expect(html).toContain('<strong><a href="mailto:me@example.com"');
+    expect(html).toContain("<code>curl https://example.com/code</code>");
+    expect(html).toContain("<pre><code>https://example.com/fenced\n</code></pre>");
+  });
+
+  it("preserves localhost links and stops at non-breaking spaces", () => {
+    const url = "http://localhost:3000/api";
+    const html = renderToStaticMarkup(
+      <MarkdownContent text={`${url}\u00a0local; **${url}**; https://example.com/path\u00a0remote`} />,
+    );
+
+    expect(html).toContain(`href="${url}"`);
+    expect(html).toContain(`${url}</a>\u00a0local`);
+    expect(html).toContain(`<strong><a href="${url}"`);
+    expect(html).toContain('href="https://example.com/path"');
+    expect(html).toContain("https://example.com/path</a>\u00a0remote");
+  });
 });
 
 describe("MarkdownContent resolve degradation", () => {
