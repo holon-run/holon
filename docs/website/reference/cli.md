@@ -541,9 +541,11 @@ holon config connector list      # Configured connector instances
 
 Stable script-facing JSON contracts currently cover `holon config schema`,
 `holon config providers remove`, and `holon config credentials set/list/remove`.
-Other configuration inspection commands emit JSON too, but remain experimental
-until their provider/runtime DTO ownership is fully stabilized. Human-readable
-help and prose output are separate from these JSON contracts.
+Other configuration commands emit JSON too, including `holon config connector`
+(`list` returns `{instances}`, `show` returns `{instance, bindings}`, and
+`remove` reports `removed_bindings`), but remain experimental until their
+provider/runtime DTO ownership is fully stabilized. Human-readable help and
+prose output are separate from these JSON contracts.
 
 When switching `auth.mode` (for example from `local` to `oidc`), sequential
 `holon config set auth.*` updates are rejected fail-closed so intermediate
@@ -596,36 +598,46 @@ the callback URL or code from stdin when `--authorization-response` is omitted
 `oauth refresh` requires a refresh token, and `oauth logout` removes only local
 profile and session state without revoking consent at the provider.
 
-### MCP host configuration
+### Connector configuration
 
 ```bash
-holon config mcp add team-events \
+holon config connector add team-events \
   --http https://mcp.example.com/mcp \
   --credential team-mcp \
   --description "Team event source"
-holon config mcp sync team-events
+holon config connector sync team-events
 holon config connector bind --agent main --connector team-events \
   --tool lookup_item \
   --event example.events \
   --allow-arg repo=example/project
-holon config mcp show team-events
-holon config mcp disable team-events
-holon config mcp enable team-events
+holon config connector show team-events
+holon config connector disable team-events
+holon config connector enable team-events
 holon config connector unbind --agent main --connector team-events --tool lookup_item
-holon config mcp remove team-events
+holon config connector remove team-events
 ```
 
-All `config connector` commands are local operator-only and refuse to run from an
-agent CLI context. `config mcp` is an alias. For MCP, `add` accepts either
-`--stdio <PROGRAM>` (with optional `--arg` and `--env KEY=TEMPLATE`) or
-`--http <URL>`, writes config
-transactionally, and attempts one schema sync into
-`$HOLON_HOME/mcp/<installation-id>/` (a sync failure warns without rolling back
-the write); re-running `add` replaces the stored definition while keeping the
-`enabled` flag and existing bindings. `sync` without an ID syncs all enabled
-instances, and `remove` deletes the instance, its bindings, and its
-schema cache. See [Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md)
-and [MCP Plugin Host](./configuration.md#mcp-plugin-host) for full workflow and
+All `config connector` commands (alias `config mcp`) are local operator-only and
+refuse to run from an agent CLI context. `config connector` manages all connector
+types; select one transport on `add`:
+
+- `--stdio <PROGRAM>` or `--http <URL>` for MCP
+- `--openapi <BASE_URL>` (with optional `--schema-url` and `--header KEY=VALUE`)
+- `--graphql <URL>`
+- `--jsonrpc <URL>` (typically with `--schema-url <OPENRPC_DOC>`)
+
+Only MCP transports support events. `--arg` and `--env KEY=TEMPLATE` apply to
+`--stdio` only, and session-pooling flags (`--idle-ttl-secs`, `--session-scope`,
+`--exclusive-key`) apply to MCP transports only. `add` writes config
+transactionally and, for enabled MCP instances, attempts one schema sync into
+`$HOLON_HOME/connectors/<connector-id>/` (a sync failure warns without rolling
+back the write); re-running `add` replaces the stored definition while keeping
+the `enabled` flag and existing bindings. `sync` materializes public schemas
+under `$HOLON_HOME/connectors/<connector-id>/` (without an ID, it syncs all
+enabled instances). `remove` deletes the instance, its bindings, and its schema
+cache (including legacy `$HOLON_HOME/mcp/` caches). See
+[Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md)
+and [Connectors](./configuration.md#connectors) for full workflow and
 configuration details.
 
 ### Custom provider
@@ -645,6 +657,11 @@ Manage non-sensitive static request headers without replacing the rest of a prov
 holon config providers headers set my-proxy --header "X-Custom=value"
 holon config providers headers unset my-proxy --name X-Custom
 ```
+
+When the local daemon is reachable, `holon config providers` and
+`holon config credentials` writes are applied through the daemon configuration
+API and hot-reloaded without restarting the daemon; when no daemon is running,
+they fall back to the offline store.
 
 ### HTTP server
 
@@ -816,9 +833,9 @@ types use `.bin`), then replaced in the tool result with
 Text blocks are returned unchanged.
 
 Agent subprocesses may target only themselves; cross-agent requests fail with
-`403 agent_scope_denied`. For MCP, an unbound instance or a tool name outside
-the binding is rejected with `403 mcp_grant_denied` (or
-`404 source_unavailable` when the instance is missing or disabled).
+`403 agent_scope_denied`. An unbound instance or a tool name outside the
+binding is rejected with `403 mcp_grant_denied` (or `404 source_unavailable`
+when the instance is missing or disabled).
 The `connectors.bindings[].tools` list limits catalog exposure and invocation
 by tool name; it is not a parameter-level authorization policy. Requires a
 running runtime.

@@ -342,7 +342,7 @@ profile。这是一次显式导入，要求 `gh` 已针对该主机完成认证�
 ### OAuth 凭据
 
 使用 `holon config credentials oauth` 存储和维护 OAuth 凭据 profile（例如通过
-`holon config mcp add ... --credential <PROFILE>` 绑定到某个 MCP installation）：
+`holon config connector add ... --credential <PROFILE>` 绑定到某个连接器实例）：
 
 - **桌面 / 交互式登录（`oauth login`）**：
   `holon config credentials oauth login <PROFILE> --endpoint <MCP_RESOURCE_URL>`
@@ -356,7 +356,7 @@ profile。这是一次显式导入，要求 `gh` 已针对该主机完成认证�
 - **刷新与登出**：
   `holon config credentials oauth refresh <PROFILE>` 强制刷新 token（需要 refresh token）。`holon config credentials oauth logout <PROFILE>` 删除本地 OAuth profile 与待完成的登录会话，但不会在提供方撤销授权。
 
-端到端的 MCP 凭据与 grant 流程见[连接 MCP 事件源与工具](../guides/connect-mcp-event-sources.md)。
+端到端的 MCP 凭据与绑定流程见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)。
 
 ### 列出与删除
 
@@ -815,52 +815,58 @@ Holon 对 HTTP 端点实施会话超时控制与可选的 CSRF 跨站请求防�
 
 若你的部署涉及跨域 Cookie 认证访问，可在 `api.csrf.trusted_origins` 中配置受信任的完整 Origin（例如 `["https://app.example.com"]`）。带有会话 Cookie 的不安全变更请求（`POST`、`PUT`、`DELETE`、`PATCH`）必须附带匹配的 `Origin` 请求头；若缺少 Origin 或不在列表中，请求会被拒绝并返回 HTTP 403。
 
-## MCP 插件宿主
+<a id="mcp-plugin-host"></a>
+<a id="connectors"></a>
+## 连接器
 
-MCP 插件 installation 与按 Agent 划分的 grant 配置在 `$HOLON_HOME/config.json` 顶层的 `mcp` 对象下。该结构未纳入 `holon config schema`；请使用 `holon config mcp`（仅限本地操作者）管理 installation 与 grant。只有在需要配置 CLI 未暴露的会话池字段（`idle_ttl_secs`、`session_scope` 和 `exclusive_keys`）时，才直接编辑 `config.json`。runtime 宿主会在每次新的 MCP 操作（列出 installation、列出或调用工具、添加订阅）时读取已持久化的 `config.json`。已在运行中的订阅 worker 会继续沿用启动时的配置快照，直到重新添加订阅或重启 daemon。完整操作流程见[连接 MCP 事件源与工具](../guides/connect-mcp-event-sources.md)。
+连接器实例与按 Agent 划分的绑定配置在 `$HOLON_HOME/config.json` 的 `connectors` 下。请使用 `holon config connector`（别名 `config mcp`，仅限本地操作者）进行管理；读取时仍兼容既有的 `installations` 和 `grants` 键。设置会话池字段（`idle_ttl_secs`、`session_scope` 和 `exclusive_keys`）时可直接编辑配置文件。runtime 会在工具操作和订阅投递时重新校验绑定。MCP 操作流程见[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)。
 
 ### `connectors.instances.<id>`
 
-`connectors.instances` 下的每个键注册一个由操作者管理的 MCP 服务器（installation ID 的 UTF-8 编码长度为 1–128 字节，不得包含空白字符或控制字符，且不能为 `.` 或 `..`）：
+`connectors.instances` 下的每个键注册一个由操作者管理的连接器实例（连接器 ID 的 UTF-8 编码长度为 1–128 字节，不得包含空白字符或控制字符，且不能为 `.` 或 `..`）：
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `enabled` | boolean | `true` | 该 installation 是否可用于提供订阅与工具调用 |
-| `description` | string | unset | 供 `holon config mcp list` 与 Agent 提示词使用的简短目录标签 |
-| `transport` | string | required | 传输协议：`stdio` 或 `streamable_http` |
-| `program` | string | required（`stdio`） | 直接启动的可执行文件名或路径，不经过 shell |
+| `enabled` | boolean | `true` | 该实例是否可用于提供工具调用（对于 MCP 传输，还包括事件订阅） |
+| `description` | string | unset | 供 `holon config connector list` 与 Agent 提示词使用的简短目录标签 |
+| `transport` | string | required | 传输协议：`stdio`、`streamable_http`、`openapi`、`graphql` 或 `jsonrpc` |
+| `program` | string | required（`stdio`） | 直接启动的可执行文件名或路径，不经过 shell（仅 `stdio`） |
 | `args` | string_list | `[]` | 传给 `program` 的参数列表（仅 `stdio`） |
-| `url` | string | required（`streamable_http`） | `http://` 或 `https://` 端点 URL；拒绝内嵌凭据和 `#fragment` |
-| `credential_profile` | string | unset | 绑定到该 installation 的 `$HOLON_HOME/credentials.json` 凭据 profile ID |
+| `url` | string | required（HTTP 传输） | 供 `streamable_http`、`openapi`、`graphql` 和 `jsonrpc` 使用的 `http://` 或 `https://` 端点 URL；拒绝内嵌凭据和 `#fragment` |
+| `schema_url` | string | unset | 可选的 OpenAPI 或 OpenRPC 文档位置（仅 `openapi` 和 `jsonrpc`）：`http://` 或 `https://` URL、绝对文件路径或 `file://` URL。远程文档匿名抓取；若 OpenAPI 2.0 或 OpenRPC 文档声明的 server origin 与 `url` 不一致，将被拒绝 |
+| `headers` | object | `{}` | 可选的非敏感静态请求头（仅 `openapi`）。会拒绝 `Authorization`、`Host` 等保留请求头；敏感认证请使用 `credential_profile` |
+| `credential_profile` | string | unset | 绑定到该实例的 `$HOLON_HOME/credentials.json` 凭据 profile ID |
 | `env` | object | `{}` | 子进程环境变量模板（仅 `stdio`） |
-| `min_poll_interval_ms` | integer | `1000` | 轮询周期的最小间隔毫秒数（下限钳制为 `100`） |
+| `min_poll_interval_ms` | integer | `1000` | MCP 事件轮询周期的最小间隔毫秒数（下限钳制为 `100`） |
 | `connect_timeout_ms` | integer | `30000` | 连接超时毫秒数（最小 `100`） |
 | `request_timeout_ms` | integer | `30000` | 单次请求超时毫秒数（最小 `100`） |
 | `close_timeout_ms` | integer | `5000` | 优雅关闭与子进程回收超时毫秒数（最小 `100`） |
-| `idle_ttl_secs` | integer | `0` | `0` 表示工具调用保持临时连接（连接、调用、关闭）；正数表示工具调用走池化的 MCP 会话，并在最后一次使用后继续保持该秒数 |
-| `session_scope` | string | `"per_agent"` | 池化工具会话的隔离范围：`per_agent` 或 `shared` |
-| `exclusive_keys` | string_list | `[]` | 可选的冲突键（每个 1–256 字节，不含控制字符）；如果已有池化会话持有重叠键，会在连接前被驱逐 |
+| `idle_ttl_secs` | integer | `0` | 仅限 MCP 传输（`stdio`、`streamable_http`）；`openapi`、`graphql` 和 `jsonrpc` 会拒绝该字段。`0` 表示工具调用保持临时连接（连接、调用、关闭）；正数表示工具调用走池化的 MCP 会话，并在最后一次使用后继续保持该秒数 |
+| `session_scope` | string | `"per_agent"` | 仅限 MCP 传输（`stdio`、`streamable_http`）；`openapi`、`graphql` 和 `jsonrpc` 会拒绝该字段。池化工具会话的隔离范围：`per_agent` 或 `shared` |
+| `exclusive_keys` | string_list | `[]` | 仅限 MCP 传输（`stdio`、`streamable_http`）；`openapi`、`graphql` 和 `jsonrpc` 会拒绝该字段。可选的冲突键（每个 1–256 字节，不含控制字符）；如果已有池化会话持有重叠键，会在连接前被驱逐 |
 
-对于 `stdio` 类型的 installation，`env` 的值可以引用从所绑定凭据 profile 解析的占位符：`{{secret}}`、`{{username}}`、`{{password}}`、`{{access_token}}`、`{{refresh_token}}`，或 profile 的 `fields` 映射中存储的任意自定义键 `{{field}}`。模板仅在宿主进程内部展开，若引用的字段缺失或为空则 fail-closed 拒绝；Agent 的 shell 环境永远不会收到原始凭据。对于 `streamable_http` 类型的 installation，HTTP 认证直接从绑定的凭据 profile 提供（bearer token、用户名/密码、自定义渲染请求头或 OAuth 状态）。
+只有 MCP 传输（`stdio` 和 `streamable_http`）支持 inbox 事件；`openapi`、`graphql` 和 `jsonrpc` 连接器仅提供工具。
+
+对于 `stdio` 实例，`env` 的值可以引用从所绑定凭据 profile 解析的占位符：`{{secret}}`、`{{username}}`、`{{password}}`、`{{access_token}}`、`{{refresh_token}}`，或 profile 的 `fields` 映射中存储的任意自定义键 `{{field}}`。模板仅在宿主进程内部展开，若引用的字段缺失或为空则 fail-closed 拒绝；Agent 的 shell 环境永远不会收到原始凭据。对于 HTTP 传输（`streamable_http`、`openapi`、`graphql` 和 `jsonrpc`），HTTP 认证直接从绑定的凭据 profile 提供（bearer token、用户名/密码或 OAuth 状态）。MCP `streamable_http` 实例还可以使用自定义渲染请求头模板；基于 schema 的 `openapi`、`graphql` 和 `jsonrpc` 连接器会拒绝带有自定义请求头模板的凭据 profile。
 
 ### `connectors.bindings`
 
-`connectors.bindings` 是按 Agent 配置授权条目的数组：
+`connectors.bindings` 是 Agent 到实例的绑定数组：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `agent_id` | string | 精确的 Agent ID，或用 `"*"` 匹配全部 Agent |
-| `connector_id` | string | 在 `connectors.instances` 下声明的 installation 键名 |
-| `events` | array | 事件 grant 列表；每项包含 `event_name`（string）、可选的 `allowed_arguments`（object）以及可选的 `allowed_delivery`（string list） |
-| `tools` | string_list | 该 installation 上允许调用的工具名称列表，或用 `"*"` 允许服务器暴露的全部工具 |
+| `connector_id` | string | 在 `connectors.instances` 下声明的实例键名（读取时兼容旧版 `installation_id`） |
+| `events` | array | MCP 事件绑定列表；每项包含 `event_name`（string）、可选的 `allowed_arguments`（object）以及可选的 `allowed_delivery`（string list） |
+| `tools` | string_list | 该实例上允许调用的工具名称列表，或用 `"*"` 允许全部已暴露工具；创建绑定时省略 `--tool`（和 `--event`）等价于 `["*"]` |
 
-`allowed_arguments` 中的每个键都必须出现在订阅参数中并满足严格 JSON 相等校验；遗漏键或通配值都会被拒绝。省略 `allowed_delivery` 或留空时，同时允许 `poll` 和 `stream`。访问控制遵循 fail-closed 原则：没有匹配的 grant 时，事件订阅和工具调用会直接被拒绝，不会连接 MCP 服务器。若多个已授权 installation 提供同一个 `event_name` 且调用方省略了 `installation_id`，宿主会返回 `ambiguous_source` 及候选 installation ID，不会隐式择一。
+`allowed_arguments` 中的每个键都必须出现在订阅参数中并满足严格 JSON 相等校验；遗漏键或通配值都会被拒绝。省略 `allowed_delivery` 或留空时，同时允许 `poll` 和 `stream`。访问控制遵循 fail-closed 原则：没有匹配的绑定时，事件订阅和工具调用会直接被拒绝，不会访问连接器。若多个已绑定的 MCP 实例提供同一个 `event_name` 且调用方省略了 `installation_id`，宿主会返回 `ambiguous_source` 及候选实例 ID，不会隐式择一。
 
 ### 示例
 
-请将示例中的 installation、URL、事件名称、参数约束与工具名称替换为你实际 MCP 服务器对应的值。
+请将下方示例中的连接器 ID、URL、事件名称、参数约束与工具名称替换为你自己的服务器和 schema 对应的值。
 
-使用 `holon config mcp`：
+使用 `holon config mcp`（`holon config connector` 的别名）：
 
 ```bash
 holon config mcp add team-events \
@@ -874,7 +880,20 @@ holon config connector bind --agent main --connector team-events \
   --allow-arg repo=example/project
 ```
 
-等价的 `config.json` 结构（完整字段参考；如果还要配置 `idle_ttl_secs`、`session_scope` 或 `exclusive_keys`，请直接编辑 `config.json`）：
+OpenAPI 连接器：
+
+```bash
+holon config connector add billing-api \
+  --openapi https://billing.example.com \
+  --schema-url https://billing.example.com/openapi.json \
+  --header X-Api-Version=2026-01-01 \
+  --credential billing-api
+holon config connector bind --agent main --connector billing-api --tool 'get:/invoices/{id}'
+```
+
+GraphQL 使用 `--graphql <URL>`，JSON-RPC 使用 `--jsonrpc <URL> --schema-url <OPENRPC_DOC>`。事件仅支持 MCP 实例。
+
+上述 MCP 示例等价的 `config.json` 结构（`connector_id` 引用 `connectors.instances` 下的键；如果还要配置 `idle_ttl_secs`、`session_scope` 或 `exclusive_keys`，请直接编辑 `config.json`）：
 
 ```json
 {
@@ -915,7 +934,7 @@ holon config credentials set --kind bearer_token --stdin team-events
 
 更复杂的凭据 profile（用户名/密码、自定义请求头以及 OAuth 刷新状态）由宿主管理，并在 token 刷新时原子持久化回 `$HOLON_HOME/credentials.json`。
 
-可用的事件名称、投递模式与工具均由各 MCP 服务器自身声明；Holon 不捆绑连接器插件。
+可用的工具（以及 MCP 服务器的事件名称与投递模式）均由各连接器的服务器或 schema 声明；Holon 不捆绑连接器插件。
 
 ## ACP 托管代理设置
 

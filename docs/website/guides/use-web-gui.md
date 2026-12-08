@@ -287,10 +287,17 @@ Settings are grouped into **System & Access** (General, Access & Pairing),
 **Models & Capabilities** (Model Providers, Language Models, Image & Vision,
 Web Search, Decision), and **Advanced** (execution limits and diagnostics):
 
-- **Model Providers** — configure API keys through the credential store, run
-  browser OAuth device logins (for example Codex), add custom gateways
-  (provider ID, transport, base URL, optional API key, and discovery settings),
-  star favorite models, or click a model to set it as the global default.
+- **Model Providers** — filter your configured model services, or click
+  **Connect a service** to open a searchable catalog of built-in services with
+  brand logos. The catalog groups services under **Subscriptions**, **Model
+  vendors**, **Gateways & relays**, **Local & self-hosted**, and **Other
+  services**, and lets you hide services that are already configured. Pick a
+  built-in service to open its credential and model settings, where you can
+  save an API key in the credential store or run a browser OAuth login (for
+  example Codex), star favorite models, or click a model to set it as the
+  global default. To declare an OpenAI- or Anthropic-compatible endpoint,
+  choose **Custom provider** inside **Connect a service** and enter a provider
+  ID, transport, base URL, optional API key, and discovery path.
 - **Language Models** — set the global default model and reorder fallback models
   with arrows or drag-and-drop. For agents driven by Holon's native runtime, you
   can also override per-agent models and thinking effort directly from the agent
