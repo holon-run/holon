@@ -1749,6 +1749,8 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
                     wait_for_shutdown(runtime_service.shutdown_signal()),
                 ))
             });
+            let tcp_router =
+                startup.observe_sync("router", || Ok(http::router(tcp_state.clone())))?;
             // #4713: startup recovery runs after the listener is bound and
             // serving. The dispatch gate installed by recovery stays closed
             // until initialization succeeds, so business dispatch remains
@@ -1807,7 +1809,6 @@ async fn serve(mut config: AppConfig, options: ServeOptions) -> Result<()> {
             host.prepare_default_runtime_for_serve_observed(&startup)
                 .await?;
             host.publish_quarantine_report().await;
-            let tcp_router = startup.observe_sync("router", || Ok(http::router(tcp_state)))?;
             startup.observe_sync("serving_ready", || {
                 runtime_service.mark_healthy();
                 Ok(())
@@ -7319,7 +7320,7 @@ async fn run_daemon_command(
         DaemonCommands::Start {
             options,
             start_timeout,
-        } => DaemonCommandPayload::Data(serde_json::to_value(
+        } => daemon_launch_payload(
             daemon_launch_with_profile(
                 &config,
                 false,
@@ -7331,7 +7332,7 @@ async fn run_daemon_command(
                 resolve_recorded_daemon_serve_plan,
             )
             .await?,
-        )?),
+        )?,
         DaemonCommands::Stop => {
             DaemonCommandPayload::Data(serde_json::to_value(daemon_stop(&config).await?)?)
         }
@@ -7405,7 +7406,7 @@ async fn run_daemon_command(
         DaemonCommands::Restart {
             options,
             start_timeout,
-        } => DaemonCommandPayload::Data(serde_json::to_value(
+        } => daemon_launch_payload(
             daemon_launch_with_profile(
                 &config,
                 true,
@@ -7417,11 +7418,34 @@ async fn run_daemon_command(
                 resolve_recorded_daemon_serve_plan,
             )
             .await?,
-        )?),
+        )?,
         DaemonCommands::Logs { tail } => {
             DaemonCommandPayload::Data(serde_json::to_value(daemon_logs(&config, tail)?)?)
         }
     })
+}
+
+fn daemon_launch_payload(
+    result: holon::daemon::DaemonLifecycleResult,
+) -> Result<DaemonCommandPayload> {
+    use holon::daemon_cli::{DaemonError, DaemonErrorKind};
+
+    let mut data = serde_json::to_value(&result)?;
+    if result.status.startup_queue_failure.is_some() {
+        // The flattened status probe succeeded, but the launch did not reach
+        // execution readiness. Keep the two outcomes distinct in the CLI.
+        data["ok"] = false.into();
+        return Ok(DaemonCommandPayload::BlockedWithData(
+            data,
+            DaemonError::new(
+                DaemonErrorKind::Precondition,
+                "startup_queue_failure",
+                result.status.message,
+                false,
+            ),
+        ));
+    }
+    Ok(DaemonCommandPayload::Data(data))
 }
 
 /// `status` answers with a lifecycle view, so most states stay a successful

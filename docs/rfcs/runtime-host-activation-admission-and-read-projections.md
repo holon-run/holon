@@ -145,8 +145,11 @@ startup queue compare-and-set is rejected by a constraint and its transaction
 is confirmed rolled back, the daemon accepts authorized status, readiness,
 config reads, and shutdown on the existing management endpoints. Startup has
 finished but `healthy` is false; authorized status and readiness include
-`startup_queue_failure`. The daemon does not continue queue recovery or start
-queue consumers, and business routes return unavailable. A failed queue
+`startup_queue_failure`. `daemon start` and `daemon restart` leave the daemon
+running for management but return a blocked result with the same diagnostic
+instead of reporting a successful launch or timing out and stopping it.
+The daemon does not continue queue recovery or start queue consumers, and
+business routes return unavailable. A failed queue
 operation does not by itself prove which agent is affected and does not create
 an Agent quarantine record. An uncertain write is never retried by this path.
 The runtime DB open and migration gates still fail before listening.

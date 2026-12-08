@@ -1,5 +1,7 @@
 //! Restricted runtime business-transition unit of work.
 
+pub(super) const STARTUP_RUNTIME_RECOVERY_OPERATION: &str = "startup_runtime_recovery";
+
 mod audit_event_ack;
 pub(crate) use audit_event_ack::AuditEventAck;
 
@@ -795,7 +797,7 @@ impl RuntimeDb {
         recovered_at: Option<chrono::DateTime<Utc>>,
     ) -> Result<StartupInputRecoveryCommit> {
         self.transaction_with_context(
-            super::RuntimeDbWriteContext::sync("startup_runtime_recovery", "runtime_state"),
+            super::RuntimeDbWriteContext::sync(STARTUP_RUNTIME_RECOVERY_OPERATION, "runtime_state"),
             |tx| {
             let started = std::time::Instant::now();
             let mut input_facts=BTreeMap::<String,Vec<super::input_evidence_snapshot::CanonicalInputEvidence>>::new();

@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use holon_client::wire::RuntimeStartupQueueFailure;
 use holon_domain::{RuntimeFailurePhase, RuntimeFailureSummary};
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +166,8 @@ pub struct DaemonStatusView {
     /// Present only while the listen-first startup window is open (#4713).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<RuntimeStartupProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_queue_failure: Option<RuntimeStartupQueueFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

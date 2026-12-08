@@ -47,7 +47,7 @@ impl RuntimeDb {
         error: &anyhow::Error,
     ) -> Option<RuntimeStartupQueueFailure> {
         let persistence = error.downcast_ref::<super::PersistenceFailure>()?;
-        if persistence.operation() != Some("startup_runtime_recovery")
+        if persistence.operation() != Some(super::transitions::STARTUP_RUNTIME_RECOVERY_OPERATION)
             || persistence.phase() != super::PersistenceFailurePhase::Callback
             || persistence.certainty() != super::PersistenceCertainty::DefinitelyNotCommitted
             || error
@@ -99,7 +99,7 @@ impl RuntimeDb {
             match inspect() {
                 Ok(evidence) => Ok(evidence),
                 Err(error) => {
-                tracing::warn!(sqlite_code = ?error.sqlite_error_code(), "startup queue read failed");
+                    tracing::warn!(sqlite_code = ?error.sqlite_error_code(), "startup queue read failed");
                     Ok(Some(RuntimeStartupQueueFailure::QueueReadFailedUnknownScope))
                 }
             }

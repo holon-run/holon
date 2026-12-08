@@ -6642,17 +6642,25 @@ pub async fn real_daemon_offline_default_constructor_quarantine_keeps_serving() 
 
 #[cfg(unix)]
 pub async fn real_daemon_offline_shared_queue_failure_keeps_management_available() -> Result<()> {
-    offline_daemon_queue_failure_sample(false).await
+    offline_daemon_queue_failure_sample(false, false).await
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_start_retains_queue_degraded_management() -> Result<()> {
+    offline_daemon_queue_failure_sample(false, true).await
 }
 
 #[cfg(unix)]
 pub async fn real_daemon_offline_queue_recovery_write_failure_keeps_management_available(
 ) -> Result<()> {
-    offline_daemon_queue_failure_sample(true).await
+    offline_daemon_queue_failure_sample(true, false).await
 }
 
 #[cfg(unix)]
-async fn offline_daemon_queue_failure_sample(recovery_write_failure: bool) -> Result<()> {
+async fn offline_daemon_queue_failure_sample(
+    recovery_write_failure: bool,
+    via_daemon_start: bool,
+) -> Result<()> {
     use anyhow::{ensure, Context as _};
     use holon::types::{QueueEntryRecord, QueueEntryStatus};
     use serde_json::{json, Value};
@@ -6758,10 +6766,69 @@ async fn offline_daemon_queue_failure_sample(recovery_write_failure: bool) -> Re
         .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()?;
-    let (mut child, address, log) =
-        spawn_offline_fixture_daemon(path, A, TOKEN, OFFLINE_PROVIDER_URL)?;
+    let (mut child, address, log) = if via_daemon_start {
+        (
+            None,
+            prepare_offline_fixture_daemon(path, TOKEN)?,
+            path.join("run/daemon.log"),
+        )
+    } else {
+        let (child, address, log) =
+            spawn_offline_fixture_daemon(path, A, TOKEN, OFFLINE_PROVIDER_URL)?;
+        (Some(child), address, log)
+    };
     let check = async {
-        wait_for_offline_fixture_ready(&mut child, &client, &address).await?;
+        let launch_pid = if let Some(child) = child.as_mut() {
+            wait_for_offline_fixture_ready(child, &client, &address).await?;
+            None
+        } else {
+            let run_launch = |action: &str| {
+                let mut command = offline_fixture_daemon_command(path, A, OFFLINE_PROVIDER_URL);
+                command.args(["daemon", action, "--json", "--start-timeout", "20"]);
+                add_offline_fixture_serve_args(&mut command, &address);
+                command
+            };
+            let mut last_pid = Value::Null;
+            for (action, creates_process) in [("start", true), ("start", false), ("restart", true)]
+            {
+                let output =
+                    timeout(Duration::from_secs(45), run_launch(action).output()).await??;
+                let envelope: Value =
+                    serde_json::from_slice(&output.stdout).with_context(|| {
+                        format!(
+                            "daemon {action} stderr: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        )
+                    })?;
+                ensure!(
+                    output.status.code() == Some(holon::daemon_cli::exit_codes::BLOCKED.into()),
+                    "{envelope}"
+                );
+                ensure!(envelope["status"] == "blocked", "{envelope}");
+                ensure!(
+                    envelope["error"]["code"] == "startup_queue_failure",
+                    "{envelope}"
+                );
+                let data = &envelope["data"];
+                ensure!(
+                    data["ok"] == false && data["healthy"] == false,
+                    "{envelope}"
+                );
+                ensure!(
+                    data["state"] == "degraded" && data["control_connectivity"] == true,
+                    "{envelope}"
+                );
+                ensure!(
+                    data["startup_queue_failure"] == expected_failure,
+                    "{envelope}"
+                );
+                ensure!(data["process_created"] == creates_process, "{envelope}");
+                ensure!(data["pid"].is_u64(), "{envelope}");
+                ensure!((data["pid"] != last_pid) == creates_process, "{envelope}");
+                last_pid = data["pid"].clone();
+            }
+            Some(last_pid)
+        };
         let base = format!("http://{address}");
         for endpoint in ["status", "readiness"] {
             let url = format!("{base}/api/control/runtime/{endpoint}");
@@ -6783,6 +6850,9 @@ async fn offline_daemon_queue_failure_sample(recovery_write_failure: bool) -> Re
                 status["startup_queue_failure"] == expected_failure,
                 "{status}"
             );
+            if let Some(pid) = &launch_pid {
+                ensure!(&status["pid"] == pid, "{status}");
+            }
         }
         client
             .get(format!("{base}/api/control/runtime/config"))
@@ -6814,15 +6884,24 @@ async fn offline_daemon_queue_failure_sample(recovery_write_failure: bool) -> Re
             quarantine_summary()? == quarantine_before,
             "queue failure was recorded as named quarantine"
         );
-        client
-            .post(format!("{base}/api/control/runtime/shutdown"))
-            .bearer_auth(TOKEN)
-            .send()
-            .await?
-            .error_for_status()?;
-        ensure!(timeout(Duration::from_secs(10), child.wait())
-            .await??
-            .success());
+        if let Some(child) = child.as_mut() {
+            client
+                .post(format!("{base}/api/control/runtime/shutdown"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await?
+                .error_for_status()?;
+            ensure!(timeout(Duration::from_secs(10), child.wait())
+                .await??
+                .success());
+        } else {
+            let output = stop_offline_fixture_daemon(path, A).await?;
+            ensure!(
+                output.status.success(),
+                "daemon stop: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
         ensure!(
             queue_rows()? == before,
             "shutdown modified durable queue records"
@@ -6835,7 +6914,11 @@ async fn offline_daemon_queue_failure_sample(recovery_write_failure: bool) -> Re
     }
     .await;
     if check.is_err() {
-        let _ = child.kill().await;
+        if let Some(child) = child.as_mut() {
+            let _ = child.kill().await;
+        } else {
+            let _ = stop_offline_fixture_daemon(path, A).await;
+        }
     }
     check.with_context(|| {
         format!(
@@ -7034,15 +7117,40 @@ fn spawn_offline_fixture_daemon(
 ) -> Result<(tokio::process::Child, String, std::path::PathBuf)> {
     use std::{fs, process::Stdio};
 
+    let address = prepare_offline_fixture_daemon(home, token)?;
+    let log_path = home.join("serve.log");
+    let log = fs::File::create(&log_path)?;
+    let mut command = offline_fixture_daemon_command(home, default_agent_id, provider_url);
+    command.arg("serve");
+    add_offline_fixture_serve_args(&mut command, &address);
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
+    Ok((child, address, log_path))
+}
+
+#[cfg(unix)]
+fn prepare_offline_fixture_daemon(home: &std::path::Path, token: &str) -> Result<String> {
+    use std::fs;
+
     fs::create_dir_all(home.join("ui"))?;
     fs::write(home.join("ui/index.html"), "offline-daemon-fixture")?;
     fs::write(home.join("control.token"), token)?;
-    let address = std::net::TcpListener::bind("127.0.0.1:0")?
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
-        .to_string();
-    let log_path = home.join("serve.log");
-    let log = fs::File::create(&log_path)?;
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"))
+        .to_string())
+}
+
+#[cfg(unix)]
+fn offline_fixture_daemon_command(
+    home: &std::path::Path,
+    default_agent_id: &str,
+    provider_url: &str,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"));
+    command
         .kill_on_drop(true)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -7055,22 +7163,35 @@ fn spawn_offline_fixture_daemon(
         .env("OPENAI_API_KEY", "offline-fixture-key")
         .env("OPENAI_BASE_URL", provider_url)
         .env("RUST_LOG", "info")
-        .current_dir(home)
-        .args([
-            "serve",
-            "--listen",
-            &address,
-            "--token-file",
-            "control.token",
-            "--web-dist",
-            "ui",
-            "--desktop-integration=false",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .spawn()?;
-    Ok((child, address, log_path))
+        .current_dir(home);
+    command
+}
+
+#[cfg(unix)]
+fn add_offline_fixture_serve_args(command: &mut tokio::process::Command, address: &str) {
+    command.args([
+        "--listen",
+        address,
+        "--token-file",
+        "control.token",
+        "--web-dist",
+        "ui",
+        "--desktop-integration=false",
+    ]);
+}
+
+#[cfg(unix)]
+async fn stop_offline_fixture_daemon(
+    home: &std::path::Path,
+    default_agent_id: &str,
+) -> Result<std::process::Output> {
+    Ok(tokio::time::timeout(
+        Duration::from_secs(20),
+        offline_fixture_daemon_command(home, default_agent_id, OFFLINE_PROVIDER_URL)
+            .args(["daemon", "stop", "--json"])
+            .output(),
+    )
+    .await??)
 }
 
 #[cfg(unix)]

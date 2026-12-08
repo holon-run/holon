@@ -160,6 +160,7 @@ fn daemon_status_from_probe(
                     "runtime process is alive, but the control surface is unavailable".into()
                 },
                 startup: status.startup.clone(),
+                startup_queue_failure: status.startup_queue_failure,
             })
         }
         ProbeRuntime::Stopped { occupied_socket } => {
@@ -212,6 +213,7 @@ fn daemon_status_from_probe(
                 stale_files,
                 message,
                 startup: None,
+                startup_queue_failure: None,
             })
         }
         ProbeRuntime::Unresponsive { details } => {
@@ -253,6 +255,7 @@ fn daemon_status_from_probe(
                 stale_files: stale_files(config),
                 message: details.clone(),
                 startup: None,
+                startup_queue_failure: None,
             })
         }
         ProbeRuntime::Incompatible { details } => {
@@ -296,6 +299,7 @@ fn daemon_status_from_probe(
                 "runtime is running but incompatible with the daemon lifecycle contract: {details}"
             ),
                 startup: None,
+                startup_queue_failure: None,
             })
         }
     }
@@ -534,10 +538,20 @@ async fn daemon_start_unlocked(
                     "runtime is already running with a different effective config; use 'holon daemon restart' to replace it; differing config: {details}"
                 ));
             }
+            let observed_queue_degradation = status.startup_queue_failure.is_some();
             let mut status = daemon_status(config).await?;
-            status.message = "runtime is already running".into();
+            let queue_degraded = status.startup_queue_failure.is_some();
+            if observed_queue_degradation && !queue_degraded {
+                return Err(anyhow!(
+                    "the queue-degraded runtime could not be confirmed; {}",
+                    daemon_log_hint()
+                ));
+            }
+            if !queue_degraded {
+                status.message = "runtime is already running".into();
+            }
             return Ok(DaemonLifecycleResult {
-                ok: true,
+                ok: !queue_degraded,
                 action: DaemonLifecycleAction::Start,
                 process_created: false,
                 status,
@@ -613,7 +627,10 @@ async fn daemon_start_unlocked(
     let deadline = tokio::time::Instant::now() + start_timeout;
     loop {
         match probe_runtime(config).await {
-            ProbeRuntime::Running(status) if status.healthy => {
+            ProbeRuntime::Running(status)
+                if status.healthy || status.startup_queue_failure.is_some() =>
+            {
+                let observed_queue_degradation = status.startup_queue_failure.is_some();
                 if status.config_fingerprint != current_fingerprint {
                     let details = config.effective_config_mismatch_summary(&status);
                     best_effort_cleanup_spawned_start(config, &mut child).await;
@@ -659,11 +676,20 @@ async fn daemon_start_unlocked(
                     ));
                 }
                 clear_persisted_daemon_lifecycle_failures(config)?;
+                let status = daemon_status(config).await?;
+                if observed_queue_degradation && status.startup_queue_failure.is_none() {
+                    return Err(anyhow!(
+                        "the queue-degraded runtime could not be confirmed after startup stabilization; {}",
+                        daemon_log_hint()
+                    ));
+                }
+                // Queue-degraded startup has finished. Keep control available
+                // without claiming that the daemon can execute work.
                 return Ok(DaemonLifecycleResult {
-                    ok: true,
+                    ok: status.startup_queue_failure.is_none(),
                     action: DaemonLifecycleAction::Start,
                     process_created: true,
-                    status: daemon_status(config).await?,
+                    status,
                 });
             }
             ProbeRuntime::Running(_) => {}
@@ -998,6 +1024,7 @@ fn stopped_status(config: &dyn DaemonConfig) -> Result<DaemonStatusView> {
         stale_files: stale_files(config),
         message: "runtime is not running".into(),
         startup: None,
+        startup_queue_failure: None,
     })
 }
 
@@ -1030,7 +1057,7 @@ pub async fn daemon_restart_with_timeout(
         daemon_start_unlocked(config, serve_args, control_token_env, start_timeout, None).await?;
     started.status.desired_running = true;
     Ok(DaemonLifecycleResult {
-        ok: true,
+        ok: started.ok,
         action: DaemonLifecycleAction::Restart,
         process_created: started.process_created,
         status: started.status,

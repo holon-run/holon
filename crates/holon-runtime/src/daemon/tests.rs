@@ -241,6 +241,7 @@ fn effective_config_mismatch_summary_lists_actionable_differences() {
         runtime_db_protection: None,
         disk_monitor: None,
         startup: None,
+        startup_queue_failure: None,
     };
 
     let summary = effective_config_mismatch_summary(&expected, &status);
