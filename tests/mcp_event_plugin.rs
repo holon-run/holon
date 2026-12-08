@@ -1,5 +1,9 @@
+#[path = "mcp_event_plugin/http_diagnostics.rs"]
+mod http_diagnostics;
 #[path = "mcp_event_plugin/poll_checkpoint.rs"]
 mod poll_checkpoint;
+#[path = "mcp_event_plugin/poll_diagnostics.rs"]
+mod poll_diagnostics;
 mod support;
 #[path = "mcp_event_plugin/waiting_work_items.rs"]
 mod waiting_work_items;

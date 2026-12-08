@@ -179,6 +179,16 @@ empty pages and pages with events. After a clear commits, the next request
 promise replay from sources that do not support it. Other JSON types are
 rejected with the field name and expected and actual types, not the value.
 
+For embedded stdio polling, degraded health records a fixed diagnostic rather
+than the plugin's error text. Remote errors keep the numeric JSON-RPC envelope
+code. Holon recognizes only `GET_UPDATES_CONFLICT` and `AUTHENTICATION_FAILED`
+from `error.data.code` as diagnostic hints for Telegram getUpdates conflict and
+authentication failure, respectively. These hints are not a general plugin
+error protocol or observed HTTP status. Errors that only describe a cause in
+free text, or have an unrecognized category, show `unknown cause`. A local
+transport or decode failure has no JSON-RPC code. The summary never includes raw
+plugin error text or data. These diagnostics do not affect retries or backoff.
+
 ### 2. Optional Plugin Hints (`_meta` -> Wake Gate & Lifecycle)
 
 Each `SEP-3415` `EventItem` carries `eventId`, `name`, `timestamp`, `data`,

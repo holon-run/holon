@@ -452,12 +452,17 @@ async fn run_poll_worker(
             {
                 Ok(opts) => opts,
                 Err(err) => {
+                    let summary = if transport_kind == "stdio" {
+                        "MCP stdio connection configuration failed".to_owned()
+                    } else {
+                        err.to_string()
+                    };
                     record_health_degraded(
                         &host,
                         &owner_agent_id,
                         &binding_id,
                         generation,
-                        &err.to_string(),
+                        &summary,
                     )
                     .await;
                     if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -472,12 +477,17 @@ async fn run_poll_worker(
                     client = Some(connected);
                 }
                 Err(err) => {
+                    let summary = if transport_kind == "stdio" {
+                        stdio_poll_error_summary("connect", &err)
+                    } else {
+                        err.to_string()
+                    };
                     record_health_degraded(
                         &host,
                         &owner_agent_id,
                         &binding_id,
                         generation,
-                        &err.to_string(),
+                        &summary,
                     )
                     .await;
                     if sleep_or_cancel(backoff, sub_cfg.expires_at, &cancel).await {
@@ -593,12 +603,17 @@ async fn run_poll_worker(
                     }
                 }
                 Err(err) => {
+                    let summary = if transport_kind == "stdio" {
+                        stdio_poll_error_summary("events/poll", &err)
+                    } else {
+                        err.to_string()
+                    };
                     record_health_degraded(
                         &host,
                         &owner_agent_id,
                         &binding_id,
                         generation,
-                        &err.to_string(),
+                        &summary,
                     )
                     .await;
                     failed_transport = true;
@@ -626,6 +641,35 @@ async fn run_poll_worker(
         let _ = old.close().await;
     }
     debug!(binding_id = %binding_id, generation, "MCP poll worker exited");
+}
+
+// Do not format the underlying error on the stdio poll path. Only known
+// categories, fixed operation names, and a numeric JSON-RPC code are safe here.
+fn stdio_poll_error_summary(operation: &'static str, error: &McpError) -> String {
+    const GET_UPDATES_CONFLICT: &str = "GET_UPDATES_CONFLICT";
+    const AUTHENTICATION_FAILED: &str = "AUTHENTICATION_FAILED";
+    if let Some(code) = error.json_rpc_code() {
+        // These are diagnostic hints, not observed HTTP transport statuses.
+        let cause = match error.remote_category(&[GET_UPDATES_CONFLICT, AUTHENTICATION_FAILED]) {
+            Some(GET_UPDATES_CONFLICT) => "Telegram getUpdates HTTP 409 conflict",
+            Some(AUTHENTICATION_FAILED) => "Telegram getUpdates authentication failed",
+            _ => "unknown cause",
+        };
+        return format!("MCP stdio {operation}: JSON-RPC error {code} ({cause})");
+    }
+    let category = match error {
+        McpError::PollCursorType {
+            actual: actual @ ("boolean" | "number" | "array" | "object"),
+        } => return format!("events/poll.cursor: expected string or null, got {actual}"),
+        McpError::Protocol { .. } | McpError::PollCursorType { .. } => "invalid protocol response",
+        McpError::Configuration => "invalid configuration",
+        McpError::Authentication => "authentication failed",
+        McpError::Timeout => "transport timed out",
+        McpError::Disconnected => "transport disconnected",
+        McpError::UnsupportedCapability => "unsupported capability",
+        _ => "unknown local failure",
+    };
+    format!("MCP stdio {operation}: {category}")
 }
 
 async fn run_stream_worker(
