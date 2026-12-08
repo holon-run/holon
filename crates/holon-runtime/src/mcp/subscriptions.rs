@@ -490,7 +490,6 @@ async fn run_poll_worker(
         }
 
         let mut cursor = current.remote_checkpoint.clone();
-        let mut is_opening = current.spec.status == BindingStatus::Opening;
         let mut next_delay = Duration::from_millis(min_poll_ms);
         let mut retired = false;
         let mut stop_loop = false;
@@ -539,7 +538,6 @@ async fn run_poll_worker(
 
             match poll_outcome {
                 Ok(page) => {
-                    let page_cursor = (!page.cursor.is_empty()).then_some(page.cursor.clone());
                     let commit_res = commit_mcp_items(
                         &host,
                         &owner_agent_id,
@@ -548,18 +546,18 @@ async fn run_poll_worker(
                         &sub_cfg,
                         &transport_kind,
                         &page.events,
-                        page_cursor.as_deref(),
-                        page.truncated.then_some(true),
-                        is_opening,
+                        McpBatchProgress::Poll {
+                            cursor: page.cursor.clone(),
+                            truncated: page.truncated,
+                        },
                     )
                     .await;
 
                     match commit_res {
                         Ok(outcome) => {
                             backoff = INITIAL_RETRY_BACKOFF;
-                            is_opening = false;
-                            if let Some(next_cursor) = page_cursor {
-                                cursor = Some(next_cursor);
+                            if page.cursor.as_deref() != Some("") {
+                                cursor = page.cursor;
                             }
                             if outcome.inserted > 0 {
                                 host.notify_inbox_wake();
@@ -764,9 +762,11 @@ async fn run_stream_worker(
             &sub_cfg,
             &transport_kind,
             &[],
-            initial_cursor.as_deref(),
-            None,
-            true,
+            McpBatchProgress::Stream {
+                checkpoint: initial_cursor,
+                gap_detected: None,
+                activate_opening: true,
+            },
         )
         .await
         {
@@ -846,9 +846,11 @@ async fn run_stream_worker(
                         &sub_cfg,
                         &transport_kind,
                         &[],
-                        cursor.as_deref(),
-                        truncated.then_some(true),
-                        true,
+                        McpBatchProgress::Stream {
+                            checkpoint: cursor,
+                            gap_detected: truncated.then_some(true),
+                            activate_opening: true,
+                        },
                     )
                     .await
                     {
@@ -866,9 +868,11 @@ async fn run_stream_worker(
                         &sub_cfg,
                         &transport_kind,
                         &[item],
-                        cursor.as_deref(),
-                        None,
-                        false,
+                        McpBatchProgress::Stream {
+                            checkpoint: cursor,
+                            gap_detected: None,
+                            activate_opening: false,
+                        },
                     )
                     .await
                     {
@@ -909,9 +913,11 @@ async fn run_stream_worker(
                             &sub_cfg,
                             &transport_kind,
                             &[],
-                            Some(&cursor),
-                            None,
-                            false,
+                            McpBatchProgress::Stream {
+                                checkpoint: Some(cursor),
+                                gap_detected: None,
+                                activate_opening: false,
+                            },
                         )
                         .await
                         {
@@ -1018,7 +1024,18 @@ async fn check_worker_authorization(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+enum McpBatchProgress {
+    Poll {
+        cursor: Option<String>,
+        truncated: bool,
+    },
+    Stream {
+        checkpoint: Option<String>,
+        gap_detected: Option<bool>,
+        activate_opening: bool,
+    },
+}
+
 async fn commit_mcp_items(
     host: &RuntimeHost,
     owner_agent_id: &str,
@@ -1027,9 +1044,7 @@ async fn commit_mcp_items(
     subscription: &PersistedMcpSubscriptionConfig,
     transport_kind: &str,
     items: &[EventItem],
-    remote_checkpoint: Option<&str>,
-    gap_detected: Option<bool>,
-    activate_opening: bool,
+    progress: McpBatchProgress,
 ) -> Result<CommitOutcome, CommitError> {
     let normalized: Vec<NormalizedEvent> = items
         .iter()
@@ -1039,7 +1054,6 @@ async fn commit_mcp_items(
 
     let owner = owner_agent_id.to_string();
     let bid = binding_id.to_string();
-    let checkpoint = remote_checkpoint.map(str::to_string);
     let now = Utc::now();
     let auth_host = host.clone();
     let subscription = subscription.clone();
@@ -1069,10 +1083,6 @@ async fn commit_mcp_items(
                     }),
                 })
                 .collect();
-            let progress = BatchProgress {
-                remote_checkpoint: checkpoint.as_deref(),
-                gap_detected,
-            };
             let config_path = persisted_config_path(&auth_host.config().home_dir);
             // Linearize authorization and inbox commit against operator writes.
             with_persisted_config_read_lock(&config_path, || {
@@ -1086,10 +1096,29 @@ async fn commit_mcp_items(
                         return Err(InboxError::Invalid(AUTHORIZATION_UNAVAILABLE));
                     }
                 }
-                let receipts = if activate_opening {
-                    store.activate_and_ingest_batch(scope, &incoming, progress, now)?
-                } else {
-                    store.ingest_batch(scope, &incoming, progress, now)?
+                let receipts = match progress {
+                    McpBatchProgress::Poll { cursor, truncated } => store.ingest_poll_page(
+                        scope,
+                        &incoming,
+                        cursor.as_deref(),
+                        truncated,
+                        now,
+                    )?,
+                    McpBatchProgress::Stream {
+                        checkpoint,
+                        gap_detected,
+                        activate_opening,
+                    } => {
+                        let progress = BatchProgress {
+                            remote_checkpoint: checkpoint.as_deref(),
+                            gap_detected,
+                        };
+                        if activate_opening {
+                            store.activate_and_ingest_batch(scope, &incoming, progress, now)?
+                        } else {
+                            store.ingest_batch(scope, &incoming, progress, now)?
+                        }
+                    }
                 };
                 Ok(Some(receipts))
             })

@@ -168,9 +168,16 @@ enabled by host policy:
 
 | Phase & Mode | Establishment and Transport | `inbox.db` Durable Receipt & Recovery |
 | :--- | :--- | :--- |
-| **Stage 1: Poll (`poll`)** | Host worker calls `McpClient::poll_events_once` with `(name, arguments, cursor, max_events)`. Initial `cursor: None` starts from subscription activation (`opening` -> `active` once initial checkpoint commits). Drains `has_more` within local rate budgets, otherwise sleeps `max(next_poll_ms, min_poll_interval)`. **Zero model turns.** | Commits the entire returned page + `BatchProgress { remote_checkpoint, gap_detected: truncated }` in **one** `InboxStore::ingest_batch` transaction. Failed local commits never advance `remote_checkpoint`. |
+| **Stage 1: Poll (`poll`)** | Host worker calls `McpClient::poll_events_once` with `(name, arguments, cursor, max_events)`, sending JSON `null` when no checkpoint is stored. Drains `has_more` within local rate budgets, otherwise sleeps `max(next_poll_ms, min_poll_interval)`. **Zero model turns.** | Commits the page, checkpoint and binding health in **one** `InboxStore::ingest_poll_page` transaction. A successful empty page activates an `opening` binding or recovers a `degraded` binding without inserting an entry or waking the agent for an event. |
 | **Stage 2: Stream (`stream`)** | Host opens `events/stream` via `uxc::mcp` with `(name, arguments, optional cursor)`, routing `notifications/events/active`, `/event`, and `/heartbeat` per stream request. | Marks binding `active` on `/active`; commits each occurrence (or micro-batch) and safe `cursor` into `inbox.db`; reconnects with the last committed `remote_checkpoint` on disconnect. |
 | **Stage 3 (Optional): Signed Webhook (`webhook`)** | Host prepares a dedicated MCP Events receiver route (separate from `/api/inbox/webhooks/{token}` and `/api/callbacks/wake/{token}`), calls `events/subscribe`, echoes verified challenge frames, and refreshes before `refreshBefore`. | Verifies Standard Webhooks signatures over raw bytes; returns HTTP `2xx` **only** after `inbox.db` commits (including idempotent duplicates). |
+
+On poll replies, a nonempty `cursor` replaces the checkpoint as-is, an omitted
+or `null` cursor clears it, and `""` leaves it unchanged. These rules apply to
+empty pages and pages with events. After a clear commits, the next request
+(including after reconnect or restart) sends `cursor: null`. This does not
+promise replay from sources that do not support it. Other JSON types are
+rejected with the field name and expected and actual types, not the value.
 
 ### 2. Optional Plugin Hints (`_meta` -> Wake Gate & Lifecycle)
 
@@ -390,7 +397,7 @@ decoded into `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` and replaced with
 | **Capability & grant enforcement** | Server without `io.modelcontextprotocol/events` is rejected on event ops without calling `events/*`; ungranted `repo`, ungranted tool, or ungranted `installation_id` fails closed with zero network traffic to upstream. |
 | **Self-contained `$HOLON_HOME` credentials** | Embedded `uxc::mcp` never reads or creates `~/.uxc/`; OAuth token refreshes persist atomically into `$HOLON_HOME/credentials.json` and are shared across `events/*` and `holon mcp call`; agent subprocess environments never contain raw plugin secrets. |
 | **Overlapping installations** | Two granted installations offering the same `event_name` return `ambiguous_source` with candidate handles when `--installation` is omitted; explicit `--installation` binds deterministically. |
-| **Atomic `poll` page + checkpoint** | `poll_events_once` commits all page entries and `remote_checkpoint` in one `inbox.db` transaction; simulated storage failure or quota backpressure leaves `remote_checkpoint` unchanged for clean retry; `truncated = true` sets `gap_detected = 1`. |
+| **Atomic `poll` page + checkpoint** | The host commits all page entries, checkpoint changes, and successful health transitions in one `inbox.db` transaction after validating current binding generation, status, and authorization. A rejected page or failed commit preserves the checkpoint and cannot mark the binding healthy; `truncated = true` sets `gap_detected = 1`. |
 | **Wake-gate hints & terminal auto-retire** | `_meta` `record_only` / `windowed` / `immediate` drive `inbox_agent_state` watermarks without overriding `Quiet` policy or owner scope; `lifecycle.terminal == true` commits the final event, wakes/matches once, and stops further polling. |
 | **Clean child lifecycle & credential safety** | Removing a `Stdio` subscription or shutting down `RuntimeHost` closes and reaps child processes within `McpTimeouts::close`; `McpError` and binding `last_error` never leak credential secrets or raw auth headers. |
 | **Local schema materialization** | `config mcp add/sync` produce `manifest.json`, `index.md`, and per-entry JSON with sanitized names and zero secret material; `remove` deletes the cache; sync failures never roll back the config write. |

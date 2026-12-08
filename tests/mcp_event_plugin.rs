@@ -1,3 +1,5 @@
+#[path = "mcp_event_plugin/poll_checkpoint.rs"]
+mod poll_checkpoint;
 mod support;
 #[path = "mcp_event_plugin/waiting_work_items.rs"]
 mod waiting_work_items;
@@ -43,6 +45,7 @@ struct MockMcpState {
     expected_bearer: Arc<Mutex<Option<String>>>,
     upstream_hits: Arc<AtomicUsize>,
     poll_pages: Arc<Mutex<VecDeque<Value>>>,
+    scripted_poll: Option<tokio::sync::mpsc::UnboundedSender<poll_checkpoint::PollRequest>>,
     stream_events: Arc<Mutex<Vec<Value>>>,
     poll_count: Arc<AtomicUsize>,
     second_poll: Option<Arc<Notify>>,
@@ -60,6 +63,7 @@ impl Default for MockMcpState {
             expected_bearer: Arc::new(Mutex::new(None)),
             upstream_hits: Arc::new(AtomicUsize::new(0)),
             poll_pages: Arc::new(Mutex::new(VecDeque::new())),
+            scripted_poll: None,
             stream_events: Arc::new(Mutex::new(Vec::new())),
             poll_count: Arc::new(AtomicUsize::new(0)),
             second_poll: None,
@@ -242,6 +246,22 @@ async fn mock_mcp_endpoint(
             .into_response(),
         "events/poll" => {
             let index = state.poll_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(script) = &state.scripted_poll {
+                let (reply, response) = tokio::sync::oneshot::channel();
+                if script
+                    .send(poll_checkpoint::PollRequest {
+                        params: body["params"].clone(),
+                        reply,
+                    })
+                    .is_ok()
+                {
+                    if let Ok(result) = response.await {
+                        return Json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                            .into_response();
+                    }
+                }
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             if index == 1 {
                 if let Some(gate) = &state.second_poll {
                     gate.notified().await;
@@ -528,7 +548,7 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
                 "data": {"repo": "example/example"},
                 "_meta": {"io.holon.inbox": {"summary": "must not arrive"}}
             }],
-            "cursor": "poll-after-revoke", "hasMore": false, "nextPollMs": 100
+            "cursor": null, "hasMore": false, "nextPollMs": 100
         }),
     ]);
     let (mock_base, mock_server) = spawn_mock_mcp(upstream.clone()).await?;
