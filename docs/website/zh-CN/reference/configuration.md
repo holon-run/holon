@@ -794,6 +794,19 @@ Holon 把**监听地址**和**通告地址**分开：
 `HOLON_CALLBACK_BASE_URL` 环境变量覆盖。这样即便 `advertise_url` 指向远程地址，同主机
 webhook 回调仍可正常工作。
 
+## Inbox 载荷上限
+
+| 配置键 | 类型 | 默认值 | 说明 |
+|--------|------|--------|------|
+| `runtime.inbox_max_payload_bytes` | 整数 | `524288`（512 KiB） | 载荷上限，单位为字节。合法范围为 1 到 `min(usize::MAX, 9223372036854775807)`，包含端点（`usize::MAX` 取决于平台）。 |
+
+可在 `config.json` 中设置，也可运行 `holon config set runtime.inbox_max_payload_bytes 307200`；
+设置后重启 daemon。内置 webhook 以前单独使用 256 KiB 上限，现在与 inbox store
+共享 512 KiB 的默认上限。内置 `POST /api/inbox/webhooks/{token}`
+按原始请求体的字节数计算，超限返回 HTTP `413` 和错误码 `payload_too_large`。
+经其他入口写入 inbox store 的载荷也受同一上限约束。enqueue 和 wake 的 HTTP 回调
+仍各自使用 256 KiB 的请求体上限。未读 inbox 配额耗尽仍返回 HTTP `429`。
+
 ## Decision 子系统
 
 Decision 子系统在 Agent 面临高歧义选择时提供非权威的咨询性第二意见（advisory second opinion），并与主对话模型解耦：

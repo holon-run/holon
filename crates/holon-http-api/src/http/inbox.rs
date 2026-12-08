@@ -25,6 +25,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use tokio_stream::StreamExt;
 
 type HttpResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
@@ -321,6 +322,38 @@ fn first_header<'a>(headers: &'a HeaderMap, names: &[&'a str]) -> Option<&'a str
     names.iter().find_map(|name| header_value(headers, name))
 }
 
+fn payload_too_large() -> (StatusCode, Json<Value>) {
+    http_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        HttpErrorEnvelope::new("payload_too_large", "inbox payload limit exceeded"),
+    )
+}
+
+async fn read_webhook_body(body: Body, limit: u64) -> HttpResult<Bytes> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| bad_request("failed to read inbox webhook body"))?;
+        if chunk.len() as u64 > limit - bytes.len() as u64 {
+            return Err(payload_too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(bytes))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn webhook_body_read_failure_is_not_payload_too_large() {
+    let body = Body::from_stream(tokio_stream::iter([
+        Ok(Bytes::from_static(b"abcd")),
+        Err(std::io::Error::other("body interrupted")),
+    ]));
+    let (status, Json(error)) = read_webhook_body(body, 4).await.unwrap_err();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_ne!(error["code"], "payload_too_large");
+}
+
 fn webhook_ingress_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     match error.downcast_ref::<InboxError>() {
         Some(InboxError::ExternalIdConflict { first }) => http_error(
@@ -334,10 +367,7 @@ fn webhook_ingress_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
             .extension("position", first.position),
         ),
         Some(InboxError::Backpressure(backpressure)) => match backpressure {
-            holon_inbox::Backpressure::PayloadBytes => http_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                HttpErrorEnvelope::new("payload_too_large", "inbox payload limit exceeded"),
-            ),
+            holon_inbox::Backpressure::PayloadBytes => payload_too_large(),
             holon_inbox::Backpressure::UnreadCount | holon_inbox::Backpressure::UnreadBytes => {
                 http_error(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -358,14 +388,19 @@ pub(super) async fn webhook_ingress(
     Path(token): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let resolved = state
+    let (resolved, limit) = state
         .host
-        .with_inbox(move |store| store.resolve_active_webhook_by_token(&token))
+        .with_inbox(move |store| {
+            Ok((
+                store.resolve_active_webhook_by_token(&token)?,
+                store.max_payload_bytes(),
+            ))
+        })
         .await
-        .map_err(error_response)?
-        .ok_or_else(|| forbidden("invalid webhook token"))?;
+        .map_err(error_response)?;
+    let resolved = resolved.ok_or_else(|| forbidden("invalid webhook token"))?;
     let webhook_name = resolved.webhook_name.clone();
     let binding = resolved.binding.spec.clone();
     let owner = binding.owner_agent_id.clone();
@@ -390,6 +425,7 @@ pub(super) async fn webhook_ingress(
         None => return Err(forbidden("invalid webhook token")),
     }
 
+    let body = read_webhook_body(body, limit).await?;
     let external_event_id = first_header(
         &headers,
         &[

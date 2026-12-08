@@ -936,7 +936,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/inbox/webhooks/{webhook_token}",
-            post(inbox::webhook_ingress).layer(DefaultBodyLimit::max(CALLBACK_BODY_LIMIT_BYTES)),
+            post(inbox::webhook_ingress),
         )
         .route(
             "/webhooks/generic/{agent_id}",

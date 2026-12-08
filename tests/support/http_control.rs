@@ -57,7 +57,7 @@ mod inbox_webhook;
 pub use inbox_webhook::{
     inbox_webhook_agent_deletion_purges_ledger, inbox_webhook_burst_and_bridge_merge_e2e,
     inbox_webhook_contract_roundtrip, inbox_webhook_control_caller_authorization_is_fail_closed,
-    inbox_webhook_unread_backpressure_contract,
+    inbox_webhook_unread_backpressure_contract, inbox_webhook_uses_mounted_payload_limit,
 };
 
 pub async fn control_prompt_is_open_on_loopback_auto_without_token() -> Result<()> {

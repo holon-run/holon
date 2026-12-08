@@ -2,6 +2,49 @@ use super::*;
 use tempfile::tempdir;
 
 #[test]
+fn inbox_max_payload_bytes_requires_a_positive_representable_integer() {
+    let default = serde_json::from_str::<HolonConfigFile>(r#"{"runtime":{}}"#).unwrap();
+    assert_eq!(default.runtime.inbox_max_payload_bytes, None);
+
+    let max = (usize::MAX as u64).min(i64::MAX as u64);
+    for bytes in [1, 307200, max] {
+        let value = json!({"runtime": {"inbox_max_payload_bytes": bytes}});
+        let config: HolonConfigFile = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(config.runtime.inbox_max_payload_bytes, Some(bytes as usize));
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["runtime"]["inbox_max_payload_bytes"],
+            value["runtime"]["inbox_max_payload_bytes"]
+        );
+    }
+
+    let home = tempdir().unwrap();
+    let path = persisted_config_path(home.path());
+    for invalid in [
+        "0",
+        "-1",
+        "1.5",
+        "1.0",
+        "\"307200\"",
+        "true",
+        "null",
+        "[]",
+        &format!("{}", max + 1),
+        "18446744073709551616",
+    ] {
+        std::fs::write(
+            &path,
+            format!(r#"{{"runtime":{{"inbox_max_payload_bytes":{invalid}}}}}"#),
+        )
+        .unwrap();
+        let error = load_persisted_config_at(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("runtime.inbox_max_payload_bytes"),
+            "{invalid}: {error:#}"
+        );
+    }
+}
+
+#[test]
 fn transport_declaration_creates_new_custom_stub_and_keeps_existing_or_builtin() {
     let mut config = HolonConfigFile::default();
     let new_id = ProviderId::parse("self-hosted-gw").unwrap();
@@ -2456,6 +2499,7 @@ fn schema_contains_expected_keys() {
     assert!(keys.contains(&"runtime.daemon_disk_monitor_interval_secs"));
     assert!(keys.contains(&"runtime.daemon_disk_warn_free_bytes"));
     assert!(keys.contains(&"runtime.daemon_disk_warn_free_percent"));
+    assert!(keys.contains(&"runtime.inbox_max_payload_bytes"));
     assert!(keys.contains(&"runtime.disable_provider_fallback"));
     assert!(!keys.contains(&"runtime.scheduler"));
     assert!(keys.contains(&"tui.alternate_screen"));
@@ -2466,6 +2510,53 @@ fn schema_contains_expected_keys() {
     assert!(keys.contains(&"web.fetch.max_redirects"));
     assert!(keys.contains(&"web.search.provider"));
     assert!(keys.contains(&"web.providers.<name>.capabilities"));
+}
+
+#[test]
+fn inbox_max_payload_bytes_can_be_managed_as_a_persisted_config_key() {
+    let key = "runtime.inbox_max_payload_bytes";
+    let entry = config_schema()
+        .into_iter()
+        .find(|entry| entry.key == key)
+        .unwrap();
+    assert_eq!(entry.kind, "positive_integer");
+    assert_eq!(entry.default, json!(524288));
+
+    let mut config = HolonConfigFile::default();
+    assert_eq!(get_config_key(&config, key).unwrap(), Value::Null);
+
+    let max = (usize::MAX as u64).min(i64::MAX as u64);
+    for bytes in [1, max, 307200] {
+        set_config_key(&mut config, key, &bytes.to_string()).unwrap();
+        assert_eq!(get_config_key(&config, key).unwrap(), json!(bytes));
+    }
+    for raw in [
+        "0",
+        "-1",
+        "1.0",
+        "1.5",
+        "true",
+        "null",
+        "\"307200\"",
+        &format!("{}", max + 1),
+        "18446744073709551616",
+    ] {
+        let error = set_config_key(&mut config, key, raw).unwrap_err();
+        assert!(error.to_string().contains(key), "{raw}: {error}");
+        assert_eq!(get_config_key(&config, key).unwrap(), json!(307200));
+    }
+
+    let persisted = serde_json::to_value(&config).unwrap();
+    assert_eq!(
+        persisted["runtime"]["inbox_max_payload_bytes"],
+        json!(307200)
+    );
+    let mut reloaded = serde_json::from_value(persisted).unwrap();
+    unset_config_key(&mut reloaded, key).unwrap();
+    assert_eq!(get_config_key(&reloaded, key).unwrap(), Value::Null);
+    assert!(serde_json::to_value(reloaded).unwrap()["runtime"]
+        .get("inbox_max_payload_bytes")
+        .is_none());
 }
 
 #[test]

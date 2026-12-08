@@ -596,7 +596,10 @@ When structured subscriptions are enabled in Phase 2:
 
 - **Hard bounds**: Enforce configurable limits on per-entry payload bytes, page
   size, per-agent `unread_count` / `unread_bytes` quotas, webhook intake rate,
-  and `max_hold_ms`.
+  and `max_hold_ms`. The built-in webhook and the inbox store share
+  `runtime.inbox_max_payload_bytes` (512 KiB by default). A built-in webhook
+  request exceeding this limit returns HTTP `413` with `payload_too_large`
+  before attempting intake; this is distinct from unread quota backpressure.
 - **No silent unread eviction**: Acknowledged `inbox_entries` (and cascading
   `inbox_payloads`) age out under retention while preserving compact rows in
   `inbox_dedup_tombstones` across the accepted retry/replay horizon. Unread

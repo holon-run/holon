@@ -633,6 +633,13 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
             allowed_values: vec![],
         },
         ConfigSchemaEntry {
+            key: "runtime.inbox_max_payload_bytes",
+            kind: "positive_integer",
+            description: "Maximum payload in bytes for built-in inbox webhooks and inbox store writes (1 through min(usize::MAX, i64::MAX)); applies after daemon restart.",
+            default: json!(512 * 1024),
+            allowed_values: vec![],
+        },
+        ConfigSchemaEntry {
             key: "runtime.prompt_budget_estimated_tokens",
             kind: "positive_integer",
             description: "Estimated token budget for one assembled context projection.",
@@ -1401,6 +1408,7 @@ pub fn get_config_key(config: &HolonConfigFile, key: &str) -> Result<Value> {
             .daemon_disk_warn_free_percent
             .map(|value| json!(value))
             .unwrap_or(Value::Null)),
+        "runtime.inbox_max_payload_bytes" => Ok(json!(config.runtime.inbox_max_payload_bytes)),
         "runtime.disable_provider_fallback" => Ok(config
             .runtime
             .disable_provider_fallback
@@ -2086,6 +2094,12 @@ pub fn set_config_key(config: &mut HolonConfigFile, key: &str, raw_value: &str) 
             config.runtime.daemon_disk_warn_free_percent =
                 Some(parse_nonnegative_u32_key(key, raw_value)?.min(100) as u8);
         }
+        "runtime.inbox_max_payload_bytes" => {
+            let bytes = parse_positive_u64_key(key, raw_value)?;
+            config.runtime.inbox_max_payload_bytes = Some(
+                crate::file::validate_inbox_max_payload_bytes(bytes).map_err(anyhow::Error::msg)?,
+            );
+        }
         "runtime.disable_provider_fallback" => {
             config.runtime.disable_provider_fallback = Some(
                 parse_bool_value(raw_value)?.ok_or_else(|| anyhow!("{key} expects a boolean"))?,
@@ -2628,6 +2642,7 @@ pub fn unset_config_key(config: &mut HolonConfigFile, key: &str) -> Result<()> {
         "runtime.daemon_disk_warn_free_percent" => {
             config.runtime.daemon_disk_warn_free_percent = None;
         }
+        "runtime.inbox_max_payload_bytes" => config.runtime.inbox_max_payload_bytes = None,
         "runtime.disable_provider_fallback" => config.runtime.disable_provider_fallback = None,
         "runtime.state_memory.history_per_agent_bytes" => {
             config.runtime.state_memory.history_per_agent_bytes = None
