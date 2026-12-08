@@ -323,6 +323,16 @@ fn first_header<'a>(headers: &'a HeaderMap, names: &[&'a str]) -> Option<&'a str
 
 fn webhook_ingress_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
     match error.downcast_ref::<InboxError>() {
+        Some(InboxError::ExternalIdConflict { first }) => http_error(
+            StatusCode::CONFLICT,
+            HttpErrorEnvelope::new(
+                "external_event_id_conflict",
+                "external event ID payload conflict",
+            )
+            .retryable(false)
+            .extension("entry_id", first.entry_id.as_str())
+            .extension("position", first.position),
+        ),
         Some(InboxError::Backpressure(backpressure)) => match backpressure {
             holon_inbox::Backpressure::PayloadBytes => http_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
