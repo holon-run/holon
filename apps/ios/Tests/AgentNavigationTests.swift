@@ -20,6 +20,41 @@ final class AgentNavigationTests: XCTestCase {
         XCTAssertNil(router.agentID)
         XCTAssertTrue(router.path.isEmpty)
     }
+    func testOpeningFromSharingReplacesSameAgentVisitButReturningDoesNot() {
+        let router = AppRouter(preferences: nil)
+        router.activate(partition())
+        router.openConversation("A")
+        let firstRoute = router.path[0]
+        let firstVisit = router.conversationVisit
+
+        router.path.append(.tools)
+        XCTAssertTrue(router.isCurrentConversation(firstRoute, visit: firstVisit))
+        router.path.removeLast()
+        XCTAssertTrue(router.isCurrentConversation(firstRoute, visit: firstVisit))
+        router.path.append(.tools)
+        router.openConversation("A")
+
+        XCTAssertEqual(router.agentID, "A")
+        XCTAssertEqual(router.path.count, 1)
+        XCTAssertNotEqual(router.path.first, firstRoute, "Explicitly opening the same Agent must replace the reader route")
+        XCTAssertFalse(router.isCurrentConversation(firstRoute, visit: firstVisit))
+        guard case .conversation("A", start: .latest) = router.path.first else {
+            return XCTFail("Sharing must open the latest messages")
+        }
+    }
+    func testReopeningFromAgentsRejectsCallbacksFromPreviousVisitToSameRoute() {
+        let router = AppRouter(preferences: nil)
+        let route = AppRoute.conversation("A")
+        router.path.append(route)
+        let oldVisit = router.conversationVisit
+        XCTAssertTrue(router.isCurrentConversation(route, visit: oldVisit))
+
+        router.path.removeLast()
+        router.path.append(route)
+        XCTAssertEqual(router.path, [route])
+        XCTAssertFalse(router.isCurrentConversation(route, visit: oldVisit))
+        XCTAssertTrue(router.isCurrentConversation(route, visit: router.conversationVisit))
+    }
     func testPermissionWithdrawalRemovesAgentDestinationsAndStaleBookmark() {
         let router = AppRouter(preferences: nil)
         router.activate(partition())
@@ -41,7 +76,7 @@ final class AgentNavigationTests: XCTestCase {
         restored.restore(agents: [], authoritative: false)
         XCTAssertTrue(restored.path.isEmpty)
         restored.restore(agents: [ReadingAgent(id: "A", name: "A", preview: "")], authoritative: false)
-        XCTAssertEqual(restored.path, [.conversation("A")])
+        XCTAssertEqual(restored.path, [.conversation("A", start: .resume)])
         restored.activate(partition("other"))
         restored.restore(agents: [ReadingAgent(id: "A", name: "A", preview: "")], authoritative: false)
         XCTAssertTrue(restored.path.isEmpty)

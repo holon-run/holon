@@ -1239,6 +1239,7 @@ class UIFixtureSetupContracts(unittest.TestCase):
                 self.assertEqual(seeded, [f"IOS_OFFLINE_HISTORY_{number:03}" for number in range(35)])
                 self.assertEqual(environment["TEST_RUNNER_HOLON_UI_HISTORY_OLDER_TOP"], "turn-70")
                 self.assertEqual(environment["TEST_RUNNER_HOLON_UI_HISTORY_NEWER_TOP"], "turn-85")
+                self.assertEqual(environment["TEST_RUNNER_HOLON_UI_HISTORY_LATEST_TURN"], "turn-104")
                 self.assertEqual(environment["TEST_RUNNER_HOLON_UI_OFFLINE_BODY_MARKER"],
                                  "Actual fixture body cache oracle.")
                 self.assertFalse(active.is_set())
