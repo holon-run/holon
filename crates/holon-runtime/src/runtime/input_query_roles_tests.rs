@@ -89,7 +89,9 @@ fn matching_live_role_cannot_import_another_ledgers_selector() -> Result<()> {
     let local = registry.register(&scope(), 7, &selection("local", 3), &ledger)?;
     let foreign = registry.register(&scope(), 7, &selection("foreign", 0), &foreign_ledger)?;
     let error = registry.snapshot(&scope(), 7, &ledger).unwrap_err();
-    assert!(error.to_string().contains("owned material ledger differs"));
+    assert!(error
+        .to_string()
+        .contains("Input query lease belongs to another ledger"));
     drop(foreign);
     let roles = registry.snapshot(&scope(), 7, &ledger)?;
     assert_eq!(roles.selection, *local.selection());

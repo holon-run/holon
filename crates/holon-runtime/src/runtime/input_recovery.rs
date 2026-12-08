@@ -575,6 +575,9 @@ pub(crate) fn resolve_input_recovery_with_queries(
             },
         )?;
         MutationReservation::validate_input_unknown(reservations, &recovery.key, witness)?;
+        if current.is_none() {
+            witness.release_pending_not_committed(true)?;
+        }
         if readonly_proofs.is_empty() {
             MutationReservation::resolve_input_unknown(
                 reservations,

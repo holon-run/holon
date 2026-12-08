@@ -1172,6 +1172,22 @@ struct ResultAddress {
     task: String,
     bytes: usize,
 }
+fn serialized_json_byte_len<T: Serialize>(value: &T) -> Result<usize> {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
 /// Only finite normalized addresses and SQL lengths; no Result/Task body decode.
 /// Keep the caller's Candidate guard alive through materialize/proof/execute/finalizers.
 pub(crate) struct TaskResultSelection<'tx, 'connection> {
@@ -1189,7 +1205,7 @@ impl<'tx, 'connection> TaskResultSelection<'tx, 'connection> {
         limits: TaskResultWriteLimits,
     ) -> Result<Self> {
         if let Some(projections) = &projections {
-            let bytes = serde_json::to_vec(projections)?.len();
+            let bytes = serialized_json_byte_len(projections)?;
             self.material.metadata_estimate_bytes = self
                 .material
                 .metadata_estimate_bytes
@@ -1709,7 +1725,7 @@ pub(crate) fn upsert_pending_material_estimate_tx(
     record: &TaskResultSettlementRecord,
 ) -> Result<TaskResultMaterialEstimate> {
     let mut estimate = ensure_pending_material_estimate_tx(tx, &task.id, &record.message_id)?;
-    let owned = serde_json::to_vec(&(task, record))?.len();
+    let owned = serialized_json_byte_len(&(task, record))?;
     estimate.source_material_bytes = estimate
         .source_material_bytes
         .checked_add(owned)

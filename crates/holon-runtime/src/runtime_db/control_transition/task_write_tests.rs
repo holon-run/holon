@@ -355,7 +355,7 @@ fn control_raw_cleanup_preserves_business_without_adopting_task_or_new_result() 
     let published: usize = f.db.transaction(|tx| {
         Ok(tx.query_row(
             "SELECT (SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation IS NOT NULL)
-                  + (SELECT COUNT(*) FROM task_result_settlements WHERE owner_agent_id=?1 AND identity_incarnation IS NOT NULL)",
+                  + (SELECT COUNT(*) FROM task_result_settlements WHERE agent_id=?1 AND identity_incarnation IS NOT NULL)",
             [&f.key.agent_id],
             |r| r.get(0),
         )?)
@@ -402,8 +402,6 @@ fn control_task_alias_fault_rolls_back_task_result_queue_state_and_receipt() -> 
             "task_result_settlements",
             "control_command_receipts",
             "control_cancellation_obligations",
-            "input_query_birth_members",
-            "input_query_birth_cursors",
         ] {
             assert_eq!(
                 tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
@@ -719,8 +717,6 @@ fn control_task_result_source_failure_rolls_back_original_ack_and_single_finaliz
             "task_result_settlements",
             "control_command_receipts",
             "control_cancellation_obligations",
-            "input_query_birth_members",
-            "input_query_birth_cursors",
         ] {
             assert_eq!(
                 tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row

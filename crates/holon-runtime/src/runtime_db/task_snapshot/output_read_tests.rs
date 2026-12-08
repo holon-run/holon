@@ -478,24 +478,6 @@ fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_
             &[CanonicalInputEvidence::Transcript(late)],
         )?;
         let (tasks, recall) = recall(tx, &ledger)?;
-        let generic: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM input_evidence_seed_membership WHERE record_id IN (?1,?2,?3)",
-            params![SOURCE, TURN, TRANSCRIPT],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            generic, 0,
-            "all selected historical owning members are beyond D3's original fixed windows"
-        );
-        let aliases: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            aliases, 0,
-            "read-only historical recall must not mint mutation/body aliases"
-        );
         let owned: u64 = tx.query_row(
             "SELECT
                 (SELECT COUNT(*) FROM turn_records WHERE turn_id=?1 AND identity_incarnation IS NOT NULL)
@@ -656,7 +638,6 @@ fn output_read_cap_rejects_foreign_or_late_actual_turn_and_changed_task_source_r
             } else {
                 assert!(recalled.is_err(), "{mode}");
             }
-            assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",[],|row|row.get::<_,u64>(0))?,0);
             Ok(())
         })?;
     }
@@ -958,7 +939,6 @@ fn fixed_source_actual_prune_removes_output_head_and_excludes_raw_restore() -> R
         tx.execute("INSERT INTO messages SELECT * FROM original_readonly_source",[])?;
         let head=query_sources::observe_output_heads_tx(tx,&scope(),&[&fact.locator])?;
         assert!(head.heads[TASK].source.is_none(),"a raw restore must not put a pruned Message back in output ordering");
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",[],|row|row.get::<_,u64>(0))?,0);
         Ok(())
     })?;
     Ok(())
@@ -977,17 +957,6 @@ fn readonly_output_recall_above_legacy_history_hint_keeps_exact_guards() -> Resu
         ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())
     })?;
     drop(domain);
-    db.transaction(|tx| {
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",
-                [],
-                |row| row.get::<_, u64>(0)
-            )?,
-            0
-        );
-        Ok(())
-    })?;
     Ok(())
 }
 
@@ -1028,14 +997,6 @@ fn output_recall_merge_preserves_original_selected_records() -> Result<()> {
             ledger.clone(),
         )?;
         drop(merged);
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",
-                [],
-                |row| row.get::<_, u64>(0)
-            )?,
-            0
-        );
         Ok(())
     })?;
     let repeated = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
@@ -1105,14 +1066,6 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
             task_publication(tx)?,
             original_publication,
             "private readcap does not mutate canonical Task publication"
-        );
-        assert_eq!(
-            tx.query_row(
-                "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id='task-agent'",
-                [],
-                |row| row.get::<_, u64>(0)
-            )?,
-            0
         );
         let domain = ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?;
         let selected = domain.capture_task_output_for_request(&fact.locator, &inputs())?;

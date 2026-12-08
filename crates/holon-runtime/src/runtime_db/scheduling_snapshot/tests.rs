@@ -727,14 +727,6 @@ fn no_state_and_preexisting_deleted_never_construct_ready_or_new_qualification()
         );
         Ok(())
     })?;
-    assert_eq!(
-        deleted.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_captures",
-            [],
-            |r| r.get::<_, u64>(0)
-        )?,
-        0
-    );
     assert!(matches!(
         deleted.transaction(|tx| prepare_original_scheduling_recovery_snapshot_tx(
             tx,

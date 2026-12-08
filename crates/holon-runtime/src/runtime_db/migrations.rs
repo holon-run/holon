@@ -21,7 +21,7 @@ pub(crate) fn apply_migration(connection: &mut Connection, migration: &Migration
 }
 
 #[cfg(test)]
-fn recreate_retired_pre_v133_tables_for_test(connection: &Connection) -> Result<()> {
+pub(crate) fn recreate_retired_pre_v133_tables_for_test(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         r#"
 CREATE TABLE IF NOT EXISTS storage_domains (
@@ -45,7 +45,16 @@ CREATE INDEX IF NOT EXISTS idx_storage_domains_import_status
         holon_storage::schema::TASK_DOMAIN_SCHEMA,
         holon_storage::schema::SCHEDULING_SCHEMA,
     ] {
-        connection.execute_batch(ddl)?;
+        let idempotent = ddl
+            .replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ")
+            .replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")
+            .replace("CREATE UNIQUE INDEX IF NOT EXISTS ", "CREATE UNIQUE INDEX ")
+            .replace("CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX IF NOT EXISTS ")
+            .replace("CREATE INDEX IF NOT EXISTS ", "CREATE INDEX ")
+            .replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ")
+            .replace("CREATE VIEW IF NOT EXISTS ", "CREATE VIEW ")
+            .replace("CREATE VIEW ", "CREATE VIEW IF NOT EXISTS ");
+        connection.execute_batch(&idempotent)?;
     }
     Ok(())
 }

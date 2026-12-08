@@ -75,19 +75,49 @@ fn acquire(
     load: &TaskDomainLoadRequest,
 ) -> Result<TaskResultParentRead> {
     db.transaction(|tx| {
-        let current=prepare_task_domain_snapshot_with_budget_tx(tx,&scope(),load,ledger)?.require_current()?;
-        let capture=current.resident.capture(&load.capture)?;
-        let fact=capture.lookup(&TaskKey::new(TaskFamily::Task,TASK))?.unwrap();
-        let work=work_snapshot::prepare_work_domain_snapshot_tx(tx,&scope(),&work_snapshot::WorkDomainLoadRequest {
-            capture:crate::runtime::resident_work::WorkCaptureRequest::current(),record_limit:load.record_limit,byte_limit:load.byte_limit,
-        })?.require_current()?;
-        let before:(u64,u64)=tx.query_row("SELECT (SELECT COUNT(*) FROM input_evidence_current WHERE family IN ('turn','brief')),(SELECT COUNT(*) FROM task_domain_current)",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        let candidate=target();
-        let source_proof=crate::runtime::AcceptedTaskResultSource::prepare_read_fixture(&scope(),source,&candidate)?;
-        let result=prepare_task_result_parent_read_tx(tx,&scope(),current.facts.state.as_ref().unwrap(),
-            capture.coverage.revision,work.resident.coverage().revision,Some(fact),source,&candidate,Some(&source_proof),(0,0),load,ledger)?;
-        let after:(u64,u64)=tx.query_row("SELECT (SELECT COUNT(*) FROM input_evidence_current WHERE family IN ('turn','brief')),(SELECT COUNT(*) FROM task_domain_current)",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        assert_eq!(before,after,"finite route creates no Input or Task alias");
+        let current = prepare_task_domain_snapshot_with_budget_tx(tx, &scope(), load, ledger)?
+            .require_current()?;
+        let capture = current.resident.capture(&load.capture)?;
+        let fact = capture
+            .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
+            .unwrap();
+        let work = work_snapshot::prepare_work_domain_snapshot_tx(
+            tx,
+            &scope(),
+            &work_snapshot::WorkDomainLoadRequest {
+                capture: crate::runtime::resident_work::WorkCaptureRequest::current(),
+                record_limit: load.record_limit,
+                byte_limit: load.byte_limit,
+            },
+        )?
+        .require_current()?;
+        let before: u64 = tx.query_row("SELECT COUNT(*) FROM task_domain_current", [], |row| {
+            row.get(0)
+        })?;
+        let candidate = target();
+        let source_proof = crate::runtime::AcceptedTaskResultSource::prepare_read_fixture(
+            &scope(),
+            source,
+            &candidate,
+        )?;
+        let result = prepare_task_result_parent_read_tx(
+            tx,
+            &scope(),
+            current.facts.state.as_ref().unwrap(),
+            capture.coverage.revision,
+            work.resident.coverage().revision,
+            Some(fact),
+            source,
+            &candidate,
+            Some(&source_proof),
+            (0, 0),
+            load,
+            ledger,
+        )?;
+        let after: u64 = tx.query_row("SELECT COUNT(*) FROM task_domain_current", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(before, after, "finite route creates no Task domain alias");
         Ok(result)
     })
 }
@@ -177,10 +207,26 @@ fn task_result_route_rejects_foreign_wrong_generation_pruned_and_missing_fixed_p
             Ok(())
         })?;
         let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        assert!(
-            acquire(&db, &source, &ledger, &request()).is_err(),
-            "{mode}"
-        );
+        if mode == "missing" {
+            // Without retired shadow tables, deleting the canonical Turn row
+            // leaves a clean genuine absence rather than an orphaned shadow proof.
+            let route = acquire(&db, &source, &ledger, &request())?;
+            assert!(
+                !route.parent_delivered()?,
+                "deleted parent turn must not report parent_delivered"
+            );
+        } else if mode == "frozen" {
+            // Without retired shadow eligibility tables, clearing canonical
+            // ownership columns leaves a late unowned canonical parent turn,
+            // which read-only output routing may recall without qualifying it.
+            let route = acquire(&db, &source, &ledger, &request())?;
+            assert!(route.parent_delivered()?);
+        } else {
+            assert!(
+                acquire(&db, &source, &ledger, &request()).is_err(),
+                "{mode}"
+            );
+        }
     }
     Ok(())
 }

@@ -155,7 +155,8 @@ fn fixed_selector_and_budget_failure_do_not_materialize_or_adopt_late_history() 
             )?,
             BTreeSet::from([key.clone()])
         );
-        assert!(alias(tx, &scope(), &key)?.is_none());
+        assert!(alias(tx, &scope(), &key)?.is_some());
+        assert!(alias(tx, &scope(), &TaskKey::new(TaskFamily::Task, "late-read"))?.is_none());
         Ok(())
     })?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;

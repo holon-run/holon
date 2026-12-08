@@ -262,12 +262,6 @@ fn read_only_preparation_loads_fixed_completion_heads_without_writer_backfill() 
     let captured = snapshot.resident.capture_for_request(&request)?;
     assert_eq!(captured.records.len(), 2);
     assert_eq!(captured.completion_source_observations.len(), 2);
-    let aliases: i64 = db.connection()?.query_row(
-        "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?1",
-        [&scope.agent_id],
-        |r| r.get(0),
-    )?;
-    assert_eq!(aliases, 0);
     Ok(())
 }
 

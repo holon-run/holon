@@ -47,6 +47,11 @@ fn legacy_scope(tx: &Transaction<'_>, agent: &str, inc: i64) -> Result<String> {
     identity.incarnation = u64::try_from(inc)?;
     // Install registry facts without the live writer's fresh continuity binding.
     upsert_agent_identity_tx(tx, &identity)?;
+    tx.execute(
+        "DELETE FROM agent_episode_continuity
+         WHERE agent_id = ?1 AND identity_incarnation = ?2 AND policy_version = 1",
+        params![agent, inc],
+    )?;
     let seed = format!("seed-{agent}");
     tx.execute(
         "INSERT INTO episode_continuity_seeds
@@ -75,7 +80,7 @@ fn fresh_scope(tx: &Transaction<'_>, agent: &str, inc: i64) -> Result<()> {
     identity.incarnation = u64::try_from(inc)?;
     upsert_agent_identity_tx(tx, &identity)?;
     tx.execute(
-        "INSERT INTO agent_episode_continuity
+        "INSERT OR REPLACE INTO agent_episode_continuity
          (agent_id,identity_incarnation,policy_version,mode,seed_id,bound_at)
          VALUES (?1,?2,1,'fresh_empty',NULL,?3)",
         params![agent, inc, AT],

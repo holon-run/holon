@@ -231,13 +231,6 @@ fn bootstrap_first_wake_uses_real_fixed_timer_and_queued_message_and_one_sparse_
     assert_eq!(db.timers().pending_wake("original")?.unwrap().fire_count, 2);
     assert_eq!(db.timers().latest("original")?.unwrap().fire_count, 5);
     assert_eq!(
-        db.connection()?
-            .query_row("SELECT COUNT(*) FROM input_evidence_current", [], |r| r
-                .get::<_, u64>(0))?,
-        0,
-        "read-only first Wake proof cannot adopt a Message"
-    );
-    assert_eq!(
         db.connection()?.query_row(
             "SELECT COUNT(*) FROM dispatch_memory_checkpoints",
             [],

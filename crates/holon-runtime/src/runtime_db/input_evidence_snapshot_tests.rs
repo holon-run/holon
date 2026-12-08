@@ -1439,7 +1439,7 @@ fn failed_legacy_tool_arguments_qualify_and_reload_after_reopen() -> Result<()> 
         .mandatory_roots
         .insert(Key::new(Family::Turn, "legacy-turn"));
     let owned: bool = db.connection()?.query_row(
-        "SELECT identity_incarnation=1 FROM tool_executions WHERE tool_execution_id=?1",
+        "SELECT identity_incarnation=1 FROM tool_executions WHERE evidence_id=?1",
         [&tool.id],
         |row| row.get(0),
     )?;
@@ -2108,14 +2108,13 @@ fn fixed_closed_claim_is_history_only_and_cannot_reopen_or_adopt_a_late_turn() -
             db.transaction(|tx| {
             let payload = payload_on(tx,"agent-a",&Key::new(Family::Attempt,"closed-claim"))?.unwrap();
             let attempt: ExecutionAttempt = serde_json::from_str(&payload)?;
-            let json: String = tx.query_row("SELECT proof_json FROM input_evidence_seed_attempt_turns WHERE attempt_id='closed-claim'",[],|row|row.get(0))?;
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&json)?["closed_claim"]["outcome_id"], "closed-outcome");
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&json)?["closed_claim"]["state"],serde_json::to_value(closed_state)?);
-            let proof: AttemptTurnProof = serde_json::from_str(&json)?;
-            assert!(proof.turn_keys.is_empty());
-            // After v130 the same closed relation is derived from the owned
+            // After v130 the closed relation is derived from the owned
             // Attempt and Outcome, without acquiring any resumable Turn edge.
-            assert_eq!(attempt_turn::observe(tx,Some(&scope()),&attempt,None)?, proof);
+            let proof = attempt_turn::observe(tx, Some(&scope()), &attempt, None)?;
+            let proof_json = serde_json::to_value(&proof)?;
+            assert_eq!(proof_json["closed_claim"]["outcome_id"], "closed-outcome");
+            assert_eq!(proof_json["closed_claim"]["state"], serde_json::to_value(closed_state)?);
+            assert!(proof.turn_keys.is_empty());
             attempt_turn::observe(tx,Some(&scope()),&attempt,Some(&proof))?;
             let mut reopened = attempt.clone(); reopened.state = ExecutionAttemptState::Open;
             assert!(attempt_turn::observe(tx,Some(&scope()),&reopened,Some(&proof)).is_err());

@@ -98,7 +98,7 @@ fn assert_scenario_and_scope(error: &anyhow::Error, scenario: &str, scope: &Inpu
 #[test]
 fn state_only_stays_cold_until_explicit_prepare_and_can_prepare_again() -> Result<()> {
     let f = Fixture::state_only()?;
-    assert_eq!(f.task_and_qualification_counts()?, vec![0; 7]);
+    assert_eq!(f.task_and_qualification_counts()?, vec![0; 3]);
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     for limit in [4096, 65536] {
         let current = f.prepare("explicit opt-in", &request(limit), &ledger)?;
@@ -107,10 +107,7 @@ fn state_only_stays_cold_until_explicit_prepare_and_can_prepare_again() -> Resul
         assert!(current.resident.coverage().unsettled_result_ids.is_empty());
         assert!(current.resident.coverage().terminal.keys.is_empty());
         // Only the explicit domain metadata is installed, never Task/qualification data.
-        assert_eq!(
-            f.task_and_qualification_counts()?,
-            vec![0, 1, 0, 0, 0, 0, 0]
-        );
+        assert_eq!(f.task_and_qualification_counts()?, vec![0, 1, 0]);
         drop(current);
     }
     Ok(())

@@ -2817,8 +2817,6 @@ mod tests {
             let roots: String = tx.query_row("SELECT roots_json FROM episode_continuity_seeds WHERE agent_id='agent-a'", [], |r|r.get(0))?;
             let roots: EpisodeContinuityRoots = serde_json::from_str(&roots)?;
             assert!(!roots.record_digests.contains_key("attempt:closed-claim"));
-            let proof_count: usize = tx.query_row("SELECT count(*) FROM input_evidence_seed_attempt_turns WHERE attempt_id='closed-claim'", [], |r|r.get(0))?;
-            assert_eq!(proof_count, 0, "no authority is invented from a missing Turn");
             let payload: String = tx.query_row("SELECT payload_json FROM execution_protocol_attempts WHERE attempt_id='closed-claim'", [], |r|r.get(0))?;
             let attempt: ExecutionAttempt = serde_json::from_str(&payload)?;
             let tables = tx.prepare("SELECT name FROM sqlite_master WHERE type='table'")?

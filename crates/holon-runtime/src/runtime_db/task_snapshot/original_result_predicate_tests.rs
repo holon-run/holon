@@ -218,7 +218,7 @@ fn opaque_predicate_rejects_original_transaction_drift_and_wrong_selection_witho
             match corruption {
                 "task_tuple" => { tx.execute("UPDATE tasks SET payload_json=json_set(payload_json,'$.detail.rejoin_generation',2) WHERE task_id=?1",[&value.id])?; }
                 "task_full" => { tx.execute("UPDATE tasks SET summary='new',payload_json=json_set(payload_json,'$.summary','new') WHERE task_id=?1",[&value.id])?; }
-                "result" => { tx.execute("UPDATE task_result_settlements SET payload_json=json_set(payload_json,'$.deferred_reason','changed') WHERE result_identity=?1",[&result.result_identity])?; }
+                "result" => { tx.execute("UPDATE task_result_settlements SET deferred_reason='changed',payload_json=json_set(payload_json,'$.deferred_reason','changed') WHERE result_identity=?1",[&result.result_identity])?; }
                 "selection" => {
                     let (other,_guard2)=selected(tx,"message","absent-other-message",&ledger)?;
                     return other.execute_with_original_predicate(proof).map(|_|());
@@ -228,7 +228,8 @@ fn opaque_predicate_rejects_original_transaction_drift_and_wrong_selection_witho
             prepared.execute_with_original_predicate(proof).map(|_|())
         }).err().context("drift must roll back")?;
         assert!(
-            format!("{error:#}").contains("changed") || format!("{error:#}").contains("incomplete")
+            format!("{error:#}").contains("changed") || format!("{error:#}").contains("incomplete"),
+            "{corruption}: {error:#}"
         );
         db.transaction(|tx| {
             let stored =

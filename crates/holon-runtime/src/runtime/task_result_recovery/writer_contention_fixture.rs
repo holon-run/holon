@@ -384,33 +384,31 @@ fn seed_output_history(
 ) -> anyhow::Result<()> {
     db.transaction(|tx| {
         let mut insert = tx.prepare(
-            "INSERT INTO task_message_order_headers
-             VALUES('default',1,?1,?1,NULL,'2000-01-01T00:00:00.000Z',1,?2)",
+            "INSERT INTO messages
+             (evidence_id, message_id, agent_id, created_at, kind, payload_json, identity_incarnation, input_evidence_revision)
+             VALUES(?1, ?1, 'default', '2000-01-01T00:00:00.000Z', ?2, ?3, 1, 1)",
         )?;
-        let digest = "0".repeat(64);
-        for index in 0..header_count {
-            insert.execute(rusqlite::params![format!("history-{index:08}"), digest])?;
-        }
-        let mut insert_source = tx.prepare(
-            "INSERT INTO task_message_sources VALUES('default',1,?1,?2,1,'cancelled',?3)",
-        )?;
+        let mut selected = std::collections::HashMap::with_capacity(OUTPUT_TASKS);
         for index in 0..OUTPUT_TASKS {
             let header_index = if index % 2 == 0 {
                 index
             } else {
                 header_count - OUTPUT_TASKS + index
             };
-            let source = format!("history-{header_index:08}");
-            let locator = serde_json::json!({
-                "scope": {"agent_id":"default","identity_incarnation":1},
-                "key": {"family":"message","id":source},
-                "revision": 1, "content_digest":digest,
-            });
-            insert_source.execute(rusqlite::params![
-                source,
-                format!("fixture-output-{index:03}"),
-                locator.to_string(),
-            ])?;
+            selected.insert(header_index, format!("fixture-output-{index:03}"));
+        }
+        for index in 0..header_count {
+            let id = format!("history-{index:08}");
+            if let Some(task_id) = selected.get(&index) {
+                let payload = serde_json::json!({
+                    "origin": {"kind": "task"},
+                    "metadata": {"task_id": task_id},
+                })
+                .to_string();
+                insert.execute(rusqlite::params![id, "task_result", payload])?;
+            } else {
+                insert.execute(rusqlite::params![id, "operator_prompt", "{}"])?;
+            }
         }
         Ok(())
     })
@@ -620,17 +618,16 @@ async fn task_result_recheck_writer_contention() -> anyhow::Result<()> {
         isolate_test_user_home(&background);
         isolate_test_user_home(&foreground);
 
-        // Seed the background order-header namespace with older synthetic
-        // headers. Native result writes then publish coverage over this fixture.
+        // Seed the background canonical message history with older synthetic
+        // entries. Native result writes then publish coverage over this fixture.
         db.transaction(|tx| {
             let mut insert = tx.prepare(
-                "INSERT INTO task_message_order_headers
-                 (agent_id,identity_incarnation,evidence_id,message_id,message_seq,created_at,revision,content_digest)
-                 VALUES('default',1,?1,?1,NULL,'2000-01-01T00:00:00.000Z',1,?2)",
+                "INSERT INTO messages
+                 (evidence_id, message_id, agent_id, created_at, kind, payload_json, identity_incarnation, input_evidence_revision)
+                 VALUES(?1, ?1, 'default', '2000-01-01T00:00:00.000Z', 'operator_prompt', '{}', 1, 1)",
             )?;
-            let digest = "0".repeat(64);
             for index in 0..header_count {
-                insert.execute(rusqlite::params![format!("fixture-history-{index:08}"), digest])?;
+                insert.execute(rusqlite::params![format!("fixture-history-{index:08}")])?;
             }
             Ok(())
         })?;

@@ -89,14 +89,27 @@ fn canonical(connection: &Connection) -> Result<Vec<Vec<Vec<Value>>>> {
 
 fn fixed_facts(connection: &Connection) -> Result<Vec<Vec<Vec<Value>>>> {
     [
-        "SELECT family,record_id,availability,content_digest,projection_digest
-         FROM task_domain_eligibility ORDER BY family,record_id",
-        "SELECT family,record_id,fingerprint_json,mandatory
-         FROM input_evidence_eligibility ORDER BY family,record_id",
-        "SELECT family,record_id,content_digest,projection_digest,status,sort_at,created_at
-         FROM scheduling_fixed_members ORDER BY family,record_id",
-        "SELECT * FROM task_status_source_inventory ORDER BY singleton",
-        "SELECT * FROM task_status_fixed_delegations ORDER BY child_agent_id",
+        "SELECT task_id, identity_incarnation, task_publication_revision
+         FROM tasks WHERE identity_incarnation IS NOT NULL ORDER BY task_id",
+        "SELECT evidence_id, identity_incarnation, input_evidence_revision
+         FROM messages WHERE identity_incarnation IS NOT NULL ORDER BY evidence_id",
+        "SELECT 'timer', timer_id, identity_incarnation, scheduling_publication_revision
+         FROM timers WHERE identity_incarnation IS NOT NULL
+         UNION ALL
+         SELECT 'timer_wake', timer_id || ':' || message_id, identity_incarnation, scheduling_publication_revision
+         FROM timer_wakes WHERE identity_incarnation IS NOT NULL
+         UNION ALL
+         SELECT 'external_trigger', external_trigger_id, identity_incarnation, scheduling_publication_revision
+         FROM external_triggers WHERE identity_incarnation IS NOT NULL
+         ORDER BY 1, 2",
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type='table' AND name IN (
+             'task_domain_eligibility','input_evidence_eligibility',
+             'scheduling_fixed_members','task_status_source_inventory',
+             'task_status_fixed_delegations','storage_domains'
+         )",
+        "SELECT delegation_id, parent_agent_id, child_agent_id
+         FROM work_item_delegations ORDER BY delegation_id",
     ]
     .into_iter()
     .map(|sql| rows(connection, sql))

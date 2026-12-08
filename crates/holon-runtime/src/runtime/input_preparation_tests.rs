@@ -330,10 +330,6 @@ async fn exact_dependency_prepares_only_qualified_current_scope_and_failure_pres
         .insert(Key::new(Family::Message, &unqualified.id));
     assert!(fixture.prepare(&reservation, &published, &request).is_err());
     assert!(Arc::ptr_eq(&published, &fixture.owner.capture()?.unwrap()));
-    let count: i64 = fixture.db.connection()?.query_row(
-        "SELECT COUNT(*) FROM input_evidence_current WHERE agent_id=?1 AND identity_incarnation=?2 AND record_id=?3",
-        rusqlite::params![fixture.scope.agent_id, fixture.scope.identity_incarnation, unqualified.id], |r| r.get(0))?;
-    assert_eq!(count, 0);
     assert!(reservation.recovery()?.is_none());
     Ok(())
 }
@@ -529,10 +525,9 @@ async fn expired_preparation_read_does_not_initialize_qualification() -> Result<
     let rows = || {
         fixture.db.read_for_preparation(|tx| {
             Ok(tx.query_row(
-                "SELECT (SELECT COUNT(*) FROM scheduling_domain_current WHERE agent_id=?1),
-                    (SELECT COUNT(*) FROM input_query_birth_cursors WHERE agent_id=?1)",
+                "SELECT COUNT(*) FROM scheduling_domain_current WHERE agent_id=?1",
                 [&fixture.scope.agent_id],
-                |row| Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?)),
+                |row| row.get::<_, usize>(0),
             )?)
         })
     };
@@ -591,17 +586,6 @@ async fn input_birth_cursor_preparation_preserves_qualified_history() -> Result<
             register_committed_input_evidence_tx(tx, &fixture.scope, &history)?;
             Ok(())
         })?;
-        let cursor = || {
-            fixture.db.read_for_preparation(|tx| {
-                use rusqlite::OptionalExtension;
-                Ok(tx.query_row(
-                    "SELECT high_water FROM input_query_birth_cursors WHERE agent_id=?1 AND identity_incarnation=?2",
-                    rusqlite::params![fixture.scope.agent_id, fixture.scope.identity_incarnation],
-                    |row| row.get::<_, u64>(0),
-                ).optional()?)
-            })
-        };
-        assert_eq!(cursor()?, None);
         fixture.db.transaction(|tx| {
             tx.execute_batch(
                 "CREATE TRIGGER reject_scheduling_rewrite
@@ -661,7 +645,6 @@ async fn input_birth_cursor_preparation_preserves_qualified_history() -> Result<
                 warm.elapsed().as_micros()
             );
         }
-        assert_eq!(cursor()?, None);
         fixture.db.transaction(|tx| {
             tx.execute_batch("DROP TRIGGER reject_scheduling_rewrite;")?;
             tx.execute(

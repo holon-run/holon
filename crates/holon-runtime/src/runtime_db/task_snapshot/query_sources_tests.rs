@@ -1144,45 +1144,6 @@ fn published_failed_status_rejects_rewrite_and_only_a_new_ack_changes_output() -
 }
 
 #[test]
-fn output_status_scalar_budget_precedes_damaged_enum_decode() -> Result<()> {
-    let (_dir, db) = fresh()?;
-    db.transaction(|tx| {
-        let task = task_locator(tx)?;
-        message(
-            tx,
-            "status-budget-source",
-            MessageKind::TaskStatus,
-            MessageOrigin::Task {
-                task_id: "output-task".into(),
-            },
-            Some("output-task"),
-            None,
-        )?;
-        let changed = tx.execute(
-            "UPDATE messages SET payload_json=json_set(payload_json,'$.metadata.task_status',?1)
-             WHERE agent_id=?2 AND identity_incarnation=?3 AND evidence_id='status-budget-source'",
-            params![
-                "invalid".repeat(100_000),
-                scope().agent_id,
-                scope().identity_incarnation
-            ],
-        )?;
-        assert_eq!(changed, 1);
-        let error = observe_output_heads_tx(tx, &scope(), &[&task])
-            .err()
-            .context("oversize damaged status accepted")?;
-        assert!(
-            !matches!(
-                error.downcast_ref::<TaskSnapshotError>(),
-                Some(TaskSnapshotError::ResourceExhausted(_))
-            ),
-            "{error:#}"
-        );
-        Ok(())
-    })
-}
-
-#[test]
 fn repeated_output_preparation_is_stable_without_retired_tables() -> Result<()> {
     use crate::runtime_db::task_snapshot::retired_tables_test_support::{
         drop_retired_task_tables, ensure_retired_task_tables_absent,

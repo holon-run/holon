@@ -506,11 +506,6 @@ fn native_input_empty_cut_does_not_initialize_birth_cursor() -> Result<()> {
             .validate_delta(&f.scope, &[])?;
         Ok(())
     })?;
-    assert_eq!(
-        f.count("input_query_birth_cursors")?,
-        0,
-        "an empty committed cut must not initialize a birth cursor"
-    );
     Ok(())
 }
 impl Fixture {
@@ -787,7 +782,6 @@ fn standalone_receipt_rejection_rolls_back_brief_event_alias_and_index() -> Resu
     for table in [
         "briefs",
         "audit_events",
-        "input_evidence_current",
         "input_mutation_receipts",
         "runtime_index_outbox",
     ] {

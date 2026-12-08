@@ -140,8 +140,6 @@ fn fingerprint(f: &Fixture) -> Result<String> {
         "work_items",
         "wait_conditions",
         "work_item_continuations",
-        "input_evidence_current",
-        "task_message_order_headers",
     ] {
         text.push_str(table);
         let mut statement = connection.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;

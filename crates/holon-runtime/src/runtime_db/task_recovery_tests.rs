@@ -767,14 +767,21 @@ fn joint_current_recovery_keeps_all_live_births_and_reply_roles_without_old_inpu
 ) -> Result<()> {
     let (_dir, db, state, budget) = fixture()?;
     db.transaction(|tx| {
-        let tasks = (0..130).map(|n| {
-            let mut value = task(&format!("recovery-born-{n:03}"), TaskStatus::Completed);
-            value.parent_message_id = Some(format!("old-unselected-parent-{n:03}"));
-            value
-        }).collect::<Vec<_>>();
-        let keys = tasks.iter().map(|row| TaskKey::new(TaskFamily::Task, &row.id)).collect();
+        let tasks = (0..130)
+            .map(|n| {
+                let mut value = task(&format!("recovery-born-{n:03}"), TaskStatus::Completed);
+                value.parent_message_id = Some(format!("old-unselected-parent-{n:03}"));
+                value
+            })
+            .collect::<Vec<_>>();
+        let keys = tasks
+            .iter()
+            .map(|row| TaskKey::new(TaskFamily::Task, &row.id))
+            .collect();
         let proof = prepare_task_write_tx(tx, &scope(), &keys)?;
-        for task in &tasks { repositories::upsert_task_tx(tx, task)?; }
+        for task in &tasks {
+            repositories::upsert_task_tx(tx, task)?;
+        }
         let mut load = load_request();
         load.record_limit = 65_536;
         load.byte_limit = 32 * 1024 * 1024;
@@ -788,32 +795,61 @@ fn joint_current_recovery_keeps_all_live_births_and_reply_roles_without_old_inpu
         };
         let inputs = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
             query: None,
-            selected_completion_brief_ids: Default::default(), interrupted_sources: Default::default(),
-            windows: Vec::new(), mandatory_roots: Default::default(),
-            record_limit: load.record_limit, byte_limit: load.byte_limit,
+            selected_completion_brief_ids: Default::default(),
+            interrupted_sources: Default::default(),
+            windows: Vec::new(),
+            mandatory_roots: Default::default(),
+            record_limit: load.record_limit,
+            byte_limit: load.byte_limit,
         };
-        let prepared = crate::runtime_db::input_preparation::prepare_original_input_recovery_with_queries_tx(
-            tx, &scope(), &state, &inputs, 16, &budget,
-            &crate::runtime::resident_work::WorkCaptureRequest::current(),
-            &TaskCaptureRequest::current(), Some(&query),
-        )?;
+        let prepared =
+            crate::runtime_db::input_preparation::prepare_original_input_recovery_with_queries_tx(
+                tx,
+                &scope(),
+                &state,
+                &inputs,
+                16,
+                &budget,
+                &crate::runtime::resident_work::WorkCaptureRequest::current(),
+                &TaskCaptureRequest::current(),
+                Some(&query),
+            )?;
         let domain = prepared.tasks.as_ref().unwrap();
         let captured = domain.capture_query(&query)?;
         assert_eq!(captured.born_task_ids_after(0)?.count(), 130);
         assert_eq!(captured.task_birth_cursor()?, 130);
-        assert_eq!(captured.coverage.query.reply_task_ids.get("explicit-empty-reply"), Some(&BTreeSet::new()));
+        assert_eq!(
+            captured
+                .coverage
+                .query
+                .reply_task_ids
+                .get("explicit-empty-reply"),
+            Some(&BTreeSet::new())
+        );
         assert!(captured.output_source("recovery-born-129")?.is_none());
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM input_evidence_current WHERE record_id LIKE 'old-unselected-parent-%'", [], |row| row.get::<_, usize>(0))?, 0);
         drop((captured, prepared));
-        let cold = crate::runtime_db::input_preparation::prepare_original_input_recovery_with_work_tx(
-            tx, &scope(), &state, &inputs, 16, &budget,
-            &crate::runtime::resident_work::WorkCaptureRequest::current(), &TaskCaptureRequest::current(),
-        )?;
+        let cold =
+            crate::runtime_db::input_preparation::prepare_original_input_recovery_with_work_tx(
+                tx,
+                &scope(),
+                &state,
+                &inputs,
+                16,
+                &budget,
+                &crate::runtime::resident_work::WorkCaptureRequest::current(),
+                &TaskCaptureRequest::current(),
+            )?;
         let cold_tasks = cold.tasks.as_ref().unwrap();
         assert_eq!(cold_tasks.coverage().query.birth_after, None);
         assert!(cold_tasks.coverage().query.reply_task_ids.is_empty());
         assert!(cold_tasks.capture_query(&query).is_err());
-        assert_eq!(cold_tasks.capture(&TaskCaptureRequest::current())?.records.len(), 128);
+        assert_eq!(
+            cold_tasks
+                .capture(&TaskCaptureRequest::current())?
+                .records
+                .len(),
+            128
+        );
         Ok(())
     })
 }

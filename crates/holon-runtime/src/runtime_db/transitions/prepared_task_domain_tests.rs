@@ -102,7 +102,7 @@ fn execute(
 fn aliases(f: &Fixture, id: &str) -> Result<usize> {
     Ok(f.db.connection()?.query_row(
         "SELECT (SELECT COUNT(*) FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND task_id=?3)
-              + (SELECT COUNT(*) FROM task_result_settlements WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND result_identity=?3)",
+              + (SELECT COUNT(*) FROM task_result_settlements WHERE agent_id=?1 AND identity_incarnation=?2 AND result_identity=?3)",
         params![f.scope.agent_id, f.scope.identity_incarnation, id],
         |r| r.get(0),
     )?)

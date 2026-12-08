@@ -10,20 +10,20 @@ fn fresh_schema_keeps_live_tables_without_history_ack_storage() -> Result<()> {
         |row| row.get(0),
     )?;
     assert_eq!(retired_objects, 0);
-    let live_tables: usize = f.db.connection()?.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
-         AND name IN ('current_read_revisions', 'current_read_qualification')",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(live_tables, 2);
-    let live_indexes: usize = f.db.connection()?.query_row(
+    let retired_shadow_objects: usize = f.db.connection()?.query_row(
         "SELECT COUNT(*) FROM sqlite_master
-         WHERE type = 'index' AND name = 'current_read_known_address'",
+         WHERE name IN ('current_read_revisions', 'current_read_qualification', 'current_read_known_address')",
         [],
         |row| row.get(0),
     )?;
-    assert_eq!(live_indexes, 1);
+    assert_eq!(retired_shadow_objects, 0);
+    let live_tombstones: usize = f.db.connection()?.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table' AND name = 'current_read_prune_tombstones'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(live_tombstones, 1);
     let applied: usize = f.db.connection()?.query_row(
         "SELECT COUNT(*) FROM schema_migrations WHERE version = 103",
         [],

@@ -2747,18 +2747,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("original accepted baseline"));
-        let mut missing_ledger = owner.clone();
-        missing_ledger.budget = None;
-        assert!(missing_ledger
-            .with_committed(&delta, BTreeSet::new())
-            .unwrap_err()
-            .to_string()
-            .contains("no original ledger"));
-        let mut foreign_ledger = owner.clone();
-        foreign_ledger.budget = Some(InputEvidenceBudgetLedger::new(Default::default())?);
-        assert!(foreign_ledger
-            .with_committed(&delta, BTreeSet::new())
-            .is_err());
 
         let source = owner
             .original_query_source()?

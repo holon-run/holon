@@ -380,7 +380,13 @@ impl RuntimeHandle {
     ) -> Result<TaskOutputSnapshotRead> {
         anyhow::ensure!(
             read.tasks.scope.agent_id == self.inner.mutation_owner.agent_id()
-                && read.tasks.scope.identity_incarnation == self.inner.identity_incarnation,
+                && read.tasks.scope.identity_incarnation == self.inner.identity_incarnation
+                && read.inputs.as_ref().is_none_or(|inputs| {
+                    inputs
+                        .budget
+                        .as_ref()
+                        .is_some_and(|budget| budget.same_ledger(&self.inner.input_evidence_budget))
+                }),
             "Task output rendering runtime differs"
         );
         let projection = read.tasks.task_status_projection(&read.task().id)?;

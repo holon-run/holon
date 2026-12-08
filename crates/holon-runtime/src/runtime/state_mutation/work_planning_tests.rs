@@ -1088,24 +1088,6 @@ async fn scheduler_prepares_current_source_after_positive_episode_recovery_inval
         .prepare_owner_task_request(&crate::runtime::task_reads::active_task_request())
         .await?;
     let before = mutation.capture_published_root()?;
-    let alias_rows = || -> Result<Vec<(String, String, i64, Option<String>, String, String)>> {
-        let connection = runtime.inner.runtime_db.connection()?;
-        let mut query = connection.prepare("SELECT family,record_id,revision,content_digest,availability,fingerprint_json FROM input_evidence_current WHERE agent_id=?1 ORDER BY family,record_id")?;
-        let rows = query
-            .query_map([&source.agent_id], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    };
-    let aliases_before = alias_rows()?;
     let error = mutation
         .capture_scheduler_read(
             &crate::runtime::resident_work::WorkCaptureRequest::current(),
@@ -1119,7 +1101,6 @@ async fn scheduler_prepares_current_source_after_positive_episode_recovery_inval
         "{error:#}"
     );
     assert_eq!(mutation.capture_published_root()?.token, before.token);
-    assert_eq!(alias_rows()?, aliases_before);
     drop(before);
     let read = mutation
         .prepare_scheduler_read(None, Default::default(), Default::default(), runtime.now())

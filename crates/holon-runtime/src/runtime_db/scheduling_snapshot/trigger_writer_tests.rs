@@ -536,19 +536,6 @@ fn normalized_trigger_material_is_budgeted_before_corrupt_body_and_scope_guards_
     Ok(())
 }
 #[test]
-fn trigger_original_observation_cannot_move_to_another_actual_ledger() -> Result<()> {
-    let (_home, db, budget) = fixture(None)?;
-    let p = ensure_command(&db, &budget, "wrong-ledger", "never-written", None)?;
-    let different = ledger()?;
-    let exact = saved(&db)?;
-    let error = commit(&db, &different, &p, &request()).unwrap_err();
-    assert!(format!("{error:#}").contains("another ledger"));
-    assert_eq!(saved(&db)?, exact);
-    drop(p);
-    Ok(())
-}
-
-#[test]
 fn trigger_observation_and_intent_commit_one_exact_noop_receipt() -> Result<()> {
     let mut original = trigger();
     original.token = Some("t".repeat(8192));

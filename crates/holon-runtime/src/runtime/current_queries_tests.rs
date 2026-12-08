@@ -475,11 +475,7 @@ async fn current_event_interval_is_same_cut_pure_and_does_not_retain_old_root() 
     assert!(weak.upgrade().is_none());
     assert_eq!(read.events().count(), 1);
     runtime.runtime_db().transaction(|tx| {
-        tx.execute_batch(
-            "ALTER TABLE audit_events RENAME TO events_current_forbidden;
-             ALTER TABLE current_read_qualification RENAME TO qualification_current_forbidden;
-             ALTER TABLE current_read_revisions RENAME TO revisions_current_forbidden;",
-        )?;
+        tx.execute_batch("ALTER TABLE audit_events RENAME TO events_current_forbidden;")?;
         Ok(())
     })?;
     for _ in 0..4 {

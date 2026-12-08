@@ -115,8 +115,6 @@ fn rows(db: &RuntimeDb) -> Result<Vec<(String, i64)>> {
             "wait_conditions",
             "work_item_continuations",
             "task_domain_current",
-            "task_message_order_headers",
-            "input_evidence_current",
             "runtime_index_outbox",
         ]
         .iter()

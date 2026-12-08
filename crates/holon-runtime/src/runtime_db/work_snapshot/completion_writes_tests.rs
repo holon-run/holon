@@ -311,10 +311,7 @@ fn standalone_result_head_and_qualification_roll_back_with_whole_receipt_failure
         db.transaction(|tx| loader::current_coverage(tx, &scope()))?,
         before
     );
-    for (table, id_column, id) in [
-        ("briefs", "evidence_id", "rolled-back-result"),
-        ("input_evidence_current", "record_id", "rolled-back-result"),
-    ] {
+    for (table, id_column, id) in [("briefs", "evidence_id", "rolled-back-result")] {
         let count: i64 = db.connection()?.query_row(
             &format!("SELECT COUNT(*) FROM {table} WHERE {id_column}=?1"),
             [id],

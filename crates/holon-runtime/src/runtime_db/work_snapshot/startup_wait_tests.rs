@@ -204,7 +204,8 @@ fn v125_leaves_unbound_and_unsealed_seed_rows_unowned() -> Result<()> {
     )?;
     assert_eq!(unbound_owner, (None, None));
 
-    // 2. Bound identity with unsealed import_required=1 seed also stays unowned (NULL).
+    // 2. Bound identity with unsealed import_required=1 seed also stays unowned (NULL)
+    // through v125..=v133, and v134 fails closed before dropping storage_domains.
     let unsealed_dir = unbound_at_v89(true)?;
     let mut connection = Connection::open(unsealed_dir.path().join("runtime.sqlite"))?;
     for migration in MIGRATIONS.iter().filter(|m| (90..125).contains(&m.version)) {
@@ -215,15 +216,20 @@ fn v125_leaves_unbound_and_unsealed_seed_rows_unowned() -> Result<()> {
         "UPDATE episode_continuity_seeds SET import_required=1 WHERE seed_id=?1",
         [&seed],
     )?;
-    drop(connection);
-    let unsealed_db = open_legacy_dir(&unsealed_dir)?;
-    strip_retired_work_tables(&unsealed_db)?;
-    let unsealed_owner: (Option<i64>, Option<i64>) = unsealed_db.connection()?.query_row(
+    for migration in MIGRATIONS
+        .iter()
+        .filter(|m| (125..=133).contains(&m.version))
+    {
+        apply_migration(&mut connection, migration)?;
+    }
+    let unsealed_owner: (Option<i64>, Option<i64>) = connection.query_row(
         "SELECT identity_incarnation, work_publication_revision FROM wait_conditions WHERE wait_condition_id='fixed-legacy-wait'",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     assert_eq!(unsealed_owner, (None, None));
+    drop(connection);
+    assert!(open_legacy_dir(&unsealed_dir).is_err());
     Ok(())
 }
 

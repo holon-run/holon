@@ -182,8 +182,7 @@ async fn image_recent64_full_body_is_sql_free_ordered_and_held_to_last_source() 
         "finite input must not retain the entire Root"
     );
     runtime.runtime_db().transaction(|tx| {
-        tx.execute_batch("ALTER TABLE tool_executions RENAME TO image_forbidden_tools;
-                          ALTER TABLE input_evidence_current RENAME TO image_forbidden_qualifications;")?;
+        tx.execute_batch("ALTER TABLE tool_executions RENAME TO image_forbidden_tools;")?;
         Ok(())
     })?;
     let mut output = brief(&turn);
@@ -311,36 +310,12 @@ async fn qualified_prompt_observations_finish_while_the_writer_is_held() -> Resu
 #[tokio::test]
 async fn image_read_initializes_a_missing_empty_query_cursor() -> Result<()> {
     let (runtime, _home, turn) = fixture().await?;
-    runtime.runtime_db().transaction(|tx| {
-        // Model a preexisting agent with no birth inventory for this query.
-        tx.execute(
-            "DELETE FROM input_query_birth_members WHERE agent_id='image-inputs'",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM input_query_birth_cursors WHERE agent_id='image-inputs'",
-            [],
-        )?;
-        Ok(())
-    })?;
     let token = runtime.inner.mutation_owner.capture()?.unwrap().token;
     assert!(runtime
         .read_generated_image_inputs(&turn)
         .await?
         .tools
         .is_empty());
-    runtime.runtime_db().read_for_preparation(|tx| {
-        let count: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM input_query_birth_cursors WHERE agent_id='image-inputs'",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            count, 0,
-            "read path must derive missing cursor without sidecar backfill"
-        );
-        Ok(())
-    })?;
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         token

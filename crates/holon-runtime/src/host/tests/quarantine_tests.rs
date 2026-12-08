@@ -1098,32 +1098,27 @@ async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> any
 
     let history = |connection: &rusqlite::Connection| {
         [
-                "SELECT json_array(message_id, payload_json, content_hash) FROM messages
+            "SELECT json_array(message_id, payload_json, content_hash) FROM messages
                  WHERE agent_id=?1 AND message_id GLOB 'legacy-msg-*' ORDER BY message_id",
-                "SELECT json_array(family, record_id, content_digest, fingerprint_json)
-                 FROM input_evidence_current WHERE agent_id=?1
-                 AND (record_id GLOB 'legacy-msg-*' OR record_id GLOB 'legacy-turn-*')
-                 ORDER BY family, record_id",
-                "SELECT json_array(source_message_id, metadata_json, content_digest)
-                 FROM input_evidence_execution_current_sources
-                 WHERE agent_id=?1 AND source_message_id GLOB 'legacy-msg-*' ORDER BY source_message_id",
-                "SELECT json_array(message_id, turn_id) FROM conversation_input_assignments
+            "SELECT json_array(turn_id, payload_json) FROM turn_records
+                 WHERE agent_id=?1 AND turn_id GLOB 'legacy-turn-*' ORDER BY turn_id",
+            "SELECT json_array(message_id, turn_id) FROM conversation_input_assignments
                  WHERE agent_id=?1 AND message_id GLOB 'legacy-msg-*' ORDER BY message_id",
-            ]
-            .into_iter()
-            .map(|sql| {
-                let mut statement = connection.prepare(sql)?;
-                let rows = statement
-                    .query_map([agent_id], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()
+        ]
+        .into_iter()
+        .map(|sql| {
+            let mut statement = connection.prepare(sql)?;
+            let rows = statement
+                .query_map([agent_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
     };
     let before = history(&tx)?;
     assert_eq!(
         before.iter().map(Vec::len).collect::<Vec<_>>(),
-        [72, 141, 72, 67]
+        [72, 69, 67]
     );
     tx.commit()?;
     drop(connection);

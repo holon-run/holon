@@ -4889,7 +4889,8 @@ fn retire_storage_domains(transaction: &Transaction<'_>) -> Result<()> {
     if !incomplete.is_empty() {
         bail!(
             "cannot retire storage_domains at migration v{STORAGE_DOMAINS_RETIREMENT_VERSION}: \
-             incomplete or non-db cutover rows remain: {}",
+             incomplete or non-db cutover rows remain: {}; start the runtime on a pre-v{STORAGE_DOMAINS_RETIREMENT_VERSION} \
+             release to finish legacy storage cutover before upgrading",
             incomplete.join(", ")
         );
     }
@@ -4915,7 +4916,9 @@ fn retire_storage_domains(transaction: &Transaction<'_>) -> Result<()> {
         if unsealed_seeds > 0 {
             bail!(
                 "cannot retire storage_domains at migration v{STORAGE_DOMAINS_RETIREMENT_VERSION}: \
-                 unsealed legacy episode continuity import seeds remain (count={unsealed_seeds})"
+                 unsealed legacy episode continuity import seeds remain (count={unsealed_seeds}); \
+                 start the runtime on a pre-v{STORAGE_DOMAINS_RETIREMENT_VERSION} release to seal legacy \
+                 episode continuity imports before upgrading"
             );
         }
     }

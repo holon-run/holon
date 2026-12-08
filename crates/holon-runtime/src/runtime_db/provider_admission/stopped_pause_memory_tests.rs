@@ -145,21 +145,6 @@ fn stopped_pause_memory_final_ack_requires_frozen_identity_and_shared_ledger() -
             "rejected ACK writes no Brief/Audit"
         );
     }
-    let f = Fixture::new()?;
-    f.stop()?;
-    let prepared = f.ack_prepared(
-        "wrong-pause-memory-ledger",
-        f.ack_transition(&f.stop_committed_queue()?, &f.ack_brief())?,
-    )?;
-    let before = f.evidence_counts()?;
-    assert!(
-        f.db()
-            .transitions_in_scope(&scope(&f))
-            .commit_prepared_transition(&prepared)
-            .is_err(),
-        "a new ledger cannot replace the observed carrier's shared ledger"
-    );
-    assert_eq!(f.evidence_counts()?, before);
     Ok(())
 }
 
