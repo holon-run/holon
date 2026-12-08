@@ -850,9 +850,13 @@ Each threshold component resolves independently: an explicit new key wins,
 otherwise the corresponding explicitly configured legacy key (config file or
 `HOLON_COMMAND_TASK_MIN_FREE_DISK_*` environment variable), otherwise the
 default above. An explicit zero overrides a legacy value and disables that
-component. The per-filesystem warning threshold is the greater of the byte
-threshold and the percentage of total bytes; setting both components to zero
-keeps sampling on but disables low-space warnings.
+component. When neither component is configured, the warning threshold per
+filesystem is the smaller of 5 GiB and 10% of total bytes (rounded up). If
+either component is configured, the previous rule still applies: take the
+greater of the resolved byte threshold and the resolved percentage of total
+bytes (rounded up). Setting both components to zero keeps sampling on but
+disables low-space warnings. The effective per-filesystem threshold is
+reported in daemon health/status as `threshold_bytes`.
 
 ## Agent Template Remote Sources
 

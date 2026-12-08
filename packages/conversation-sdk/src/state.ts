@@ -16,7 +16,6 @@ import type {
   ConversationStateLimits,
   ConversationStreamBatch,
   ConversationSummaryResponse,
-  ConversationSystemNotice,
   ConversationTurnSummary,
   DetailCoverage,
   PendingInput,
@@ -45,7 +44,6 @@ export interface ConversationStateView {
   readonly scope: ConversationScope | null;
   readonly turns: readonly ConversationTurnSummary[];
   readonly pending_inputs: readonly PendingInput[];
-  readonly system_notices?: readonly ConversationSystemNotice[];
   readonly details: readonly ConversationDetailView[];
   readonly next_before_cursor: ConversationHistoryCursor | null;
   readonly has_more: boolean;
@@ -79,7 +77,6 @@ interface MutableConversationState {
   liveTurnOrder: string[];
   pendingInputs: Map<string, PendingInput>;
   pendingInputTombstones: Map<string, number>;
-  systemNotices: readonly ConversationSystemNotice[];
   details: Map<string, MutableDetail>;
   detailOrder: string[];
   nextBeforeCursor: ConversationHistoryCursor | null;
@@ -114,7 +111,6 @@ export class ConversationProtocolState {
     next.hasMore = snapshot.has_more;
     next.checkpoint = snapshot.snapshot_cursor;
     next.throughSeq = snapshot.snapshot_through_seq;
-    next.systemNotices = snapshot.system_notices ?? [];
 
     for (const turn of snapshot.turns) {
       next.loadedTurnIds.add(turn.turn_id);
@@ -335,7 +331,6 @@ export class ConversationProtocolState {
       scope: this.#state.scope,
       turns,
       pending_inputs: pendingInputs,
-      ...(this.#state.systemNotices.length > 0 ? { system_notices: this.#state.systemNotices } : {}),
       details,
       next_before_cursor: this.#state.nextBeforeCursor,
       has_more: this.#state.hasMore,
@@ -365,7 +360,6 @@ function emptyState(): MutableConversationState {
     liveTurnOrder: [],
     pendingInputs: new Map(),
     pendingInputTombstones: new Map(),
-    systemNotices: [],
     details: new Map(),
     detailOrder: [],
     nextBeforeCursor: null,
@@ -387,7 +381,6 @@ function cloneState(
     liveTurnOrder: [...source.liveTurnOrder],
     pendingInputs: new Map(source.pendingInputs),
     pendingInputTombstones: new Map(source.pendingInputTombstones),
-    systemNotices: source.systemNotices,
     details: new Map(
       [...source.details].map(([turnId, detail]) => [
         turnId,

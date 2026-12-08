@@ -6117,16 +6117,6 @@ export interface components {
                 snapshot_cursor: string;
                 /** Format: uint64 */
                 snapshot_through_seq: number;
-                /**
-                 * @description Up to eight of the newest display-only system notices, newest first.
-                 *      Independent of the turn window and not delivered by the change stream.
-                 */
-                system_notices?: {
-                    created_at: string;
-                    message_id: string;
-                    subsystem: string;
-                    text: string;
-                }[];
                 turns: {
                     attention?: ({
                         /** @constant */
@@ -6826,16 +6816,6 @@ export interface components {
             snapshot_cursor: string;
             /** Format: uint64 */
             snapshot_through_seq: number;
-            /**
-             * @description Up to eight of the newest display-only system notices, newest first.
-             *      Independent of the turn window and not delivered by the change stream.
-             */
-            system_notices?: {
-                created_at: string;
-                message_id: string;
-                subsystem: string;
-                text: string;
-            }[];
             turns: {
                 attention?: ({
                     /** @constant */

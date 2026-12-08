@@ -312,19 +312,10 @@ export interface ConversationSummaryResult {
   readonly etag: string | null;
 }
 
-export interface ConversationSystemNotice {
-  readonly message_id: string;
-  readonly created_at: string;
-  readonly subsystem: string;
-  readonly text: string;
-}
-
 export interface ConversationSummaryResponse extends ConversationBoundary {
   readonly turns: readonly ConversationTurnSummary[];
   readonly active_turns: readonly ConversationTurnSummary[];
   readonly pending_inputs: readonly PendingInput[];
-  /** Display-only evidence from the snapshot, independent of turn history. */
-  readonly system_notices?: readonly ConversationSystemNotice[];
   readonly next_before_cursor: ConversationHistoryCursor | null;
   readonly has_more: boolean;
   readonly next_after_cursor?: ConversationHistoryCursor | null;

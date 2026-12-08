@@ -11,17 +11,21 @@ use holon_client::wire::{
     DaemonDiskFilesystemStatus, DaemonDiskMonitorStatus, DaemonDiskPressure,
     DaemonDiskSampleResult, DaemonDiskStorageRole,
 };
-use tokio::time::Instant;
+use tokio::{sync::mpsc, time::Instant};
 
-use super::RuntimeHost;
+use super::{PublicAgentError, RuntimeHost};
 use crate::{
-    config::DaemonDiskMonitorConfig,
+    config::{DaemonDiskMonitorConfig, DaemonDiskThresholdSource},
     daemon::RuntimeServiceHandle,
     types::{AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority},
 };
 
 type Role = DaemonDiskStorageRole;
 type Pressure = DaemonDiskPressure;
+
+// Buffer whole sampling rounds so a round with many mounts fits in one slot.
+const ALERT_BUFFER_ROUNDS: usize = 8;
+const ALERT_TARGET_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransitionKind {
@@ -76,6 +80,17 @@ struct Sample {
     space: Option<(u64, u64)>,
 }
 
+fn effective_threshold(config: DaemonDiskMonitorConfig, total: u64) -> u64 {
+    if config.warn_free_bytes_source == DaemonDiskThresholdSource::Default
+        && config.warn_free_percent_source == DaemonDiskThresholdSource::Default
+    {
+        return config.warn_free_bytes.min(total.div_ceil(10));
+    }
+
+    let percent = (u128::from(total) * u128::from(config.warn_free_percent)).div_ceil(100) as u64;
+    config.warn_free_bytes.max(percent)
+}
+
 impl Monitor {
     fn snapshot(&self, config: DaemonDiskMonitorConfig) -> DaemonDiskMonitorStatus {
         DaemonDiskMonitorStatus {
@@ -109,9 +124,7 @@ impl Monitor {
                 pressure: previous.map_or(Pressure::Unknown, |s| s.pressure),
             };
             if let Some((available, total)) = sample.space {
-                let percent =
-                    (u128::from(total) * u128::from(config.warn_free_percent)).div_ceil(100) as u64;
-                let threshold = config.warn_free_bytes.max(percent);
+                let threshold = effective_threshold(config, total);
                 let low = available < threshold;
                 let was_low = status.pressure == Pressure::Low;
                 status.result = DaemonDiskSampleResult::Ok;
@@ -272,8 +285,25 @@ impl RuntimeHost {
     async fn run_disk_monitor_with_probe(
         &self,
         service: RuntimeServiceHandle,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        probe: impl Fn() -> (DateTime<Utc>, Vec<Sample>) + Send + Sync + 'static,
+    ) {
+        let (alerts, pending) = mpsc::channel(ALERT_BUFFER_ROUNDS);
+        // Drive delivery independently, but drop it when sampling exits so a
+        // pending agent bootstrap cannot outlive daemon shutdown.
+        tokio::select! {
+            biased;
+            _ = self.run_disk_sampling(service, shutdown, probe, alerts) => {}
+            _ = self.run_disk_alert_delivery(pending) => {}
+        }
+    }
+
+    async fn run_disk_sampling(
+        &self,
+        service: RuntimeServiceHandle,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
         probe: impl Fn() -> (DateTime<Utc>, Vec<Sample>) + Send + Sync + 'static,
+        alerts: mpsc::Sender<Vec<Transition>>,
     ) {
         let probe = std::sync::Arc::new(probe);
         let mut settings = self.inner.registry.subscribe_disk_monitor_config();
@@ -312,8 +342,18 @@ impl RuntimeHost {
                         Ok((sampled_at, samples)) => {
                             let transitions = monitor.observe(config, sampled_at, samples);
                             service.set_disk_monitor_status(monitor.snapshot(config));
-                            for transition in transitions {
-                                self.report_disk_transition(transition).await;
+                            for transition in &transitions {
+                                log_disk_transition(transition);
+                            }
+                            if !transitions.is_empty() {
+                                if let Err(error) = alerts.try_send(transitions) {
+                                    for transition in error.into_inner() {
+                                        tracing::warn!(
+                                            event = transition.kind.event(),
+                                            "daemon disk alert delivery queue unavailable"
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(error) => tracing::warn!(%error, "daemon disk monitor worker failed"),
@@ -352,60 +392,80 @@ impl RuntimeHost {
         (sampled_at, sample_filesystems(&LocalSampler, paths))
     }
 
-    async fn report_disk_transition(&self, transition: Transition) {
-        let sample = &transition.sample;
-        let event = transition.kind.event();
-        if transition.kind == TransitionKind::LowSpace {
-            tracing::warn!(
-                event,
-                roles = ?sample.roles,
-                sampled_at = %sample.sampled_at,
-                available_bytes = sample.available_bytes,
-                total_bytes = sample.total_bytes,
-                threshold_bytes = sample.threshold_bytes,
-                "daemon filesystem is low on available disk space"
-            );
-        } else {
-            tracing::info!(
-                event,
-                roles = ?sample.roles,
-                sampled_at = %sample.sampled_at,
-                available_bytes = sample.available_bytes,
-                total_bytes = sample.total_bytes,
-                threshold_bytes = sample.threshold_bytes,
-                "daemon filesystem recovered from low disk space"
-            );
-        }
-
-        let host = self.clone();
-        let delivery =
-            tokio::task::spawn_blocking(move || host.deliver_disk_notice(&transition)).await;
-        match delivery {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                tracing::debug!(event, "daemon disk notice has no active default agent")
-            }
-            Ok(Err(error)) => tracing::warn!(event, %error, "daemon disk notice delivery failed"),
-            Err(error) => {
-                tracing::warn!(event, %error, "daemon disk notice delivery worker failed")
+    async fn run_disk_alert_delivery(&self, mut pending: mpsc::Receiver<Vec<Transition>>) {
+        while let Some(transitions) = pending.recv().await {
+            for transition in transitions {
+                let event = transition.kind.event();
+                match self.deliver_disk_alert(&transition).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!(event, "daemon disk alert has no active default agent")
+                    }
+                    Err(error) => {
+                        tracing::warn!(event, %error, "daemon disk alert delivery failed")
+                    }
+                }
             }
         }
     }
 
-    fn deliver_disk_notice(&self, transition: &Transition) -> Result<bool> {
-        let config = self.config();
-        persist_notice(self.runtime_db(), &config.default_agent_id, transition)
+    async fn deliver_disk_alert(&self, transition: &Transition) -> Result<bool> {
+        let agent_id = self.config().default_agent_id.clone();
+        if agent_id.is_empty() {
+            return Ok(false);
+        }
+        let target = tokio::time::timeout(
+            ALERT_TARGET_TIMEOUT,
+            self.get_agent_for_operator_prompt(&agent_id),
+        )
+        .await
+        .context("timed out waiting for the default disk alert target")?;
+        let runtime = match target {
+            Ok(runtime) => runtime,
+            Err(
+                PublicAgentError::NotFound { .. }
+                | PublicAgentError::Deleting { .. }
+                | PublicAgentError::Deleted { .. }
+                | PublicAgentError::Stopped { .. },
+            ) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        // A wake hint coalesces while the agent is busy. Queue each transition
+        // separately so recovery cannot overwrite a pending low-space alert.
+        runtime
+            .enqueue(disk_alert_message(&agent_id, transition)?)
+            .await?;
+        Ok(true)
     }
 }
 
-fn persist_notice(
-    db: &crate::runtime_db::RuntimeDb,
-    agent_id: &str,
-    transition: &Transition,
-) -> Result<bool> {
-    if agent_id.is_empty() {
-        return Ok(false);
+fn log_disk_transition(transition: &Transition) {
+    let sample = &transition.sample;
+    let event = transition.kind.event();
+    if transition.kind == TransitionKind::LowSpace {
+        tracing::warn!(
+            event,
+            roles = ?sample.roles,
+            sampled_at = %sample.sampled_at,
+            available_bytes = sample.available_bytes,
+            total_bytes = sample.total_bytes,
+            threshold_bytes = sample.threshold_bytes,
+            "daemon filesystem is low on available disk space"
+        );
+    } else {
+        tracing::info!(
+            event,
+            roles = ?sample.roles,
+            sampled_at = %sample.sampled_at,
+            available_bytes = sample.available_bytes,
+            total_bytes = sample.total_bytes,
+            threshold_bytes = sample.threshold_bytes,
+            "daemon filesystem recovered from low disk space"
+        );
     }
+}
+
+fn disk_alert_message(agent_id: &str, transition: &Transition) -> Result<MessageEnvelope> {
     let sample = &transition.sample;
     let event = transition.kind.event();
     let summary = match transition.kind {
@@ -445,19 +505,7 @@ fn persist_notice(
         "available_bytes": available,
         "threshold_bytes": threshold,
     }));
-    // This is conversation evidence, not ingress. Do not load an agent,
-    // enqueue anything, or publish a scheduler/event wake.
-    db.transaction_once(|tx| {
-            let active: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id = ?1 AND status = 'active')",
-                [agent_id],
-                |row| row.get(0),
-            )?;
-            if active {
-                crate::runtime_db::evidence::append_message_tx(tx, &message)?;
-            }
-            Ok(active)
-        })
+    Ok(message)
 }
 
 #[cfg(holon_lib_test_shard = "d")]
