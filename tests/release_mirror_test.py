@@ -237,6 +237,62 @@ class OssPublicationTest(unittest.TestCase):
         self.assertNotIn(LATEST, self.server.objects)
 
 
+class OssSigningTest(unittest.TestCase):
+    def test_wire_authorization_known_answers(self):
+        # Fixed test credentials only. Expected signatures were generated with
+        # OpenSSL over literal canonical requests, cross-checked against the
+        # Alibaba OSS Python SDK V2 V4 rules (signer/v4.py @ df3759a0bf98).
+        now = datetime(2026, 12, 7, 1, 2, 3, tzinfo=timezone.utc)
+        session = oidc.Session(
+            "fixture-key", "fixture-secret", "fixture-session-token",
+            now + timedelta(hours=1),
+        )
+        client = oss.OssClient("fixture-bucket", "cn-hangzhou", "mirror/", session)
+        conn = Mock()
+        conn.getresponse.side_effect = [
+            FixtureResponse(200, **{
+                "x-oss-object-type": "Appendable",
+                "x-oss-storage-class": "Standard",
+                "x-oss-next-append-position": "2",
+                "content-length": "2",
+            }),
+            FixtureResponse(200, **{"x-oss-next-append-position": "3"}),
+            FixtureResponse(200),
+        ]
+        with patch.object(oss, "datetime") as clock, patch.object(
+            oss.http.client, "HTTPSConnection", return_value=conn,
+        ) as https:
+            clock.now.return_value = now
+            self.assertEqual(client.position(), 2)
+            client.append(2)
+            client.put("releases/v1.10.0/fixture asset+1.tar.gz", b"asset", 5, fixed=True)
+
+        self.assertEqual(https.call_count, 3)
+        for call in https.call_args_list:
+            self.assertEqual(call.args[0], "fixture-bucket.oss-cn-hangzhou.aliyuncs.com")
+        vectors = (
+            ("HEAD", "/mirror/.holon-mirror/lease-v1", None,
+             "79f2db4755ffb9ec73b765db5e4fd7e1e38502212def29b59c6f0651a2b53b9e"),
+            ("POST", "/mirror/.holon-mirror/lease-v1?append&position=2", b"\n",
+             "9b89dee7eb88dcb8e23c1456904d1e4bff5ef8d1064b49f51aed2f9bf4fbf43c"),
+            ("PUT", "/mirror/releases/v1.10.0/fixture%20asset%2B1.tar.gz", b"asset",
+             "bea9370229534d3537cce6e3673e7f8216854acdf8c0ec105604106531a648ec"),
+        )
+        self.assertEqual(conn.request.call_count, len(vectors))
+        for request, (method, path, body, signature) in zip(conn.request.call_args_list, vectors):
+            with self.subTest(method=method):
+                self.assertEqual(request.args, (method, path))
+                self.assertEqual(request.kwargs["body"], body)
+                headers = request.kwargs["headers"]
+                self.assertEqual(headers["x-oss-security-token"], "fixture-session-token")
+                self.assertEqual(headers.get("x-oss-forbid-overwrite"), "true" if method == "PUT" else None)
+                self.assertEqual(
+                    headers["Authorization"],
+                    "OSS4-HMAC-SHA256 Credential=fixture-key/"
+                    f"20261207/cn-hangzhou/oss/aliyun_v4_request,Signature={signature}",
+                )
+
+
 class OidcTest(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 7, tzinfo=timezone.utc)

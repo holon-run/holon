@@ -225,7 +225,9 @@ An unknown name fails without requesting OIDC or downloading assets. A valid
 target does not change the upstream Release. The selected target and trigger
 together resolve to one of three pre-created GitHub environments; see the
 mapping table under OIDC identity and staged enablement. Leave the target
-unset until the rehearsal prerequisites below are ready.
+unset until the rehearsal prerequisites below are ready. For the production
+target `aliyun-oss`: **Do not set it yet.** The production prerequisites
+below also apply to the first manual production run.
 
 All keys below are relative to the mirror base (which may include a prefix).
 There is no root-level `latest.json` or alternate pointer.
@@ -349,10 +351,12 @@ and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/put
    two subjects plus the audience (`environment:aliyun-oss` and
    `environment:aliyun-oss-manual`); the rehearsal role's trust policy
    matches only `environment:aliyun-oss-rehearsal`. Do not merge the two
-   policies. The ref and workflow binding that the subject no longer carries
-   is enforced by the job-level `main` gate, the environment deployment
-   branch rules above, and the in-process claim checks (`ref`,
-   `workflow_ref`) in `scripts/release_mirror/oidc.py`.
+   policies. The environment deployment branch rules are the GitHub-side
+   restriction to `main`. The job-level `main` gate and the in-process claim
+   checks (`ref`, `workflow_ref`) are defense in depth, not RAM-side
+   restrictions. Default `sub` does not distinguish workflow files. A
+   custom subject would require a repository-wide template change affecting
+   other OIDC consumers; it is not enabled for production or rehearsal.
 3. Use environment variables (GitHub Environment **Variables**, not secrets)
    from the following table. There is no long-lived key or fallback. Set
    `*_PROTECTED_READY=1` only after the three environments exist with their
@@ -386,16 +390,22 @@ and [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/put
    GitHub token or OSS response. If the real subject differs from the value
    asserted here, keep production disabled and escalate to the release owner
    and operator.
-5. Production enablement is two-stage and stays closed until each stage's
-   evidence exists. First, with `HOLON_RELEASE_MIRROR_AUTOMATIC` still unset,
-   select `aliyun-oss` and dispatch an already published stable tag from
-   `main`: this runs in `aliyun-oss-manual` with required reviewers,
-   attended, and archives its own evidence (tag, run URL, verification
-   results). Second, only after rehearsal and release-owner sign-off, the
-   real desensitized claims confirm the subject value, the RAM trust
-   matches it exactly, and all three environments are pre-created and
-   pinned to `main`, set `HOLON_RELEASE_MIRROR_AUTOMATIC=1` to open the
-   automatic `workflow_run` path through `aliyun-oss`. Keep the
+5. Before selecting `aliyun-oss` at all, complete rehearsal, review the
+   real redacted claim evidence and exact RAM audience/subject policies,
+   and confirm all three environments have been pre-created and pinned to
+   `main`. Obtain release-owner sign-off on these prerequisites and on the
+   remaining workflow-identity limitation. If server-side workflow binding
+   is still required and has not been demonstrated, keep production
+   disabled and escalate to the operator; matching default `sub` is not
+   evidence of such binding.
+
+   After those prerequisites are met, keep `HOLON_RELEASE_MIRROR_AUTOMATIC`
+   unset, select `aliyun-oss`, and dispatch an already published stable
+   tag from `main`. This runs in `aliyun-oss-manual` with required
+   reviewers. Run it attended and archive the tag, run URL, and
+   verification results. Only after the manual verification passes, set
+   `HOLON_RELEASE_MIRROR_AUTOMATIC=1` to open the automatic `workflow_run`
+   path through `aliyun-oss`. Keep the
    `aliyun-oss-manual` reviewers on permanently as the break-glass channel;
    never open the automatic path while the first manual production
    verification is still pending. CDN and public download acceptance are
