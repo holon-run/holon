@@ -1456,7 +1456,10 @@ fn xiaomi_v26_reasoning_controls_are_route_scoped() {
             let endpoint_id = ProviderEndpointId::parse(endpoint).unwrap();
             let route_ref = ModelRouteRef::parse(&format!("xiaomi@{endpoint}/{model}")).unwrap();
             if model == "mimo-v2.6-pro-ultraspeed" && endpoint == "token-plan" {
-                assert!(catalog.get_route(&route_ref).is_none());
+                // 2026-12-09: the token-plan route was adopted from the
+                // official Xiaomi Token Plan subscription listing; effort
+                // options remain scoped to the default endpoint.
+                assert!(catalog.get_route(&route_ref).is_some());
                 assert!(reasoning_effort_options(
                     &model_ref,
                     Some(&endpoint_id),
@@ -2870,7 +2873,7 @@ fn volcengine_catalog_respects_anthropic_compatible_output_limits() {
 }
 
 #[test]
-fn retired_xiaomi_chat_ids_do_not_remove_aggregator_or_ultraspeed_models() {
+fn retired_xiaomi_chat_ids_do_not_remove_aggregator_models() {
     for catalog in [curated_catalog(), BuiltInModelCatalog::new()] {
         for id in ["mimo-v2.5-pro", "mimo-v2.5"] {
             assert!(catalog
@@ -2899,8 +2902,15 @@ fn retired_xiaomi_chat_ids_do_not_remove_aggregator_or_ultraspeed_models() {
         }
     }
     let catalog = BuiltInModelCatalog::new();
+    // 2026-12-09: mimo-v2.5-pro-ultraspeed itself was retired (official
+    // V2.5 series retirement effective 2026-10-21 plus the upstream
+    // removal); mimo-v2.6-pro-ultraspeed is the surviving ultraspeed
+    // model and is now also routed on token-plan.
     assert!(catalog
         .get(&ModelRef::parse("xiaomi/mimo-v2.5-pro-ultraspeed").unwrap())
+        .is_none());
+    assert!(catalog
+        .get(&ModelRef::parse("xiaomi/mimo-v2.6-pro-ultraspeed").unwrap())
         .is_some());
 }
 

@@ -1,12 +1,11 @@
 # models.dev refresh summary
 
-- Supplement models: 70 (drafted this run: 11, retained: 59, removed: 2)
+- Supplement models: 70 (drafted this run: 10, retained: 60, removed: 2)
 - Deferred candidates: 139 (not auto-drafted; see below)
 - Mapped providers without auto-supplement (aggregators etc.): 9
 
 ## Auto-drafted supplement models
 
-- `dashscope/glm-5.4` — GLM-5.4 (context 1048576, reasoning true, image input true)
 - `dashscope/mindlab/macaron-v1.1-coding-venti` — Macaron V1.1 Coding Venti (context 1048576, reasoning true, image input true)
 - `dashscope/mindlab/macaron-v1.1-venti` — Macaron V1.1 Venti (context 1048576, reasoning true, image input false)
 - `dashscope/mindlab/macaron-v1.1-venti-pro` — Macaron V1.1 Venti Pro (context 1048576, reasoning true, image input true)
@@ -15,7 +14,7 @@
 - `openai/gpt-6.2-astra-healthcare` — GPT-6.2 Astra Healthcare (context 1050000, reasoning true, image input true)
 - `openai/gpt-6.2-sol-healthcare` — GPT-6.2 Sol Healthcare (context 1050000, reasoning true, image input true)
 - `stepfun/step-5` — Step 5 (context 1000000, reasoning true, image input true)
-- `volcengine/glm-5-4-261123` — GLM-5.4 (context 1000000, reasoning true, image input true)
+- `volcengine/glm-5-4-261123` — GLM-5.4 (context 1048576, reasoning true, image input true)
 - `volcengine/kimi-k3-1-pro-261024` — Kimi K3.1 Pro (context 1048576, reasoning true, image input true)
 
 ## Removed from previous supplement
@@ -69,7 +68,7 @@
 
 ## Route metadata review (offline)
 
-Routes: 592; unknown context: 222; unknown output ceiling: 243.
+Routes: 591; unknown context: 220; unknown output ceiling: 241.
 Runtime output policy is not output capacity. Existing builtin fields are not automatically overwritten.
 
 | Route | Upstream source | Fields requiring review |
@@ -124,7 +123,7 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `volcengine@default/deepseek-v4-1-flash-260910` | `volcengine/deepseek-v4-1-flash-260910` | context_window_tokens, max_output_tokens_upper_limit |
 | `volcengine@default/deepseek-v4-1-flash-261017` | `volcengine/deepseek-v4-1-flash-261017` | context_window_tokens, max_output_tokens_upper_limit |
 | `volcengine@default/deepseek-v4-1-flash-economy-261017` | `volcengine/deepseek-v4-1-flash-economy-261017` | context_window_tokens, max_output_tokens_upper_limit |
-| `volcengine@default/doubao-seed-2-0-pro-260215` | `volcengine/doubao-seed-2-0-pro-260215` | max_output_tokens_upper_limit |
+| `volcengine@default/doubao-seed-2-0-pro-260215` | `volcengine/doubao-seed-2-0-pro-260215` | context_window_tokens, max_output_tokens_upper_limit |
 | `volcengine@default/doubao-seed-2-1-lite-260915` | `volcengine/doubao-seed-2-1-lite-260915` | context_window_tokens, max_output_tokens_upper_limit |
 | `volcengine@default/doubao-seed-2-1-pro-260628` | `volcengine/doubao-seed-2-1-pro-260628` | context_window_tokens |
 | `volcengine@default/doubao-seed-2-1-pro-260915` | `volcengine/doubao-seed-2-1-pro-260915` | context_window_tokens, max_output_tokens_upper_limit |
@@ -212,7 +211,6 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `opencode-go@default/hy3` | Unknown | Unknown | opencode-go@default/hy3: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `opencode-go@default/hy4` | Unknown | Unknown | opencode-go@default/hy4: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `opencode-go@default/hy4-flash` | Unknown | Unknown | opencode-go@default/hy4-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
-| `opencode-go@default/hy4-preview` | Unknown | Unknown | opencode-go@default/hy4-preview: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `opencode-go@default/iceman-contributor-free` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
 | `opencode-go@default/kimi-k3` | Unknown | Unknown | opencode-go@default/kimi-k3: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `opencode-go@default/kimi-k3.1-pro` | Unknown | Unknown | opencode-go@default/kimi-k3.1-pro: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
@@ -239,7 +237,6 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `opencode-go@messages/hy3` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
 | `opencode-go@messages/hy4` | Unknown | Unknown | Only native Go Chat Hy4 context/output ceiling, vision and none/high effort are independently evidenced. Translated Messages/Responses keep unknown capacity, disabled vision/reasoning and agent_turn=false until their protocol-specific tool semantics are reviewed; native limits are not inherited. |
 | `opencode-go@messages/hy4-flash` | Unknown | Unknown | opencode-go@messages/hy4-flash-free: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check. |
-| `opencode-go@messages/hy4-preview` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
 | `opencode-go@messages/iceman-contributor-free` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
 | `opencode-go@messages/kimi-k3` | Unknown | Unknown | opencode-go@messages/kimi-k3: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check. |
 | `opencode-go@messages/kimi-k3.1-pro` | Unknown | Unknown | opencode-go@messages/kimi-k3.1-pro: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check. |
@@ -425,11 +422,11 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 - `byteplus@coding`: 13 checked-in routes; not proof of live subscription support.
 - `dashscope@coding-plan`: 13 checked-in routes; not proof of live subscription support.
 - `dashscope@coding-plan-intl`: 6 checked-in routes; not proof of live subscription support.
-- `dashscope@token-plan`: 27 checked-in routes; not proof of live subscription support.
+- `dashscope@token-plan`: 28 checked-in routes; not proof of live subscription support.
 - `deepseek@responses`: 3 checked-in routes; not proof of live subscription support.
 - `minimax-cn@m-plan`: 2 checked-in routes; not proof of live subscription support.
 - `minimax@m-plan`: 2 checked-in routes; not proof of live subscription support.
-- `opencode-go@messages`: 27 checked-in routes; not proof of live subscription support.
+- `opencode-go@messages`: 26 checked-in routes; not proof of live subscription support.
 - `stepfun@plan`: 5 checked-in routes; not proof of live subscription support.
 - `tencent-tokenhub@messages`: 35 checked-in routes; not proof of live subscription support.
 - `tencent-tokenhub@responses`: 27 checked-in routes; not proof of live subscription support.

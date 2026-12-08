@@ -9,6 +9,62 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-09 incremental review
+
+The December 9 Beijing cycle pinned the live `models.dev` payload
+(SHA-256 `3544ccc381b3cca7db0c13badd1ebe0ddd69dec9903111f8c98a2731013106e8`,
+6,887,118 bytes, sampled **December 8, 2026 20:31 UTC**) against main
+`27f9af6b5`. The pinned refresh (with `--supplement-path`) reported 10 drafted,
+60 retained, 2 removed, 139 deferred.
+
+Two Xiaomi route changes were adopted. **Adopted:
+`xiaomi@token-plan/mimo-v2.6-pro-ultraspeed`.** The official Xiaomi Token Plan
+subscription pages (personal and team, archived 2026-12-08) list
+`mimo-v2.6-pro-ultraspeed` in the Pro/Max tiers with pricing, and the two pages
+agree. This supersedes the 2026-10-16 exclusion whose FAQ source said Token
+Plan did not yet support ultraspeed models. Reasoning-effort options stay
+default-endpoint-scoped: the cycle captured no token-plan-specific effort
+evidence, so the new route keeps an empty effort list rather than extending
+the default-endpoint effort table.
+
+**Retired: `xiaomi/mimo-v2.5-pro-ultraspeed`** (the supplement model, its
+implicit default route, and the token-plan route). Official Xiaomi pages state
+the V2.5/V2.5-Pro model IDs stopped working with the V2.5 series retirement
+effective 2026-10-21, the models page no longer lists the v2.5 series, and the
+pinned upstream payload removed the model (v2.6-pro-ultraspeed succeeds it).
+This resolves the MissingUpstream defers that preserved the route in the
+12-02/12-05/12-08 cycles.
+
+The 12-08 follow-up member-level baseline check is complete: the archived
+opencode Go limits table (30 members) again lists neither `hy3` nor
+`beam-free`, while `beam-contributor` is listed; the pinned upstream payload
+still carries undeprecated `hy3`/`beam-free` entries, and Tencent's `hy3`
+retirement takes effect 2026-12-30. The four opt-in translation routes are
+retained; recheck at the 12-30 retirement date.
+
+Other signals, all deferred or declined: the ten repeat drafted candidates
+(3 macaron v1.1, 4 openai healthcare, stepfun step-5, and the volcengine
+internal dated ids aliasing already-routed `glm-5.4`/`kimi-k3.1-pro`) carry no
+new official listing evidence; the MissingUpstream removal of
+`openai/gpt-realtime-2.1` is again rejected — the OpenAI API model index
+(archived 2026-12-08) still lists gpt-realtime-2.1; the eleven retained field
+drifts (volcengine effort vocabulary, description drifts, capacity backfills)
+repeat the 12-08 rejected classes and stay at HEAD.
+
+Scheduled retirements recorded for their effective dates: the Tencent TokenHub
+Token Plan page confirms `deepseek/deepseek-v4-flash` and
+`deepseek/deepseek-v4-pro` leave the listing 2026-12-10 (the in-book
+`tencent-tokenhub` routes for those ids retire next cycle); `hy3` 2026-12-30;
+Kimi K2.7 Code 2027-01-07; Tencent-side MiniMax-M2.7 was already removed
+2026-11-17 (its tokenhub ids are asserted retired with no in-book routes,
+and the nvidia/together aggregator copies remain upstream-derived). Moonshot
+retires the K2 series at end of December. The OpenAI Codex docs announce that
+gpt-5.6-sol/terra picker sessions switch automatically on 2026-12-23
+(API-key sessions unaffected; no in-book openai-codex change). Venice and
+Mistral remained unreachable from this network for the third consecutive
+cycle (DNS pollution); no Venice deprecation overlap with in-book routes was
+found in the pinned payload.
+
 ## 2026-12-08 incremental review
 
 The December 8 Beijing cycle pinned the live `models.dev` payload

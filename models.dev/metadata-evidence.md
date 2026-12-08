@@ -5,6 +5,49 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-09
+
+Pinned payload: SHA-256
+`3544ccc381b3cca7db0c13badd1ebe0ddd69dec9903111f8c98a2731013106e8`,
+6,887,118 bytes, sampled December 8, 2026 20:31 UTC, against main
+`27f9af6b5`. Pinned refresh (with `--supplement-path`): 10 drafted / 60
+retained / 2 removed / 139 deferred.
+
+**New route metadata — MiMo-V2.6-Pro-UltraSpeed token-plan
+(`xiaomi@token-plan/mimo-v2.6-pro-ultraspeed`).** Adopted on official Xiaomi
+Token Plan subscription listing evidence: the personal and team subscription
+pages (archived 2026-12-08) both list `mimo-v2.6-pro-ultraspeed` in the
+Pro/Max tiers. Reviewed values mirror the existing supplement model entry:
+context_window_tokens 1,048,576, effective_context_window_percent 95,
+auto_compact_token_limit 996,147, default_max_output_tokens 131,072,
+max_output_tokens_upper_limit 131,072, supports_reasoning true, image_input
+true. reasoning_effort_options stays empty on token-plan (the effort table
+remains default-endpoint-scoped; no token-plan-specific effort evidence was
+captured). Field sources are `model_builtin` for reviewed fields and
+`derived` for budget fields.
+
+**Retired route metadata — MiMo-V2.5-Pro-UltraSpeed
+(`xiaomi@default/mimo-v2.5-pro-ultraspeed`,
+`xiaomi@token-plan/mimo-v2.5-pro-ultraspeed`).** The official Xiaomi V2.5
+series retirement (effective 2026-10-21, "model IDs no longer work"), the
+models page no longer listing the v2.5 series, and the pinned upstream
+removal provide the affirmative retirement evidence; the repeated
+MissingUpstream defers are resolved as retirements. Supplement ledger 62→61
+models; coverage routes 584→583 (−2 retired, +1 adopted); docs tables drop
+the v2.5 row (435→434). `metadata-review.json` drops the two stale v2.5
+baseline entries and gains the token-plan v2.6 entry; `coverage --check`
+passes against it.
+
+Declined / deferred metadata signals: the ten repeat drafted candidates
+carry no new official evidence (macaron Singapore-scope, healthcare absent
+from the public OpenAI index, stepfun step-5 without an official endpoint,
+volcengine internal dated ids aliasing routed models); the
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected (the OpenAI
+API model index still lists it); the eleven retained drifts (volcengine
+reasoning-effort vocabulary, description drifts, capacity backfills) repeat
+the 12-08 declined classes; `dashscope/qwen4-35b-a3b` keeps its
+default_max_output_tokens 131,072.
+
 ## Incremental review: 2026-12-08
 
 Pinned payload: SHA-256

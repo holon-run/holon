@@ -44264,77 +44264,6 @@
       }
     },
     {
-      "route_ref": "xiaomi@default/mimo-v2.5-pro-ultraspeed",
-      "facts": {
-        "context_window_tokens": 1048576,
-        "default_max_output_tokens": 131072,
-        "max_output_tokens_upper_limit": 131072,
-        "prompt_budget_estimated_tokens": 996147,
-        "runtime_max_output_tokens": 131072,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": 1048576,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": 996147,
-          "default_max_output_tokens": 131072,
-          "max_output_tokens_upper_limit": 131072,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          }
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "model_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "model_builtin",
-            "prompt_budget_estimated_tokens": "derived",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "model_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "derived"
-          }
-        }
-      },
-      "context_status": "known",
-      "output_status": "known",
-      "review": null
-    },
-    {
       "route_ref": "xiaomi@default/mimo-v2.6-flash",
       "facts": {
         "context_window_tokens": null,
@@ -44574,77 +44503,6 @@
       "review": null
     },
     {
-      "route_ref": "xiaomi@token-plan/mimo-v2.5-pro-ultraspeed",
-      "facts": {
-        "context_window_tokens": 1048576,
-        "default_max_output_tokens": 131072,
-        "max_output_tokens_upper_limit": 131072,
-        "prompt_budget_estimated_tokens": 996147,
-        "runtime_max_output_tokens": 131072,
-        "capabilities": {
-          "agent_turn": true,
-          "parallel_tool_calls": false,
-          "image_input": false,
-          "image_generation": false,
-          "supports_reasoning": true,
-          "interactive_exec": false
-        },
-        "agent_turn": true,
-        "decision_capable": false,
-        "reasoning_effort_options": []
-      },
-      "inputs": {
-        "model": {
-          "context_window_tokens": 1048576,
-          "effective_context_window_percent": 95,
-          "auto_compact_token_limit": 996147,
-          "default_max_output_tokens": 131072,
-          "max_output_tokens_upper_limit": 131072,
-          "default_verbosity": null,
-          "tool_output_truncation_estimated_tokens": 2500,
-          "capabilities": {
-            "agent_turn": true,
-            "image_generation": false,
-            "image_input": false,
-            "interactive_exec": false,
-            "parallel_tool_calls": false,
-            "supports_reasoning": true
-          }
-        },
-        "route": {
-          "effective_context_window_percent": null,
-          "capabilities": {},
-          "reasoning_effort_options": null
-        },
-        "evidence": {
-          "fields": {
-            "display_name": "model_builtin",
-            "description": "model_builtin",
-            "context_window_tokens": "model_builtin",
-            "effective_context_window_percent": "model_builtin",
-            "auto_compact_token_limit": "model_builtin",
-            "prompt_budget_estimated_tokens": "derived",
-            "compaction_trigger_estimated_tokens": "derived",
-            "compaction_keep_recent_estimated_tokens": "derived",
-            "runtime_max_output_tokens": "model_builtin",
-            "verbosity": "derived",
-            "tool_output_truncation_estimated_tokens": "model_builtin",
-            "max_output_tokens_upper_limit": "model_builtin",
-            "agent_turn": "model_builtin",
-            "parallel_tool_calls": "model_builtin",
-            "image_input": "model_builtin",
-            "image_generation": "model_builtin",
-            "supports_reasoning": "model_builtin",
-            "interactive_exec": "model_builtin",
-            "reasoning_effort_options": "derived"
-          }
-        }
-      },
-      "context_status": "known",
-      "output_status": "known",
-      "review": null
-    },
-    {
       "route_ref": "xiaomi@token-plan/mimo-v2.6-flash",
       "facts": {
         "context_window_tokens": null,
@@ -44800,6 +44658,77 @@
             "supports_reasoning": "model_builtin",
             "interactive_exec": "model_builtin",
             "reasoning_effort_options": "route_builtin"
+          }
+        }
+      },
+      "context_status": "known",
+      "output_status": "known",
+      "review": null
+    },
+    {
+      "route_ref": "xiaomi@token-plan/mimo-v2.6-pro-ultraspeed",
+      "facts": {
+        "context_window_tokens": 1048576,
+        "default_max_output_tokens": 131072,
+        "max_output_tokens_upper_limit": 131072,
+        "prompt_budget_estimated_tokens": 996147,
+        "runtime_max_output_tokens": 131072,
+        "capabilities": {
+          "agent_turn": true,
+          "parallel_tool_calls": false,
+          "image_input": true,
+          "image_generation": false,
+          "supports_reasoning": true,
+          "interactive_exec": false
+        },
+        "agent_turn": true,
+        "decision_capable": false,
+        "reasoning_effort_options": []
+      },
+      "inputs": {
+        "model": {
+          "context_window_tokens": 1048576,
+          "effective_context_window_percent": 95,
+          "auto_compact_token_limit": 996147,
+          "default_max_output_tokens": 131072,
+          "max_output_tokens_upper_limit": 131072,
+          "default_verbosity": null,
+          "tool_output_truncation_estimated_tokens": 2500,
+          "capabilities": {
+            "agent_turn": true,
+            "image_generation": false,
+            "image_input": true,
+            "interactive_exec": false,
+            "parallel_tool_calls": false,
+            "supports_reasoning": true
+          }
+        },
+        "route": {
+          "effective_context_window_percent": null,
+          "capabilities": {},
+          "reasoning_effort_options": null
+        },
+        "evidence": {
+          "fields": {
+            "display_name": "model_builtin",
+            "description": "model_builtin",
+            "context_window_tokens": "model_builtin",
+            "effective_context_window_percent": "model_builtin",
+            "auto_compact_token_limit": "model_builtin",
+            "prompt_budget_estimated_tokens": "derived",
+            "compaction_trigger_estimated_tokens": "derived",
+            "compaction_keep_recent_estimated_tokens": "derived",
+            "runtime_max_output_tokens": "model_builtin",
+            "verbosity": "derived",
+            "tool_output_truncation_estimated_tokens": "model_builtin",
+            "max_output_tokens_upper_limit": "model_builtin",
+            "agent_turn": "model_builtin",
+            "parallel_tool_calls": "model_builtin",
+            "image_input": "model_builtin",
+            "image_generation": "model_builtin",
+            "supports_reasoning": "model_builtin",
+            "interactive_exec": "model_builtin",
+            "reasoning_effort_options": "derived"
           }
         }
       },
