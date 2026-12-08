@@ -83,6 +83,8 @@ fn daemon_disk_monitor_reports_transitions_only_after_success() {
     let config = DaemonDiskMonitorConfig {
         warn_free_bytes: 10,
         warn_free_percent: 20,
+        warn_free_bytes_source: DaemonDiskThresholdSource::NewKey,
+        warn_free_percent_source: DaemonDiskThresholdSource::LegacyKey,
         ..DaemonDiskMonitorConfig::default()
     };
     let mut monitor = Monitor::default();
@@ -159,72 +161,198 @@ fn daemon_disk_monitor_uses_nearest_existing_parent() -> Result<()> {
 }
 
 #[test]
-fn daemon_disk_monitor_notice_is_evidence_only_and_never_uses_another_agent() -> Result<()> {
-    use crate::runtime_db::{evidence::upsert_agent_identity_tx, RuntimeDb};
-    use crate::types::{
-        AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility,
-    };
+fn daemon_disk_monitor_scales_only_unconfigured_thresholds() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let defaults = DaemonDiskMonitorConfig::default();
+    assert_eq!(effective_threshold(defaults, 4 * GIB), 429_496_730);
+    assert_eq!(effective_threshold(defaults, 20 * GIB), 2 * GIB);
+    assert_eq!(effective_threshold(defaults, 50 * GIB), 5 * GIB);
+    assert_eq!(effective_threshold(defaults, 100 * GIB), 5 * GIB);
+    assert_eq!(effective_threshold(defaults, u64::MAX), 5 * GIB);
+    let mut monitor = Monitor::default();
+    assert!(monitor
+        .observe(
+            defaults,
+            DateTime::from_timestamp(1_000, 0).unwrap(),
+            vec![Sample {
+                filesystem: Some(1),
+                roles: vec![Role::RuntimeState],
+                space: Some((3 * GIB, 4 * GIB)),
+            }],
+        )
+        .is_empty());
+    assert_eq!(monitor.status[0].pressure, Pressure::Healthy);
+    assert_eq!(monitor.status[0].threshold_bytes, Some(429_496_730));
 
-    let root = tempfile::tempdir()?;
-    let db = RuntimeDb::open_and_migrate(
-        root.path().join("runtime.sqlite"),
-        root.path().join("runtime.lock"),
-    )?;
-    let identity = AgentIdentityRecord::new(
-        "default",
-        AgentKind::Named,
-        AgentVisibility::Public,
-        AgentOwnership::SelfOwned,
-        AgentProfilePreset::PublicNamed,
-        None,
-        None,
+    let explicit_default_bytes = DaemonDiskMonitorConfig {
+        warn_free_bytes_source: DaemonDiskThresholdSource::NewKey,
+        ..defaults
+    };
+    assert_eq!(
+        effective_threshold(explicit_default_bytes, 4 * GIB),
+        5 * GIB
     );
-    db.transaction(|tx| {
-        upsert_agent_identity_tx(tx, &identity)?;
-        Ok(())
-    })?;
-    let sampled_at = DateTime::from_timestamp(1_000, 0).unwrap();
-    let low = Transition {
-        kind: TransitionKind::LowSpace,
-        sample: DaemonDiskFilesystemStatus {
-            roles: vec![Role::CommandOutput],
-            sampled_at,
-            result: DaemonDiskSampleResult::Ok,
-            available_bytes: Some(5),
-            total_bytes: Some(100),
-            threshold_bytes: Some(10),
-            pressure: Pressure::Low,
-        },
+    let percent_only = DaemonDiskMonitorConfig {
+        warn_free_percent: 25,
+        warn_free_percent_source: DaemonDiskThresholdSource::LegacyKey,
+        ..defaults
     };
-    assert!(!persist_notice(&db, "", &low)?);
-    assert!(!persist_notice(&db, "missing-agent", &low)?);
-    assert!(persist_notice(&db, &identity.agent_id, &low)?);
+    assert_eq!(effective_threshold(percent_only, 100 * GIB), 25 * GIB);
+    assert_eq!(effective_threshold(percent_only, 4 * GIB), 5 * GIB);
+}
 
-    db.transaction(|tx| {
-        let payload: String =
-            tx.query_row("SELECT payload_json FROM messages", [], |row| row.get(0))?;
-        let msg: MessageEnvelope = serde_json::from_str(&payload)?;
-        assert_eq!(msg.agent_id, identity.agent_id);
-        assert_eq!(
-            msg.origin,
-            MessageOrigin::System {
-                subsystem: "daemon_disk_monitor".into()
-            }
-        );
-        assert_eq!(msg.metadata.unwrap()["available_bytes"], 5);
-        for table in ["queue_entries", "turn_records", "wait_conditions"] {
-            let count: u64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })?;
-            assert_eq!(count, 0, "unexpected scheduling state in {table}");
+#[tokio::test]
+async fn daemon_disk_monitor_queues_each_alert_behind_busy_default_agent() -> Result<()> {
+    use std::sync::Arc;
+
+    use tokio::sync::{mpsc, Notify};
+
+    use crate::provider::{AgentProvider, ProviderTurnRequest, ProviderTurnResponse, StubProvider};
+    use crate::runtime::http_test_support::test_host_with_provider;
+
+    struct GateProvider {
+        inputs: mpsc::UnboundedSender<ProviderTurnRequest>,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentProvider for GateProvider {
+        async fn complete_turn(
+            &self,
+            request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            self.inputs.send(request.clone())?;
+            self.release.notified().await;
+            StubProvider::new("done").complete_turn(request).await
         }
-        // A temporary test-only fault, not disk exhaustion or a real service.
-        tx.execute_batch(
-            "CREATE TRIGGER reject_test_notice BEFORE INSERT ON messages
-             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
-        )?;
-        Ok(())
-    })?;
-    assert!(persist_notice(&db, &identity.agent_id, &low).is_err());
+    }
+
+    let (inputs, mut observed) = mpsc::unbounded_channel();
+    let provider = Arc::new(GateProvider {
+        inputs,
+        release: Notify::new(),
+    });
+    let (_home, host) = test_host_with_provider(provider.clone());
+    let runtime = host.default_runtime().await?;
+    let agent_id = host.config().default_agent_id.clone();
+    let prompt = runtime
+        .enqueue(MessageEnvelope::new(
+            &agent_id,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "busy".into(),
+            },
+        ))
+        .await?;
+    let timeout = Duration::from_secs(10);
+    tokio::time::timeout(timeout, observed.recv())
+        .await?
+        .unwrap();
+
+    let mut monitor = Monitor::default();
+    let config = DaemonDiskMonitorConfig::default();
+    let sampled_at = DateTime::from_timestamp(1_000, 0).unwrap();
+    let samples = |available| {
+        vec![Sample {
+            filesystem: Some(1),
+            roles: vec![Role::RuntimeState, Role::CommandOutput],
+            space: Some((available, 100)),
+        }]
+    };
+    let low = monitor
+        .observe(config, sampled_at, samples(5))
+        .pop()
+        .unwrap();
+    assert!(monitor.observe(config, sampled_at, samples(6)).is_empty());
+    let recovered = monitor
+        .observe(config, sampled_at, samples(11))
+        .pop()
+        .unwrap();
+    assert!(monitor.observe(config, sampled_at, samples(12)).is_empty());
+    host.report_disk_transition(low).await;
+    host.report_disk_transition(recovered).await;
+
+    let state = runtime.agent_state().await?;
+    assert_eq!(state.current_turn_id, prompt.turn_id);
+    assert_eq!(state.pending, 2);
+    assert!(observed.try_recv().is_err(), "busy turn was interrupted");
+    let alerts = runtime
+        .storage()
+        .read_recent_messages(10)?
+        .into_iter()
+        .filter(|message| matches!(&message.origin, MessageOrigin::System { subsystem } if subsystem == "daemon_disk_monitor"))
+        .collect::<Vec<_>>();
+    assert_eq!(alerts.len(), 2);
+    assert_ne!(alerts[0].turn_id, alerts[1].turn_id);
+    for (event, available) in [("daemon_disk_low_space", 5), ("daemon_disk_recovered", 11)] {
+        let alert = alerts
+            .iter()
+            .find(|msg| msg.metadata.as_ref().unwrap()["event"] == event)
+            .unwrap();
+        assert_eq!(alert.agent_id, agent_id);
+        assert_eq!(alert.kind, MessageKind::SystemTick);
+        assert_eq!(alert.authority_class, AuthorityClass::RuntimeInstruction);
+        let metadata = alert.metadata.as_ref().unwrap();
+        assert_eq!(metadata["available_bytes"], available);
+        assert_eq!(metadata["threshold_bytes"], 10);
+        assert_eq!(metadata["sampled_at"], serde_json::json!(sampled_at));
+        assert_eq!(
+            metadata["roles"],
+            serde_json::json!(["runtime_state", "command_output"])
+        );
+        let MessageBody::Text { text } = &alert.body else {
+            panic!("alert is not text");
+        };
+        assert!(text.contains(&format!("(runtime state, command output): {available} bytes available, 10 bytes threshold, sampled at {}.", sampled_at.to_rfc3339())));
+
+        provider.release.notify_one();
+        let request = tokio::time::timeout(timeout, observed.recv())
+            .await?
+            .unwrap();
+        assert!(
+            format!("{request:?}").contains(text),
+            "alert missing from model input"
+        );
+        let turn = runtime
+            .storage()
+            .read_turn_by_id(alert.turn_id.as_deref().unwrap())?
+            .unwrap();
+        assert_eq!(turn.input_message_ids, [alert.id.clone()]);
+    }
+    provider.release.notify_one();
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_disk_monitor_missing_default_never_uses_another_agent() -> Result<()> {
+    let (_home, host) = crate::runtime::http_test_support::test_host();
+    let other = host.default_runtime().await?;
+    let mut config = (*host.config()).clone();
+    config.default_agent_id = "missing-agent".into();
+    host.inner.registry.replace_config(config);
+
+    let mut monitor = Monitor::default();
+    let low = monitor
+        .observe(
+            DaemonDiskMonitorConfig::default(),
+            Utc::now(),
+            vec![Sample {
+                filesystem: Some(1),
+                roles: vec![Role::CommandOutput],
+                space: Some((0, 100)),
+            }],
+        )
+        .pop()
+        .unwrap();
+    assert!(!host.deliver_disk_alert(&low).await?);
+    assert!(other.storage().read_recent_messages(10)?.is_empty());
+    host.shutdown().await?;
     Ok(())
 }

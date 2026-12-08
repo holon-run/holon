@@ -13,9 +13,9 @@ use holon_client::wire::{
 };
 use tokio::time::Instant;
 
-use super::RuntimeHost;
+use super::{PublicAgentError, RuntimeHost};
 use crate::{
-    config::DaemonDiskMonitorConfig,
+    config::{DaemonDiskMonitorConfig, DaemonDiskThresholdSource},
     daemon::RuntimeServiceHandle,
     types::{AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority},
 };
@@ -76,6 +76,17 @@ struct Sample {
     space: Option<(u64, u64)>,
 }
 
+fn effective_threshold(config: DaemonDiskMonitorConfig, total: u64) -> u64 {
+    if config.warn_free_bytes_source == DaemonDiskThresholdSource::Default
+        && config.warn_free_percent_source == DaemonDiskThresholdSource::Default
+    {
+        return config.warn_free_bytes.min(total.div_ceil(10));
+    }
+
+    let percent = (u128::from(total) * u128::from(config.warn_free_percent)).div_ceil(100) as u64;
+    config.warn_free_bytes.max(percent)
+}
+
 impl Monitor {
     fn snapshot(&self, config: DaemonDiskMonitorConfig) -> DaemonDiskMonitorStatus {
         DaemonDiskMonitorStatus {
@@ -109,9 +120,7 @@ impl Monitor {
                 pressure: previous.map_or(Pressure::Unknown, |s| s.pressure),
             };
             if let Some((available, total)) = sample.space {
-                let percent =
-                    (u128::from(total) * u128::from(config.warn_free_percent)).div_ceil(100) as u64;
-                let threshold = config.warn_free_bytes.max(percent);
+                let threshold = effective_threshold(config, total);
                 let low = available < threshold;
                 let was_low = status.pressure == Pressure::Low;
                 status.result = DaemonDiskSampleResult::Ok;
@@ -377,35 +386,40 @@ impl RuntimeHost {
             );
         }
 
-        let host = self.clone();
-        let delivery =
-            tokio::task::spawn_blocking(move || host.deliver_disk_notice(&transition)).await;
-        match delivery {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                tracing::debug!(event, "daemon disk notice has no active default agent")
+        match self.deliver_disk_alert(&transition).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(event, "daemon disk alert has no active default agent")
             }
-            Ok(Err(error)) => tracing::warn!(event, %error, "daemon disk notice delivery failed"),
-            Err(error) => {
-                tracing::warn!(event, %error, "daemon disk notice delivery worker failed")
-            }
+            Err(error) => tracing::warn!(event, %error, "daemon disk alert delivery failed"),
         }
     }
 
-    fn deliver_disk_notice(&self, transition: &Transition) -> Result<bool> {
-        let config = self.config();
-        persist_notice(self.runtime_db(), &config.default_agent_id, transition)
+    async fn deliver_disk_alert(&self, transition: &Transition) -> Result<bool> {
+        let agent_id = self.config().default_agent_id.clone();
+        if agent_id.is_empty() {
+            return Ok(false);
+        }
+        let runtime = match self.get_operator_agent(&agent_id).await {
+            Ok(runtime) => runtime,
+            Err(
+                PublicAgentError::NotFound { .. }
+                | PublicAgentError::Deleting { .. }
+                | PublicAgentError::Deleted { .. }
+                | PublicAgentError::Stopped { .. },
+            ) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        // A wake hint coalesces while the agent is busy. Queue each transition
+        // separately so recovery cannot overwrite a pending low-space alert.
+        runtime
+            .enqueue(disk_alert_message(&agent_id, transition)?)
+            .await?;
+        Ok(true)
     }
 }
 
-fn persist_notice(
-    db: &crate::runtime_db::RuntimeDb,
-    agent_id: &str,
-    transition: &Transition,
-) -> Result<bool> {
-    if agent_id.is_empty() {
-        return Ok(false);
-    }
+fn disk_alert_message(agent_id: &str, transition: &Transition) -> Result<MessageEnvelope> {
     let sample = &transition.sample;
     let event = transition.kind.event();
     let summary = match transition.kind {
@@ -445,19 +459,7 @@ fn persist_notice(
         "available_bytes": available,
         "threshold_bytes": threshold,
     }));
-    // This is conversation evidence, not ingress. Do not load an agent,
-    // enqueue anything, or publish a scheduler/event wake.
-    db.transaction_once(|tx| {
-            let active: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id = ?1 AND status = 'active')",
-                [agent_id],
-                |row| row.get(0),
-            )?;
-            if active {
-                crate::runtime_db::evidence::append_message_tx(tx, &message)?;
-            }
-            Ok(active)
-        })
+    Ok(message)
 }
 
 #[cfg(holon_lib_test_shard = "d")]

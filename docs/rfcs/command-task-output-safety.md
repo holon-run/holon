@@ -141,12 +141,14 @@ compiled-in `512 MiB` or `5%` defaults. Legacy keys remain accepted as
 compatibility inputs for this monitor only; they no longer affect commands.
 Reloads apply to the daemon monitor, not to frozen command output limits.
 
-The warning threshold per filesystem is the greater of the effective byte
-threshold and the configured percentage of total bytes. Free space strictly
-below the threshold is low; free space at or above it is healthy. Disabling
+With neither threshold component configured (including via legacy keys), the
+per-filesystem threshold is the smaller of 5 GiB and 10% of total bytes
+(rounded up). With either component explicitly configured, the threshold
+remains the greater of the resolved byte threshold and the resolved
+percentage of total bytes (rounded up). Free space strictly below the
+effective threshold is low; free space at or above it is healthy. Disabling
 the monitor stops sampling and does not imply recovery. Setting both
-threshold components to zero leaves sampling on but disables low-space
-warnings.
+components to zero leaves sampling on but disables low-space warnings.
 
 ### Health and notification delivery
 
@@ -164,32 +166,35 @@ unchanged state. Deduplication is per filesystem for the running daemon; a
 restart may report existing low space once.
 
 Write each transition to structured daemon logs whether or not agent delivery
-succeeds. Route a best-effort, system-origin notification to the configured
-`default_agent_id`, with the event type, storage roles, sampled time,
-available bytes, and threshold. It is visible in the agent's conversation but
-does not schedule a turn, interrupt work, or satisfy a wait. Do not fall back
-to another agent when the default is unset or unavailable. Record delivery
-failure in daemon diagnostics; a full disk can prevent durable message
-delivery, so the agent notification is not the only signal. Do not replay a
-failed delivery on every sample.
+succeeds. Route a best-effort `SystemTick` from `daemon_disk_monitor` to the
+configured `default_agent_id`, with runtime-instruction authority, the event
+type, storage roles, sampled time, available bytes, and effective threshold.
+Use ordinary background queue admission to schedule a turn for each alert;
+do not interrupt a running turn or coalesce transitions. The alert is a normal
+turn input, not a separate conversation notice. Do not fall back to another
+agent when the default is unset or unavailable. Record delivery failure in
+daemon diagnostics; a full disk can prevent durable message delivery, so logs
+and health/status remain independent signals. Do not replay a failed delivery
+on every sample.
 
 ### Non-goals
 
 The monitor does not evict, clean up, reject commands, or enforce storage
 quotas. It does not discover arbitrary workspace, cache, or remote execution
 mounts. Operators that need to bound direct writes by subprocesses must use
-filesystem quotas or storage isolation. Wake-on-alert is outside this change.
+filesystem quotas or storage isolation. Alerts do not have an acknowledgment
+or resolution lifecycle and are not sent to an inbox or external channel.
 
 ## Verification
 
 - With an injected filesystem sampler and clock, verify startup sampling,
   the interval, mount deduplication, disable/reload behavior, threshold
   equality, precedence including explicit zero and legacy-only overrides, and
-  the default `5 GiB` warning without legacy defaults.
+  the capacity-scaled threshold without explicit overrides.
 - Verify healthy → low → low → failed sample → healthy yields exactly one
   low-space and one recovery event. Check first-sample-low, no configured
   agent, and delivery failure; transition logs must remain independent of
-  delivery and a delivered notification must not wake the recipient.
+  delivery, and delivered alerts must queue without interrupting busy agents.
 - With the daemon reporting low space, verify command output keeps flowing
   until the normal retention or execution limits apply. Capture, truncation,
   and quota settlement must not call the filesystem sampler.

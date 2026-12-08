@@ -4594,10 +4594,13 @@ pub async fn runtime_config_disk_monitor_keys_reload_without_restart() -> Result
                             fs.roles.contains(&DaemonDiskStorageRole::RuntimeState)
                                 && fs.result == DaemonDiskSampleResult::Ok
                                 && fs.total_bytes.is_some_and(|total| {
-                                    let percent =
-                                        u128::from(total) * u128::from(expected.warn_free_percent);
-                                    let threshold =
-                                        expected.warn_free_bytes.max(percent.div_ceil(100) as u64);
+                                    let threshold = if expected == defaults {
+                                        (5 * 1024 * 1024 * 1024).min(total.div_ceil(10))
+                                    } else {
+                                        let percent = u128::from(total)
+                                            * u128::from(expected.warn_free_percent);
+                                        expected.warn_free_bytes.max(percent.div_ceil(100) as u64)
+                                    };
                                     fs.threshold_bytes == Some(threshold)
                                 })
                         }))

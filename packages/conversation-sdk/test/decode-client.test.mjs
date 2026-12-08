@@ -7,7 +7,6 @@ import {
   ConversationClient,
   ConversationCompatibilityError,
   ConversationDecodeError,
-  ConversationProtocolState,
   ConversationResetError,
   ConversationTimeoutError,
   classifyConversationError,
@@ -15,27 +14,7 @@ import {
   decodeConversationActivity,
   decodeConversationSummaryResponse,
 } from "../dist/index.js";
-import { identity, summary, turn } from "./helpers.mjs";
-
-test("projects snapshot-only system notices separately from turns and inputs", () => {
-  const notice = {
-    message_id: "message-disk-notice",
-    created_at: "2026-09-13T12:00:00Z",
-    subsystem: "daemon_disk_monitor",
-    text: "Daemon filesystem is low on available disk space",
-  };
-  const state = new ConversationProtocolState();
-  const legacy = decodeConversationSummaryResponse(summary());
-  state.bootstrap(
-    identity,
-    decodeConversationSummaryResponse(summary({ turns: [], system_notices: [notice] })),
-  );
-  assert.deepEqual(state.view().system_notices, [notice]);
-  assert.deepEqual(state.view().turns, []);
-  assert.deepEqual(state.view().pending_inputs, []);
-  state.bootstrap(identity, legacy);
-  assert.equal(state.view().system_notices, undefined);
-});
+import { summary, turn } from "./helpers.mjs";
 
 test("decodes pending input previews and defaults missing previews to empty", () => {
   const decoded = decodeConversationSummaryResponse(
