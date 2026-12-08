@@ -250,14 +250,13 @@ class OidcTest(unittest.TestCase):
             "HOLON_OSS_OIDC_AUDIENCE": self.audience,
             "HOLON_OSS_OIDC_PROVIDER_ARN": "acs:ram::123:oidc-provider/test-provider",
             "HOLON_OSS_ROLE_ARN": "acs:ram::123:role/test-role",
-            "HOLON_OSS_PROTECTED_READY": "1", "HOLON_OSS_OIDC_SUBJECT_MODE": "workflow",
+            "HOLON_OSS_PROTECTED_READY": "1",
         }
         self.claims = {
             "iss": oidc.ISSUER, "aud": self.audience, "ref": MAIN, "repository": REPO,
             "environment": oidc.PRODUCTION, "workflow_ref": oidc.WORKFLOW_REF,
             "exp": int(self.now.timestamp()) + 600,
-            "sub": (f"repo:{REPO}:environment:{oidc.PRODUCTION}:ref:{MAIN}"
-                    f":workflow_ref:{oidc.WORKFLOW_REF}"),
+            "sub": f"repo:{REPO}:environment:{oidc.PRODUCTION}",
         }
         self.request = Mock()
 
@@ -265,8 +264,8 @@ class OidcTest(unittest.TestCase):
         data = base64.urlsafe_b64encode(json.dumps(self.claims).encode()).decode().rstrip("=")
         return {"value": f"test.{data}.signature"}
 
-    def open(self):
-        return oidc.open_session(self.env, oidc.PRODUCTION, request=self.request, clock=lambda: self.now)
+    def open(self, target=oidc.PRODUCTION):
+        return oidc.open_session(self.env, target, request=self.request, clock=lambda: self.now)
 
     def test_exchange_uses_explicit_audience_and_short_lived_session(self):
         self.request.side_effect = [self.token_response(), {"Credentials": {
@@ -303,18 +302,40 @@ class OidcTest(unittest.TestCase):
                     self.open()
                 self.request.assert_called_once()
 
-    def test_environment_only_subject_is_rehearsal_only(self):
-        self.claims["environment"] = oidc.REHEARSAL
-        self.claims["sub"] = f"repo:{REPO}:environment:{oidc.REHEARSAL}"
-        self.request.return_value = self.token_response()
-        token = oidc.github_token(self.env, self.audience, oidc.REHEARSAL,
-                                  self.request, self.now, "environment")
-        self.assertEqual(token, self.token_response()["value"])
-        self.request.reset_mock()
-        with patch.dict(self.env, {"HOLON_OSS_OIDC_SUBJECT_MODE": "environment"}):
-            with self.assertRaisesRegex(MirrorError, "protected environment"):
-                self.open()
-        self.request.assert_not_called()
+    def test_environment_routes_by_target_and_trigger(self):
+        # Closed mapping mirroring the workflow's `environment:` expression.
+        rehearsal = {
+            "HOLON_OSS_REHEARSAL_OIDC_AUDIENCE": self.audience,
+            "HOLON_OSS_REHEARSAL_OIDC_PROVIDER_ARN": "acs:ram::123:oidc-provider/test-provider",
+            "HOLON_OSS_REHEARSAL_ROLE_ARN": "acs:ram::123:role/test-role",
+            "HOLON_OSS_REHEARSAL_PROTECTED_READY": "1",
+        }
+        for event_name, target, environment, extra in (
+            ("workflow_run", oidc.PRODUCTION, oidc.PRODUCTION, {}),
+            ("workflow_dispatch", oidc.PRODUCTION, oidc.MANUAL, {}),
+            ("workflow_run", oidc.REHEARSAL, oidc.REHEARSAL, rehearsal),
+            ("workflow_dispatch", oidc.REHEARSAL, oidc.REHEARSAL, rehearsal),
+        ):
+            with self.subTest(trigger=event_name, target=target):
+                self.request.reset_mock()
+                with patch.dict(self.env, {**extra, "GITHUB_EVENT_NAME": event_name}), patch.dict(
+                    self.claims, {"environment": environment,
+                                  "sub": f"repo:{REPO}:environment:{environment}"},
+                ):
+                    self.request.side_effect = [self.token_response(), {"Credentials": {
+                        "AccessKeyId": "fake-key", "AccessKeySecret": "s",
+                        "SecurityToken": "fake-session", "Expiration": "2026-12-07T00:45:00Z",
+                    }}]
+                    self.open(target)
+                    self.assertEqual(len(self.request.call_args_list), 2)
+        for event_name, target in (("push", oidc.PRODUCTION), ("push", oidc.REHEARSAL),
+                                   ("workflow_dispatch", "aliyun-oss-unlisted")):
+            with self.subTest(rejected=(event_name, target)):
+                self.request.reset_mock()
+                with patch.dict(self.env, {"GITHUB_EVENT_NAME": event_name}):
+                    with self.assertRaisesRegex(MirrorError, "unsupported mirror target or trigger"):
+                        self.open(target)
+                self.request.assert_not_called()
 
     def test_sts_rejects_failure_or_expiration_without_echoing_credentials(self):
         for reply in (ValueError("sensitive-marker"), {"Credentials": {

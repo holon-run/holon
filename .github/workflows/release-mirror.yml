@@ -44,7 +44,12 @@ jobs:
     name: Sync stable assets and pointer
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: ${{ vars.HOLON_RELEASE_MIRROR_TARGET == 'aliyun-oss' && 'aliyun-oss' || 'aliyun-oss-rehearsal' }}
+    # Closed three-way mapping, mirrors oidc.environment_for: GitHub
+    # auto-creates an unlisted environment without protection, so every
+    # (target, trigger) pair must resolve to a pre-created one.
+    environment: >-
+      ${{ vars.HOLON_RELEASE_MIRROR_TARGET == 'aliyun-oss-rehearsal' && 'aliyun-oss-rehearsal'
+          || (github.event_name == 'workflow_dispatch' && 'aliyun-oss-manual' || 'aliyun-oss') }}
     permissions:
       actions: read
       contents: read
@@ -68,7 +73,6 @@ jobs:
           HOLON_OSS_REGION: ${{ vars.HOLON_OSS_REGION }}
           HOLON_OSS_PREFIX: ${{ vars.HOLON_OSS_PREFIX }}
           HOLON_OSS_OIDC_AUDIENCE: ${{ vars.HOLON_OSS_OIDC_AUDIENCE }}
-          HOLON_OSS_OIDC_SUBJECT_MODE: ${{ vars.HOLON_OSS_OIDC_SUBJECT_MODE }}
           HOLON_OSS_OIDC_PROVIDER_ARN: ${{ vars.HOLON_OSS_OIDC_PROVIDER_ARN }}
           HOLON_OSS_ROLE_ARN: ${{ vars.HOLON_OSS_ROLE_ARN }}
           HOLON_OSS_REHEARSAL_PROTECTED_READY: ${{ vars.HOLON_OSS_REHEARSAL_PROTECTED_READY }}
@@ -76,7 +80,6 @@ jobs:
           HOLON_OSS_REHEARSAL_REGION: ${{ vars.HOLON_OSS_REHEARSAL_REGION }}
           HOLON_OSS_REHEARSAL_PREFIX: ${{ vars.HOLON_OSS_REHEARSAL_PREFIX }}
           HOLON_OSS_REHEARSAL_OIDC_AUDIENCE: ${{ vars.HOLON_OSS_REHEARSAL_OIDC_AUDIENCE }}
-          HOLON_OSS_REHEARSAL_OIDC_SUBJECT_MODE: ${{ vars.HOLON_OSS_REHEARSAL_OIDC_SUBJECT_MODE }}
           HOLON_OSS_REHEARSAL_OIDC_PROVIDER_ARN: ${{ vars.HOLON_OSS_REHEARSAL_OIDC_PROVIDER_ARN }}
           HOLON_OSS_REHEARSAL_ROLE_ARN: ${{ vars.HOLON_OSS_REHEARSAL_ROLE_ARN }}
         run: python3 -m scripts.release_mirror.github

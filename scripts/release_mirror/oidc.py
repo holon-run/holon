@@ -15,6 +15,7 @@ ISSUER = "https://token.actions.githubusercontent.com"
 REPOSITORY = "holon-run/holon"
 REF = "refs/heads/main"
 PRODUCTION = "aliyun-oss"
+MANUAL = "aliyun-oss-manual"
 REHEARSAL = "aliyun-oss-rehearsal"
 AUDIENCE = "holon-cn-release-mirror"
 WORKFLOW_REF = f"{REPOSITORY}/.github/workflows/release-mirror.yml@{REF}"
@@ -50,7 +51,22 @@ def json_request(host, method, path, headers, body=None):
         conn.close()
 
 
-def github_token(env, audience, environment, request, now, subject_mode):
+def environment_for(target, event_name):
+    # Closed mapping mirroring the workflow's `environment:` expression. A
+    # surviving (target, trigger) pair resolves to a pre-created,
+    # branch-pinned environment; anything else fails closed before any
+    # token request.
+    if target == REHEARSAL and event_name in ("workflow_run", "workflow_dispatch"):
+        return REHEARSAL
+    if target == PRODUCTION:
+        if event_name == "workflow_dispatch":
+            return MANUAL
+        if event_name == "workflow_run":
+            return PRODUCTION
+    raise MirrorError("OIDC: unsupported mirror target or trigger event")
+
+
+def github_token(env, audience, environment, request, now):
     if (
         env.get("GITHUB_ACTIONS") != "true"
         or env.get("GITHUB_REPOSITORY") != REPOSITORY
@@ -60,10 +76,8 @@ def github_token(env, audience, environment, request, now, subject_mode):
         or env.get("GITHUB_EVENT_NAME") not in {"workflow_run", "workflow_dispatch"}
     ):
         raise MirrorError("OIDC: mirror must run from its trusted main workflow")
+    # Platform default subject: environment-scoped, no ref or workflow_ref suffix.
     subject = f"repo:{REPOSITORY}:environment:{environment}"
-    if subject_mode == "workflow":
-        # GitHub subject template: repo, context, ref, workflow_ref.
-        subject += f":ref:{REF}:workflow_ref:{WORKFLOW_REF}"
     try:
         url = urlsplit(env["ACTIONS_ID_TOKEN_REQUEST_URL"])
         if (
@@ -94,19 +108,13 @@ def github_token(env, audience, environment, request, now, subject_mode):
         raise MirrorError("OIDC: token request or trusted claim check failed") from None
 
 
-def open_session(env, environment, *, request=json_request, clock=lambda: datetime.now(timezone.utc)):
-    if environment not in {PRODUCTION, REHEARSAL}:
-        raise MirrorError("OIDC: unsupported mirror environment")
-    namespace = "HOLON_OSS_" if environment == PRODUCTION else "HOLON_OSS_REHEARSAL_"
+def open_session(env, target, *, request=json_request, clock=lambda: datetime.now(timezone.utc)):
+    environment = environment_for(target, env.get("GITHUB_EVENT_NAME"))
+    namespace = "HOLON_OSS_" if target == PRODUCTION else "HOLON_OSS_REHEARSAL_"
     audience = env.get(namespace + "OIDC_AUDIENCE", "")
     role = env.get(namespace + "ROLE_ARN", "")
     provider = env.get(namespace + "OIDC_PROVIDER_ARN", "")
-    subject_mode = env.get(namespace + "OIDC_SUBJECT_MODE", "")
-    if (
-        env.get(namespace + "PROTECTED_READY") != "1"
-        or (environment == PRODUCTION and subject_mode != "workflow")
-        or (environment == REHEARSAL and subject_mode not in {"environment", "workflow"})
-    ):
+    if env.get(namespace + "PROTECTED_READY") != "1":
         raise MirrorError("OIDC: protected environment and trusted subject setup not confirmed")
     role_match = re.fullmatch(r"acs:ram::([0-9]+):role/[a-zA-Z0-9_.-]+", role)
     if (
@@ -115,7 +123,7 @@ def open_session(env, environment, *, request=json_request, clock=lambda: dateti
         or not re.fullmatch(rf"acs:ram::{role_match[1]}:oidc-provider/[a-zA-Z0-9_.-]+", provider)
     ):
         raise MirrorError("OIDC: explicit audience, provider and role configuration required")
-    token = github_token(env, audience, environment, request, clock(), subject_mode)
+    token = github_token(env, audience, environment, request, clock())
     try:
         rpc = urlencode({
             "Action": "AssumeRoleWithOIDC", "Version": "2015-04-01", "Format": "JSON",

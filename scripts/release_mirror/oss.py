@@ -244,9 +244,9 @@ class OssOrigin:
 
 
 @contextmanager
-def open_oss(environment, env=None):
+def open_oss(target, env=None):
     env = os.environ if env is None else env
-    namespace = "HOLON_OSS_" if environment == PRODUCTION else "HOLON_OSS_REHEARSAL_"
+    namespace = "HOLON_OSS_" if target == PRODUCTION else "HOLON_OSS_REHEARSAL_"
     bucket = env.get(namespace + "BUCKET", "")
     region = env.get(namespace + "REGION", "")
     prefix = env.get(namespace + "PREFIX", "")
@@ -258,7 +258,7 @@ def open_oss(environment, env=None):
                                for part in prefix.split("/")))
     ):
         raise MirrorError("OSS: invalid bucket, region or prefix configuration")
-    session = open_session(env, environment)
+    session = open_session(env, target)
     origin = OssOrigin(OssClient(bucket, region, prefix + "/" if prefix else "", session))
     try:
         yield origin
