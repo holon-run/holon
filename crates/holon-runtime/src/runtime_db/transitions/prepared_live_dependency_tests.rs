@@ -148,8 +148,6 @@ fn prepared_live_input_dependency_probe_never_reads_task_bodies_or_coverage_json
         &prepared,
         &f.f.scope,
         &task_request(),
-        &ledger,
-        None,
         Some(&bases),
     )?
     .context("warm recovery unexpectedly required Task preparation")?;

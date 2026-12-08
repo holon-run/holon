@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    diagnostics::resource_io::{assert_retryable_resource_error, ResourceReadMaterial},
     runtime::resident_task::{TaskCaptureRequest, TaskFamily, TaskKey},
     runtime_db::{
         evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
@@ -155,41 +154,6 @@ fn unqualified_task_is_not_adopted_and_rejection_preserves_original_cause() -> R
         f.db.tasks().latest(&task.id)?.unwrap().summary,
         task.summary
     );
-    Ok(())
-}
-
-#[test]
-fn budget_rejection_is_not_retried_or_expanded_and_keeps_its_cause() -> Result<()> {
-    let f = Fixture::state_only()?;
-    let before = f.task_and_qualification_counts()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let load = request(4096);
-    let header = ResourceReadMaterial::new(&ledger, &f.scope)?.finish()?;
-    // Exercise real SQL preparation under the existing material fault budget.
-    // A header-only allowance cannot admit the next read; no helper mock is used.
-    let reject = |helper| {
-        f.db.transaction(|tx| {
-            let material =
-                ResourceReadMaterial::with_test_limits(&ledger, &f.scope, header.0, header.1)?;
-            material.read(|| {
-                if helper {
-                    prepare_current_task_fixture_tx(tx, "budget negative", &f.scope, &load, &ledger)
-                } else {
-                    prepare_task_domain_snapshot_with_budget_tx(tx, &f.scope, &load, &ledger)?
-                        .require_current()
-                }
-            })
-        })
-    };
-    let original = reject(false).unwrap_err();
-    let error = reject(true).unwrap_err();
-    assert_scenario_and_scope(&error, "budget negative", &f.scope);
-    assert_retryable_resource_error(&error);
-    assert_eq!(
-        error.root_cause().to_string(),
-        original.root_cause().to_string()
-    );
-    assert_eq!(f.task_and_qualification_counts()?, before);
     Ok(())
 }
 

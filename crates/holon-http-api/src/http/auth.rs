@@ -35,54 +35,69 @@ mod oauth_device_login_tests {
     use super::*;
 
     #[test]
-    fn custom_profile_and_client_id_are_used_together() {
-        let auth = crate::config::ProviderAuthConfig {
-            profile: Some("copilot-work".into()),
-            client_id: Some("own-oauth-app".into()),
-            ..Default::default()
-        };
-        let (config, profile) = oauth_device_login_config("github-copilot", Some(&auth)).unwrap();
-        assert_eq!(config.client_id, "own-oauth-app");
-        assert_eq!(profile, "copilot-work");
-    }
+    fn oauth_device_login_config_resolves_profiles_and_rejects_unsupported_providers() {
+        for (case, provider, profile, client_id, expected_client_id, expected_profile) in [
+            (
+                "copilot_custom",
+                "github-copilot",
+                Some("copilot-work"),
+                Some("own-oauth-app"),
+                Some("own-oauth-app"),
+                Some("copilot-work"),
+            ),
+            (
+                "copilot_client_only",
+                "github-copilot",
+                None,
+                Some("own-oauth-app"),
+                Some("own-oauth-app"),
+                None,
+            ),
+            (
+                "copilot_default",
+                "github-copilot",
+                None,
+                None,
+                None,
+                Some("github-copilot"),
+            ),
+            (
+                "codex_custom",
+                "openai-codex",
+                Some("codex-work"),
+                None,
+                None,
+                Some("codex-work"),
+            ),
+            ("codex_default", "openai-codex", None, None, None, None),
+        ] {
+            let auth = (profile.is_some() || client_id.is_some()).then(|| {
+                crate::config::ProviderAuthConfig {
+                    profile: profile.map(str::to_string),
+                    client_id: client_id.map(str::to_string),
+                    ..Default::default()
+                }
+            });
+            let (config, resolved_profile) = oauth_device_login_config(provider, auth.as_ref())
+                .unwrap_or_else(|err| panic!("case={case}: unexpected error: {err}"));
+            assert!(!config.client_id.is_empty(), "case={case}");
+            if let Some(expected) = expected_client_id {
+                assert_eq!(config.client_id, expected, "case={case}");
+            }
+            assert_eq!(
+                resolved_profile,
+                expected_profile.unwrap_or(config.profile_name),
+                "case={case}"
+            );
+        }
 
-    #[test]
-    fn codex_custom_profile_and_builtin_fallback_are_preserved() {
-        let auth = crate::config::ProviderAuthConfig {
-            profile: Some("codex-work".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            oauth_device_login_config("openai-codex", Some(&auth))
-                .unwrap()
-                .1,
-            "codex-work"
+        let err = oauth_device_login_config("anthropic", None)
+            .expect_err("case=unsupported_provider: expected rejection");
+        assert!(
+            err.to_string()
+                .contains("does not support OAuth device login"),
+            "case=unsupported_provider: {err}"
         );
-        let (config, profile) = oauth_device_login_config("openai-codex", None).unwrap();
-        assert_eq!(profile, config.profile_name);
-    }
-
-    #[test]
-    fn copilot_without_profile_uses_builtin_default() {
-        let auth = crate::config::ProviderAuthConfig {
-            client_id: Some("own-oauth-app".into()),
-            ..Default::default()
-        };
-        let (config, profile) = oauth_device_login_config("github-copilot", Some(&auth)).unwrap();
-        assert_eq!(profile, config.profile_name);
-    }
-
-    #[test]
-    fn copilot_without_auth_configuration_can_start_device_login() {
-        let (config, profile) = oauth_device_login_config("github-copilot", None)
-            .expect("GitHub Copilot login does not require client ID configuration");
-        assert!(!config.client_id.is_empty());
-        assert_eq!(profile, "github-copilot");
-    }
-
-    #[test]
-    fn unsupported_provider_is_rejected() {
-        assert!(oauth_device_login_config("anthropic", None).is_err());
     }
 
     #[test]
@@ -834,20 +849,21 @@ mod oidc_tests {
     use super::*;
 
     #[test]
-    fn extracts_browser_state_cookie() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            COOKIE,
-            "other=value; holon_oidc_state=opaque-state"
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(oidc_state_cookie(&headers), Some("opaque-state"));
-    }
-
-    #[test]
-    fn missing_browser_state_is_rejected() {
-        assert_eq!(oidc_state_cookie(&HeaderMap::new()), None);
+    fn oidc_state_cookie_extracts_present_and_rejects_missing() {
+        for (case, cookie_header, expected) in [
+            (
+                "present_browser_state_cookie",
+                Some("other=value; holon_oidc_state=opaque-state"),
+                Some("opaque-state"),
+            ),
+            ("missing_cookie_header", None, None),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = cookie_header {
+                headers.insert(COOKIE, value.parse().unwrap());
+            }
+            assert_eq!(oidc_state_cookie(&headers), expected, "case={case}");
+        }
     }
 }
 

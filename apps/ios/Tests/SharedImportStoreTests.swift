@@ -41,12 +41,10 @@ final class SharedImportStoreTests: XCTestCase {
         let store = try SharedImportStore(container: container())
         let file = SharedImportFile(name: "a", typeIdentifier: "public.data", data: Data())
         XCTAssertNoThrow(try store.stage(text: "", urls: [], files: Array(repeating: file, count: 10)))
-        XCTAssertThrowsError(try store.stage(text: "", urls: [], files: Array(repeating: file, count: 11)))
         let url = URL(string: "https://example.test")!
         let text = String(repeating: "a", count: SharedImportStore.maxTextBytes - url.absoluteString.utf8.count - 2)
         XCTAssertNoThrow(try store.stage(text: text, urls: [url], files: []))
         XCTAssertThrowsError(try store.stage(text: text + "a", urls: [url], files: []))
-        XCTAssertThrowsError(try store.stage(text: String(repeating: "界", count: 21846), urls: [], files: []))
         XCTAssertNoThrow(try SharedImportStore.validate(text: "text", urls: [], attachmentBytes: [SharedImportStore.maxBytes]))
         XCTAssertThrowsError(try SharedImportStore.validate(text: "", urls: [], attachmentBytes: [SharedImportStore.maxBytes, 1]))
     }

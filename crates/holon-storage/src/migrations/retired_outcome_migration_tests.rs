@@ -260,54 +260,47 @@ fn migration_converges_legacy_outcome_and_refreezes_evidence() -> Result<()> {
 }
 
 #[test]
-fn damaged_legacy_outcome_rolls_the_migration_back() -> Result<()> {
-    let mut connection = Connection::open_in_memory()?;
-    create_tables(&connection)?;
-    ensure_migration_table(&connection)?;
-    let damaged = legacy_payload(None);
-    seed_legacy_rows(&connection, &damaged)?;
+fn invalid_outcome_rows_roll_the_migration_back() -> Result<()> {
+    let cases = [
+        ("missing_repair_id", None, None, "lacks repair_id"),
+        (
+            "malformed_json",
+            Some("provider_dispatch_rejected:turn-1"),
+            Some("{\"outcome_id\": \"outcome-damaged\","),
+            "malformed payload_json",
+        ),
+    ];
 
-    let error = apply_migration(
-        &mut connection,
-        &retired_outcome_migration(),
-        unexpected_runtime_backfill,
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("lacks repair_id"));
-    assert_eq!(rewritten_payload(&connection)?, damaged);
-    assert_eq!(current_schema_version(&connection)?, 0);
-    Ok(())
-}
+    for (case, repair_id, extra_damaged_payload, expected_error) in cases {
+        let mut connection = Connection::open_in_memory()?;
+        create_tables(&connection)?;
+        ensure_migration_table(&connection)?;
+        let seeded = legacy_payload(repair_id);
+        seed_legacy_rows(&connection, &seeded)?;
+        if let Some(damaged_payload) = extra_damaged_payload {
+            connection.execute(
+                "INSERT INTO execution_protocol_outcomes (agent_id, outcome_id, attempt_id, payload_json)
+                 VALUES (?1, 'outcome-damaged', 'attempt-damaged', ?2)",
+                params![AGENT_ID, damaged_payload],
+            )?;
+        }
 
-#[test]
-fn malformed_outcome_json_rolls_the_migration_back() -> Result<()> {
-    let mut connection = Connection::open_in_memory()?;
-    create_tables(&connection)?;
-    ensure_migration_table(&connection)?;
-    let legacy = legacy_payload(Some("provider_dispatch_rejected:turn-1"));
-    seed_legacy_rows(&connection, &legacy)?;
-    connection.execute(
-        "INSERT INTO execution_protocol_outcomes (agent_id, outcome_id, attempt_id, payload_json)
-             VALUES (?1, 'outcome-damaged', 'attempt-damaged', ?2)",
-        params![AGENT_ID, "{\"outcome_id\": \"outcome-damaged\","],
-    )?;
-
-    let error = apply_migration(
-        &mut connection,
-        &retired_outcome_migration(),
-        unexpected_runtime_backfill,
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("malformed payload_json"));
-    assert_eq!(current_schema_version(&connection)?, 0);
-    let unchanged: String = connection.query_row(
-        "SELECT payload_json FROM execution_protocol_outcomes WHERE outcome_id = ?1",
-        [OUTCOME_ID],
-        |row| row.get(0),
-    )?;
-    assert_eq!(
-        unchanged, legacy,
-        "rollback leaves the legacy row untouched"
-    );
+        let error = apply_migration(
+            &mut connection,
+            &retired_outcome_migration(),
+            unexpected_runtime_backfill,
+        )
+        .expect_err(&format!("case={case}: expected migration rollback error"));
+        assert!(
+            error.to_string().contains(expected_error),
+            "case={case}: expected {expected_error:?} in {error:#}"
+        );
+        assert_eq!(current_schema_version(&connection)?, 0, "case={case}");
+        assert_eq!(
+            rewritten_payload(&connection)?,
+            seeded,
+            "case={case}: rollback must leave the legacy row untouched"
+        );
+    }
     Ok(())
 }

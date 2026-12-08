@@ -2939,12 +2939,19 @@ fn multihop_provider_lineage_missing_body_is_not_an_empty_candidate_set() -> Res
             prepare_input_evidence_snapshot_tx(tx, &scope(), &provider_lineage_request(&latest))
         })
         .unwrap_err();
+    let expected_scope = scope();
     assert!(
         matches!(
             error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NeedsPreparation(_))
+            Some(InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
+                agent_id,
+                incarnation,
+                evidence_id,
+            }) if agent_id == &expected_scope.agent_id
+                && *incarnation == expected_scope.identity_incarnation
+                && evidence_id == "outcome:lineage-outcome-0"
         ),
-        "{error:#}"
+        "{error:#?}"
     );
     Ok(())
 }

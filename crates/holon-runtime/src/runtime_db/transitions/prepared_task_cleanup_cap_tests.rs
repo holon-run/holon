@@ -66,14 +66,14 @@ fn deleting_result_cap_joins_original_task_inner_and_once_finalizer_without_inpu
     let result = command.task_result_settlement.as_ref().unwrap();
     let value=f.db.transaction(|tx| {
         let mut task=super::super::super::task_writes::prepare_task_transaction_tx(tx,&p,&f.scope,
-            true,&load_request(),&ledger,None,None)?.context("missing original Task preparation")?;
+            true,&load_request(),&ledger,None)?.context("missing original Task preparation")?;
         let pending=task.take_result();
         // Original offline/cfgtest adapter intentionally has no Input scope.
         // Production keeps its D3 proof gate; M2 alone cannot grant Message/Queue.
         let repository=RuntimeTransitionRepository {db:&f.db,input_scope:None,cleanup_input:None};
         let (mut value,_)=repository.commit_task_at_with_task_results_tx(tx,&command,
             &Default::default(),true,p.descriptor().prepared_at(),None,pending,task.cleanup(),None,None)?;
-        task.finish(tx,&mut value,&ledger,None)?;
+        task.finish(tx,&mut value,&ledger)?;
         let key=TaskKey::new(TaskFamily::ResultSettlement,&result.result_identity);
         let delta=value.effects.task_delta.as_ref().unwrap();
         assert_eq!(delta.revision,delta.base_revision+1);
@@ -128,7 +128,6 @@ fn deleting_result_cap_rejects_other_commands_and_scoped_input_without_d3() -> R
                     true,
                     &load_request(),
                     &ledger,
-                    None,
                     None,
                 )?
                 .context("missing original Task preparation")?;
@@ -199,7 +198,6 @@ fn task_writer_complete_path_rejects_no_state_and_preserves_sparse_responsibilit
             true,
             &load_request(),
             &ledger,
-            None,
             None,
         ) {
             Ok(_) => panic!("NoState cannot enter complete Task finalizer"),

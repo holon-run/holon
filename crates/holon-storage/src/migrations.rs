@@ -5353,6 +5353,13 @@ pub fn apply_migration(
     })();
     let duration_ms = started.elapsed().as_millis();
     match &result {
+        Ok(()) if migration.version == 130 => tracing::info!(
+            migration_version = migration.version,
+            migration_name = migration.name,
+            duration_ms,
+            committed = true,
+            "finished runtime database migration"
+        ),
         Ok(()) => tracing::info!(
             migration_version = migration.version,
             migration_name = migration.name,

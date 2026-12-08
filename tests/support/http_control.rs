@@ -6616,3 +6616,484 @@ pub async fn control_agent_delete_cli_shared_admission_rejects_unsafe_targets() 
     held_server.abort();
     Ok(())
 }
+
+// ===== #4976: real-daemon offline constructor-quarantine samples =====
+
+/// Real `holon serve` boots against a seeded current-schema database prove
+/// the startup constructor bulkhead end to end (#4976): a strictly
+/// referenced input-evidence record that is missing without a prune
+/// tombstone isolates exactly one agent — non-default or default — while
+/// the daemon still reaches serving readiness and healthy agents stay
+/// usable. The authenticated control status and the persisted v2
+/// quarantine summary report the same entry, and a quarantined default
+/// surfaces the `NoActiveDefaultAgent` warning instead of taking the node
+/// down.
+#[cfg(unix)]
+pub async fn real_daemon_offline_non_default_constructor_quarantine_keeps_serving() -> Result<()> {
+    offline_daemon_sample("isolated-local").await
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_offline_default_constructor_quarantine_keeps_serving() -> Result<()> {
+    offline_daemon_sample("default").await
+}
+
+#[cfg(unix)]
+pub async fn real_daemon_offline_shared_db_corruption_fails_before_listening() -> Result<()> {
+    use anyhow::{ensure, Context as _};
+    use rusqlite::{Error as SqliteError, ErrorCode, OpenFlags};
+    use std::{
+        fs,
+        io::{ErrorKind, Seek, SeekFrom, Write},
+        process::Stdio,
+    };
+
+    const TOKEN: &str = "fixture-control-token";
+    const API_KEY: &str = "offline-fixture-key";
+    const EVIDENCE_BODY: &str = "historical corruption fixture input";
+    let home = tempdir()?;
+    let home = home.path();
+    let workspace = home.join("workspace");
+    let config = TestConfigBuilder::new()
+        .with_data_dir(home.to_path_buf())
+        .with_workspace_dir(workspace.clone())
+        .with_control_token(TOKEN)
+        .build_retained();
+    let db_path = config.runtime_db_path();
+    let evidence_id = {
+        let (host, _, server) = spawn_server_with_config(config.clone()).await?;
+        let runtime = host.get_or_create_agent("default").await?;
+        let evidence = runtime
+            .storage()
+            .commit_message_evidence(&MessageEnvelope::new(
+                "default",
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: EVIDENCE_BODY.into(),
+                },
+            ))?;
+        server.abort();
+        host.shutdown().await?;
+        evidence.id
+    };
+    {
+        let db = rusqlite::Connection::open(&db_path)?;
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        ensure!(busy == 0, "could not checkpoint the fixture");
+    }
+    {
+        // Page one's B-tree is shared schema state. Leave the SQLite file
+        // signature intact, but make the page type invalid.
+        let mut db = fs::OpenOptions::new().write(true).open(&db_path)?;
+        db.seek(SeekFrom::Start(100))?;
+        db.write_all(&[0])?;
+    }
+    let require_corrupt = || -> Result<()> {
+        let error = holon::daemon::prepare_runtime_before_server(&config)
+            .expect_err("shared database corruption unexpectedly passed pre-server preparation");
+        ensure!(
+            error.chain().any(|cause| matches!(
+                cause.downcast_ref::<SqliteError>(),
+                Some(SqliteError::SqliteFailure(code, _)) if code.code == ErrorCode::DatabaseCorrupt
+            )),
+            "expected SQLite DatabaseCorrupt, got {error:#}"
+        );
+        Ok(())
+    };
+    require_corrupt().context("before launching holon serve")?;
+
+    fs::create_dir_all(home.join("ui"))?;
+    fs::write(home.join("ui/index.html"), "offline-quarantine-fixture")?;
+    fs::write(home.join("control.token"), TOKEN)?;
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .to_string();
+    let log_path = home.join("serve.log");
+    let log = fs::File::create(&log_path)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"))
+        .kill_on_drop(true)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("HOLON_HOME", home)
+        .env("HOLON_WORKSPACE_DIR", &workspace)
+        .env("HOLON_SOCKET_PATH", home.join("run/control.sock"))
+        .env("HOLON_AGENT_ID", "default")
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env("OPENAI_API_KEY", API_KEY)
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:9")
+        .current_dir(home)
+        .args([
+            "serve",
+            "--listen",
+            &address,
+            "--token-file",
+            "control.token",
+            "--web-dist",
+            "ui",
+            "--desktop-integration=false",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
+
+    let check = tokio::time::timeout_at(deadline, async {
+        loop {
+            match tokio::net::TcpStream::connect(&address).await {
+                Ok(_) => anyhow::bail!("holon serve accepted a TCP connection"),
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
+                Err(error) => return Err(error).context("probing holon serve listener"),
+            }
+            if let Some(status) = child.try_wait()? {
+                ensure!(
+                    status.code().is_some_and(|code| code != 0),
+                    "expected a nonzero exit code from holon serve, got {status}"
+                );
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("holon serve did not exit within 60 seconds")
+    .and_then(|check| check);
+    if check.is_err() && child.try_wait()?.is_none() {
+        child.kill().await?;
+    }
+    let log = fs::read_to_string(&log_path)?;
+    ensure!(
+        [evidence_id.as_str(), EVIDENCE_BODY, TOKEN, API_KEY]
+            .into_iter()
+            .all(|value| !log.contains(value)),
+        "startup log exposed fixture evidence or credentials"
+    );
+    check.with_context(|| log.clone())?;
+    ensure!(
+        !log.contains("serving_ready") && !log.contains("Holon listening on"),
+        "holon serve reported readiness or bound its listener"
+    );
+    let lower_log = log.to_ascii_lowercase();
+    ensure!(
+        !lower_log.contains("quarantin") && !log.contains("NoActiveDefaultAgent"),
+        "shared corruption was reported as agent quarantine or default-agent unavailability"
+    );
+    ensure!(
+        log.contains(db_path.to_string_lossy().as_ref())
+            && lower_log.contains("database disk image is malformed"),
+        "startup log did not identify shared runtime DB corruption: {log}"
+    );
+    match fs::read(home.join("run/quarantine-summary.json")) {
+        Ok(bytes) => {
+            let summary: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let current = &summary["current"];
+            ensure!(
+                summary["version"] == 2
+                    && current["entries"].as_array().is_some_and(Vec::is_empty)
+                    && current["omitted_entries"] == 0,
+                "expected no quarantine entries in the v2 summary"
+            );
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("reading quarantine summary"),
+    }
+    let db = rusqlite::Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let error = db
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect_err("shared database corruption disappeared after holon serve exited");
+    ensure!(
+        matches!(&error, SqliteError::SqliteFailure(code, _) if code.code == ErrorCode::DatabaseCorrupt),
+        "expected SQLite DatabaseCorrupt after holon serve exited, got {error}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn offline_daemon_sample(isolated: &str) -> Result<()> {
+    use anyhow::{ensure, Context as _};
+    use holon::types::TurnTriggerSummary;
+    use serde_json::{json, Value};
+    use std::{fs, process::Stdio};
+
+    const TOKEN: &str = "fixture-control-token";
+    const PEER: &str = "healthy-peer";
+
+    async fn read_authenticated_status(client: &Client, url: &str) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let response = client.get(url).bearer_auth(TOKEN).send().await?;
+            let http_status = response.status();
+            let body: Value = response.json().await?;
+            if http_status.is_success() {
+                return Ok(body);
+            }
+            // Readiness does not freeze the observer snapshot. Either the
+            // parent or a child projection can advance during this read.
+            // Retry only those two transient publication errors.
+            ensure!(
+                http_status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && body["code"] == "runtime_db_busy"
+                    && body["retryable"] == true
+                    && body["context"]["persistence_certainty"] == "definitely_not_committed"
+                    && matches!(
+                        body["context"]["operation"].as_str(),
+                        Some("observer publication" | "child observer publication")
+                    )
+                    && Instant::now() < deadline,
+                "{url}: HTTP {http_status}: {body}"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    let home = tempdir()?;
+    let home = home.path();
+    let workspace = home.join("workspace");
+    let config = TestConfigBuilder::new()
+        .with_data_dir(home.to_path_buf())
+        .with_workspace_dir(workspace.clone())
+        .with_control_token(TOKEN)
+        .build_retained();
+    let db_path = config.runtime_db_path();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    // Seed on the current schema. Corruption must happen after migration
+    // and after all seed writers have shut down.
+    let (host, base, server) = spawn_server_with_config(config).await?;
+    for agent_id in [PEER, isolated].into_iter().filter(|id| *id != "default") {
+        client
+            .post(format!("{base}/api/control/agents/{agent_id}/create"))
+            .bearer_auth(TOKEN)
+            .json(&json!({}))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    // Both owners must be recovered during startup, not activated on demand
+    // by the later status probes. Neither timer can fire during the test.
+    for agent_id in [PEER, isolated] {
+        client
+            .post(format!("{base}/api/control/agents/{agent_id}/timers"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"instruction": "startup fixture", "duration_ms": 3_600_000}))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    let runtime = host.get_or_create_agent(isolated).await?;
+    // This historical input is strict, but never owned an execution binding
+    // or a pending task. Removing a current binding source would instead fail
+    // the pre-server storage gate, which must not be isolated.
+    let source = runtime
+        .storage()
+        .commit_message_evidence(&MessageEnvelope::new(
+            isolated,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "historical strict input".into(),
+            },
+        ))?;
+    const TURN_ID: &str = "turn-offline-strict-reference";
+    let mut turn = TurnRecord::new(isolated, TURN_ID, 1);
+    turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+    turn.input_message_ids = vec![source.id.clone()];
+    turn.terminal = Some(TurnTerminalSummary {
+        kind: TurnTerminalKind::Completed,
+        reason: None,
+        no_brief_reason: None,
+        completed_at: chrono::Utc::now(),
+        duration_ms: 1,
+    });
+    runtime.storage().commit_turn_record(&turn)?;
+    let message_id = source.id;
+    server.abort();
+    host.shutdown().await?;
+    drop(runtime);
+    drop(host);
+    {
+        let mut db = rusqlite::Connection::open(db_path)?;
+        let tx = db.transaction()?;
+        let incarnation: u64 = tx.query_row(
+            "SELECT identity_incarnation FROM agent_episode_continuity WHERE agent_id = ?1",
+            [isolated],
+            |row| row.get(0),
+        )?;
+        // The raw writers do not register InputEvidence. Give these two
+        // fixture records their initial canonical revisions without creating
+        // an execution attempt or changing the daemon's startup gates.
+        ensure!(
+            tx.execute(
+                "UPDATE turn_records SET identity_incarnation = ?3, input_evidence_revision = 1
+             WHERE agent_id = ?1 AND turn_id = ?2 AND input_evidence_revision IS NULL",
+                rusqlite::params![isolated, TURN_ID, incarnation],
+            )? == 1,
+            "fixture turn was not registered"
+        );
+        ensure!(
+            tx.execute(
+                "UPDATE messages SET identity_incarnation = ?3, input_evidence_revision = 1
+             WHERE agent_id = ?1 AND evidence_id = ?2 AND input_evidence_revision IS NULL",
+                rusqlite::params![isolated, message_id, incarnation],
+            )? == 1,
+            "fixture message was not registered"
+        );
+        let deleted = tx.execute(
+            "DELETE FROM messages WHERE agent_id = ?1 AND evidence_id = ?2
+             AND identity_incarnation = ?3 AND input_evidence_revision = 1
+             AND NOT EXISTS (SELECT 1 FROM input_evidence_prune_tombstones e
+                 WHERE e.agent_id = messages.agent_id
+                   AND e.identity_incarnation = messages.identity_incarnation
+                   AND e.family = 'message' AND e.record_id = messages.evidence_id)",
+            rusqlite::params![isolated, message_id, incarnation],
+        )?;
+        ensure!(
+            deleted == 1,
+            "fixture did not remove canonical input {message_id}"
+        );
+        tx.commit()?;
+    }
+
+    fs::create_dir_all(home.join("ui"))?;
+    fs::write(home.join("ui/index.html"), "offline-quarantine-fixture")?;
+    fs::write(home.join("control.token"), TOKEN)?;
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .to_string();
+    let log_path = home.join("serve.log");
+    let log = fs::File::create(&log_path)?;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_holon"))
+        .kill_on_drop(true)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("HOLON_HOME", home)
+        .env("HOLON_WORKSPACE_DIR", &workspace)
+        .env("HOLON_SOCKET_PATH", home.join("run/control.sock"))
+        .env("HOLON_AGENT_ID", "default")
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env("OPENAI_API_KEY", "offline-fixture-key")
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:9")
+        .env("RUST_LOG", "info")
+        .current_dir(home)
+        .args([
+            "serve",
+            "--listen",
+            &address,
+            "--token-file",
+            "control.token",
+            "--web-dist",
+            "ui",
+            "--desktop-integration=false",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
+
+    let check = async {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            ensure!(
+                child.try_wait()?.is_none(),
+                "serve exited before reaching ready"
+            );
+            let response = client.get(format!("http://{address}/health")).send().await;
+            if let Ok(response) = response.and_then(reqwest::Response::error_for_status) {
+                if response.json::<Value>().await?["startup"]["phase"] == "ready" {
+                    break;
+                }
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "daemon did not reach serving_ready"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+        let status = read_authenticated_status(
+            &client,
+            &format!("http://{address}/api/control/runtime/status"),
+        )
+        .await?;
+        ensure!(
+            status["healthy"] == true,
+            "daemon must stay healthy: {status}"
+        );
+        let activity = &status["activity"];
+        let live = &activity["quarantined_agents"];
+        let expected = json!([{
+            "agent_id": isolated,
+            "stage": "storage_constructor",
+            "reason": "bootstrap_state_inconsistent",
+            "detail_code": "input_evidence_reference_missing"
+        }]);
+        ensure!(
+            *live == expected,
+            "unexpected quarantine activity: {activity}"
+        );
+        ensure!(
+            activity["quarantined_agent_count"] == 1 && activity["quarantined_agents_omitted"] == 0,
+            "quarantine count and list diverged: {activity}"
+        );
+
+        let summary: Value =
+            serde_json::from_slice(&fs::read(home.join("run/quarantine-summary.json"))?)?;
+        let current = &summary["current"];
+        let entries = current["entries"]
+            .as_array()
+            .context("missing current quarantine entries")?;
+        ensure!(
+            summary["version"] == 2 && entries.len() == 1 && current["omitted_entries"] == 0,
+            "unexpected quarantine summary: {summary}"
+        );
+        for field in ["agent_id", "stage", "reason", "detail_code"] {
+            ensure!(
+                entries[0][field] == live[0][field],
+                "summary and status differ on {field}"
+            );
+        }
+        for healthy in [PEER, "default"]
+            .into_iter()
+            .filter(|agent| *agent != isolated)
+        {
+            read_authenticated_status(
+                &client,
+                &format!("http://{address}/api/agents/{healthy}/status"),
+            )
+            .await
+            .with_context(|| format!("healthy agent {healthy} must serve after recovery"))?;
+        }
+        let log = fs::read_to_string(&log_path)?;
+        let default_warning = log.lines().any(|line| {
+            line.contains("NoActiveDefaultAgent")
+                && line.contains("startup_id=")
+                && line.contains("default")
+        });
+        ensure!(
+            default_warning == (isolated == "default"),
+            "unexpected default agent warning"
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    child.kill().await?;
+    check.with_context(|| fs::read_to_string(&log_path).unwrap_or_default())
+}

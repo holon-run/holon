@@ -1,14 +1,14 @@
 //! Canonical evidence rows and transaction-scoped writes.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, ToSql, Transaction};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, ToSql, Transaction};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use holon_domain::{
-    AgentDeletionJob, AuditEvent, BriefRecord, DeliverySummaryRecord, ExecutionRootEntry,
-    MessageEnvelope, ToolExecutionRecord, TranscriptEntry, WorkspaceEntry,
+    AgentDeletionJob, AuditEvent, BriefKind, BriefRecord, DeliverySummaryRecord,
+    ExecutionRootEntry, MessageEnvelope, ToolExecutionRecord, TranscriptEntry, WorkspaceEntry,
     WorkspaceOccupancyRecord,
 };
 
@@ -1270,6 +1270,271 @@ pub fn payloads_by_ids_in(
         })
     })?;
     rows.map(|row| row.map_err(Into::into)).collect()
+}
+
+pub fn decode_message_payload(payload: &str) -> Result<MessageEnvelope> {
+    serde_json::from_str(payload).context("decoding message payload from runtime db")
+}
+
+pub fn decode_transcript_entry_payload(payload: &str) -> Result<TranscriptEntry> {
+    serde_json::from_str(payload).context("decoding transcript entry payload from runtime db")
+}
+
+pub fn latest_trusted_operator_on(
+    connection: &Connection,
+    agent_id: Option<&str>,
+) -> Result<Option<MessageEnvelope>> {
+    let payload = if let Some(agent_id) = agent_id {
+        connection
+                .query_row(
+                    "SELECT payload_json
+                     FROM messages
+                     WHERE agent_id = ?1
+                       AND message_seq IS NOT NULL
+                       AND (
+                         json_extract(payload_json, '$.authority_class') IN ('operator_instruction', 'trusted_operator')
+                         OR (
+                           json_extract(payload_json, '$.authority_class') IS NULL
+                           AND json_extract(payload_json, '$.trust') IN ('operator_instruction', 'trusted_operator')
+                         )
+                       )
+                       AND json_extract(payload_json, '$.origin.kind') = 'operator'
+                     ORDER BY message_seq DESC, created_at DESC, message_id DESC
+                     LIMIT 1",
+                    [agent_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+    } else {
+        connection
+                .query_row(
+                    "SELECT payload_json
+                     FROM messages
+                     WHERE message_seq IS NOT NULL
+                       AND (
+                         json_extract(payload_json, '$.authority_class') IN ('operator_instruction', 'trusted_operator')
+                         OR (
+                           json_extract(payload_json, '$.authority_class') IS NULL
+                           AND json_extract(payload_json, '$.trust') IN ('operator_instruction', 'trusted_operator')
+                         )
+                       )
+                       AND json_extract(payload_json, '$.origin.kind') = 'operator'
+                     ORDER BY message_seq DESC, created_at DESC, message_id DESC
+                     LIMIT 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+    };
+    payload
+        .map(|payload| decode_message_payload(&payload))
+        .transpose()
+}
+
+pub fn context_anchor_messages_on(
+    connection: &Connection,
+    agent_id: Option<&str>,
+) -> Result<Vec<MessageEnvelope>> {
+    Ok(latest_trusted_operator_on(connection, agent_id)?
+        .into_iter()
+        .collect())
+}
+
+pub fn context_message_by_id_on(
+    connection: &Connection,
+    agent_id: Option<&str>,
+    message_id: &str,
+) -> Result<Option<MessageEnvelope>> {
+    let payload = if let Some(agent_id) = agent_id {
+        connection
+            .query_row(
+                "SELECT payload_json
+                 FROM messages
+                 WHERE agent_id = ?1 AND message_id = ?2
+                 LIMIT 1",
+                params![agent_id, message_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    } else {
+        connection
+            .query_row(
+                "SELECT payload_json
+                 FROM messages
+                 WHERE message_id = ?1
+                 LIMIT 1",
+                [message_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    };
+    payload
+        .map(|payload| decode_message_payload(&payload))
+        .transpose()
+}
+
+pub fn context_recent_transcript_on(
+    connection: &Connection,
+    agent_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<TranscriptEntry>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut records = if let Some(agent_id) = agent_id {
+        let mut statement = connection.prepare(
+            "SELECT payload_json
+             FROM transcript_entries
+             WHERE agent_id = ?1
+             ORDER BY COALESCE(transcript_seq, 9223372036854775807) DESC, created_at DESC, evidence_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![agent_id, limit], |row| row.get::<_, String>(0))?;
+        rows.map(|row| decode_transcript_entry_payload(&row?))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let mut statement = connection.prepare(
+            "SELECT payload_json
+             FROM transcript_entries
+             ORDER BY COALESCE(transcript_seq, 9223372036854775807) DESC, created_at DESC, evidence_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| row.get::<_, String>(0))?;
+        rows.map(|row| decode_transcript_entry_payload(&row?))
+            .collect::<Result<Vec<_>>>()?
+    };
+    records.reverse();
+    Ok(records)
+}
+
+pub fn context_transcript_for_turns_on(
+    connection: &Connection,
+    agent_id: &str,
+    turn_ids: &[String],
+) -> Result<Vec<TranscriptEntry>> {
+    if turn_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat_n("?", turn_ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut statement = connection.prepare(&format!(
+        "SELECT payload_json
+         FROM transcript_entries
+         WHERE agent_id = ?
+           AND turn_id IN ({placeholders})
+         ORDER BY COALESCE(transcript_seq, 9223372036854775807) ASC,
+                  created_at ASC,
+                  evidence_id ASC"
+    ))?;
+    let rows = statement.query_map(
+        params_from_iter(std::iter::once(agent_id).chain(turn_ids.iter().map(String::as_str))),
+        |row| row.get::<_, String>(0),
+    )?;
+    rows.map(|row| decode_transcript_entry_payload(&row?))
+        .collect()
+}
+
+pub fn context_transcript_by_id_on(
+    connection: &Connection,
+    agent_id: Option<&str>,
+    entry_id: &str,
+) -> Result<Option<TranscriptEntry>> {
+    let payload: Option<String> = if let Some(agent_id) = agent_id {
+        connection
+            .query_row(
+                "SELECT payload_json
+                 FROM transcript_entries
+                 WHERE agent_id = ?1 AND evidence_id = ?2
+                 LIMIT 1",
+                params![agent_id, entry_id],
+                |row| row.get(0),
+            )
+            .optional()?
+    } else {
+        connection
+            .query_row(
+                "SELECT payload_json
+                 FROM transcript_entries
+                 WHERE evidence_id = ?1
+                 LIMIT 1",
+                [entry_id],
+                |row| row.get(0),
+            )
+            .optional()?
+    };
+    payload
+        .map(|payload| decode_transcript_entry_payload(&payload))
+        .transpose()
+}
+
+pub fn context_latest_completion_brief_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    work_item_id: &str,
+) -> Result<Option<BriefRecord>> {
+    let mut statement = tx.prepare(
+        "SELECT payload_json FROM briefs
+         WHERE agent_id=?1 AND work_item_id=?2 AND kind='result'
+           AND length(json_extract(payload_json,'$.text')) > 0
+         ORDER BY created_at DESC,evidence_id DESC LIMIT 1",
+    )?;
+    let mut rows = statement.query(params![agent_id, work_item_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let payload = crate::codec::borrowed_sql_text(row, 0)?;
+    let brief: BriefRecord = serde_json::from_str(payload)?;
+    ensure!(
+        !agent_id.is_empty() && brief.agent_id == agent_id,
+        "context input agent scope mismatch"
+    );
+    ensure!(
+        brief.work_item_id.as_deref() == Some(work_item_id)
+            && brief.kind == BriefKind::Result
+            && !brief.text.is_empty(),
+        "completion brief projection mismatch"
+    );
+    Ok(Some(brief))
+}
+
+/// Read each Work item's latest nonempty summary in selector order.
+pub fn context_completion_delivery_summaries_tx<'id>(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    work_item_ids: impl Iterator<Item = &'id str>,
+) -> Result<Vec<DeliverySummaryRecord>> {
+    let mut selected = Vec::new();
+    let mut work_item_ids = work_item_ids.peekable();
+    if work_item_ids.peek().is_none() {
+        return Ok(selected);
+    }
+    let mut statement = tx.prepare(
+        "SELECT payload_json FROM delivery_summaries
+         WHERE agent_id=?1 AND work_item_id=?2
+         ORDER BY created_at DESC,evidence_id DESC",
+    )?;
+    for work_item_id in work_item_ids {
+        let mut rows = statement.query(params![agent_id, work_item_id])?;
+        while let Some(row) = rows.next()? {
+            let payload = row.get_ref(0)?.as_str()?;
+            let summary: DeliverySummaryRecord = serde_json::from_str(payload)?;
+            ensure!(
+                !agent_id.is_empty() && summary.agent_id == agent_id,
+                "context input agent scope mismatch"
+            );
+            ensure!(
+                summary.work_item_id == work_item_id,
+                "completion delivery Work selector mismatch"
+            );
+            if !summary.text.is_empty() {
+                selected.push(summary);
+                break;
+            }
+        }
+    }
+    Ok(selected)
 }
 
 pub fn context_evidence_by_id_on(

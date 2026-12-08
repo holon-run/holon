@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use rusqlite::params;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -25,18 +25,16 @@ use crate::{
 };
 
 use holon_memory_index::projection::{
-    self, agent_memory_markdown_document, command_execution_record_document_count,
-    command_execution_record_documents_slice, episode_document, memory_get_result,
-    message_document, message_document_body_with_limit, task_document, turn_document,
-    work_item_document, workspace_profile_document,
+    self, command_execution_record_document_count, command_execution_record_documents_slice,
+    episode_document, memory_get_result, message_document, message_document_body_with_limit,
+    task_document, turn_document, work_item_document, workspace_profile_document,
 };
 use holon_memory_index::{
     all_backfill_source_kinds, document_key_for,
     maintenance::{
-        AppliedOutboxPrefix, IndexOutboxChange, RebuildAdvance, RebuildPage, RebuildSourceRecord,
-        RebuildSources, RebuildStart,
+        self, IndexOutbox, IndexOutboxChange, MaintenanceSources, MemoryMarkdownSource,
+        OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources, RebuildStart,
     },
-    projection_hash,
     status::{aggregate_index_status, IndexOutboxStatus},
     IndexStore, MemoryDocument, PendingSource, PreparedPendingSource, RebuildJob, WriterMetrics,
     INDEX_FILENAME, MEMORY_INDEX_OUTBOX_CURSOR, MEMORY_INDEX_REBUILD_SOURCE_KIND,
@@ -48,15 +46,11 @@ pub use holon_memory_index::{
 
 const LEGACY_INDEX_FILENAME: &str = "memory.sqlite3";
 
-const DIRTY_FILENAME: &str = "memory.dirty";
-
 const MEMORY_INDEX_OUTBOX_CONSUME_LIMIT: usize = 500;
 
 const GET_CHARS_DEFAULT: usize = 12_000;
 
 const GET_CHARS_MAX: usize = 50_000;
-
-const MEMORY_INDEX_REBUILD_DEFAULT_SLICE: usize = 500;
 
 pub fn memory_index_path(storage: &AppStorage) -> PathBuf {
     storage.shared_indexes_dir().join(INDEX_FILENAME)
@@ -80,21 +74,9 @@ fn legacy_memory_index_path(storage: &AppStorage) -> PathBuf {
 
 pub fn rebuild_memory_index(storage: &AppStorage, active_workspace_id: Option<&str>) -> Result<()> {
     let mut index = MemoryIndex::open(storage)?;
-    index.store.enqueue_rebuild_intent(
-        &storage_agent_id(storage),
-        active_workspace_id,
-        "explicit_rebuild",
-    )?;
-    loop {
-        let result = index.advance_rebuild(storage, MEMORY_INDEX_REBUILD_DEFAULT_SLICE);
-        if !index
-            .store
-            .finish_write("memory_index.advance_rebuild", result)?
-        {
-            break;
-        }
-    }
-    Ok(())
+    index
+        .store
+        .rebuild(&RuntimeIndexSources::new(storage), active_workspace_id)
 }
 
 pub fn request_memory_index_rebuild(
@@ -119,7 +101,9 @@ pub fn repair_memory_index_for_paths(storage: &AppStorage, changed_paths: &[Stri
         return Ok(());
     }
     let index = MemoryIndex::open(storage)?;
-    let result = repair_known_markdown_sources(storage, &index);
+    let result = index
+        .store
+        .repair_markdown_sources(&storage_agent_id(storage), &known);
     index
         .store
         .finish_write("memory_index.repair_changed_paths", result)
@@ -232,17 +216,14 @@ pub fn refresh_memory_index_bounded(
 ) -> Result<MemorySearchIndexStatus> {
     log_legacy_index_deprecation(storage);
     let mut index = MemoryIndex::open(storage)?;
-    let agent_id = storage_agent_id(storage);
-    let handled_rebuild = index.store.rebuild_job(&agent_id)?.is_some()
-        || !index.store.rebuild_intents_for_agent(&agent_id)?.is_empty();
-    let result = index.advance_rebuild(storage, batch_limit.max(1));
-    index
-        .store
-        .finish_write("memory_index.advance_rebuild", result)?;
-    if !handled_rebuild {
-        refresh_memory_index_for_storage(&mut index, storage, active_workspace_id, batch_limit)?;
-    }
-    index.index_status(storage, &agent_id)
+    let sources = RuntimeIndexSources::new(storage);
+    index.store.refresh_bounded(
+        &sources,
+        active_workspace_id,
+        batch_limit,
+        &mut index.outbox_consumption,
+    )?;
+    index.index_status(storage, sources.agent_id())
 }
 
 pub fn memory_index_agent_ids_with_pending(storage: &AppStorage) -> Result<Vec<String>> {
@@ -273,20 +254,9 @@ pub fn memory_index_agent_ids_needing_backfill(
     extra_agent_ids: &[String],
 ) -> Result<Vec<String>> {
     let index = MemoryIndex::open_reader(storage)?;
-    let mut candidates = std::collections::BTreeSet::new();
-    candidates.extend(extra_agent_ids.iter().cloned());
-    candidates.extend(index.store.agent_ids_with_cursors()?);
-    candidates.extend(index.store.agent_ids_with_pending_sources()?);
-    let shared_indexes_dir = storage.shared_indexes_dir();
-    let mut needing = Vec::new();
-    for agent_id in candidates {
-        if memory_index_is_dirty_for(&shared_indexes_dir, &agent_id)
-            || !index.store.has_backfill_checkpoints_for_agent(&agent_id)?
-        {
-            needing.push(agent_id);
-        }
-    }
-    Ok(needing)
+    index
+        .store
+        .agents_needing_backfill(&storage.shared_indexes_dir(), extra_agent_ids)
 }
 
 fn normalize_memory_search_agent_filter(
@@ -603,86 +573,14 @@ fn ensure_memory_index_current(
     storage: &AppStorage,
     active_workspace_id: Option<&str>,
 ) -> Result<MemoryIndex> {
-    ensure_memory_indexes_current(storage, active_workspace_id, &[])
-}
-
-fn ensure_memory_indexes_current(
-    storage: &AppStorage,
-    active_workspace_id: Option<&str>,
-    agent_storages: &[AppStorage],
-) -> Result<MemoryIndex> {
     log_legacy_index_deprecation(storage);
     let mut index = MemoryIndex::open(storage)?;
-    let mut refreshed_agent_ids = BTreeSet::new();
-    let mut first_error: Option<anyhow::Error> = None;
-    let mut refresh = |index: &mut MemoryIndex, agent_storage: &AppStorage| {
-        if let Err(error) = refresh_memory_index_for_storage(
-            index,
-            agent_storage,
-            active_workspace_id,
-            MEMORY_INDEX_OUTBOX_CONSUME_LIMIT,
-        ) {
-            let agent_id = storage_agent_id(agent_storage);
-            // One agent's failed consume must not block refreshing the other
-            // agents in this read path; report the first failure after all.
-            if first_error.is_none() {
-                first_error = Some(error);
-            } else {
-                // Later failures would otherwise vanish into the closure;
-                // keep them visible for diagnosis without changing which
-                // error the caller sees.
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    error = %error,
-                    "additional agent memory index refresh failed"
-                );
-            }
-        }
-    };
-    refresh(&mut index, storage);
-    refreshed_agent_ids.insert(storage_agent_id(storage));
-    for agent_storage in agent_storages {
-        if refreshed_agent_ids.insert(storage_agent_id(agent_storage)) {
-            refresh(&mut index, agent_storage);
-        }
-    }
-    if let Some(error) = first_error {
-        return Err(error);
-    }
+    index.refresh_sources(
+        storage,
+        active_workspace_id,
+        MEMORY_INDEX_OUTBOX_CONSUME_LIMIT,
+    )?;
     Ok(index)
-}
-
-fn refresh_memory_index_for_storage(
-    index: &mut MemoryIndex,
-    storage: &AppStorage,
-    active_workspace_id: Option<&str>,
-    batch_limit: usize,
-) -> Result<()> {
-    let result = index.consume_runtime_outbox(storage, batch_limit);
-    index
-        .store
-        .finish_write("memory_index.refresh_runtime_outbox", result)?;
-    let result = index.consume_pending_sources(storage, batch_limit);
-    index
-        .store
-        .finish_write("memory_index.refresh_pending_sources", result)?;
-    let result = index.consume_stale_source_states(storage, batch_limit);
-    index
-        .store
-        .finish_write("memory_index.refresh_stale_sources", result)?;
-    let result = repair_known_markdown_sources(storage, index);
-    index
-        .store
-        .finish_write("memory_index.repair_markdown_sources", result)?;
-    if memory_index_is_dirty(storage) {
-        let agent_id = storage_agent_id(storage);
-        tracing::debug!(
-            agent_id,
-            active_workspace_id,
-            "memory index remains dirty; search returns bounded stale v2 projection"
-        );
-    }
-    Ok(())
 }
 
 fn log_legacy_index_deprecation(storage: &AppStorage) {
@@ -697,45 +595,14 @@ fn log_legacy_index_deprecation(storage: &AppStorage) {
     }
 }
 
-fn repair_known_markdown_sources(storage: &AppStorage, index: &MemoryIndex) -> Result<()> {
-    let agent_id = storage_agent_id(storage);
-    for source in known_memory_markdown_sources(storage) {
-        if source.path.exists() {
-            let Some(document) =
-                agent_memory_document(storage, source.name, source.title, &source.path)?
-            else {
-                continue;
-            };
-            if index.store.document_hash(&agent_id, &document.source_ref)?
-                != Some(projection_hash(&document)?)
-            {
-                index.store.upsert_document(&document)?;
-            }
-        } else {
-            index.store.delete_document(&agent_id, source.source_ref)?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
-struct KnownMemoryMarkdownSource {
-    source_ref: &'static str,
-    name: &'static str,
-    title: &'static str,
-    path: PathBuf,
-}
-
-fn known_memory_markdown_sources(storage: &AppStorage) -> Vec<KnownMemoryMarkdownSource> {
+fn known_memory_markdown_sources(storage: &AppStorage) -> Vec<MemoryMarkdownSource> {
     vec![
-        KnownMemoryMarkdownSource {
-            source_ref: "agent_memory:self",
+        MemoryMarkdownSource {
             name: "self",
             title: "Agent self memory",
             path: agent_memory_self_path(storage.data_dir()),
         },
-        KnownMemoryMarkdownSource {
-            source_ref: "agent_memory:operator",
+        MemoryMarkdownSource {
             name: "operator",
             title: "Operator collaboration memory",
             path: agent_memory_operator_path(storage.data_dir()),
@@ -743,28 +610,9 @@ fn known_memory_markdown_sources(storage: &AppStorage) -> Vec<KnownMemoryMarkdow
     ]
 }
 
-fn memory_index_is_dirty_for(shared_indexes_dir: &Path, agent_id: &str) -> bool {
-    shared_indexes_dir
-        .join(dirty_filename_for_agent(agent_id))
-        .exists()
-}
-
+#[cfg(all(test, holon_lib_test_shard = "c"))]
 fn memory_index_is_dirty(storage: &AppStorage) -> bool {
-    memory_index_is_dirty_for(&storage.shared_indexes_dir(), &storage_agent_id(storage))
-}
-
-fn dirty_filename_for_agent(agent_id: &str) -> String {
-    let agent_key: String = agent_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    DIRTY_FILENAME.replace(".dirty", &format!(".{agent_key}.dirty"))
+    maintenance::is_dirty(&storage.shared_indexes_dir(), &storage_agent_id(storage))
 }
 
 fn pending_source_from_outbox_row(row: RuntimeIndexOutboxRow) -> PendingSource {
@@ -788,10 +636,6 @@ fn prepare_pending_source(
         Some(document) => PreparedPendingSource::Upsert(document),
         None => PreparedPendingSource::Delete,
     })
-}
-
-fn runtime_index_runtime_id(runtime_db: &RuntimeDb) -> String {
-    runtime_db.path().display().to_string()
 }
 
 fn rebuild_source_records(
@@ -1035,8 +879,8 @@ fn document_for_pending_source(
     match source.source_kind.as_str() {
         "agent_memory_markdown" => known_memory_markdown_sources(storage)
             .into_iter()
-            .find(|known| known.source_ref == source.source_ref)
-            .map(|known| agent_memory_document(storage, known.name, known.title, &known.path))
+            .find(|known| known.source_ref() == source.source_ref)
+            .map(|known| known.read_document(&storage_agent_id(storage)))
             .transpose()
             .map(|value| value.flatten()),
         "workspace_profile" => workspace_profile_document_by_id(storage, &source.source_id),
@@ -1064,7 +908,7 @@ fn document_for_runtime_ref(
         RuntimeRef::AgentMemory { name } => known_memory_markdown_sources(storage)
             .into_iter()
             .find(|known| known.name == name)
-            .map(|known| agent_memory_document(storage, known.name, known.title, &known.path))
+            .map(|known| known.read_document(&storage_agent_id(storage)))
             .transpose()
             .map(|value| value.flatten()),
         RuntimeRef::WorkspaceProfile { workspace_id } => {
@@ -1093,36 +937,14 @@ fn document_for_runtime_ref(
 }
 
 fn agent_memory_documents(storage: &AppStorage) -> Result<Vec<MemoryDocument>> {
+    let agent_id = storage_agent_id(storage);
     let mut documents = Vec::new();
     for source in known_memory_markdown_sources(storage) {
-        if let Some(document) =
-            agent_memory_document(storage, source.name, source.title, &source.path)?
-        {
+        if let Some(document) = source.read_document(&agent_id)? {
             documents.push(document);
         }
     }
     Ok(documents)
-}
-
-fn agent_memory_document(
-    storage: &AppStorage,
-    name: &str,
-    title: &str,
-    path: &Path,
-) -> Result<Option<MemoryDocument>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let body =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    Ok(Some(agent_memory_markdown_document(
-        storage_agent_id(storage),
-        name,
-        title,
-        path,
-        body,
-        file_updated_at(path),
-    )))
 }
 
 fn workspace_profile_documents(storage: &AppStorage) -> Result<Vec<MemoryDocument>> {
@@ -1342,13 +1164,6 @@ fn storage_agent_id(storage: &AppStorage) -> String {
         .unwrap_or_else(|| "global".into())
 }
 
-fn file_updated_at(path: &Path) -> DateTime<Utc> {
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(|_| Utc::now())
-}
-
 const WRITER_METRICS: WriterMetrics = WriterMetrics {
     enqueued: crate::diagnostics::record_memory_index_writer_enqueued,
     dequeued: crate::diagnostics::record_memory_index_writer_dequeued,
@@ -1356,11 +1171,73 @@ const WRITER_METRICS: WriterMetrics = WriterMetrics {
     queue_wait: crate::diagnostics::record_memory_index_writer_queue_wait,
 };
 
-struct RuntimeRebuildSources<'a> {
+struct RuntimeIndexSources<'a> {
     storage: &'a AppStorage,
+    agent_id: String,
+    indexes_dir: PathBuf,
 }
 
-impl RebuildSources for RuntimeRebuildSources<'_> {
+impl<'a> RuntimeIndexSources<'a> {
+    fn new(storage: &'a AppStorage) -> Self {
+        Self {
+            storage,
+            agent_id: storage_agent_id(storage),
+            indexes_dir: storage.shared_indexes_dir(),
+        }
+    }
+}
+
+impl MaintenanceSources for RuntimeIndexSources<'_> {
+    fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    fn indexes_dir(&self) -> &Path {
+        &self.indexes_dir
+    }
+
+    fn open_outbox(&self) -> Result<Option<impl IndexOutbox>> {
+        self.storage.runtime_db()
+    }
+
+    fn prepare_pending_source(&self, source: &PendingSource) -> Result<PreparedPendingSource> {
+        prepare_pending_source(self.storage, source)
+    }
+
+    fn markdown_sources(&self) -> Vec<MemoryMarkdownSource> {
+        known_memory_markdown_sources(self.storage)
+    }
+}
+
+impl IndexOutbox for RuntimeDb {
+    fn cursor_runtime_id(&self) -> String {
+        // Existing index cursors use the database path as their namespace.
+        self.path().display().to_string()
+    }
+
+    fn read_after(
+        &self,
+        agent_id: &str,
+        cursor: i64,
+        limit: usize,
+    ) -> Result<impl ExactSizeIterator<Item = IndexOutboxChange>> {
+        let rows = self
+            .runtime_index_outbox()
+            .read_after(agent_id, cursor, limit)?;
+        Ok(rows.into_iter().map(|row| IndexOutboxChange {
+            change_seq: row.change_seq,
+            source: pending_source_from_outbox_row(row),
+        }))
+    }
+
+    fn delete_acknowledged_through(&self, agent_id: &str, through_change_seq: i64) -> Result<()> {
+        self.runtime_index_outbox()
+            .delete_acknowledged_through(agent_id, through_change_seq)?;
+        Ok(())
+    }
+}
+
+impl RebuildSources for RuntimeIndexSources<'_> {
     fn start(&self, agent_id: &str) -> Result<RebuildStart> {
         let runtime_db = self
             .storage
@@ -1379,22 +1256,7 @@ impl RebuildSources for RuntimeRebuildSources<'_> {
     }
 
     fn consume_initial_dirty_marker(&self, job: &RebuildJob) -> Result<()> {
-        let dirty_path = self
-            .storage
-            .shared_indexes_dir()
-            .join(dirty_filename_for_agent(&job.agent_id));
-        if !dirty_path.exists() {
-            return Ok(());
-        }
-        let consumed_path = dirty_path.with_extension(format!("rebuild-{}.dirty", job.generation));
-        match fs::rename(&dirty_path, &consumed_path) {
-            Ok(()) => {
-                let _ = fs::remove_file(consumed_path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
+        maintenance::consume_initial_dirty_marker(&self.indexes_dir, job)
     }
 
     fn read_page(&self, page: RebuildPage<'_>) -> Result<Vec<RebuildSourceRecord>> {
@@ -1411,8 +1273,7 @@ impl RebuildSources for RuntimeRebuildSources<'_> {
 
 pub(crate) struct MemoryIndex {
     store: IndexStore,
-    last_outbox_consume_reached_limit: bool,
-    last_outbox_error_count: usize,
+    outbox_consumption: OutboxConsumption,
 }
 
 impl MemoryIndex {
@@ -1433,131 +1294,18 @@ impl MemoryIndex {
         )?))
     }
 
-    fn advance_rebuild(&mut self, storage: &AppStorage, slice_limit: usize) -> Result<bool> {
-        let sources = RuntimeRebuildSources { storage };
-        match self
-            .store
-            .advance_rebuild(&sources, &storage_agent_id(storage), slice_limit)?
-        {
-            RebuildAdvance::Idle => Ok(false),
-            RebuildAdvance::Pending => Ok(true),
-            RebuildAdvance::ReadyToFinalize(job) => {
-                self.finalize_rebuild(storage, &job)?;
-                Ok(false)
-            }
-        }
-    }
-
-    fn finalize_rebuild(&mut self, storage: &AppStorage, job: &RebuildJob) -> Result<()> {
-        let runtime_db = storage
-            .runtime_db()?
-            .context("runtime database is required for memory index rebuild")?;
-        let runtime_id = runtime_index_runtime_id(&runtime_db);
-        let now = Utc::now();
-        self.store.finalize_rebuild(job, &runtime_id, now)?;
-        if job.runtime_high_watermark > 0 {
-            if let Err(error) = runtime_db
-                .runtime_index_outbox()
-                .delete_acknowledged_through(&job.agent_id, job.runtime_high_watermark)
-            {
-                tracing::warn!(
-                    agent_id = %job.agent_id,
-                    through_change_seq = job.runtime_high_watermark,
-                    error = %error,
-                    "failed to delete memory index outbox rows acknowledged by rebuild"
-                );
-            }
-        }
-        tracing::info!(
-            agent_id = %job.agent_id,
-            generation = %job.generation,
-            documents_processed = job.documents_processed,
-            elapsed_ms = (now - job.started_at).num_milliseconds().max(0),
-            "completed bounded memory index rebuild"
-        );
-        Ok(())
-    }
-
-    fn consume_pending_sources(&mut self, storage: &AppStorage, limit: usize) -> Result<()> {
-        self.store
-            .consume_pending_sources(&storage_agent_id(storage), limit, &|source| {
-                prepare_pending_source(storage, source)
-            })
-    }
-
-    fn consume_stale_source_states(&mut self, storage: &AppStorage, limit: usize) -> Result<()> {
-        self.store
-            .consume_stale_sources(&storage_agent_id(storage), limit, &|source| {
-                prepare_pending_source(storage, source)
-            })
-    }
-
-    fn consume_runtime_outbox(&mut self, storage: &AppStorage, limit: usize) -> Result<()> {
-        self.last_outbox_consume_reached_limit = false;
-        self.last_outbox_error_count = 0;
-        let Some(runtime_db) = storage.runtime_db()? else {
-            return Ok(());
-        };
-        let agent_id = storage_agent_id(storage);
-        let runtime_id = runtime_index_runtime_id(&runtime_db);
-        let cursor = self
-            .store
-            .cursor(&runtime_id, &agent_id, MEMORY_INDEX_OUTBOX_CURSOR)?;
-        let rows = runtime_db
-            .runtime_index_outbox()
-            .read_after(&agent_id, cursor, limit)?;
-        let row_count = rows.len();
-        // The cursor only advances over the contiguous acknowledged prefix:
-        // each row must apply successfully and advance the cursor inside one
-        // index transaction before it counts as consumed.
-        let AppliedOutboxPrefix {
-            acknowledged_through: last_successful_seq,
-            error: consume_error,
-        } = self.store.apply_outbox_prefix(
-            &runtime_id,
-            &agent_id,
-            cursor,
-            &mut rows.into_iter().map(|row| IndexOutboxChange {
-                change_seq: row.change_seq,
-                source: pending_source_from_outbox_row(row),
-            }),
-            &|source| prepare_pending_source(storage, source),
-        );
-
-        // Acknowledged rows are those at or below the committed cursor: rows
-        // applied this round, plus any rows a crash between apply and delete
-        // or a full rebuild cursor jump left behind. A failed row and
-        // everything after it stay in the runtime outbox as a durable retry
-        // queue; only rows at or below `last_successful_seq` are ever
-        // deleted.
-        if last_successful_seq > 0 {
-            if let Err(error) = runtime_db
-                .runtime_index_outbox()
-                .delete_acknowledged_through(&agent_id, last_successful_seq)
-            {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    through_change_seq = last_successful_seq,
-                    error = %error,
-                    "failed to delete consumed memory index outbox rows"
-                );
-            }
-        }
-        if let Some(error) = &consume_error {
-            self.last_outbox_error_count += 1;
-            tracing::warn!(
-                agent_id = %agent_id,
-                through_change_seq = last_successful_seq,
-                error = ?error,
-                "memory index outbox apply failed; retaining rows for ordered retry"
-            );
-            // Head-of-line blocking is intentional: the consumer stops at the
-            // first failure so the applied cursor never crosses an unapplied
-            // row and no row is dropped before it is proven applied.
-            return Err(consume_error.unwrap());
-        }
-        self.last_outbox_consume_reached_limit = limit > 0 && row_count >= limit;
-        Ok(())
+    fn refresh_sources(
+        &mut self,
+        storage: &AppStorage,
+        active_workspace_id: Option<&str>,
+        batch_limit: usize,
+    ) -> Result<()> {
+        self.store.refresh_sources(
+            &RuntimeIndexSources::new(storage),
+            active_workspace_id,
+            batch_limit,
+            &mut self.outbox_consumption,
+        )
     }
 
     fn index_status(
@@ -1567,14 +1315,14 @@ impl MemoryIndex {
     ) -> Result<MemorySearchIndexStatus> {
         let shared_indexes_dir = storage.shared_indexes_dir();
         let facts = self.store.read_maintenance_status(agent_id, &|| {
-            memory_index_is_dirty_for(&shared_indexes_dir, agent_id)
+            maintenance::is_dirty(&shared_indexes_dir, agent_id)
         })?;
         let index_path = memory_index_path(storage);
         let index_exists = index_path.exists();
         let outbox = storage
             .runtime_db()?
             .map(|runtime_db| -> Result<_> {
-                let runtime_id = runtime_index_runtime_id(&runtime_db);
+                let runtime_id = runtime_db.cursor_runtime_id();
                 let cursor =
                     self.store
                         .cursor(&runtime_id, agent_id, MEMORY_INDEX_OUTBOX_CURSOR)?;
@@ -1607,16 +1355,15 @@ impl MemoryIndex {
         Ok(facts.into_search_status(
             index_exists,
             outbox,
-            self.last_outbox_consume_reached_limit,
-            self.last_outbox_error_count,
+            self.outbox_consumption.reached_limit,
+            self.outbox_consumption.error_count,
         ))
     }
 
     fn from_store(store: IndexStore) -> Self {
         Self {
             store,
-            last_outbox_consume_reached_limit: false,
-            last_outbox_error_count: 0,
+            outbox_consumption: OutboxConsumption::default(),
         }
     }
 
@@ -2685,7 +2432,7 @@ mod tests {
 
         let mut index = MemoryIndex::open(&storage).unwrap();
         index
-            .consume_runtime_outbox(&storage, consume_limit)
+            .refresh_sources(&storage, None, consume_limit)
             .unwrap();
         let status = index.index_status(&storage, "default").unwrap();
 
@@ -2792,12 +2539,12 @@ mod tests {
 
         let mut index = MemoryIndex::open(&storage).unwrap();
         let error = index
-            .consume_runtime_outbox(&storage, 10)
+            .refresh_sources(&storage, None, 10)
             .expect_err("middle row apply must fail");
         assert!(error.to_string().contains("agent_memory:self"));
 
         // The cursor stops at the acknowledged contiguous prefix.
-        let runtime_id = runtime_index_runtime_id(&runtime_db);
+        let runtime_id = runtime_db.cursor_runtime_id();
         let cursor = index
             .store
             .cursor(&runtime_id, "default", MEMORY_INDEX_OUTBOX_CURSOR)
@@ -2826,7 +2573,7 @@ mod tests {
         // Clear the failure and retry: replay resumes at the failed row, the
         // applied prefix is not re-processed, and the backlog fully drains.
         std::fs::remove_dir(&self_memory_dir).unwrap();
-        index.consume_runtime_outbox(&storage, 10).unwrap();
+        index.refresh_sources(&storage, None, 10).unwrap();
         let status = index.index_status(&storage, "default").unwrap();
         assert_eq!(status.cursor, 3);
         assert_eq!(status.high_watermark, 3);
@@ -2915,7 +2662,7 @@ mod tests {
 
         let mut index = MemoryIndex::open(&storage).unwrap();
         index
-            .consume_runtime_outbox(&storage, consume_limit)
+            .refresh_sources(&storage, None, consume_limit)
             .unwrap();
         let status = index.index_status(&storage, "default").unwrap();
 
@@ -3241,7 +2988,7 @@ mod tests {
         let _ = fs::remove_file(
             storage
                 .shared_indexes_dir()
-                .join(dirty_filename_for_agent("default")),
+                .join(maintenance::dirty_filename_for_agent("default")),
         );
 
         let results = search_memory(&storage, "existing", 10, Some("ws-existing"), false).unwrap();
@@ -3572,93 +3319,6 @@ mod tests {
         assert!(results.iter().any(|result| result.source_ref == fresh_ref));
         assert!(MemoryIndex::open(&storage)
             .unwrap()
-            .store
-            .pending_sources_for_agent("default")
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn pending_source_snapshot_does_not_apply_after_same_key_reenqueue() {
-        let dir = tempdir().unwrap();
-        let storage = AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap();
-        storage
-            .write_agent_for_fixture(&AgentState::new("default"))
-            .unwrap();
-        ensure_agent_home_layout(dir.path()).unwrap();
-        fs::write(
-            agent_memory_self_path(dir.path()),
-            "pending source revision sentinel",
-        )
-        .unwrap();
-        rebuild_memory_index(&storage, None).unwrap();
-
-        let mut index = MemoryIndex::open(&storage).unwrap();
-        index
-            .store
-            .enqueue_source(
-                "default",
-                "agent_memory_markdown",
-                "self",
-                "agent_memory:self",
-                "delete",
-                None,
-                "test_stale_delete",
-            )
-            .unwrap();
-        let document_key = document_key_for("default", "agent_memory:self");
-        let stale = index
-            .store
-            .pending_sources_for_agent_with_limit("default", usize::MAX)
-            .unwrap()
-            .into_iter()
-            .find(|source| source.source.document_key == document_key)
-            .unwrap();
-
-        index
-            .store
-            .enqueue_source(
-                "default",
-                "agent_memory_markdown",
-                "self",
-                "agent_memory:self",
-                "upsert",
-                None,
-                "test_new_upsert",
-            )
-            .unwrap();
-        index
-            .store
-            .consume_pending_source_snapshot(&stale, &Ok(PreparedPendingSource::Delete))
-            .unwrap();
-
-        let (operation, revision): (String, i64) = index
-            .store
-            .test_connection()
-            .query_row(
-                "SELECT operation, revision FROM memory_index_pending_sources
-                 WHERE document_key = ?1",
-                [&document_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(operation, "upsert");
-        assert!(revision > stale.revision);
-        let document_exists: bool = index
-            .store
-            .test_connection()
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM memory_documents WHERE document_key = ?1
-                 )",
-                [&document_key],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(document_exists);
-
-        index.consume_pending_sources(&storage, 10).unwrap();
-        assert!(index
             .store
             .pending_sources_for_agent("default")
             .unwrap()
@@ -4052,7 +3712,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let runtime_db = storage.runtime_db().unwrap().unwrap();
-        let runtime_id = runtime_index_runtime_id(&runtime_db);
+        let runtime_id = runtime_db.cursor_runtime_id();
         let advanced_cursor = job.runtime_high_watermark + 100;
         let index = MemoryIndex::open(&storage).unwrap();
         seed_outbox_cursor(&index.store, &runtime_id, "default", advanced_cursor).unwrap();
@@ -4894,7 +4554,7 @@ mod tests {
 
         // Consume pending sources before searching. The background memory indexer
         // normally handles this, but tests run without a runtime loop.
-        ensure_memory_indexes_current(&storage, Some("ws-holon"), &[]).unwrap();
+        ensure_memory_index_current(&storage, Some("ws-holon")).unwrap();
 
         let output_results = search_memory(
             &storage,
@@ -5034,63 +4694,5 @@ mod tests {
         assert!(memory
             .content
             .contains("\"source_type\": \"tool_execution_output\""));
-    }
-
-    #[test]
-    fn rebuild_repairs_incomplete_projection_with_matching_source_state() -> Result<()> {
-        for missing_part in ["document", "row_map", "fts_row"] {
-            let directory = tempdir()?;
-            let storage = AppStorage::new_for_agent_for_test(directory.path(), "default")?;
-            storage.write_agent_for_fixture(&AgentState::new("default"))?;
-            let brief = brief_with_workspace(
-                "default",
-                BriefKind::Result,
-                &format!("missing {missing_part} rebuild sentinel"),
-                "ws-holon",
-            );
-            let source_ref = format!("brief:{}", brief.id);
-            storage.append_brief(&brief)?;
-            rebuild_memory_index(&storage, Some("ws-holon"))?;
-
-            let index = MemoryIndex::open(&storage)?;
-            let document_key = document_key_for("default", &source_ref);
-            match missing_part {
-                "document" => index.store.test_connection().execute(
-                    "DELETE FROM memory_documents WHERE document_key = ?1",
-                    [&document_key],
-                )?,
-                "row_map" => index.store.test_connection().execute(
-                    "DELETE FROM memory_documents_fts_rows WHERE document_key = ?1",
-                    [&document_key],
-                )?,
-                "fts_row" => index.store.test_connection().execute(
-                    "DELETE FROM memory_documents_fts
-                     WHERE rowid = (
-                         SELECT fts_rowid FROM memory_documents_fts_rows
-                         WHERE document_key = ?1
-                     )",
-                    [&document_key],
-                )?,
-                _ => unreachable!(),
-            };
-            drop(index);
-
-            rebuild_memory_index(&storage, Some("ws-holon"))?;
-
-            let index = MemoryIndex::open(&storage)?;
-            for table in [
-                "memory_documents",
-                "memory_documents_fts",
-                "memory_documents_fts_rows",
-            ] {
-                let count: i64 = index.store.test_connection().query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE document_key = ?1"),
-                    [&document_key],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(count, 1, "{table} must recover a missing {missing_part}");
-            }
-        }
-        Ok(())
     }
 }

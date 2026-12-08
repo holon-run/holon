@@ -2,68 +2,58 @@ use super::*;
 use crate::tests::migrated_connection;
 
 #[test]
-fn native_bootstrap_proof_is_checked_before_single_use_consumption() -> Result<()> {
-    let mut connection = migrated_connection()?;
-    let tx = connection.transaction()?;
-    let now = Utc::now();
-    insert_bootstrap_credential(
-        &tx,
-        &BootstrapCredentialRecord {
-            credential_digest: "native-ticket".into(),
-            user_id: None,
-            scope: "native-session:correct-challenge".into(),
-            created_at: now,
-            expires_at: now + chrono::Duration::minutes(2),
-            consumed_at: None,
-            revoked_at: None,
-        },
-    )?;
-    for scopes in [
-        &["session", "recovery"][..],
-        &["native-session:wrong-challenge"][..],
-    ] {
+fn bootstrap_credential_enforces_scopes_and_single_use_consumption() -> Result<()> {
+    let cases: &[(&str, &str, &str, &[&[&str]], Option<&[&str]>)] = &[
+        (
+            "scoped_native_proof",
+            "native-ticket",
+            "native-session:correct-challenge",
+            &[
+                &["session", "recovery"],
+                &["native-session:wrong-challenge"],
+            ],
+            Some(&["native-session:correct-challenge"]),
+        ),
+        (
+            "unscoped_single_use",
+            "digest",
+            "session_exchange",
+            &[],
+            None,
+        ),
+    ];
+
+    for (case, digest, scope, rejected_scopes, accepted_scopes) in cases {
+        let mut connection = migrated_connection()?;
+        let tx = connection.transaction()?;
+        let now = Utc::now();
+        insert_bootstrap_credential(
+            &tx,
+            &BootstrapCredentialRecord {
+                credential_digest: (*digest).into(),
+                user_id: None,
+                scope: (*scope).into(),
+                created_at: now,
+                expires_at: now + chrono::Duration::hours(1),
+                consumed_at: None,
+                revoked_at: None,
+            },
+        )?;
+        for scopes in *rejected_scopes {
+            assert!(
+                consume_bootstrap_credential_for_scopes(&tx, digest, now, Some(scopes))?.is_none(),
+                "case={case}: mismatched scopes {scopes:?} must not consume"
+            );
+        }
         assert!(
-            consume_bootstrap_credential_for_scopes(&tx, "native-ticket", now, Some(scopes))?
-                .is_none()
+            consume_bootstrap_credential_for_scopes(&tx, digest, now, *accepted_scopes)?.is_some(),
+            "case={case}: matching consumption must succeed once"
+        );
+        assert!(
+            consume_bootstrap_credential_for_scopes(&tx, digest, now, *accepted_scopes)?.is_none(),
+            "case={case}: second consumption must be rejected"
         );
     }
-    assert!(consume_bootstrap_credential_for_scopes(
-        &tx,
-        "native-ticket",
-        now,
-        Some(&["native-session:correct-challenge"])
-    )?
-    .is_some());
-    assert!(consume_bootstrap_credential_for_scopes(
-        &tx,
-        "native-ticket",
-        now,
-        Some(&["native-session:correct-challenge"])
-    )?
-    .is_none());
-    Ok(())
-}
-
-#[test]
-fn bootstrap_credential_is_consumed_once() -> Result<()> {
-    let mut connection = migrated_connection()?;
-    let tx = connection.transaction()?;
-    let now = Utc::now();
-    insert_bootstrap_credential(
-        &tx,
-        &BootstrapCredentialRecord {
-            credential_digest: "digest".into(),
-            user_id: None,
-            scope: "session_exchange".into(),
-            created_at: now,
-            expires_at: now + chrono::Duration::hours(1),
-            consumed_at: None,
-            revoked_at: None,
-        },
-    )?;
-
-    assert!(consume_bootstrap_credential_for_scopes(&tx, "digest", now, None)?.is_some());
-    assert!(consume_bootstrap_credential_for_scopes(&tx, "digest", now, None)?.is_none());
     Ok(())
 }
 

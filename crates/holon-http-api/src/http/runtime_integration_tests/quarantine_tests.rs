@@ -56,6 +56,18 @@ async fn quarantine_rejects_operator_control_and_peer_delivery_without_target_ch
     let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(status["healthy"], true);
     assert_eq!(status["activity"]["quarantined_agent_count"], 1);
+    // The authenticated status exposes the live list from the same single
+    // snapshot as the count (#4976): only fixed fields, sorted by agent_id,
+    // with no free text and no omitted remainder in the normal case.
+    assert_eq!(
+        status["activity"]["quarantined_agents"],
+        serde_json::json!([{
+            "agent_id": target,
+            "stage": "storage_constructor",
+            "reason": "projection_changed",
+        }])
+    );
+    assert_eq!(status["activity"]["quarantined_agents_omitted"], 0);
 
     let error = sender
         .agent_messaging_service()

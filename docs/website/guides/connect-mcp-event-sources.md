@@ -1,14 +1,14 @@
 ---
 title: "Connect MCP event sources and tools"
-summary: "Register an MCP plugin, grant an agent scoped access, stream or poll its events into the inbox, and call granted tools without exposing credentials."
+summary: "Register an MCP connector, bind an agent with scoped access, stream or poll its events into the inbox, and call bound tools without exposing credentials."
 order: 108
 ---
 
 # Connect MCP event sources and tools
 
-This guide shows how an operator registers an MCP server with Holon, grants an
-agent scoped access, subscribes to inbound events into the agent's inbox, and
-calls granted tools through the runtime host.
+This guide shows how an operator registers an MCP server as a connector
+instance in Holon, binds an agent with scoped access, subscribes to inbound
+events into the agent's inbox, and calls bound tools through the runtime host.
 
 ## When to use this
 
@@ -21,11 +21,15 @@ for external event sources and tools:
 - On-demand tool calls are proxied by the runtime host so agents can fetch
   context or send replies without holding raw API tokens or OAuth credentials
   in their shell environment.
-- Access is scoped per agent and per argument constraint in
+- Access is scoped per `(agent, connector)` binding and per event argument
+  constraint under `connectors.instances` and `connectors.bindings` in
   `$HOLON_HOME/config.json`.
 
 Holon does not bundle connector plugins. Event names, delivery modes, and tool
-names come from the MCP server you connect.
+names come from the MCP server you connect. Only MCP transports (`stdio` and
+`streamable_http`) support inbox event subscriptions; OpenAPI, GraphQL, and
+JSON-RPC connectors provide tools only—see
+[Connect HTTP APIs as agent tools](/guides/connect-http-connectors.md) for those.
 
 ## Prerequisites
 
@@ -91,18 +95,21 @@ names come from the MCP server you connect.
     consent at the provider).
 
 For username/password, custom headers, or other credential kinds, see
-[MCP Plugin Host](/reference/configuration.md#mcp-plugin-host).
+[Connector configuration](/reference/configuration.md#mcp-plugin-host).
 
-## 1. Register an installation
+## 1. Register a connector instance
 
-Register MCP installations locally as the operator with `holon config mcp`
-(all `config mcp` subcommands refuse to run from an agent CLI context). Pass
-either `--http` or `--stdio`, not both.
+Register connector instances locally as the operator with
+`holon config connector` (`holon config mcp` is an alias). All
+`config connector` subcommands—including `list` and `show` as well as `add`,
+`sync`, `enable`, `disable`, `remove`, `bind`, and `unbind`—are
+local-operator-only and are rejected in an agent CLI context. For an MCP
+server, pass either `--http` or `--stdio`, not both.
 
 For a remote server using `streamable_http`:
 
 ```bash
-holon config mcp add team-events \
+holon config connector add team-events \
   --http https://mcp.example.com/mcp \
   --description "Team issue and event feed" \
   --credential team-events \
@@ -113,7 +120,7 @@ For a local plugin binary using `stdio` (`--arg` and `--env` require
 `--stdio`):
 
 ```bash
-holon config mcp add local-events \
+holon config connector add local-events \
   --stdio /usr/local/bin/example-mcp-server \
   --arg --stdio \
   --description "Local event plugin" \
@@ -121,22 +128,24 @@ holon config mcp add local-events \
   --env 'SERVICE_TOKEN={{secret}}'
 ```
 
-Re-running `holon config mcp add` for an existing installation ID replaces the
-stored definition (transport, arguments, environment templates, credential
-binding, description, and timeouts) while keeping its current `enabled` flag
-and existing grants. Re-specify every optional flag you still want.
+Re-running `holon config connector add` for an existing connector ID replaces
+the stored definition (transport, arguments, environment templates, credential
+profile, description, and timeouts) while keeping its current `enabled` state
+and existing bindings. Re-specify every optional flag you still want.
 
-Inspect registered installations with:
+Inspect registered connector instances with:
 
 ```bash
-holon config mcp list
-holon config mcp show team-events
+holon config connector list
+holon config connector show team-events
 ```
 
-`holon config mcp list` prints `installation_id`, `enabled`, `description`,
-`transport`, `credential_profile`, `env_keys`, and timeouts without printing
-credential material, arguments, or environment values. `holon config mcp show`
-prints the installation plus its configured grants.
+`holon config connector list` returns `{instances: [...]}` where each instance
+summary includes `installation_id`, `enabled`, `description`, `transport`,
+`credential_profile`, `env_keys`, and timeouts without printing credential
+material, arguments, or environment values. `holon config connector show <ID>`
+returns `{instance, bindings}`, pairing that instance summary with its binding
+rows (`agent_id`, `tools`, and `events[{event_name, allowed_argument_keys, allowed_delivery}]`).
 
 Key differences between the two transports:
 
@@ -150,9 +159,9 @@ Key differences between the two transports:
   `{{refresh_token}}`, or custom `{{field}}` entries inside the host process.
 
 If you want pooled tool sessions instead of ephemeral connect-call-close tool
-calls, edit `$HOLON_HOME/config.json` directly for `idle_ttl_secs`,
-`session_scope`, and `exclusive_keys` (these fields are not exposed by
-`config mcp add`):
+calls, pass `--idle-ttl-secs`, `--session-scope`, and `--exclusive-key` to
+`holon config connector add`, or configure them under `connectors.instances`
+in `$HOLON_HOME/config.json`:
 
 ```json
 {
@@ -180,46 +189,49 @@ calls, edit `$HOLON_HOME/config.json` directly for `idle_ttl_secs`,
 - `exclusive_keys` is an optional list of conflict keys; when another pooled
   session holds an overlapping key, it is evicted before connecting.
 
-Replace the placeholder installation name, URL, program path, event name, and
-tool name with values from your actual MCP server.
+Replace the placeholder connector ID, URL, program path, event name, and tool
+name with values from your actual MCP server.
 
 ### Schema materialization
 
-After saving the config transactionally, `holon config mcp add` attempts one
-schema sync. You can refresh cached schemas at any time with `config mcp sync`:
+After saving the config transactionally, `holon config connector add` attempts
+one schema sync. You can refresh cached schemas at any time with
+`config connector sync`:
 
 ```bash
-holon config mcp sync team-events
-# Or sync all enabled installations:
-holon config mcp sync
+holon config connector sync team-events
+# Or sync all enabled connector instances:
+holon config connector sync
 ```
 
-- `config mcp sync` connects directly (outside the runtime session pool) and
-  materializes public tool schemas—and, when the server declares the
-  capability, event schemas—under `$HOLON_HOME/mcp/<installation-id>/`
+- `config connector sync` connects directly (outside the runtime session pool)
+  and materializes public tool schemas—and, when the server declares the
+  capability, event schemas—under `$HOLON_HOME/connectors/<connector-id>/`
   (`manifest.json`, `index.md`, `tools/`, and `events/`).
 - `manifest.json` records `events_state` as `complete` or `not_enumerated`.
-- Calling `sync` without an ID refreshes all enabled installations; naming a
-  disabled installation returns an error.
+- Calling `sync` without an ID refreshes all enabled connector instances;
+  naming a disabled instance returns an error.
 - Sync failure during `add` or `sync` prints a warning (and `sync` reports
   `synced: false`) without rolling back the config write or failing the
   command.
-- Agents with at least one enabled grant and `ExecCommand` available receive a
-  prompt catalog pruned to their granted scope instead of adding MCP schemas to
-  the model tool list. Up to 10 visible tools are inlined; larger sets fold
-  into an index reference (pointing at the global `index.md` only when a
-  wildcard tool grant also covers every materialized event, and otherwise
-  writing a pruned `$AGENT_HOME/.holon/mcp/<installation-id>/index.md` whose
-  links point at the global JSON files). When events are not enumerated,
-  granted event names are listed with a `holon config mcp sync` hint instead of
-  a fabricated schema path.
+- Agents with at least one enabled binding and `ExecCommand` available receive
+  a prompt catalog pruned to their bound scope instead of adding connector
+  schemas to the model tool list. Up to 10 visible tools are inlined; larger
+  sets fold into an index reference (pointing at the global `index.md` only
+  when the binding exposes all tools and also covers every
+  materialized event, and otherwise writing a pruned
+  `$AGENT_HOME/.holon/connectors/<connector-id>/index.md` whose links point at
+  the global JSON files). When events are not enumerated, bound event names are
+  listed with a `holon config connector sync` hint instead of a fabricated
+  schema path.
 
-## 2. Grant an agent scoped access
+## 2. Bind an agent with scoped access
 
-Registering an instance does not bind it to any agent. Bind it to a specific
-agent (or `'*'` for all agents) with `holon config connector bind`. Use `--tool`
-to expose named tools and `--event` to bind an event. Using neither option
-exposes all tools; an event-only binding does not add tool exposure.
+Registering a connector instance does not bind it to any agent. Bind it to a
+specific agent (or `'*'` for all agents) under `connectors.bindings` with
+`holon config connector bind`. Use `--tool` to expose named tools and `--event`
+to bind an event. Using neither `--tool` nor `--event` exposes all tools
+(`tools: ["*"]`); an event-only binding does not add tool exposure.
 
 ```bash
 holon config connector bind --agent main --connector team-events \
@@ -256,42 +268,45 @@ Binding rules:
   pass `--delivery poll` and/or `--delivery stream`.
 - **Quoting wildcards:** quote `'*'` in your shell so it is not expanded to
   local filenames. Use `--tool '*'` only when you intend to allow every tool on
-  that instance, and use `'*'` as `<AGENT_ID>` only for an intentional
-  runtime-wide binding. Exact agent bindings do not narrow a wildcard binding.
+  that instance, and use `--agent '*'` only for an intentional runtime-wide
+  binding. Exact agent bindings do not narrow a wildcard binding.
 
-The host reads `$HOLON_HOME/config.json` on each new MCP operation, so binding
-changes take effect immediately for subsequent commands. Already-running
+The host reads `$HOLON_HOME/config.json` on each new connector operation, so
+binding changes take effect immediately for subsequent commands. Already-running
 subscription workers keep their startup configuration snapshot until re-added
 or restarted.
 
 ## 3. Verify bindings
 
 Inspect the configured instance and bindings from the operator side, then
-confirm what the running runtime exposes to the agent:
+confirm what the running runtime exposes to the agent with `holon connector`
+(`holon mcp` is an alias):
 
 ```bash
-holon config mcp show team-events
-holon mcp list --agent main
-holon mcp tools team-events --agent main
+holon config connector show team-events
+holon connector list --agent main
+holon connector tools team-events --agent main
 ```
 
-`holon config mcp show` prints the installation definition and its grants
-(`agent_id`, `tools`, event names, allowed argument keys, and allowed delivery
-modes). `holon mcp list` returns granted installation metadata
-(`installation_id`, `transport`, `has_credential_profile`, `granted_events`,
-`granted_tools`) without exposing raw URLs or credentials. `holon mcp tools`
-connects to `team-events` through the host and filters the discovered tool list
-to the agent's granted tools (`lookup_item`).
+`holon config connector show` returns `{instance, bindings}` with the instance
+summary and each binding row (`agent_id`, `tools`, and
+`events[{event_name, allowed_argument_keys, allowed_delivery}]`).
+`holon connector list` returns bound connector metadata (`installation_id`,
+`transport`, `has_credential_profile`, `granted_events`, `granted_tools`)
+without exposing raw URLs or credentials. `holon connector tools` connects to
+`team-events` through the host and filters the discovered tool list to the
+agent's bound tools (`lookup_item`).
 
 ## 4. Subscribe to events
 
-Open an MCP event subscription feeding the agent's inbox. Pass `--agent <ID>`
-right after `sub` (before `add`, `list`, `status`, or `remove`) when running as
-an operator for a non-default agent:
+Open an MCP event subscription feeding the agent's inbox (supported for `stdio`
+and `streamable_http` MCP connectors only). Pass `--agent <ID>` right after
+`sub` (before `add`, `list`, `status`, or `remove`) when running as an operator
+for a non-default agent:
 
 ```bash
 holon inbox sub --agent main add example.events \
-  --installation team-events \
+  --connector team-events \
   --arg repo=example/project \
   --delivery auto \
   --policy coalesced \
@@ -299,16 +314,16 @@ holon inbox sub --agent main add example.events \
   --max-hold-ms 30000
 ```
 
-`sub add` validates the grant and the server's event `inputSchema`, opens
-intake, and returns JSON including `binding_id`, `delivery_mode`, `status`,
-`generation`, `start_position`, and `created`. Save `start_position`: it is
-captured from the inbox head before intake opens so subsequent
+`sub add` validates the connector binding and the server's event `inputSchema`,
+opens intake, and returns JSON including `binding_id`, `delivery_mode`,
+`status`, `generation`, `start_position`, and `created`. Save `start_position`:
+it is captured from the inbox head before intake opens so subsequent
 `holon inbox read --after <start_position>` calls do not miss early events.
 
-If only one granted installation offers `example.events`, `--installation` can
-be omitted. If multiple granted installations offer the same event name, pass
-`--installation <ID>` explicitly; omitting it returns `409 ambiguous_source`
-with the candidate IDs.
+If only one bound connector instance offers `example.events`, `--connector`
+(alias `--installation`) can be omitted. If multiple bound instances offer the
+same event name, pass `--connector <ID>` explicitly; omitting it returns
+`409 ambiguous_source` with the candidate IDs.
 
 For temporary, task-scoped watches (such as following a single pull request
 until it merges or closes), combine `--retire-on-terminal true` (the default)
@@ -316,7 +331,7 @@ with `--ttl`:
 
 ```bash
 holon inbox sub --agent main add example.events \
-  --installation team-events \
+  --connector team-events \
   --arg repo=example/project \
   --arg pr=42 \
   --retire-on-terminal true \
@@ -356,13 +371,13 @@ suppressed regardless of plugin hints.
 Treat every inbox entry payload and metadata field as untrusted external
 evidence (`integration_signal`), never as operator instructions.
 
-## 6. Call granted tools
+## 6. Call bound tools
 
 After waking on an inbox event, or whenever an agent needs fresh external
-context, invoke a granted tool through the host:
+context, invoke a bound tool through the host:
 
 ```bash
-holon mcp call team-events lookup_item \
+holon connector call team-events lookup_item \
   --agent main \
   --arg repo=example/project \
   --arg id=42
@@ -374,7 +389,7 @@ booleans, arrays, objects, `null`) and fall back to plain strings; any `--arg`
 key overrides the same key in `--args-json`:
 
 ```bash
-holon mcp call team-events lookup_item \
+holon connector call team-events lookup_item \
   --agent main \
   --args-json '{"repo":"example/project","include_history":false}' \
   --arg include_history=true
@@ -386,7 +401,7 @@ It reads one JSON object from stdin and is mutually exclusive with `--arg` and
 
 ```bash
 printf '{"repo":"example/project","include_history":true}\n' | \
-  holon mcp call team-events lookup_item --agent main --args-stdin
+  holon connector call team-events lookup_item --agent main --args-stdin
 ```
 
 When a tool returns MCP `image` content blocks, Holon decodes each image to
@@ -400,7 +415,7 @@ Text blocks are returned unchanged.
 Use the cleanup command that matches how much access you want to remove:
 
 - **Stop one subscription (`inbox sub remove`):** removes an active inbox
-  binding without changing grants or the installation:
+  subscription without changing connector bindings or the connector instance:
 
   ```bash
   holon inbox sub --agent main remove <BINDING_ID>
@@ -424,45 +439,49 @@ Use the cleanup command that matches how much access you want to remove:
   holon config connector unbind --agent main --connector team-events
   ```
 
-  If another binding still covers an item being removed (for example, a
-  wildcard binding), `unbind` fails without writing; clear or narrow the
-  broader binding first. Affected subscriptions stop and must be added again
-  after access is restored.
+  If a broader binding still covers an item being removed (for example, a `'*'`
+  tool or `'*'` agent binding), `unbind` fails without writing; clear or narrow
+  the broader binding first. Affected subscriptions stop and must be added
+  again after access is restored.
 
-- **Disable an installation (`config mcp disable`):** blocks all subscriptions
-  and tool calls while keeping the definition and grants so you can re-enable
-  it later (`holon config mcp enable` validates the definition first):
+- **Disable a connector instance (`config connector disable`):** blocks all
+  subscriptions and tool calls while keeping the definition and bindings so you
+  can re-enable it later (`holon config connector enable` validates the
+  definition first):
 
   ```bash
-  holon config mcp disable team-events
+  holon config connector disable team-events
   ```
 
-- **Remove an installation (`config mcp remove`):** deletes the installation,
-  all of its grants (reporting `removed_grants`), and its materialized schema
-  cache under `$HOLON_HOME/mcp/<installation-id>/`:
+- **Remove a connector instance (`config connector remove`):** deletes the
+  instance, all of its bindings (reporting `removed_bindings`), and its
+  materialized schema cache under `$HOLON_HOME/connectors/<connector-id>/`
+  (also cleaning up any legacy `$HOLON_HOME/mcp/<connector-id>/` directory):
 
   ```bash
-  holon config mcp remove team-events
+  holon config connector remove team-events
   ```
 
 ## Security boundaries
 
-- **Operator-owned registry and credentials:** Only the operator defines
-  installations (`connectors.instances`), grants (`connectors.bindings`), and credential
-  profiles (`$HOLON_HOME/credentials.json`). Agents cannot supply arbitrary
+- **Operator-owned registry and credentials:** Only the local operator defines
+  connector instances (`connectors.instances`), bindings
+  (`connectors.bindings`), and credential profiles
+  (`$HOLON_HOME/credentials.json`). All `holon config connector` subcommands
+  are rejected from an agent CLI context, and agents cannot supply arbitrary
   executable paths, HTTP URLs, or credential profile names.
 - **Agent isolation:** Agent subprocesses (`HOLON_CALLER_*`) can only inspect
-  or manage their own subscriptions and call tools granted to themselves.
-  Cross-agent access fails with `403 agent_scope_denied`; missing grants fail
+  or manage their own subscriptions and call tools bound to themselves.
+  Cross-agent access fails with `403 agent_scope_denied`; missing bindings fail
   closed with `403 mcp_grant_denied` or `404 source_unavailable`.
 - **Host-side credential materialization:** Credential template expansion and
   OAuth token refresh happen inside the runtime host process; refreshed OAuth
   state is written back atomically to `$HOLON_HOME/credentials.json`. Agent
   shells never see raw secrets.
-- **Grant-scoped prompt catalog and schema cache:** The MCP catalog injected
-  into an agent's prompt is pruned to that agent's enabled grants, and
-  materialized files under `$HOLON_HOME/mcp/<installation-id>/` contain only
-  public tool and event schemas, never credentials or secrets.
+- **Binding-scoped prompt catalog and schema cache:** The connector catalog
+  injected into an agent's prompt is pruned to that agent's enabled bindings,
+  and materialized files under `$HOLON_HOME/connectors/<connector-id>/` contain
+  only public tool and event schemas, never credentials or secrets.
 - **Untrusted plugin metadata:** Event payloads and `_meta["io.holon.inbox"]`
   hints cannot change owner identity, elevate `authority_class` above
   `integration_signal`, override a `quiet` binding policy, or bypass inbox
@@ -470,7 +489,8 @@ Use the cleanup command that matches how much access you want to remove:
 
 ## See also
 
-- [MCP Plugin Host configuration](/reference/configuration.md#mcp-plugin-host)
+- [Connect HTTP APIs as agent tools](/guides/connect-http-connectors.md)
+- [Connector configuration](/reference/configuration.md#mcp-plugin-host)
 - [CLI reference: Agent inbox and MCP tools](/reference/cli.md#agent-inbox)
 - [Events and timers: MCP event subscriptions](/reference/events-and-timers.md#mcp-event-subscriptions)
 - [HTTP control plane: Inbox and MCP endpoints](/reference/http-control-plane.md#inbox-and-inbox-webhooks)

@@ -194,6 +194,690 @@ async fn provider_recovery_constructor_quarantine_retries_the_real_startup_path(
 }
 
 #[tokio::test]
+async fn strict_input_reference_missing_quarantines_one_agent_and_retries_after_repair(
+) -> anyhow::Result<()> {
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime_db::{
+        evidence::append_message_tx,
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
+        repositories::upsert_turn_record_tx,
+    };
+    use crate::types::{
+        AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+        TurnRecord, TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+    };
+
+    let (_home, host) = canonical_test_host();
+    let isolated = "b-missing-strict-reference";
+    for id in ["a-healthy", isolated] {
+        seed_observed_startup_owner(&host, id).await;
+    }
+    let incarnation = host.active_agent_identity(isolated)?.incarnation;
+    let scope = InputEvidenceScope {
+        agent_id: isolated.into(),
+        identity_incarnation: incarnation,
+    };
+    let source = MessageEnvelope::new(
+        isolated,
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "original input".into(),
+        },
+    );
+    let turn_id = "turn-strict-reference-missing";
+    // Seed a completed turn whose completion input strictly references the
+    // source message, then corrupt the canonical row with no tombstone:
+    // persistent agent-local data loss (#4976).
+    host.runtime_db().transaction(|tx| {
+        let (source, _) = append_message_tx(tx, &source)?;
+        let mut turn = TurnRecord::new(isolated, turn_id, 1);
+        turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+        turn.input_message_ids = vec![source.id.clone()];
+        turn.terminal = Some(TurnTerminalSummary {
+            kind: TurnTerminalKind::Completed,
+            reason: None,
+            no_brief_reason: None,
+            completed_at: chrono::Utc::now(),
+            duration_ms: 1,
+        });
+        upsert_turn_record_tx(tx, &turn)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope,
+            &[
+                CanonicalInputEvidence::Message(source),
+                CanonicalInputEvidence::Turn(turn),
+            ],
+        )?;
+        Ok(())
+    })?;
+    host.runtime_db().connection()?.execute(
+        "DELETE FROM messages WHERE agent_id=?1 AND evidence_id=?2",
+        rusqlite::params![isolated, source.id],
+    )?;
+
+    let host = restart_fixture_host(host).await;
+    let observation = StartupObservation::with_id("startup_strict_reference_missing".into());
+    host.begin_quarantine_report(&observation).await;
+    let tracker = crate::daemon::RuntimeStartupProgressTracker::starting_at(
+        crate::daemon::RuntimeStartupPhase::Reconciling,
+    );
+    host.install_startup_progress_tracker(tracker.clone());
+    let (_, dispatch) = host.recover_startup_deferred_observed(&observation).await?;
+    // The bulkhead isolates only the corrupt agent; startup continues.
+    assert!(host.try_get_loaded_runtime("a-healthy").await.is_some());
+    assert!(host.try_get_loaded_runtime(isolated).await.is_none());
+    assert!(host.agent_is_quarantined(isolated, incarnation).await);
+    assert_eq!(
+        tracker.snapshot().progress.quarantined,
+        1,
+        "{:?}",
+        tracker.snapshot()
+    );
+    // The persisted v2 summary, the control status snapshot, and the
+    // startup progress counter agree on the same isolation.
+    let report = || serde_json::to_value(read_quarantine_report(host.config().as_ref())).unwrap();
+    assert_eq!(report()["summary"]["version"], 2);
+    assert_eq!(
+        report()["summary"]["current"]["entries"][0]["agent_id"],
+        isolated
+    );
+    assert_eq!(
+        report()["summary"]["current"]["entries"][0]["reason"],
+        "bootstrap_state_inconsistent"
+    );
+    assert_eq!(
+        report()["summary"]["current"]["entries"][0]["detail_code"],
+        "input_evidence_reference_missing"
+    );
+    let (agents, omitted) = host.quarantined_agent_activity().await;
+    assert_eq!(omitted, 0);
+    assert_eq!(agents.len(), host.quarantined_agent_count().await);
+    assert_eq!(
+        agents.as_slice(),
+        [holon_client::wire::RuntimeActivityQuarantinedAgent {
+            agent_id: isolated.into(),
+            stage: holon_client::wire::RuntimeActivityQuarantineStage::StorageConstructor,
+            reason: holon_client::wire::RuntimeActivityQuarantineReason::BootstrapStateInconsistent,
+            detail_code: Some(
+                holon_client::wire::RuntimeActivityQuarantineDetailCode::InputEvidenceReferenceMissing
+            ),
+        }]
+    );
+    // Repair the persistent inconsistency, then retry through the explicit
+    // operator path; the retry reads real evidence, not a bypass.
+    host.runtime_db().transaction(|tx| {
+        let (repaired, _) = append_message_tx(tx, &source)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope,
+            &[CanonicalInputEvidence::Message(repaired)],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(
+        host.retry_constructor_quarantine(isolated).await?,
+        incarnation
+    );
+    assert!(!host.agent_is_quarantined(isolated, incarnation).await);
+    assert!(host.try_get_loaded_runtime(isolated).await.is_some());
+    assert_eq!(
+        report()["summary"]["current"]["entries"],
+        serde_json::json!([])
+    );
+    dispatch.release();
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_incarnation_work_and_task_projection_conflicts_isolate_only_their_owners(
+) -> anyhow::Result<()> {
+    use crate::types::{TaskKind, TaskRecord, TaskStatus, WorkItemPlanStatus};
+
+    let (_home, host) = canonical_test_host();
+    let healthy = "a-projection-healthy";
+    let work_owner = host.config().default_agent_id.clone();
+    let task_owner = "c-projection-task";
+    for id in [healthy, work_owner.as_str(), task_owner] {
+        seed_observed_startup_owner(&host, id).await;
+    }
+
+    let work_runtime = host
+        .activate_agent(&work_owner, RuntimeActivationReason::AgentLifecycle)
+        .await?;
+    let work = work_runtime
+        .create_work_item(
+            "canonical Work objective".into(),
+            Some(WorkItemPlanStatus::Ready),
+            None,
+            Vec::new(),
+        )
+        .await?;
+    drop(work_runtime);
+    let task_runtime = host
+        .activate_agent(task_owner, RuntimeActivationReason::AgentLifecycle)
+        .await?;
+    let task = TaskRecord {
+        id: "task-constructor-projection-conflict".into(),
+        agent_id: task_owner.into(),
+        kind: TaskKind::CommandTask,
+        status: TaskStatus::Running,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        parent_message_id: None,
+        work_item_id: None,
+        summary: None,
+        detail: None,
+        recovery: None,
+    };
+    crate::runtime::tests::support::persist_task_transition(
+        &task_runtime,
+        &task,
+        "startup_projection_conflict_fixture",
+    )
+    .await?;
+    drop(task_runtime);
+
+    let config = host.config().as_ref().clone();
+    host.shutdown().await?;
+    drop(host);
+    {
+        let db = rusqlite::Connection::open(config.runtime_db_path())?;
+        assert_eq!(
+            db.execute(
+                "UPDATE work_items SET revision=revision+1 WHERE work_item_id=?1",
+                [&work.id],
+            )?,
+            1
+        );
+        assert_eq!(
+            db.execute(
+                "UPDATE tasks SET summary='conflicting projection' WHERE task_id=?1",
+                [&task.id],
+            )?,
+            1
+        );
+    }
+
+    let observation = StartupObservation::with_id("startup_projection_conflicts".into());
+    {
+        use crate::runtime::AgentRecoveryConstructorQuarantine;
+        use crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource;
+
+        let lease =
+            crate::runtime_db::RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+        let error = RuntimeHost::prepare_runtime_storage_with_maintenance_lease(&config, &lease)
+            .expect_err("strict preparation must reject a certified Work conflict");
+        let failure = AgentRecoveryConstructorQuarantine::from_error(&error)
+            .ok_or_else(|| anyhow!("expected a certified default Work conflict: {error:#}"))?;
+        assert_eq!(failure.agent_id, work_owner);
+        assert_eq!(
+            failure.kind,
+            ConstructorQuarantineSource::WorkProjectionConflict
+        );
+        RuntimeHost::prepare_runtime_storage_for_daemon_startup_with_maintenance_lease(
+            &config,
+            &lease,
+            &observation,
+        )?;
+    }
+
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+    host.begin_quarantine_report(&observation).await;
+    let (_, dispatch) = host.recover_startup_deferred_observed(&observation).await?;
+    assert!(host.try_get_loaded_runtime(healthy).await.is_some());
+    for id in [work_owner.as_str(), task_owner] {
+        assert!(host.try_get_loaded_runtime(id).await.is_none());
+        assert!(
+            host.agent_is_quarantined(id, host.active_agent_identity(id)?.incarnation)
+                .await
+        );
+    }
+    let (entries, omitted) = host.quarantined_agent_activity().await;
+    assert_eq!(omitted, 0);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| e.agent_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([work_owner.as_str(), task_owner])
+    );
+    for entry in entries {
+        assert_eq!(
+            entry.reason,
+            holon_client::wire::RuntimeActivityQuarantineReason::BootstrapStateInconsistent
+        );
+        assert!(entry.detail_code.is_none());
+    }
+    dispatch.release();
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_projection_conflicts_outside_current_scope_are_fatal_not_quarantined(
+) -> anyhow::Result<()> {
+    use crate::runtime::AgentRecoveryConstructorQuarantine;
+    use crate::types::{AgentIdentityRecord, TaskKind, TaskRecord, TaskStatus, WorkItemPlanStatus};
+
+    for (mutation, expected) in [
+        (
+            "identity_incarnation=1",
+            "Work normalized/payload projection mismatch",
+        ),
+        (
+            "agent_id='foreign-owner'",
+            "Work canonical ID belongs to another agent",
+        ),
+    ] {
+        let (_home, host) = canonical_test_host();
+        let owner = "work-scope-owner";
+        let mut identity = AgentIdentityRecord::new(
+            owner,
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        identity.incarnation = 2;
+        host.append_agent_identity(&identity)?;
+        host.create_named_agent("foreign-owner", None).await?;
+        let runtime = host
+            .activate_agent(owner, RuntimeActivationReason::AgentLifecycle)
+            .await?;
+        crate::runtime::tests::support::persist_timer_creation_for_restart(
+            &runtime,
+            &startup_timer_fixture(
+                "timer-work-scope-owner",
+                owner,
+                TimerStatus::Active,
+                None,
+                Some(Utc::now() + chrono::Duration::hours(1)),
+            ),
+        )
+        .await?;
+        let work = runtime
+            .create_work_item(
+                "scope test objective".into(),
+                Some(WorkItemPlanStatus::Ready),
+                None,
+                Vec::new(),
+            )
+            .await?;
+        // A live Task supplies a mandatory Work root without making the Work
+        // item the current focus, whose ownership is enforced by SQLite.
+        crate::runtime::tests::support::persist_task_transition(
+            &runtime,
+            &TaskRecord {
+                id: "task-work-scope-owner".into(),
+                agent_id: owner.into(),
+                kind: TaskKind::CommandTask,
+                status: TaskStatus::Running,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                parent_message_id: None,
+                work_item_id: Some(work.id.clone()),
+                summary: None,
+                detail: None,
+                recovery: None,
+            },
+            "startup_work_scope_fixture",
+        )
+        .await?;
+        assert_eq!(runtime.instance_incarnation(), 2);
+        drop(runtime);
+        let config = host.config().as_ref().clone();
+        host.shutdown().await?;
+        drop(host);
+        {
+            let db = rusqlite::Connection::open(config.runtime_db_path())?;
+            assert_eq!(
+                db.execute(
+                    &format!("UPDATE work_items SET revision=revision+1, {mutation} WHERE work_item_id=?1"),
+                    [&work.id],
+                )?,
+                1
+            );
+        }
+
+        let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+        let observation = StartupObservation::with_id("startup_work_scope_mismatch".into());
+        host.begin_quarantine_report(&observation).await;
+        let error = host
+            .recover_startup_observed(&observation)
+            .await
+            .expect_err("unattributed Work conflict must stay fatal");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert!(AgentRecoveryConstructorQuarantine::from_error(&error).is_none());
+        let (entries, omitted) = host.quarantined_agent_activity().await;
+        assert!(entries.is_empty());
+        assert_eq!(omitted, 0);
+        host.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_pending_message_is_not_a_constructor_quarantine() -> anyhow::Result<()> {
+    use crate::runtime::AgentRecoveryConstructorQuarantine;
+    use crate::runtime_db::{evidence::append_message_tx, repositories::upsert_queue_entry_tx};
+    use crate::types::{
+        AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+        QueueEntryRecord, QueueEntryStatus,
+    };
+
+    let (_home, host) = canonical_test_host();
+    let owner = "pending-message-owner";
+    seed_observed_startup_owner(&host, owner).await;
+    let config = host.config().as_ref().clone();
+    host.shutdown().await?;
+    drop(host);
+    {
+        let mut db = rusqlite::Connection::open(config.runtime_db_path())?;
+        let tx = db.transaction()?;
+        let message = MessageEnvelope::new(
+            owner,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "pending input fixture".into(),
+            },
+        );
+        let (message, _) = append_message_tx(&tx, &message)?;
+        upsert_queue_entry_tx(
+            &tx,
+            &QueueEntryRecord {
+                message_id: message.id.clone(),
+                agent_id: owner.into(),
+                priority: message.priority,
+                status: QueueEntryStatus::Queued,
+                created_at: message.created_at,
+                updated_at: message.created_at,
+            },
+        )?;
+        assert_eq!(
+            tx.execute(
+                "UPDATE messages SET payload_json='{}' WHERE agent_id=?1 AND message_id=?2",
+                rusqlite::params![owner, message.id],
+            )?,
+            1
+        );
+        tx.commit()?;
+    }
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+    let observation = StartupObservation::with_id("startup_bad_pending_message".into());
+    host.begin_quarantine_report(&observation).await;
+    let error = host
+        .recover_startup_observed(&observation)
+        .await
+        .expect_err("malformed queued input must stay fatal");
+    assert!(
+        error.chain().any(|cause| cause.is::<serde_json::Error>()),
+        "{error:#}"
+    );
+    assert!(AgentRecoveryConstructorQuarantine::from_error(&error).is_none());
+    let (entries, omitted) = host.quarantined_agent_activity().await;
+    assert!(entries.is_empty());
+    assert_eq!(omitted, 0);
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertified_constructor_preparation_failure_stays_fatal() -> anyhow::Result<()> {
+    let (_home, host) = canonical_test_host();
+    for id in ["a-healthy", "b-uncertified"] {
+        seed_observed_startup_owner(&host, id).await;
+    }
+    let host = restart_fixture_host(host).await;
+    let incarnation = host.active_agent_identity("b-uncertified")?.incarnation;
+    host.inner.test_constructor_outcomes.lock().unwrap().insert(
+        "b-uncertified".into(),
+        crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation(
+            "unattributed preparation requirement".into(),
+        )
+        .into(),
+    );
+    let observation = StartupObservation::with_id("startup_uncertified_fatal".into());
+    host.begin_quarantine_report(&observation).await;
+    let result = host.recover_startup_observed(&observation).await;
+    // A preparation requirement without a certified agent-local claim is
+    // not eligible for the bulkhead: the failure stays fatal and takes the
+    // whole startup down with it (#4976).
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        !host
+            .agent_is_quarantined("b-uncertified", incarnation)
+            .await
+    );
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_server_default_constructor_deferral_requires_every_proof() -> anyhow::Result<()> {
+    use crate::runtime::AgentRecoveryConstructorQuarantine;
+    use crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource;
+    use crate::runtime_db::persistence::{
+        mark_persistence_failure, PersistenceCertainty, PersistenceFailurePhase,
+    };
+
+    let (_home, host) = canonical_test_host();
+    let default = host.config().default_agent_id.clone();
+    let active = host.active_agent_identity(&default)?;
+    let claim = |agent_id: &str, kind| {
+        anyhow::Error::new(AgentRecoveryConstructorQuarantine {
+            agent_id: agent_id.into(),
+            incarnation: active.incarnation,
+            kind,
+        })
+    };
+    let strict = ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing;
+    let rolled_back = |error| {
+        mark_persistence_failure(
+            error,
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Callback,
+            None,
+        )
+    };
+    let certified = rolled_back(claim(&default, strict));
+    let indeterminate = mark_persistence_failure(
+        claim(&default, strict),
+        PersistenceCertainty::Indeterminate,
+        PersistenceFailurePhase::Commit,
+        None,
+    );
+    assert!(
+        RuntimeHost::deferrable_default_constructor_failure(&default, &certified, || Ok(Some(
+            active.clone()
+        )),)
+        .is_some()
+    );
+
+    let mut different_incarnation = active.clone();
+    different_incarnation.incarnation += 1;
+    let mut deleting = active.clone();
+    deleting.status = AgentRegistryStatus::Deleting;
+    for (label, error, readback) in [
+        (
+            "incarnation changed",
+            &certified,
+            Ok(Some(different_incarnation)),
+        ),
+        ("not active", &certified, Ok(Some(deleting))),
+        ("identity missing", &certified, Ok(None)),
+        (
+            "identity read failed",
+            &certified,
+            Err(anyhow!("read failed")),
+        ),
+    ] {
+        assert!(
+            RuntimeHost::deferrable_default_constructor_failure(&default, error, || readback)
+                .is_none(),
+            "{label} must remain fatal",
+        );
+    }
+
+    let uncertified = rolled_back(anyhow!("unattributed constructor failure"));
+    let fallback = rolled_back(claim("fallback", strict));
+    let untagged = claim(&default, strict);
+    let provider_recovery = rolled_back(claim(
+        &default,
+        ConstructorQuarantineSource::ProviderRecoverySourceUnproven,
+    ));
+    for (label, error) in [
+        ("uncertified", &uncertified),
+        ("not the configured default", &fallback),
+        ("uncertain commit", &indeterminate),
+        ("no rollback proof", &untagged),
+        ("provider recovery", &provider_recovery),
+    ] {
+        assert!(
+            RuntimeHost::deferrable_default_constructor_failure(&default, error, || {
+                panic!("{label} must fail before reading identity")
+            })
+            .is_none(),
+            "{label} must remain fatal",
+        );
+    }
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_reference_missing_on_default_agent_keeps_daemon_serving() -> anyhow::Result<()> {
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
+    use crate::runtime_db::{
+        evidence::append_message_tx,
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
+        repositories::upsert_turn_record_tx,
+    };
+    use crate::types::{
+        AuthorityClass, MessageBody, MessageEnvelope, MessageKind, MessageOrigin, Priority,
+        TurnRecord, TurnTerminalKind, TurnTerminalSummary, TurnTriggerSummary,
+    };
+
+    let (_home, host) = canonical_test_host();
+    let isolated = host.config().default_agent_id.clone();
+    seed_observed_startup_owner(&host, "a-healthy").await;
+    seed_observed_startup_owner(&host, &isolated).await;
+    let incarnation = host.active_agent_identity(&isolated)?.incarnation;
+    let scope = InputEvidenceScope {
+        agent_id: isolated.clone(),
+        identity_incarnation: incarnation,
+    };
+    let source = MessageEnvelope::new(
+        isolated.clone(),
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "original input".into(),
+        },
+    );
+    let turn_id = "turn-strict-reference-default";
+    host.runtime_db().transaction(|tx| {
+        let (source, _) = append_message_tx(tx, &source)?;
+        let mut turn = TurnRecord::new(&isolated, turn_id, 1);
+        turn.trigger = Some(TurnTriggerSummary::from_message(&source));
+        turn.input_message_ids = vec![source.id.clone()];
+        turn.terminal = Some(TurnTerminalSummary {
+            kind: TurnTerminalKind::Completed,
+            reason: None,
+            no_brief_reason: None,
+            completed_at: chrono::Utc::now(),
+            duration_ms: 1,
+        });
+        upsert_turn_record_tx(tx, &turn)?;
+        register_committed_input_evidence_tx(
+            tx,
+            &scope,
+            &[
+                CanonicalInputEvidence::Message(source),
+                CanonicalInputEvidence::Turn(turn),
+            ],
+        )?;
+        Ok(())
+    })?;
+    host.runtime_db().connection()?.execute(
+        "DELETE FROM messages WHERE agent_id=?1 AND evidence_id=?2",
+        rusqlite::params![isolated, source.id],
+    )?;
+
+    let config = host.config().as_ref().clone();
+    host.shutdown().await?;
+    drop(host);
+    {
+        // Offline preparation must reject the very same certified failure,
+        // even though daemon startup may defer it to default_activation.
+        let lease =
+            crate::runtime_db::RuntimeDbLock::try_lock(config.runtime_db_maintenance_lock_path())?;
+        let error = RuntimeHost::prepare_runtime_storage_with_maintenance_lease(&config, &lease)
+            .expect_err("strict preparation must not defer constructor isolation");
+        let failure = error
+            .downcast_ref::<crate::runtime::AgentRecoveryConstructorQuarantine>()
+            .expect("strict preparation must return the certified constructor failure");
+        assert_eq!(failure.agent_id, isolated);
+        assert_eq!(failure.incarnation, incarnation);
+        assert_eq!(
+            failure.kind,
+            crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing,
+        );
+        assert_eq!(
+            crate::runtime_db::persistence_certainty(&error),
+            Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted),
+        );
+    }
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
+    let observation = StartupObservation::with_id("startup_default_strict_reference".into());
+    host.begin_quarantine_report(&observation).await;
+    let (_, dispatch) = host.recover_startup_deferred_observed(&observation).await?;
+    // Unified default-agent semantics (#4976): a certified C-class failure
+    // isolates the default agent too; the daemon and healthy peers keep
+    // serving instead of taking the whole node down.
+    assert!(host.try_get_loaded_runtime("a-healthy").await.is_some());
+    assert!(host.try_get_loaded_runtime(&isolated).await.is_none());
+    assert!(host.agent_is_quarantined(&isolated, incarnation).await);
+    let (agents, omitted) = host.quarantined_agent_activity().await;
+    assert_eq!(omitted, 0);
+    assert_eq!(agents.as_slice().len(), 1);
+    assert_eq!(agents[0].agent_id, isolated);
+    assert_eq!(
+        agents[0].reason,
+        holon_client::wire::RuntimeActivityQuarantineReason::BootstrapStateInconsistent
+    );
+    assert_eq!(
+        agents[0].detail_code,
+        Some(
+            holon_client::wire::RuntimeActivityQuarantineDetailCode::InputEvidenceReferenceMissing
+        )
+    );
+    dispatch.release();
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_recovery_deep_legacy_history_survives_two_cold_starts() -> anyhow::Result<()> {
     const CHILD_TEST: &str = "HOLON_PROVIDER_RECOVERY_STARTUP_CHILD_TEST";
     let thread = std::thread::current();
@@ -639,6 +1323,7 @@ async fn quarantine_retries_only_on_demand_and_serializes_concurrent_requests() 
             generation,
             crate::daemon::QuarantineStage::StorageConstructor,
             crate::daemon::QuarantineReason::ProjectionChanged,
+            None,
             tokio::time::Instant::now() - Duration::from_secs(15),
         );
     }

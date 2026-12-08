@@ -269,30 +269,9 @@ fn prepared_stop_initial_ack_binds_actual_facet_and_defers_noncommand_result_wit
             }
         );
         assert!(!delta.stop_records.is_empty());
-        let observed = ledger.report()?;
-        let duplicate = ledger.register_task_stop_view(
-            &f.scope,
-            InputMemoryCategory::Candidate,
-            delta.stop_records.iter(),
-        )?;
-        assert_eq!(
-            ledger
-                .report()?
-                .categories
-                .get(&InputMemoryCategory::Candidate),
-            observed.categories.get(&InputMemoryCategory::Candidate),
-            "new Stop Arcs must already retain Candidate membership through ACK",
-        );
-        drop(duplicate);
         let binding = stop_binding(&receipt);
         f.db.transaction(|tx| {
-            let loaded = load_task_stop_by_sequence_tx(
-                tx,
-                &f.scope,
-                binding.effect_seq,
-                request().byte_limit,
-                &ledger,
-            )?;
+            let loaded = load_task_stop_by_sequence_tx(tx, &f.scope, binding.effect_seq)?;
             let actual = loaded.records.first().unwrap();
             assert_eq!(actual.receipt_binding(), binding);
             assert_eq!(actual.intent.signal, signal);
@@ -829,16 +808,6 @@ fn task_and_stop_receipt_preflight_bounds_all_material_before_direct_and_fresh_l
                 "stop={stop}: {error:#}"
             );
         };
-        assert_budget(error);
-        let attempt = crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt::new(
-            prepared.descriptor().clone(),
-        );
-        attempt.finish_original_attempt();
-        let error = crate::runtime_db::input_mutation_receipts::with_fresh_input_mutation_resolution_and_preflight(
-            &f.db, &attempt,
-            |tx| crate::runtime_db::transitions::task_result_receipt_budget_tx(tx,prepared.descriptor(),&f.scope,&tiny,&ledger),
-            |_,_| -> Result<()> { panic!("Task/Stop budget must reject before receipt lookup/callback") },
-        ).unwrap_err();
         assert_budget(error);
     }
     Ok(())

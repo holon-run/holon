@@ -8,6 +8,8 @@ on:
       - 'scripts/beta_train_attestation_discover*.sh'
       - 'scripts/beta_train_ci_gate*.sh'
       - 'scripts/gradle_flake_retry*.sh'
+      - 'scripts/release_mirror/**'
+      - 'tests/release_mirror_test.py'
   push:
     paths:
       - '.github/workflows/**'
@@ -15,6 +17,8 @@ on:
       - 'scripts/beta_train_attestation_discover*.sh'
       - 'scripts/beta_train_ci_gate*.sh'
       - 'scripts/gradle_flake_retry*.sh'
+      - 'scripts/release_mirror/**'
+      - 'tests/release_mirror_test.py'
   workflow_dispatch:
 
 permissions:
@@ -62,3 +66,16 @@ jobs:
 
       - name: Run Gradle flake retry tests
         run: bash scripts/gradle_flake_retry_test.sh
+
+  release-mirror-fixtures:
+    name: Release mirror fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the parsed mirror environment has no line breaks
+        run: >-
+          yq eval --exit-status
+          '.jobs.sync.environment | (tag == "!!str" and length > 0 and (test("[\\r\\n]") | not))'
+          .github/workflows/release-mirror.yml
+      - name: Verify the mirror without network or credentials
+        run: python3 -m unittest discover -s tests -p release_mirror_test.py

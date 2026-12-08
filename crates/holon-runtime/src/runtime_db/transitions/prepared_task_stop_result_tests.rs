@@ -261,7 +261,7 @@ fn frozen_stop_result_delivers_without_physical_join_and_owns_work_wait_input_ac
         source.record.progress.physical,
         stops::TaskStopPhysicalState::MissingProof
     );
-    let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?
+    let p = PreparedInputTransition::task_stop_result(&source.record)?
         .for_ready_runtime_task_stop_phase()?;
     assert_eq!(
         p.pending_messages()?[0],
@@ -361,7 +361,7 @@ fn frozen_stop_result_delivers_without_physical_join_and_owns_work_wait_input_ac
     assert_eq!(f.state()?.pending, 1);
     let durable = rows(&f)?;
     let after = load(&f, source.record.effect_seq, &l)?;
-    let retry = PreparedInputTransition::task_stop_result(&after.record, &request(), &l)?
+    let retry = PreparedInputTransition::task_stop_result(&after.record)?
         .for_ready_runtime_task_stop_phase()?;
     assert_eq!(p.descriptor(), retry.descriptor());
     let InputMutationExecution::Replayed {
@@ -383,7 +383,7 @@ fn frozen_stop_result_without_rejoin_delivers_message_and_queue_without_invented
     let l = ledger()?;
     let source = source(&f, &l, false, false)?;
     assert!(source.record.intent.rejoin.is_none());
-    let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
+    let p = PreparedInputTransition::task_stop_result(&source.record)?;
     let InputMutationExecution::Committed { value, receipt } = commit(&f, &p, &l)? else {
         unreachable!()
     };
@@ -408,7 +408,7 @@ fn frozen_stop_result_final_receipt_failure_rolls_back_every_business_and_progre
     let f = Fixture::new()?;
     let l = ledger()?;
     let source = source(&f, &l, true, true)?;
-    let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
+    let p = PreparedInputTransition::task_stop_result(&source.record)?;
     f.db.connection()?.execute_batch("CREATE TRIGGER fail_frozen_result_receipt BEFORE INSERT ON input_mutation_receipts WHEN NEW.command_nonce='original-frozen-result-phase' BEGIN SELECT RAISE(ABORT,'frozen-result-receipt-fault'); END;")?;
     let before = rows(&f)?;
     let error = commit(&f, &p, &l).unwrap_err();
@@ -434,8 +434,8 @@ fn frozen_stop_result_sparse_delivery_keeps_task_unprepared_but_returns_actual_s
     let l = ledger()?;
     let source = source(&f, &l, true, true)?;
     f.db.connection()?.execute("UPDATE task_domain_current SET coverage_json=json_set(coverage_json,'$.active_complete',json('false'),'$.unsettled_complete',json('false'),'$.stop.pending_complete',json('false')) WHERE agent_id=?1",[&f.scope.agent_id])?;
-    let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
-    let restrictive = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?
+    let p = PreparedInputTransition::task_stop_result(&source.record)?;
+    let restrictive = PreparedInputTransition::task_stop_result(&source.record)?
         .for_ready_runtime_task_stop_phase()?;
     let before = rows(&f)?;
     assert!(commit(&f, &restrictive, &l)
@@ -474,7 +474,7 @@ fn frozen_stop_result_parent_cleanup_fence_remains_atomic_with_or_without_rejoin
         let l = ledger()?;
         let source = source(&f, &l, rejoin, false)?;
         deleting(&f, true)?;
-        let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
+        let p = PreparedInputTransition::task_stop_result(&source.record)?;
         let before = rows(&f)?;
         assert!(commit(&f, &p, &l).is_err());
         assert_eq!(rows(&f)?, before);
@@ -483,7 +483,7 @@ fn frozen_stop_result_parent_cleanup_fence_remains_atomic_with_or_without_rejoin
     let l = ledger()?;
     let source = source(&f, &l, false, false)?;
     deleting(&f, false)?;
-    let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
+    let p = PreparedInputTransition::task_stop_result(&source.record)?;
     let InputMutationExecution::Committed { receipt, .. } = commit(&f, &p, &l)? else {
         unreachable!()
     };
@@ -519,7 +519,7 @@ fn frozen_stop_result_no_state_and_retired_poisoned_successor_only_record_unavai
                 [&f.scope.agent_id],
             )?;
         }
-        let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
+        let p = PreparedInputTransition::task_stop_result(&source.record)?;
         let InputMutationExecution::Committed { value, receipt } = commit(&f, &p, &l)? else {
             unreachable!()
         };
@@ -559,7 +559,7 @@ fn frozen_stop_result_address_survives_independent_physical_attention() -> Resul
     let f = Fixture::new()?;
     let l = ledger()?;
     let source = source_with_signal(&f, &l, true, false, stops::TaskStopSignal::Abort)?;
-    let original = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
+    let original = PreparedInputTransition::task_stop_result(&source.record)?;
     let phase = PreparedInputTransition::task_stop_safe_progress(
         &source.record,
         "original-physical-attention".into(),
@@ -567,12 +567,10 @@ fn frozen_stop_result_address_survives_independent_physical_attention() -> Resul
         stops::TaskStopProgressAction::PhysicalAttention {
             reason: "original handle unavailable; no exit proof".into(),
         },
-        &request(),
-        &l,
     )?;
     commit(&f, &phase, &l)?;
     let current = load(&f, source.record.effect_seq, &l)?;
-    let delivered = PreparedInputTransition::task_stop_result(&current.record, &request(), &l)?;
+    let delivered = PreparedInputTransition::task_stop_result(&current.record)?;
     assert_eq!(original.descriptor(), delivered.descriptor());
     let InputMutationExecution::Committed { receipt, .. } = commit(&f, &delivered, &l)? else {
         unreachable!()

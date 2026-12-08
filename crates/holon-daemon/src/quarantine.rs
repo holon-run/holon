@@ -17,14 +17,30 @@ const FILE_NAME: &str = "quarantine-summary.json";
 const MAX_WRITE_BYTES: usize = 32 * 1024;
 const MAX_READ_BYTES: u64 = 64 * 1024;
 const MAX_ENTRY_BYTES: usize = 512;
-const MAX_ENTRIES: usize = 32;
+/// Also bounds the live quarantine list on the authenticated control status
+/// so that surface can never grow unbounded (#4976).
+pub const MAX_ENTRIES: usize = 32;
 const MAX_BOOTS: usize = 3;
+/// v1 predates `detail_code`; v2 is current. Older binaries fail closed on
+/// v2 through the version check in `read_summary`.
+const SUMMARY_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QuarantineStage {
     StorageConstructor,
     StartupRecovery,
+}
+
+/// Fixed, non-sensitive detail carried by a quarantine reason. Enum-shaped
+/// so it stays inside the entry byte budget; never free text, error
+/// strings, or foreign identifiers (#4976).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineDetailCode {
+    /// A strictly referenced input-evidence record is missing with no
+    /// prune tombstone.
+    InputEvidenceReferenceMissing,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,6 +53,25 @@ pub enum QuarantineReason {
     /// agent is left booting in the background instead of blocking the
     /// listen-first startup surface (#4713).
     StartupRecoveryTimeout,
+    /// The constructor proved one agent-local persistent input-evidence
+    /// inconsistency: a strictly referenced record is missing with no
+    /// prune tombstone (#4976). Shares the explicit-retry semantics of
+    /// `CurrentProviderRecoveryEvidenceUnproven`.
+    BootstrapStateInconsistent,
+}
+
+impl QuarantineReason {
+    /// Reasons that mark durable agent-local inconsistency: activation
+    /// stays blocked until an operator retries explicitly, a successful
+    /// install does not clear them, and only a successful same-incarnation
+    /// bootstrap does (#4851, #4976).
+    pub fn requires_explicit_retry(&self) -> bool {
+        matches!(
+            self,
+            QuarantineReason::CurrentProviderRecoveryEvidenceUnproven
+                | QuarantineReason::BootstrapStateInconsistent
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +82,11 @@ pub struct QuarantineEntry {
     pub generation: u64,
     pub stage: QuarantineStage,
     pub reason: QuarantineReason,
+    /// Optional fixed detail; absent when the reason has no finer code.
+    /// Skipping `None` keeps revalidated v1 entries at their original byte
+    /// length instead of growing past the 512-byte cap (#4976).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<QuarantineDetailCode>,
     pub failed_at: DateTime<Utc>,
 }
 
@@ -167,7 +207,10 @@ fn read_summary(
         return Err(Oversized);
     }
     let summary: QuarantineSummary = serde_json::from_slice(&data).map_err(|_| Invalid)?;
-    if summary.version != 1
+    // v1 summaries predate `detail_code` and stay readable; v2 is current.
+    // Anything else — including a future format this binary cannot know —
+    // is invalid rather than partially parsed.
+    if !matches!(summary.version, 1 | 2)
         || !summary.current.valid()
         || summary.history.len() >= MAX_BOOTS
         || summary.history.iter().any(|boot| !boot.valid())
@@ -193,7 +236,7 @@ pub fn persist_quarantine_boot(run_dir: &Path, current: QuarantineBoot) -> Resul
     let mut current = current;
     let data = loop {
         let summary = QuarantineSummary {
-            version: 1,
+            version: SUMMARY_VERSION,
             current,
             history,
         };

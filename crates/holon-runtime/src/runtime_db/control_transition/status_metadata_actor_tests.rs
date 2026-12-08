@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{InputEvidenceBudgetLedger, InputMemoryCategory, OwnedBytesEstimate},
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_input_evidence::InputEvidenceScope,
     resident_task::{QualifiedTaskFact, TaskCaptureRequest, TaskCoverage, TaskFamily, TaskKey},
 };
@@ -114,41 +114,19 @@ fn original_with_artifact(artifact: Option<serde_json::Value>) -> Result<Origina
         .clone();
     let records = task_delta.records.clone();
     let mut coverage = task_delta.coverage.clone();
-    let mut metadata_guards = Vec::new();
     coverage.status = f.db.transaction(|tx| {
-        tasks::observe_task_status_headers_tx(
-            tx,
-            &scope,
-            std::slice::from_ref(&record),
-            |bytes, records| {
-                metadata_guards.push(crate::runtime_db::command_task_terminal::charge_material(
-                    &scope,
-                    bytes * 8,
-                    records * 8,
-                    &request(),
-                    &ledger,
-                )?);
-                Ok(())
-            },
-        )
+        tasks::observe_task_status_headers_tx(tx, &scope, std::slice::from_ref(&record))
     })?;
     // Freeze the explicit already-observed Status head. This setup does not
     // create a Task alias or alter the actual initial Control/Task receipts.
     f.db.transaction(|tx|{tx.execute("UPDATE task_domain_current SET coverage_json=?3 WHERE agent_id=?1 AND identity_incarnation=?2",params![scope.agent_id,scope.identity_incarnation,serde_json::to_string(&coverage)?])?;Ok(())})?;
-    let material = Arc::new(ledger.reserve_owned_completion(
-        &scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate::default(),
-    )?);
     let frozen = Arc::new(FrozenControlWorktreeCompletion::freeze(
         &f.key,
         &target,
         &json!({"detail":{"worktree":{"cleanup_status":"cleaned","auto_cleaned_up":true}}}),
         f.time + chrono::Duration::seconds(20),
-        &request(),
-        material,
     )?);
-    drop((metadata_guards, delta));
+    drop(delta);
     Ok(Original {
         f,
         scope,
@@ -167,15 +145,7 @@ fn phase(
     fault: Option<TransitionFaultPoint>,
 ) -> Result<PreparedInputTransition> {
     let selected = selected
-        .then(|| {
-            TaskStatusMetadataSelection::single(
-                &o.scope,
-                o.coverage.revision,
-                &o.record,
-                &request(),
-                &o.ledger,
-            )
-        })
+        .then(|| TaskStatusMetadataSelection::single(&o.scope, o.coverage.revision, &o.record))
         .transpose()?;
     PreparedInputTransition::control_worktree_metadata(
         o.frozen.clone(),
@@ -238,24 +208,19 @@ fn original_control_completion_joins_status_revision_and_whole_receipt_exactly_o
     attempt.finish_original_attempt();
     let observed =
         o.f.db
-            .with_task_status_metadata_recovery(
-                &attempt,
-                &request(),
-                &o.ledger,
-                |tx, view, remaining| {
-                    tasks::read_task_status_metadata_recovery_tx(
-                        tx,
-                        view,
-                        &o.scope,
-                        &o.coverage,
-                        remaining,
-                        &o.ledger,
-                        false,
-                    )
-                },
-            )?
+            .with_task_status_metadata_recovery(&attempt, |tx, view| {
+                tasks::read_task_status_metadata_recovery_tx(
+                    tx,
+                    view,
+                    &o.scope,
+                    &o.coverage,
+                    &request(),
+                    &o.ledger,
+                    false,
+                )
+            })?
             .unwrap();
-    assert_eq!(observed.1 .0.coverage, delta.coverage);
+    assert_eq!(observed.1.coverage, delta.coverage);
     assert!(observed.0.matches_original(&attempt));
     Ok(())
 }
@@ -345,20 +310,16 @@ fn original_control_source_only_no_state_and_retired_keep_task_none_without_succ
         assert!(o
             .f
             .db
-            .with_task_status_metadata_recovery(&attempt, &request(), &o.ledger, |_, view, _| Ok(
-                view.mode()
-            ))?
+            .with_task_status_metadata_recovery(&attempt, |_, view| Ok(view.mode()))?
             .is_some());
     }
     Ok(())
 }
 #[test]
-fn malformed_large_control_pool_is_admitted_before_decode_and_releases_failed_guards() -> Result<()>
-{
+fn malformed_large_control_pool_rejects_without_receipt() -> Result<()> {
     let o = original()?;
     let prepared = phase(&o, "status-budget", false, None)?;
     o.f.db.transaction(|tx|{tx.execute("UPDATE control_cancellation_obligations SET target_json=?4 WHERE agent_id=?1 AND command_id=?2 AND obligation_id=?3",params![o.scope.agent_id,o.f.key.command_id,o.target.obligation_id,"x".repeat(65*1024)])?;Ok(())})?;
-    let before = o.ledger.report()?.observed_bytes;
     let mut tiny = request();
     tiny.byte_limit = 64 * 1024;
     let error = execute(&o, &prepared, &tiny).unwrap_err();
@@ -369,7 +330,6 @@ fn malformed_large_control_pool_is_admitted_before_decode_and_releases_failed_gu
         ),
         "{error:#}"
     );
-    assert_eq!(o.ledger.report()?.observed_bytes, before);
     let count: usize = o.f.db.transaction(|tx| {
         Ok(tx.query_row(
             "SELECT COUNT(*) FROM input_mutation_receipts WHERE command_nonce='status-budget'",
@@ -410,16 +370,6 @@ async fn status_lost_publication_recovers_only_original_metadata_and_preserves_t
         initial.committed(state.clone(), tasks.clone())?;
         let before = initial.publish(state.clone())?;
         drop(initial);
-        let ticket = match o
-            .ledger
-            .reserve_pending(&o.scope, "accepted-before-status", 10)?
-        {
-            crate::runtime::input_evidence_budget::PendingAdmission::Reserved(t) => t,
-            _ => anyhow::bail!("new accepted fixture already exists"),
-        };
-        o.ledger.mark_attempt_started(&ticket)?;
-        o.ledger.mark_accepted(&ticket)?;
-        let pending = o.ledger.report()?.pending;
         let prepared = phase(
             &o,
             if prepared_task {
@@ -463,7 +413,6 @@ async fn status_lost_publication_recovers_only_original_metadata_and_preserves_t
         } else {
             assert!(before.tasks.is_none());
         }
-        assert_eq!(o.ledger.report()?.pending, pending);
         drop(reservations);
     }
     Ok(())
@@ -511,11 +460,6 @@ async fn actual_git_completion_survives_audit_sql_failure_and_retries_original_b
     )?;
     let artifact = json!({"worktree_path":path,"worktree_branch":"original-audit-stop"});
     let o = original_with_artifact(Some(artifact.clone()))?;
-    let completion = Arc::new(o.ledger.reserve_owned_completion(
-        &o.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate::default(),
-    )?);
     let kernel = crate::runtime::FrozenWorktreeCleanup::new(
         EffectiveExecution {
             profile: ExecutionProfile::default(),
@@ -533,14 +477,10 @@ async fn actual_git_completion_survives_audit_sql_failure_and_retries_original_b
             attached_workspaces: Vec::new(),
         },
         root.clone(),
-        o.scope.clone(),
-        o.ledger.clone(),
-        &request(),
     )?;
     let mut detail = artifact;
     let (status, audits) = crate::runtime::cleanup_completion_worktree_for_test(
         kernel,
-        completion.clone(),
         &o.record.locator.key.id,
         &mut detail,
     )
@@ -558,16 +498,8 @@ async fn actual_git_completion_survives_audit_sql_failure_and_retries_original_b
         &audits,
         true,
         o.f.time + chrono::Duration::seconds(30),
-        &request(),
-        completion.clone(),
     )?);
-    let selected = TaskStatusMetadataSelection::single(
-        &o.scope,
-        o.coverage.revision,
-        &o.record,
-        &request(),
-        &o.ledger,
-    )?;
+    let selected = TaskStatusMetadataSelection::single(&o.scope, o.coverage.revision, &o.record)?;
     let prepared = PreparedInputTransition::control_worktree_metadata(
         frozen.clone(),
         "physical-audit-retry".into(),
@@ -626,27 +558,7 @@ async fn actual_git_completion_survives_audit_sql_failure_and_retries_original_b
         "original durable-only audit must not acquire new wire effects"
     );
     assert_eq!(detail["cleanup_status"], "cleaned");
-    drop((prepared, frozen, audits, completion));
-    Ok(())
-}
-#[test]
-fn original_control_pool_nodes_are_observed_without_a_cumulative_quota() -> Result<()> {
-    let o = original()?;
-    // This is valid compact JSON with many Value nodes, not an oversized string.
-    let many = serde_json::to_string(&vec![0; 2048])?;
-    o.f.db.connection()?.execute("UPDATE control_cancellation_obligations SET completion_evidence_json=?4 WHERE agent_id=?1 AND identity_incarnation=?2 AND command_id=?3",params![o.scope.agent_id,o.scope.identity_incarnation,o.f.key.command_id,many])?;
-    let mut small = request();
-    small.record_limit = 128;
-    let before = o.ledger.report()?.observed_bytes;
-    let material = o.f.db.transaction(|tx| {
-        crate::runtime_db::task_status_metadata::control_completion_material_tx(
-            tx, &o.scope, &o.f.key, &small, &o.ledger,
-        )
-    })?;
-    assert!(material.2 > 128);
-    assert!(o.ledger.report()?.observed_bytes > before);
-    drop(material);
-    assert_eq!(o.ledger.report()?.observed_bytes, before);
+    drop((prepared, frozen, audits));
     Ok(())
 }
 
@@ -658,11 +570,6 @@ fn failed_physical_cleanup_persists_its_original_audit_without_completing_obliga
         "worktree_auto_cleanup_failed",
         json!({"task_id":o.record.locator.key.id,"error":"original Git refused remove"}),
     );
-    let completion = Arc::new(o.ledger.reserve_owned_completion(
-        &o.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate::default(),
-    )?);
     let frozen = Arc::new(FrozenControlWorktreeCompletion::freeze_with_audits(
         &o.f.key,
         &o.target,
@@ -670,16 +577,8 @@ fn failed_physical_cleanup_persists_its_original_audit_without_completing_obliga
         std::slice::from_ref(&event),
         false,
         o.f.time + chrono::Duration::seconds(30),
-        &request(),
-        completion,
     )?);
-    let selected = TaskStatusMetadataSelection::single(
-        &o.scope,
-        o.coverage.revision,
-        &o.record,
-        &request(),
-        &o.ledger,
-    )?;
+    let selected = TaskStatusMetadataSelection::single(&o.scope, o.coverage.revision, &o.record)?;
     let prepared = PreparedInputTransition::control_worktree_metadata(
         frozen,
         "failed-physical-audit".into(),

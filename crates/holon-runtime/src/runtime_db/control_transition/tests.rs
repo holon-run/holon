@@ -2266,59 +2266,6 @@ fn canonical_stop_proof_rejects_changed_terminal_outcome_without_repairing_any_e
     }).unwrap();
 }
 
-#[test]
-fn original_stop_material_counts_all_command_obligations_before_any_proof_decode() {
-    let f = Fixture::new();
-    let source = f.seed_command_claim(true, true);
-    stop_for_typed_run_proof(&f, &source);
-    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
-        agent_id: f.key.agent_id.clone(),
-        identity_incarnation: 1,
-    };
-    f.db.transaction(|tx| {
-        let before = stopped_run_proof_material_tx(tx, &scope, "original-run", Some("attempt-1"))?;
-        assert!(before.0 > 0 && before.1 >= 7); // receipt, obligation, source, queue, Turn, pair
-        // Same-command non-run evidence is decoded by load_obligations_in too.
-        // Deliberately invalid JSON proves this estimator does not deserialize.
-        tx.execute("INSERT INTO control_cancellation_obligations(agent_id,identity_incarnation,command_id,obligation_id,target_kind,target_identity,target_generation_json,created_at,state,updated_at,target_json,completion_evidence_json) SELECT agent_id,identity_incarnation,command_id,'budget-extra','task','budget-task','not-json',created_at,'needs_attention',updated_at,'not-json','not-json' FROM control_cancellation_obligations WHERE agent_id=?1 AND identity_incarnation=1 AND command_id=?2 LIMIT 1",
-            params![scope.agent_id,f.key.command_id])?;
-        let after = stopped_run_proof_material_tx(tx, &scope, "original-run", Some("attempt-1"))?;
-        assert_eq!(after.1, before.1 + 1);
-        assert!(after.0 > before.0);
-        let successor = crate::runtime::resident_input_evidence::InputEvidenceScope {identity_incarnation:2,..scope.clone()};
-        assert_eq!(stopped_run_proof_material_tx(tx, &successor, "original-run", Some("attempt-1"))?, (0,0));
-        Ok(())
-    }).unwrap();
-    let count_before: usize =
-        f.db.transaction(|tx| {
-            Ok(tx.query_row(
-                "SELECT COUNT(*) FROM control_cancellation_obligations",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    let result: Result<()> = f.db.transaction(|tx| {
-        // Cheap SQL-generated metadata crosses the record ceiling without
-        // allocating/decoding a Vec of target payloads in Rust.
-        tx.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65536) INSERT INTO control_cancellation_obligations(agent_id,identity_incarnation,command_id,obligation_id,target_kind,target_identity,target_generation_json,created_at,state,updated_at,target_json) SELECT ?1,1,?2,'budget-over-'||i,'task','x','{}','x','pending','x','{}' FROM n",
-            params![scope.agent_id,f.key.command_id])?;
-        stopped_run_proof_material_tx(tx, &scope, "original-run", Some("attempt-1"))?;
-        Ok(())
-    });
-    result.unwrap();
-    let count_after: usize =
-        f.db.transaction(|tx| {
-            Ok(tx.query_row(
-                "SELECT COUNT(*) FROM control_cancellation_obligations",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(count_after, count_before + 65536);
-}
-
 #[path = "task_write_tests.rs"]
 mod task_write_tests;
 

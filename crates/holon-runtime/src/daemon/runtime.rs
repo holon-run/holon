@@ -111,7 +111,7 @@ pub fn prepare_runtime_before_server_observed_with_maintenance_lease(
                 })?;
                 return Ok(());
             }
-            RuntimeHost::prepare_runtime_storage_with_maintenance_lease(config, lease).with_context(|| {
+            RuntimeHost::prepare_runtime_storage_for_daemon_startup_with_maintenance_lease(config, lease, startup).with_context(|| {
                 "pre-server runtime preparation failed; fix the reported storage domain error and retry"
             })
         })?;

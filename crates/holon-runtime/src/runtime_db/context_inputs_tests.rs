@@ -4,6 +4,7 @@ use super::*;
 mod scope_read_tests;
 
 use chrono::{TimeZone, Utc};
+use holon_storage::workspace_context::WorkspaceContext;
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::json;
@@ -22,10 +23,10 @@ use crate::{
     system::WorkspaceProjectionKind,
     types::{
         AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility, AuthorityClass, BriefKind,
-        CallbackDeliveryMode, ExternalTriggerScope, ExternalTriggerStatus, MessageBody,
-        MessageKind, MessageOrigin, Priority, TaskKind, TaskStatus, ToolExecutionStatus,
-        TranscriptEntryKind, WaitConditionKind, WaitConditionStatus, WorkItemContinuationFrame,
-        WorkItemState,
+        CallbackDeliveryMode, ExecutionRootEntry, ExternalTriggerScope, ExternalTriggerStatus,
+        MessageBody, MessageKind, MessageOrigin, Priority, TaskKind, TaskStatus,
+        ToolExecutionStatus, TranscriptEntryKind, WaitConditionKind, WaitConditionStatus,
+        WorkItemContinuationFrame, WorkItemState, WorkspaceEntry,
     },
 };
 
@@ -378,36 +379,6 @@ fn transaction_inputs_preserve_existing_query_order_selection_and_wait_filter() 
         db.agent_states().latest("agent-a")?.as_ref(),
     );
     assert!(facts.control_revision.is_some());
-    let workspace_ids = [
-        "workspace-1".into(),
-        "unknown-workspace".into(),
-        "workspace-0".into(),
-        "workspace-1".into(),
-    ];
-    same(
-        read.workspace_entries(&workspace_ids, Some("unattached-workspace"))?,
-        db.workspace_entries().latest_all()?,
-    );
-    same(
-        read.workspace_entries(&[], Some("workspace-1"))?,
-        read.workspace_entries(&workspace_ids[..1], Some("workspace-0"))?,
-    );
-    assert!(read.workspace_entries(&[], None)?.is_empty());
-    assert!(read
-        .workspace_entries(&workspace_ids[1..2], None)?
-        .is_empty());
-    assert!(read.execution_roots_for_workspaces(&[])?.is_empty());
-    let expected_roots = workspace_ids
-        .iter()
-        .map(|id| db.execution_root_entries().active_for_workspace(id))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    same(
-        read.execution_roots_for_workspaces(&workspace_ids)?,
-        expected_roots,
-    );
     let anchors = read.anchor_messages()?;
     same(
         anchors.clone(),
@@ -590,11 +561,10 @@ fn transaction_inputs_keep_all_families_on_the_first_read_view() -> Result<()> {
         .any(|wait| wait.id == "agent-a-wait-live"));
     assert_eq!(read.work_queue()?.current.unwrap().id, work.id);
     assert!(read.brief_by_id("late-brief")?.is_none());
-    assert!(read
-        .workspace_entries(&[], Some("late-workspace"))?
-        .is_empty());
-    assert!(!read
-        .execution_roots_for_workspaces(&["workspace-0".into()])?
+    let workspace = WorkspaceContext::load(&tx)?;
+    assert!(workspace.entry("late-workspace")?.is_none());
+    assert!(!workspace
+        .roots("workspace-0")?
         .iter()
         .any(|root| root.execution_root_id == "late-root"));
     drop(read);
@@ -613,55 +583,13 @@ fn transaction_inputs_keep_all_families_on_the_first_read_view() -> Result<()> {
         .any(|wait| wait.id == "agent-a-wait-live"));
     assert!(next.work_queue()?.current.is_none());
     same(next.brief_by_id("late-brief")?, Some(late_brief));
-    same(
-        next.workspace_entries(&[], Some("late-workspace"))?,
-        vec![late_workspace],
-    );
-    assert!(next
-        .execution_roots_for_workspaces(&["workspace-0".into()])?
+    let workspace = WorkspaceContext::load(&tx)?;
+    same(workspace.entry("late-workspace")?, Some(&late_workspace));
+    assert!(workspace
+        .roots("workspace-0")?
         .iter()
         .any(|root| root.execution_root_id == "late-root"));
     Ok(())
-}
-
-#[test]
-fn transaction_workspace_reads_isolate_unselected_rows_and_validate_selected_projections(
-) -> Result<()> {
-    let (_dir, db) = fixture()?;
-    db.transaction(|tx| {
-        tx.execute(
-            "UPDATE workspace_entries SET payload_json='invalid' WHERE workspace_id='workspace-0'",
-            [],
-        )?;
-        let read = ContextDurableRead::new(tx, "agent-a");
-        let attached = ["workspace-1".into()];
-        assert_eq!(read.workspace_entries(&attached, None)?[0].workspace_id, "workspace-1");
-        assert!(read.workspace_entries(&[], Some("workspace-0")).is_err());
-
-        tx.execute(
-            "UPDATE workspace_entries SET payload_json=json_set(payload_json,'$.workspace_id','workspace-0')
-             WHERE workspace_id='workspace-1'",
-            [],
-        )?;
-        assert_eq!(
-            read.workspace_entries(&attached, None).unwrap_err().to_string(),
-            "context workspace projection mismatch"
-        );
-
-        assert_eq!(
-            tx.execute(
-                "UPDATE execution_root_entries SET payload_json=json_set(payload_json,'$.workspace_id','workspace-0')
-                 WHERE execution_root_id='workspace-1-root-0'",
-                [],
-            )?,
-            1
-        );
-        assert_eq!(
-            read.execution_roots_for_workspaces(&attached).unwrap_err().to_string(),
-            "context execution root workspace projection mismatch"
-        );
-        Ok(())
-    })
 }
 
 #[test]

@@ -257,10 +257,6 @@ fn control_task_result_joins_one_final_task_revision_and_original_receipt() -> R
         query_source,
         query_request,
     ));
-    assert!(
-        ledger.report()?.observed_bytes > 0,
-        "the last Input capture must keep its material charged",
-    );
     drop(input_capture);
     Ok(())
 }
@@ -634,7 +630,7 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
         )?;
         let keys = BTreeSet::from([key]);
         let proof = tasks::prepare_task_write_tx(tx, &scope, &keys)?;
-        let stop_proof = prepare_task_stop_tx(tx, &prepared, &intent, &proof, &request, &ledger)?;
+        let stop_proof = prepare_task_stop_tx(tx, &prepared, &intent, &proof)?;
         let mut cancelling = before.clone();
         cancelling.status = TaskStatus::Cancelling;
         cancelling.detail.as_mut().unwrap()["cancel_requested"] = json!(true);
@@ -648,7 +644,6 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
             &f.db_state(tx)?,
             &request,
             &ledger,
-            None,
             &inserted,
         )?;
         insert_input_mutation_receipt_tx(
@@ -683,21 +678,11 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
         .context("Control Task delta missing")?;
     assert_eq!(task_delta.stop_records.len(), 1);
     let weak = Arc::downgrade(&task_delta.stop_records[0]);
-    assert!(
-        ledger.report()?.physical_records.bytes >= task_delta.stop_records[0].resident_bytes()?
-    );
-    assert_eq!(
-        ledger.report()?.retained_unclassified.allocations,
-        0,
-        "fresh Stop ARC must retain its Candidate view through the Control ACK"
-    );
-    let views = delta.transition.effects.task_material_budget_views.clone();
     drop(delta);
     assert!(
         weak.upgrade().is_none(),
-        "budget guard must not retain sidecar body"
+        "dropping delta must release sidecar stop record"
     );
-    drop(views);
     Ok(())
 }
 

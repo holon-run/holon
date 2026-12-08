@@ -578,90 +578,151 @@ mod setup_tests {
     }
 
     #[tokio::test]
-    async fn transport_declaration_creates_custom_provider() {
+    async fn transport_declaration_creates_and_configures_providers() {
         let (_home, host) = host();
-        let (status, accepted) = request(
-            &host,
-            "PATCH",
-            json!({"updates":[
-                {"key":"providers.self-hosted-gw.transport","value":"openai_chat_completions"},
-                {"key":"providers.self-hosted-gw.base_url","value":"https://gw.example/v1"},
-                {"key":"providers.self-hosted-gw.discovery.kind","value":"openai_models"},
-                {"key":"providers.self-hosted-gw.discovery.path","value":"/v1/models"}
-            ]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{accepted}");
-        assert_eq!(accepted["changed"], true, "{accepted}");
-        for result in accepted["results"].as_array().unwrap() {
-            assert_eq!(result["effect"], "accepted_reload_scheduled", "{accepted}");
+        let config_path = host.config().config_file_path.clone();
+
+        for (case, provider_id, updates, expected_transport, expected_base_url) in [
+            (
+                "custom_provider_with_discovery",
+                "self-hosted-gw",
+                json!([
+                    {"key":"providers.self-hosted-gw.transport","value":"openai_chat_completions"},
+                    {"key":"providers.self-hosted-gw.base_url","value":"https://gw.example/v1"},
+                    {"key":"providers.self-hosted-gw.discovery.kind","value":"openai_models"},
+                    {"key":"providers.self-hosted-gw.discovery.path","value":"/v1/models"}
+                ]),
+                "openai_chat_completions",
+                Some("https://gw.example/v1"),
+            ),
+            (
+                "key_order_agnostic",
+                "order-agnostic",
+                json!([
+                    {"key":"providers.order-agnostic.base_url","value":"https://gw.example/v1"},
+                    {"key":"providers.order-agnostic.transport","value":"anthropic_messages"}
+                ]),
+                "anthropic_messages",
+                Some("https://gw.example/v1"),
+            ),
+            (
+                "defaults_auth_to_none",
+                "keyless-gw",
+                json!([
+                    {"key":"providers.keyless-gw.transport","value":"openai_responses"},
+                    {"key":"providers.keyless-gw.base_url","value":"https://gw.example/v1"}
+                ]),
+                "openai_responses",
+                Some("https://gw.example/v1"),
+            ),
+            (
+                "unconfigured_builtin_needs_no_base_url",
+                "zai",
+                json!([{"key":"providers.zai.transport","value":"anthropic_messages"}]),
+                "anthropic_messages",
+                None,
+            ),
+        ] {
+            let (status, accepted) = request(&host, "PATCH", json!({"updates": updates})).await;
+            assert_eq!(status, StatusCode::OK, "case={case}: {accepted}");
+            assert_eq!(accepted["changed"], true, "case={case}: {accepted}");
+            for result in accepted["results"].as_array().unwrap() {
+                assert_eq!(
+                    result["effect"], "accepted_reload_scheduled",
+                    "case={case}: {accepted}"
+                );
+            }
+            let generation = accepted["reload"]["requested_generation"].as_u64().unwrap();
+            assert!(generation > 0, "case={case}: {accepted}");
+            await_reload_convergence(&host, generation).await;
+
+            let persisted = crate::config::load_persisted_config_at(&config_path).unwrap();
+            let stored = &persisted.providers[&ProviderId::parse(provider_id).unwrap()];
+            assert_eq!(stored.transport.as_str(), expected_transport, "case={case}");
+            if let Some(base_url) = expected_base_url {
+                assert_eq!(stored.base_url, base_url, "case={case}");
+            }
+            if case == "defaults_auth_to_none" {
+                assert_eq!(stored.auth.source, CredentialSource::None, "case={case}");
+                assert_eq!(stored.auth.kind, CredentialKind::None, "case={case}");
+            }
         }
-        let generation = accepted["reload"]["requested_generation"].as_u64().unwrap();
-        assert!(generation > 0, "{accepted}");
-        await_reload_convergence(&host, generation).await;
 
         let (status, effective) = request(&host, "GET", Value::Null).await;
         assert_eq!(status, StatusCode::OK);
-        let provider =
+        let self_hosted =
             provider_summary(&effective, "self-hosted-gw").expect("created provider visible");
-        assert_eq!(provider["configured_in_config"], json!(true), "{effective}");
-        assert_eq!(provider["transport"], json!("openai_chat_completions"));
-        assert_eq!(provider["base_url"], json!("https://gw.example/v1"));
-        assert_eq!(provider["discovery"]["kind"], json!("openai_models"));
+        assert_eq!(
+            self_hosted["configured_in_config"],
+            json!(true),
+            "{effective}"
+        );
+        assert_eq!(self_hosted["transport"], json!("openai_chat_completions"));
+        assert_eq!(self_hosted["base_url"], json!("https://gw.example/v1"));
+        assert_eq!(self_hosted["discovery"]["kind"], json!("openai_models"));
 
-        let persisted =
-            crate::config::load_persisted_config_at(&host.config().config_file_path).unwrap();
-        let stored = &persisted.providers[&ProviderId::parse("self-hosted-gw").unwrap()];
-        assert_eq!(stored.base_url, "https://gw.example/v1");
-        assert_eq!(stored.transport.as_str(), "openai_chat_completions");
+        let keyless = provider_summary(&effective, "keyless-gw").expect("keyless provider visible");
+        assert_eq!(keyless["credential_source"], json!("none"), "{effective}");
+        assert_eq!(keyless["credential_kind"], json!("none"), "{effective}");
+        assert_eq!(keyless["credential_configured"], json!(true), "{effective}");
+        host.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn transport_declaration_ignores_key_order_inside_the_batch() {
-        let (_home, host) = host();
-        let (status, accepted) = request(
-            &host,
-            "PATCH",
-            json!({"updates":[
-                {"key":"providers.order-agnostic.base_url","value":"https://gw.example/v1"},
-                {"key":"providers.order-agnostic.transport","value":"anthropic_messages"}
-            ]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{accepted}");
-        assert_eq!(accepted["changed"], true, "{accepted}");
-        for result in accepted["results"].as_array().unwrap() {
-            assert_eq!(result["effect"], "accepted_reload_scheduled", "{accepted}");
-        }
-        let persisted =
-            crate::config::load_persisted_config_at(&host.config().config_file_path).unwrap();
-        let stored = &persisted.providers[&ProviderId::parse("order-agnostic").unwrap()];
-        assert_eq!(stored.base_url, "https://gw.example/v1");
-        assert_eq!(stored.transport.as_str(), "anthropic_messages");
-    }
-
-    #[tokio::test]
-    async fn transport_declaration_without_base_url_rejects_the_batch() {
+    async fn transport_declaration_rejects_invalid_updates() {
         let (_home, host) = host();
         let generation_before = host.config_reload_status().requested_generation;
-        let (status, rejected) = request(
-            &host,
-            "PATCH",
-            json!({"updates":[
-                {"key":"providers.orphan-gw.transport","value":"openai_chat_completions"}
-            ]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{rejected}");
-        assert_eq!(rejected["changed"], false, "{rejected}");
-        for result in rejected["results"].as_array().unwrap() {
-            assert_eq!(result["effect"], "rejected", "{rejected}");
+
+        // `ProviderId::parse` normalizes case, so invalid characters (spaces)
+        // are rejected by the config layer; unknown transports list valid values.
+        for (case, updates, key, expected_substrings) in [
+            (
+                "missing_base_url",
+                json!([{"key":"providers.orphan-gw.transport","value":"openai_chat_completions"}]),
+                "providers.orphan-gw.transport",
+                vec!["provider orphan-gw was created by this update batch but requires providers.orphan-gw.base_url"],
+            ),
+            (
+                "unknown_provider_non_transport_key",
+                json!([{"key":"providers.mystery-gw.auth.source","value":"none"}]),
+                "providers.mystery-gw.auth.source",
+                vec!["provider mystery-gw not found"],
+            ),
+            (
+                "invalid_provider_id",
+                json!([
+                    {"key":"providers.bad id.transport","value":"openai_chat_completions"},
+                    {"key":"providers.bad id.base_url","value":"https://gw.example/v1"}
+                ]),
+                "providers.bad id.transport",
+                vec!["invalid provider id bad id"],
+            ),
+            (
+                "invalid_transport_vocabulary",
+                json!([
+                    {"key":"providers.gw.transport","value":"bogus"},
+                    {"key":"providers.gw.base_url","value":"https://gw.example/v1"}
+                ]),
+                "providers.gw.transport",
+                vec![
+                    "invalid provider transport bogus",
+                    "openai_chat_completions",
+                    "gemini_generate_content",
+                ],
+            ),
+        ] {
+            let (status, rejected) = request(&host, "PATCH", json!({"updates": updates})).await;
+            assert_eq!(status, StatusCode::OK, "case={case}: {rejected}");
+            assert_eq!(rejected["changed"], false, "case={case}: {rejected}");
+            for result in rejected["results"].as_array().unwrap() {
+                assert_eq!(result["effect"], "rejected", "case={case}: {rejected}");
+            }
+            let reason = rejected_reason(&rejected, key);
+            for expected in expected_substrings {
+                assert!(reason.contains(expected), "case={case}: {reason}");
+            }
         }
-        assert!(
-            rejected_reason(&rejected, "providers.orphan-gw.transport")
-                .contains("provider orphan-gw was created by this update batch but requires providers.orphan-gw.base_url"),
-            "{rejected}"
-        );
+
         assert_eq!(
             host.config_reload_status().requested_generation,
             generation_before
@@ -671,123 +732,7 @@ mod setup_tests {
         assert!(!persisted
             .providers
             .contains_key(&ProviderId::parse("orphan-gw").unwrap()));
-    }
-
-    #[tokio::test]
-    async fn unknown_provider_id_still_rejects_non_transport_keys() {
-        let (_home, host) = host();
-        let (status, rejected) = request(
-            &host,
-            "PATCH",
-            json!({"updates":[
-                {"key":"providers.mystery-gw.auth.source","value":"none"}
-            ]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{rejected}");
-        assert_eq!(rejected["changed"], false, "{rejected}");
-        assert!(
-            rejected_reason(&rejected, "providers.mystery-gw.auth.source")
-                .contains("provider mystery-gw not found"),
-            "{rejected}"
-        );
-    }
-
-    #[tokio::test]
-    async fn transport_declaration_validates_id_and_transport_vocabulary() {
-        let (_home, host) = host();
-        // `ProviderId::parse` normalizes case, so an uppercase id is accepted as
-        // its lowercase form; the Web form's `^[a-z0-9_-]+$` rule is a UI
-        // convention and the config layer stays authoritative for real ids.
-        let (status, invalid_id) = request(
-            &host,
-            "PATCH",
-            json!({"updates":[
-                {"key":"providers.bad id.transport","value":"openai_chat_completions"},
-                {"key":"providers.bad id.base_url","value":"https://gw.example/v1"}
-            ]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{invalid_id}");
-        assert_eq!(invalid_id["changed"], false, "{invalid_id}");
-        assert!(
-            rejected_reason(&invalid_id, "providers.bad id.transport")
-                .contains("invalid provider id bad id"),
-            "{invalid_id}"
-        );
-
-        let (status, invalid_transport) = request(
-            &host,
-            "PATCH",
-            json!({"updates":[
-                {"key":"providers.gw.transport","value":"bogus"},
-                {"key":"providers.gw.base_url","value":"https://gw.example/v1"}
-            ]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{invalid_transport}");
-        assert_eq!(invalid_transport["changed"], false, "{invalid_transport}");
-        let reason = rejected_reason(&invalid_transport, "providers.gw.transport");
-        assert!(
-            reason.contains("invalid provider transport bogus"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("openai_chat_completions")
-                && reason.contains("gemini_generate_content"),
-            "{reason}"
-        );
-    }
-
-    #[tokio::test]
-    async fn transport_declaration_defaults_auth_to_none() {
-        let (_home, host) = host();
-        let (status, accepted) = request(
-            &host,
-            "PATCH",
-            json!({"updates":[
-                {"key":"providers.keyless-gw.transport","value":"openai_responses"},
-                {"key":"providers.keyless-gw.base_url","value":"https://gw.example/v1"}
-            ]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{accepted}");
-        assert_eq!(accepted["changed"], true, "{accepted}");
-        let persisted =
-            crate::config::load_persisted_config_at(&host.config().config_file_path).unwrap();
-        let stored = &persisted.providers[&ProviderId::parse("keyless-gw").unwrap()];
-        assert_eq!(stored.auth.source, CredentialSource::None);
-        assert_eq!(stored.auth.kind, CredentialKind::None);
-        let generation = accepted["reload"]["requested_generation"].as_u64().unwrap();
-        await_reload_convergence(&host, generation).await;
-        let (_, effective) = request(&host, "GET", Value::Null).await;
-        let provider =
-            provider_summary(&effective, "keyless-gw").expect("created provider visible");
-        assert_eq!(provider["credential_source"], json!("none"), "{effective}");
-        assert_eq!(provider["credential_kind"], json!("none"), "{effective}");
-        assert_eq!(
-            provider["credential_configured"],
-            json!(true),
-            "{effective}"
-        );
-    }
-
-    #[tokio::test]
-    async fn unconfigured_builtin_transport_write_needs_no_base_url() {
-        let (_home, host) = host();
-        let (status, accepted) = request(
-            &host,
-            "PATCH",
-            json!({"updates":[
-                {"key":"providers.zai.transport","value":"anthropic_messages"}
-            ]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{accepted}");
-        assert_eq!(accepted["changed"], true, "{accepted}");
-        for result in accepted["results"].as_array().unwrap() {
-            assert_eq!(result["effect"], "accepted_reload_scheduled", "{accepted}");
-        }
+        host.shutdown().await.unwrap();
     }
 }
 
@@ -934,7 +879,10 @@ pub async fn runtime_status(
         .map_err(error_response)?;
     let mut activity = crate::daemon::activity_from_snapshots(&agents);
     // Live per-boot counters next to the snapshot-derived activity (#4711).
-    activity.quarantined_agent_count = state.host.quarantined_agent_count().await;
+    let (quarantined_agents, quarantined_omitted) = state.host.quarantined_agent_activity().await;
+    activity.quarantined_agent_count = quarantined_agents.len();
+    activity.quarantined_agents = quarantined_agents;
+    activity.quarantined_agents_omitted = quarantined_omitted;
     activity.needs_attention_deletion_count = state
         .host
         .runtime_db()
@@ -1016,6 +964,8 @@ pub async fn startup_status(
         // object below anyway and startup recovery must not read these
         // surfaces yet (#4713).
         quarantined_agent_count: 0,
+        quarantined_agents: Vec::new(),
+        quarantined_agents_omitted: 0,
         needs_attention_deletion_count: 0,
     };
     let mut response =
@@ -3580,72 +3530,98 @@ mod tests {
     }
 
     #[test]
-    fn image_attachment_still_generates_markdown_preview() {
-        let home = tempfile::tempdir().unwrap();
-        let text = control_prompt_text_with_attachments(
-            home.path(),
-            ControlPromptRequest {
-                text: "look".into(),
-                expected_incarnation: None,
-                work_item_id: None,
-                attachments: vec![ControlPromptAttachment::Image(
-                    ControlPromptImageAttachment {
-                        name: Some("diagram.png".into()),
-                        media_type: "image/png".into(),
-                        data_base64: encoded(b"png"),
-                    },
-                )],
-                client_request_id: None,
-            },
-            crate::config::DEFAULT_PROMPT_ATTACHMENT_MAX_BYTES,
-        )
-        .unwrap()
-        .text;
-
-        let files = inbox_files(home.path());
-        assert_eq!(files.len(), 1);
-        assert!(files[0].ends_with("-diagram.png"));
-        let absolute_path = home.path().join("media").join("inbox").join(&files[0]);
-        assert!(text.contains(&format!(
-            "look\n\n![diagram.png]({})",
-            markdown_absolute_path(&absolute_path)
-        )));
-    }
-
-    #[test]
-    fn file_attachment_generates_plain_absolute_link_and_file() {
-        let home = tempfile::tempdir().unwrap();
-        let text = control_prompt_text_with_attachments(
-            home.path(),
-            ControlPromptRequest {
-                text: "read this".into(),
-                expected_incarnation: None,
-                work_item_id: None,
-                attachments: vec![ControlPromptAttachment::File(ControlPromptFileAttachment {
+    fn prompt_attachments_materialize_links_and_sanitize_file_names() {
+        for (
+            case,
+            prompt_text,
+            attachment,
+            expected_suffix,
+            expected_bytes,
+            markdown_prefix,
+            forbidden,
+        ) in [
+            (
+                "image_markdown_preview",
+                "look",
+                ControlPromptAttachment::Image(ControlPromptImageAttachment {
+                    name: Some("diagram.png".into()),
+                    media_type: "image/png".into(),
+                    data_base64: encoded(b"png"),
+                }),
+                "-diagram.png",
+                b"png".as_slice(),
+                Some("look\n\n![diagram.png]("),
+                None,
+            ),
+            (
+                "file_plain_absolute_link",
+                "read this",
+                ControlPromptAttachment::File(ControlPromptFileAttachment {
                     name: Some("report.pdf".into()),
                     media_type: "application/pdf".into(),
                     data_base64: encoded(b"%PDF-1.7"),
-                })],
-                client_request_id: None,
-            },
-            crate::config::DEFAULT_PROMPT_ATTACHMENT_MAX_BYTES,
-        )
-        .unwrap()
-        .text;
+                }),
+                "-report.pdf",
+                b"%PDF-1.7",
+                Some("read this\n\n[report.pdf]("),
+                Some("![report.pdf]"),
+            ),
+            (
+                "dangerous_name_stays_inside_inbox",
+                "",
+                ControlPromptAttachment::File(ControlPromptFileAttachment {
+                    name: Some("../../secret[name].md".into()),
+                    media_type: "text/markdown".into(),
+                    data_base64: encoded(b"# secret"),
+                }),
+                "-secret-name.md",
+                b"# secret",
+                None,
+                None,
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let text = control_prompt_text_with_attachments(
+                home.path(),
+                ControlPromptRequest {
+                    text: prompt_text.into(),
+                    expected_incarnation: None,
+                    work_item_id: None,
+                    attachments: vec![attachment],
+                    client_request_id: None,
+                },
+                crate::config::DEFAULT_PROMPT_ATTACHMENT_MAX_BYTES,
+            )
+            .unwrap_or_else(|err| panic!("case={case}: unexpected error: {err}"))
+            .text;
 
-        let files = inbox_files(home.path());
-        assert_eq!(files.len(), 1);
-        assert!(files[0].ends_with("-report.pdf"));
-        assert_eq!(
-            std::fs::read(home.path().join("media").join("inbox").join(&files[0])).unwrap(),
-            b"%PDF-1.7"
-        );
-        let absolute_path = home.path().join("media").join("inbox").join(&files[0]);
-        assert!(text.contains(&format!(
-            "read this\n\n[report.pdf]({})",
-            markdown_absolute_path(&absolute_path)
-        )));
-        assert!(!text.contains("![report.pdf]"));
+            let files = inbox_files(home.path());
+            assert_eq!(files.len(), 1, "case={case}");
+            assert!(
+                files[0].ends_with(expected_suffix),
+                "case={case}: {}",
+                files[0]
+            );
+            let absolute_path = home.path().join("media").join("inbox").join(&files[0]);
+            assert_eq!(
+                std::fs::read(&absolute_path).unwrap(),
+                expected_bytes,
+                "case={case}"
+            );
+            if let Some(prefix) = markdown_prefix {
+                assert!(
+                    text.contains(&format!(
+                        "{prefix}{})",
+                        markdown_absolute_path(&absolute_path)
+                    )),
+                    "case={case}: {text}"
+                );
+            }
+            if let Some(disallowed) = forbidden {
+                assert!(!text.contains(disallowed), "case={case}: {text}");
+            }
+            assert!(!home.path().join("secret[name].md").exists(), "case={case}");
+        }
     }
 
     #[test]
@@ -3747,32 +3723,6 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("exceeds"));
             }
         }
-    }
-
-    #[test]
-    fn dangerous_file_names_stay_inside_inbox() {
-        let home = tempfile::tempdir().unwrap();
-        let _ = control_prompt_text_with_attachments(
-            home.path(),
-            ControlPromptRequest {
-                text: String::new(),
-                expected_incarnation: None,
-                work_item_id: None,
-                attachments: vec![ControlPromptAttachment::File(ControlPromptFileAttachment {
-                    name: Some("../../secret[name].md".into()),
-                    media_type: "text/markdown".into(),
-                    data_base64: encoded(b"# secret"),
-                })],
-                client_request_id: None,
-            },
-            crate::config::DEFAULT_PROMPT_ATTACHMENT_MAX_BYTES,
-        )
-        .unwrap();
-
-        let files = inbox_files(home.path());
-        assert_eq!(files.len(), 1);
-        assert!(files[0].ends_with("-secret-name.md"));
-        assert!(!home.path().join("secret[name].md").exists());
     }
 }
 

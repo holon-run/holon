@@ -75,56 +75,55 @@ fn sql_summary_collapses_whitespace_and_truncates() {
 }
 
 #[test]
-fn slow_read_block_reports_call_site_and_split() {
+fn slow_read_logging_reports_over_threshold_and_silences_fast_reads() {
+    let origin = ReadOrigin {
+        file: "src/runtime_db/repositories.rs",
+        line: 5085,
+    };
     let (_lock, _threshold) = override_threshold(100);
-    let logs = capture_logs(|| {
+    let block_logs = capture_logs(|| {
         record_read_block(
-            ReadOrigin {
-                file: "src/runtime_db/repositories.rs",
-                line: 5085,
-            },
+            origin,
             Duration::from_millis(20),
             Duration::from_millis(1_500),
         );
     });
-    assert!(logs.contains("slow runtime db read"), "{logs}");
-    assert!(
-        logs.contains(r#"origin_file="src/runtime_db/repositories.rs""#),
-        "{logs}"
-    );
-    assert!(logs.contains("origin_line=5085"), "{logs}");
-    assert!(logs.contains("checkout_ms=20"), "{logs}");
-    assert!(logs.contains("operation_ms=1500"), "{logs}");
-}
+    for expected in [
+        "slow runtime db read",
+        r#"origin_file="src/runtime_db/repositories.rs""#,
+        "origin_line=5085",
+        "checkout_ms=20",
+        "operation_ms=1500",
+    ] {
+        assert!(
+            block_logs.contains(expected),
+            "case=slow_read_block: {block_logs}"
+        );
+    }
 
-#[test]
-fn slow_sql_statement_reports_read_label_sql_and_call_site() {
-    let (_lock, _threshold) = override_threshold(100);
-    let logs = capture_logs(|| {
+    let sql_logs = capture_logs(|| {
         let _label = ReadContextGuard::enter_label("http.events.page");
-        let _origin = ReadContextGuard::enter_origin(ReadOrigin {
-            file: "src/runtime_db/repositories.rs",
-            line: 5085,
-        });
+        let _origin = ReadContextGuard::enter_origin(origin);
         profile_statement(
             "SELECT   data_json\nFROM audit_events",
             Duration::from_millis(1_500),
         );
     });
-    assert!(logs.contains("slow sqlite statement"), "{logs}");
-    assert!(
-        logs.contains("sql=SELECT data_json FROM audit_events"),
-        "{logs}"
-    );
-    assert!(logs.contains(r#"read="http.events.page""#), "{logs}");
-    assert!(logs.contains("origin_line=5085"), "{logs}");
-    assert!(logs.contains("elapsed_ms=1500"), "{logs}");
-}
+    for expected in [
+        "slow sqlite statement",
+        "sql=SELECT data_json FROM audit_events",
+        r#"read="http.events.page""#,
+        "origin_line=5085",
+        "elapsed_ms=1500",
+    ] {
+        assert!(
+            sql_logs.contains(expected),
+            "case=slow_sql_statement: {sql_logs}"
+        );
+    }
 
-#[test]
-fn reads_below_the_threshold_stay_silent() {
-    let (_lock, _threshold) = override_threshold(1_000);
-    let logs = capture_logs(|| {
+    SLOW_READ_MS.store(1_000, Ordering::Relaxed);
+    let quiet_logs = capture_logs(|| {
         profile_statement("SELECT 1", Duration::from_millis(10));
         record_read_block(
             ReadOrigin::UNKNOWN,
@@ -132,8 +131,14 @@ fn reads_below_the_threshold_stay_silent() {
             Duration::from_millis(10),
         );
     });
-    assert!(!logs.contains("slow sqlite statement"), "{logs}");
-    assert!(!logs.contains("slow runtime db read"), "{logs}");
+    assert!(
+        !quiet_logs.contains("slow sqlite statement"),
+        "case=silent: {quiet_logs}"
+    );
+    assert!(
+        !quiet_logs.contains("slow runtime db read"),
+        "case=silent: {quiet_logs}"
+    );
 }
 
 #[test]
@@ -155,11 +160,12 @@ fn read_context_nests_label_and_origin() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn blocking_read_leaves_the_async_worker_free() {
+async fn blocking_read_runs_off_async_worker_with_thread_local_scope() {
     let started = Instant::now();
     let read = run_blocking("test.off_worker", Duration::from_secs(30), || {
+        let deadline = current_scope().map(|scope| scope.deadline());
         std::thread::sleep(Duration::from_millis(150));
-        Ok(())
+        Ok(deadline)
     });
     let mut read = std::pin::pin!(read);
     let timer = tokio::time::sleep(Duration::from_millis(20));
@@ -170,18 +176,11 @@ async fn blocking_read_leaves_the_async_worker_free() {
         () = &mut timer => {}
         result = &mut read => panic!("blocking read completed inline: {result:?}"),
     }
-    read.await.expect("blocking read");
+    let observed = read
+        .await
+        .expect("blocking read")
+        .expect("read scope inside blocking closure");
     assert!(started.elapsed() >= Duration::from_millis(150));
-}
-
-#[tokio::test]
-async fn blocking_read_scopes_only_its_own_thread() {
-    let observed = run_blocking("test.scope", Duration::from_secs(30), || {
-        Ok(current_scope().map(|scope| scope.deadline()))
-    })
-    .await
-    .expect("blocking read")
-    .expect("read scope");
     assert!(observed > Instant::now());
     assert!(current_scope().is_none(), "scope leaked to the caller");
 }

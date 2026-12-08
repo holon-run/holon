@@ -2,23 +2,87 @@ use super::*;
 use holon_model_catalog::ModelCapabilityOverride;
 
 #[test]
-fn view_image_vision_selection_uses_primary_when_image_capable() {
-    let mut fixture = catalog_fixture("openai/gpt-5.4", &["anthropic/claude-sonnet-4-6"]);
-    fixture.vision_candidate_models = vec![route_ref("openai/gpt-5.4")];
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
+fn view_image_vision_selection_prefers_image_capable_primary_across_transports() {
+    for (case, primary, fallbacks, vision_candidates, expected_provider, expected_model) in [
+        (
+            "openai_primary",
+            "openai/gpt-5.4",
+            &["anthropic/claude-sonnet-4-6"][..],
+            &["openai/gpt-5.4"][..],
+            "openai",
+            "gpt-5.4",
+        ),
+        (
+            "openai_primary_precedes_other_candidates",
+            "openai/gpt-5.4",
+            &["anthropic/claude-sonnet-4-6"][..],
+            &["anthropic/claude-sonnet-4-6", "openai/gpt-5.4"][..],
+            "openai",
+            "gpt-5.4",
+        ),
+        (
+            "anthropic_messages_primary",
+            "anthropic/claude-sonnet-5",
+            &[][..],
+            &["anthropic/claude-sonnet-5"][..],
+            "anthropic",
+            "claude-sonnet-5",
+        ),
+        (
+            "gemini_native_primary",
+            "gemini/gemini-2.5-pro",
+            &[][..],
+            &[][..],
+            "gemini",
+            "gemini-2.5-pro",
+        ),
+    ] {
+        let mut fixture = catalog_fixture(primary, fallbacks);
+        fixture.vision_candidate_models = vision_candidates.iter().map(|r| route_ref(r)).collect();
+        let catalog = RuntimeModelCatalog::from_config(&fixture);
 
-    let selection = catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
+        let selection =
+            catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
 
-    assert_eq!(
-        selection.selected_mode,
-        ViewImageSelectedMode::NativeImageWithObservation
-    );
-    assert_eq!(selection.vision_provider.as_deref(), Some("openai"));
-    assert_eq!(selection.vision_model.as_deref(), Some("gpt-5.4"));
-    assert_eq!(
-        selection.selection_reason,
-        "current_primary_model_supports_image_input"
-    );
+        assert_eq!(
+            selection.selected_mode,
+            ViewImageSelectedMode::NativeImageWithObservation,
+            "case={case}"
+        );
+        assert_eq!(
+            selection.primary_provider.as_deref(),
+            Some(expected_provider),
+            "case={case}"
+        );
+        assert_eq!(
+            selection.primary_model.as_deref(),
+            Some(expected_model),
+            "case={case}"
+        );
+        assert_eq!(
+            selection.vision_provider.as_deref(),
+            Some(expected_provider),
+            "case={case}"
+        );
+        assert_eq!(
+            selection.vision_model.as_deref(),
+            Some(expected_model),
+            "case={case}"
+        );
+        assert_eq!(
+            selection.selection_reason, "current_primary_model_supports_image_input",
+            "case={case}"
+        );
+        assert_eq!(
+            selection.candidates[0].provider, expected_provider,
+            "case={case}"
+        );
+        assert_eq!(selection.candidates[0].model, expected_model, "case={case}");
+        assert_eq!(
+            selection.candidates[0].reason, "model_advertises_image_input",
+            "case={case}"
+        );
+    }
 }
 
 #[test]
@@ -46,28 +110,110 @@ fn view_image_vision_selection_uses_explicit_vision_model() {
 }
 
 #[test]
-fn view_image_vision_selection_auto_discovers_authenticated_adapter() {
-    let mut fixture = catalog_fixture("arcee/trinity-mini", &[]);
-    fixture.vision_candidate_models = vec![route_ref("openai/gpt-5.4-mini")];
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
+fn view_image_vision_selection_auto_discovers_adapter_across_candidates_fallbacks_and_unsupported_transports(
+) {
+    for (
+        case,
+        primary,
+        fallbacks,
+        vision_candidates,
+        override_gemini_transport,
+        expected_primary_provider,
+        expected_primary_model,
+        expected_first_image_input,
+        expected_first_reason,
+    ) in [
+        (
+            "vision_candidate_list",
+            "arcee/trinity-mini",
+            &[][..],
+            &["openai/gpt-5.4-mini"][..],
+            false,
+            "arcee",
+            "trinity-mini",
+            false,
+            None,
+        ),
+        (
+            "fallback_chain_compatibility",
+            "arcee/trinity-mini",
+            &["openai/gpt-5.4-mini"][..],
+            &[][..],
+            false,
+            "arcee",
+            "trinity-mini",
+            false,
+            None,
+        ),
+        (
+            "skips_unsupported_transport",
+            "gemini/gemini-2.5-pro",
+            &[][..],
+            &["openai/gpt-5.4-mini"][..],
+            true,
+            "gemini",
+            "gemini-2.5-pro",
+            true,
+            Some("provider_transport_unsupported_for_view_image_observation"),
+        ),
+    ] {
+        let mut fixture = catalog_fixture(primary, fallbacks);
+        fixture.vision_candidate_models = vision_candidates.iter().map(|r| route_ref(r)).collect();
+        if override_gemini_transport {
+            fixture
+                .providers
+                .get_mut(&ProviderId::gemini())
+                .unwrap()
+                .transport = ProviderTransportKind::AiEvaluationModel;
+        }
+        let catalog = RuntimeModelCatalog::from_config(&fixture);
 
-    let selection = catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
+        let selection =
+            catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
 
-    assert_eq!(
-        selection.selected_mode,
-        ViewImageSelectedMode::VisionAdapter
-    );
-    assert_eq!(selection.primary_provider.as_deref(), Some("arcee"));
-    assert_eq!(selection.primary_model.as_deref(), Some("trinity-mini"));
-    assert_eq!(selection.vision_provider.as_deref(), Some("openai"));
-    assert_eq!(selection.vision_model.as_deref(), Some("gpt-5.4-mini"));
-    assert_eq!(
-        selection.selection_reason,
-        "auto_discovered_vision_model_supports_image_input"
-    );
-    assert_eq!(selection.candidates.len(), 2);
-    assert!(!selection.candidates[0].image_input);
-    assert!(selection.candidates[1].image_input);
+        assert_eq!(
+            selection.selected_mode,
+            ViewImageSelectedMode::VisionAdapter,
+            "case={case}"
+        );
+        assert_eq!(
+            selection.primary_provider.as_deref(),
+            Some(expected_primary_provider),
+            "case={case}"
+        );
+        assert_eq!(
+            selection.primary_model.as_deref(),
+            Some(expected_primary_model),
+            "case={case}"
+        );
+        assert_eq!(
+            selection.vision_provider.as_deref(),
+            Some("openai"),
+            "case={case}"
+        );
+        assert_eq!(
+            selection.vision_model.as_deref(),
+            Some("gpt-5.4-mini"),
+            "case={case}"
+        );
+        assert_eq!(
+            selection.selection_reason, "auto_discovered_vision_model_supports_image_input",
+            "case={case}"
+        );
+        assert_eq!(selection.candidates.len(), 2, "case={case}");
+        assert_eq!(
+            selection.candidates[0].image_input, expected_first_image_input,
+            "case={case}"
+        );
+        assert!(selection.candidates[1].image_input, "case={case}");
+        assert_eq!(
+            selection.candidates[1].reason, "model_advertises_image_input",
+            "case={case}"
+        );
+        if let Some(reason) = expected_first_reason {
+            assert_eq!(selection.candidates[0].reason, reason, "case={case}");
+        }
+    }
 }
 
 #[test]
@@ -145,106 +291,6 @@ fn view_image_vision_selection_uses_configured_custom_auto_discovery_capabilitie
 }
 
 #[test]
-fn view_image_vision_selection_uses_anthropic_messages_when_image_capable() {
-    let mut fixture = catalog_fixture("anthropic/claude-sonnet-5", &[]);
-    fixture.vision_candidate_models = vec![route_ref("anthropic/claude-sonnet-5")];
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let selection = catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
-
-    assert_eq!(
-        selection.selected_mode,
-        ViewImageSelectedMode::NativeImageWithObservation
-    );
-    assert_eq!(selection.primary_provider.as_deref(), Some("anthropic"));
-    assert_eq!(selection.primary_model.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(selection.vision_provider.as_deref(), Some("anthropic"));
-    assert_eq!(selection.vision_model.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(
-        selection.selection_reason,
-        "current_primary_model_supports_image_input"
-    );
-    assert_eq!(
-        selection.candidates[0].reason,
-        "model_advertises_image_input"
-    );
-}
-
-#[test]
-fn view_image_vision_selection_uses_native_gemini_when_image_capable() {
-    let fixture = catalog_fixture("gemini/gemini-2.5-pro", &[]);
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let selection = catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
-
-    assert_eq!(
-        selection.selected_mode,
-        ViewImageSelectedMode::NativeImageWithObservation
-    );
-    assert_eq!(selection.vision_provider.as_deref(), Some("gemini"));
-    assert_eq!(selection.vision_model.as_deref(), Some("gemini-2.5-pro"));
-    assert_eq!(
-        selection.selection_reason,
-        "current_primary_model_supports_image_input"
-    );
-}
-
-#[test]
-fn view_image_vision_selection_skips_image_capable_unsupported_transports() {
-    let mut fixture = catalog_fixture("gemini/gemini-2.5-pro", &[]);
-    fixture.vision_candidate_models = vec![route_ref("openai/gpt-5.4-mini")];
-    fixture
-        .providers
-        .get_mut(&ProviderId::gemini())
-        .unwrap()
-        .transport = ProviderTransportKind::AiEvaluationModel;
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let selection = catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
-
-    assert_eq!(
-        selection.selected_mode,
-        ViewImageSelectedMode::VisionAdapter
-    );
-    assert_eq!(selection.primary_provider.as_deref(), Some("gemini"));
-    assert_eq!(selection.primary_model.as_deref(), Some("gemini-2.5-pro"));
-    assert_eq!(selection.vision_provider.as_deref(), Some("openai"));
-    assert_eq!(selection.vision_model.as_deref(), Some("gpt-5.4-mini"));
-    assert_eq!(
-        selection.selection_reason,
-        "auto_discovered_vision_model_supports_image_input"
-    );
-    assert_eq!(selection.candidates.len(), 2);
-    assert_eq!(
-        selection.candidates[0].reason,
-        "provider_transport_unsupported_for_view_image_observation"
-    );
-    assert_eq!(
-        selection.candidates[1].reason,
-        "model_advertises_image_input"
-    );
-}
-
-#[test]
-fn view_image_vision_selection_keeps_fallback_chain_as_compatibility_candidates() {
-    let fixture = catalog_fixture("arcee/trinity-mini", &["openai/gpt-5.4-mini"]);
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let selection = catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
-
-    assert_eq!(
-        selection.selected_mode,
-        ViewImageSelectedMode::VisionAdapter
-    );
-    assert_eq!(selection.vision_provider.as_deref(), Some("openai"));
-    assert_eq!(selection.vision_model.as_deref(), Some("gpt-5.4-mini"));
-    assert_eq!(
-        selection.selection_reason,
-        "auto_discovered_vision_model_supports_image_input"
-    );
-}
-
-#[test]
 fn view_image_vision_selection_reports_unavailable_without_image_capable_model() {
     let fixture = catalog_fixture("arcee/trinity-mini", &["arcee/trinity-large-preview"]);
     let catalog = RuntimeModelCatalog::from_config(&fixture);
@@ -262,35 +308,6 @@ fn view_image_vision_selection_reports_unavailable_without_image_capable_model()
         .candidates
         .iter()
         .all(|candidate| !candidate.image_input));
-}
-
-#[test]
-fn view_image_vision_selection_prefers_primary_over_other_candidates() {
-    // Primary (openai/gpt-5.4) supports image_input. vision_candidate_models contains
-    // a different image-capable model (anthropic/claude-sonnet-4-6). The primary should
-    // be selected first because it is tried before other candidates.
-    let mut fixture = catalog_fixture("openai/gpt-5.4", &["anthropic/claude-sonnet-4-6"]);
-    fixture.vision_candidate_models = vec![
-        route_ref("anthropic/claude-sonnet-4-6"),
-        route_ref("openai/gpt-5.4"),
-    ];
-    let catalog = RuntimeModelCatalog::from_config(&fixture);
-
-    let selection = catalog.select_view_image_vision_model(&ContextConfig::default(), None, None);
-
-    assert_eq!(
-        selection.selected_mode,
-        ViewImageSelectedMode::NativeImageWithObservation
-    );
-    assert_eq!(selection.vision_provider.as_deref(), Some("openai"));
-    assert_eq!(selection.vision_model.as_deref(), Some("gpt-5.4"));
-    assert_eq!(
-        selection.selection_reason,
-        "current_primary_model_supports_image_input"
-    );
-    // Primary appears first in candidates
-    assert_eq!(selection.candidates[0].provider, "openai");
-    assert_eq!(selection.candidates[0].model, "gpt-5.4");
 }
 
 #[test]

@@ -1714,9 +1714,9 @@ fn built_in_route_definitions() -> Vec<BuiltInModelRouteDefinition> {
     // table: only (model, endpoint) combinations that have passed review and
     // remain in the official listing keep translation permission. New or
     // renamed IDs do not inherit it. Retired IDs (crouton-alpha-free,
-    // longcat-2.0, longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro) are dropped
-    // from the legacy reviewed table because they no longer appear in the
-    // listing.
+    // longcat-2.0, longcat-2.5-free, mimo-v2.5, mimo-v2.5-pro, hy4-preview)
+    // are dropped from the legacy reviewed table because they no longer
+    // appear in the listing.
     // `responses` is not among the endpoints: no `opencode-go@responses`
     // endpoint is registered, so a responses route could never resolve and
     // would only pollute listings (#4789).

@@ -108,7 +108,7 @@ fn provider_headers_reject_invalid_input_without_exposing_values() {
 }
 
 #[test]
-fn provider_headers_reserve_opencode_go_session_across_aliases() {
+fn provider_headers_reserve_transport_and_provider_owned_headers() {
     let session = headers(&[("x-opencode-session", "custom-session")]);
     for id in ["opencode-go", "opencode-go-messages"] {
         assert!(validate_headers_for_provider(&session, &ProviderId::parse(id).unwrap()).is_err());
@@ -118,10 +118,7 @@ fn provider_headers_reserve_opencode_go_session_across_aliases() {
         &ProviderId::parse("custom-go-compatible").unwrap(),
     )
     .unwrap();
-}
 
-#[test]
-fn provider_headers_reserve_codex_owned_headers() {
     for name in [
         "chatgpt-account-id",
         "originator",
@@ -195,22 +192,20 @@ fn provider_headers_header_only_updates_are_atomic_and_preserve_other_fields() {
     )
     .is_err());
     assert_eq!(serde_json::to_value(&config).unwrap(), before_failure);
-}
 
-#[test]
-fn provider_headers_updates_check_merged_budgets_before_committing() {
-    let (mut config, id) = custom_config();
+    // Merged provider + endpoint budgets are checked before committing.
+    let (mut budgeted, budgeted_id) = custom_config();
     let fill = (0..30).map(|i| format!("x-fill-{i}=")).collect::<Vec<_>>();
-    set_provider_headers(&mut config, &id, None, &fill).unwrap();
-    let before = serde_json::to_value(&config).unwrap();
+    set_provider_headers(&mut budgeted, &budgeted_id, None, &fill).unwrap();
+    let before_budget = serde_json::to_value(&budgeted).unwrap();
     assert!(set_provider_headers(
-        &mut config,
-        &id,
+        &mut budgeted,
+        &budgeted_id,
         Some(&ProviderEndpointId::parse("coding").unwrap()),
         &["x-over-budget=value".into()],
     )
     .is_err());
-    assert_eq!(serde_json::to_value(&config).unwrap(), before);
+    assert_eq!(serde_json::to_value(&budgeted).unwrap(), before_budget);
 }
 
 #[test]

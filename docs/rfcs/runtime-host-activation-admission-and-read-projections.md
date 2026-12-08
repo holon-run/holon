@@ -137,20 +137,42 @@ activates the configured default agent and resumes existing bootstrap work.
 
 ### Agent-local constructor isolation
 
-Startup may skip an owner (including the configured default) only when cold
-construction certifies an agent-local preparation error for the still-current
-incarnation, the failed transaction has a proven rollback, and no queue, timer,
-or wait recovery changes need to be carried forward for that owner. Publication
-of previously acknowledged state does not publish a partially built runtime.
-Shared failures, unknown outcomes and failures from the later bootstrap wait
-still fail startup closed.
+Shared or startup-wide failures (class A) still fail startup closed. Transient
+contention (class B) follows the existing bounded retry policy without creating
+a quarantine. A persistent inconsistency (class C) may be isolated during cold
+construction only when all three conditions hold:
+
+1. The failure is proven to belong to the exact, still-current
+   `(agent_id, identity_incarnation)`.
+2. The failed operation was strictly read-only or is proven not to have
+   committed (`DefinitelyNotCommitted`), with no queue, timer, or wait recovery
+   changes to carry forward.
+3. The failure is neither class A nor class B.
+
+An unproven scope or write outcome does not qualify. This constructor rule does
+not broaden isolation to the later bootstrap wait. Publication of previously
+acknowledged state does not publish a partially built runtime. The configured
+default agent has no startup exception: if isolated, the daemon logs a
+`NoActiveDefaultAgent` warning during startup while healthy agents can still
+serve. The live quarantine entry appears in the authenticated runtime
+status under `activity.quarantined_agents`, not in startup validation
+warnings. The zero-quarantine upgrade gate is unchanged; a healthy candidate
+with any quarantined agents does not pass.
 
 The host serializes cold activation for the same agent from reconciliation
-through installation, separately from mutation ownership. A proven
-failure holds that incarnation for 15 seconds; only authorized on-demand
-ingress or operator control can retry after the hold, and a successful
-installation clears it. Startup and background activation do not retry an
-isolated incarnation. Admission uses current identity, not a persisted report.
+through installation, separately from mutation ownership. The general
+bootstrap-state inconsistency reason can carry an optional non-sensitive
+`detail_code` from a fixed allowlist; it does not carry underlying error text
+or evidence identifiers. This reason follows the existing explicit retry
+contract: only `OperatorQuarantineRetry` can retry that incarnation, and the
+quarantine clears only after that same incarnation bootstraps successfully.
+Ordinary ingress, startup, and background activation do not retry it. Other
+constructor reasons that already permit authorized on-demand ingress or
+operator control to retry keep their 15-second hold and clear on successful
+installation.
+
+Admission uses current identity and live quarantine state. Neither the persisted
+summary nor the projected status fields are admission inputs.
 Authorized ingress can receive `503 agent_quarantined` without enqueue;
 invalid, revoked, or mismatched callback credentials still receive `403`.
 Unrelated callback delivery failures return a generic `500 callback_internal_error`,
@@ -159,8 +181,20 @@ not a capability rejection or quarantine signal.
 `holon daemon quarantine` reads the bounded, private diagnostic file without
 contacting the daemon or opening its database. The report names the boot and
 distinguishes its current entries from a short history. It contains only
-allowlisted metadata, never raw storage exceptions or request contents. A
-missing or unreadable report is unavailable, not evidence of a healthy agent.
+allowlisted metadata, never raw storage exceptions or request contents. Writers
+use version 2 of `quarantine-summary.json`; readers accept versions 1 and 2.
+Older readers reject version 2 as explicitly invalid. This makes the diagnostic
+report unavailable; it does not change live quarantine state or admission.
+The existing limits remain unchanged and excess entries are counted as omitted.
+A missing or unreadable report is not evidence of a healthy agent.
+
+Authenticated local control status projects `activity.quarantined_agents` and
+its count from one bounded live snapshot; the count equals the returned list
+length, and excess entries are counted separately. Entries are sorted by agent
+ID and expose only the agent ID, stage, reason, and optional detail code. The
+list and omission count default when absent in older responses. This projection
+is not exposed on public or remote surfaces and does not change readiness or
+the upgrade gate.
 
 ### Startup phase observations
 

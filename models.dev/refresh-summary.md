@@ -1,60 +1,27 @@
 # models.dev refresh summary
 
-- Supplement models: 49 (drafted this run: 49, retained: 0, removed: 0)
-- Deferred candidates: 159 (not auto-drafted; see below)
+- Supplement models: 70 (drafted this run: 11, retained: 59, removed: 2)
+- Deferred candidates: 139 (not auto-drafted; see below)
 - Mapped providers without auto-supplement (aggregators etc.): 9
 
 ## Auto-drafted supplement models
 
-- `anthropic/claude-fable-5-1` — Claude Fable 5.1 (context 1000000, reasoning true, image input true)
-- `anthropic/claude-fable-5-2` — Claude Fable 5.2 (context 1000000, reasoning true, image input true)
-- `anthropic/claude-haiku-5-5` — Claude Haiku 5.5 (context 1000000, reasoning true, image input true)
-- `anthropic/claude-opus-5-5` — Claude Opus 5.5 (context 1000000, reasoning true, image input true)
-- `anthropic/claude-sonnet-5-5` — Claude Sonnet 5.5 (context 1000000, reasoning true, image input true)
-- `bigmodel/glm-5.3-flashx` — GLM-5.3-FlashX (context 1000000, reasoning true, image input true)
-- `bigmodel/glm-5.3-flashx-legal` — GLM-5.3-FlashX-Legal (context 1000000, reasoning true, image input true)
-- `dashscope/glm-5.3-prime` — GLM-5.3 Prime (context 1000000, reasoning true, image input false)
-- `dashscope/kimi-k3.1-pro-prime` — Kimi K3.1 Pro Prime (context 1048576, reasoning true, image input true)
+- `dashscope/glm-5.4` — GLM-5.4 (context 1048576, reasoning true, image input true)
 - `dashscope/mindlab/macaron-v1.1-coding-venti` — Macaron V1.1 Coding Venti (context 1048576, reasoning true, image input true)
 - `dashscope/mindlab/macaron-v1.1-venti` — Macaron V1.1 Venti (context 1048576, reasoning true, image input false)
 - `dashscope/mindlab/macaron-v1.1-venti-pro` — Macaron V1.1 Venti Pro (context 1048576, reasoning true, image input true)
-- `dashscope/qwen3.8-omni-flash` — Qwen3.8 Omni Flash (context 1000000, reasoning true, image input true)
-- `deepseek/deepseek-v4-flash-vision-exp` — DeepSeek V4 Flash Vision Exp (context 1048576, reasoning true, image input true)
-- `gemini/gemini-3.7-flash` — Gemini 3.7 Flash (context 1048576, reasoning true, image input true)
-- `gemini/gemini-3.8-flash` — Gemini 3.8 Flash (context 1048576, reasoning true, image input true)
-- `gemini/gemini-4-argon` — Gemini 4 Argon (context 1048576, reasoning true, image input true)
-- `gemini/gemini-4-carbon` — Gemini 4 Carbon (context 1048576, reasoning true, image input true)
-- `gemini/gemini-4-hydrogen` — Gemini 4 Hydrogen (context 1048576, reasoning true, image input true)
-- `gemini/gemini-4-neon` — Gemini 4 Neon (context 1048576, reasoning true, image input true)
-- `gemini/gemini-flash-latest` — Gemini Flash Latest (context 1048576, reasoning true, image input true)
-- `mistral/mistral-large-4` — Mistral Large 4 (context 1048576, reasoning true, image input true)
-- `mistral/zai-glm-5-3` — GLM-5.3 (context 1048576, reasoning true, image input false)
-- `mistral/zai-glm-5-3-flash` — GLM-5.3-Flash (context 1048576, reasoning true, image input true)
-- `moonshot/kimi-k3.1-pro` — Kimi K3.1 Pro (context 1048576, reasoning true, image input true)
-- `moonshot/kimi-k3.1-pro-highspeed` — Kimi K3.1 Pro Highspeed (context 1048576, reasoning true, image input true)
-- `openai/gpt-6-astra` — GPT-6 Astra (context 1050000, reasoning true, image input true)
 - `openai/gpt-6-astra-healthcare` — GPT-6 Astra Healthcare (context 1050000, reasoning true, image input true)
-- `openai/gpt-6-luna` — GPT-6 Luna (context 1050000, reasoning true, image input true)
-- `openai/gpt-6-sol` — GPT-6 Sol (context 1050000, reasoning true, image input true)
-- `openai/gpt-6.1-sol` — GPT-6.1 Sol (context 1050000, reasoning true, image input true)
 - `openai/gpt-6.1-sol-healthcare` — GPT-6.1 Sol Healthcare (context 1050000, reasoning true, image input true)
-- `openai/gpt-6.1-terra` — GPT-6.1 Terra (context 1050000, reasoning true, image input true)
-- `openai/gpt-6.2-astra` — GPT-6.2 Astra (context 1050000, reasoning true, image input true)
 - `openai/gpt-6.2-astra-healthcare` — GPT-6.2 Astra Healthcare (context 1050000, reasoning true, image input true)
-- `openai/gpt-6.2-sol` — GPT-6.2 Sol (context 1050000, reasoning true, image input true)
 - `openai/gpt-6.2-sol-healthcare` — GPT-6.2 Sol Healthcare (context 1050000, reasoning true, image input true)
-- `openai/gpt-daybreak-blue-latest` — Daybreak Blue (context 1050000, reasoning true, image input true)
-- `openai/gpt-daybreak-red-latest` — Daybreak Red (context 400000, reasoning true, image input true)
 - `stepfun/step-5` — Step 5 (context 1000000, reasoning true, image input true)
-- `stepfun/step-5-preview` — Step 5 Preview (context 1000000, reasoning true, image input true)
-- `volcengine/deepseek-v4-pro-ga-260813` — DeepSeek V4 Pro 0813 (context 1000000, reasoning true, image input false)
-- `volcengine/glm-5-3-flash-260828` — GLM-5.3-Flash (context 1000000, reasoning true, image input true)
+- `volcengine/glm-5-4-261123` — GLM-5.4 (context 1000000, reasoning true, image input true)
 - `volcengine/kimi-k3-1-pro-261024` — Kimi K3.1 Pro (context 1048576, reasoning true, image input true)
-- `xai/grok-4.6` — Grok 4.6 (context 500000, reasoning true, image input true)
-- `xai/grok-4.7` — Grok 4.7 (context 500000, reasoning true, image input true)
-- `xiaomi/mimo-v2.6-pro-ultraspeed` — MiMo-V2.6-Pro-UltraSpeed (context 1048576, reasoning true, image input true)
-- `zai/glm-5.3-flashx` — GLM-5.3-FlashX (context 1000000, reasoning true, image input true)
-- `zai/glm-5.3-flashx-legal` — GLM-5.3-FlashX-Legal (context 1000000, reasoning true, image input true)
+
+## Removed from previous supplement
+
+- `openai/gpt-realtime-2.1` — MissingUpstream
+- `xiaomi/mimo-v2.5-pro-ultraspeed` — MissingUpstream
 
 ## Deferred (needs human decision or outside policy)
 
@@ -63,11 +30,9 @@
 - `anthropic/claude-opus-4-5-20251101` — ReleaseOutsideWindow (release 2025-11-24)
 - `anthropic/claude-opus-4-6` — ReleaseOutsideWindow (release 2026-02-04)
 - `anthropic/claude-opus-4-7` — ReleaseOutsideWindow (release 2026-04-14)
-- `anthropic/claude-opus-5` — ReleaseOutsideWindow (release 2026-07-24)
 - `anthropic/claude-sonnet-4-6` — ReleaseOutsideWindow (release 2026-02-17)
 - `bigmodel/glm-4.5` — ReleaseOutsideWindow (release 2025-07-28)
 - `bigmodel/glm-4.5v` — ReleaseOutsideWindow (release 2025-08-11)
-- `dashscope/kimi-k3` — ReleaseOutsideWindow (release 2026-07-16)
 - `dashscope/kimi/kimi-k3` — ReleaseOutsideWindow (release 2026-07-16)
 - `dashscope/mindlab/macaron-v1-tall` — ReleaseOutsideWindow (release 2026-07-21)
 - `dashscope/qwen-flash` — ReleaseOutsideWindow (release 2025-07-28)
@@ -88,31 +53,35 @@
 - `dashscope/qwen3.5-27b` — ReleaseOutsideWindow (release 2026-02-23)
 - `dashscope/qwen3.5-35b-a3b` — ReleaseOutsideWindow (release 2026-02-23)
 - `dashscope/qwen3.5-397b-a17b` — ReleaseOutsideWindow (release 2026-02-15)
+- `dashscope/qwen3.5-omni-flash` — ReleaseOutsideWindow (release 2026-03-30)
+- `dashscope/qwen3.5-omni-plus` — ReleaseOutsideWindow (release 2026-03-30)
 - `dashscope/qwen3.6-27b` — ReleaseOutsideWindow (release 2026-04-22)
 - `dashscope/qwen3.6-35b-a3b` — ReleaseOutsideWindow (release 2026-04-17)
-- `dashscope/qwen3.7-flash` — ReleaseOutsideWindow (release 2026-07-15)
 - `gemini/deep-research-max-preview-04-2026` — ReleaseOutsideWindow (release 2026-04-21)
 - `gemini/deep-research-preview-04-2026` — ReleaseOutsideWindow (release 2026-04-21)
 - `gemini/gemini-2.5-flash-image` — ReleaseOutsideWindow (release 2025-10-02)
 - `gemini/gemini-2.5-flash-preview-tts` — NotTextOutput (release 2025-05-01)
 - `gemini/gemini-2.5-pro-preview-tts` — NotTextOutput (release 2025-05-01)
 - `gemini/gemini-3-flash-preview` — ReleaseOutsideWindow (release 2025-12-17)
-- `gemini/gemini-3-pro-image` — ReleaseOutsideWindow (release 2026-05-28)
-- … and 119 more (see `holon models-dev audit`)
+- `gemini/gemini-3.1-flash-live-preview` — ReleaseOutsideWindow (release 2026-03-26)
+- `gemini/gemini-3.1-flash-tts-preview` — NotTextOutput (release 2026-04-15)
+- … and 99 more (see `holon models-dev audit`)
 
 ## Route metadata review (offline)
 
-Routes: 585; unknown context: 248; unknown output ceiling: 271.
+Routes: 592; unknown context: 222; unknown output ceiling: 243.
 Runtime output policy is not output capacity. Existing builtin fields are not automatically overwritten.
 
 | Route | Upstream source | Fields requiring review |
 |---|---|---|
-| `bigmodel@default/glm-4.6v` | `zhipuai/glm-4.6v` | context_window_tokens |
-| `bigmodel@default/glm-4.6v-flash` | `zhipuai/glm-4.6v-flash` | context_window_tokens |
+| `bigmodel@default/glm-4.6` | `zhipuai/glm-4.6` | context_window_tokens |
+| `bigmodel@default/glm-4.7` | `zhipuai/glm-4.7` | context_window_tokens |
 | `bigmodel@default/glm-4.7-flash` | `zhipuai/glm-4.7-flash` | context_window_tokens |
 | `bigmodel@default/glm-4.7-flashx` | `zhipuai/glm-4.7-flashx` | context_window_tokens |
+| `bigmodel@default/glm-5` | `zhipuai/glm-5` | context_window_tokens |
 | `bigmodel@default/glm-5.1` | `zhipuai/glm-5.1` | context_window_tokens |
 | `bigmodel@default/glm-5v-turbo` | `zhipuai/glm-5v-turbo` | context_window_tokens |
+| `dashscope@default/deepseek-v4-flash-0731` | `alibaba/deepseek-v4-flash-0731` | max_output_tokens_upper_limit |
 | `dashscope@default/glm-5.2` | `alibaba/glm-5.2` | context_window_tokens, max_output_tokens_upper_limit |
 | `dashscope@default/kimi-k3.1-pro` | `alibaba/kimi-k3.1-pro` | context_window_tokens, max_output_tokens_upper_limit |
 | `dashscope@default/qwen3.7-max` | `alibaba/qwen3.7-max` | max_output_tokens_upper_limit |
@@ -157,13 +126,20 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `volcengine@default/deepseek-v4-1-flash-economy-261017` | `volcengine/deepseek-v4-1-flash-economy-261017` | context_window_tokens, max_output_tokens_upper_limit |
 | `volcengine@default/doubao-seed-2-0-pro-260215` | `volcengine/doubao-seed-2-0-pro-260215` | max_output_tokens_upper_limit |
 | `volcengine@default/doubao-seed-2-1-lite-260915` | `volcengine/doubao-seed-2-1-lite-260915` | context_window_tokens, max_output_tokens_upper_limit |
+| `volcengine@default/doubao-seed-2-1-pro-260628` | `volcengine/doubao-seed-2-1-pro-260628` | context_window_tokens |
 | `volcengine@default/doubao-seed-2-1-pro-260915` | `volcengine/doubao-seed-2-1-pro-260915` | context_window_tokens, max_output_tokens_upper_limit |
+| `volcengine@default/doubao-seed-character-260628` | `volcengine/doubao-seed-character-260628` | context_window_tokens, max_output_tokens_upper_limit |
 | `xai@default/grok-4.3` | `xai/grok-4.3` | max_output_tokens_upper_limit |
 | `xai@default/grok-4.5` | `xai/grok-4.5` | max_output_tokens_upper_limit |
 | `xai@default/grok-imagine-image` | `xai/grok-imagine-image` | context_window_tokens |
 | `xiaomi@default/mimo-v2.6-flash` | `xiaomi/mimo-v2.6-flash` | context_window_tokens |
 | `zai@default/glm-4-32b-0414-128k` | `zai/glm-4-32b-0414-128k` | context_window_tokens |
-| `zai@default/glm-4.7-flashx` | `zai/glm-4.7-flashx` | max_output_tokens_upper_limit |
+| `zai@default/glm-4.6` | `zai/glm-4.6` | context_window_tokens |
+| `zai@default/glm-4.6v` | `zai/glm-4.6v` | context_window_tokens |
+| `zai@default/glm-4.6v-flash` | `zai/glm-4.6v-flash` | context_window_tokens |
+| `zai@default/glm-4.7` | `zai/glm-4.7` | context_window_tokens |
+| `zai@default/glm-4.7-flash` | `zai/glm-4.7-flash` | context_window_tokens |
+| `zai@default/glm-4.7-flashx` | `zai/glm-4.7-flashx` | context_window_tokens, max_output_tokens_upper_limit |
 | `zai@default/glm-5` | `zai/glm-5` | context_window_tokens |
 | `zai@default/glm-5-turbo` | `zai/glm-5-turbo` | context_window_tokens |
 | `zai@default/glm-5.1` | `zai/glm-5.1` | context_window_tokens |
@@ -223,87 +199,60 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `openai-codex@default/gpt-daybreak-red-latest` | Known | Unknown | openai-codex@default/gpt-daybreak-red-latest: Default contexts come from the Codex bundle, not ordinary API or experimental maximums. Exact output default/ceiling and auto-compaction threshold remain unknown. Public evidence is not an account entitlement or paid inference check. |
 | `openai@default/gpt-5.3` | Known | Unknown | openai@default/gpt-5.3: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `openai@default/gpt-image-2` | NotApplicable | NotApplicable | openai@default/gpt-image-2: Images API route; text token context/output ceilings are not the image generation capacity. Existing executable policy is retained, not a capacity assertion. |
-| `opencode-go@default/beam-free` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/claude-haiku-5-5` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/deepseek-v4-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/deepseek-v4.1-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/gemini-4-argon` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/glm-5.3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/glm-5.3-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/gpt-5.6-luna` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/gpt-6-luna` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/grok-4.7` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/hy3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/hy4` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/hy4-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/hy4-preview` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/iceman-contributor-free` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/kimi-k3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/kimi-k3.1-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/mimo-v2.6-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/mimo-v2.6-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/minimax-m3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/minimax-m3.1-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/muse-spark-1.2-contributor` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/muse-spark-1.3-contributor` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/qwen3.7-plus` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/qwen3.8-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/qwen3.8-max` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@default/step-5` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/beam-free` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/claude-haiku-5-5` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/deepseek-v4-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/deepseek-v4.1-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/gemini-4-argon` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/glm-5.3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/glm-5.3-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/gpt-5.6-luna` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/gpt-6-luna` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/grok-4.7` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/hy3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/hy4` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/hy4-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/hy4-preview` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/iceman-contributor-free` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/kimi-k3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/kimi-k3.1-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/mimo-v2.6-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/mimo-v2.6-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/minimax-m3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/minimax-m3.1-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/muse-spark-1.2-contributor` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/muse-spark-1.3-contributor` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/qwen3.7-plus` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/qwen3.8-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/qwen3.8-max` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@messages/step-5` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/beam-free` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/claude-haiku-5-5` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/deepseek-v4-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/deepseek-v4.1-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/gemini-4-argon` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/glm-5.3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/glm-5.3-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/gpt-5.6-luna` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/gpt-6-luna` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/grok-4.7` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/hy3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/hy4` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/hy4-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/hy4-preview` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/iceman-contributor-free` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/kimi-k3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/kimi-k3.1-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/mimo-v2.6-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/mimo-v2.6-pro` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/minimax-m3` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/minimax-m3.1-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/muse-spark-1.2-contributor` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/muse-spark-1.3-contributor` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/qwen3.7-plus` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/qwen3.8-flash` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/qwen3.8-max` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
-| `opencode-go@responses/step-5` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
+| `opencode-go@default/beam-free` | Unknown | Unknown | opencode-go@default/beam-free: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/claude-haiku-5-5` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/deepseek-v4-pro` | Unknown | Unknown | opencode-go@default/deepseek-v4-pro: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/deepseek-v4.1-flash` | Unknown | Unknown | opencode-go@default/deepseek-v4.1-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/gemini-4-argon` | Unknown | Unknown | Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools. |
+| `opencode-go@default/glm-5.3` | Unknown | Unknown | opencode-go@default/glm-5.3: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/glm-5.3-flash` | Unknown | Unknown | opencode-go@default/glm-5.3-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/gpt-5.6-luna` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/gpt-6-luna` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/grok-4.7` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/hy3` | Unknown | Unknown | opencode-go@default/hy3: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/hy4` | Unknown | Unknown | opencode-go@default/hy4: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/hy4-flash` | Unknown | Unknown | opencode-go@default/hy4-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/hy4-preview` | Unknown | Unknown | opencode-go@default/hy4-preview: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/iceman-contributor-free` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/kimi-k3` | Unknown | Unknown | opencode-go@default/kimi-k3: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/kimi-k3.1-pro` | Unknown | Unknown | opencode-go@default/kimi-k3.1-pro: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/mimo-v2.6-flash` | Unknown | Unknown | opencode-go@default/mimo-v2.6-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/mimo-v2.6-pro` | Unknown | Unknown | opencode-go@default/mimo-v2.6-pro: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/minimax-m3` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/minimax-m3.1-flash` | Unknown | Unknown | opencode-go@default/minimax-m3.1-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@default/muse-spark-1.2-contributor` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/muse-spark-1.3-contributor` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/qwen3.7-plus` | Unknown | Unknown | Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools. |
+| `opencode-go@default/qwen3.8-flash` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/qwen3.8-max` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@default/step-5` | Unknown | Unknown | opencode-go@default/step-5: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@messages/beam-free` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/claude-haiku-5-5` | Unknown | Unknown | opencode-go@messages/claude-haiku-5-5: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@messages/deepseek-v4-pro` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/deepseek-v4.1-flash` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/gemini-4-argon` | Unknown | Unknown | Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools. |
+| `opencode-go@messages/glm-5.3` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/glm-5.3-flash` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/gpt-5.6-luna` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/gpt-6-luna` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/grok-4.7` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/hy3` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/hy4` | Unknown | Unknown | Only native Go Chat Hy4 context/output ceiling, vision and none/high effort are independently evidenced. Translated Messages/Responses keep unknown capacity, disabled vision/reasoning and agent_turn=false until their protocol-specific tool semantics are reviewed; native limits are not inherited. |
+| `opencode-go@messages/hy4-flash` | Unknown | Unknown | opencode-go@messages/hy4-flash-free: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check. |
+| `opencode-go@messages/hy4-preview` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/iceman-contributor-free` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/kimi-k3` | Unknown | Unknown | opencode-go@messages/kimi-k3: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check. |
+| `opencode-go@messages/kimi-k3.1-pro` | Unknown | Unknown | opencode-go@messages/kimi-k3.1-pro: Native Chat capacity is not transferred to translated Messages/Responses routes. Translated capacities/capabilities and the new native Flash output default remain unconfirmed. Public evidence is not an account entitlement or paid inference check. |
+| `opencode-go@messages/mimo-v2.6-flash` | Unknown | Unknown | Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools. |
+| `opencode-go@messages/mimo-v2.6-pro` | Unknown | Unknown | Official OpenCode Go text eligibility includes translated Chat, Messages and Responses. Translation does not certify capacities, vision, reasoning controls, explicit cache controls or parallel tools. |
+| `opencode-go@messages/minimax-m3` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/minimax-m3.1-flash` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/muse-spark-1.2-contributor` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/muse-spark-1.3-contributor` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
+| `opencode-go@messages/qwen3.7-plus` | Unknown | Unknown | opencode-go@messages/qwen3.7-plus: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@messages/qwen3.8-flash` | Unknown | Unknown | opencode-go@messages/qwen3.8-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@messages/qwen3.8-max` | Unknown | Unknown | opencode-go@messages/qwen3.8-max: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `opencode-go@messages/step-5` | Unknown | Unknown | Exact native API fields reviewed against the official Go listing. Translated routes retain unknown capacity and conservative controls; native metadata is not inherited across protocols. Existing output defaults and local execution policy are preserved. |
 | `openrouter@default/auto` | Known | Dynamic | openrouter@default/auto: Provider-selected backing model may change; no reviewed fixed token ceiling for this exact selector. Existing known fields remain unchanged; internal prompt/output budgets are local policy only. |
 | `qianfan@default/deepseek-v4-flash-0731` | Unknown | Known | Exact same-endpoint context/output integers remain unconfirmed; known Chat fields, intrinsic capabilities, and runtime budgets do not certify unknown protocol-specific capacities. ERNIE context shorthand contradicts prior integers and is not converted. |
 | `qianfan@default/deepseek-v4-pro` | Unknown | Known | Exact same-endpoint context/output integers remain unconfirmed; known Chat fields, intrinsic capabilities, and runtime budgets do not certify unknown protocol-specific capacities. ERNIE context shorthand contradicts prior integers and is not converted. |
@@ -354,7 +303,6 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `tencent-tokenhub@default/hy-vision-2.0-instruct` | Unknown | Unknown | tencent-tokenhub@default/hy-vision-2.0-instruct: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `tencent-tokenhub@default/hy4` | Unknown | Unknown | Hy4 admission and vision follow the exact Tencent TokenHub endpoint model list. Only native Chat high/no_think thinking controls are independently confirmed; Messages/Responses reasoning remains disabled. Context, output ceiling and service output default remain unconfirmed and are not borrowed from OpenRouter or Go. |
 | `tencent-tokenhub@default/hy4-flash` | Unknown | Unknown | tencent-tokenhub@default/hy4-flash: No exact context or output default/ceiling is established. Chat high/no_think is not advertised on Messages/Responses. Public evidence is not an account entitlement or paid inference check. |
-| `tencent-tokenhub@default/hy4-preview` | Unknown | Unknown | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. November 5 review: exact Chat effort enumeration was rechecked; no_think and none are distinct model-specific values. Capacity and other protocols are unchanged. |
 | `tencent-tokenhub@default/kimi-k2.8-preview` | Unknown | Unknown | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. |
 | `tencent-tokenhub@default/kimi-k3` | Unknown | Known | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. |
 | `tencent-tokenhub@default/kimi-k3.1-pro` | Unknown | Known | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. |
@@ -384,7 +332,6 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `tencent-tokenhub@messages/hy-vision-2.0-instruct` | Unknown | Unknown | TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown. |
 | `tencent-tokenhub@messages/hy4` | Unknown | Unknown | TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown. |
 | `tencent-tokenhub@messages/hy4-flash` | Unknown | Unknown | TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown. |
-| `tencent-tokenhub@messages/hy4-preview` | Unknown | Unknown | TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown. |
 | `tencent-tokenhub@messages/kimi-k2.8-preview` | Unknown | Unknown | TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown. |
 | `tencent-tokenhub@messages/kimi-k3` | Unknown | Known | TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown. |
 | `tencent-tokenhub@messages/kimi-k3.1-pro` | Unknown | Known | TokenHub serves these language models through Anthropic Messages with the same model table as Chat. Reviewed per model: documented thinking/effort support and the published Chat limits carry over instead of being narrowed as unconfirmed; capacities without affirmative evidence stay unknown. |
@@ -410,7 +357,6 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `tencent-tokenhub@responses/glm-5.3-flashx` | Unknown | Unknown | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. |
 | `tencent-tokenhub@responses/hy4` | Unknown | Unknown | Hy4 admission and vision follow the exact Tencent TokenHub endpoint model list. Only native Chat high/no_think thinking controls are independently confirmed; Messages/Responses reasoning remains disabled. Context, output ceiling and service output default remain unconfirmed and are not borrowed from OpenRouter or Go. |
 | `tencent-tokenhub@responses/hy4-flash` | Unknown | Unknown | tencent-tokenhub@responses/hy4-flash: No exact context or output default/ceiling is established. Chat high/no_think is not advertised on Messages/Responses. Public evidence is not an account entitlement or paid inference check. |
-| `tencent-tokenhub@responses/hy4-preview` | Unknown | Unknown | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. |
 | `tencent-tokenhub@responses/kimi-k3` | Unknown | Unknown | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. |
 | `tencent-tokenhub@responses/kimi-k3.1-pro` | Unknown | Unknown | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. |
 | `tencent-tokenhub@responses/kimi-k3.1-pro-highspeed` | Unknown | Unknown | Only separately evidenced fields were accepted. Unconfirmed context/output capacities remain unknown; Chat defaults, reasoning/vision and hosted thinking support do not establish limits for another protocol or deployment. |
@@ -447,14 +393,18 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 | `volcengine@default/deepseek-v4-1-flash-261017` | Unknown | Unknown | The native Responses contract explicitly documents default output 131072 for this exact ID. This is not an output hard limit. Exact context and output upper limits remain unconfirmed; no subscription or Messages route inherits this default. |
 | `volcengine@default/deepseek-v4-1-flash-economy-261017` | Unknown | Unknown | The native Responses contract explicitly documents default output 131072 for this exact ID. This is not an output hard limit. Exact context and output upper limits remain unconfirmed; no subscription or Messages route inherits this default. |
 | `volcengine@default/doubao-seed-2-1-lite-260915` | Unknown | Unknown | Native Responses qualification, reasoning/image support and distinct effort levels were independently confirmed. Abbreviated token limits do not certify integer capacities; K3.1 output specifications conflict. Responses cache mechanisms do not establish Anthropic cache_control. |
+| `volcengine@default/doubao-seed-2-1-pro-260628` | Unknown | Known | upstream_has_value_runtime_missing_review_required |
 | `volcengine@default/doubao-seed-2-1-pro-260915` | Unknown | Unknown | Native Responses qualification, reasoning/image support and distinct effort levels were independently confirmed. Abbreviated token limits do not certify integer capacities; K3.1 output specifications conflict. Responses cache mechanisms do not establish Anthropic cache_control. |
+| `volcengine@default/doubao-seed-character-260628` | Unknown | Unknown | upstream_has_value_runtime_missing_review_required; upstream_has_value_runtime_missing_review_required |
 | `volcengine@default/doubao-seedream-5.0-lite` | NotApplicable | NotApplicable | volcengine@default/doubao-seedream-5.0-lite: Images API route; text token context/output ceilings are not the image generation capacity. Existing executable policy is retained, not a capacity assertion. |
 | `volcengine@plan/deepseek-latest` | Dynamic | Dynamic | volcengine@plan/deepseek-latest: Provider-selected backing model may change; no reviewed fixed token ceiling for this exact selector. Existing known fields remain unchanged; internal prompt/output budgets are local policy only. |
 | `volcengine@plan/deepseek-v4.1-flash` | Unknown | Unknown | volcengine@plan/deepseek-v4.1-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `volcengine@plan/deepseek-v4.1-flash-economy` | Unknown | Unknown | volcengine@plan/deepseek-v4.1-flash-economy: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `volcengine@plan/doubao-seed-2-1-pro-260628` | Unknown | Known | no_exact_endpoint_upstream_evidence |
 | `volcengine@plan/doubao-seed-2.0-mini` | Unknown | Unknown | volcengine@plan/doubao-seed-2.0-mini: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `volcengine@plan/doubao-seed-2.1-lite` | Unknown | Unknown | volcengine@plan/doubao-seed-2.1-lite: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `volcengine@plan/doubao-seed-2.1-pro` | Unknown | Unknown | volcengine@plan/doubao-seed-2.1-pro: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
+| `volcengine@plan/doubao-seed-character-260628` | Unknown | Unknown | no_exact_endpoint_upstream_evidence; no_exact_endpoint_upstream_evidence |
 | `volcengine@plan/doubao-seed-evolving` | Unknown | Unknown | volcengine@plan/doubao-seed-evolving: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `volcengine@plan/glm-5.3-flash` | Unknown | Unknown | volcengine@plan/glm-5.3-flash: Missing capacity is retained as unknown. No exact endpoint upstream capacity evidence is associated; generic API, other region, plan, or protocol limits are not borrowed. Existing known fields and local output policy are preserved, not newly vendor-verified. |
 | `volcengine@plan/glm-5.4` | Unknown | Unknown | Agent Plan describes abbreviated capacity and the OpenCode configuration is advisory, not proof of exact hard limits or a service default. |
@@ -473,19 +423,18 @@ Runtime output policy is not output capacity. Existing builtin fields are not au
 ### Special endpoints: independent eligibility/capacity review required
 
 - `byteplus@coding`: 13 checked-in routes; not proof of live subscription support.
-- `dashscope@coding-plan`: 10 checked-in routes; not proof of live subscription support.
+- `dashscope@coding-plan`: 13 checked-in routes; not proof of live subscription support.
 - `dashscope@coding-plan-intl`: 6 checked-in routes; not proof of live subscription support.
-- `dashscope@token-plan`: 24 checked-in routes; not proof of live subscription support.
+- `dashscope@token-plan`: 27 checked-in routes; not proof of live subscription support.
 - `deepseek@responses`: 3 checked-in routes; not proof of live subscription support.
 - `minimax-cn@m-plan`: 2 checked-in routes; not proof of live subscription support.
 - `minimax@m-plan`: 2 checked-in routes; not proof of live subscription support.
 - `opencode-go@messages`: 27 checked-in routes; not proof of live subscription support.
-- `opencode-go@responses`: 27 checked-in routes; not proof of live subscription support.
-- `stepfun@plan`: 4 checked-in routes; not proof of live subscription support.
-- `tencent-tokenhub@messages`: 36 checked-in routes; not proof of live subscription support.
-- `tencent-tokenhub@responses`: 28 checked-in routes; not proof of live subscription support.
+- `stepfun@plan`: 5 checked-in routes; not proof of live subscription support.
+- `tencent-tokenhub@messages`: 35 checked-in routes; not proof of live subscription support.
+- `tencent-tokenhub@responses`: 27 checked-in routes; not proof of live subscription support.
 - `volcengine@coding`: 21 checked-in routes; not proof of live subscription support.
-- `volcengine@plan`: 21 checked-in routes; not proof of live subscription support.
+- `volcengine@plan`: 28 checked-in routes; not proof of live subscription support.
 - `xiaomi@token-plan`: 2 checked-in routes; not proof of live subscription support.
 
 Unassociated plan/Codex provider nodes (not automatically supported):

@@ -655,6 +655,9 @@ fn v130_rebinds_drifted_committed_writer_for_bootstrap() -> Result<()> {
 /// the old schema had no place to publish Outcome evidence.
 #[test]
 fn v130_binds_offline_recovery_outcome_without_legacy_evidence() -> Result<()> {
+    if progress::run_tracing_test_in_child()? {
+        return Ok(());
+    }
     let mut db = v129()?;
     let tx = db.transaction()?;
     fresh_scope(&tx, "agent", 1)?;
@@ -704,8 +707,15 @@ fn v130_binds_offline_recovery_outcome_without_legacy_evidence() -> Result<()> {
     )?;
     tx.commit()?;
 
-    upgrade(&mut db)?;
-
+    let phases = progress::capture_phase_finishes(|| upgrade(&mut db))?;
+    assert_eq!(
+        phases,
+        [
+            ("tombstone_backfill".to_owned(), [0, 0, 0]),
+            ("scope_backfill".to_owned(), [1, 1, 1]),
+            ("recovery_outcome_backfill".to_owned(), [0, 1, 0]),
+        ]
+    );
     assert_eq!(
         ownership(&db, Family::Attempt, attempt_id)?,
         (Some(1), Some(1), None)

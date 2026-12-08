@@ -1,0 +1,29 @@
+[package]
+name = "holon-model-routing"
+version = "0.1.0"
+edition = "2021"
+description = "Resolved model routing and provider construction for Holon"
+license = "Apache-2.0"
+repository = "https://github.com/holon-run/holon"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+holon-config = { version = "0.1.0", path = "../holon-config" }
+holon-domain = { version = "0.1.0", path = "../holon-domain" }
+holon-model-catalog = { version = "0.1.0", path = "../holon-model-catalog" }
+holon-provider = { version = "0.1.0", path = "../holon-provider" }
+serde_json = "1.0"
+
+[features]
+runtime-tests = ["holon-provider/runtime-tests"]
+
+[dev-dependencies]
+base64 = "0.22"
+chrono = "0.4"
+holon-provider = { version = "0.1.0", path = "../holon-provider", features = ["runtime-tests"] }
+tempfile = "3.14"
+
+[build-dependencies]
+toml = "1.0"

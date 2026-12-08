@@ -1028,6 +1028,8 @@ jobs:
           cargo fmt --manifest-path crates/holon-model-client/Cargo.toml -- --check
           cargo fmt --manifest-path crates/holon-provider/Cargo.toml -- --check
           cargo fmt --manifest-path crates/holon-model-catalog/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-model-routing/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/holon-scheduler/Cargo.toml -- --check
           cargo fmt --manifest-path crates/holon-config/Cargo.toml -- --check
           cargo fmt --manifest-path crates/holon-context/Cargo.toml -- --check
           cargo fmt --manifest-path crates/holon-tools/Cargo.toml -- --check

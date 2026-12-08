@@ -93,7 +93,11 @@ Use [Reference](../reference/) for complete command syntax and schemas.
   <!-- mdorigin:index kind=article -->
 
 - [Connect MCP event sources and tools](./connect-mcp-event-sources.md)
-  Register an MCP plugin, grant an agent scoped access, stream or poll its events into the inbox, and call granted tools without exposing credentials.
+  Register an MCP connector, bind an agent to scoped tools and events, stream or poll its events into the inbox, and call bound tools without exposing credentials.
+  <!-- mdorigin:index kind=article -->
+
+- [Connect HTTP APIs as agent tools](./connect-http-connectors.md)
+  Register an OpenAPI, GraphQL, or JSON-RPC service as a connector, bind its operations to an agent, and call them without exposing credentials.
   <!-- mdorigin:index kind=article -->
 
 - [Schedule agent work](./schedule-agent-work.md)

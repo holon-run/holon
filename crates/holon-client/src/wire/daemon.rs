@@ -370,9 +370,58 @@ pub struct RuntimeActivitySummary {
     /// generation. Distinct from the persisted quarantine-boot report.
     #[serde(default)]
     pub quarantined_agent_count: usize,
+    /// The quarantined agents behind `quarantined_agent_count`, from the
+    /// same single snapshot read: sorted by agent_id and bounded by the
+    /// persisted report's entry cap (#4976). Never an admission input.
+    #[serde(default)]
+    pub quarantined_agents: Vec<RuntimeActivityQuarantinedAgent>,
+    /// Quarantined agents omitted from `quarantined_agents` by the list
+    /// cap; zero unless truncation occurred (#4976).
+    #[serde(default)]
+    pub quarantined_agents_omitted: usize,
     /// Deletion jobs currently parked in `needs_attention`.
     #[serde(default)]
     pub needs_attention_deletion_count: usize,
+}
+
+/// One live quarantined agent in this boot's in-memory generation, as
+/// reported by the authenticated control status. Diagnostic metadata only;
+/// never an admission input (#4976).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeActivityQuarantinedAgent {
+    pub agent_id: String,
+    pub stage: RuntimeActivityQuarantineStage,
+    pub reason: RuntimeActivityQuarantineReason,
+    /// Fixed non-sensitive detail; absent when the reason has no finer
+    /// code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<RuntimeActivityQuarantineDetailCode>,
+}
+
+/// Wire mirror of the runtime quarantine stage (#4976).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeActivityQuarantineStage {
+    StorageConstructor,
+    StartupRecovery,
+}
+
+/// Wire mirror of the runtime quarantine reason (#4976).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeActivityQuarantineReason {
+    ProjectionChanged,
+    DispatchMemoryMissingStart,
+    CurrentProviderRecoveryEvidenceUnproven,
+    StartupRecoveryTimeout,
+    BootstrapStateInconsistent,
+}
+
+/// Wire mirror of the runtime quarantine detail code (#4976).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeActivityQuarantineDetailCode {
+    InputEvidenceReferenceMissing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

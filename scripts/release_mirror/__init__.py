@@ -1,0 +1,1 @@
+"""Stable GitHub Release mirror."""

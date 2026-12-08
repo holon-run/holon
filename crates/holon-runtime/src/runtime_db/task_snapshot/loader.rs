@@ -313,7 +313,23 @@ fn load_selected_with_scope(
         }
         let observed = publication(tx, scope, &key)?;
         let item = if observed.is_some_and(|p| p.availability == TaskAvailability::Present) {
-            Some(stored_on(tx, &scope.agent_id, &key)?.context("qualified Task body missing")?)
+            let stored = stored_on(tx, &scope.agent_id, &key).map_err(|error| {
+                if key.family == TaskFamily::Task
+                    && error.downcast_ref::<TaskProjectionConflict>().is_some()
+                {
+                    use crate::runtime_db::input_evidence_snapshot::{
+                        ConstructorQuarantineSource, ScopedConstructorFailure,
+                    };
+                    // Present above proved exact publication in this snapshot.
+                    error.context(ScopedConstructorFailure::for_scope(
+                        scope,
+                        ConstructorQuarantineSource::TaskProjectionConflict,
+                    ))
+                } else {
+                    error
+                }
+            })?;
+            Some(stored.context("qualified Task body missing")?)
         } else {
             None
         };

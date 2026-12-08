@@ -679,117 +679,120 @@ mod tests {
     }
 
     #[test]
-    fn evaluator_always_advertises_supported_conversation_protocol() {
-        let advertised = advertised_observer_sync_capabilities(&Default::default());
-        assert_eq!(
-            advertised,
-            vec![
-                CONVERSATION_READ_CAPABILITY,
-                CONVERSATION_INCARNATION_CAPABILITY,
-                CONVERSATION_LOCATE_CAPABILITY,
-                CONVERSATION_HISTORY_BIDIRECTIONAL_CAPABILITY,
-            ]
-        );
-    }
-
-    #[test]
-    fn evaluator_requires_identity_prerequisites_for_snapshot_capabilities() {
-        let verification = ObserverSyncCapabilityVerification {
-            roster_snapshot_verified: true,
-            projection_snapshot_verified: true,
-            brief_atomic_linkage_verified: true,
-            event_projection_effect_complete: true,
-            conversation_read_verified: true,
-            ..Default::default()
-        };
-        let advertised = advertised_observer_sync_capabilities(&verification);
-        assert!(!advertised.contains(&ROSTER_SNAPSHOT_CAPABILITY));
-        assert!(!advertised.contains(&PROJECTION_SNAPSHOT_CAPABILITY));
-        assert!(advertised.contains(&PROJECTION_EFFECT_CAPABILITY));
-        assert!(advertised.contains(&ATOMIC_BRIEF_CREATED_EVENT_CAPABILITY));
-        assert!(advertised.contains(&CONVERSATION_READ_CAPABILITY));
-    }
-
-    #[test]
-    fn evaluator_advertises_capabilities_independently() {
-        let verification = ObserverSyncCapabilityVerification {
-            runtime_identity_stable: true,
-            agent_identity_reserved: true,
-            roster_snapshot_verified: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            advertised_observer_sync_capabilities(&verification),
-            vec![
-                ROSTER_SNAPSHOT_CAPABILITY,
-                CONVERSATION_READ_CAPABILITY,
-                CONVERSATION_INCARNATION_CAPABILITY,
-                CONVERSATION_LOCATE_CAPABILITY,
-                CONVERSATION_HISTORY_BIDIRECTIONAL_CAPABILITY,
-            ]
-        );
-
-        let verification = ObserverSyncCapabilityVerification {
-            runtime_identity_stable: true,
-            agent_identity_reserved: true,
-            projection_snapshot_verified: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            advertised_observer_sync_capabilities(&verification),
-            vec![
-                PROJECTION_SNAPSHOT_CAPABILITY,
-                CONVERSATION_READ_CAPABILITY,
-                CONVERSATION_INCARNATION_CAPABILITY,
-                CONVERSATION_LOCATE_CAPABILITY,
-                CONVERSATION_HISTORY_BIDIRECTIONAL_CAPABILITY,
-            ]
-        );
-    }
-
-    #[test]
-    fn evaluator_keeps_conversation_diagnostic_out_of_capability_gate() {
-        let mut verification = ObserverSyncCapabilityVerification {
-            runtime_identity_stable: true,
-            agent_identity_reserved: true,
-            roster_snapshot_verified: true,
-            projection_snapshot_verified: true,
-            event_projection_effect_complete: true,
-            brief_atomic_linkage_verified: true,
-            ..Default::default()
-        };
-        assert!(advertised_observer_sync_capabilities(&verification)
-            .contains(&CONVERSATION_READ_CAPABILITY));
-
-        verification.conversation_read_verified = true;
-        assert!(advertised_observer_sync_capabilities(&verification)
-            .contains(&CONVERSATION_READ_CAPABILITY));
-    }
-
-    #[test]
-    fn roster_snapshot_fixture_round_trips() {
-        let snapshot: AgentRosterSnapshot = assert_round_trip("agent_roster_snapshot.json");
-        assert_eq!(
-            snapshot.contract_version,
-            AGENT_ROSTER_SNAPSHOT_CONTRACT_VERSION
-        );
-        for entry in &snapshot.agents {
-            assert_brief_preview_bounded(entry.latest_brief.as_ref());
+    fn evaluator_advertises_capabilities_by_verification_state() {
+        let base = [
+            CONVERSATION_READ_CAPABILITY,
+            CONVERSATION_INCARNATION_CAPABILITY,
+            CONVERSATION_LOCATE_CAPABILITY,
+            CONVERSATION_HISTORY_BIDIRECTIONAL_CAPABILITY,
+        ];
+        for (case, verification, expected_prefix) in [
+            (
+                "default_only_conversation",
+                ObserverSyncCapabilityVerification::default(),
+                vec![],
+            ),
+            (
+                "missing_identity_prerequisites_blocks_snapshots",
+                ObserverSyncCapabilityVerification {
+                    roster_snapshot_verified: true,
+                    projection_snapshot_verified: true,
+                    brief_atomic_linkage_verified: true,
+                    event_projection_effect_complete: true,
+                    conversation_read_verified: true,
+                    ..Default::default()
+                },
+                vec![
+                    PROJECTION_EFFECT_CAPABILITY,
+                    ATOMIC_BRIEF_CREATED_EVENT_CAPABILITY,
+                ],
+            ),
+            (
+                "roster_snapshot_independent",
+                ObserverSyncCapabilityVerification {
+                    runtime_identity_stable: true,
+                    agent_identity_reserved: true,
+                    roster_snapshot_verified: true,
+                    ..Default::default()
+                },
+                vec![ROSTER_SNAPSHOT_CAPABILITY],
+            ),
+            (
+                "projection_snapshot_independent",
+                ObserverSyncCapabilityVerification {
+                    runtime_identity_stable: true,
+                    agent_identity_reserved: true,
+                    projection_snapshot_verified: true,
+                    ..Default::default()
+                },
+                vec![PROJECTION_SNAPSHOT_CAPABILITY],
+            ),
+            (
+                "all_verified_without_conversation_diagnostic",
+                ObserverSyncCapabilityVerification {
+                    runtime_identity_stable: true,
+                    agent_identity_reserved: true,
+                    roster_snapshot_verified: true,
+                    projection_snapshot_verified: true,
+                    event_projection_effect_complete: true,
+                    brief_atomic_linkage_verified: true,
+                    conversation_read_verified: false,
+                },
+                vec![
+                    ROSTER_SNAPSHOT_CAPABILITY,
+                    PROJECTION_SNAPSHOT_CAPABILITY,
+                    PROJECTION_EFFECT_CAPABILITY,
+                    ATOMIC_BRIEF_CREATED_EVENT_CAPABILITY,
+                ],
+            ),
+            (
+                "all_verified_with_conversation_diagnostic",
+                ObserverSyncCapabilityVerification {
+                    runtime_identity_stable: true,
+                    agent_identity_reserved: true,
+                    roster_snapshot_verified: true,
+                    projection_snapshot_verified: true,
+                    event_projection_effect_complete: true,
+                    brief_atomic_linkage_verified: true,
+                    conversation_read_verified: true,
+                },
+                vec![
+                    ROSTER_SNAPSHOT_CAPABILITY,
+                    PROJECTION_SNAPSHOT_CAPABILITY,
+                    PROJECTION_EFFECT_CAPABILITY,
+                    ATOMIC_BRIEF_CREATED_EVENT_CAPABILITY,
+                ],
+            ),
+        ] {
+            let mut expected = expected_prefix;
+            expected.extend(base);
+            assert_eq!(
+                advertised_observer_sync_capabilities(&verification),
+                expected,
+                "case={case}"
+            );
         }
     }
 
     #[test]
-    fn projection_snapshot_fixture_round_trips() {
-        let snapshot: AgentProjectionSnapshot = assert_round_trip("agent_projection_snapshot.json");
+    fn observer_sync_fixtures_round_trip() {
+        let roster: AgentRosterSnapshot = assert_round_trip("agent_roster_snapshot.json");
         assert_eq!(
-            snapshot.contract_version,
+            roster.contract_version,
+            AGENT_ROSTER_SNAPSHOT_CONTRACT_VERSION
+        );
+        for entry in &roster.agents {
+            assert_brief_preview_bounded(entry.latest_brief.as_ref());
+        }
+
+        let projection: AgentProjectionSnapshot =
+            assert_round_trip("agent_projection_snapshot.json");
+        assert_eq!(
+            projection.contract_version,
             AGENT_PROJECTION_SNAPSHOT_CONTRACT_VERSION
         );
-        assert_brief_preview_bounded(snapshot.projection.latest_brief.as_ref());
-    }
+        assert_brief_preview_bounded(projection.projection.latest_brief.as_ref());
 
-    #[test]
-    fn cursor_not_found_fixture_round_trips() {
         let error: RichCursorNotFoundError = assert_round_trip("cursor_not_found_error.json");
         assert!(!error.ok);
         assert_eq!(error.code, "cursor_not_found");
@@ -1132,26 +1135,27 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn roster_snapshot_agent_count_limit_is_all_or_nothing() {
+        async fn roster_snapshot_size_and_count_limits_are_all_or_nothing() {
             let (_home, host) = roster_test_host().await;
-            let mut state = AppState::for_tcp(host);
-            state.roster_snapshot_limits.max_agents = 0;
-            let (status, body) = get_snapshot(state).await;
-            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(body["code"], "roster_snapshot_too_large");
-            assert_eq!(body["max_agents"], 0);
-            assert!(body.get("agents").is_none());
-        }
-
-        #[tokio::test]
-        async fn roster_snapshot_serialized_size_limit_rejects_response() {
-            let (_home, host) = roster_test_host().await;
-            let mut state = AppState::for_tcp(host);
-            state.roster_snapshot_limits.max_serialized_bytes = 16;
-            let (status, body) = get_snapshot(state).await;
-            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(body["code"], "roster_snapshot_too_large");
-            assert!(body.get("agents").is_none());
+            for (case, max_agents, max_serialized_bytes) in [
+                ("agent_count_limit", Some(0), None),
+                ("serialized_size_limit", None, Some(16)),
+            ] {
+                let mut state = AppState::for_tcp(host.clone());
+                if let Some(limit) = max_agents {
+                    state.roster_snapshot_limits.max_agents = limit;
+                }
+                if let Some(limit) = max_serialized_bytes {
+                    state.roster_snapshot_limits.max_serialized_bytes = limit;
+                }
+                let (status, body) = get_snapshot(state).await;
+                assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "case={case}");
+                assert_eq!(body["code"], "roster_snapshot_too_large", "case={case}");
+                if let Some(limit) = max_agents {
+                    assert_eq!(body["max_agents"], limit, "case={case}");
+                }
+                assert!(body.get("agents").is_none(), "case={case}");
+            }
         }
 
         #[tokio::test]

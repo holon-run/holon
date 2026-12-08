@@ -779,57 +779,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn distinct_projection_keys_do_not_share_results() {
+    async fn distinct_projection_keys_and_filters_do_not_share_results() {
         let gate = ProjectionGate::new(4, Duration::from_millis(250));
-        let agents = gate
-            .run(ProjectionKey::AgentsList(None), || async {
-                Ok(Bytes::from_static(b"agents"))
-            })
-            .await
-            .unwrap();
-        let agent_a = gate
-            .run(ProjectionKey::AgentState("agent-a".into()), || async {
-                Ok(Bytes::from_static(b"agent-a"))
-            })
-            .await
-            .unwrap();
-        let agent_b = gate
-            .run(ProjectionKey::AgentState("agent-b".into()), || async {
-                Ok(Bytes::from_static(b"agent-b"))
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(agents, Bytes::from_static(b"agents"));
-        assert_eq!(agent_a, Bytes::from_static(b"agent-a"));
-        assert_eq!(agent_b, Bytes::from_static(b"agent-b"));
-    }
-
-    #[tokio::test]
-    async fn distinct_parent_filters_do_not_share_results() {
-        let gate = ProjectionGate::new(4, Duration::from_millis(250));
-        let main = gate
-            .run(ProjectionKey::AgentsList(Some("main".into())), || async {
-                Ok(Bytes::from_static(b"main-agents"))
-            })
-            .await
-            .unwrap();
-        let other = gate
-            .run(ProjectionKey::AgentsList(Some("other".into())), || async {
-                Ok(Bytes::from_static(b"other-agents"))
-            })
-            .await
-            .unwrap();
-        let unfiltered = gate
-            .run(ProjectionKey::AgentsList(None), || async {
-                Ok(Bytes::from_static(b"all-agents"))
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(main, Bytes::from_static(b"main-agents"));
-        assert_eq!(other, Bytes::from_static(b"other-agents"));
-        assert_eq!(unfiltered, Bytes::from_static(b"all-agents"));
+        for (case, key, payload) in [
+            (
+                "agents_unfiltered",
+                ProjectionKey::AgentsList(None),
+                b"all-agents".as_slice(),
+            ),
+            (
+                "agents_parent_main",
+                ProjectionKey::AgentsList(Some("main".into())),
+                b"main-agents",
+            ),
+            (
+                "agents_parent_other",
+                ProjectionKey::AgentsList(Some("other".into())),
+                b"other-agents",
+            ),
+            (
+                "agent_state_a",
+                ProjectionKey::AgentState("agent-a".into()),
+                b"agent-a",
+            ),
+            (
+                "agent_state_b",
+                ProjectionKey::AgentState("agent-b".into()),
+                b"agent-b",
+            ),
+        ] {
+            let expected = Bytes::copy_from_slice(payload);
+            let actual = gate
+                .run(key, || async { Ok(expected.clone()) })
+                .await
+                .unwrap_or_else(|err| panic!("case={case}: unexpected error: {err:?}"));
+            assert_eq!(actual, expected, "case={case}");
+        }
     }
 
     #[tokio::test]
@@ -1095,24 +1080,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_service_unavailable_failure_still_surfaces() {
+    async fn non_retryable_or_non_503_failures_surface_instead_of_stale_fallback() {
         tokio::time::pause();
-        let gate = ProjectionGate::new(4, Duration::from_millis(250));
-
-        gate.run(roster_key(), || async { Ok(Bytes::from_static(b"first")) })
-            .await
-            .unwrap();
-        tokio::time::advance(Duration::from_millis(251)).await;
-
-        let surfaced = gate
-            .run(roster_key(), || async {
-                Err(ProjectionFailure {
+        for (case, failure, expected_code, expected_retryable) in [
+            (
+                "internal_server_error",
+                ProjectionFailure {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     body: json!({ "error": "failed" }),
-                })
-            })
-            .await;
-        assert!(matches!(surfaced, Err(ProjectionGateError::Build(_))));
+                },
+                None,
+                None,
+            ),
+            (
+                "non_retryable_quarantine_503",
+                ProjectionFailure {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    body: json!({
+                        "error": "runtime database is quarantined",
+                        "code": "runtime_db_quarantined",
+                        "retryable": false,
+                    }),
+                },
+                Some("runtime_db_quarantined"),
+                Some(false),
+            ),
+        ] {
+            let gate = ProjectionGate::new(4, Duration::from_millis(250));
+            gate.run(roster_key(), || async { Ok(Bytes::from_static(b"first")) })
+                .await
+                .unwrap();
+            tokio::time::advance(Duration::from_millis(251)).await;
+
+            let expected_status = failure.status;
+            let surfaced = gate.run(roster_key(), || async { Err(failure) }).await;
+            match surfaced {
+                Err(ProjectionGateError::Build(actual)) => {
+                    assert_eq!(actual.status, expected_status, "case={case}");
+                    assert_eq!(actual.error_code(), expected_code, "case={case}");
+                    assert_eq!(actual.retryable(), expected_retryable, "case={case}");
+                }
+                other => panic!("case={case}: expected Build failure, got {other:?}"),
+            }
+            assert_eq!(
+                gate.stale_deliveries.load(Ordering::Relaxed),
+                0,
+                "case={case}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1221,44 +1236,6 @@ mod tests {
         ));
         assert_eq!(gate.stale_deliveries.load(Ordering::Relaxed), 1);
         assert_eq!(other.stale_deliveries.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn non_retryable_service_unavailable_failure_surfaces_instead_of_stale_fallback() {
-        tokio::time::pause();
-        let gate = ProjectionGate::new(4, Duration::from_millis(250));
-
-        gate.run(roster_key(), || async { Ok(Bytes::from_static(b"first")) })
-            .await
-            .unwrap();
-        tokio::time::advance(Duration::from_millis(251)).await;
-
-        let served_before = gate.stale_deliveries.load(Ordering::Relaxed);
-        let surfaced = gate
-            .run(roster_key(), || async {
-                Err(ProjectionFailure {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    body: json!({
-                        "error": "runtime database is quarantined",
-                        "code": "runtime_db_quarantined",
-                        "retryable": false,
-                    }),
-                })
-            })
-            .await;
-        match surfaced {
-            Err(ProjectionGateError::Build(failure)) => {
-                assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
-                assert_eq!(failure.error_code(), Some("runtime_db_quarantined"));
-                assert_eq!(failure.retryable(), Some(false));
-            }
-            other => panic!(
-                "expected the quarantine failure to surface, got {:?}",
-                other
-            ),
-        }
-        let served_after = gate.stale_deliveries.load(Ordering::Relaxed);
-        assert_eq!(served_before, served_after);
     }
 
     #[tokio::test]

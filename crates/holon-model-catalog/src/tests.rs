@@ -3264,9 +3264,9 @@ fn opencode_go_catalog_tracks_the_current_three_transport_model_table() {
         .filter(|model| model.model_ref.provider == provider)
         .collect::<Vec<_>>();
 
-    // The static catalog no longer tracks Go membership: only the 27 reviewed
+    // The static catalog no longer tracks Go membership: only the 26 reviewed
     // translation opt-in pairs remain as conservative shells.
-    assert_eq!(models.len(), 27);
+    assert_eq!(models.len(), 26);
     for model in &models {
         assert_eq!(model.capabilities, ModelCapabilityFlags::default());
         assert!(model.reasoning_effort_options.is_empty());
@@ -3328,6 +3328,7 @@ fn opencode_go_retired_historical_ids_stay_absent_without_aliasing_current_ids()
         ("step-5", "step-5-preview-free"),
         ("beam-free", "cat-jam-free"),
         ("minimax-m3.1-flash", "minimax-m3.1-flash-free"),
+        ("hy4", "hy4-preview"),
     ] {
         let model_ref = ModelRef::new(provider.clone(), id);
         let metadata = catalog.get(&model_ref).unwrap();

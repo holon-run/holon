@@ -2,8 +2,6 @@
 
 use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
-#[cfg(all(test, holon_lib_test_shard = "b"))]
-use crate::types::{ExecutionRootEntry, WorkspaceEntry};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
@@ -367,70 +365,6 @@ impl<'a> ContextDurableRead<'a> {
         Ok(Some((decode(payload)?, revision)))
     }
 
-    #[cfg(all(test, holon_lib_test_shard = "b"))]
-    pub(crate) fn workspace_entries(
-        &self,
-        attached_ids: &[String],
-        active_id: Option<&str>,
-    ) -> Result<Vec<WorkspaceEntry>> {
-        // The active workspace is already in the selection when it is attached.
-        // With no attachments, projection falls back to the active workspace alone.
-        let selection = match (attached_ids, active_id) {
-            ([], None) => return Ok(Vec::new()),
-            ([], Some(id)) => serde_json::to_string(&[id])?,
-            _ => serde_json::to_string(attached_ids)?,
-        };
-        let mut statement = self.connection.prepare(
-            "SELECT payload_json, workspace_id FROM workspace_entries
-             WHERE workspace_id IN (SELECT value FROM json_each(?1))
-             ORDER BY updated_at ASC, created_at ASC, workspace_id DESC",
-        )?;
-        let mut rows = statement.query([selection])?;
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next()? {
-            let entry =
-                repositories::decode_workspace_entry_payload(repositories::borrowed_payload(row)?)?;
-            ensure!(
-                entry.workspace_id == repositories::borrowed_sql_text(row, 1)?,
-                "context workspace projection mismatch"
-            );
-            entries.push(entry);
-        }
-        Ok(entries)
-    }
-
-    #[cfg(all(test, holon_lib_test_shard = "b"))]
-    pub(crate) fn execution_roots_for_workspaces(
-        &self,
-        ids: &[String],
-    ) -> Result<Vec<ExecutionRootEntry>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        // The array ordinal preserves the old per-workspace order and multiplicity.
-        let mut statement = self.connection.prepare(
-            "SELECT root.payload_json, selected.value
-             FROM json_each(?1) AS selected
-             CROSS JOIN execution_root_entries AS root
-             WHERE root.workspace_id = selected.value AND root.removed_at IS NULL
-             ORDER BY selected.key, root.created_at, root.rowid",
-        )?;
-        let mut rows = statement.query([serde_json::to_string(ids)?])?;
-        let mut roots = Vec::new();
-        while let Some(row) = rows.next()? {
-            let entry = repositories::decode_execution_root_entry_payload(
-                repositories::borrowed_payload(row)?,
-            )?;
-            ensure!(
-                entry.workspace_id == repositories::borrowed_sql_text(row, 1)?
-                    && entry.removed_at.is_none(),
-                "context execution root workspace projection mismatch"
-            );
-            roots.push(entry);
-        }
-        Ok(roots)
-    }
-
     pub(crate) fn anchor_messages(&self) -> Result<Vec<MessageEnvelope>> {
         self.records(
             repositories::context_anchor_messages_on(self.connection, Some(self.agent_id))?,
@@ -447,24 +381,7 @@ impl<'a> ContextDurableRead<'a> {
 
     /// Same-transaction assignment observation. A missing row is explicitly unassigned.
     pub(crate) fn assigned_turn_for_message(&self, id: &str) -> Result<Option<String>> {
-        let assignment = self
-            .connection
-            .query_row(
-                "SELECT agent_id,turn_id FROM conversation_input_assignments WHERE message_id=?1",
-                [id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        assignment
-            .map(|(agent_id, turn_id)| {
-                self.check_scope(&agent_id)?;
-                ensure!(
-                    !turn_id.trim().is_empty(),
-                    "context assignment Turn ID is empty"
-                );
-                Ok(turn_id)
-            })
-            .transpose()
+        holon_storage::conversation::context_assigned_turn_tx(self.connection, self.agent_id, id)
     }
 
     pub(crate) fn briefs(&self, limit: usize) -> Result<Vec<BriefRecord>> {
@@ -486,27 +403,14 @@ impl<'a> ContextDurableRead<'a> {
         &self,
         work_item_id: &str,
     ) -> Result<Option<CompletionBriefInput<'static>>> {
-        let brief = {
-            let mut statement = self.connection.prepare(
-                "SELECT payload_json FROM briefs
-             WHERE agent_id=?1 AND work_item_id=?2 AND kind='result'
-               AND length(json_extract(payload_json,'$.text')) > 0
-             ORDER BY created_at DESC,evidence_id DESC LIMIT 1",
-            )?;
-            let mut rows = statement.query(rusqlite::params![self.agent_id, work_item_id])?;
-            let Some(row) = rows.next()? else {
-                return Ok(None);
-            };
-            let payload = repositories::borrowed_payload(row)?;
-            serde_json::from_str::<BriefRecord>(payload)?
+        let Some(brief) = holon_storage::evidence::context_latest_completion_brief_tx(
+            self.connection,
+            self.agent_id,
+            work_item_id,
+        )?
+        else {
+            return Ok(None);
         };
-        self.check_scope(&brief.agent_id)?;
-        ensure!(
-            brief.work_item_id.as_deref() == Some(work_item_id)
-                && brief.kind == crate::types::BriefKind::Result
-                && !brief.text.is_empty(),
-            "completion brief projection mismatch"
-        );
         let content_source = match &brief.content_source {
             BriefContentSource::TranscriptEntry { entry_id, .. } => {
                 self.transcript_by_id(entry_id)?
@@ -716,33 +620,11 @@ impl<'a> ContextDurableRead<'a> {
         &self,
         work_item_ids: impl Iterator<Item = &'id str>,
     ) -> Result<Vec<DeliverySummaryRecord>> {
-        let mut selected = Vec::new();
-        let mut work_item_ids = work_item_ids.peekable();
-        if work_item_ids.peek().is_none() {
-            return Ok(selected);
-        }
-        let mut statement = self.connection.prepare(
-            "SELECT payload_json FROM delivery_summaries
-             WHERE agent_id=?1 AND work_item_id=?2
-             ORDER BY created_at DESC,evidence_id DESC",
-        )?;
-        for work_item_id in work_item_ids {
-            let mut rows = statement.query(rusqlite::params![self.agent_id, work_item_id])?;
-            while let Some(row) = rows.next()? {
-                let payload = row.get_ref(0)?.as_str()?;
-                let summary: DeliverySummaryRecord = serde_json::from_str(payload)?;
-                self.check_scope(&summary.agent_id)?;
-                ensure!(
-                    summary.work_item_id == work_item_id,
-                    "completion delivery Work selector mismatch"
-                );
-                if !summary.text.is_empty() {
-                    selected.push(summary);
-                    break;
-                }
-            }
-        }
-        Ok(selected)
+        holon_storage::evidence::context_completion_delivery_summaries_tx(
+            self.connection,
+            self.agent_id,
+            work_item_ids,
+        )
     }
 
     pub(crate) fn admitted_settlements(

@@ -242,7 +242,6 @@ fn assert_deferred_task_roots_preserve_replay(
     f: &Fixture,
     prepared: &PreparedInputTransition,
 ) -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
     use std::sync::Arc;
 
     let ledger = ledger()?;
@@ -260,19 +259,8 @@ fn assert_deferred_task_roots_preserve_replay(
         .require_current()?
         .resident)
     })?);
-    let header = ResourceReadMaterial::new(&ledger, &f.scope)?.finish()?;
-    let eager = ResourceReadMaterial::with_test_limits(&ledger, &f.scope, header.0, header.1)?;
-    {
-        let _entry = eager.enter();
-        assert!(PreparedTaskBaselines::new(vec![Arc::clone(&root)], &ledger).is_err());
-    }
-    let deferred = ResourceReadMaterial::with_test_limits(&ledger, &f.scope, header.0, header.1)?;
     let mut bases = PreparedTaskBaselines::default();
-    {
-        let _entry = deferred.enter();
-        bases.defer_roots(vec![Arc::clone(&root)]);
-    }
-    assert_eq!(deferred.finish()?, header);
+    bases.defer_roots(vec![Arc::clone(&root)]);
     assert!(bases.task_base(&f.scope).is_none());
     let replay = |bases: &PreparedTaskBaselines| {
         f.db.transitions_in_scope(&f.scope)
@@ -290,26 +278,15 @@ fn assert_deferred_task_roots_preserve_replay(
                 bases,
             )
     };
-    // Measure the actual writer's exact replay without any baseline. Borrowing
-    // roots must also fit that exact allowance, not merely a generous phase.
-    let measured = ResourceReadMaterial::new(&ledger, &f.scope)?;
-    {
-        let _entry = measured.enter();
-        assert!(matches!(
-            replay(&PreparedTaskBaselines::default())?,
-            InputMutationExecution::Replayed { .. }
-        ));
-    }
-    let allowance = measured.finish()?;
-    let tight =
-        ResourceReadMaterial::with_test_limits(&ledger, &f.scope, allowance.0, allowance.1)?;
-    let replay = {
-        let _entry = tight.enter();
-        bases.defer_roots(vec![root]);
-        replay(&bases)?
-    };
-    assert!(matches!(replay, InputMutationExecution::Replayed { .. }));
-    assert_eq!(tight.finish()?, allowance);
+    assert!(matches!(
+        replay(&PreparedTaskBaselines::default())?,
+        InputMutationExecution::Replayed { .. }
+    ));
+    bases.defer_roots(vec![root]);
+    assert!(matches!(
+        replay(&bases)?,
+        InputMutationExecution::Replayed { .. }
+    ));
     assert!(bases.task_base(&f.scope).is_none());
     Ok(())
 }
@@ -337,7 +314,7 @@ fn task_sidecar_replacement_cannot_shadow_the_reloaded_root() -> Result<()> {
     let first = read_root()?;
     let mut bases = PreparedTaskBaselines::default();
     bases.defer_roots(vec![Arc::clone(&first)]);
-    let stale = tasks::TaskWriteBaselineStale::new(&f.scope, &load_request(), &ledger)?;
+    let stale = tasks::TaskWriteBaselineStale::new(&f.scope, &load_request());
     bases.reprepare(&f.db, &stale, &ledger)?;
     bases.defer_roots(vec![Arc::clone(&first)]);
     assert!(Arc::ptr_eq(
@@ -360,7 +337,7 @@ fn task_sidecar_replacement_cannot_shadow_the_reloaded_root() -> Result<()> {
 fn task_sidecar_preparation_rejects_successor_before_decoding_state() -> Result<()> {
     let f = initialized_task_fixture()?;
     let ledger = ledger()?;
-    let stale = tasks::TaskWriteBaselineStale::new(&f.scope, &load_request(), &ledger)?;
+    let stale = tasks::TaskWriteBaselineStale::new(&f.scope, &load_request());
     let mut identity = f.db.agent_identities().latest(&f.scope.agent_id)?.unwrap();
     identity.incarnation += 1;
     identity.updated_at += chrono::Duration::seconds(1);
@@ -1026,7 +1003,6 @@ fn original_protocol_only_change_reobserves_result_activation_without_task_row_w
             &load_request(),
             &ledger,
             None,
-            None,
         )?
         .context("activation omitted Task finalizer")?;
         let final_protocol = interrupt_execution(&admitted, &interrupted)
@@ -1034,7 +1010,7 @@ fn original_protocol_only_change_reobserves_result_activation_without_task_row_w
             .state;
         persist_state_tx(tx, &final_protocol)?;
         let mut value = TransitionCommit::default();
-        prepared.finish(tx, &mut value, &ledger, None)?;
+        prepared.finish(tx, &mut value, &ledger)?;
         let delta = value.effects.task_delta.as_ref().unwrap();
         assert_eq!(delta.revision, delta.base_revision + 1);
         assert!(!delta.coverage.result_metadata[&result.result_identity].activation_open);

@@ -195,16 +195,7 @@ fn recovery_filter_borrows_unchanged_records_but_preserves_sql_readback() {
 }
 
 #[test]
-fn recovery_candidate_identity_scan_keeps_order_and_charges_only_identities() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-    };
-
+fn recovery_candidate_identity_scan_keeps_order() -> Result<()> {
     for snapshot in SNAPSHOTS {
         let (_dir, db) = runtime_db();
         let record = result_fixture(&db, snapshot);
@@ -216,44 +207,26 @@ fn recovery_candidate_identity_scan_keeps_order_and_charges_only_identities() ->
         save_attempt(&db, &prior);
         canonical_attempt(&db, &source, "fallback-a", Some("root-a"));
         let now = second.next_recheck_at.unwrap();
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let scope = InputEvidenceScope {
-            agent_id: record.agent_id.clone(),
-            identity_incarnation: 1,
-        };
         db.transaction(|tx| {
             let read = RecoverySnapshotRead::new(tx, &record.agent_id, "fallback-a")?;
-            let material = ResourceReadMaterial::new(&ledger, &scope)?;
-            let before = material.finish()?;
-            material.read(|| {
-                let ids = read.candidate_identities(record.work_item_id.as_deref(), now, 64)?;
-                assert_eq!(
-                    ids,
-                    [
-                        record.result_identity.clone(),
-                        second.result_identity.clone()
-                    ]
-                );
-                let after = material.finish()?;
-                assert_eq!(after.1 - before.1, ids.len() * 8);
-                assert_eq!(
-                    after.0 - before.0,
-                    ids.iter()
-                        .map(|id| (id.len() as u64 + 128) * 8)
-                        .sum::<u64>()
-                );
-                assert_eq!(
-                    read.candidate_identities(record.work_item_id.as_deref(), now, 1)?,
-                    [record.result_identity.clone()]
-                );
-                assert!(read
-                    .candidate_identities(Some("other-owner"), now, 64)?
-                    .is_empty());
-                assert!(read
-                    .candidate_identities(record.work_item_id.as_deref(), now, 0)?
-                    .is_empty());
-                Ok(())
-            })?;
+            let ids = read.candidate_identities(record.work_item_id.as_deref(), now, 64)?;
+            assert_eq!(
+                ids,
+                [
+                    record.result_identity.clone(),
+                    second.result_identity.clone()
+                ]
+            );
+            assert_eq!(
+                read.candidate_identities(record.work_item_id.as_deref(), now, 1)?,
+                [record.result_identity.clone()]
+            );
+            assert!(read
+                .candidate_identities(Some("other-owner"), now, 64)?
+                .is_empty());
+            assert!(read
+                .candidate_identities(record.work_item_id.as_deref(), now, 0)?
+                .is_empty());
             assert_eq!(
                 read.candidates(record.work_item_id.as_deref(), now, 64)?,
                 [record.clone(), second.clone()]
@@ -286,15 +259,6 @@ fn recovery_candidate_identity_scan_keeps_order_and_charges_only_identities() ->
 
 #[test]
 fn recovery_snapshot_read_reuses_lineage_and_preserves_result_readback() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-    };
-
     for snapshot in SNAPSHOTS {
         let (_dir, db) = runtime_db();
         let record = result_fixture(&db, snapshot);
@@ -304,57 +268,42 @@ fn recovery_snapshot_read_reuses_lineage_and_preserves_result_readback() -> Resu
         save_attempt(&db, &prior);
         canonical_attempt(&db, &source, "fallback-a", Some("root-a"));
         let now = record.next_recheck_at.unwrap();
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let scope = InputEvidenceScope {
-            agent_id: record.agent_id.clone(),
-            identity_incarnation: 1,
-        };
-        let measure = |shared: bool| -> Result<_> {
-            let material = ResourceReadMaterial::new(&ledger, &scope)?;
+        for shared in [false, true] {
             db.transaction(|tx| {
-                material.read(|| {
-                    if shared {
-                        let read = RecoverySnapshotRead::new(tx, &record.agent_id, "fallback-a")?;
-                        let records = read.candidates(record.work_item_id.as_deref(), now, 64)?;
-                        let selected = read.filter(&records, now)?;
-                        assert_eq!(records, vec![record.clone()]);
-                        assert!(
-                            matches!(selected.as_slice(), [std::borrow::Cow::Borrowed(value)]
-                            if std::ptr::eq(*value, &records[0]))
-                        );
-                    } else {
-                        let records = recovery_snapshot_candidates_for_owner_tx(
-                            tx,
-                            &record.agent_id,
-                            record.work_item_id.as_deref(),
-                            "fallback-a",
-                            now,
-                            64,
-                        )?;
-                        let selected = filter_recovery_snapshot_candidates_tx(
-                            tx,
-                            &record.agent_id,
-                            "fallback-a",
-                            &records,
-                            now,
-                        )?;
-                        assert_eq!(records, vec![record.clone()]);
-                        assert!(
-                            matches!(selected.as_slice(), [std::borrow::Cow::Borrowed(value)]
-                            if std::ptr::eq(*value, &records[0]))
-                        );
-                    }
-                    Ok(())
-                })
+                if shared {
+                    let read = RecoverySnapshotRead::new(tx, &record.agent_id, "fallback-a")?;
+                    let records = read.candidates(record.work_item_id.as_deref(), now, 64)?;
+                    let selected = read.filter(&records, now)?;
+                    assert_eq!(records, vec![record.clone()]);
+                    assert!(
+                        matches!(selected.as_slice(), [std::borrow::Cow::Borrowed(value)]
+                        if std::ptr::eq(*value, &records[0]))
+                    );
+                } else {
+                    let records = recovery_snapshot_candidates_for_owner_tx(
+                        tx,
+                        &record.agent_id,
+                        record.work_item_id.as_deref(),
+                        "fallback-a",
+                        now,
+                        64,
+                    )?;
+                    let selected = filter_recovery_snapshot_candidates_tx(
+                        tx,
+                        &record.agent_id,
+                        "fallback-a",
+                        &records,
+                        now,
+                    )?;
+                    assert_eq!(records, vec![record.clone()]);
+                    assert!(
+                        matches!(selected.as_slice(), [std::borrow::Cow::Borrowed(value)]
+                        if std::ptr::eq(*value, &records[0]))
+                    );
+                }
+                Ok(())
             })?;
-            material.finish()
-        };
-        let separate = measure(false)?;
-        let shared = measure(true)?;
-        assert!(
-            shared.0 < separate.0 && shared.1 < separate.1,
-            "{snapshot:?}"
-        );
+        }
 
         let (_other_dir, other_db) = runtime_db();
         db.transaction(|tx| {

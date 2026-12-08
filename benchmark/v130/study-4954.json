@@ -1,0 +1,830 @@
+{
+  "study": "holon-run/holon#4954",
+  "build_command": "CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off cargo build --locked --release --bin holon",
+  "contract": {
+    "expected_backfill_phases": [
+      "tombstone_backfill",
+      "scope_backfill",
+      "recovery_outcome_backfill"
+    ],
+    "phase_finished_message": "v130 backfill phase finished",
+    "backup_timings_message": "runtime schema backup timings",
+    "startup_phase_message": "startup phase",
+    "health_probe": "single GET /health; success = HTTP 200 and startup.phase == ready",
+    "total_ready_definition": "shared storage_prepare log timestamp to first observed ready /health response",
+    "storage_prepare_signal": "starting pre-server runtime preparation"
+  },
+  "cache_policy": "same copy-before-start procedure, no OS cache flush",
+  "columns": [
+    "id",
+    "status",
+    "offline_to_ready_ms",
+    "v130_ms",
+    "storage_prepare_ms",
+    "tombstone_ms",
+    "scope_ms",
+    "recovery_outcome_ms",
+    "backup_generation_ms",
+    "backup_validation_ms",
+    "backup_total_ms",
+    "offline_lower_bound_ms"
+  ],
+  "aggregate_columns": [
+    "offline_to_ready_ms",
+    "v130_ms",
+    "storage_prepare_ms",
+    "tombstone_ms",
+    "scope_ms",
+    "recovery_outcome_ms",
+    "backup_generation_ms",
+    "backup_validation_ms",
+    "backup_total_ms"
+  ],
+  "binaries": {
+    "raw": {
+      "commit": "3e80e66b4164099b9a4090a7774cd4b5b4506c27",
+      "sha256": "93ef1765312626eb0d0ef7fed4692f9c1ced91466ddbe36eb0238508409b8fd2",
+      "product_version_raw": "holon 0.64.0 (3e80e66b4)"
+    },
+    "timing": {
+      "commit": "b5b70f7ac0b3380394e935c7d26d5247085bd1a6",
+      "sha256": "7f0f386a8819fdb7ee5cc96521960e17fd19e2da20d568c928d4f6f0b6caad6c",
+      "product_version_raw": "holon 0.64.0 (b5b70f7ac)"
+    },
+    "candidate": {
+      "commit": "7f13f9ad5ba19997e6a02f97c08bcf6e4fdf417e",
+      "sha256": "1dc667f428b5678e5428b90cbbbe3de9ac2e4b4cc134b53c748ed6d9d66fc6b6",
+      "product_version_raw": "holon 0.64.0 (7f13f9ad5)"
+    }
+  },
+  "fixtures": {
+    "10000-balanced": {
+      "seed": 4954,
+      "actual_rows": 10000,
+      "distribution": "balanced",
+      "database_bytes": 20193280,
+      "database_sha256": "78827a1c8ca4588a2fb7f555b9c2631a4c9c1ffd72aa60fd84076bdb7fb2cb9c",
+      "rows_by_family": {
+        "brief": 1999,
+        "message": 2001,
+        "tool_execution": 2001,
+        "transcript": 1998,
+        "turn": 2001
+      },
+      "rows_by_v130_case": {
+        "fixed_seed": 128,
+        "prior_generation": 128,
+        "scoped_current": 9616,
+        "tombstone": 128
+      },
+      "sqlite_user_version": 0,
+      "schema_provenance": {
+        "golden_v125": "tests/fixtures/golden_db/v125_pre_canonical_scheduling.sqlite",
+        "golden_v125_sha256": "7e50b3b7ca94f6ccf5f6e8d42438ece8dc376315d1b941308ae6d5c32bb12d25",
+        "historical_commit": "58a823f5f318522ef1bc2cbd43dde9430200a65c",
+        "migration_sql_sha256": {
+          "126": "92ce6d3280a2be8ae22944b1f66b69bd1e82e125db14a15bb75d15b491ed26e5",
+          "127": "7b822ebba927d0252fc04c55dec34b48f9070e90b7cd69382ee0ff3b24610aeb",
+          "128": "c455974c238492b0bf20adb83c536df9466d6fb9f25646e7c27454b96806db44",
+          "129": "acf45cc560f16ea29f68cdb470f60ad20fff815b82f0df1566697d93212859a1"
+        }
+      },
+      "generator_sha256": {
+        "fixture_schema.py": "97cedae1da7beeabaf8b2e79529207c38c0f93470283fdc47d9c4c3e87ac5883",
+        "generate.py": "5efe2f262169e9b532875d9195872af8f9fcb002d7ecd88daa0e82ba793b41f9"
+      },
+      "sqlite_version": "3.40.0",
+      "rows_by_agent": [
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        313,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312,
+        312
+      ]
+    },
+    "10000-concentrated": {
+      "seed": 4954,
+      "actual_rows": 10000,
+      "distribution": "concentrated",
+      "database_bytes": 20889600,
+      "database_sha256": "e36c9a63ce0dc071fd9a9e03060acb16fa30eb363e16dfcc884a6a71267433fb",
+      "rows_by_family": {
+        "brief": 2005,
+        "message": 1997,
+        "tool_execution": 2002,
+        "transcript": 1992,
+        "turn": 2004
+      },
+      "rows_by_v130_case": {
+        "fixed_seed": 130,
+        "prior_generation": 105,
+        "scoped_current": 9636,
+        "tombstone": 129
+      },
+      "sqlite_user_version": 0,
+      "schema_provenance": {
+        "golden_v125": "tests/fixtures/golden_db/v125_pre_canonical_scheduling.sqlite",
+        "golden_v125_sha256": "7e50b3b7ca94f6ccf5f6e8d42438ece8dc376315d1b941308ae6d5c32bb12d25",
+        "historical_commit": "58a823f5f318522ef1bc2cbd43dde9430200a65c",
+        "migration_sql_sha256": {
+          "126": "92ce6d3280a2be8ae22944b1f66b69bd1e82e125db14a15bb75d15b491ed26e5",
+          "127": "7b822ebba927d0252fc04c55dec34b48f9070e90b7cd69382ee0ff3b24610aeb",
+          "128": "c455974c238492b0bf20adb83c536df9466d6fb9f25646e7c27454b96806db44",
+          "129": "acf45cc560f16ea29f68cdb470f60ad20fff815b82f0df1566697d93212859a1"
+        }
+      },
+      "generator_sha256": {
+        "fixture_schema.py": "97cedae1da7beeabaf8b2e79529207c38c0f93470283fdc47d9c4c3e87ac5883",
+        "generate.py": "5efe2f262169e9b532875d9195872af8f9fcb002d7ecd88daa0e82ba793b41f9"
+      },
+      "sqlite_version": "3.40.0",
+      "rows_by_agent": [
+        9900,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ]
+    },
+    "1000000-balanced": {
+      "seed": 4954,
+      "actual_rows": 1000000,
+      "distribution": "balanced",
+      "database_bytes": 1857667072,
+      "database_sha256": "ea75775befab71f1cb4cdf2668cd52bc5e83b83dd5078f4297961d31e7e418c6",
+      "rows_by_family": {
+        "brief": 200000,
+        "message": 200000,
+        "tool_execution": 200000,
+        "transcript": 200000,
+        "turn": 200000
+      },
+      "rows_by_v130_case": {
+        "fixed_seed": 9920,
+        "prior_generation": 9920,
+        "scoped_current": 970240,
+        "tombstone": 9920
+      },
+      "sqlite_user_version": 0,
+      "schema_provenance": {
+        "golden_v125": "tests/fixtures/golden_db/v125_pre_canonical_scheduling.sqlite",
+        "golden_v125_sha256": "7e50b3b7ca94f6ccf5f6e8d42438ece8dc376315d1b941308ae6d5c32bb12d25",
+        "historical_commit": "58a823f5f318522ef1bc2cbd43dde9430200a65c",
+        "migration_sql_sha256": {
+          "126": "92ce6d3280a2be8ae22944b1f66b69bd1e82e125db14a15bb75d15b491ed26e5",
+          "127": "7b822ebba927d0252fc04c55dec34b48f9070e90b7cd69382ee0ff3b24610aeb",
+          "128": "c455974c238492b0bf20adb83c536df9466d6fb9f25646e7c27454b96806db44",
+          "129": "acf45cc560f16ea29f68cdb470f60ad20fff815b82f0df1566697d93212859a1"
+        }
+      },
+      "generator_sha256": {
+        "fixture_schema.py": "97cedae1da7beeabaf8b2e79529207c38c0f93470283fdc47d9c4c3e87ac5883",
+        "generate.py": "5efe2f262169e9b532875d9195872af8f9fcb002d7ecd88daa0e82ba793b41f9"
+      },
+      "sqlite_version": "3.40.0",
+      "rows_by_agent": [
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250,
+        31250
+      ]
+    },
+    "1000000-concentrated": {
+      "seed": 4954,
+      "actual_rows": 1000000,
+      "distribution": "concentrated",
+      "database_bytes": 1874980864,
+      "database_sha256": "218bd0f4330e7e51d91e34703af26c4a93c0b94b92ce9c6359a85a9e8e948852",
+      "rows_by_family": {
+        "brief": 200001,
+        "message": 199997,
+        "tool_execution": 200001,
+        "transcript": 199998,
+        "turn": 200003
+      },
+      "rows_by_v130_case": {
+        "fixed_seed": 9926,
+        "prior_generation": 9926,
+        "scoped_current": 970222,
+        "tombstone": 9926
+      },
+      "sqlite_user_version": 0,
+      "schema_provenance": {
+        "golden_v125": "tests/fixtures/golden_db/v125_pre_canonical_scheduling.sqlite",
+        "golden_v125_sha256": "7e50b3b7ca94f6ccf5f6e8d42438ece8dc376315d1b941308ae6d5c32bb12d25",
+        "historical_commit": "58a823f5f318522ef1bc2cbd43dde9430200a65c",
+        "migration_sql_sha256": {
+          "126": "92ce6d3280a2be8ae22944b1f66b69bd1e82e125db14a15bb75d15b491ed26e5",
+          "127": "7b822ebba927d0252fc04c55dec34b48f9070e90b7cd69382ee0ff3b24610aeb",
+          "128": "c455974c238492b0bf20adb83c536df9466d6fb9f25646e7c27454b96806db44",
+          "129": "acf45cc560f16ea29f68cdb470f60ad20fff815b82f0df1566697d93212859a1"
+        }
+      },
+      "generator_sha256": {
+        "fixture_schema.py": "97cedae1da7beeabaf8b2e79529207c38c0f93470283fdc47d9c4c3e87ac5883",
+        "generate.py": "5efe2f262169e9b532875d9195872af8f9fcb002d7ecd88daa0e82ba793b41f9"
+      },
+      "sqlite_version": "3.40.0",
+      "rows_by_agent": [
+        990000,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        323,
+        322,
+        322,
+        322,
+        322,
+        322,
+        322,
+        322,
+        322,
+        322,
+        322,
+        322,
+        322,
+        322
+      ]
+    }
+  },
+  "runs": {
+    "formal": {
+      "id": "20261207T173017Z",
+      "started_at": "2026-12-07T17:30:14.162Z",
+      "finished_at": "2026-12-07T17:45:59.836Z",
+      "argv": [
+        "/tools/compare.py",
+        "--manifest",
+        "/study/manifest.json",
+        "--tmp-root",
+        "/study/round-tmp",
+        "--out",
+        "/study/formal",
+        "--per-round-timeout-s",
+        "600",
+        "--max-total-time-s",
+        "7200",
+        "--min-free-mb",
+        "8192"
+      ],
+      "manifest": {
+        "path": "/study/manifest.json",
+        "sha256": "184b425e85ca5f55c1a1b082af7c819b1325fd40ee8aca5f72e97915f73022dc"
+      },
+      "per_round_timeout_s": 600.0,
+      "max_total_time_s": 7200.0,
+      "probe_interval_s": 0.1,
+      "min_free_bytes": 8589934592,
+      "copy_headroom_factor": 6.0,
+      "aborted_reason": "active round deadline exceeded",
+      "environment": {
+        "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+        "cpu_count": 64,
+        "meminfo_head": "MemTotal:       131733392 kB",
+        "python": "3.10.12",
+        "runner_version": "1"
+      },
+      "groups": {
+        "raw|10000-balanced": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [833.145, 833.145, 833.145],
+            [215, 215, 215],
+            [545, 545, 545],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        "timing|10000-balanced": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [830.697, 830.697, 830.697],
+            [214, 214, 214],
+            [548, 548, 548],
+            [2, 2, 2],
+            [133, 133, 133],
+            [0, 0, 0],
+            [99, 99, 99],
+            [97, 97, 97],
+            [196, 196, 196]
+          ]
+        },
+        "candidate|10000-balanced": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [931.502, 931.502, 931.502],
+            [214, 214, 214],
+            [545, 545, 545],
+            [3, 3, 3],
+            [133, 133, 133],
+            [0, 0, 0],
+            [99, 99, 99],
+            [94, 94, 94],
+            [194, 194, 194]
+          ]
+        },
+        "raw|10000-concentrated": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [1073.938, 1073.938, 1073.938],
+            [345, 345, 345],
+            [696, 696, 696],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        "timing|10000-concentrated": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [980.586, 980.586, 980.586],
+            [346, 346, 346],
+            [694, 694, 694],
+            [3, 3, 3],
+            [262, 262, 262],
+            [0, 0, 0],
+            [100, 100, 100],
+            [103, 103, 103],
+            [204, 204, 204]
+          ]
+        },
+        "candidate|10000-concentrated": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [1080.767, 1080.767, 1080.767],
+            [346, 346, 346],
+            [695, 695, 695],
+            [3, 3, 3],
+            [261, 261, 261],
+            [0, 0, 0],
+            [104, 104, 104],
+            [99, 99, 99],
+            [204, 204, 204]
+          ]
+        },
+        "raw|1000000-balanced": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [107993.384, 107993.384, 107993.384],
+            [85372, 85372, 85372],
+            [106123, 106123, 106123],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        "timing|1000000-balanced": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [108145.616, 108145.616, 108145.616],
+            [84912, 84912, 84912],
+            [106241, 106241, 106241],
+            [276, 276, 276],
+            [80160, 80160, 80160],
+            [0, 0, 0],
+            [4852, 4852, 4852],
+            [11966, 11966, 11966],
+            [16818, 16818, 16818]
+          ]
+        },
+        "candidate|1000000-balanced": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [107994.48, 107994.48, 107994.48],
+            [85272, 85272, 85272],
+            [106203, 106203, 106203],
+            [276, 276, 276],
+            [80693, 80693, 80693],
+            [0, 0, 0],
+            [5253, 5253, 5253],
+            [11376, 11376, 11376],
+            [16630, 16630, 16630]
+          ]
+        },
+        "raw|1000000-concentrated": {
+          "samples": 0,
+          "planned": 3,
+          "median_min_max_ms": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        "timing|1000000-concentrated": {
+          "samples": 0,
+          "planned": 3,
+          "median_min_max_ms": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        "candidate|1000000-concentrated": {
+          "samples": 0,
+          "planned": 3,
+          "median_min_max_ms": [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        }
+      },
+      "rounds": [
+        ["r01.10000-balanced.raw", "ok", 833.145, 215, 545, null, null, null, null, null, null, null],
+        ["r01.10000-balanced.timing", "ok", 830.697, 214, 548, 2, 133, 0, 99, 97, 196, null],
+        ["r01.10000-balanced.candidate", "ok", 931.502, 214, 545, 3, 133, 0, 99, 94, 194, null],
+        ["r01.10000-concentrated.raw", "ok", 1073.938, 345, 696, null, null, null, null, null, null, null],
+        ["r01.10000-concentrated.timing", "ok", 980.586, 346, 694, 3, 262, 0, 100, 103, 204, null],
+        ["r01.10000-concentrated.candidate", "ok", 1080.767, 346, 695, 3, 261, 0, 104, 99, 204, null],
+        ["r01.1000000-balanced.raw", "ok", 107993.384, 85372, 106123, null, null, null, null, null, null, null],
+        ["r01.1000000-balanced.timing", "ok", 108145.616, 84912, 106241, 276, 80160, 0, 4852, 11966, 16818, null],
+        ["r01.1000000-balanced.candidate", "ok", 107994.48, 85272, 106203, 276, 80693, 0, 5253, 11376, 16630, null],
+        ["r01.1000000-concentrated.raw", "timeout", null, null, null, null, null, null, null, null, null, 597321.809],
+        ["r01.1000000-concentrated.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r01.1000000-concentrated.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.10000-balanced.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.10000-balanced.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.10000-balanced.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.10000-concentrated.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.10000-concentrated.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.10000-concentrated.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.1000000-balanced.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.1000000-balanced.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.1000000-balanced.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.1000000-concentrated.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.1000000-concentrated.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r02.1000000-concentrated.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-balanced.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-balanced.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-balanced.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-concentrated.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-concentrated.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-concentrated.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-balanced.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-balanced.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-balanced.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-concentrated.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-concentrated.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-concentrated.candidate", "skipped", null, null, null, null, null, null, null, null, null, null]
+      ],
+      "aborted_round_space_bytes": {
+        "r01.1000000-concentrated.raw": {
+          "free_before": 311803666432,
+          "preflight_required_bytes": 19839819776,
+          "round_budget_bytes": 11249885184,
+          "active_floor_bytes": 300553781248,
+          "min_observed_free_bytes": 307551780864,
+          "free_after": 307585216512
+        }
+      }
+    },
+    "repeats": {
+      "id": "20261207T175035Z",
+      "started_at": "2026-12-07T17:50:33.374Z",
+      "finished_at": "2026-12-07T17:59:36.296Z",
+      "argv": [
+        "/tools/compare.py",
+        "--manifest",
+        "/study/manifest.json",
+        "--tmp-root",
+        "/study/round-tmp",
+        "--manifest",
+        "/study/manifest-repeats.json",
+        "--out",
+        "/study/repeats",
+        "--per-round-timeout-s",
+        "600",
+        "--max-total-time-s",
+        "900",
+        "--min-free-mb",
+        "8192"
+      ],
+      "manifest": {
+        "path": "/study/manifest-repeats.json",
+        "sha256": "ac48f696730c4274a76b0e9786f133ecb903c14c657d90af9d900e0124aef128"
+      },
+      "per_round_timeout_s": 600.0,
+      "max_total_time_s": 900.0,
+      "probe_interval_s": 0.1,
+      "min_free_bytes": 8589934592,
+      "copy_headroom_factor": 6.0,
+      "aborted_reason": "insufficient temp space at /study/round-tmp: free 279.4GiB < required 279.4GiB (round requirement 279.4GiB, configured minimum 8.0GiB); refusing to run a biased round",
+      "environment": {
+        "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+        "cpu_count": 64,
+        "meminfo_head": "MemTotal:       131733392 kB",
+        "python": "3.10.12",
+        "runner_version": "1"
+      },
+      "groups": {
+        "raw|10000-balanced": {
+          "samples": 2,
+          "planned": 3,
+          "median_min_max_ms": [
+            [854.1379999999999, 825.641, 882.635],
+            [215.5, 214, 217],
+            [548.5, 539, 558],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        "timing|10000-balanced": {
+          "samples": 2,
+          "planned": 3,
+          "median_min_max_ms": [
+            [850.0195, 829.775, 870.264],
+            [216.5, 215, 218],
+            [550.5, 540, 561],
+            [3.0, 3, 3],
+            [134.5, 133, 136],
+            [0.0, 0, 0],
+            [98.0, 95, 101],
+            [96.0, 96, 96],
+            [195.0, 192, 198]
+          ]
+        },
+        "candidate|10000-balanced": {
+          "samples": 2,
+          "planned": 3,
+          "median_min_max_ms": [
+            [855.4169999999999, 830.079, 880.755],
+            [213.5, 213, 214],
+            [537.5, 532, 543],
+            [3.0, 3, 3],
+            [132.5, 132, 133],
+            [0.0, 0, 0],
+            [98.5, 96, 101],
+            [94.0, 94, 94],
+            [193.0, 191, 195]
+          ]
+        },
+        "raw|10000-concentrated": {
+          "samples": 2,
+          "planned": 3,
+          "median_min_max_ms": [
+            [1080.272, 1079.244, 1081.3],
+            [345.0, 344, 346],
+            [679.0, 669, 689],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        "timing|10000-concentrated": {
+          "samples": 2,
+          "planned": 3,
+          "median_min_max_ms": [
+            [1005.5955, 980.627, 1030.564],
+            [352.0, 346, 358],
+            [697.0, 677, 717],
+            [3.0, 3, 3],
+            [267.0, 262, 272],
+            [0.0, 0, 0],
+            [102.5, 94, 111],
+            [101.0, 100, 102],
+            [203.5, 194, 213]
+          ]
+        },
+        "candidate|10000-concentrated": {
+          "samples": 2,
+          "planned": 3,
+          "median_min_max_ms": [
+            [1031.0535, 980.337, 1081.77],
+            [349.0, 348, 350],
+            [688.0, 684, 692],
+            [3.0, 3, 3],
+            [264.5, 263, 266],
+            [0.0, 0, 0],
+            [99.5, 96, 103],
+            [98.0, 98, 98],
+            [198.5, 195, 202]
+          ]
+        },
+        "raw|1000000-balanced": {
+          "samples": 2,
+          "planned": 3,
+          "median_min_max_ms": [
+            [108042.17300000001, 107642.081, 108442.265],
+            [86342.0, 86052, 86632],
+            [106176.5, 105773, 106580],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        "timing|1000000-balanced": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [106648.765, 106648.765, 106648.765],
+            [84681, 84681, 84681],
+            [104788, 104788, 104788],
+            [275, 275, 275],
+            [79897, 79897, 79897],
+            [0, 0, 0],
+            [4552, 4552, 4552],
+            [11659, 11659, 11659],
+            [16211, 16211, 16211]
+          ]
+        },
+        "candidate|1000000-balanced": {
+          "samples": 1,
+          "planned": 3,
+          "median_min_max_ms": [
+            [107297.293, 107297.293, 107297.293],
+            [85143, 85143, 85143],
+            [105425, 105425, 105425],
+            [274, 274, 274],
+            [80439, 80439, 80439],
+            [0, 0, 0],
+            [5156, 5156, 5156],
+            [11292, 11292, 11292],
+            [16448, 16448, 16448]
+          ]
+        }
+      },
+      "rounds": [
+        ["r01.10000-balanced.raw", "ok", 882.635, 217, 558, null, null, null, null, null, null, null],
+        ["r01.10000-balanced.timing", "ok", 870.264, 218, 561, 3, 136, 0, 101, 96, 198, null],
+        ["r01.10000-balanced.candidate", "ok", 880.755, 214, 543, 3, 133, 0, 101, 94, 195, null],
+        ["r01.10000-concentrated.raw", "ok", 1079.244, 346, 689, null, null, null, null, null, null, null],
+        ["r01.10000-concentrated.timing", "ok", 1030.564, 358, 717, 3, 272, 0, 111, 102, 213, null],
+        ["r01.10000-concentrated.candidate", "ok", 1081.77, 348, 692, 3, 263, 0, 103, 98, 202, null],
+        ["r01.1000000-balanced.raw", "ok", 108442.265, 86632, 106580, null, null, null, null, null, null, null],
+        ["r01.1000000-balanced.timing", "ok", 106648.765, 84681, 104788, 275, 79897, 0, 4552, 11659, 16211, null],
+        ["r01.1000000-balanced.candidate", "ok", 107297.293, 85143, 105425, 274, 80439, 0, 5156, 11292, 16448, null],
+        ["r02.10000-balanced.raw", "ok", 825.641, 214, 539, null, null, null, null, null, null, null],
+        ["r02.10000-balanced.timing", "ok", 829.775, 215, 540, 3, 133, 0, 95, 96, 192, null],
+        ["r02.10000-balanced.candidate", "ok", 830.079, 213, 532, 3, 132, 0, 96, 94, 191, null],
+        ["r02.10000-concentrated.raw", "ok", 1081.3, 344, 669, null, null, null, null, null, null, null],
+        ["r02.10000-concentrated.timing", "ok", 980.627, 346, 677, 3, 262, 0, 94, 100, 194, null],
+        ["r02.10000-concentrated.candidate", "ok", 980.337, 350, 684, 3, 266, 0, 96, 98, 195, null],
+        ["r02.1000000-balanced.raw", "ok", 107642.081, 86052, 105773, null, null, null, null, null, null, null],
+        ["r02.1000000-balanced.timing", "space_exhausted", null, null, null, 281, null, null, 4515, 11694, 16210, 79877.384],
+        ["r02.1000000-balanced.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-balanced.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-balanced.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-balanced.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-concentrated.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-concentrated.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.10000-concentrated.candidate", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-balanced.raw", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-balanced.timing", "skipped", null, null, null, null, null, null, null, null, null, null],
+        ["r03.1000000-balanced.candidate", "skipped", null, null, null, null, null, null, null, null, null, null]
+      ],
+      "aborted_round_space_bytes": {
+        "r02.1000000-balanced.timing": {
+          "free_before": 311191117824,
+          "preflight_required_bytes": 19735937024,
+          "round_budget_bytes": 11146002432,
+          "active_floor_bytes": 300045115392,
+          "min_observed_free_bytes": 300125159424,
+          "free_after": 299973591040
+        }
+      }
+    }
+  }
+}

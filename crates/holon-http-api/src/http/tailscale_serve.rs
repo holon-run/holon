@@ -955,11 +955,8 @@ mod tests {
             b"probe diagnostic"
         )
         .is_err());
-    }
-
-    #[test]
-    fn malformed_json_is_a_probe_error() {
-        let error = parse_output(&["status", "--json"], true, b"not JSON", b"").unwrap_err();
+        let error = parse_output(&["status", "--json"], true, b"not JSON", b"")
+            .expect_err("case=malformed_json: expected probe error");
         assert!(format!("{error:#}").contains("Invalid Tailscale status JSON"));
     }
 
@@ -1058,136 +1055,143 @@ mod tests {
     }
 
     #[test]
-    fn desired_state_survives_external_rule_removal() {
-        let status = inspect(
-            &Mock {
-                serve: serde_json::json!({"Web": {}}),
-            },
-            true,
-            "http://127.0.0.1:7878",
-            None,
-        );
-        assert!(status.desired_enabled);
-        assert!(!status.serving);
-        assert!(!status.conflict);
-    }
-
-    #[test]
-    fn legacy_listener_is_owned_and_other_paths_are_preserved() {
-        let status = inspect(
-            &Mock {
-                serve: serde_json::json!({"Web": {
-                    "host.example.ts.net:443": {"Handlers": {
-                        "/": {"Proxy": "http://192.0.2.5:7878"},
-                        "/other": {"Proxy": "http://127.0.0.1:9000"}
-                    }}
-                }}),
-            },
-            true,
-            "http://127.0.0.1:7878",
-            Some("http://192.0.2.5:7878"),
-        );
-        assert!(status.serving);
-        assert!(status.legacy_serving);
-        assert!(!status.conflict);
-        assert!(status.status_known);
-        assert_eq!(
-            status.serve_url.as_deref(),
-            Some("https://host.example.ts.net")
-        );
-        assert!(status.message.contains("enable to migrate"));
-    }
-
-    #[test]
-    fn legacy_listener_remains_reported_as_serving_when_desired_is_disabled() {
-        let status = inspect(
-            &Mock {
-                serve: serde_json::json!({"Web": {
-                    "host.example.ts.net:443": {"Handlers": {
-                        "/": {"Proxy": "http://192.0.2.5:7878"}
-                    }}
-                }}),
-            },
-            false,
-            "http://127.0.0.1:7878",
-            Some("http://192.0.2.5:7878"),
-        );
-        assert!(!status.desired_enabled);
-        assert!(status.serving);
-        assert!(!status.conflict);
-        assert_eq!(
-            status.serve_url.as_deref(),
-            Some("https://host.example.ts.net")
-        );
-    }
-
-    #[test]
-    fn only_current_hostname_root_is_a_conflict() {
-        let status = inspect(
-            &Mock {
-                serve: serde_json::json!({"Web": {
+    fn inspect_serve_status_ownership_and_conflicts() {
+        for (
+            case,
+            serve,
+            desired,
+            legacy_target,
+            serving,
+            legacy_serving,
+            conflict,
+            serve_url,
+            expected_state,
+            expected_message_substr,
+        ) in [
+            (
+                "desired_survives_external_rule_removal",
+                json!({"Web": {}}),
+                true,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+            ),
+            (
+                "legacy_listener_owned_preserves_other_paths",
+                json!({"Web": {"host.example.ts.net:443": {"Handlers": {
+                    "/": {"Proxy": "http://192.0.2.5:7878"},
+                    "/other": {"Proxy": "http://127.0.0.1:9000"}
+                }}}}),
+                true,
+                Some("http://192.0.2.5:7878"),
+                true,
+                true,
+                false,
+                Some("https://host.example.ts.net"),
+                None,
+                Some("enable to migrate"),
+            ),
+            (
+                "legacy_listener_serving_when_desired_disabled",
+                json!({"Web": {"host.example.ts.net:443": {"Handlers": {
+                    "/": {"Proxy": "http://192.0.2.5:7878"}
+                }}}}),
+                false,
+                Some("http://192.0.2.5:7878"),
+                true,
+                true,
+                false,
+                Some("https://host.example.ts.net"),
+                None,
+                None,
+            ),
+            (
+                "only_current_hostname_root_is_conflict",
+                json!({"Web": {
                     "host.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9000"}}},
                     "other.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:7878"}}}
                 }}),
-            },
-            true,
-            "http://127.0.0.1:7878",
-            None,
-        );
-        assert!(!status.serving);
-        assert!(status.conflict);
-    }
-
-    #[test]
-    fn unrelated_site_does_not_appear_as_owned_root() {
-        let status = inspect(
-            &Mock {
-                serve: serde_json::json!({"Web": {
+                true,
+                None,
+                false,
+                false,
+                true,
+                None,
+                None,
+                None,
+            ),
+            (
+                "unrelated_site_not_owned_root",
+                json!({"Web": {
                     "other.example.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:7878"}}}
                 }}),
-            },
-            false,
-            "http://127.0.0.1:7878",
-            None,
-        );
-        assert!(!status.serving);
-        assert!(!status.conflict);
-    }
-
-    #[test]
-    fn https_listener_for_owned_root_is_not_a_conflict() {
-        let status = inspect(
-            &Mock {
-                serve: serde_json::json!({
+                false,
+                None,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+            ),
+            (
+                "https_listener_for_owned_root_not_conflict",
+                json!({
                     "TCP": {"443": {"HTTPS": true}},
                     "Web": {"host.example.ts.net:443": {"Handlers": {
                         "/": {"Proxy": "http://127.0.0.1:7878"}
                     }}}
                 }),
-            },
-            true,
-            "http://127.0.0.1:7878",
-            None,
-        );
-        assert!(status.serving);
-        assert!(!status.conflict);
-        assert_eq!(status.state, TailscaleState::Serving);
-        assert_eq!(status.message, "Holon is served");
-    }
-
-    #[test]
-    fn tcp_forward_listener_is_a_conflict() {
-        let status = inspect(
-            &Mock {
-                serve: serde_json::json!({"TCP": {"443": {
-                    "TCPForward": "127.0.0.1:9000"
-                }}, "Web": {}}),
-            },
-            true,
-            "http://127.0.0.1:7878",
-            None,
-        );
-        assert!(!status.serving);
-        assert!(status.conflict);
+                true,
+                None,
+                true,
+                false,
+                false,
+                Some("https://host.example.ts.net"),
+                Some(TailscaleState::Serving),
+                Some("Holon is served"),
+            ),
+            (
+                "tcp_forward_listener_is_conflict",
+                json!({"TCP": {"443": {"TCPForward": "127.0.0.1:9000"}}, "Web": {}}),
+                true,
+                None,
+                false,
+                false,
+                true,
+                None,
+                None,
+                None,
+            ),
+        ] {
+            let status = inspect(
+                &Mock { serve },
+                desired,
+                "http://127.0.0.1:7878",
+                legacy_target,
+            );
+            assert_eq!(status.desired_enabled, desired, "case={case}");
+            assert_eq!(status.serving, serving, "case={case}");
+            assert_eq!(status.legacy_serving, legacy_serving, "case={case}");
+            assert_eq!(status.conflict, conflict, "case={case}");
+            assert!(status.status_known, "case={case}");
+            if let Some(url) = serve_url {
+                assert_eq!(status.serve_url.as_deref(), Some(url), "case={case}");
+            }
+            if let Some(state) = expected_state {
+                assert_eq!(status.state, state, "case={case}");
+            }
+            if let Some(substr) = expected_message_substr {
+                assert!(
+                    status.message.contains(substr),
+                    "case={case}: {}",
+                    status.message
+                );
+            }
+        }
     }
 }

@@ -24,7 +24,7 @@ use crate::{
     },
 };
 
-use super::memory::memory_index_agent_key;
+use holon_memory_index::maintenance::dirty_filename_for_agent;
 
 #[derive(Clone)]
 pub struct RuntimeIndexOutbox {
@@ -103,10 +103,9 @@ impl RuntimeIndexOutbox {
             "cannot write through read-only runtime storage"
         );
         let agent_id = self.storage_agent_id()?;
-        let dirty_path = self.shared_indexes_dir.join(format!(
-            "memory.{}.dirty",
-            memory_index_agent_key(&agent_id)
-        ));
+        let dirty_path = self
+            .shared_indexes_dir
+            .join(dirty_filename_for_agent(&agent_id));
         if dirty_path.exists() {
             return Ok(());
         }

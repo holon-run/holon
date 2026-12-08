@@ -129,9 +129,9 @@ fn independent_audit_original_receipt_replay_never_rewrites_state_or_pruned_even
         panic!("expected Event");
     };
     assert_eq!(body, actual);
-    let material = selected.weak_material();
+    let expected = actual.clone();
     drop(value);
-    assert!(material.upgrade().is_some());
+    assert!(matches!(selected.record(), CurrentRecord::Event(body) if body == &expected));
     f.db.transaction(|tx| {
         tx.execute(
             "DELETE FROM audit_events WHERE audit_event_id=?1",
@@ -159,7 +159,6 @@ fn independent_audit_original_receipt_replay_never_rewrites_state_or_pruned_even
         .commit_prepared_transition(&prepare(&f, different, None)?)
         .is_err());
     drop(selected);
-    assert!(material.upgrade().is_none());
     Ok(())
 }
 

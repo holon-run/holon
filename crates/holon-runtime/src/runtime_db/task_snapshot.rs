@@ -557,6 +557,10 @@ fn canonical_observation_matches_on(
     };
     Ok(matches.unwrap_or(false))
 }
+#[derive(Debug, thiserror::Error)]
+#[error("Task normalized/payload projection mismatch: {0:?}")]
+struct TaskProjectionConflict(TaskKey);
+
 fn stored_on(connection: &Connection, agent: &str, key: &TaskKey) -> Result<Option<StoredTask>> {
     let (table, id, owner) = family_table(key.family);
     let raw: Option<(String, String)> = connection
@@ -648,11 +652,9 @@ fn stored_on(connection: &Connection, agent: &str, key: &TaskKey) -> Result<Opti
         [&key.id],
         |r| r.get(0),
     )?;
-    ensure!(
-        normalized_payload_projection(&actual, key.family)? == expected,
-        "Task normalized/payload projection mismatch: {:?}",
-        key
-    );
+    if normalized_payload_projection(&actual, key.family)? != expected {
+        return Err(TaskProjectionConflict(key.clone()).into());
+    }
     Ok(Some(StoredTask {
         fact,
         payload,

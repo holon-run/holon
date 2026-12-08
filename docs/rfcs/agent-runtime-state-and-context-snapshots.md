@@ -148,6 +148,10 @@ capture_context(state, resources, request, policy)
   paginated event/turn history) read canonical SQLite tables directly in
   read-only transactions without activating unloaded agents, mutating resident
   windows, or acquiring the global SQLite writer lock.
+- Cold Context acquisition uses `holon-storage` for row selection over the
+  transaction held by Runtime. Runtime owns scope proofs, admission budgets,
+  source closure assembly, and publication. Completion evidence is admitted
+  from borrowed SQLite text before it is decoded.
 
 ### 4. Lightweight pre-dispatch execution fencing
 

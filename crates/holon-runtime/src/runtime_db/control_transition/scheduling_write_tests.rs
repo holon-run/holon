@@ -377,7 +377,7 @@ fn original_deleting_no_state_scheduling_maintenance_is_incomplete_and_existing_
         "DELETE FROM agent_states WHERE agent_id=?1",
         [&f.key.agent_id],
     )?;
-    let mut ack = f.db.transaction(|tx| {
+    let ack = f.db.transaction(|tx| {
         let proof = scheduling::prepare_existing_scheduling_maintenance_tx(
             tx,
             &scope(&f),
@@ -420,9 +420,7 @@ fn original_deleting_no_state_scheduling_maintenance_is_incomplete_and_existing_
         )
         .map(|_| ()))
         .is_err());
-    let guards = ack.take_budget_views();
-    assert!(!guards.is_empty());
-    drop((guards, ack));
+    drop(ack);
     Ok(())
 }
 

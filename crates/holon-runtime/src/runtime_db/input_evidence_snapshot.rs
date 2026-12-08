@@ -108,6 +108,82 @@ pub(crate) enum InputEvidenceSnapshotError {
         incarnation: u64,
         message_id: String,
     },
+    /// A strictly referenced input-evidence record is missing with no
+    /// prune tombstone. Raised only from the bootstrap source, where the
+    /// same transaction confirmed the owning scope's current incarnation,
+    /// so the constructor can isolate the single owning agent (#4976);
+    /// every other reader keeps the ordinary preparation requirement.
+    #[error("input evidence strict reference unavailable without tombstone: {evidence_id}")]
+    StrictReferenceMissingWithoutTombstone {
+        agent_id: String,
+        incarnation: u64,
+        evidence_id: String,
+    },
+}
+
+/// Which certified agent-local inconsistency a constructor failure proved.
+/// The quarantine reason and fixed detail code derive from this
+/// classification (#4976).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstructorQuarantineSource {
+    /// The current provider recovery input cannot be proved (#4962).
+    ProviderRecoverySourceUnproven,
+    /// A strictly referenced input-evidence record is missing with no
+    /// prune tombstone (#4976).
+    StrictInputEvidenceReferenceMissing,
+    WorkProjectionConflict,
+    TaskProjectionConflict,
+}
+
+/// Evidence minted at the canonical read point, before the bootstrap
+/// boundary independently certifies the result of that transaction attempt.
+#[derive(Debug, thiserror::Error)]
+#[error("canonical constructor projection disagrees with its payload")]
+pub(crate) struct ScopedConstructorFailure {
+    pub(crate) agent_id: String,
+    pub(crate) incarnation: u64,
+    pub(crate) kind: ConstructorQuarantineSource,
+}
+
+impl ScopedConstructorFailure {
+    pub(super) fn for_scope(scope: &InputEvidenceScope, kind: ConstructorQuarantineSource) -> Self {
+        Self {
+            agent_id: scope.agent_id.clone(),
+            incarnation: scope.identity_incarnation,
+            kind,
+        }
+    }
+}
+
+impl InputEvidenceSnapshotError {
+    /// Typed proof that this failure is bound to one agent's current
+    /// incarnation inside the transaction that confirmed it. Adapt the
+    /// existing InputEvidence proofs to the constructor classifier.
+    pub(crate) fn certified_constructor_scope(
+        &self,
+    ) -> Option<(&str, u64, ConstructorQuarantineSource)> {
+        match self {
+            InputEvidenceSnapshotError::UnprovenCurrentRecoverySource {
+                agent_id,
+                incarnation,
+                ..
+            } => Some((
+                agent_id.as_str(),
+                *incarnation,
+                ConstructorQuarantineSource::ProviderRecoverySourceUnproven,
+            )),
+            InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
+                agent_id,
+                incarnation,
+                ..
+            } => Some((
+                agent_id.as_str(),
+                *incarnation,
+                ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing,
+            )),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn observed_projection_drift(record: &str) {
@@ -1818,11 +1894,26 @@ fn prepare_input_records_tx(
                 unavailable.insert(key);
                 continue;
             }
-            return Err(InputEvidenceSnapshotError::NeedsPreparation(format!(
-                "{}:{} unavailable without tombstone",
-                key.family.as_str(),
-                key.id
-            ))
+            // A strictly referenced record that is neither retained,
+            // tombstoned, nor covered by an explicit work-item absence is a
+            // persistent agent-local inconsistency. At bootstrap the same
+            // transaction has confirmed this scope's incarnation, so the
+            // error carries the typed proof the constructor needs to
+            // isolate this one agent (#4976); every other reader keeps the
+            // ordinary preparation requirement.
+            return Err(if fail_unproven_current {
+                InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
+                    agent_id: scope.agent_id.clone(),
+                    incarnation: scope.identity_incarnation,
+                    evidence_id: format!("{}:{}", key.family.as_str(), key.id),
+                }
+            } else {
+                InputEvidenceSnapshotError::NeedsPreparation(format!(
+                    "{}:{} unavailable without tombstone",
+                    key.family.as_str(),
+                    key.id
+                ))
+            }
             .into());
         };
         let ObservedInputQualification {

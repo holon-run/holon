@@ -44,8 +44,8 @@ fn task_evidence(
 }
 
 #[test]
-fn public_named_legacy_identity_maps_to_resolved_independent_projection() {
-    let identity = identity(
+fn project_agent_canonical_relations_covers_legacy_evidence_conflicts_and_precedence() {
+    let public_named = identity(
         "worker",
         AgentKind::Named,
         AgentVisibility::Public,
@@ -54,166 +54,174 @@ fn public_named_legacy_identity_maps_to_resolved_independent_projection() {
         None,
         None,
     );
-    let projection = RELATIONS
-        .project_agent_canonical_relations(&identity, AgentCanonicalRecordSet::default(), None)
-        .unwrap();
-
-    assert_eq!(projection.resolution, AgentCanonicalResolution::Resolved);
-    assert_eq!(projection.lineage, None);
-    assert_eq!(projection.supervision, None);
-    assert_eq!(
-        projection.durability.as_ref().unwrap().durability,
-        AgentCanonicalDurability::Persistent
-    );
-    assert_eq!(
-        projection.lifecycle_attachment.as_ref().unwrap().attachment,
-        AgentLifecycleAttachment::Independent
-    );
-    assert_eq!(
-        projection.sources.capability_policy,
-        Some(AgentCanonicalValueSource::Legacy)
-    );
-    assert_eq!(
-        projection.message_policy.as_ref().unwrap().default_effect,
-        AgentPolicyEffect::Deny
-    );
-}
-
-#[test]
-fn private_child_legacy_identity_uses_parent_and_task_evidence() {
-    let identity = identity(
-        "child",
-        AgentKind::Child,
-        AgentVisibility::Private,
-        AgentOwnership::ParentSupervised,
-        AgentProfilePreset::PrivateChild,
-        Some("parent"),
-        Some("task-child"),
-    );
-    let task = task_evidence("task-child", "parent", "child");
-    let projection = RELATIONS
-        .project_agent_canonical_relations(
-            &identity,
-            AgentCanonicalRecordSet::default(),
-            Some(&task),
+    let private_child = |parent: &str, task: &str| {
+        identity(
+            "child",
+            AgentKind::Child,
+            AgentVisibility::Private,
+            AgentOwnership::ParentSupervised,
+            AgentProfilePreset::PrivateChild,
+            Some(parent),
+            Some(task),
         )
-        .unwrap();
+    };
+    let mut conflicting_child = private_child("parent-a", "task-child");
+    conflicting_child.lineage_parent_agent_id = Some("parent-b".into());
 
-    assert_eq!(projection.resolution, AgentCanonicalResolution::Resolved);
-    assert_eq!(
-        projection.lineage.as_ref().unwrap().parent_agent_id,
-        "parent"
-    );
-    let supervision = projection.supervision.as_ref().unwrap();
-    assert_eq!(supervision.supervisor_agent_id, "parent");
-    assert_eq!(
-        supervision.delegated_from_work_item_id.as_deref(),
-        Some("work-parent")
-    );
-    assert_eq!(
-        projection.durability.as_ref().unwrap().durability,
-        AgentCanonicalDurability::Ephemeral
-    );
-    assert_eq!(
-        projection.lifecycle_attachment.as_ref().unwrap().attachment,
-        AgentLifecycleAttachment::SupervisionAttached
-    );
-}
-
-#[test]
-fn parent_supervised_legacy_identity_without_task_is_not_guessed() {
-    let identity = identity(
-        "child",
-        AgentKind::Child,
-        AgentVisibility::Private,
-        AgentOwnership::ParentSupervised,
-        AgentProfilePreset::PrivateChild,
-        Some("parent"),
-        Some("missing-task"),
-    );
-    let projection = RELATIONS
-        .project_agent_canonical_relations(&identity, AgentCanonicalRecordSet::default(), None)
-        .unwrap();
-
-    assert_eq!(
-        projection.resolution,
-        AgentCanonicalResolution::MissingEvidence
-    );
-    assert_eq!(projection.supervision, None);
-    assert_eq!(projection.durability, None);
-    assert_eq!(projection.lifecycle_attachment, None);
-}
-
-#[test]
-fn conflicting_legacy_parent_fields_are_reported() {
-    let mut identity = identity(
-        "child",
-        AgentKind::Child,
-        AgentVisibility::Private,
-        AgentOwnership::ParentSupervised,
-        AgentProfilePreset::PrivateChild,
-        Some("parent-a"),
-        Some("task-child"),
-    );
-    identity.lineage_parent_agent_id = Some("parent-b".into());
-    let task = task_evidence("task-child", "parent-a", "child");
-    let projection = RELATIONS
-        .project_agent_canonical_relations(
-            &identity,
-            AgentCanonicalRecordSet::default(),
-            Some(&task),
-        )
-        .unwrap();
-
-    assert_eq!(
-        projection.resolution,
-        AgentCanonicalResolution::Contradictory
-    );
-    assert_eq!(projection.lineage, None);
-    assert!(projection.issues.iter().any(|issue| {
-        issue.axis == AgentCanonicalRelationAxis::Lineage
-            && issue.resolution == AgentCanonicalResolution::Contradictory
-    }));
-}
-
-#[test]
-fn canonical_axis_wins_over_legacy_default() {
-    let mut identity = identity(
-        "worker",
-        AgentKind::Named,
-        AgentVisibility::Public,
-        AgentOwnership::SelfOwned,
-        AgentProfilePreset::PublicNamed,
-        None,
-        None,
-    );
-    identity.durability = Some(holon_domain::AgentDurability::Persistent);
+    let mut canonical_override = public_named.clone();
+    canonical_override.durability = Some(holon_domain::AgentDurability::Persistent);
     let canonical_durability = AgentDurabilityRecord {
         agent_id: "worker".into(),
         durability: AgentCanonicalDurability::Ephemeral,
         revision: 4,
-        created_at: identity.created_at,
+        created_at: canonical_override.created_at,
     };
-    let projection = RELATIONS
-        .project_agent_canonical_relations(
-            &identity,
+
+    let cases = [
+        (
+            "public_named_legacy",
+            public_named,
+            AgentCanonicalRecordSet::default(),
+            None,
+            AgentCanonicalResolution::Resolved,
+            None,
+            None,
+            Some(AgentCanonicalDurability::Persistent),
+            Some(AgentLifecycleAttachment::Independent),
+            Some(AgentCanonicalValueSource::Legacy),
+            None,
+        ),
+        (
+            "private_child_with_task_evidence",
+            private_child("parent", "task-child"),
+            AgentCanonicalRecordSet::default(),
+            Some(task_evidence("task-child", "parent", "child")),
+            AgentCanonicalResolution::Resolved,
+            Some("parent"),
+            Some(("parent", Some("work-parent"))),
+            Some(AgentCanonicalDurability::Ephemeral),
+            Some(AgentLifecycleAttachment::SupervisionAttached),
+            Some(AgentCanonicalValueSource::Legacy),
+            None,
+        ),
+        (
+            "parent_supervised_without_task_not_guessed",
+            private_child("parent", "missing-task"),
+            AgentCanonicalRecordSet::default(),
+            None,
+            AgentCanonicalResolution::MissingEvidence,
+            Some("parent"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            "conflicting_legacy_parent_fields",
+            conflicting_child,
+            AgentCanonicalRecordSet::default(),
+            Some(task_evidence("task-child", "parent-a", "child")),
+            AgentCanonicalResolution::Contradictory,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(AgentCanonicalRelationAxis::Lineage),
+        ),
+        (
+            "canonical_durability_wins_over_legacy",
+            canonical_override,
             AgentCanonicalRecordSet {
                 durability: Some(canonical_durability.clone()),
                 ..Default::default()
             },
             None,
-        )
-        .unwrap();
+            AgentCanonicalResolution::Contradictory,
+            None,
+            None,
+            Some(AgentCanonicalDurability::Ephemeral),
+            Some(AgentLifecycleAttachment::Independent),
+            Some(AgentCanonicalValueSource::Canonical),
+            Some(AgentCanonicalRelationAxis::Durability),
+        ),
+    ];
 
-    assert_eq!(projection.durability, Some(canonical_durability));
-    assert_eq!(
-        projection.sources.durability,
-        Some(AgentCanonicalValueSource::Canonical)
-    );
-    assert_eq!(
-        projection.resolution,
-        AgentCanonicalResolution::Contradictory
-    );
+    for (
+        case,
+        record,
+        canonical,
+        task,
+        resolution,
+        parent,
+        supervision,
+        durability,
+        attachment,
+        durability_source,
+        contradictory_axis,
+    ) in cases
+    {
+        let projection = RELATIONS
+            .project_agent_canonical_relations(&record, canonical, task.as_ref())
+            .unwrap();
+        assert_eq!(projection.resolution, resolution, "case={case}");
+        assert_eq!(
+            projection
+                .lineage
+                .as_ref()
+                .map(|r| r.parent_agent_id.as_str()),
+            parent,
+            "case={case}"
+        );
+        assert_eq!(
+            projection.supervision.as_ref().map(|r| (
+                r.supervisor_agent_id.as_str(),
+                r.delegated_from_work_item_id.as_deref()
+            )),
+            supervision,
+            "case={case}"
+        );
+        assert_eq!(
+            projection.durability.as_ref().map(|r| r.durability),
+            durability,
+            "case={case}"
+        );
+        assert_eq!(
+            projection
+                .lifecycle_attachment
+                .as_ref()
+                .map(|r| r.attachment),
+            attachment,
+            "case={case}"
+        );
+        assert_eq!(
+            projection.sources.durability, durability_source,
+            "case={case}"
+        );
+        assert_eq!(
+            projection.sources.capability_policy,
+            Some(AgentCanonicalValueSource::Legacy),
+            "case={case}"
+        );
+        assert_eq!(
+            projection.message_policy.as_ref().unwrap().default_effect,
+            AgentPolicyEffect::Deny,
+            "case={case}"
+        );
+        if case == "canonical_durability_wins_over_legacy" {
+            assert_eq!(projection.durability, Some(canonical_durability.clone()));
+        }
+        if let Some(axis) = contradictory_axis {
+            assert!(
+                projection.issues.iter().any(|issue| {
+                    issue.axis == axis
+                        && issue.resolution == AgentCanonicalResolution::Contradictory
+                }),
+                "case={case}: expected contradictory issue for {axis:?}"
+            );
+        }
+    }
 }
 
 #[test]

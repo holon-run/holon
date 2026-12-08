@@ -26,7 +26,6 @@ async fn original_attempt(
     let witness = MutationWitness::input_mutation(
         p.descriptor().command_nonce().into(),
         OriginalInputMutationAttempt::new(p.descriptor().clone()),
-        vec![],
     )?
     .with_task_stop_parent_observation(&reservations[0], p)?;
     MutationReservation::begin_all_with_witness(
@@ -56,7 +55,7 @@ async fn incomplete_delivered_lost_ack_installs_actual_queue_work_input_but_no_t
     let l = ledger()?;
     let source = source(&f, &l, false, true)?;
     incomplete(&f)?;
-    let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
+    let p = PreparedInputTransition::task_stop_result(&source.record)?;
     let (owner, mut reservations, witness) = original_attempt(&f, &p).await?;
     let InputMutationExecution::Committed { receipt, .. } = commit(&f, &p, &l)? else {
         unreachable!()
@@ -106,11 +105,7 @@ async fn incomplete_delivered_lost_ack_installs_actual_queue_work_input_but_no_t
         )?,
         "Known Scheduling must be the current SQL coverage, not a previous publication"
     );
-    let queue_guard = runtime
-        .task_stop_queue_metadata_test_weak()
-        .context("new Queue container guard missing")?;
     let held_runtime = runtime.clone();
-    assert!(queue_guard.upgrade().is_some());
     let input = inputs.capture_for_request(
         &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
             query: None,
@@ -150,16 +145,8 @@ async fn incomplete_delivered_lost_ack_installs_actual_queue_work_input_but_no_t
         scheduling,
     ));
     drop(published);
-    assert!(
-        queue_guard.upgrade().is_some(),
-        "saved facts must retain Queue metadata after publication"
-    );
     drop(known);
     drop(held_runtime);
-    assert!(
-        queue_guard.upgrade().is_none(),
-        "last saved facts releases Queue container guard"
-    );
     let count: i64 = f.db.connection()?.query_row(
         "SELECT COUNT(*) FROM input_mutation_receipts WHERE command_nonce=?1",
         [p.descriptor().command_nonce()],
@@ -176,7 +163,7 @@ async fn incomplete_delivered_bad_large_state_keeps_unknown_and_releases_failed_
     let full = ledger()?;
     let source = source(&f, &full, false, false)?;
     incomplete(&f)?;
-    let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &full)?;
+    let p = PreparedInputTransition::task_stop_result(&source.record)?;
     let (owner, mut reservations, witness) = original_attempt(&f, &p).await?;
     commit(&f, &p, &full)?;
     witness.finish_original_attempt();
@@ -188,7 +175,6 @@ async fn incomplete_delivered_bad_large_state_keeps_unknown_and_releases_failed_
     limits.history_per_agent_bytes = 1024 * 1024;
     limits.pending_per_agent_bytes = 4096;
     let limited = InputEvidenceBudgetLedger::new(limits)?;
-    let baseline = limited.report()?.observed_bytes;
     let error = recover(&f, &mut reservations, &limited)
         .err()
         .context("large State accepted")?;
@@ -201,7 +187,6 @@ async fn incomplete_delivered_bad_large_state_keeps_unknown_and_releases_failed_
     );
     assert!(owner.capture().is_err());
     assert!(reservations[0].recovery()?.unwrap().known.is_none());
-    assert_eq!(limited.report()?.observed_bytes, baseline);
     Ok(())
 }
 #[tokio::test]
@@ -211,7 +196,7 @@ async fn observed_sparse_result_replay_installs_current_domains_without_old_noti
     let l = ledger()?;
     let source = source(&f, &l, false, false)?;
     incomplete(&f)?;
-    let p = PreparedInputTransition::task_stop_result(&source.record, &request(), &l)?;
+    let p = PreparedInputTransition::task_stop_result(&source.record)?;
     commit(&f, &p, &l)?;
     let (_owner, mut reservations, witness) = original_attempt(&f, &p).await?;
     let InputMutationExecution::Replayed { .. } = commit(&f, &p, &l)? else {
@@ -287,13 +272,10 @@ async fn metadata_only_incomplete_phase_keeps_pre_sql_observation_without_readin
         stops::TaskStopProgressAction::PhysicalAttention {
             reason: "original monitor still being drained".into(),
         },
-        &request(),
-        &l,
     )?;
     let witness = MutationWitness::input_mutation(
         phase.descriptor().command_nonce().into(),
         OriginalInputMutationAttempt::new(phase.descriptor().clone()),
-        vec![],
     )?
     .with_task_stop_parent_observation(&reservation, &phase)?;
     let mut reservations = vec![reservation];
