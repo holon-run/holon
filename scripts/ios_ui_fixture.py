@@ -1435,11 +1435,9 @@ with fixture_directory(repo) as root:
                 cases = [("testDisconnectedEnglishLight", "large"),
                          ("testDisconnectedChineseDarkAccessibilitySize", MAXIMUM_TEXT_SIZE),
                          ("testPairingPreviewStaysOfflineAndCanCancel", "large"),
-                         # Login consent precedes every connection attempt, so the
-                         # gate is asserted before credentials exist on the device.
-                         ("testLoginConsentPrecedesAnyConnection", "large"),
-                         # A bare host must normalize to https and hit the gate.
-                         ("testBareHostAddressReachesConsentPrompt", "large"),
+                         # One launch checks the consent gate for both address forms
+                         # before authenticated cases install credentials.
+                         ("testLoginConsentPrecedesAnyConnectionForHTTPSAndBareHost", "large"),
                          # A saved-profile launch must keep the address entry reachable.
                          ("testSavedProfileLaunchOffersChangeAddress", "large"),
                          # Authenticate through shipped onboarding before diagnostics.

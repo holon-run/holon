@@ -64,27 +64,28 @@ final class AppRouterTests: XCTestCase {
     }
 
     func testCurrentRosterMissClearsPendingAndPersistedBookmark() {
-        withSavedRoute { router, preferences in
-            router.restore(agents: [agent("other")], authoritative: false)
-            router.restore(agents: [agent("other")], authoritative: true)
-            XCTAssertTrue(router.path.isEmpty)
-            XCTAssertNil(preferences.data(forKey: bookmarkKey))
-            router.restore(agents: [agent()], authoritative: false)
-            XCTAssertTrue(router.path.isEmpty)
-            let relaunched = AppRouter(preferences: preferences)
-            relaunched.activate(partition())
-            relaunched.restore(agents: [agent()], authoritative: false)
-            XCTAssertTrue(relaunched.path.isEmpty)
-        }
-    }
-
-    func testCurrentEmptyRosterRejectsPendingBookmark() {
-        withSavedRoute { router, preferences in
-            router.restore(agents: [], authoritative: true)
-            router.remember()
-            XCTAssertNil(preferences.data(forKey: bookmarkKey))
-            router.restore(agents: [agent()], authoritative: true)
-            XCTAssertTrue(router.path.isEmpty)
+        for (scenario, roster) in [("Nonempty roster missing saved agent", [agent("other")]),
+                                   ("Empty roster", [])] {
+            XCTContext.runActivity(named: scenario) { _ in
+                withSavedRoute { router, preferences in
+                    if !roster.isEmpty {
+                        router.restore(agents: roster, authoritative: false)
+                    }
+                    router.restore(agents: roster, authoritative: true)
+                    XCTAssertTrue(router.path.isEmpty)
+                    XCTAssertNil(preferences.data(forKey: bookmarkKey))
+                    router.remember()
+                    XCTAssertNil(preferences.data(forKey: bookmarkKey))
+                    router.restore(agents: [agent()], authoritative: false)
+                    XCTAssertTrue(router.path.isEmpty)
+                    router.restore(agents: [agent()], authoritative: true)
+                    XCTAssertTrue(router.path.isEmpty)
+                    let relaunched = AppRouter(preferences: preferences)
+                    relaunched.activate(partition())
+                    relaunched.restore(agents: [agent()], authoritative: false)
+                    XCTAssertTrue(relaunched.path.isEmpty)
+                }
+            }
         }
     }
 
