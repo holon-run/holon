@@ -3,6 +3,14 @@
 use super::*;
 use crate::runtime_db::control_transition::{ControlInvocation, ControlKey, ControlSource};
 
+pub(crate) fn queued_control_action(body: &MessageBody) -> Option<ControlAction> {
+    match body {
+        MessageBody::Text { text } if text == "start" => Some(ControlAction::Start),
+        MessageBody::Text { text } if text == "stop" => Some(ControlAction::Stop),
+        _ => None,
+    }
+}
+
 impl RuntimeHandle {
     /// Only a Host-owned, already-admitted retirement handoff calls this path.
     pub(crate) async fn apply_host_admitted_control(

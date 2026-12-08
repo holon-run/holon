@@ -2,6 +2,7 @@ use super::message_dispatch::MessageDispatchPlan;
 use super::*;
 use crate::domain::execution_protocol::ExecutionBinding;
 use crate::host::context_resources::ContextResourceWritersActive;
+use crate::queue::provider_recovery_replay_root;
 use crate::runtime_db::RuntimeStateTransitionConflict;
 use crate::types::ExecutionAdmissionProvenance;
 
@@ -64,10 +65,11 @@ impl TaskResultReplayProjection {
     }
 }
 
+#[cfg(holon_lib_test_shard = "a")]
 fn select_queue_message<'a>(
     queue: &'a crate::queue::RuntimeQueue,
     wait_trigger_message_ids: &std::collections::BTreeSet<String>,
-) -> (Option<&'a MessageEnvelope>, bool) {
+) -> (Option<&'a crate::queue::QueuedInput>, bool) {
     select_queue_message_excluding(queue, wait_trigger_message_ids, &Default::default())
 }
 
@@ -75,32 +77,30 @@ fn select_queue_message_excluding<'a>(
     queue: &'a crate::queue::RuntimeQueue,
     wait_trigger_message_ids: &std::collections::BTreeSet<String>,
     parked: &std::collections::BTreeSet<String>,
-) -> (Option<&'a MessageEnvelope>, bool) {
-    let head = queue.peek_next_matching(|message| !parked.contains(&message.id));
-    if head.is_some_and(|message| {
-        message.priority == Priority::Interject
-            || message.delivery_surface == Some(crate::types::MessageDeliverySurface::TaskRejoin)
+) -> (Option<&'a crate::queue::QueuedInput>, bool) {
+    let head = queue.select(|entry| !parked.contains(&entry.id));
+    if head.is_some_and(|item| {
+        item.selection.priority == Priority::Interject || item.selection.task_rejoin
     }) {
         return (head, false);
     }
     let mut task_rejoin_barrier_reached = false;
-    if let Some(message) = queue.peek_next_matching(|message| {
-        if parked.contains(&message.id) {
+    if let Some(entry) = queue.select(|entry| {
+        if parked.contains(&entry.id) {
             return false;
         }
         if task_rejoin_barrier_reached {
             return false;
         }
-        if wait_trigger_message_ids.contains(&message.id) {
+        if wait_trigger_message_ids.contains(&entry.id) {
             return true;
         }
-        if message.delivery_surface == Some(crate::types::MessageDeliverySurface::TaskRejoin) {
+        if entry.task_rejoin {
             task_rejoin_barrier_reached = true;
-            return false;
         }
         false
     }) {
-        return (Some(message), true);
+        return (Some(entry), true);
     }
     (head, false)
 }
@@ -108,17 +108,6 @@ fn select_queue_message_excluding<'a>(
 /// Bounded read window for finding the unsettled obligation that owns the
 /// scheduler's recovery-root ordering boost.
 const CHARGED_ROOT_SETTLEMENT_LIMIT: usize = 8;
-
-/// Root message id recorded in a model_lineage_recovery message's provider
-/// recovery directive, if the directive carries one.
-fn provider_recovery_replay_root(message: &MessageEnvelope) -> Option<&str> {
-    message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("provider_recovery"))
-        .and_then(|directive| directive.get("root_message_id"))
-        .and_then(serde_json::Value::as_str)
-}
 
 pub(super) enum RunLoopPoll {
     Shutdown,
@@ -299,6 +288,7 @@ pub(super) enum StaleRunProjectionReconciliation {
 #[derive(Clone)]
 struct QueueCandidate {
     message: MessageEnvelope,
+    selection: Option<crate::runtime_db::queue_source::PendingClaimSelection>,
     prior_state: AgentState,
     wait_obligation: bool,
     provider_parked: std::collections::BTreeSet<String>,
@@ -339,8 +329,8 @@ impl WaitingReplyQueue {
         }
         mutation
             .queue
-            .shared_messages()
-            .any(|message| !self.ids.contains(&message.id))
+            .selections()
+            .any(|entry| !self.ids.contains(&entry.id))
     }
 }
 
@@ -360,50 +350,145 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         guard: &mut super::state_mutation::RuntimeMutation,
         waits: &std::collections::BTreeSet<String>,
         parked: &std::collections::BTreeSet<String>,
-    ) -> Result<(Option<MessageEnvelope>, bool)> {
-        let has_provider_recovery = guard.queue.shared_messages().any(|message| {
-            super::turn::TurnModelSelection::message_has_provider_recovery_provenance(message)
-        });
-        let source = has_provider_recovery
-            .then(|| {
-                guard
-                    .queue
-                    .shared_messages()
-                    .find(|message| {
-                        !parked.contains(&message.id)
-                            && scheduler::runtime_owned_internal_followup(message)
-                            && matches!(
-                                &message.origin,
-                                MessageOrigin::System { subsystem }
-                                    if subsystem == "task_result_recovery"
-                            )
-                    })
-                    .cloned()
-            })
-            .flatten();
-        let recovery = if let Some(source) = source {
-            Some(
-                guard
-                    .prepare_scheduler_read(
-                        Some(&source),
-                        Default::default(),
-                        std::collections::BTreeSet::from([source.id.clone()]),
+    ) -> Result<(
+        Option<crate::runtime_db::queue_source::PreparedQueueClaimSource>,
+        bool,
+    )> {
+        use crate::runtime_db::queue_source::{PendingSourceRead, PreparedQueueClaimSource};
+
+        let db = &self.runtime.inner.runtime_db;
+        let scope = guard.input_evidence_scope();
+        let mut stale_attempts = 0;
+        let (head, wait_obligation) = loop {
+            let (head, wait_obligation) =
+                select_queue_message_excluding(&guard.queue, waits, parked);
+            let Some(head) = head else {
+                return Ok((None, wait_obligation));
+            };
+            use crate::runtime_db::{persistence_certainty, PersistenceCertainty};
+
+            let mut id = head.selection.id.clone();
+            let mut read = db.selected_pending_source(&scope, &id)?;
+            if let PendingSourceRead::Verified(source) = read {
+                if let Some(recovery_id) = self.attached_recovery_candidate(
+                    &guard.queue,
+                    parked,
+                    &source.message,
+                    wait_obligation,
+                )? {
+                    if recovery_id == id {
+                        let precedes =
+                            self.attached_recovery_precedes(&source.message, &source.message)?;
+                        return Ok((Some(source), precedes));
+                    }
+                    read = db.selected_pending_source(&scope, &recovery_id)?;
+                    if let PendingSourceRead::Verified(replay) = read {
+                        if self.attached_recovery_precedes(&source.message, &replay.message)? {
+                            return Ok((Some(replay), true));
+                        }
+                        return Ok((Some(source), wait_obligation));
+                    }
+                    id = recovery_id;
+                } else {
+                    break (source, wait_obligation);
+                }
+            }
+            match read {
+                PendingSourceRead::Verified(..) => unreachable!("verified input resolved above"),
+                PendingSourceRead::NotPending => {
+                    if guard.reconcile_unclaimable_queue_source(&id).await? {
+                        stale_attempts = 0;
+                        continue;
+                    }
+                }
+                PendingSourceRead::Rejected(reason, version) => {
+                    let result = db.quarantine_rejected_pending_source(
+                        &scope,
+                        &id,
+                        &version,
+                        reason,
                         self.runtime.now(),
-                    )
-                    .await?,
-            )
-        } else {
-            None
+                    );
+                    let committed = match result {
+                        Ok(changed) => changed,
+                        Err(error)
+                            if persistence_certainty(&error)
+                                == Some(PersistenceCertainty::Indeterminate) =>
+                        {
+                            if !db
+                                .rejected_pending_source_quarantine_committed(&scope, &id, reason)?
+                            {
+                                return Err(error);
+                            }
+                            true
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if committed {
+                        anyhow::ensure!(
+                            guard.reconcile_unclaimable_queue_source(&id).await?,
+                            "committed queue quarantine is not terminal"
+                        );
+                        stale_attempts = 0;
+                        continue;
+                    }
+                }
+            }
+            stale_attempts += 1;
+            anyhow::ensure!(
+                stale_attempts < super::ENQUEUE_AGENT_STATE_MAX_ATTEMPTS,
+                "selected queue entry changed during source proof"
+            );
         };
-        let (message, obligation) = self.select_runtime_queue_message_from_queue(
-            &guard.queue,
-            waits,
-            parked,
-            recovery.as_ref(),
-        )?;
-        Ok((message.cloned(), obligation))
+        let has_provider_recovery = !wait_obligation
+            && head.message.priority != Priority::Interject
+            && !crate::wake_contract::has_operator_queue_authority(&head.message)
+            && super::turn::TurnModelSelection::message_has_provider_recovery_provenance(
+                &head.message,
+            );
+        if !has_provider_recovery {
+            return Ok((Some(head), wait_obligation));
+        }
+        if let Some(id) = Self::recovery_scanner_candidate(&guard.queue, parked, &head.message) {
+            let id = id.to_owned();
+            if let PendingSourceRead::Verified(source) = db.selected_pending_source(&scope, &id)? {
+                if Self::is_recovery_scanner_for(&source.message, &head.message) {
+                    let recovery = guard
+                        .prepare_scheduler_read(
+                            Some(&source.message),
+                            Default::default(),
+                            std::collections::BTreeSet::from([id]),
+                            self.runtime.now(),
+                        )
+                        .await?;
+                    if super::task_reads::task_result_recovery_deliverable(
+                        &source.message,
+                        &recovery.tasks,
+                        &recovery.work,
+                        &recovery.recovered_replies,
+                    )? {
+                        return Ok((Some(source), true));
+                    }
+                }
+            }
+        }
+        if let Some(root) = self.charged_recovery_root_message_id(&head.message) {
+            if let Some(id) =
+                Self::charged_recovery_candidate(&guard.queue, parked, &head.message, &root)
+            {
+                if let PendingSourceRead::Verified(replay) =
+                    db.selected_pending_source(&scope, id)?
+                {
+                    if Self::is_charged_recovery_for(&replay.message, &head.message, &root) {
+                        return Ok((Some(replay), true));
+                    }
+                }
+            }
+        }
+        Ok((Some(head), wait_obligation))
     }
 
+    #[cfg(holon_lib_test_shard = "a")]
     fn select_runtime_queue_message_from_queue<'q>(
         &self,
         queue: &'q crate::queue::RuntimeQueue,
@@ -411,140 +496,181 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         parked: &std::collections::BTreeSet<String>,
         recovery: Option<&super::state_mutation::PreparedSchedulerRead>,
     ) -> Result<(Option<&'q MessageEnvelope>, bool)> {
-        let selected = if parked.is_empty() {
+        let (selected, wait_obligation) = if parked.is_empty() {
             select_queue_message(queue, waits)
         } else {
             select_queue_message_excluding(queue, waits, parked)
         };
-        if selected.1
-            || selected.0.is_none_or(|message| {
-                message.priority == Priority::Interject
-                    || crate::wake_contract::has_operator_queue_authority(message)
-            })
-        {
+        let selected = (
+            selected
+                .map(|entry| {
+                    entry
+                        .envelope()
+                        .context("selected queue entry needs a canonical source read")
+                })
+                .transpose()?,
+            wait_obligation,
+        );
+        let Some(head) = selected.0 else {
+            return Ok(selected);
+        };
+        if let Some(id) = self.attached_recovery_candidate(queue, parked, head, wait_obligation)? {
+            if let Some(replay) = queue.peek_next_matching(|message| message.id == id) {
+                if self.attached_recovery_precedes(head, replay)? {
+                    return Ok((Some(replay), true));
+                }
+            }
             return Ok(selected);
         }
-        let provider_recovery = selected.0.filter(|message| {
-            super::turn::TurnModelSelection::message_has_provider_recovery_provenance(message)
-        });
-        if let Some(message) = selected.0 {
-            if !crate::wake_contract::is_agent_message(message)
-                && provider_recovery.is_none()
-                && self
-                    .runtime
-                    .inner
-                    .runtime_db
-                    .task_result_settlements()
-                    .interrupted_admitted_result_anchor(
-                        &message.agent_id,
-                        &message.id,
-                        self.runtime.now(),
-                    )?
-                    .is_none()
-            {
-                return Ok(selected);
-            }
-        }
-        // A recovered, already attached snapshot precedes fresh ordinary input.
-        // This is selection only; canonical admission still validates its source.
-        if let Some(id) = self.runtime.idle_batch_recovery_message(queue)? {
-            if !parked.contains(&id) {
-                let replay = queue.peek_next_matching(|message| message.id == id);
-                if let Some(retry) = provider_recovery {
-                    let Some(replay) = replay else {
-                        return Ok(selected);
-                    };
-                    let result_id = replay
-                        .source_refs
-                        .get("task_result_message_id")
-                        .unwrap_or(&replay.id);
-                    // Older provider lineages must not starve an attached result
-                    // snapshot for this owner, including its final charged root.
-                    if retry.work_item_id != replay.work_item_id
-                        || self
-                            .runtime
-                            .inner
-                            .runtime_db
-                            .task_result_settlements()
-                            .interrupted_admitted_result_anchor(
-                                &replay.agent_id,
-                                result_id,
-                                self.runtime.now(),
-                            )?
-                            .as_deref()
-                            != Some(id.as_str())
-                    {
-                        return Ok(selected);
-                    }
-                }
-                return Ok((replay, true));
-            }
-        }
-        if let Some(retry) = provider_recovery {
-            let source = queue.peek_next_matching(|message| {
-                message.priority == Priority::Interject
-                    || crate::wake_contract::has_operator_queue_authority(message)
-                    || (message.agent_id == retry.agent_id
-                        && message.work_item_id == retry.work_item_id
-                        && !parked.contains(&message.id)
-                        && scheduler::runtime_owned_internal_followup(message)
-                        && matches!(
-                            &message.origin,
-                            MessageOrigin::System { subsystem } if subsystem == "task_result_recovery"
-                        ))
-            });
-            if let Some(source) = source {
-                // New scanner roots need admission opportunities too, not only
-                // attached snapshots, but cannot cross operator/interject input.
-                if source.priority != Priority::Interject
-                    && !crate::wake_contract::has_operator_queue_authority(source)
-                    && {
-                        let read = recovery
-                            .context("queue recovery selection omitted qualified Task/Work")?;
-                        super::task_reads::task_result_recovery_deliverable(
+        if !wait_obligation
+            && head.priority != Priority::Interject
+            && !crate::wake_contract::has_operator_queue_authority(head)
+            && super::turn::TurnModelSelection::message_has_provider_recovery_provenance(head)
+        {
+            if let Some(id) = Self::recovery_scanner_candidate(queue, parked, head) {
+                if let Some(source) = queue.peek_next_matching(|message| message.id == id) {
+                    let read =
+                        recovery.context("queue recovery selection omitted qualified Task/Work")?;
+                    if Self::is_recovery_scanner_for(source, head)
+                        && super::task_reads::task_result_recovery_deliverable(
                             source,
                             &read.tasks,
                             &read.work,
                             &read.recovered_replies,
                         )?
+                    {
+                        return Ok((Some(source), true));
                     }
-                {
-                    return Ok((Some(source), true));
                 }
             }
-            // Older provider lineages must not starve the settlement's charged
-            // recovery root: the root's model_lineage replay carries the root's
-            // message id in its directive, and the unsettled settlement records
-            // the latest charged root attempt. Boosting only the ordering keeps
-            // the replay's episode and queue-parking gates in charge of timing.
-            if let Some(root) = self.charged_recovery_root_message_id(retry) {
-                let replay = queue.peek_next_matching(|message| {
-                    message.priority == Priority::Interject
-                        || message.authority_class == AuthorityClass::OperatorInstruction
-                        || (message.agent_id == retry.agent_id
-                            && message.work_item_id == retry.work_item_id
-                            && !parked.contains(&message.id)
-                            && scheduler::runtime_owned_internal_followup(message)
-                            && matches!(
-                                &message.origin,
-                                MessageOrigin::System { subsystem }
-                                    if subsystem == "model_lineage_recovery"
-                            )
-                            && provider_recovery_replay_root(message) == Some(root.as_str()))
-                });
-                if let Some(replay) = replay {
-                    // Like the recovery-root boost, the charged replay cannot
-                    // cross operator/interject input: the scan stops at the
-                    // first such message, parked or not, and refuses the boost.
-                    if replay.priority != Priority::Interject
-                        && replay.authority_class != AuthorityClass::OperatorInstruction
-                    {
-                        return Ok((Some(replay), true));
+            if let Some(root) = self.charged_recovery_root_message_id(head) {
+                if let Some(id) = Self::charged_recovery_candidate(queue, parked, head, &root) {
+                    if let Some(replay) = queue.peek_next_matching(|message| message.id == id) {
+                        if Self::is_charged_recovery_for(replay, head, &root) {
+                            return Ok((Some(replay), true));
+                        }
                     }
                 }
             }
         }
         Ok(selected)
+    }
+
+    fn attached_recovery_candidate(
+        &self,
+        queue: &crate::queue::RuntimeQueue,
+        parked: &std::collections::BTreeSet<String>,
+        head: &MessageEnvelope,
+        wait_obligation: bool,
+    ) -> Result<Option<String>> {
+        if wait_obligation
+            || head.priority == Priority::Interject
+            || crate::wake_contract::has_operator_queue_authority(head)
+        {
+            return Ok(None);
+        }
+        if !crate::wake_contract::is_agent_message(head)
+            && !super::turn::TurnModelSelection::message_has_provider_recovery_provenance(head)
+            && self
+                .runtime
+                .inner
+                .runtime_db
+                .task_result_settlements()
+                .interrupted_admitted_result_anchor(&head.agent_id, &head.id, self.runtime.now())?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        // A recovered, already attached snapshot precedes fresh ordinary input.
+        Ok(self
+            .runtime
+            .idle_batch_recovery_message(queue)?
+            .filter(|id| !parked.contains(id)))
+    }
+
+    fn attached_recovery_precedes(
+        &self,
+        head: &MessageEnvelope,
+        replay: &MessageEnvelope,
+    ) -> Result<bool> {
+        if !super::turn::TurnModelSelection::message_has_provider_recovery_provenance(head) {
+            return Ok(true);
+        }
+        let result_id = replay
+            .source_refs
+            .get("task_result_message_id")
+            .unwrap_or(&replay.id);
+        Ok(head.work_item_id == replay.work_item_id
+            && self
+                .runtime
+                .inner
+                .runtime_db
+                .task_result_settlements()
+                .interrupted_admitted_result_anchor(
+                    &replay.agent_id,
+                    result_id,
+                    self.runtime.now(),
+                )?
+                .as_deref()
+                == Some(replay.id.as_str()))
+    }
+
+    fn recovery_scanner_candidate<'q>(
+        queue: &'q crate::queue::RuntimeQueue,
+        parked: &std::collections::BTreeSet<String>,
+        retry: &MessageEnvelope,
+    ) -> Option<&'q str> {
+        queue
+            .selections()
+            .take_while(|entry| entry.priority != Priority::Interject && !entry.operator_barrier)
+            .find(|entry| {
+                entry.result_scanner
+                    && entry.recovery_owner == retry.work_item_id
+                    && !parked.contains(&entry.id)
+            })
+            .map(|entry| entry.id.as_str())
+    }
+
+    fn charged_recovery_candidate<'q>(
+        queue: &'q crate::queue::RuntimeQueue,
+        parked: &std::collections::BTreeSet<String>,
+        retry: &MessageEnvelope,
+        root: &str,
+    ) -> Option<&'q str> {
+        queue
+            .selections()
+            .take_while(|entry| entry.priority != Priority::Interject && !entry.operator_label)
+            .find(|entry| {
+                entry.lineage_root.as_deref() == Some(root)
+                    && entry.recovery_owner == retry.work_item_id
+                    && !parked.contains(&entry.id)
+            })
+            .map(|entry| entry.id.as_str())
+    }
+
+    fn is_recovery_scanner_for(source: &MessageEnvelope, retry: &MessageEnvelope) -> bool {
+        source.priority != Priority::Interject
+            && !crate::wake_contract::has_operator_queue_authority(source)
+            && source.agent_id == retry.agent_id
+            && source.work_item_id == retry.work_item_id
+            && scheduler::runtime_owned_internal_followup(source)
+            && matches!(&source.origin, MessageOrigin::System { subsystem }
+                if subsystem == "task_result_recovery")
+    }
+
+    fn is_charged_recovery_for(
+        replay: &MessageEnvelope,
+        retry: &MessageEnvelope,
+        root: &str,
+    ) -> bool {
+        replay.priority != Priority::Interject
+            && replay.authority_class != AuthorityClass::OperatorInstruction
+            && replay.agent_id == retry.agent_id
+            && replay.work_item_id == retry.work_item_id
+            && scheduler::runtime_owned_internal_followup(replay)
+            && matches!(&replay.origin, MessageOrigin::System { subsystem }
+                if subsystem == "model_lineage_recovery")
+            && provider_recovery_replay_root(replay) == Some(root)
     }
 
     /// Message id of the settlement's latest charged recovery root, if that
@@ -583,7 +709,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             .select_runtime_queue_message(guard, &waits, &candidate.provider_parked)
             .await?;
         Ok(
-            selected.is_some_and(|message| message.id == candidate.message.id)
+            selected.is_some_and(|source| source.message.id == candidate.message.id)
                 && obligation == candidate.wait_obligation,
         )
     }
@@ -952,13 +1078,13 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             return Ok(None);
         }
         // A new input or changed publication requires a fresh poll.
-        for message in guard.queue.shared_messages() {
-            if !waiting.ids.contains(&message.id)
+        for item in guard.queue.selections() {
+            if !waiting.ids.contains(&item.id)
                 && self
                     .runtime
                     .inner
                     .runtime_db
-                    .provider_queue_parking(&message.agent_id, &message.id)?
+                    .provider_queue_parking(&guard.state.id, &item.id)?
                     .is_none_or(|parking| parking.not_before <= self.runtime.now())
             {
                 return Ok(None);
@@ -1084,16 +1210,18 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     )
                     .await?;
                 let Some(message) = message else {
-                    if let Some(head) = guard
+                    let head_id = guard
                         .queue
-                        .peek()
+                        .selections()
+                        .next()
                         .filter(|head| !waiting.ids.contains(&head.id))
-                    {
+                        .map(|head| head.id.clone());
+                    if let Some(head_id) = head_id {
                         // The diagnostic observes one same-view qualified Queue body;
                         // it does not fall back to an unscoped history read.
                         let entry = self
                             .runtime
-                            .with_idle_read(Some(&guard.state), |read| read.queue(&head.id))?;
+                            .with_idle_read(Some(&guard.state), |read| read.queue(&head_id))?;
                         if let Some(entry) = entry {
                             let event = self.pending_queue_head_starved_advisory_if_due(
                                 &entry,
@@ -1115,7 +1243,8 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     return Ok(poll);
                 };
                 QueueCandidate {
-                    message,
+                    message: *message.message,
+                    selection: Some(message.selection),
                     prior_state: guard.state.clone(),
                     wait_obligation,
                     provider_parked: provider_parked.clone(),
@@ -1227,7 +1356,23 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             }
             return Ok(PrepareMessageOutcome::Replan);
         }
+        let selection = candidate.selection.as_ref();
+        let prior_plain_delivery = selection.and_then(|proof| proof.prior_plain_delivery.as_ref());
+        let plain_delivery = prior_plain_delivery.is_some()
+            || selection.is_some_and(|proof| proof.plain_delivery_reason.is_some());
         let mut persisted_message = candidate.message.clone();
+        if plain_delivery {
+            // This is a dispatch copy, never the canonical message or its CAS.
+            persisted_message.turn_id = None;
+            persisted_message.work_item_id = None;
+            persisted_message.task_id = None;
+            persisted_message.trigger_kind = None;
+            persisted_message.source_refs.clear();
+            persisted_message.correlation_id = None;
+            persisted_message.causation_id = None;
+            persisted_message.routing_context = None;
+            persisted_message.metadata = None;
+        }
         #[cfg(feature = "recovery-acceptance")]
         if super::recovery_acceptance::hold_task_result(self.runtime, &candidate.message)? {
             // Park only this original source before planning/claiming. The
@@ -1267,23 +1412,28 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         } else {
             false
         };
-        match self
-            .runtime
-            .reconcile_agent_message_reply(&persisted_message)
-            .await?
-        {
-            super::tasks::ReplyReconciliation::Ready => {}
-            super::tasks::ReplyReconciliation::Changed => return Ok(PrepareMessageOutcome::Replan),
-            // Receipt attachment notifies the scheduler. This is an in-flight
-            // producer, not a failed canonical claim or a poison queue head.
-            super::tasks::ReplyReconciliation::WaitingForReceipt => {
-                return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::AuthorityBlocked))
+        if !plain_delivery {
+            match self
+                .runtime
+                .reconcile_agent_message_reply(&persisted_message)
+                .await?
+            {
+                super::tasks::ReplyReconciliation::Ready => {}
+                super::tasks::ReplyReconciliation::Changed => {
+                    return Ok(PrepareMessageOutcome::Replan)
+                }
+                // Receipt attachment notifies the scheduler. This is an in-flight
+                // producer, not a failed canonical claim or a poison queue head.
+                super::tasks::ReplyReconciliation::WaitingForReceipt => {
+                    return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::AuthorityBlocked));
+                }
             }
         }
         // Reply reconciliation can reenter the owner. From this point onward
         // all Work/Wait derivation and the claim reuse one reservation.
         let mut planning_guard = Some(self.runtime.begin_mutation().await?);
-        let reply_role = if crate::wake_contract::is_agent_message(&persisted_message)
+        let reply_role = if !plain_delivery
+            && crate::wake_contract::is_agent_message(&persisted_message)
             && persisted_message.work_item_id.is_none()
         {
             Some(
@@ -1327,14 +1477,18 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         let projection = &read.projection;
         let prior_closure =
             RuntimeHandle::closure_decision_from_projection(&read.state, projection, None)?;
-        let mut dispatch_plan = self.runtime.build_message_dispatch_plan_from_captured(
-            &persisted_message,
-            prior_closure,
-            &read.state,
-            inputs,
-            &read.work,
-            &read.tasks,
-        )?;
+        let mut dispatch_plan = if plain_delivery {
+            super::message_dispatch::MessageDispatchPlan::plain_queue_delivery(prior_closure)
+        } else {
+            self.runtime.build_message_dispatch_plan_from_captured(
+                &persisted_message,
+                prior_closure,
+                &read.state,
+                inputs,
+                &read.work,
+                &read.tasks,
+            )?
+        };
         let continuation_decision = scheduler::decide_next_action(
             projection,
             scheduler::SchedulerBoundary::RunLoop,
@@ -1345,19 +1499,35 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             },
         );
         let mut claim_observation = CanonicalClaimObservation::default();
-        let mut canonical_claim = match self.canonical_activation_plan(
-            projection,
-            &persisted_message,
-            &dispatch_plan,
-            continuation_decision.model_reentry,
-            &mut claim_observation,
-            inputs,
-            &read.work,
-            &read.state,
-            &read.triggers.records,
-            &read.tasks,
-            &read.recovered_replies,
-        ) {
+        let claim = if plain_delivery {
+            self.plan_canonical_lifecycle_activation_claim(
+                &persisted_message,
+                scheduler::CanonicalActivationScenario::LifecycleExternalNudge {
+                    agent_id: persisted_message.agent_id.clone(),
+                },
+                inputs.execution_state_if_initialized()?,
+                crate::domain::scheduler::SchedulerScenarioClass::Delivery,
+                None,
+                inputs,
+                &read.work,
+                &read.tasks,
+            )
+        } else {
+            self.canonical_activation_plan(
+                projection,
+                &persisted_message,
+                &dispatch_plan,
+                continuation_decision.model_reentry,
+                &mut claim_observation,
+                inputs,
+                &read.work,
+                &read.state,
+                &read.triggers.records,
+                &read.tasks,
+                &read.recovered_replies,
+            )
+        };
+        let mut canonical_claim = match claim {
             Ok(CanonicalClaimOutcome::ReduceOnly) => None,
             Ok(CanonicalClaimOutcome::ConsumeSettledRecoverySource) => {
                 drop(planning_guard.take());
@@ -1444,9 +1614,46 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 return Err(error);
             }
         };
+        if let Some(decision) = prior_plain_delivery {
+            let execution = inputs
+                .execution_state_if_initialized()?
+                .context("plain queue replay has no canonical execution state")?;
+            let plan = canonical_claim
+                .as_ref()
+                .context("plain queue replay has no Claim")?;
+            let mut cursor =
+                plan.execution_protocol
+                    .commands
+                    .iter()
+                    .find_map(|command| match command {
+                        crate::domain::execution_protocol::ExecutionProtocolCommand::Admit(
+                            admission,
+                        ) => admission.attempt.recovery_of_attempt_id.as_deref(),
+                        _ => None,
+                    });
+            let mut found = false;
+            for _ in 0..execution.attempts.len() {
+                let Some(attempt) = cursor.and_then(|id| execution.attempts.get(id)) else {
+                    break;
+                };
+                if attempt.source_message_id.as_deref() != Some(persisted_message.id.as_str()) {
+                    break;
+                }
+                if attempt.attempt_id == decision.activation_id {
+                    found = attempt.recovery_of_attempt_id.is_none();
+                    break;
+                }
+                cursor = attempt.recovery_of_attempt_id.as_deref();
+            }
+            anyhow::ensure!(
+                found,
+                "plain queue replay does not descend from its original Claim"
+            );
+        }
         let settle_reducer_only_wait =
             canonical_claim.is_none() && persisted_message.kind == MessageKind::TaskResult;
-        let wait_transition = (canonical_claim.is_some() || settle_reducer_only_wait)
+        let wait_transition = (!plain_delivery
+            && (canonical_claim.is_some() || settle_reducer_only_wait))
             .then(|| {
                 self.runtime
                     .wait_resolution_transition_for_message(&persisted_message, &read.work)
@@ -1968,10 +2175,21 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         &candidate.provider_parked,
                     )
                     .await?;
-                if !selected_message.is_some_and(|message| message.id == candidate.message.id)
+                let Some(claim_source) = selected_message else {
+                    return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::Idle));
+                };
+                if claim_source.message.id != candidate.message.id
                     || selected_wait_obligation != candidate.wait_obligation
                 {
                     return Ok(PrepareMessageOutcome::Poll(RunLoopPoll::Idle));
+                }
+                if claim_source.message.as_ref() != &candidate.message
+                    || candidate
+                        .selection
+                        .as_ref()
+                        .is_some_and(|selection| selection != &claim_source.selection)
+                {
+                    return Ok(PrepareMessageOutcome::Replan);
                 }
                 let mut running_state = guard.state.clone();
                 running_state.pending = guard.queue.len().saturating_sub(1);
@@ -2037,13 +2255,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     fault: self.runtime.take_claim_transition_fault(),
                     brief_evidence: Vec::new(),
                 };
-                guard
-                    .queue
-                    .pop_selected(
-                        &candidate.message.id,
-                        candidate.wait_obligation || !candidate.provider_parked.is_empty(),
-                    )
-                    .expect("selected queue message was just checked");
+                // Selection under this guard already checked priority and
+                // any wait/recovery override. The envelope was proven in
+                // storage; a cold resident entry need not cache a copy.
+                if !guard.queue.remove_by_id(&candidate.message.id) {
+                    return Ok(PrepareMessageOutcome::Replan);
+                }
                 guard.current_run_abort = Some(CurrentRunAbortHandle {
                     run_id: run_id.clone(),
                     token: abort_token.clone(),
@@ -2070,6 +2287,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 let commit_result = {
                     let mut prepared =
                         crate::runtime_db::transitions::PreparedQueueTransition::new(command);
+                    prepared.claim_source = Some(claim_source);
                     prepared.execution_protocol = execution_protocol;
                     prepared.wait_transition = wait_transition.clone();
                     prepared.extra_wait_conditions = wait_transition
@@ -2082,7 +2300,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 let commit = match commit_result {
                     Ok(commit) => commit,
                     Err(error) => {
-                        if scheduler_work_item_claim_conflict(&error)
+                        if crate::runtime_db::retryable_state_transition_conflict(&error)
+                            .is_some_and(|conflict| conflict.domain() == "scheduler_claim_source")
+                            || scheduler_work_item_claim_conflict(&error)
                             || scheduler_wait_snapshot_conflict(&error, wait_transition.as_ref())
                         {
                             drop(guard);
@@ -5113,6 +5333,7 @@ mod tests {
             let mut guard = runtime.begin_mutation().await.unwrap();
             let candidate = QueueCandidate {
                 message: source.clone(),
+                selection: None,
                 prior_state: guard.state.clone(),
                 wait_obligation: false,
                 provider_parked: Default::default(),
@@ -5626,7 +5847,7 @@ mod tests {
         let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
 
         assert_eq!(
-            selected.map(|message| message.id.as_str()),
+            selected.map(|item| item.selection.id.as_str()),
             Some("wait-trigger")
         );
         assert!(wait_obligation);
@@ -5643,7 +5864,7 @@ mod tests {
         let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
 
         assert_eq!(
-            selected.map(|message| message.id.as_str()),
+            selected.map(|item| item.selection.id.as_str()),
             Some("interject")
         );
         assert!(!wait_obligation);
@@ -5662,7 +5883,7 @@ mod tests {
         let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
 
         assert_eq!(
-            selected.map(|message| message.id.as_str()),
+            selected.map(|item| item.selection.id.as_str()),
             Some("task-rejoin")
         );
         assert!(!wait_obligation);
@@ -5681,7 +5902,10 @@ mod tests {
 
         let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
 
-        assert_eq!(selected.map(|message| message.id.as_str()), Some("backlog"));
+        assert_eq!(
+            selected.map(|item| item.selection.id.as_str()),
+            Some("backlog")
+        );
         assert!(!wait_obligation);
     }
 
@@ -5968,7 +6192,7 @@ mod tests {
         let (selected, wait_obligation) = select_queue_message(&queue, &wait_trigger_message_ids);
 
         assert_eq!(
-            selected.map(|message| message.id.as_str()),
+            selected.map(|item| item.selection.id.as_str()),
             Some("wait-trigger")
         );
         assert!(wait_obligation);
@@ -6111,6 +6335,41 @@ mod tests {
                 AdmissionContext::RuntimeOwned,
             );
             let retry = runtime.enqueue(retry).await.unwrap();
+            {
+                let mut guard = runtime.begin_mutation().await.unwrap();
+                let scope = guard.input_evidence_scope();
+                let budget = super::super::input_evidence_budget::InputEvidenceBudgetLedger::new(
+                    holon_config::StateMemoryLimits::default(),
+                )
+                .unwrap();
+                let cold = runtime
+                    .inner
+                    .runtime_db
+                    .read_for_preparation(|tx| {
+                        crate::runtime_db::bootstrap_inputs::prepare_pending_queue_read_tx(
+                            tx, &scope, &budget,
+                        )?
+                        .read_queue()
+                    })
+                    .unwrap();
+                let mut pair = crate::queue::RuntimeQueue::default();
+                for id in [&retry.id, &source.id] {
+                    let entry = cold.select(|entry| &entry.id == id).unwrap();
+                    assert!(entry.envelope().is_none());
+                    pair.push_selection(entry.selection.clone());
+                }
+                guard.queue = pair;
+                let (selected, obligation) = executor
+                    .select_runtime_queue_message(
+                        &mut guard,
+                        &Default::default(),
+                        &Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(obligation);
+                assert_eq!(selected.unwrap().message.id, source.id);
+            }
             let recovery = {
                 let mut guard = runtime.begin_mutation().await.unwrap();
                 guard
@@ -6918,11 +7177,17 @@ mod tests {
     }
 
     async fn queue_candidate(runtime: &RuntimeHandle) -> QueueCandidate {
-        let guard = runtime.inner.agent.lock().await;
+        let mut guard = runtime.begin_mutation().await.unwrap();
+        let (source, wait_obligation) = SchedulerDecisionExecutor::new(runtime)
+            .select_runtime_queue_message(&mut guard, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+        let source = source.expect("queued test message");
         QueueCandidate {
-            message: guard.queue.peek().cloned().expect("queued test message"),
+            message: *source.message,
+            selection: Some(source.selection),
             prior_state: guard.state.clone(),
-            wait_obligation: false,
+            wait_obligation,
             provider_parked: Default::default(),
         }
     }
@@ -7068,6 +7333,7 @@ mod tests {
                         .peek_next_matching(|message| message.id == selected.id)
                         .cloned()
                         .expect("selected queued test message"),
+                    selection: None,
                     prior_state: guard.state.clone(),
                     wait_obligation: false,
                     provider_parked: Default::default(),
@@ -7489,6 +7755,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unproven_task_result_protocol_dead_letters_only_the_selected_source() -> Result<()> {
+        use crate::domain::execution_protocol::WorkItemExecutionState;
+        use crate::runtime::tests::publish_waiting_work_execution;
+
+        let dir = tempdir()?;
+        let workspace = tempdir()?;
+        let runtime = RuntimeHandle::new(
+            "default",
+            dir.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+            "http://127.0.0.1:7878".into(),
+            Arc::new(crate::provider::StubProvider::new("unused")),
+            "default".into(),
+            context_config(),
+        )?;
+        let waiter = runtime
+            .create_work_item("independent waiter".into(), None, None, Vec::new())
+            .await?;
+        let registration = runtime
+            .register_wait_for(
+                "default",
+                Some(waiter.id.clone()),
+                crate::runtime::WaitForWakeKind::External,
+                Some("independent-signal".into()),
+                "wait for unrelated ingress".into(),
+                None,
+            )
+            .await?;
+        let wait_id = registration.condition.id;
+        let waiter = runtime.latest_work_item(&waiter.id).await?.unwrap();
+        publish_waiting_work_execution(&runtime, &waiter, &wait_id).await;
+        let mut orphan = MessageEnvelope::new(
+            "default",
+            MessageKind::TaskResult,
+            MessageOrigin::Task {
+                task_id: "missing-task".into(),
+            },
+            AuthorityClass::RuntimeInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "must not be dispatched".into(),
+            },
+        )
+        .with_admission(
+            MessageDeliverySurface::TaskRejoin,
+            AdmissionContext::RuntimeOwned,
+        );
+        orphan.task_id = Some("missing-task".into());
+        let orphan = runtime.enqueue(orphan).await?;
+        let tail = runtime.enqueue(operator_prompt("valid tail")).await?;
+
+        let poll = SchedulerDecisionExecutor::new(&runtime).poll().await?;
+        let RunLoopPoll::Message(scheduled) = poll else {
+            panic!("valid tail should be admitted after dead-lettering the orphan");
+        };
+        assert_eq!(scheduled.message.id, tail.id);
+        let db = runtime.runtime_db();
+        assert_eq!(
+            db.queue_entries().latest(&orphan.id)?.unwrap().status,
+            QueueEntryStatus::Quarantined
+        );
+        let page = db
+            .queue_dispositions("default", &Default::default())?
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].decision.message_id, orphan.id);
+        assert_eq!(
+            page.entries[0].decision.reason_code,
+            holon_domain::QueueDispositionReason::RequiredProtocolUnproven
+        );
+        assert_eq!(
+            page.entries[0].decision.original_kind,
+            Some(MessageKind::TaskResult)
+        );
+        assert!(db
+            .task_result_settlements()
+            .latest_for_message(&orphan.id)?
+            .is_none());
+        let wait = db
+            .wait_conditions()
+            .latest_for_agent("default")?
+            .into_iter()
+            .find(|wait| wait.id == wait_id)
+            .unwrap();
+        assert_eq!(wait.status, crate::types::WaitConditionStatus::Active);
+        let protocol = db
+            .transitions()
+            .load_execution_protocol_state_if_initialized("default")?
+            .unwrap();
+        assert!(matches!(
+            &protocol.work_items[&waiter.id].state,
+            WorkItemExecutionState::Waiting { wait, .. } if wait.wait_id == wait_id
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn queue_head_no_progress_matrix_quarantines_across_restart_and_advances_valid_next() {
         use crate::runtime::tests::support::{context_config, CountingProvider};
         use tempfile::tempdir;
@@ -7768,6 +8131,7 @@ mod tests {
             let candidate = QueueCandidate {
                 provider_parked: std::collections::BTreeSet::new(),
                 message: incoming.clone(),
+                selection: None,
                 prior_state: runtime.agent_state().await?,
                 wait_obligation: false,
             };

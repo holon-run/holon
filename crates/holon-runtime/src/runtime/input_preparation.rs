@@ -262,10 +262,9 @@ pub(crate) fn prepare_reserved_input_domains_with_scheduling(
     // it does not resolve a business family's unknown ticket.
     validate_ready_root(reservation, published, &scope)?;
     let inputs = Arc::new(prepared.inputs.with_budget(budget.clone())?);
-    let mut queue = RuntimeQueue::default();
-    for message in prepared.pending {
-        queue.push(message);
-    }
+    let queue = prepared
+        .queue
+        .ok_or_else(|| anyhow::anyhow!("owner input read did not return queue membership"))?;
     tracing::debug!(agent_id=%scope.agent_id, incarnation=scope.identity_incarnation,
         owner_epoch=published.token.owner_epoch, generation=published.token.generation,
         ?cause, "prepared input domains at explicit owner boundary");

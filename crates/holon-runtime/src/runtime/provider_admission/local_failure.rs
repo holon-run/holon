@@ -15,7 +15,6 @@ pub(in crate::runtime) fn local_dispatch_failure_settlement(
     terminal_turn: Option<&TurnRecord>,
     attempt: &ExecutionAttempt,
 ) -> Result<Option<ExecutionProtocolTransition>> {
-    let owner = attempt.turn_owner();
     let Some(message) = storage.read_message_by_id(&record.message_id)? else {
         return Ok(None);
     };
@@ -23,7 +22,7 @@ pub(in crate::runtime) fn local_dispatch_failure_settlement(
         runtime_db,
         record,
         &message,
-        &owner,
+        attempt,
         terminal_turn,
     )?
     else {

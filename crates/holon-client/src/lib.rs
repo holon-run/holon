@@ -998,6 +998,69 @@ impl LocalClient {
             .await
     }
 
+    pub async fn queue_dispositions(
+        &self,
+        agent_id: &str,
+        query: &wire::QueueDispositionsQuery,
+    ) -> Result<wire::QueueDispositionsPage> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(disposition) = query.disposition {
+            encoded.append_pair("disposition", disposition.as_str());
+        }
+        if query.include_acknowledged {
+            encoded.append_pair("include_acknowledged", "true");
+        }
+        if let Some(cursor) = &query.cursor {
+            encoded.append_pair("cursor", cursor);
+        }
+        if let Some(limit) = query.limit {
+            encoded.append_pair("limit", &limit.to_string());
+        }
+        let query = encoded.finish();
+        self.get_control_json(&format!(
+            "/control/agents/{agent_id}/queue/dispositions?{query}"
+        ))
+        .await
+    }
+
+    pub async fn acknowledge_queue_dead_letter(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        identity_incarnation: u64,
+    ) -> Result<()> {
+        holon_domain::ids::validate_agent_id_format(agent_id)?;
+        anyhow::ensure!(
+            !matches!(message_id, "" | "." | ".."),
+            "invalid dead-letter message ID"
+        );
+        let mut url = reqwest::Url::parse("http://localhost")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("failed to build dead-letter path"))?
+            .extend([
+                "control",
+                "agents",
+                agent_id,
+                "queue",
+                "dead-letters",
+                message_id,
+                "ack",
+            ]);
+        let path = api_path(url.path());
+        self.send(
+            RequestSpec::post_json(
+                &path,
+                &wire::AckDeadLetterRequest {
+                    identity_incarnation,
+                },
+            )?,
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn create_agent(&self, agent_id: &str) -> Result<Value> {
         self.create_agent_with_template(agent_id, None).await
     }

@@ -38,6 +38,8 @@ pub(crate) struct PreparedInputRead {
     pub episodes: ResidentEpisodes,
     pub inputs: ResidentInputEvidence,
     pub pending: Vec<MessageEnvelope>,
+    /// Scheduling membership for the ordinary owner read, independent of source proof.
+    pub queue: Option<crate::queue::RuntimeQueue>,
     pub queue_posture: crate::queue::QueuePostureFacts,
     pub scheduler_events: Option<super::current_query::SchedulerEventFacts>,
     pub work: Option<std::sync::Arc<crate::runtime::resident_work::ResidentWorkDomain>>,
@@ -510,8 +512,7 @@ fn prepare_input_domains_with_task_candidate_tx(
         request.byte_limit,
         budget,
     )?;
-    // Count and conservative encoded bytes reject before Episode or input body
-    // materialization. The later queue read is from this same SQL snapshot.
+    // Queue membership is observed in the same cut without loading Message bodies.
     let queue_timer = attribution::INPUT_PREPARE_QUEUE.start();
     let pending_read = prepare_pending_queue_read_tx(tx, scope, budget)?;
     ensure!(
@@ -538,7 +539,12 @@ fn prepare_input_domains_with_task_candidate_tx(
     .require_current()?;
     drop(episode_timer);
     let queue_posture = pending_read.posture;
-    let pending = pending_read.read_messages()?;
+    let (queue, pending) = match access {
+        SnapshotLoadAccess::ReadOnly => (Some(pending_read.read_queue()?), Vec::new()),
+        // Original-receipt recovery also returns the exact envelopes required
+        // by its current publication adapter; that is not ordinary preparation.
+        SnapshotLoadAccess::PublishCoverage => (None, pending_read.read_messages()?),
+    };
     let mut request = request.borrowed();
     for message in &pending {
         request.insert_admitted_root(Family::Message, &message.id)?;
@@ -719,6 +725,7 @@ fn prepare_input_domains_with_task_candidate_tx(
         )?,
         inputs: input.resident,
         pending,
+        queue,
         queue_posture,
         scheduler_events: liveness
             .allows_deleting_recovery()

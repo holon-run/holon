@@ -3726,6 +3726,7 @@ impl RuntimeTransitionRepository<'_> {
                     memory: None,
                 }),
                 None,
+                None,
             )
         })
     }
@@ -3867,6 +3868,7 @@ impl RuntimeTransitionRepository<'_> {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -3893,6 +3895,7 @@ impl RuntimeTransitionRepository<'_> {
         mut message_wait_budget: Option<
             super::agent_message_delivery::MessageWaitTaskWriteBudget<'_>,
         >,
+        claim_source: Option<&super::queue_source::PreparedQueueClaimSource>,
         phases: Option<&WriteCallbackPhases>,
     ) -> Result<TransitionCommit> {
         // Validate against the same snapshot used for writes. In a DEFERRED
@@ -4679,6 +4682,24 @@ impl RuntimeTransitionRepository<'_> {
                     updated_at: recovery.created_at,
                 },
             )?;
+        }
+        // The Attempt's claim-only Turn proof reads the disposition in this
+        // transaction. Do not write it for a queue mutation that did not apply.
+        if let Some(source) = claim_source {
+            if source.selection.plain_delivery_reason.is_some() {
+                anyhow::ensure!(
+                    wait_transition.is_none() && command.scheduler_claim_work_item.is_none(),
+                    "plain queue delivery cannot inherit an execution obligation",
+                );
+                source.record_plain_delivery_tx(
+                    tx,
+                    self.input_scope
+                        .as_ref()
+                        .context("plain queue Claim requires input evidence scope")?,
+                    queue_record,
+                    &execution_protocol_transition.commands,
+                )?;
+            }
         }
         let (execution_protocol, input_evidence_delta) =
             execution_protocol_repository::persist_queue_execution_commands_tx(

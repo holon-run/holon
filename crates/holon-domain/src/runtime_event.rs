@@ -7,7 +7,8 @@ use crate::provider_events::{
 };
 use crate::{
     AgentStateChangedEvent, BriefCreatedAuditEvent, MessageLifecycleAuditEvent,
-    SchedulerDiagnosticAuditEvent, TaskLifecycleAuditEvent, WorkItemLifecycleAuditEvent,
+    QueueDispositionAuditEvent, SchedulerDiagnosticAuditEvent, TaskLifecycleAuditEvent,
+    WorkItemLifecycleAuditEvent,
 };
 
 /// Envelope contract version emitted while `events.projection-effect.v1` is
@@ -69,6 +70,8 @@ pub const ALL_RUNTIME_EVENT_KINDS: &[RuntimeEventKind] = &[
     RuntimeEventKind::WorkItemWritten,
     RuntimeEventKind::AgentStateChanged,
     RuntimeEventKind::SchedulerDiagnostic,
+    RuntimeEventKind::QueueMessageDegraded,
+    RuntimeEventKind::QueueMessageDeadLettered,
     RuntimeEventKind::DecisionAdvisoryCompleted,
     RuntimeEventKind::DecisionOutcomeRecorded,
     RuntimeEventKind::ProviderSwitch,
@@ -88,6 +91,8 @@ pub const PUBLIC_TYPED_RUNTIME_EVENT_WIRE_NAMES: &[&str] = &[
     "work_item_written",
     "agent_state_changed",
     "scheduler_diagnostic",
+    "queue.message_degraded",
+    "queue.message_dead_lettered",
     "decision_advisory_completed",
     "decision_outcome_recorded",
     "provider_switch",
@@ -131,6 +136,8 @@ pub enum RuntimeEventKind {
     WorkItemWritten,
     AgentStateChanged,
     SchedulerDiagnostic,
+    QueueMessageDegraded,
+    QueueMessageDeadLettered,
     DecisionAdvisoryCompleted,
     DecisionOutcomeRecorded,
     ProviderSwitch,
@@ -177,6 +184,10 @@ impl RuntimeEventPayload for AgentStateChangedEvent {
 
 impl RuntimeEventPayload for SchedulerDiagnosticAuditEvent {
     const SCHEMA_ID: &'static str = "holon.runtime_event.scheduler_diagnostic";
+}
+
+impl RuntimeEventPayload for QueueDispositionAuditEvent {
+    const SCHEMA_ID: &'static str = "holon.runtime_event.queue_disposition";
 }
 
 impl RuntimeEventPayload for DecisionAdvisoryCompletedEvent {
@@ -280,6 +291,24 @@ const REGISTRY: &[RuntimeEventDescriptor] = &[
         payload_schema_version: SchedulerDiagnosticAuditEvent::SCHEMA_VERSION,
         display_family: RuntimeEventDisplayFamily::Scheduler,
         fixture_json: r#"{"agent_id":"default","decision":"StartModelTurn","reason":"message_admitted","boundary":"run_loop","scenario_class":"message_admission","work_item_id":null,"message_id":"msg_fixture","task_id":null,"evidence":["queue_len=1"]}"#,
+    },
+    RuntimeEventDescriptor {
+        kind: RuntimeEventKind::QueueMessageDegraded,
+        wire_name: "queue.message_degraded",
+        projection_effect: ProjectionEffect::None,
+        payload_schema: QueueDispositionAuditEvent::SCHEMA_ID,
+        payload_schema_version: QueueDispositionAuditEvent::SCHEMA_VERSION,
+        display_family: RuntimeEventDisplayFamily::Scheduler,
+        fixture_json: r#"{"agent_id":"default","identity_incarnation":1,"message_id":"msg_fixture","original_kind":"operator_prompt","disposition":"degraded","reason_code":"linked_target_missing","severity":"warning"}"#,
+    },
+    RuntimeEventDescriptor {
+        kind: RuntimeEventKind::QueueMessageDeadLettered,
+        wire_name: "queue.message_dead_lettered",
+        projection_effect: ProjectionEffect::DisplayInvalidation,
+        payload_schema: QueueDispositionAuditEvent::SCHEMA_ID,
+        payload_schema_version: QueueDispositionAuditEvent::SCHEMA_VERSION,
+        display_family: RuntimeEventDisplayFamily::Scheduler,
+        fixture_json: r#"{"agent_id":"default","identity_incarnation":1,"message_id":"msg_fixture","disposition":"dead_lettered","reason_code":"source_missing","severity":"warning"}"#,
     },
     RuntimeEventDescriptor {
         kind: RuntimeEventKind::DecisionAdvisoryCompleted,

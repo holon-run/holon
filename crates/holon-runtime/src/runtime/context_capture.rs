@@ -138,8 +138,9 @@ impl RuntimeHandle {
         continuation: Option<&ContinuationResolution>,
         fallback_model: Option<&ModelRouteRef>,
         dispatch_turn_id: &str,
+        current_input_notice: Option<holon_context::assembly::CurrentInputNotice>,
     ) -> Result<EffectivePrompt> {
-        let prepared = match ContextCaptureMode::Execution
+        let mut prepared = match ContextCaptureMode::Execution
             .measure_ready(
                 Stage::ReadyTurnCapture,
                 Box::pin(self.capture_ready_turn_context(
@@ -171,6 +172,7 @@ impl RuntimeHandle {
             prepared.snapshot.agent().current_turn_id.as_deref() == Some(dispatch_turn_id),
             "context execution differs from the original dispatch Turn"
         );
+        prepared.snapshot.current_input_notice = current_input_notice;
         self.project_loaded_context_prompt(prepared)
     }
 
@@ -2418,7 +2420,7 @@ mod resource_read_tests {
             .await
             .context("start the claimed execution fixture")?;
         let original = runtime
-            .prepare_loaded_context_prompt(message, continuation, None, &turn_id)
+            .prepare_loaded_context_prompt(message, continuation, None, &turn_id, None)
             .await?;
 
         let refresh = runtime.hold_resource_refresh_for_test().await?;
@@ -2432,12 +2434,18 @@ mod resource_read_tests {
         let denied = crate::diagnostics::io_probe::DenyResourceReaders::new();
         let captured = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            runtime.prepare_loaded_context_prompt(message, continuation, None, &turn_id),
+            runtime.prepare_loaded_context_prompt(message, continuation, None, &turn_id, None),
         )
         .await??;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            runtime.prepare_loaded_context_prompt(message, continuation, None, "different-turn"),
+            runtime.prepare_loaded_context_prompt(
+                message,
+                continuation,
+                None,
+                "different-turn",
+                None,
+            ),
         )
         .await?
         .err()

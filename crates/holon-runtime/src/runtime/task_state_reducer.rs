@@ -1217,7 +1217,12 @@ impl RuntimeHandle {
                         max_tool_rounds: None,
                     },
                     turn_context.clone(),
-                    dispatch_prior_closure,
+                    dispatch_prior_closure.map(|prior_closure| {
+                        super::message_dispatch::InteractiveDispatchContext {
+                            prior_closure,
+                            current_input_notice: None,
+                        }
+                    }),
                 )
                 .await;
             if let Some(context) = turn_context.as_ref() {

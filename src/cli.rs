@@ -557,6 +557,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: EventsCommands,
     },
+    #[command(about = "Inspect current-incarnation queue dispositions (operator only)")]
+    Queue {
+        #[command(subcommand)]
+        command: QueueCommands,
+    },
     Task {
         #[command(subcommand)]
         command: TaskCommands,
@@ -1272,6 +1277,43 @@ impl std::fmt::Display for EventPageOrderCli {
             Self::Desc => f.write_str("desc"),
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QueueCommands {
+    Dispositions {
+        #[arg(long)]
+        agent: String,
+        #[arg(long, value_enum)]
+        disposition: Option<QueueDispositionFilter>,
+        #[arg(long)]
+        include_acknowledged: bool,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        limit: Option<u16>,
+    },
+    DeadLetter {
+        #[command(subcommand)]
+        command: DeadLetterCommands,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum QueueDispositionFilter {
+    Degraded,
+    DeadLettered,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeadLetterCommands {
+    Ack {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        incarnation: u64,
+        message_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

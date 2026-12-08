@@ -3154,7 +3154,7 @@ fn prepare_runtime_storage_owned(
             None,
         )?
         .require_current()?;
-        let pending = crate::runtime_db::bootstrap_inputs::pending_queue_inputs_and_charges_tx(
+        let pending = crate::runtime_db::bootstrap_inputs::bootstrap_pending_queue_tx(
             tx,
             &input_scope,
             input_budget,
@@ -3203,37 +3203,16 @@ fn prepare_runtime_storage_owned(
         )?;
         // Ordinary loaded closure readers do not expand windows on a miss.
         super::scheduler::include_scheduler_brief_window(&mut request.windows);
-        for message in &pending.messages {
-            use super::resident_input_evidence::{
-                InputEvidenceFamily as Family, InputEvidenceKey as Key,
-            };
-            request
-                .mandatory_roots
-                .insert(Key::new(Family::Message, &message.id));
-            // Snapshot preparation validates asserted recovery sources on its
-            // same read view, including focused canonical absence observations.
-        }
+        // Pending membership is a scheduling fact, not an InputEvidence
+        // root. Task, Work, Scheduling and execution recovery add their own
+        // independent roots below.
         let mut work_request = super::resident_work::WorkCaptureRequest::current();
-        for message in &pending.messages {
-            work_request
-                .required_trigger_message_ids
-                .insert(message.id.clone());
-            if message.kind == crate::types::MessageKind::TaskResult {
-                if let crate::types::MessageOrigin::Task { task_id } = &message.origin {
-                    anyhow::ensure!(
-                        message.task_id.as_deref() == Some(task_id.as_str()),
-                        "bootstrap TaskResult source differs"
-                    );
-                    work_request.required_task_ids.insert(task_id.clone());
-                }
-            }
-        }
         let tasks = crate::runtime_db::task_recovery::prepare_bootstrap_task_domains_tx(
             tx,
             &input_scope,
             &state,
             &super::resident_task::TaskCaptureRequest::current(),
-            &pending.messages,
+            &[],
             request.record_limit,
             request.byte_limit,
             input_budget,
@@ -3342,10 +3321,7 @@ fn prepare_runtime_storage_owned(
     let (tasks, recovered_tasks) = tasks;
     let recovered_timers =
         scheduling.capture(&super::resident_scheduling::SchedulingCaptureRequest::current())?;
-    let mut queue = RuntimeQueue::default();
-    for message in pending.messages {
-        queue.push(message);
-    }
+    let queue = pending.queue;
     if let Some(reservation) = reservation.as_deref_mut() {
         // Preserve the posture ACK immediately after its SQL, even if derived
         // preparation fails. The ready readback is a separate installation fact,
@@ -5433,6 +5409,8 @@ mod mutation_bootstrap_tests {
         );
         let prepared = result.unwrap();
         assert_eq!(prepared.state.pending, 1);
+        assert_eq!(prepared.queue.selections().next().unwrap().id, message.id);
+        assert!(prepared.queue.shared_messages().next().is_none());
         reservation
             .publish(Arc::new(prepared.state.clone()))
             .unwrap();
@@ -5442,13 +5420,32 @@ mod mutation_bootstrap_tests {
         drop(reservation);
         let runtime = build_for_retry(
             &host,
-            data_dir,
+            data_dir.clone(),
             workspace.path().to_path_buf(),
             &scope.agent_id,
         )
         .unwrap();
         assert_eq!(runtime.agent_state().await.unwrap().pending, 1);
         assert!(runtime.inner.mutation_owner.capture().unwrap().is_some());
+        drop(runtime);
+        host.runtime_db()
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE messages SET payload_json=json_remove(payload_json,'$.body')
+                     WHERE evidence_id=?1",
+                    [&message.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let runtime = build_for_retry(
+            &host,
+            data_dir,
+            workspace.path().to_path_buf(),
+            &scope.agent_id,
+        )
+        .unwrap();
+        assert_eq!(runtime.agent_state().await.unwrap().pending, 1);
     }
 
     #[tokio::test]

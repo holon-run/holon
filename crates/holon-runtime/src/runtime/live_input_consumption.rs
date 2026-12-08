@@ -18,11 +18,7 @@ impl RuntimeHandle {
         let budget = available.into();
         let mut mutation = self.begin_mutation().await?;
         let (expected_state, snapshot, cancelled) = mutation.idle_selection_snapshot()?;
-        if mutation
-            .queue
-            .peek_next_matching(scheduler::is_operator_interjection_message)
-            .is_some()
-        {
+        if mutation.queue.select(|item| item.may_interject()).is_some() {
             return Ok(Vec::new());
         }
         let plan = self.with_idle_read(Some(&expected_state), |read| {

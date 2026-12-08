@@ -83,9 +83,10 @@ use tracing_subscriber::EnvFilter;
 use holon::cli::{
     AgentCommands, AgentDetailArg, AgentModelCommands, AgentTriggerCommands, Cli, Commands,
     ConfigCommands, ConfigModelCommands, ConfigModelProviderCommands, ConfigProviderCommands,
-    ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands, DebugCommands,
-    DeletionResolveDecision, DeletionStatusFilter, EventsCommands, MemoryIndexCommands,
-    ModelOperationArg, ModelsDevCommands, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
+    ConfigProviderHeaderCommands, ControlCommandAction, DaemonCommands, DeadLetterCommands,
+    DebugCommands, DeletionResolveDecision, DeletionStatusFilter, EventsCommands,
+    MemoryIndexCommands, ModelOperationArg, ModelsDevCommands, QueueCommands,
+    QueueDispositionFilter, ServeAccess, ServeOptions, SkillsCommands, TaskCommands,
     TemplateCommands, TimerCommands, TimerCreateArgs, WorkItemCommands, WorkspaceCommands,
 };
 
@@ -355,6 +356,7 @@ async fn run_runtime_command(command: Commands) -> Result<()> {
             )?)
         }
         Commands::Events { command } => handle_events_command(&config, command).await,
+        Commands::Queue { command } => handle_queue_command(&config, command).await,
         Commands::Task { command } => handle_task_command(&config, command).await,
         Commands::WorkItem { command } => handle_work_item_command(&config, command).await,
         Commands::MemoryIndex { command } => handle_memory_index_command(&config, command).await,
@@ -7802,6 +7804,51 @@ fn cli_agent_list_parent(parent: String) -> Result<String> {
         }
     }
     Ok(parent)
+}
+
+async fn handle_queue_command(config: &AppConfig, command: QueueCommands) -> Result<()> {
+    use holon::client::wire::QueueDispositionsQuery;
+    use holon::types::QueueDisposition;
+
+    anyhow::ensure!(
+        cli_invocation_context()?.is_none(),
+        "queue dispositions are operator-only"
+    );
+    let client = LocalClient::new(config.clone())?;
+    match command {
+        QueueCommands::Dispositions {
+            agent,
+            disposition,
+            include_acknowledged,
+            cursor,
+            limit,
+        } => {
+            let query = QueueDispositionsQuery {
+                disposition: disposition.map(|filter| match filter {
+                    QueueDispositionFilter::Degraded => QueueDisposition::Degraded,
+                    QueueDispositionFilter::DeadLettered => QueueDisposition::DeadLettered,
+                }),
+                include_acknowledged,
+                cursor,
+                limit,
+            };
+            let page = client.queue_dispositions(&agent, &query).await?;
+            print_json(&serde_json::to_value(page)?)
+        }
+        QueueCommands::DeadLetter {
+            command:
+                DeadLetterCommands::Ack {
+                    agent,
+                    incarnation,
+                    message_id,
+                },
+        } => {
+            client
+                .acknowledge_queue_dead_letter(&agent, &message_id, incarnation)
+                .await?;
+            print_json(&serde_json::json!({"acknowledged": true}))
+        }
+    }
 }
 
 fn cli_invocation_context() -> Result<Option<AgentInvocationContext>> {

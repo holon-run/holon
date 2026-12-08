@@ -68,6 +68,8 @@ mod task_stop_result;
 pub(crate) struct PreparedQueueTransition {
     pub command: QueueTransitionCommand,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_source: Option<crate::runtime_db::queue_source::PreparedQueueClaimSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supervised_invocation: Option<PreparedSupervisedInvocationAdmission>,
     pub execution_protocol: ExecutionProtocolTransition,
     pub wait_transition: Option<QueueWaitTransition>,
@@ -90,6 +92,7 @@ impl PreparedQueueTransition {
     pub(crate) fn new(command: QueueTransitionCommand) -> Self {
         Self {
             command,
+            claim_source: None,
             supervised_invocation: None,
             execution_protocol: Default::default(),
             wait_transition: None,
@@ -3637,6 +3640,22 @@ impl RuntimeTransitionRepository<'_> {
                     InputMutationResult::Transition,
                 ),
                 InputTransitionCommand::Queue(queue) => {
+                    if let Some(source) = &queue.claim_source {
+                        let QueueMutation::Consume(record) = &queue.command.mutation else {
+                            anyhow::bail!("prepared claim source requires queue consumption");
+                        };
+                        anyhow::ensure!(
+                            queue.command.operation == QueueOperation::Claim
+                                || (queue.command.operation == QueueOperation::Interject
+                                    && source.selection.plain_delivery_reason.is_none()
+                                    && source.selection.prior_plain_delivery.is_none()
+                                    && holon_scheduler::activation::is_operator_interjection_message(
+                                        &source.message,
+                                    )),
+                            "prepared source does not authorize this queue operation",
+                        );
+                        source.validate_tx(tx, scope, record)?;
+                    }
                     let apply = if let Some(admission) = &queue.supervised_invocation {
                         match super::supervised_invocation::prepare_admission_tx(
                             tx,
@@ -3703,6 +3722,7 @@ impl RuntimeTransitionRepository<'_> {
                                 .as_mut()
                                 .and_then(|tasks| tasks.take_result()),
                             message_wait_budget,
+                            queue.claim_source.as_ref(),
                             phases,
                         )?
                     } else {

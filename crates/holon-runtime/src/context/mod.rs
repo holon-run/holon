@@ -279,6 +279,7 @@ fn build_context_inner(
         execution: &data.execution,
         skills: data.skills.view(),
         current_message: &data.current_message,
+        current_input_notice: snapshot.current_input_notice,
         continuation: data.continuation.as_ref(),
         recovery_source: data.recovery_source.as_ref().map(|source| RecoveryContext {
             root_message: &source.root_message,

@@ -5237,7 +5237,7 @@ async fn provider_recovery_durable_budget_rejects_successor_from_static_provider
                     max_tool_rounds: None,
                 },
                 None,
-                Some(&scheduled.dispatch_plan.prior_closure),
+                Some(scheduled.dispatch_plan.interactive_context()),
             )
             .await?;
         runtime

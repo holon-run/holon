@@ -839,7 +839,9 @@ impl RuntimeMutation {
         self.current = prepared.current;
         self.queue_posture = Some(prepared.queue_posture);
         self.scheduling = Some(prepared.scheduling);
-        self.candidate.queue = prepared.queue;
+        let mut queue = prepared.queue;
+        queue.retain_resident_envelopes(&self.candidate.queue);
+        self.candidate.queue = queue;
         let facts = Arc::new(self.facts(Default::default()));
         let reservation = &mut self.reservations[self.primary_index];
         reservation.begin(crate::ids::audit_event_id())?;
@@ -2126,9 +2128,7 @@ impl RuntimeMutation {
             self.candidate.state.pending = queue.pending;
         }
         for message_id in &committed.effects.removed_queue_message_ids {
-            self.candidate
-                .queue
-                .pop_next_matching(|message| &message.id == message_id);
+            self.candidate.queue.remove_by_id(message_id);
         }
         #[cfg(test)]
         if !committed.effects.queued_messages.is_empty() {
@@ -2498,7 +2498,7 @@ impl RuntimeMutation {
         if self
             .candidate
             .queue
-            .peek_next_matching(|message| message.id == message_id)
+            .select(|entry| entry.id == message_id)
             .is_none()
         {
             return Ok(true);
@@ -2507,9 +2507,7 @@ impl RuntimeMutation {
             self.candidate.queue.len().checked_sub(1) == Some(queue.pending),
             "Queue repair found another pending membership change"
         );
-        self.candidate
-            .queue
-            .pop_next_matching(|message| message.id == message_id);
+        self.candidate.queue.remove_by_id(message_id);
         self.queue_posture = Some(queue);
         self.current = None;
         self.install_durable_readback(state).await?;

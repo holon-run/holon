@@ -11,6 +11,8 @@ use crate::types::{ExecCommandOutcome, ExecCommandResult};
 #[cfg(holon_lib_test_shard = "a")]
 mod canonical_not_runnable;
 #[cfg(holon_lib_test_shard = "a")]
+mod queue_disposition;
+#[cfg(holon_lib_test_shard = "a")]
 mod recovery_batching;
 #[cfg(holon_lib_test_shard = "a")]
 mod recovery_diagnostics;
@@ -917,7 +919,7 @@ async fn start_without_provider(runtime: &RuntimeHandle) -> MessageEnvelope {
     Box::pin(try_start_without_provider(runtime)).await.unwrap()
 }
 
-pub(super) async fn publish_waiting_work_execution(
+pub(in crate::runtime) async fn publish_waiting_work_execution(
     runtime: &RuntimeHandle,
     work: &WorkItemRecord,
     wait_id: &str,
@@ -4107,7 +4109,16 @@ async fn p1_restart_presents_attached_inputs_before_claiming_new_arrivals() {
     .unwrap();
     target.recover_scheduler_bootstrap_claims().await.unwrap();
     assert_eq!(
-        target.inner.agent.lock().await.queue.peek().unwrap().id,
+        target
+            .inner
+            .agent
+            .lock()
+            .await
+            .queue
+            .selections()
+            .next()
+            .unwrap()
+            .id,
         late
     );
     process_one(&target).await;
@@ -4118,7 +4129,16 @@ async fn p1_restart_presents_attached_inputs_before_claiming_new_arrivals() {
     assert_eq!(recovered_batch.items, original_batch.items);
     assert_eq!(recovered_batch.cutoff, original_batch.cutoff);
     assert_eq!(
-        target.inner.agent.lock().await.queue.peek().unwrap().id,
+        target
+            .inner
+            .agent
+            .lock()
+            .await
+            .queue
+            .selections()
+            .next()
+            .unwrap()
+            .id,
         late
     );
     let requests = provider.requests.lock().await;
@@ -4631,7 +4651,18 @@ async fn p1_terminal_replay_lineage_rejects_missing_foreign_cycles_and_overflow(
     send(&sender, &target, "one", "terminal replay lineage").await;
     let anchor = start_without_provider(&target).await;
     let original = target.storage().read_recent_turns(1).unwrap().remove(0);
-    let owner = original.effective_owner();
+    let execution = target
+        .runtime_db()
+        .transitions()
+        .load_execution_protocol_state_if_initialized("batch-target")
+        .unwrap()
+        .unwrap();
+    let attempt = execution
+        .attempts
+        .values()
+        .find(|attempt| attempt.source_message_id.as_deref() == Some(anchor.id.as_str()))
+        .unwrap();
+    assert_eq!(attempt.turn_owner(), original.effective_owner());
     let ingress_turn_id = anchor.turn_id.clone().unwrap();
     let queue = target
         .runtime_db()
@@ -4663,7 +4694,7 @@ async fn p1_terminal_replay_lineage_rejects_missing_foreign_cycles_and_overflow(
             target.runtime_db(),
             &queue,
             &anchor,
-            &owner,
+            attempt,
             Some(&terminal),
         )
         .unwrap()
@@ -4709,7 +4740,7 @@ async fn p1_terminal_replay_lineage_rejects_missing_foreign_cycles_and_overflow(
                 target.runtime_db(),
                 &queue,
                 &anchor,
-                &owner,
+                attempt,
                 Some(&candidate),
             )
             .unwrap()
@@ -4730,7 +4761,7 @@ async fn p1_terminal_replay_lineage_rejects_missing_foreign_cycles_and_overflow(
         target.runtime_db(),
         &queue,
         &anchor,
-        &owner,
+        attempt,
         Some(&terminal),
     )
     .unwrap()
@@ -4740,8 +4771,10 @@ async fn p1_terminal_replay_lineage_rejects_missing_foreign_cycles_and_overflow(
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test]
 async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
-    for operator in [true, false] {
+    for (operator, degraded) in [(true, false), (false, false), (true, true)] {
         let (home, host, sender, target, provider) = fixture().await;
+        let old_work = degraded
+            .then(|| WorkItemRecord::new("batch-target", "restored old work", WorkItemState::Open));
         let first = if operator {
             let mut message = MessageEnvelope::new(
                 "batch-target",
@@ -4757,6 +4790,7 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
                 },
             );
             message.turn_id = Some(crate::ids::turn_id());
+            message.work_item_id = old_work.as_ref().map(|work| work.id.clone());
             target.enqueue(message).await.unwrap().id
         } else {
             send(
@@ -4776,6 +4810,25 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
         else {
             panic!("claim-only recovery requires a canonical attempt");
         };
+        let query = holon_client::wire::QueueDispositionsQuery::default();
+        if degraded {
+            assert!(scheduled.message.work_item_id.is_none());
+            assert_eq!(
+                scheduled.message.authority_class,
+                AuthorityClass::OperatorInstruction
+            );
+            assert_eq!(
+                target
+                    .runtime_db()
+                    .queue_dispositions("batch-target", &query)
+                    .unwrap()
+                    .unwrap()
+                    .entries
+                    .len(),
+                1,
+                "degradation must be durable before Start"
+            );
+        }
         let source_turn_id = scheduled.message.turn_id;
         if let Some(source_turn_id) = &source_turn_id {
             assert!(target
@@ -4783,6 +4836,11 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
                 .read_turn_by_id(source_turn_id)
                 .unwrap()
                 .is_none());
+        }
+        if let Some(work) = &old_work {
+            // Recovery must keep the original Claim's disposition even though
+            // its old structured target can now be read.
+            target.storage().insert_work_item(work).unwrap();
         }
         drop(target);
         drop(host);
@@ -4806,6 +4864,25 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
         .await;
         let scheduled = claim_model_input(&target).await;
         assert_eq!(scheduled.message.id, first);
+        if let Some(work) = &old_work {
+            assert!(target
+                .runtime_db()
+                .work_items()
+                .latest(&work.id)
+                .unwrap()
+                .is_some());
+            let original = target
+                .storage()
+                .read_message_by_id(&first)
+                .unwrap()
+                .unwrap();
+            assert_eq!(original.work_item_id.as_deref(), Some(work.id.as_str()));
+            assert_eq!(scheduled.message.authority_class, original.authority_class);
+            assert_eq!(scheduled.message.body, original.body);
+            assert!(scheduled.message.work_item_id.is_none());
+            assert!(scheduled.dispatch_plan.continuation_resolution.is_none());
+            assert!(scheduled.running_state.current_work_item_id.is_none());
+        }
         process_scheduled(&target, scheduled).await;
         let recovered = target.storage().read_recent_turns(1).unwrap().remove(0);
         assert_eq!(
@@ -4841,13 +4918,46 @@ async fn p1_claim_only_replay_without_source_turn_does_not_admit_a_batch() {
         );
         assert_eq!(successor.binding, execution.attempts[&predecessor].binding);
         assert_eq!(successor.source_message_id.as_deref(), Some(first.as_str()));
+        if degraded {
+            assert!(successor.binding.work_item_id().is_none());
+            let page = target
+                .runtime_db()
+                .queue_dispositions("batch-target", &query)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                page.entries.len(),
+                1,
+                "recovery must reuse, not append, the decision"
+            );
+            assert_eq!(page.entries[0].decision.message_id, first);
+            assert_eq!(
+                page.entries[0].decision.disposition,
+                holon_domain::QueueDisposition::Degraded
+            );
+        }
         assert_eq!(recovered.input_message_ids, [first.clone()]);
         assert!(recovered.idle_input_batch.is_none());
         assert_eq!(
             recovered.terminal.as_ref().unwrap().kind,
             TurnTerminalKind::Completed
         );
-        assert_eq!(provider.requests.lock().await.len(), 1);
+        {
+            let requests = provider.requests.lock().await;
+            assert_eq!(requests.len(), 1);
+            let rendered = requests[0]
+                .prompt_frame
+                .context_blocks
+                .iter()
+                .map(|block| block.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let notice = "Runtime notice: structured_link_unavailable";
+            assert_eq!(rendered.matches(notice).count(), usize::from(degraded));
+            if degraded {
+                assert!(rendered.contains("operator claim interrupted before turn start"));
+            }
+        }
         assert_eq!(
             target
                 .inner

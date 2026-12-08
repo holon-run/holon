@@ -4240,11 +4240,29 @@ pub(in crate::runtime_db) fn read_timer_wake_normalization_tx(
     agent_id: &str,
 ) -> Result<TimerWakeNormalizationInput> {
     let live_messages = {
+        // Current fires write the Wake atomically. Do not repair a missing
+        // Wake from an unclaimed modern envelope. Legacy and interrupted
+        // recovery still apply; honor an exact durable cancellation fence.
         let mut statement = tx.prepare(
             "SELECT q.payload_json, m.payload_json
              FROM queue_entries q
-             JOIN messages m ON m.message_id = q.message_id
+             JOIN messages m ON m.message_id = q.message_id AND m.agent_id = q.agent_id
              WHERE q.agent_id = ?1 AND q.status IN ('queued', 'interrupted')
+               AND (m.kind = 'timer_tick' OR q.message_id IN (
+                   SELECT w.message_id FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id
+                   WHERE t.agent_id=?1 AND w.status='pending'
+               ))
+               AND (q.status = 'interrupted' OR CASE WHEN json_valid(m.payload_json) THEN
+                    NOT (COALESCE(json_extract(m.payload_json, '$.delivery_surface'), '') = 'timer_scheduler'
+                         AND COALESCE(json_extract(m.payload_json, '$.admission_context'), '') = 'runtime_owned'
+                         AND json_type(m.payload_json, '$.metadata.timer_fire_count') IS NOT NULL)
+                    OR EXISTS (
+                        SELECT 1 FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id
+                        WHERE w.message_id=q.message_id AND t.agent_id=q.agent_id
+                          AND w.timer_id=json_extract(m.payload_json, '$.origin.timer_id')
+                          AND w.status='cancelled'
+                    )
+                    ELSE 0 END)
              ORDER BY q.created_at ASC, q.message_id ASC",
         )?;
         let rows = statement.query_map([agent_id], |row| {

@@ -8,6 +8,8 @@ mod current_run_abort_replay;
 mod input_consumption_baseline;
 mod input_consumption_p1;
 #[cfg(holon_lib_test_shard = "a")]
+pub(super) use input_consumption_p1::publish_waiting_work_execution;
+#[cfg(holon_lib_test_shard = "a")]
 mod input_consumption_p2;
 #[cfg(holon_lib_test_shard = "a")]
 mod input_consumption_shared_reply;

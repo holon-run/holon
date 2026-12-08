@@ -133,7 +133,10 @@ impl RuntimeMutation {
         };
         let mut request = WorkCaptureRequest::current();
         let mut recovery_source_ids = BTreeSet::new();
-        for source in self.queue.shared_messages().map(Arc::as_ref).chain(message) {
+        // A resident envelope is a cache, not an independent recovery root.
+        // Cold and resident Prepare both qualify just the selected source and
+        // the attached execution below. Task capture keeps its own obligations.
+        if let Some(source) = message {
             anyhow::ensure!(
                 source.agent_id == self.state.id,
                 "scheduler input scope differs"

@@ -143,7 +143,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn preparation_covers_cold_warm_and_pending_queue_inputs() -> Result<()> {
+async fn preparation_retains_pending_membership_without_owning_its_source() -> Result<()> {
     let fixture = Fixture::new().await?;
     let reservation = fixture.owner.reserve().await?;
     let original = fixture.owner.capture()?.unwrap();
@@ -169,8 +169,7 @@ async fn preparation_covers_cold_warm_and_pending_queue_inputs() -> Result<()> {
         InputPreparation::Prepared(_)
     ));
     drop(reservation);
-    // A Message alone is history, not a pending queue input. Seed a fresh
-    // owner before its first preparation so qualification covers the queue.
+    // Seed a fresh owner with a queue member before its first preparation.
     let fixture = Fixture::new().await?;
     let message = fixture.append(true)?;
     let mut reservation = fixture.owner.reserve().await?;
@@ -197,14 +196,31 @@ async fn preparation_covers_cold_warm_and_pending_queue_inputs() -> Result<()> {
     assert_eq!(original.state.pending, 1);
     let InputPreparation::Prepared(prepared) = fixture
         .prepare(&reservation, &original, &request)
-        .context("full pending-key SQL preparation")?
+        .context("queue membership preparation")?
     else {
         anyhow::bail!("pending input requires preparation")
     };
+    let key = Key::new(Family::Message, &message.id);
+    assert!(!prepared.inputs.mandatory_roots().contains(&key));
     assert!(prepared
-        .inputs
-        .mandatory_roots()
-        .contains(&Key::new(Family::Message, &message.id)));
+        .queue
+        .select(|entry| entry.id == message.id)
+        .is_some_and(|entry| entry.envelope().is_none()));
+
+    fixture.db.transaction(|tx| {
+        tx.execute(
+            "UPDATE messages SET payload_json='{}' WHERE evidence_id=?1",
+            [&message.id],
+        )?;
+        Ok(())
+    })?;
+    assert!(matches!(
+        fixture.prepare(&reservation, &original, &request)?,
+        InputPreparation::Prepared(_)
+    ));
+    let mut selected = request;
+    selected.mandatory_roots.insert(key);
+    assert!(fixture.prepare(&reservation, &original, &selected).is_err());
     Ok(())
 }
 
@@ -438,8 +454,10 @@ async fn malformed_pending_provider_recovery_survives_restart_without_hydration_
     assert_eq!(mutation.state.pending, 1);
     assert!(mutation
         .queue
-        .peek()
-        .is_some_and(|message| message.id == queued.id));
+        .selections()
+        .next()
+        .is_some_and(|selection| selection.id == queued.id));
+    assert!(mutation.queue.peek().is_none());
     let record = inputs
         .lookup(&Key::new(Family::Message, &queued.id))?
         .expect("canonical malformed queued input missing");

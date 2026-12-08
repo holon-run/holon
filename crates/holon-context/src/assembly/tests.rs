@@ -67,6 +67,7 @@ impl Fixture {
             execution,
             skills,
             current_message,
+            current_input_notice: None,
             continuation,
             recovery_source: None,
             continuation_anchor_messages: &self.messages,

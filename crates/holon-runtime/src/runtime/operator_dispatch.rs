@@ -1,9 +1,11 @@
+use super::message_dispatch::InteractiveDispatchContext;
 use super::*;
 use crate::config::ModelRouteRef;
 use crate::runtime::turn::TurnModelSelection;
 use crate::runtime::turn::TurnTerminalTransition;
 use crate::tool::{ApplyPatchSurface, ToolSpec};
 use crate::types::{AgentCapabilityFamily, ExecutionAdmissionProvenance};
+use holon_context::assembly::CurrentInputNotice;
 
 pub(super) fn idle_input_budget(
     built: &EffectivePrompt,
@@ -100,7 +102,7 @@ impl RuntimeHandle {
                     .trace_context
                     .as_ref()
                     .map(crate::observability::TraceContext::child),
-                Some(&scheduled.dispatch_plan.prior_closure),
+                Some(scheduled.dispatch_plan.interactive_context()),
             ),
         )
         .await;
@@ -145,7 +147,7 @@ impl RuntimeHandle {
         execution_admission_provenance: Option<ExecutionAdmissionProvenance>,
         loop_control: LoopControlOptions,
         trace_context: Option<crate::observability::TraceContext>,
-        dispatch_prior_closure: Option<&'a ClosureDecision>,
+        dispatch: Option<InteractiveDispatchContext<'a>>,
     ) -> std::pin::Pin<
         Box<impl std::future::Future<Output = Result<TurnTerminalTransition>> + Send + 'a>,
     > {
@@ -155,7 +157,7 @@ impl RuntimeHandle {
             execution_admission_provenance,
             loop_control,
             trace_context,
-            dispatch_prior_closure,
+            dispatch,
         ))
     }
 
@@ -166,7 +168,7 @@ impl RuntimeHandle {
         execution_admission_provenance: Option<ExecutionAdmissionProvenance>,
         loop_control: LoopControlOptions,
         trace_context: Option<crate::observability::TraceContext>,
-        dispatch_prior_closure: Option<&ClosureDecision>,
+        dispatch: Option<InteractiveDispatchContext<'_>>,
     ) -> Result<TurnTerminalTransition> {
         let result = Box::pin(self.process_interactive_message_deferred(
             message,
@@ -174,7 +176,7 @@ impl RuntimeHandle {
             execution_admission_provenance,
             loop_control,
             trace_context,
-            dispatch_prior_closure,
+            dispatch,
         ))
         .await;
         let cleanup = self.reconfigure_provider_for_turn(None).await;
@@ -196,7 +198,7 @@ impl RuntimeHandle {
         execution_admission_provenance: Option<ExecutionAdmissionProvenance>,
         loop_control: LoopControlOptions,
         trace_context: Option<crate::observability::TraceContext>,
-        dispatch_prior_closure: Option<&'a ClosureDecision>,
+        dispatch: Option<InteractiveDispatchContext<'a>>,
     ) -> std::pin::Pin<
         Box<impl std::future::Future<Output = Result<TurnTerminalTransition>> + Send + 'a>,
     > {
@@ -207,7 +209,7 @@ impl RuntimeHandle {
             execution_admission_provenance,
             loop_control,
             trace_context,
-            dispatch_prior_closure,
+            dispatch,
         ))
     }
 
@@ -218,7 +220,7 @@ impl RuntimeHandle {
         execution_admission_provenance: Option<ExecutionAdmissionProvenance>,
         loop_control: LoopControlOptions,
         trace_context: Option<crate::observability::TraceContext>,
-        dispatch_prior_closure: Option<&ClosureDecision>,
+        dispatch: Option<InteractiveDispatchContext<'_>>,
     ) -> Result<TurnTerminalTransition> {
         if !matches!(
             execution_admission_provenance.as_ref(),
@@ -230,13 +232,14 @@ impl RuntimeHandle {
         }
         let (operator_binding_id, operator_reply_route_id) =
             Self::operator_transport_from_message(message);
-        let (dispatch_turn_id, _) = if let Some(prior_closure) = dispatch_prior_closure {
+        let current_input_notice = dispatch.and_then(|dispatch| dispatch.current_input_notice);
+        let (dispatch_turn_id, _) = if let Some(dispatch) = dispatch {
             self.begin_dispatch_turn(
                 message,
                 operator_binding_id.as_deref(),
                 operator_reply_route_id.as_deref(),
                 execution_admission_provenance,
-                prior_closure,
+                dispatch.prior_closure,
             )
             .await?
         } else {
@@ -250,7 +253,12 @@ impl RuntimeHandle {
         };
         if let Some(binding) = self.acp_driver_binding().await? {
             return self
-                .settle_acp_interactive_turn(message, &binding, trace_context.as_ref())
+                .settle_acp_interactive_turn(
+                    message,
+                    &binding,
+                    trace_context.as_ref(),
+                    current_input_notice,
+                )
                 .await;
         }
         #[cfg(all(test, holon_lib_test_shard = "d"))]
@@ -340,6 +348,7 @@ impl RuntimeHandle {
                     continuation_resolution,
                     model_selection.fallback_model(),
                     &dispatch_turn_id,
+                    current_input_notice,
                 )
                 .await?;
             let available_bytes = idle_input_budget(&built);
@@ -375,7 +384,7 @@ impl RuntimeHandle {
                 "rendered_system_chars": built.rendered_system_prompt.chars().count(),
             }),
         );
-        if message.kind == MessageKind::OperatorPrompt && dispatch_prior_closure.is_some() {
+        if message.kind == MessageKind::OperatorPrompt && dispatch.is_some() {
             context_built.id =
                 crate::runtime_db::dispatch_memory::operator_provider_entry_id(&dispatch_turn_id);
         }
@@ -553,9 +562,14 @@ impl RuntimeHandle {
         message: &MessageEnvelope,
         binding: &super::acp::AcpDriverBinding,
         trace_context: Option<&crate::observability::TraceContext>,
+        current_input_notice: Option<CurrentInputNotice>,
     ) -> Result<TurnTerminalTransition> {
         let started = std::time::Instant::now();
         let prompt = super::message_dispatch::message_text(&message.body);
+        let prompt = match current_input_notice {
+            Some(notice) => format!("{}\n\n{prompt}", notice.render()),
+            None => prompt,
+        };
         let execution = self
             .effective_execution(crate::system::ExecutionScopeKind::AgentTurn)
             .await?;

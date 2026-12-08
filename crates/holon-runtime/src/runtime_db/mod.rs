@@ -53,6 +53,8 @@ mod deferred_write_retry_tests;
 pub mod persistence;
 pub(crate) mod prepared_input_evidence;
 pub mod provider_admission;
+mod queue_dispositions;
+pub(crate) mod queue_source;
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 mod reader_pool_tests;
