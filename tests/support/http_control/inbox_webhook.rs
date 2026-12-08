@@ -1,11 +1,16 @@
-use super::{spawn_server, spawn_server_with_config, TestConfigBuilder};
+use super::{
+    spawn_server, spawn_server_with_config, spawn_server_with_runtime_config, TestConfigBuilder,
+};
 use anyhow::Result;
 use chrono::Utc;
 use holon::types::{
     AgentCapabilityFamily, AgentCapabilityPolicyRecord, AgentCapabilityPolicyRule,
     AgentPolicyEffect,
 };
-use holon_inbox::InboxConfig;
+use holon_inbox::{
+    Backpressure, BindingScope, InboxConfig, InboxError, IncomingEvent, IncomingPayload, Receipt,
+    WakeClass,
+};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -18,14 +23,6 @@ async fn expect_json(response: reqwest::Response, status: StatusCode) -> Result<
     let body: Value = response.json().await?;
     assert_eq!(actual, status, "{body}");
     Ok(body)
-}
-
-fn webhook_url(body: &Value, base: &str) -> String {
-    let url = body["webhook_url"]
-        .as_str()
-        .expect("webhook_url")
-        .to_string();
-    url.replace("http://127.0.0.1:7878", base.trim_end_matches('/'))
 }
 
 /// Full contract roundtrip: ensure, sanitized listing, dedup and conflicts,
@@ -318,6 +315,168 @@ pub async fn inbox_webhook_contract_roundtrip() -> Result<()> {
     Ok(())
 }
 
+pub async fn inbox_webhook_uses_mounted_payload_limit() -> Result<()> {
+    const LIMIT: usize = 300 * 1024;
+    for configured in [false, true] {
+        let fixture = TestConfigBuilder::new().with_control_token(TOKEN).build();
+        let mut config = fixture.config().clone();
+        if configured {
+            std::fs::write(
+                &config.config_file_path,
+                json!({"runtime": {"inbox_max_payload_bytes": LIMIT}}).to_string(),
+            )?;
+        }
+        config.stored_config = holon::config::load_persisted_config_at(&config.config_file_path)?;
+        let (host, base, server) = spawn_server_with_runtime_config(config).await?;
+        host.mount_inbox().await?;
+        let client = Client::new();
+        let control = format!("{base}/api/control/agents/default/inbox");
+        let ensured = expect_json(
+            client
+                .post(format!("{control}/webhooks/ensure"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await?,
+            StatusCode::OK,
+        )
+        .await?;
+        let advertised =
+            reqwest::Url::parse(ensured["webhook_url"].as_str().expect("webhook_url"))?;
+        // The fixture binds port 0; use the assigned listener address.
+        let ingress = format!("{base}{}", advertised.path());
+        let post = || {
+            client
+                .post(&ingress)
+                .header("x-holon-wake-class", "record_only")
+        };
+        let read_ledger = || async {
+            let status = expect_json(
+                client
+                    .get(format!("{control}/status"))
+                    .bearer_auth(TOKEN)
+                    .send()
+                    .await?,
+                StatusCode::OK,
+            )
+            .await?;
+            let entries = expect_json(
+                client
+                    .get(format!("{control}/entries"))
+                    .bearer_auth(TOKEN)
+                    .send()
+                    .await?,
+                StatusCode::OK,
+            )
+            .await?;
+            Ok::<_, anyhow::Error>((status, entries))
+        };
+        let first = expect_json(
+            post().body(vec![b'x'; LIMIT]).send().await?,
+            StatusCode::ACCEPTED,
+        )
+        .await?;
+        assert_eq!(first["position"], 1);
+        if !configured {
+            server.abort();
+            continue;
+        }
+
+        let chunked = |size| {
+            // An unsized stream makes the HTTP/1.1 client send chunked data,
+            // without a Content-Length header.
+            let chunks = [vec![b'x'; LIMIT / 2], vec![b'x'; size - LIMIT / 2]];
+            reqwest::Body::wrap_stream(futures_util::stream::iter(
+                chunks.into_iter().map(Ok::<_, std::io::Error>),
+            ))
+        };
+        let (status, entries) = read_ledger().await?;
+        assert_eq!(status["head_position"], 1);
+        assert_eq!(status["unread_count"], 1);
+        assert_eq!(status["unread_bytes"], LIMIT);
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+        let oversized = expect_json(
+            post().body(vec![b'x'; LIMIT + 1]).send().await?,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        )
+        .await?;
+        assert_eq!(oversized["code"], "payload_too_large");
+        assert_eq!(read_ledger().await?, (status, entries));
+
+        let next = expect_json(
+            post().body(chunked(LIMIT)).send().await?,
+            StatusCode::ACCEPTED,
+        )
+        .await?;
+        assert_eq!(next["position"], 2);
+        let before = read_ledger().await?;
+        let oversized = expect_json(
+            post().body(chunked(LIMIT + 1)).send().await?,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        )
+        .await?;
+        assert_eq!(oversized["code"], "payload_too_large");
+        assert_eq!(read_ledger().await?, before);
+
+        let token = advertised
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .expect("webhook token")
+            .to_owned();
+        host.with_inbox(move |store| {
+            let resolved = store
+                .resolve_active_webhook_by_token(&token)?
+                .expect("mounted binding");
+            let binding = resolved.binding;
+            let mut ingest = |size| {
+                store.ingest(
+                    BindingScope {
+                        owner_agent_id: &binding.spec.owner_agent_id,
+                        binding_id: &binding.spec.binding_id,
+                        generation: binding.generation,
+                    },
+                    IncomingEvent {
+                        external_event_id: None,
+                        source: "webhook",
+                        event_name: "direct",
+                        subject: None,
+                        group_key: None,
+                        wake_class: WakeClass::RecordOnly,
+                        summary: "direct store write",
+                        provenance: &json!({}),
+                        occurred_at: Utc::now(),
+                        payload: Some(IncomingPayload {
+                            content_type: "application/octet-stream",
+                            bytes: &vec![b'x'; size],
+                        }),
+                    },
+                    Utc::now(),
+                )
+            };
+            assert!(matches!(ingest(LIMIT)?, Receipt::Inserted(entry) if entry.position == 3));
+            assert!(matches!(
+                ingest(LIMIT + 1),
+                Err(InboxError::Backpressure(Backpressure::PayloadBytes))
+            ));
+            Ok(())
+        })
+        .await?;
+
+        const CALLBACK_LIMIT: usize = 256 * 1024;
+        for callback in ["enqueue", "wake"] {
+            let url = format!("{base}/api/callbacks/{callback}/not-a-real-token");
+            for (size, expected) in [
+                (CALLBACK_LIMIT, StatusCode::FORBIDDEN),
+                (CALLBACK_LIMIT + 1, StatusCode::PAYLOAD_TOO_LARGE),
+            ] {
+                let response = client.post(&url).body(vec![b'x'; size]).send().await?;
+                assert_eq!(response.status(), expected, "{callback} at {size} bytes");
+            }
+        }
+        server.abort();
+    }
+    Ok(())
+}
+
 async fn assert_unread_backpressure(
     inbox_config: InboxConfig,
     expected_error: &str,
@@ -400,7 +559,7 @@ async fn assert_unread_backpressure(
     .await?;
     assert_eq!(active["items"][0]["status"], "active");
 
-    // A payload below the router's body limit can still exceed the ledger limit.
+    // The mounted limit, not the unread quota, determines the 413 response.
     let oversized = expect_json(
         client
             .post(&ingress)

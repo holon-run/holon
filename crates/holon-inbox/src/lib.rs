@@ -51,6 +51,10 @@ pub struct InboxStore {
 }
 
 impl InboxStore {
+    pub fn max_payload_bytes(&self) -> u64 {
+        self.config.max_payload_bytes
+    }
+
     /// Open or create a dedicated inbox database; never initialize a nonempty
     /// foreign database. File-backed connections require WAL.
     pub fn open(path: impl AsRef<Path>, config: InboxConfig) -> Result<Self> {

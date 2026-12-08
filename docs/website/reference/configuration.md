@@ -917,6 +917,19 @@ different network interface than the default localhost address.
 webhook callbacks working even when `advertise_url` is set to a remote
 address.
 
+## Inbox Payload Limit
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `runtime.inbox_max_payload_bytes` | integer | `524288` (512 KiB) | Maximum payload size in bytes. Valid range: 1 through `min(usize::MAX, 9223372036854775807)`, inclusive (`usize::MAX` depends on the platform). |
+
+Set this in `config.json` and restart the daemon. The built-in
+`POST /api/inbox/webhooks/{token}` counts raw request body bytes and returns
+HTTP `413` with code `payload_too_large` above the limit. The same limit applies
+to payloads written to the inbox store through other entry points. The enqueue
+and wake HTTP callbacks still have their separate 256 KiB body limit. Unread
+inbox quota errors are still HTTP `429`.
+
 ## Decision Subsystem
 
 See [Models and providers](/concepts/models-and-providers.md) for the advisory

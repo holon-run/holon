@@ -488,6 +488,12 @@ pub struct RuntimeConfigFile {
     pub default_tool_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_output_tokens: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_inbox_max_payload_bytes"
+    )]
+    pub inbox_max_payload_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_task_output_retention_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1090,12 +1096,35 @@ fn deserialize_inbox_seconds<'de, D: serde::Deserializer<'de>>(
     u64::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_inbox_max_payload_bytes<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let invalid = |_| {
+        D::Error::custom(
+            "runtime.inbox_max_payload_bytes must be a positive integer in bytes within the supported range",
+        )
+    };
+    let bytes = u64::deserialize(deserializer).map_err(invalid)?;
+    if bytes == 0 || bytes > i64::MAX as u64 {
+        return Err(D::Error::custom(
+            "runtime.inbox_max_payload_bytes must be between 1 and min(usize::MAX, i64::MAX) bytes",
+        ));
+    }
+    usize::try_from(bytes).map(Some).map_err(|_| {
+        D::Error::custom("runtime.inbox_max_payload_bytes exceeds the platform byte limit")
+    })
+}
+
 impl RuntimeConfigFile {
     pub(crate) fn is_empty(&self) -> bool {
         self.timezone.is_none()
             && self.max_output_tokens.is_none()
             && self.default_tool_output_tokens.is_none()
             && self.max_tool_output_tokens.is_none()
+            && self.inbox_max_payload_bytes.is_none()
             && self.command_task_output_retention_bytes.is_none()
             && self.command_task_output_quota_bytes.is_none()
             && self.command_task_min_free_disk_bytes.is_none()

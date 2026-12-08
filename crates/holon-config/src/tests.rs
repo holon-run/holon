@@ -2,6 +2,49 @@ use super::*;
 use tempfile::tempdir;
 
 #[test]
+fn inbox_max_payload_bytes_requires_a_positive_representable_integer() {
+    let default = serde_json::from_str::<HolonConfigFile>(r#"{"runtime":{}}"#).unwrap();
+    assert_eq!(default.runtime.inbox_max_payload_bytes, None);
+
+    let max = (usize::MAX as u64).min(i64::MAX as u64);
+    for bytes in [1, 307200, max] {
+        let value = json!({"runtime": {"inbox_max_payload_bytes": bytes}});
+        let config: HolonConfigFile = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(config.runtime.inbox_max_payload_bytes, Some(bytes as usize));
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["runtime"]["inbox_max_payload_bytes"],
+            value["runtime"]["inbox_max_payload_bytes"]
+        );
+    }
+
+    let home = tempdir().unwrap();
+    let path = persisted_config_path(home.path());
+    for invalid in [
+        "0",
+        "-1",
+        "1.5",
+        "1.0",
+        "\"307200\"",
+        "true",
+        "null",
+        "[]",
+        &format!("{}", max + 1),
+        "18446744073709551616",
+    ] {
+        std::fs::write(
+            &path,
+            format!(r#"{{"runtime":{{"inbox_max_payload_bytes":{invalid}}}}}"#),
+        )
+        .unwrap();
+        let error = load_persisted_config_at(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("runtime.inbox_max_payload_bytes"),
+            "{invalid}: {error:#}"
+        );
+    }
+}
+
+#[test]
 fn transport_declaration_creates_new_custom_stub_and_keeps_existing_or_builtin() {
     let mut config = HolonConfigFile::default();
     let new_id = ProviderId::parse("self-hosted-gw").unwrap();

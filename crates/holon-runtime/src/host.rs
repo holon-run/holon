@@ -1552,12 +1552,21 @@ impl RuntimeHost {
 
     /// Open the independent inbox ledger during daemon startup.
     pub async fn mount_inbox(&self) -> Result<()> {
-        self.mount_inbox_with_config(Default::default()).await
+        self.mount_inbox_with_config(self.configured_inbox_limits())
+            .await
+    }
+
+    fn configured_inbox_limits(&self) -> holon_inbox::InboxConfig {
+        let mut limits = holon_inbox::InboxConfig::default();
+        if let Some(bytes) = self.config().stored_config.runtime.inbox_max_payload_bytes {
+            limits.max_payload_bytes = bytes as u64;
+        }
+        limits
     }
 
     /// Open the independent inbox ledger with explicit limits.
     ///
-    /// The daemon uses [`Self::mount_inbox`] with the production defaults;
+    /// The daemon uses [`Self::mount_inbox`] with the runtime configuration;
     /// callers that need an isolated policy, such as contract tests, can
     /// provide it before the ledger is mounted.
     pub async fn mount_inbox_with_config(&self, config: holon_inbox::InboxConfig) -> Result<()> {
@@ -1605,8 +1614,9 @@ impl RuntimeHost {
         let mut inbox = Arc::clone(&self.inner.inbox).lock_owned().await;
         if inbox.is_none() {
             let path = self.config().runtime_db_path().with_file_name("inbox.db");
+            let limits = self.configured_inbox_limits();
             let store = spawn_blocking(move || {
-                holon_inbox::InboxStore::open(path, Default::default())
+                holon_inbox::InboxStore::open(path, limits)
                     .context("failed to open the inbox ledger")
             })
             .await
