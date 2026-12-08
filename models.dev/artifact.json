@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "revision": "models-dev-81f2c06686d7c05574fbd82e08ee2dea88417585d934df73f3def742c8fb4b68",
+  "revision": "models-dev-3544ccc381b3cca7db0c13badd1ebe0ddd69dec9903111f8c98a2731013106e8",
   "upstream": {
     "source": "models.dev",
-    "revision": "81f2c06686d7c05574fbd82e08ee2dea88417585d934df73f3def742c8fb4b68",
-    "fetched_at": "2026-12-07T20:40:19.598102781+00:00",
-    "content_sha256": "81f2c06686d7c05574fbd82e08ee2dea88417585d934df73f3def742c8fb4b68",
-    "adapter_version": "0.64.0 (9229f71f0)"
+    "revision": "3544ccc381b3cca7db0c13badd1ebe0ddd69dec9903111f8c98a2731013106e8",
+    "fetched_at": "2026-12-08T20:40:02.879705585+00:00",
+    "content_sha256": "3544ccc381b3cca7db0c13badd1ebe0ddd69dec9903111f8c98a2731013106e8",
+    "adapter_version": "0.64.0 (27f9af6b5)"
   },
   "models": [
     {
@@ -1699,27 +1699,6 @@
     {
       "model_ref": "chutes/zai-org/GLM-5.2-TEE",
       "display_name": "GLM 5.2 TEE",
-      "description": "Open flagship GLM for long-horizon coding agents and million-token context work",
-      "context_window_tokens": 1048576,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 65535,
-      "max_output_tokens_upper_limit": 65535,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "chutes/zai-org/GLM-5.2-W4AFP8-TEE",
-      "display_name": "GLM 5.2 W4AFP8 TEE",
       "description": "Open flagship GLM for long-horizon coding agents and million-token context work",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
@@ -5927,27 +5906,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "huggingface/Undi95/ReMM-SLERP-L2-13B",
-      "display_name": "ReMM SLERP 13B",
-      "description": "Open-weight instruction model for adaptable chat and self-hosted production workloads",
-      "context_window_tokens": 6144,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 5836,
-      "default_max_output_tokens": 5529,
-      "max_output_tokens_upper_limit": 5529,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": false,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "huggingface/XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
       "display_name": "MiMo-V2.6-Flash-MOPD",
       "description": "MiMo Flash checkpoint distilled from domain teachers to cut repeated tool calls in agent workflows",
@@ -6029,27 +5987,6 @@
         "high",
         "xhigh"
       ],
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "huggingface/anthracite-org/magnum-v4-72b",
-      "display_name": "Magnum v4 72B",
-      "description": "Open-weight instruction model for adaptable chat and self-hosted production workloads",
-      "context_window_tokens": 32768,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 31129,
-      "default_max_output_tokens": 4096,
-      "max_output_tokens_upper_limit": 4096,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": false,
-        "interactive_exec": false
-      },
       "source": "remote_discovered"
     },
     {
@@ -7020,9 +6957,9 @@
       "model_ref": "huggingface/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
       "display_name": "Nemotron 3.5 Lightning 30B A3B",
       "description": "Fast NVIDIA Nemotron MoE for reliable agentic tasks across enterprise workloads",
-      "context_window_tokens": 262144,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 249036,
+      "auto_compact_token_limit": 996147,
       "default_max_output_tokens": 262144,
       "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
@@ -11856,6 +11793,34 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "openrouter/amazon/ergo-1.0:tee",
+      "display_name": "Amazon Ergo (TEE)",
+      "description": "Reasoning model for deliberate analysis, multi-step problem solving, and tool use",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 131072,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "openrouter/amazon/nova-2-lite-v1",
       "display_name": "Nova 2 Lite",
       "description": "Multimodal reasoning model for visual analysis, planning, and tool use",
@@ -11912,27 +11877,6 @@
         "agent_turn": true,
         "parallel_tool_calls": false,
         "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": false,
-        "interactive_exec": false
-      },
-      "source": "remote_discovered"
-    },
-    {
-      "model_ref": "openrouter/amazon/nova-premier-v1",
-      "display_name": "Nova Premier 1.0",
-      "description": "Flagship model for demanding analysis, coding, and production agent workflows",
-      "context_window_tokens": 1000000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
-      "default_max_output_tokens": 32000,
-      "max_output_tokens_upper_limit": 32000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
         "image_generation": false,
         "supports_reasoning": false,
         "interactive_exec": false
@@ -12446,8 +12390,8 @@
       "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 249036,
-      "default_max_output_tokens": 256000,
-      "max_output_tokens_upper_limit": 256000,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -13657,6 +13601,32 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "openrouter/google/gemini-nano-banana-3",
+      "display_name": "Nano Banana 3",
+      "description": "Image model for prompt-driven generation, editing, and visual design workflows",
+      "context_window_tokens": 131072,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 124518,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": true,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "minimal",
+        "high"
+      ],
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "openrouter/google/gemini-omni-1.1-flash",
       "display_name": "Gemini Omni 1.1 Flash",
       "description": "Omni-modal model for text, vision, audio, and multimodal agent tasks",
@@ -13776,8 +13746,8 @@
       "context_window_tokens": 131072,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 124518,
-      "default_max_output_tokens": 16384,
-      "max_output_tokens_upper_limit": 16384,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 131072,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -13833,6 +13803,27 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "openrouter/google/gemma-4-26b-a4b-it:tee",
+      "display_name": "Gemma 4 26B A4B  (TEE)",
+      "description": "Open Gemma instruction model for efficient chat and self-hosted deployments",
+      "context_window_tokens": 262144,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "openrouter/google/gemma-4-31b-it",
       "display_name": "Gemma 4 31B IT",
       "description": "Largest Gemma 4 instruction model for open, self-hosted chat and reasoning",
@@ -13862,6 +13853,27 @@
       "auto_compact_token_limit": 249036,
       "default_max_output_tokens": 32768,
       "max_output_tokens_upper_limit": 32768,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "openrouter/google/gemma-4-31b-it:tee",
+      "display_name": "Gemma 4 31B (TEE)",
+      "description": "Open Gemma instruction model for efficient chat and self-hosted deployments",
+      "context_window_tokens": 131072,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 124518,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -14366,6 +14378,35 @@
       "model_ref": "openrouter/meta/muse-ember",
       "display_name": "Muse Ember",
       "description": "Muse Ember is Meta's smallest and most efficient reasoning model, built for the work agents repeat all day: tool calls, coding subtasks, routing, extraction, and long-document parsing. It pairs with Muse Wonder or Muse Spark, which plan while Muse Ember handles the volume.",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 524288,
+      "max_output_tokens_upper_limit": 524288,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "openrouter/meta/muse-ember-1.1:free",
+      "display_name": "Muse Ember 1.1 (free)",
+      "description": "Open Llama multimodal model for image understanding and text reasoning",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 996147,
@@ -15003,9 +15044,9 @@
       "model_ref": "openrouter/mistralai/mistral-small-3.2-24b-instruct",
       "display_name": "Mistral Small 3.2 24B",
       "description": "Efficient Mistral model for fast chat, extraction, and production assistants",
-      "context_window_tokens": 256000,
+      "context_window_tokens": 131072,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 243200,
+      "auto_compact_token_limit": 124518,
       "default_max_output_tokens": 16384,
       "max_output_tokens_upper_limit": 16384,
       "default_verbosity": null,
@@ -15387,9 +15428,9 @@
       "model_ref": "openrouter/nvidia/nemotron-3.5-lightning",
       "display_name": "Nemotron 3.5 Lightning 30B A3B",
       "description": "Nemotron model for efficient reasoning, coding, and specialized AI agents",
-      "context_window_tokens": 262144,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 249036,
+      "auto_compact_token_limit": 996147,
       "default_max_output_tokens": 32768,
       "max_output_tokens_upper_limit": 32768,
       "default_verbosity": null,
@@ -17688,6 +17729,27 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "openrouter/qwen/qwen3.5-27b:tee",
+      "display_name": "Qwen3.5-27B (TEE)",
+      "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
+      "context_window_tokens": 262144,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "openrouter/qwen/qwen3.5-35b-a3b",
       "display_name": "Qwen3.5 35B-A3B",
       "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
@@ -17816,6 +17878,27 @@
     {
       "model_ref": "openrouter/qwen/qwen3.6-27b",
       "display_name": "Qwen3.6 27B",
+      "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
+      "context_window_tokens": 262144,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "openrouter/qwen/qwen3.6-27b:tee",
+      "display_name": "Qwen3.6 27B (TEE)",
       "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
       "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
@@ -18014,6 +18097,33 @@
       "source": "remote_discovered"
     },
     {
+      "model_ref": "openrouter/qwen/qwen3.8-27b:tee",
+      "display_name": "Qwen3.8 27B (TEE)",
+      "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
+      "context_window_tokens": 262144,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "medium",
+        "xhigh"
+      ],
+      "source": "remote_discovered"
+    },
+    {
       "model_ref": "openrouter/qwen/qwen3.8-flash",
       "display_name": "Qwen3.8 Flash",
       "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
@@ -18114,6 +18224,33 @@
     {
       "model_ref": "openrouter/qwen/qwen4-35b-a3b",
       "display_name": "Qwen4 35B-A3B",
+      "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "openrouter/qwen/qwen4-35b-a3b:tee",
+      "display_name": "Qwen4 35B A3B (TEE)",
       "description": "Qwen vision-language model for visual reasoning, documents, and agent tasks",
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
@@ -18534,30 +18671,6 @@
       "source": "remote_discovered"
     },
     {
-      "model_ref": "openrouter/stealth/tinsel-alpha",
-      "display_name": "Tinsel Alpha",
-      "description": "Multimodal reasoning model for visual analysis, planning, and tool use",
-      "context_window_tokens": 1048576,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 943718,
-      "max_output_tokens_upper_limit": 943718,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": true,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "reasoning_effort_options": [
-        "max"
-      ],
-      "source": "remote_discovered"
-    },
-    {
       "model_ref": "openrouter/stepfun/step-3.7-flash",
       "display_name": "Step 3.7 Flash",
       "description": "Newer StepFun flash model for faster agents, coding, and multimodal prompts",
@@ -18872,6 +18985,35 @@
       "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 65536,
+      "max_output_tokens_upper_limit": 65536,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "openrouter/thinkingmachines/inkling-2-mini:tee",
+      "display_name": "Inkling 2 Mini (TEE)",
+      "description": "Multimodal reasoning model for visual analysis, planning, and tool use",
+      "context_window_tokens": 262144,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 249036,
       "default_max_output_tokens": 65536,
       "max_output_tokens_upper_limit": 65536,
       "default_verbosity": null,
@@ -19520,6 +19662,27 @@
       "auto_compact_token_limit": 194560,
       "default_max_output_tokens": 131072,
       "max_output_tokens_upper_limit": 131072,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": false,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "source": "remote_discovered"
+    },
+    {
+      "model_ref": "openrouter/z-ai/glm-5.1:tee",
+      "display_name": "GLM 5.1 (TEE)",
+      "description": "Flagship GLM model for hybrid reasoning, coding, and agentic engineering",
+      "context_window_tokens": 202752,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 192614,
+      "default_max_output_tokens": 65535,
+      "max_output_tokens_upper_limit": 65535,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -22786,7 +22949,6 @@
         "interactive_exec": false
       },
       "reasoning_effort_options": [
-        "none",
         "minimal",
         "low",
         "medium",
@@ -24622,11 +24784,11 @@
       "model_ref": "volcengine/deepseek-v4-1-flash-260910",
       "display_name": "DeepSeek V4.1 Flash",
       "description": "DeepSeek V4.1 Flash model for reasoning and agentic coding",
-      "context_window_tokens": 1000000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
-      "default_max_output_tokens": 384000,
-      "max_output_tokens_upper_limit": 384000,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 393216,
+      "max_output_tokens_upper_limit": 393216,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24649,11 +24811,11 @@
       "model_ref": "volcengine/deepseek-v4-1-flash-261017",
       "display_name": "DeepSeek V4.1 Flash 1017",
       "description": "October 17 update of DeepSeek V4.1 Flash with improved reasoning, coding, agentic tasks, and visual understanding",
-      "context_window_tokens": 1000000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
-      "default_max_output_tokens": 384000,
-      "max_output_tokens_upper_limit": 384000,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 393216,
+      "max_output_tokens_upper_limit": 393216,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24676,11 +24838,11 @@
       "model_ref": "volcengine/deepseek-v4-1-flash-economy-261017",
       "display_name": "DeepSeek V4.1 Flash 1017 Economy",
       "description": "October 17 update of DeepSeek V4.1 Flash with improved reasoning, coding, agentic tasks, and visual understanding",
-      "context_window_tokens": 1000000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
-      "default_max_output_tokens": 384000,
-      "max_output_tokens_upper_limit": 384000,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 393216,
+      "max_output_tokens_upper_limit": 393216,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24703,11 +24865,11 @@
       "model_ref": "volcengine/deepseek-v4-flash-ga-260731",
       "display_name": "DeepSeek V4 Flash 0731",
       "description": "Official DeepSeek V4 Flash release with enhanced agentic capabilities and integrated DSpark speculative decoding",
-      "context_window_tokens": 1000000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
-      "default_max_output_tokens": 384000,
-      "max_output_tokens_upper_limit": 384000,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 393216,
+      "max_output_tokens_upper_limit": 393216,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24730,11 +24892,11 @@
       "model_ref": "volcengine/deepseek-v4-pro-ga-260813",
       "display_name": "DeepSeek V4 Pro 0813",
       "description": "DeepSeek V4 Pro snapshot with million-token context and support for thinking and non-thinking modes",
-      "context_window_tokens": 1000000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
-      "default_max_output_tokens": 384000,
-      "max_output_tokens_upper_limit": 384000,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 393216,
+      "max_output_tokens_upper_limit": 393216,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24757,9 +24919,9 @@
       "model_ref": "volcengine/doubao-seed-2-0-lite-260428",
       "display_name": "Seed 2.0 Lite",
       "description": "Cost-efficient ByteDance Seed 2.0 model for production chat, analysis, and structured generation",
-      "context_window_tokens": 256000,
+      "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 243200,
+      "auto_compact_token_limit": 249036,
       "default_max_output_tokens": 131072,
       "max_output_tokens_upper_limit": 131072,
       "default_verbosity": null,
@@ -24784,9 +24946,9 @@
       "model_ref": "volcengine/doubao-seed-2-0-mini-260428",
       "display_name": "Seed 2.0 Mini",
       "description": "Lightweight ByteDance Seed 2.0 model for low-latency multimodal reasoning and high-volume tasks",
-      "context_window_tokens": 256000,
+      "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 243200,
+      "auto_compact_token_limit": 249036,
       "default_max_output_tokens": 131072,
       "max_output_tokens_upper_limit": 131072,
       "default_verbosity": null,
@@ -24811,11 +24973,11 @@
       "model_ref": "volcengine/doubao-seed-2-0-pro-260215",
       "display_name": "Seed 2.0 Pro",
       "description": "Flagship ByteDance Seed 2.0 model for complex multimodal reasoning and long-horizon agent workflows",
-      "context_window_tokens": 256000,
+      "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 243200,
-      "default_max_output_tokens": 128000,
-      "max_output_tokens_upper_limit": 128000,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 131072,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24838,11 +25000,11 @@
       "model_ref": "volcengine/doubao-seed-2-1-lite-260915",
       "display_name": "Seed 2.1 Lite",
       "description": "Omnimodal ByteDance Seed 2.1 model with native text, vision, and audio understanding, 1M context, and improved coding and agent task completion",
-      "context_window_tokens": 1024000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 972800,
-      "default_max_output_tokens": 256000,
-      "max_output_tokens_upper_limit": 256000,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24868,8 +25030,8 @@
       "context_window_tokens": null,
       "effective_context_window_percent": 95,
       "auto_compact_token_limit": null,
-      "default_max_output_tokens": 256000,
-      "max_output_tokens_upper_limit": 256000,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24892,11 +25054,11 @@
       "model_ref": "volcengine/doubao-seed-2-1-pro-260915",
       "display_name": "Seed 2.1 Pro",
       "description": "Flagship ByteDance Seed 2.1 model for complex multimodal reasoning, coding, and agents",
-      "context_window_tokens": 1024000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 972800,
-      "default_max_output_tokens": 256000,
-      "max_output_tokens_upper_limit": 256000,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24919,11 +25081,11 @@
       "model_ref": "volcengine/doubao-seed-2-1-turbo-260628",
       "display_name": "Seed 2.1 Turbo",
       "description": "Faster ByteDance Seed 2.1 model for multimodal reasoning and latency-sensitive agent workflows",
-      "context_window_tokens": 256000,
+      "context_window_tokens": 262144,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 243200,
-      "default_max_output_tokens": 256000,
-      "max_output_tokens_upper_limit": 256000,
+      "auto_compact_token_limit": 249036,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -24973,11 +25135,11 @@
       "model_ref": "volcengine/doubao-seed-evolving",
       "display_name": "Seed Evolving",
       "description": "Rolling ByteDance Seed model for rapidly updated reasoning, coding, and agent capabilities",
-      "context_window_tokens": 1024000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 972800,
-      "default_max_output_tokens": 256000,
-      "max_output_tokens_upper_limit": 256000,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 262144,
+      "max_output_tokens_upper_limit": 262144,
       "default_verbosity": null,
       "tool_output_truncation_estimated_tokens": 2500,
       "capabilities": {
@@ -25021,9 +25183,9 @@
       "model_ref": "volcengine/glm-5-2-260617",
       "display_name": "GLM-5.2",
       "description": "Open flagship GLM for long-horizon coding agents and million-token context work",
-      "context_window_tokens": 1000000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
+      "auto_compact_token_limit": 996147,
       "default_max_output_tokens": 131072,
       "max_output_tokens_upper_limit": 131072,
       "default_verbosity": null,
@@ -25047,9 +25209,9 @@
       "model_ref": "volcengine/glm-5-3-flash-260828",
       "display_name": "GLM-5.3-Flash",
       "description": "Native multimodal GLM model for efficient coding and long-horizon agent tasks",
-      "context_window_tokens": 1000000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
+      "auto_compact_token_limit": 996147,
       "default_max_output_tokens": 131072,
       "max_output_tokens_upper_limit": 131072,
       "default_verbosity": null,
@@ -25073,9 +25235,9 @@
       "model_ref": "volcengine/glm-5-4-261123",
       "display_name": "GLM-5.4",
       "description": "Multimodal GLM flagship model for coding, agents, and complex project delivery",
-      "context_window_tokens": 1000000,
+      "context_window_tokens": 1048576,
       "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 950000,
+      "auto_compact_token_limit": 996147,
       "default_max_output_tokens": 131072,
       "max_output_tokens_upper_limit": 131072,
       "default_verbosity": null,

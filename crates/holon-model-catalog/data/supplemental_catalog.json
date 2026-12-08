@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "upstream_revision": "81f2c06686d7c05574fbd82e08ee2dea88417585d934df73f3def742c8fb4b68",
-  "adapter_version": "0.64.0 (9229f71f0)",
+  "upstream_revision": "3544ccc381b3cca7db0c13badd1ebe0ddd69dec9903111f8c98a2731013106e8",
+  "adapter_version": "0.64.0 (27f9af6b5)",
   "models": [
     {
       "model_ref": "anthropic/claude-fable-5-1",
@@ -1570,27 +1570,6 @@
       "source": "models_dev_supplement"
     },
     {
-      "model_ref": "xiaomi/mimo-v2.5-pro-ultraspeed",
-      "display_name": "MiMo-V2.5-Pro-UltraSpeed",
-      "description": "MiMo pro model for strong multimodal reasoning and agent execution",
-      "context_window_tokens": 1048576,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": 996147,
-      "default_max_output_tokens": 131072,
-      "max_output_tokens_upper_limit": 131072,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "models_dev_supplement"
-    },
-    {
       "model_ref": "xiaomi/mimo-v2.6-pro-ultraspeed",
       "display_name": "MiMo-V2.6-Pro-UltraSpeed",
       "description": "MiMo pro model for strong multimodal reasoning and agent execution",
@@ -1680,6 +1659,6 @@
     "volcengine@plan/doubao-seed-character-260628",
     "volcengine@plan/glm-5-2-260617",
     "volcengine@plan/glm-5-3-flash-260828",
-    "xiaomi@token-plan/mimo-v2.5-pro-ultraspeed"
+    "xiaomi@token-plan/mimo-v2.6-pro-ultraspeed"
   ]
 }

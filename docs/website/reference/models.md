@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **39 provider accounts**
-across **53 endpoints** and **435 models**.
+across **53 endpoints** and **434 models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -454,7 +454,6 @@ and capabilities.
 | `xai` | `grok-imagine-image` | `xai/grok-imagine-image` | — | — | — | — |
 | `xai` | `grok-imagine-image-2.0` | `xai/grok-imagine-image-2.0` | — | — | — | — |
 | `xai` | `grok-imagine-image-quality` | `xai/grok-imagine-image-quality` | — | — | — | — |
-| `xiaomi` | `mimo-v2.5-pro-ultraspeed` | `xiaomi/mimo-v2.5-pro-ultraspeed` | 1048576 | 131072 | ✅ | — |
 | `xiaomi` | `mimo-v2.6-flash` | `xiaomi/mimo-v2.6-flash` | — | 131072 | ✅ | ✅ |
 | `xiaomi` | `mimo-v2.6-pro` | `xiaomi/mimo-v2.6-pro` | 1048576 | 131072 | ✅ | ✅ |
 | `xiaomi` | `mimo-v2.6-pro-ultraspeed` | `xiaomi/mimo-v2.6-pro-ultraspeed` | 1048576 | 131072 | ✅ | ✅ |
