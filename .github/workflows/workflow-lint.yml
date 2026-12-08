@@ -72,5 +72,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify the parsed mirror environment has no line breaks
+        run: >-
+          yq eval --exit-status
+          '.jobs.sync.environment | (tag == "!!str" and length > 0 and (test("[\\r\\n]") | not))'
+          .github/workflows/release-mirror.yml
       - name: Verify the mirror without network or credentials
         run: python3 -m unittest discover -s tests -p release_mirror_test.py

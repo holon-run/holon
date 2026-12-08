@@ -1,4 +1,5 @@
 import ast
+import base64
 import copy
 import hashlib
 import io
@@ -6,14 +7,19 @@ import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from importlib.util import resolve_name
 from pathlib import Path
+from threading import Barrier, Lock
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import Mock, patch
 
-from scripts.release_mirror.github import GitHub, sync_release
+from scripts.release_mirror.github import GitHub, open_target, sync_release
 from scripts.release_mirror.github import main as mirror_main
 from scripts.release_mirror.local import LocalOrigin
+from scripts.release_mirror import oidc, oss
 from scripts.release_mirror.sync import (
     LATEST, MirrorError, UnknownCommit, fixed_key, publish, response_cache_control,
 )
@@ -25,6 +31,384 @@ REPO = "holon-run/holon"
 MAIN = "refs/heads/main"
 COMMIT = "a" * 40
 PUBLISH_JOB = "Publish GitHub release"
+
+
+class FixtureResponse(io.BytesIO):
+    def __init__(self, status, data=b"", **headers):
+        super().__init__(data)
+        self.status, self.headers = status, headers
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name.lower(), default)
+
+
+class OssFixture:
+    """Offline model of the documented append-position and create-only API."""
+
+    def __init__(self):
+        self.length = 2
+        self.objects = {}
+        self.mutex = Lock()
+        self.race = None
+        self.drop_pointer = None
+        self.drop_acquire = False
+        self.fixed_conflict = False
+        self.corrupt_read = False
+        self.writes = []
+        self.append_positions = []
+
+    def connection(self, host, timeout):
+        if host != "fixture-bucket.oss-cn-hangzhou.aliyuncs.com":
+            raise AssertionError("unexpected outbound host")
+        connection = Mock()
+        connection.request.side_effect = lambda *a, **kw: setattr(
+            connection.getresponse, "side_effect", lambda: self.response(*a, **kw),
+        )
+        return connection
+
+    def response(self, method, path, body, headers):
+        url = urlsplit(path)
+        key = url.path.removeprefix("/")
+        if method == "HEAD":
+            self.assert_lock_key(key)
+            length = self.length
+            if self.race:
+                self.race.wait(timeout=5)
+            if length is None:
+                return FixtureResponse(404)
+            return FixtureResponse(200, **{
+                "x-oss-object-type": "Appendable",
+                "x-oss-storage-class": "Standard",
+                "x-oss-next-append-position": str(length),
+                "content-length": str(length),
+            })
+        if method == "POST":
+            self.assert_lock_key(key)
+            pos = int(parse_qs(url.query)["position"][0])
+            with self.mutex:
+                self.append_positions.append(pos)
+                if self.length != pos:
+                    return FixtureResponse(409, **{"x-oss-next-append-position": str(self.length)})
+                self.length += len(body)
+                if self.drop_acquire and not pos % 2:
+                    raise TimeoutError
+                return FixtureResponse(200, **{"x-oss-next-append-position": str(self.length)})
+        if method == "GET":
+            if key not in self.objects:
+                return FixtureResponse(404)
+            data = self.objects[key]
+            if self.corrupt_read and key != LATEST:
+                data = bytes([data[0] ^ 1]) + data[1:]
+            return FixtureResponse(200, data, **{"content-length": str(len(data))})
+        if method != "PUT" or self.length % 2 != 1:
+            raise AssertionError("unexpected request or PUT outside lock")
+        data = body if isinstance(body, bytes) else body.read()
+        if len(data) != int(headers["content-length"]):
+            raise AssertionError("bad upload length")
+        if key == LATEST:
+            if self.drop_pointer == "rejected":
+                return FixtureResponse(403)
+            if self.drop_pointer == "pending":
+                raise TimeoutError
+        else:
+            if headers["x-oss-forbid-overwrite"] != "true":
+                raise AssertionError("fixed PUT must be create-only")
+            if self.fixed_conflict:
+                self.objects[key] = data
+                self.fixed_conflict = False
+                return FixtureResponse(409)
+            if key in self.objects:
+                raise AssertionError("rewrote fixed key")
+        self.objects[key] = data
+        self.writes.append(key)
+        if key == LATEST and self.drop_pointer == "committed":
+            raise TimeoutError
+        return FixtureResponse(200)
+
+    @staticmethod
+    def assert_lock_key(key):
+        if key != ".holon-mirror/lease-v1":
+            raise AssertionError("unexpected lock key")
+
+
+class OssPublicationTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = fixture(self.root / TAG, TAG)
+        self.server = OssFixture()
+        expires = datetime.now(timezone.utc) + timedelta(hours=1)
+        session = oidc.Session("fake-key", "fake-secret", "fake-session", expires)
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(patch("scripts.release_mirror.oss.open_session", return_value=session))
+        patches.enter_context(patch(
+            "scripts.release_mirror.oss.http.client.HTTPSConnection", self.server.connection,
+        ))
+        self.env = {"HOLON_OSS_BUCKET": "fixture-bucket", "HOLON_OSS_REGION": "cn-hangzhou"}
+
+    def run_publish(self, source=None, tag=TAG):
+        with oss.open_oss(oidc.PRODUCTION, self.env) as origin:
+            return publish(tag, PUBLISHED, source or self.source, origin)
+
+    def test_create_conflict_and_repeated_publish_are_idempotent(self):
+        self.server.fixed_conflict = True
+        self.assertEqual(self.run_publish(), "advanced")
+        self.assertEqual(self.server.objects[fixed_key(TAG, "install.sh")],
+                         (self.source / "install.sh").read_bytes())
+        self.assertEqual(self.server.writes.count(LATEST), 1)
+        previous = dict(self.server.objects)
+        self.assertEqual(self.run_publish(), "unchanged")
+        self.assertEqual(self.server.objects, previous)
+        self.assertEqual(self.server.writes.count(LATEST), 1)
+
+    def test_wrong_existing_bytes_and_corrupt_readback_do_not_publish(self):
+        key = fixed_key(TAG, "install.sh")
+        self.server.objects[key] = b"wrong"
+        with self.assertRaisesRegex(MirrorError, "does not match"):
+            self.run_publish()
+        self.assertEqual(self.server.objects[key], b"wrong")
+        self.assertNotIn(LATEST, self.server.objects)
+        self.server.objects.clear()
+        self.server.corrupt_read = True
+        with self.assertRaisesRegex(MirrorError, "read-back mismatch"):
+            self.run_publish()
+        self.assertNotIn(LATEST, self.server.objects)
+
+    def test_two_writers_see_same_even_position_only_one_acquires(self):
+        self.server.race = Barrier(2)
+        older_tag = "v1.9.9"
+        older = fixture(self.root / older_tag, older_tag)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(self.run_publish), pool.submit(self.run_publish, older, older_tag)]
+        outcomes = []
+        for result in results:
+            try:
+                outcomes.append(result.result())
+            except MirrorError as error:
+                self.assertIn("another writer won", str(error))
+                outcomes.append("blocked")
+        self.assertCountEqual(outcomes, ["advanced", "blocked"])
+        self.assertEqual(self.server.append_positions.count(2), 2)
+        self.assertEqual(self.server.append_positions.count(3), 1)
+        self.assertEqual(self.server.writes.count(LATEST), 1)
+
+    def test_lost_pointer_receipt_confirms_by_readback_without_second_put(self):
+        self.server.drop_pointer = "committed"
+        self.assertEqual(self.run_publish(), "advanced")
+        self.assertEqual(self.server.writes.count(LATEST), 1)
+        self.assertEqual(self.server.length, 4)
+
+    def test_pending_or_rejected_pointer_never_retries_or_releases(self):
+        for case in ("pending", "rejected"):
+            with self.subTest(case=case):
+                self.server.drop_pointer = case
+                with self.assertRaises(MirrorError):
+                    self.run_publish()
+                self.assertNotIn(LATEST, self.server.objects)
+                self.assertEqual(self.server.length, 3)
+                with self.assertRaisesRegex(MirrorError, "never taken over"):
+                    self.run_publish()
+                self.assertEqual(self.server.append_positions, [2])
+                self.server.length, self.server.append_positions = 2, []
+
+    def test_missing_control_object_is_not_created(self):
+        self.server.length = None
+        with self.assertRaisesRegex(MirrorError, "control object missing"):
+            self.run_publish()
+        self.assertEqual(self.server.append_positions, [])
+        self.assertEqual(self.server.objects, {})
+
+    def test_acquisition_without_own_receipt_does_not_authorize_writes(self):
+        self.server.drop_acquire = True
+        with self.assertRaisesRegex(MirrorError, "acquisition unconfirmed"):
+            self.run_publish()
+        self.assertEqual(self.server.length, 3)
+        self.assertEqual(self.server.append_positions, [2])
+        self.assertEqual(self.server.writes, [])
+
+    def test_interruption_does_not_unlock(self):
+        with self.assertRaises(KeyboardInterrupt):
+            with oss.open_oss(oidc.PRODUCTION, self.env) as origin:
+                origin.put_fixed(fixed_key(TAG, "install.sh"), self.source / "install.sh")
+                raise KeyboardInterrupt
+        self.assertEqual(self.server.length, 3)
+        self.assertNotIn(LATEST, self.server.objects)
+
+
+class OssSigningTest(unittest.TestCase):
+    def test_wire_authorization_known_answers(self):
+        # Fixed test credentials only. Expected signatures were generated with
+        # OpenSSL over literal canonical requests, cross-checked against the
+        # Alibaba OSS Python SDK V2 V4 rules (signer/v4.py @ df3759a0bf98).
+        now = datetime(2026, 12, 7, 1, 2, 3, tzinfo=timezone.utc)
+        session = oidc.Session(
+            "fixture-key", "fixture-secret", "fixture-session-token",
+            now + timedelta(hours=1),
+        )
+        client = oss.OssClient("fixture-bucket", "cn-hangzhou", "mirror/", session)
+        conn = Mock()
+        conn.getresponse.side_effect = [
+            FixtureResponse(200, **{
+                "x-oss-object-type": "Appendable",
+                "x-oss-storage-class": "Standard",
+                "x-oss-next-append-position": "2",
+                "content-length": "2",
+            }),
+            FixtureResponse(200, **{"x-oss-next-append-position": "3"}),
+            FixtureResponse(200),
+        ]
+        with patch.object(oss, "datetime") as clock, patch.object(
+            oss.http.client, "HTTPSConnection", return_value=conn,
+        ) as https:
+            clock.now.return_value = now
+            self.assertEqual(client.position(), 2)
+            client.append(2)
+            client.put("releases/v1.10.0/fixture asset+1.tar.gz", b"asset", 5, fixed=True)
+
+        self.assertEqual(https.call_count, 3)
+        for call in https.call_args_list:
+            self.assertEqual(call.args[0], "fixture-bucket.oss-cn-hangzhou.aliyuncs.com")
+        vectors = (
+            ("HEAD", "/mirror/.holon-mirror/lease-v1", None,
+             "79f2db4755ffb9ec73b765db5e4fd7e1e38502212def29b59c6f0651a2b53b9e"),
+            ("POST", "/mirror/.holon-mirror/lease-v1?append&position=2", b"\n",
+             "9b89dee7eb88dcb8e23c1456904d1e4bff5ef8d1064b49f51aed2f9bf4fbf43c"),
+            ("PUT", "/mirror/releases/v1.10.0/fixture%20asset%2B1.tar.gz", b"asset",
+             "bea9370229534d3537cce6e3673e7f8216854acdf8c0ec105604106531a648ec"),
+        )
+        self.assertEqual(conn.request.call_count, len(vectors))
+        for request, (method, path, body, signature) in zip(conn.request.call_args_list, vectors):
+            with self.subTest(method=method):
+                self.assertEqual(request.args, (method, path))
+                self.assertEqual(request.kwargs["body"], body)
+                headers = request.kwargs["headers"]
+                self.assertEqual(headers["x-oss-security-token"], "fixture-session-token")
+                self.assertEqual(headers.get("x-oss-forbid-overwrite"), "true" if method == "PUT" else None)
+                self.assertEqual(
+                    headers["Authorization"],
+                    "OSS4-HMAC-SHA256 Credential=fixture-key/"
+                    f"20261207/cn-hangzhou/oss/aliyun_v4_request,Signature={signature}",
+                )
+
+
+class OidcTest(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        self.audience = "holon-cn-release-mirror"
+        self.env = {
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": REPO, "GITHUB_REF": MAIN,
+            "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_WORKFLOW_REF": oidc.WORKFLOW_REF, "GITHUB_EVENT_NAME": "workflow_run",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://fixture.actions.githubusercontent.com/token?api=1",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fake-request-token",
+            "HOLON_OSS_OIDC_AUDIENCE": self.audience,
+            "HOLON_OSS_OIDC_PROVIDER_ARN": "acs:ram::123:oidc-provider/test-provider",
+            "HOLON_OSS_ROLE_ARN": "acs:ram::123:role/test-role",
+            "HOLON_OSS_PROTECTED_READY": "1",
+        }
+        self.claims = {
+            "iss": oidc.ISSUER, "aud": self.audience, "ref": MAIN, "repository": REPO,
+            "environment": oidc.PRODUCTION, "workflow_ref": oidc.WORKFLOW_REF,
+            "exp": int(self.now.timestamp()) + 600,
+            "sub": f"repo:{REPO}:environment:{oidc.PRODUCTION}",
+        }
+        self.request = Mock()
+
+    def token_response(self):
+        data = base64.urlsafe_b64encode(json.dumps(self.claims).encode()).decode().rstrip("=")
+        return {"value": f"test.{data}.signature"}
+
+    def open(self, target=oidc.PRODUCTION):
+        return oidc.open_session(self.env, target, request=self.request, clock=lambda: self.now)
+
+    def test_exchange_uses_explicit_audience_and_short_lived_session(self):
+        self.request.side_effect = [self.token_response(), {"Credentials": {
+            "AccessKeyId": "fake-key", "AccessKeySecret": "sensitive-marker",
+            "SecurityToken": "fake-session", "Expiration": "2026-12-07T00:45:00Z",
+        }}]
+        session = self.open()
+        self.assertNotIn("sensitive-marker", repr(session))
+        request, exchange = self.request.call_args_list
+        self.assertEqual(parse_qs(urlsplit(request.args[2]).query)["audience"], [self.audience])
+        self.assertEqual(exchange.args[:2], ("sts.aliyuncs.com", "POST"))
+        rpc = parse_qs(urlsplit(exchange.args[2]).query)
+        self.assertEqual(rpc["Action"], ["AssumeRoleWithOIDC"])
+        self.assertEqual(rpc["Timestamp"], ["2026-12-07T00:00:00Z"])
+        self.assertNotIn(self.token_response()["value"], exchange.args[2])
+        form = parse_qs(exchange.args[4].decode())
+        self.assertEqual(form["OIDCToken"], [self.token_response()["value"]])
+        self.assertEqual(form["DurationSeconds"], ["2700"])
+
+    def test_unprotected_non_main_and_wrong_workflow_do_not_request_token(self):
+        for key in ("HOLON_OSS_PROTECTED_READY", "HOLON_OSS_OIDC_AUDIENCE",
+                    "GITHUB_REF", "GITHUB_REF_PROTECTED", "GITHUB_WORKFLOW_REF"):
+            with self.subTest(key=key), patch.dict(self.env, {key: "wrong"}):
+                with self.assertRaises(MirrorError):
+                    self.open()
+        self.request.assert_not_called()
+
+    def test_claim_mismatch_never_reaches_sts(self):
+        for claim in ("sub", "aud", "environment", "ref", "workflow_ref"):
+            with self.subTest(claim=claim), patch.dict(self.claims, {claim: "wrong"}):
+                self.request.reset_mock()
+                self.request.return_value = self.token_response()
+                with self.assertRaisesRegex(MirrorError, "trusted claim"):
+                    self.open()
+                self.request.assert_called_once()
+
+    def test_environment_routes_by_target_and_trigger(self):
+        # Closed mapping mirroring the workflow's `environment:` expression.
+        rehearsal = {
+            "HOLON_OSS_REHEARSAL_OIDC_AUDIENCE": self.audience,
+            "HOLON_OSS_REHEARSAL_OIDC_PROVIDER_ARN": "acs:ram::123:oidc-provider/test-provider",
+            "HOLON_OSS_REHEARSAL_ROLE_ARN": "acs:ram::123:role/test-role",
+            "HOLON_OSS_REHEARSAL_PROTECTED_READY": "1",
+        }
+        for event_name, target, environment, extra in (
+            ("workflow_run", oidc.PRODUCTION, oidc.PRODUCTION, {}),
+            ("workflow_dispatch", oidc.PRODUCTION, oidc.MANUAL, {}),
+            ("workflow_run", oidc.REHEARSAL, oidc.REHEARSAL, rehearsal),
+            ("workflow_dispatch", oidc.REHEARSAL, oidc.REHEARSAL, rehearsal),
+        ):
+            with self.subTest(trigger=event_name, target=target):
+                self.request.reset_mock()
+                with patch.dict(self.env, {**extra, "GITHUB_EVENT_NAME": event_name}), patch.dict(
+                    self.claims, {"environment": environment,
+                                  "sub": f"repo:{REPO}:environment:{environment}"},
+                ):
+                    self.request.side_effect = [self.token_response(), {"Credentials": {
+                        "AccessKeyId": "fake-key", "AccessKeySecret": "s",
+                        "SecurityToken": "fake-session", "Expiration": "2026-12-07T00:45:00Z",
+                    }}]
+                    self.open(target)
+                    self.assertEqual(len(self.request.call_args_list), 2)
+        for event_name, target in (("push", oidc.PRODUCTION), ("push", oidc.REHEARSAL),
+                                   ("workflow_dispatch", "aliyun-oss-unlisted")):
+            with self.subTest(rejected=(event_name, target)):
+                self.request.reset_mock()
+                with patch.dict(self.env, {"GITHUB_EVENT_NAME": event_name}):
+                    with self.assertRaisesRegex(MirrorError, "unsupported mirror target or trigger"):
+                        self.open(target)
+                self.request.assert_not_called()
+
+    def test_sts_rejects_failure_or_expiration_without_echoing_credentials(self):
+        for reply in (ValueError("sensitive-marker"), {"Credentials": {
+            "AccessKeyId": "fake-key", "AccessKeySecret": "sensitive-marker",
+            "SecurityToken": "fake-session", "Expiration": "2026-12-07T00:00:00Z",
+        }}):
+            with self.subTest(expired=isinstance(reply, dict)):
+                self.request.side_effect = [self.token_response(), reply]
+                with self.assertRaises(MirrorError) as error:
+                    self.open()
+                self.assertNotIn("sensitive-marker", str(error.exception))
+
+    def test_unknown_target_is_not_a_credential_or_endpoint(self):
+        with patch("scripts.release_mirror.oss.open_session") as opener:
+            with self.assertRaisesRegex(MirrorError, "no approved mirror adapter"):
+                open_target("https://unrecognized.example")
+            opener.assert_not_called()
 
 
 def digest(content):

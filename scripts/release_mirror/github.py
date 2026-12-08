@@ -176,8 +176,13 @@ def sync_release(event_name, ref, event, target, github, open_target):
         return tag, publish(tag, published_at, directory, origin)
 
 
-def no_production_target(_target):
-    raise MirrorError("target gate: no approved mirror adapter; no credentials or writes attempted")
+def open_target(target):
+    from .oidc import PRODUCTION, REHEARSAL
+    from .oss import open_oss
+
+    if target not in {PRODUCTION, REHEARSAL}:
+        raise MirrorError("target gate: no approved mirror adapter; no credentials or writes attempted")
+    return open_oss(target)
 
 
 def main():
@@ -196,7 +201,7 @@ def main():
             if isinstance(hint, str) and TAG.fullmatch(hint):
                 tag = hint
             tag, detail = sync_release(
-                event_name, os.environ.get("GITHUB_REF"), event, target, GitHub(), no_production_target,
+                event_name, os.environ.get("GITHUB_REF"), event, target, GitHub(), open_target,
             )
         else:
             detail = "skipped: no mirror target configured"
@@ -207,7 +212,7 @@ def main():
 
     line = f"Release mirror ({tag or 'no stable tag'}): {detail}"
     if status:
-        line += ". Rerun this mirror job or dispatch the stable tag after resolving the error."
+        line += ". Resolve the error before rerunning; do not reset or bypass the origin lock."
     print(line)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a", encoding="utf-8") as file:
