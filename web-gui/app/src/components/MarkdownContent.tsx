@@ -1,5 +1,4 @@
 import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { createContext, useContext, memo, useEffect, useState, useMemo, useRef, useId, type AnchorHTMLAttributes, type ImgHTMLAttributes, type ReactNode } from "react";
 
 import { useRuntimeStore } from "../runtime/runtime-store";
@@ -7,6 +6,7 @@ import type { RuntimeCitation, WorkspaceFileLocation, ResolvedFileLocation } fro
 import { collectMarkdownReferences, remarkFileReferences } from "./file-references/markdown";
 import { useFileIdentity, useReferences } from "./file-references/use-references";
 import { filePreviewUrl, type FileTarget } from "./file-references/references";
+import { remarkHolonGfm } from "./remark-holon-gfm";
 
 interface MarkdownContentProps {
   text: string;
@@ -252,7 +252,7 @@ function MarkdownContentView({ text, citations, compact = false, baseFile, fragm
       {fragmentError ? <p role="status" className="inspector-muted">{fragmentError}</p> : null}
       <MarkdownReferenceContext.Provider value={renderReference}>
         <ReactMarkdown
-          remarkPlugins={[[remarkGfm, { singleTilde: false }], [remarkFileReferences, { base, prefix }]]}
+          remarkPlugins={[remarkHolonGfm, [remarkFileReferences, { base, prefix }]]}
           components={markdownComponents}
         >
           {visibleText}

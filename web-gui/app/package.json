@@ -24,6 +24,8 @@
     "@tanstack/react-virtual": "^3.14.5",
     "i18next": "^26.3.4",
     "lucide-react": "^1.23.0",
+    "micromark": "^4.0.3",
+    "micromark-extension-gfm-autolink-literal": "^2.1.0",
     "qrcode": "^1.5.4",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
