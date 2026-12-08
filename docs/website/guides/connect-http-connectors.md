@@ -1,0 +1,223 @@
+---
+title: "Connect HTTP APIs as agent tools"
+summary: "Register an OpenAPI, GraphQL, or JSON-RPC service as a connector, bind its operations to an agent, and call them without exposing credentials."
+order: 109
+---
+
+# Connect HTTP APIs as agent tools
+
+This guide shows how an operator registers an OpenAPI, GraphQL, or JSON-RPC
+service in Holon, syncs its schema, binds operations to an agent, and calls
+them through the runtime host.
+
+## When to use this
+
+Use a schema-based HTTP connector when an external API already provides an
+OpenAPI specification, a GraphQL endpoint with introspection, or an OpenRPC
+document:
+
+- Holon turns schema operations into callable tools on the runtime host without
+  a separate MCP server wrapper.
+- Credentials stay in `$HOLON_HOME/credentials.json` on the host instead of
+  agent shell environments.
+- Per-agent bindings in `$HOLON_HOME/config.json` control which operations each
+  agent can call.
+
+HTTP connectors provide on-demand tools only. For inbound event subscriptions
+into an agent inbox, use an MCP connector
+([Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md)).
+
+## Prerequisites
+
+- A running Holon runtime (`holon daemon status` reports ready) and an active
+  target agent (for example `main`).
+- A reachable OpenAPI, GraphQL, or JSON-RPC endpoint.
+- For authenticated APIs, a credential profile in `$HOLON_HOME/credentials.json`
+  (press `Ctrl+D` after pasting the token):
+
+  ```bash
+  holon config credentials set --kind bearer_token --stdin billing-api
+  ```
+
+  HTTP connectors support credentials such as bearer tokens and basic auth.
+  Profiles with custom header templates are rejected.
+
+## 1. Register a connector
+
+Manage all connectors locally as the operator with `holon config connector`
+(`holon config mcp` is an alias). Instances and bindings are stored in
+`$HOLON_HOME/config.json` under `connectors.instances` and
+`connectors.bindings`.
+
+### OpenAPI
+
+```bash
+holon config connector add billing \
+  --openapi https://api.example.com \
+  --schema-url https://api.example.com/openapi.json \
+  --header X-Api-Version=2026-01 \
+  --credential billing-api \
+  --description "Billing REST API"
+```
+
+`--schema-url` accepts an `http://` or `https://` URL, an absolute file path,
+or a `file://` URL; omitting it uses the adapter's default location. Repeat
+`--header KEY=VALUE` only for non-sensitive static headers. Reserved headers
+such as `Authorization` and `Host` are rejected; use `--credential` for auth.
+
+### GraphQL
+
+```bash
+holon config connector add catalog \
+  --graphql https://api.example.com/graphql \
+  --credential billing-api
+```
+
+Holon discovers `query/<field>` and `mutation/<field>` tools via introspection.
+GraphQL connectors reject `--schema-url`.
+
+### JSON-RPC
+
+```bash
+holon config connector add ledger \
+  --jsonrpc https://rpc.example.com/jsonrpc \
+  --schema-url /etc/holon/schemas/ledger-openrpc.json \
+  --credential billing-api
+```
+
+Pass an OpenRPC document to `--schema-url` as an `http://` or `https://` URL,
+an absolute file path, or a `file://` URL.
+
+Pass `--disabled` on `add` to save an instance without enabling it. HTTP
+connectors reject MCP-only flags (`--env`, `--idle-ttl-secs`,
+`--session-scope`, and `--exclusive-key`).
+
+## 2. Sync and inspect schemas
+
+For HTTP connectors, `holon config connector add` only writes the
+configuration; it does not contact the endpoint. Run `sync` to discover
+operations and build the local catalog:
+
+```bash
+holon config connector sync billing
+# Or sync all enabled instances:
+holon config connector sync
+```
+
+`sync <ID>` fails if that instance is disabled; `sync` without an ID skips
+disabled instances. MCP transports sync automatically when added.
+
+Sync writes the materialized cache under `$HOLON_HOME/connectors/<ID>/`
+(`manifest.json`, `index.md`, `tools/`, and related files). If sync fails,
+Holon prints a warning and keeps the saved configuration.
+
+Remote OpenAPI and OpenRPC schema documents must be fetched anonymously: even
+when `--credential` is configured, Holon does not send credentials to fetch the
+schema. Holon rejects an OpenAPI 2.0 or OpenRPC document whose declared server
+origin (scheme, host, and port) differs from the connector URL; OpenAPI 3
+operations always use the configured connector URL. The fetched document is
+cached locally and reused.
+
+## 3. Bind operations to an agent
+
+Registering a connector does not expose it to any agent. Bind operations to an
+agent with `holon config connector bind`:
+
+```bash
+holon config connector bind --agent main --connector billing \
+  --tool get:/echo \
+  --tool post:/items/{item}
+```
+
+- Repeat `--tool` to expose specific operations. Pass `--tool '*'` (quoted in
+  your shell) to expose all tools; omitting `--tool` also exposes all tools.
+- Repeated `bind` calls merge by `(agent, connector)`.
+- HTTP connectors have no events and reject `--event` and `--delivery` (event
+  subscriptions apply only to MCP connectors).
+
+Remove a binding with `holon config connector unbind --agent main --connector
+billing`. Pass `--tool` to remove selected tools. `unbind` refuses to remove
+access that a broader binding still covers; narrow that binding first.
+
+## 4. Call operations
+
+Call bound operations through the runtime host with `holon connector call`
+(`holon mcp` is an alias for `holon connector`):
+
+```bash
+holon connector call billing post:/items/{item} \
+  --agent main \
+  --arg item=42 \
+  --arg quantity=3
+```
+
+Tool names and parameter handling depend on the transport:
+
+- **OpenAPI:** `<method>:<path>` (for example `get:/echo` or
+  `post:/items/{item}`). Path, query, and body parameters are merged by name.
+  Operations declaring file or binary inputs are not supported.
+- **GraphQL:** `query/<field>` or `mutation/<field>`, accepting structured
+  variables.
+- **JSON-RPC:** the OpenRPC method name.
+
+Pass structured inputs as a JSON object with `--args-json`, or read one from
+stdin with `--args-stdin` (`--args-stdin` is mutually exclusive with `--arg`
+and `--args-json`):
+
+```bash
+holon connector call catalog query/order \
+  --agent main \
+  --args-json '{"id":"ord_123","includeLines":true}'
+
+printf '{"account":"acct_9","limit":10}\n' | \
+  holon connector call ledger listEntries --agent main --args-stdin
+```
+
+Calling an unbound connector or tool returns `403 mcp_grant_denied` without
+sending an upstream request. GraphQL failures return a sanitized
+`502 mcp_transport_error` without exposing upstream error details.
+
+## 5. Manage and remove
+
+Inspect configured instances and bindings:
+
+```bash
+holon config connector list
+holon config connector show billing
+```
+
+`list` returns `{instances: [...]}`. `show <ID>` returns `{instance, bindings}`,
+where each binding includes `agent_id`, `tools`, and `events`.
+
+Toggle or delete a connector:
+
+```bash
+holon config connector disable billing
+holon config connector enable billing
+holon config connector remove billing
+```
+
+`remove` deletes the instance, its bindings, and its cache under
+`$HOLON_HOME/connectors/<ID>/` (and cleans up any legacy
+`$HOLON_HOME/mcp/<ID>/` directory).
+
+## Security boundaries
+
+- **Local operator control:** Only the local operator can run
+  `holon config connector` to register, modify, or bind connectors.
+- **Fail-closed bindings:** Unbound calls fail with `403 mcp_grant_denied`
+  before any upstream HTTP request is sent.
+- **Host-side credentials:** Profiles from `$HOLON_HOME/credentials.json` are
+  applied on the host without exposing secrets to agent shells. Custom header
+  template profiles are rejected for HTTP connectors.
+- **Anonymous, same-origin schema fetches:** Remote OpenAPI and OpenRPC schemas
+  are fetched without credentials and must match the connector URL's scheme,
+  host, and port; Holon uses the validated local snapshot thereafter.
+- **Sanitized GraphQL errors:** Upstream GraphQL errors are returned as
+  `502 mcp_transport_error` without leaking upstream details.
+
+## See also
+
+- [Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md)
+- [Configuration reference: Connectors](/reference/configuration.md#mcp-plugin-host)
+- [CLI reference: Connector tools](/reference/cli.md#connector-tools)

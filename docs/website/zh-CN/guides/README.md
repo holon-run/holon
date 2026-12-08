@@ -91,7 +91,11 @@ order: 30
   <!-- mdorigin:index kind=article -->
 
 - [接入 MCP 事件源与工具](./connect-mcp-event-sources.md)
-  注册 MCP 插件，为 Agent 授予受限访问权限，将事件以流式或轮询方式写入 inbox，并在不暴露凭据的前提下调用已授权工具。
+  注册 MCP 连接器，为 Agent 绑定受限的工具与事件访问权限，将事件以流式或轮询方式写入 inbox，并在不暴露凭据的前提下调用已绑定的工具。
+  <!-- mdorigin:index kind=article -->
+
+- [将 HTTP API 接入为 Agent 工具](./connect-http-connectors.md)
+  将 OpenAPI、GraphQL 或 JSON-RPC 服务注册为连接器，将其操作绑定到 Agent，并在不暴露凭据的前提下调用。
   <!-- mdorigin:index kind=article -->
 
 - [调度 Agent 工作](./schedule-agent-work.md)

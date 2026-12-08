@@ -103,12 +103,12 @@ database schema, the first start runs the schema migration and any one-time
 backfill of historical input evidence (messages, turns, tool executions,
 briefs, transcripts, and execution-protocol records) in a single transaction
 before the daemon serves requests. Historical evidence that cannot be proven is
-marked degraded rather than aborting the upgrade. On large runtime databases,
-this first start can take minutes to hours. Before upgrading, stop the daemon
-and back up `$HOLON_HOME` (`~/.holon` by default). After starting the new
-version, follow progress with `holon daemon logs` and do not interrupt the
-first start, because an interrupted migration rolls back and repeats on the
-next start.
+marked degraded rather than aborting the upgrade. Runtime databases in the tens
+of gigabytes can take hours on first start, so schedule a maintenance
+window for the upgrade. Before upgrading, stop the daemon and back up
+`$HOLON_HOME` (`~/.holon` by default). After starting the new version, follow
+progress with `holon daemon logs` and do not interrupt the first start, because
+an interrupted migration rolls back and repeats on the next start.
 
 <a id="step-5-configure-models"></a>
 <a id="recommended-quick-setup-with-holon-onboard"></a>
