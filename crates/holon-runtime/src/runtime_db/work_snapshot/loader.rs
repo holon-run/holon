@@ -68,12 +68,7 @@ pub(crate) fn preflight_named_work_snapshot_tx(
     read: &super::super::context_inputs::ContextScopeRead<'_>,
 ) -> Result<WorkBootstrapSnapshot> {
     read.validate(tx, scope)?;
-    let facts = read.facts();
-    crate::diagnostics::resource_io::admit_cloned_value(&(
-        &facts.identity,
-        facts.control_revision,
-    ))?;
-    let facts = facts.clone();
+    let facts = read.facts().clone();
     let facts = scope_is_current(tx, scope, &facts, false)?.then_some(facts);
     load_with_scope_facts(tx, scope, request, WorkLoadMode::Preflight, facts)
 }

@@ -1,10 +1,7 @@
 //! Named Work command preparation; ordinary selectors read one captured view.
 use super::*;
-use crate::runtime::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-    },
-    resident_work::{CanonicalWorkRecord, CapturedWork, WorkCaptureRequest, WorkFamily, WorkKey},
+use crate::runtime::resident_work::{
+    CanonicalWorkRecord, CapturedWork, WorkCaptureRequest, WorkFamily, WorkKey,
 };
 
 #[derive(Clone, Copy)]
@@ -21,8 +18,6 @@ pub(super) struct WorkCommandRead {
     // Explicit execution-protocol command preparation adapter, separate from
     // resident Work/Wait/Frame reads. No SQL handle escapes this observation.
     pub protocol: Option<crate::domain::execution_protocol::ExecutionProtocolState>,
-    pub owned: Arc<BudgetViewGuard>,
-    _scheduling_material: Option<Arc<BudgetViewGuard>>,
 }
 impl WorkCommandRead {
     pub fn active_frames(&self) -> Result<Vec<&WorkItemContinuationFrame>> {
@@ -220,18 +215,6 @@ impl RuntimeHandle {
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<WorkCommandRead>> + Send + 'a>>
     {
         Box::pin(async move {
-            let target_scope = super::super::resident_input_evidence::InputEvidenceScope {
-                agent_id: target.agent_id.clone(),
-                identity_incarnation: self.instance_incarnation(),
-            };
-            let _target_owned = self.inner.input_evidence_budget.register_owned_bytes(
-                &target_scope,
-                InputMemoryCategory::Pins,
-                OwnedBytesEstimate {
-                    payload_bytes: serialized_bytes(target)?,
-                    metadata_estimate_bytes: 0,
-                },
-            )?;
             let mut owner = self.begin_mutation().await?;
             anyhow::ensure!(
                 target.agent_id == owner.state.id,
@@ -268,7 +251,6 @@ impl RuntimeHandle {
             owner.prepare_owner_work_request(&request).await?;
             let work_token = owner.capture_published_root()?.token;
             let read = owner.capture_work_read(&request)?;
-            let (_, record_limit, byte_limit) = owner.context_input_evidence_policy()?;
             let triggers = scheduling_request
                 .as_ref()
                 .map(|request| {
@@ -280,9 +262,6 @@ impl RuntimeHandle {
                     super::super::trigger_decision_reads::ActiveTriggerDecisionRead::from_selected(
                         &scheduling.scheduling,
                         &read.work,
-                        &self.inner.input_evidence_budget,
-                        record_limit,
-                        byte_limit,
                     )
                 })
                 .transpose()?;
@@ -358,43 +337,15 @@ impl RuntimeHandle {
                     }
                 }
             })?;
-            // Reserve before any selector clones the Work bodies. This covers
-            // the command, cancelled Waits, frame expectations/final records,
-            // returned prepared plan and its bounded commit-time copies.
-            let body_bytes =
-                read.work
-                    .records
-                    .iter()
-                    .try_fold(0u64, |total, record| -> Result<u64> {
-                        Ok(total.saturating_add(serialized_bytes(&record.record)?))
-                    })?;
-            let owned = self.inner.input_evidence_budget.register_owned_bytes(
-                &read.work.scope,
-                InputMemoryCategory::Pins,
-                OwnedBytesEstimate {
-                    payload_bytes: body_bytes
-                        .saturating_mul(8)
-                        .saturating_add(serialized_bytes(read.state.as_ref())?.saturating_mul(4))
-                        .saturating_add(serialized_bytes(&protocol)?.saturating_mul(3)),
-                    metadata_estimate_bytes: 0,
-                },
-            )?;
-            let (queue, scheduling_material) = if let Some(triggers) = triggers {
-                (
-                    Some(read.work.work_queue(&read.state, triggers.records)?),
-                    Some(triggers.material),
-                )
-            } else {
-                (None, None)
-            };
+            let queue = triggers
+                .map(|triggers| read.work.work_queue(&read.state, triggers.records))
+                .transpose()?;
             drop(owner);
             Ok(WorkCommandRead {
                 state: read.state,
                 work: read.work,
                 queue,
                 protocol,
-                owned,
-                _scheduling_material: scheduling_material,
             })
         })
     }
@@ -575,7 +526,6 @@ mod tests {
             .default_external_trigger(crate::types::CallbackDeliveryMode::WakeHint)
             .await?;
         let token = runtime.inner.mutation_owner.capture()?.unwrap().token;
-        let before = runtime.inner.input_evidence_budget.report()?.observed_bytes;
         runtime.runtime_db().transaction(|tx| {
             tx.execute_batch("ALTER TABLE external_triggers RENAME TO focus_trigger_forbidden; ALTER TABLE timers RENAME TO focus_timers_forbidden; ALTER TABLE timer_wakes RENAME TO focus_wakes_forbidden")?;
             Ok(())
@@ -600,14 +550,7 @@ mod tests {
             runtime.inner.mutation_owner.capture()?.unwrap().token,
             token
         );
-        let guard = Arc::downgrade(prepared._scheduling_material.as_ref().unwrap());
-        assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > before);
         drop(prepared);
-        assert!(guard.upgrade().is_none());
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            before
-        );
         runtime.runtime_db().transaction(|tx| {
             tx.execute_batch("ALTER TABLE focus_wakes_forbidden RENAME TO timer_wakes; ALTER TABLE focus_timers_forbidden RENAME TO timers; ALTER TABLE focus_trigger_forbidden RENAME TO external_triggers")?;
             Ok(())

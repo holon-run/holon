@@ -206,9 +206,8 @@ fn completed_reply_relation_is_complete_beyond_128_and_observes_empty_and_pruned
 }
 
 #[test]
-fn reply_prune_ids_are_charged_as_task_metadata() -> Result<()> {
+fn reply_prune_ids_are_observed_in_task_query_coverage() -> Result<()> {
     let (_home, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let big = "x".repeat(64 * 1024);
     db.transaction(|tx| {
         let scope = scope();
@@ -219,13 +218,10 @@ fn reply_prune_ids_are_charged_as_task_metadata() -> Result<()> {
             params![scope.agent_id, big],
         )?;
         let load = query(None, &["budget-reply"]);
-        let mut material = read_preparation::TaskReadMaterial::new(&scope, &load, Some(&ledger));
-        let observed = query_relations::observe_tx(tx, &scope, &load.query, &mut material)?;
+        let observed = query_relations::observe_tx(tx, &scope, &load.query)?;
         assert!(observed.reply_task_ids["budget-reply"].contains(&big));
-        assert!(material.material_estimate().bytes >= big.len());
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -253,17 +249,14 @@ fn query_capture_holds_only_selected_arcs_and_releases_weak_budget_at_last_drop(
         capture.born_task_ids_after(0)?.collect::<Vec<_>>(),
         vec!["weak-born"]
     );
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(capture);
     assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
 fn terminal_live_birth_and_reply_relations_are_current_under_real_tiny_history_ledger() -> Result<()>
 {
-    use crate::runtime::input_evidence_budget::InputMemoryCategory;
     for reply in [false, true] {
         let (_home, db) = fresh()?;
         let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits {
@@ -297,22 +290,6 @@ fn terminal_live_birth_and_reply_relations_are_current_under_real_tiny_history_l
                     .resident,
             )
         })?;
-        let report = ledger.report()?;
-        assert_eq!(
-            report
-                .categories
-                .get(&InputMemoryCategory::History)
-                .map_or(0, |usage| usage.bytes),
-            0
-        );
-        assert!(
-            report
-                .categories
-                .get(&InputMemoryCategory::Current)
-                .unwrap()
-                .bytes
-                > 1024
-        );
         let capture = domain.capture_query(&load.query)?;
         assert_eq!(capture.records.len(), 130);
         drop(domain);
@@ -322,15 +299,12 @@ fn terminal_live_birth_and_reply_relations_are_current_under_real_tiny_history_l
             assert_eq!(capture.born_task_ids_after(0)?.count(), 130);
         }
         drop(capture);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
 
 #[test]
-fn next_actual_ack_without_query_role_demotes_terminal_bodies_to_history_and_backpressures(
-) -> Result<()> {
-    use crate::runtime::input_evidence_budget::InputMemoryCategory;
+fn next_actual_ack_without_query_role_clears_born_task_seqs_in_ordinary_capture() -> Result<()> {
     let (_home, db) = fresh()?;
     let tiny = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits {
         history_per_agent_bytes: 1024,
@@ -382,7 +356,6 @@ fn next_actual_ack_without_query_role_demotes_terminal_bodies_to_history_and_bac
         Ok(())
     })?;
     drop(original);
-    assert_eq!(tiny.report()?.observed_bytes, 0);
     let roomy = InputEvidenceBudgetLedger::new(Default::default())?;
     let final_domain = db.transaction(|tx| {
         actual_tasks(tx, std::slice::from_ref(&next), &ordinary)?;
@@ -393,15 +366,6 @@ fn next_actual_ack_without_query_role_demotes_terminal_bodies_to_history_and_bac
         )
     })?;
     assert!(final_domain.coverage().query.born_task_seqs.is_empty());
-    let report = roomy.report()?;
-    assert!(
-        report
-            .categories
-            .get(&InputMemoryCategory::History)
-            .unwrap()
-            .bytes
-            > 1024
-    );
     assert_eq!(
         final_domain
             .capture(&TaskCaptureRequest::current())?
@@ -410,7 +374,6 @@ fn next_actual_ack_without_query_role_demotes_terminal_bodies_to_history_and_bac
         129
     );
     drop(final_domain);
-    assert_eq!(roomy.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -438,15 +401,10 @@ fn canonical_reply_query_does_not_rescan_fixed_members_or_lose_pruned_replies() 
         let row:(String,Option<u64>)=tx.query_row("SELECT json_extract(payload_json,'$.detail.message_id'),task_birth_seq FROM tasks WHERE owner_agent_id=?1 AND identity_incarnation=?2 AND task_id=?3",params![scope().agent_id,scope().identity_incarnation,current.id],|row|Ok((row.get(0)?,row.get(1)?)))?;
         assert_eq!(row,("actual-new-reply".into(),None));
         let legacy_tables = tx
-            .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'task_query_*'
-                      ORDER BY name='task_query_fixed_manifests', name")?
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'task_query_*'")?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert!(legacy_tables.iter().any(|name| name == "task_query_task_members"));
-        tx.execute_batch("DROP TABLE IF EXISTS task_output_fixed_input_prunes")?;
-        for table in legacy_tables {
-            tx.execute_batch(&format!("DROP TABLE \"{}\"", table.replace('"', "\"\"")))?;
-        }
+        assert!(legacy_tables.is_empty());
         for _ in 0..2 {
             let capture=prepare_task_domain_snapshot_tx(tx,&scope(),&load)?.require_current()?.resident.capture_query(&load.query)?;
             assert_eq!(capture.reply_task_ids("actual-new-reply")?.len(),1);

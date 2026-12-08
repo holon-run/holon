@@ -75,8 +75,6 @@ fn pending_stop_survives_terminal_window_and_capture_releases_weak_body() -> Res
     );
     assert!(pending.stop_head("original-task").is_err());
     let weak = Arc::downgrade(&pending.stop_records[0]);
-    let observed = ledger.report()?.observed_bytes;
-    assert!(observed > 0);
     drop(domain);
     assert!(
         weak.upgrade().is_some(),
@@ -84,7 +82,6 @@ fn pending_stop_survives_terminal_window_and_capture_releases_weak_body() -> Res
     );
     drop(pending);
     assert!(weak.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -137,7 +134,6 @@ fn selected_task_head_is_latest_sequence_and_none_is_explicit() -> Result<()> {
         .find(|r| r.effect_seq == force.effect_seq)
         .unwrap();
     assert!(Arc::ptr_eq(actual, &capture.stop_records[0]));
-    let candidate = domain.candidate_stop_budget_view()?;
     let weak = Arc::downgrade(actual);
     drop(bodies);
     drop(domain);
@@ -145,12 +141,7 @@ fn selected_task_head_is_latest_sequence_and_none_is_explicit() -> Result<()> {
     drop(none);
     assert!(weak.upgrade().is_some());
     drop(capture);
-    assert!(
-        weak.upgrade().is_none(),
-        "budget guard must not own Stop body"
-    );
-    drop(candidate);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
+    assert!(weak.upgrade().is_none());
     Ok(())
 }
 
@@ -159,13 +150,12 @@ async fn stop_progress_alone_advances_task_revision_once_and_retains_head() -> R
     let (_dir, db, ledger) = fixture()?;
     let original =
         db.transaction(|tx| stop(tx, &ledger, "progress-only", TaskStopSignal::Cancel, true))?;
-    let joined = crate::runtime::task_stop_join::join_fixture(&original, false, &ledger).await?;
+    let joined = crate::runtime::task_stop_join::join_fixture(&original, false).await?;
     let old = db.transaction(|tx| current(tx, &ledger))?;
     let old_capture = old.capture(&selected("original-task"))?;
     let delta = db.transaction(|tx| {
         let proof = prepare_task_write_tx(tx, &scope(), &BTreeSet::new())?;
-        let changed =
-            mark_task_stop_monitor_joined_tx(tx, &original, &joined, at(), MAX_BYTES, &ledger)?;
+        let changed = mark_task_stop_monitor_joined_tx(tx, &original, &joined, at())?;
         assert!(changed.changed);
         let facts = register_task_writes_with_budget_tx(
             tx,
@@ -203,10 +193,7 @@ async fn stop_progress_alone_advances_task_revision_once_and_retains_head() -> R
     );
     db.transaction(|tx| {
         let proof = prepare_task_write_tx(tx, &scope(), &BTreeSet::new())?;
-        assert!(
-            !mark_task_stop_monitor_joined_tx(tx, &original, &joined, at(), MAX_BYTES, &ledger)?
-                .changed
-        );
+        assert!(!mark_task_stop_monitor_joined_tx(tx, &original, &joined, at())?.changed);
         let replay = register_task_writes_with_budget_tx(
             tx,
             &proof,
@@ -220,7 +207,6 @@ async fn stop_progress_alone_advances_task_revision_once_and_retains_head() -> R
         Ok(())
     })?;
     drop((delta, new_capture, old_capture, new, old, joined));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -256,7 +242,6 @@ fn pending_stop_scalar_budget_precedes_raw_normalized_and_whole_receipt_decode()
             ),
             "{error:#}"
         );
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -287,7 +272,6 @@ fn with_inserted_at(
     ) -> Result<()>,
 ) -> Result<()> {
     let scope = scope();
-    let request = request();
     let key = TaskKey::new(TaskFamily::Task, "original-task");
     let snapshot = current(tx, ledger)?;
     let locator = snapshot
@@ -318,7 +302,7 @@ fn with_inserted_at(
         canonical_command_digest(&intent)?,
         prepared_at,
     )?;
-    let proof = prepare_task_stop_tx(tx, &prepared, &intent, &original, &request, ledger)?;
+    let proof = prepare_task_stop_tx(tx, &prepared, &intent, &original)?;
     let mut expected = original.task_before("original-task")?.clone();
     expected.status = TaskStatus::Cancelling;
     expected.detail.as_mut().unwrap()["cancel_requested"] = serde_json::json!(true);
@@ -334,7 +318,7 @@ fn first_insert_cap_observes_before_whole_receipt() -> Result<()> {
     db.transaction(|tx| {
         with_inserted(tx, &ledger, |prepared, proof, record, inserted| {
             assert!(
-                load_pending_task_stops_tx(tx, &scope(), MAX_RECORDS, MAX_BYTES, &ledger).is_err(),
+                load_pending_task_stops_tx(tx, &scope()).is_err(),
                 "ordinary lookup cannot borrow first-INSERT authority"
             );
             let facts = register_task_writes_with_stop_observation_tx(
@@ -344,7 +328,6 @@ fn first_insert_cap_observes_before_whole_receipt() -> Result<()> {
                 &AgentState::new("stop-agent"),
                 &request(),
                 &ledger,
-                None,
                 inserted,
             )?;
             assert_eq!(
@@ -376,7 +359,6 @@ fn first_insert_cap_observes_before_whole_receipt() -> Result<()> {
         assert_eq!(domain.capture_pending_stops()?.pending_stops()?.count(), 1);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -399,13 +381,12 @@ fn first_insert_cap_rejects_rollback_tampering_and_another_transaction() -> Resu
                 }
                 let error = register_task_writes_with_stop_observation_tx(tx, proof,
                     &BTreeSet::from([TaskKey::new(TaskFamily::Task, "original-task")]),
-                    &AgentState::new("stop-agent"), &request(), &ledger, None, inserted).unwrap_err();
+                    &AgentState::new("stop-agent"), &request(), &ledger, inserted).unwrap_err();
                 assert!(format!("{error:#}").contains(if failure == "rollback" { "lost its actual row" } else { "actual row changed" }), "{error:#}");
             }
             anyhow::bail!("rollback test transaction")
         }));
         assert!(failure_result.is_err());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         db.transaction(|tx| {
             assert_eq!(
                 tx.query_row("SELECT COUNT(*) FROM task_stop_effects", [], |r| r
@@ -436,7 +417,6 @@ fn canonical_task_noop_with_new_stop_advances_domain_without_actual_task_keys() 
                 &AgentState::new("stop-agent"),
                 &request(),
                 &ledger,
-                None,
                 inserted,
             )?;
             assert_eq!(facts.delta.revision, old.coverage().revision + 1);
@@ -467,7 +447,6 @@ fn canonical_task_noop_with_new_stop_advances_domain_without_actual_task_keys() 
     assert!(capture.stop_head("original-task")?.unwrap().effect_seq > first.effect_seq);
     assert_eq!(next.capture_pending_stops()?.pending_stops()?.count(), 2);
     drop((capture, next, old, facts));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -489,7 +468,6 @@ fn pending_stop_does_not_make_no_state_or_retired_task_scope_ready() -> Result<(
             assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_stop_effects WHERE physical_state='pending'", [], |r| r.get::<_,usize>(0))?, 1);
             Ok(())
         })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -506,9 +484,9 @@ async fn ordinary_head_observation_does_not_decode_completed_nonhead_history() -
             true,
         )
     })?;
-    let joined = crate::runtime::task_stop_join::join_fixture(&first, false, &ledger).await?;
+    let joined = crate::runtime::task_stop_join::join_fixture(&first, false).await?;
     db.transaction(|tx| {
-        mark_task_stop_monitor_joined_tx(tx, &first, &joined, at(), MAX_BYTES, &ledger)?;
+        mark_task_stop_monitor_joined_tx(tx, &first, &joined, at())?;
         Ok(())
     })?;
     drop(joined);
@@ -521,9 +499,9 @@ async fn ordinary_head_observation_does_not_decode_completed_nonhead_history() -
             true,
         )
     })?;
-    let joined = crate::runtime::task_stop_join::join_fixture(&latest, false, &ledger).await?;
+    let joined = crate::runtime::task_stop_join::join_fixture(&latest, false).await?;
     db.transaction(|tx| {
-        mark_task_stop_monitor_joined_tx(tx, &latest, &joined, at(), MAX_BYTES, &ledger)?;
+        mark_task_stop_monitor_joined_tx(tx, &latest, &joined, at())?;
         // Deliberate cold-history corruption must not turn selected-head loading
         // into a scan or decode of all completed Stop effects.
         tx.execute(
@@ -545,7 +523,6 @@ async fn ordinary_head_observation_does_not_decode_completed_nonhead_history() -
         Ok(())
     })?;
     drop(joined);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -566,7 +543,6 @@ fn first_insert_cap_preserves_nanosecond_descriptor_with_actual_millisecond_prog
                 &AgentState::new("stop-agent"),
                 &request(),
                 &ledger,
-                None,
                 inserted,
             )?;
             let outcome = InputMutationOutcome {
@@ -590,7 +566,7 @@ fn first_insert_cap_preserves_nanosecond_descriptor_with_actual_millisecond_prog
         })
     })?;
     db.transaction(|tx| {
-        let observed = load_pending_task_stops_tx(tx, &scope(), MAX_RECORDS, MAX_BYTES, &ledger)?;
+        let observed = load_pending_task_stops_tx(tx, &scope())?;
         assert_eq!(observed.records.len(), 1);
         assert_eq!(observed.records[0].prepared.prepared_at(), precise);
         assert_eq!(observed.records[0].updated_at, at());
@@ -603,6 +579,5 @@ fn first_insert_cap_preserves_nanosecond_descriptor_with_actual_millisecond_prog
         );
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

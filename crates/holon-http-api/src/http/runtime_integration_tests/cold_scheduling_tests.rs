@@ -50,9 +50,6 @@ async fn cold_operator_state_after_provider_failure_and_stop_keeps_retry_work() 
     drop((runtime, host));
 
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
-    let baseline = crate::runtime::http_test_support::input_evidence_budget(&host)
-        .report_for_http_test()?
-        .observed_bytes;
     let read = host
         .operator_agent_state_projection(&agent_id, 50, 50)
         .await
@@ -64,26 +61,7 @@ async fn cold_operator_state_after_provider_failure_and_stop_keeps_retry_work() 
         read.agent.work_queue.current.as_ref().map(|item| &item.id),
         Some(&work.id)
     );
-    let held = crate::runtime::http_test_support::input_evidence_budget(&host)
-        .report_for_http_test()?
-        .observed_bytes;
-    assert!(held > baseline);
-    let first = Arc::new(read);
-    let last = first.clone();
-    drop(first);
-    assert_eq!(
-        crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()?
-            .observed_bytes,
-        held
-    );
-    drop(last);
-    assert_eq!(
-        crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()?
-            .observed_bytes,
-        baseline
-    );
+    drop(read);
     let response = crate::http::router(crate::http::AppState::for_tcp(host.clone()))
         .oneshot(
             Request::builder()

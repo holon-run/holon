@@ -91,7 +91,6 @@ impl AgentProvider for GoldenStubProvider {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "golden stub dispatch round".into(),
             }],

@@ -1,11 +1,7 @@
 use super::super::*;
 use super::support::*;
 
-use crate::runtime::input_evidence_budget::{
-    serialized_bytes, InputMemoryCategory, OwnedBytesEstimate,
-};
 use crate::runtime::workspace_control::{ExistingWorktreePolicy, WorkspaceSwitchTarget};
-use crate::runtime_db::task_snapshot::TaskDomainLoadRequest;
 use crate::types::AgentIdentityRecord;
 
 #[tokio::test]
@@ -233,47 +229,8 @@ async fn cleanup_with_original_owner(
     detail: &mut serde_json::Value,
 ) -> worktree::TaskOwnedWorktreeCleanup {
     let mut owner = runtime.begin_mutation().await.unwrap();
-    let scope = owner.input_evidence_scope();
-    let ledger = &runtime.inner.input_evidence_budget;
-    let limits = ledger.limits();
-    let request = TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: resident_task::TaskCaptureRequest::current(),
-        record_limit: usize::try_from(limits.record_limit).unwrap(),
-        byte_limit: usize::try_from(
-            limits
-                .history_per_agent_bytes
-                .checked_add(limits.pending_per_agent_bytes)
-                .unwrap(),
-        )
-        .unwrap(),
-    };
-    let completion = Arc::new(
-        ledger
-            .reserve_owned_completion(
-                &scope,
-                InputMemoryCategory::Candidate,
-                OwnedBytesEstimate {
-                    payload_bytes: serialized_bytes(detail)
-                        .unwrap()
-                        .checked_add(1024)
-                        .unwrap()
-                        .checked_mul(8)
-                        .unwrap(),
-                    metadata_estimate_bytes: 1024,
-                },
-            )
-            .unwrap(),
-    );
     let observed = runtime
-        .cleanup_original_control_worktree_in_detail(
-            task_id,
-            detail,
-            "task_stop",
-            completion.clone(),
-            &request,
-        )
+        .cleanup_original_control_worktree_in_detail(task_id, detail, "task_stop")
         .await
         .unwrap()
         .unwrap();

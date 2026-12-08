@@ -14,4 +14,4 @@ pub mod provider;
 
 use holon_domain as types;
 use holon_domain::model_values as model_catalog;
-use holon_system::{resource_material as resource_io, utf8};
+use holon_system::utf8;

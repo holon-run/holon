@@ -67,18 +67,13 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
 
     fn write_tool(
         db: &RuntimeDb,
-        ledger: &InputEvidenceBudgetLedger,
+        _ledger: &InputEvidenceBudgetLedger,
         record: &ToolExecutionRecord,
     ) -> Result<()> {
         db.transaction(|tx| {
-            let proof = native_birth::NativeInputWriteProof::prepare_tx(
-                tx,
-                &scope(),
-                ledger,
-                native_birth::original_material_limits(ledger)?,
-                None,
-                |visit| visit(Family::ToolExecution, &record.id),
-            )?
+            let proof = native_birth::NativeInputWriteProof::prepare_tx(tx, &scope(), |visit| {
+                visit(Family::ToolExecution, &record.id)
+            })?
             .context("missing native birth proof")?;
             insert_tool_evidence_tx(tx, record)?;
             let mut delta = register_committed_input_evidence_tx(
@@ -86,7 +81,7 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
                 &scope(),
                 &[CanonicalInputEvidence::ToolExecution(record.clone())],
             )?;
-            proof.finish_delta_tx(tx, &mut delta, ledger, None)
+            proof.finish_delta_tx(tx, &mut delta)
         })
     }
 
@@ -510,252 +505,6 @@ fn recent_transcript_canonical_window_excludes_other_generations_and_bounds_work
         ticks * 1_000
     );
     assert_eq!(select(&mut connection, None)?, expected);
-    Ok(())
-}
-
-#[test]
-fn request_root_union_borrows_duplicates_and_preserves_failed_material() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let phase = ResourceReadMaterial::with_test_limits(
-        &ledger,
-        &scope,
-        (scope.agent_id.len() as u64 + 256) * 8,
-        64,
-    )?;
-    let mut request = InputEvidenceLoadRequest {
-        query: None,
-        windows: Vec::new(),
-        mandatory_roots: BTreeSet::from([Key::new(Family::Message, "pending")]),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit: 1024,
-        byte_limit: 4 * 1024 * 1024,
-    };
-    let baseline = phase.finish()?;
-    phase.read(|| {
-        for _ in 0..100 {
-            request.insert_admitted_root(Family::Message, "pending")?;
-        }
-        Ok(())
-    })?;
-    assert_eq!(phase.finish()?, baseline);
-    assert_eq!(request.mandatory_roots.len(), 1);
-    // The same ID in another family is a new key and still needs admission.
-    assert!(phase
-        .read(|| request.insert_admitted_root(Family::Turn, "pending"))
-        .unwrap_err()
-        .to_string()
-        .contains("ResourceExhausted"));
-    assert!(phase
-        .read(|| request.insert_admitted_root(Family::Message, "pending"))
-        .is_err());
-    assert_eq!(request.mandatory_roots.len(), 1);
-    Ok(())
-}
-
-#[test]
-fn request_root_batch_admits_the_union_once_and_preserves_atomic_failure() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::{cloned_value_material, ResourceReadMaterial},
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let ids = (0..100)
-        .map(|index| format!("pending-{index}"))
-        .collect::<Vec<_>>();
-    let roots = || ids.iter().map(|id| (Family::Message, id.as_str()));
-    // The phase can admit one union, not one aggregate envelope per key.
-    let per_key_records = ids
-        .iter()
-        .map(|id| {
-            cloned_value_material(&(Family::Message, id.as_str())).map(|(_, count)| count * 8)
-        })
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .sum::<usize>();
-    assert!(per_key_records > 8192);
-    for short in [false, true] {
-        let phase = ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &scope,
-            1024 * 1024,
-            if short { 64 } else { 8192 },
-        )?;
-        let mut request = InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: BTreeSet::new(),
-            interrupted_sources: BTreeSet::new(),
-            selected_completion_brief_ids: BTreeSet::new(),
-            record_limit: 1024,
-            byte_limit: 4 * 1024 * 1024,
-        };
-        if short {
-            assert!(phase.read(|| request.extend_admitted_roots(roots)).is_err());
-            assert!(request.mandatory_roots.is_empty());
-            assert!(phase
-                .read(|| request.extend_admitted_roots(std::iter::empty))
-                .is_err());
-            continue;
-        }
-        phase.read(|| request.extend_admitted_roots(roots))?;
-        assert_eq!(request.mandatory_roots.len(), ids.len());
-        assert!(ids
-            .iter()
-            .all(|id| request.contains_root(Family::Message, id)));
-        let baseline = phase.finish()?;
-        phase.read(|| {
-            for _ in 0..5 {
-                request.extend_admitted_roots(roots)?;
-            }
-            Ok(())
-        })?;
-        assert_eq!(phase.finish()?, baseline);
-        phase.read(|| {
-            request.extend_admitted_roots(|| std::iter::once((Family::Turn, ids[0].as_str())))
-        })?;
-        assert!(request.contains_root(Family::Turn, &ids[0]));
-        assert_eq!(request.mandatory_roots.len(), ids.len() + 1);
-    }
-    Ok(())
-}
-
-#[test]
-fn preparation_view_borrows_frozen_selectors_and_moves_admitted_roots() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::{cloned_value_material, ResourceReadMaterial},
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::{InputQueryRead, InputQuerySelection},
-        },
-    };
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let request = InputEvidenceLoadRequest {
-        query: Some(InputQueryRead {
-            selection: InputQuerySelection {
-                required_keys: (0..128)
-                    .map(|index| Key::new(Family::Message, format!("selected-{index}")))
-                    .collect(),
-                birth_after: Some(0),
-            },
-            ledger: ledger.clone(),
-        }),
-        windows: vec![InputWindowRequest {
-            selector: InputWindowSelector::RecentBriefs,
-            limit: 64,
-        }],
-        mandatory_roots: BTreeSet::from([Key::new(Family::Message, "pending")]),
-        interrupted_sources: BTreeSet::from(["interrupted".into()]),
-        selected_completion_brief_ids: BTreeSet::from(["head".into()]),
-        record_limit: 4096,
-        byte_limit: 4 * 1024 * 1024,
-    };
-    // The old whole-request clone cannot fit, but root expansion can.
-    assert!(cloned_value_material(&request)?.1 * 8 > 4096);
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1024 * 1024, 4096)?;
-    let mut view = request.borrowed();
-    let baseline = phase.finish()?;
-    phase.read(|| {
-        for _ in 0..100 {
-            view.insert_admitted_root(Family::Message, "pending")?;
-            view.insert_admitted_completion_brief("head")?;
-        }
-        Ok(())
-    })?;
-    assert_eq!(phase.finish()?, baseline);
-    phase.read(|| {
-        view.insert_admitted_root(Family::Turn, "pending")?;
-        view.insert_admitted_completion_brief("new-head")
-    })?;
-    assert!(std::ptr::eq(
-        view.query.unwrap(),
-        request.query.as_ref().unwrap()
-    ));
-    assert!(std::ptr::eq(view.windows, request.windows.as_slice()));
-    assert!(std::ptr::eq(
-        view.interrupted_sources,
-        &request.interrupted_sources
-    ));
-    assert!(matches!(view.mandatory_roots, Cow::Owned(_)));
-    assert!(matches!(view.selected_completion_brief_ids, Cow::Owned(_)));
-    let expanded = phase.finish()?;
-    phase.read(|| {
-        for _ in 0..100 {
-            view.insert_admitted_root(Family::Turn, "pending")?;
-            view.insert_admitted_completion_brief("new-head")?;
-        }
-        Ok(())
-    })?;
-    assert_eq!(phase.finish()?, expanded);
-    let root = view.mandatory_roots.first().unwrap() as *const Key;
-    let roots = view.mandatory_roots.into_owned();
-    assert_eq!(roots.first().unwrap() as *const Key, root);
-    assert_eq!(request.mandatory_roots.len(), 1);
-    assert_eq!(request.selected_completion_brief_ids.len(), 1);
-    Ok(())
-}
-
-#[test]
-fn preparation_view_preserves_header_only_failure_latch() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
-    let scope = scope();
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    for completion in [false, true] {
-        let phase = ResourceReadMaterial::with_test_limits(
-            &ledger,
-            &scope,
-            (scope.agent_id.len() as u64 + 256) * 8,
-            64,
-        )?;
-        let request = InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: BTreeSet::from([Key::new(Family::Message, "pending")]),
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: BTreeSet::from(["head".into()]),
-            record_limit: 1024,
-            byte_limit: 4 * 1024 * 1024,
-        };
-        let mut view = request.borrowed();
-        let baseline = phase.finish()?;
-        phase.read(|| {
-            view.insert_admitted_root(Family::Message, "pending")?;
-            view.insert_admitted_completion_brief("head")
-        })?;
-        assert_eq!(phase.finish()?, baseline);
-        assert!(phase
-            .read(|| {
-                if completion {
-                    view.insert_admitted_completion_brief("new-head")
-                } else {
-                    view.insert_admitted_root(Family::Turn, "pending")
-                }
-            })
-            .is_err());
-        assert!(phase
-            .read(|| view.insert_admitted_root(Family::Message, "pending"))
-            .is_err());
-        assert!(phase
-            .read(|| view.insert_admitted_completion_brief("head"))
-            .is_err());
-        assert!(matches!(view.mandatory_roots, Cow::Borrowed(_)));
-        assert!(matches!(
-            view.selected_completion_brief_ids,
-            Cow::Borrowed(_)
-        ));
-    }
     Ok(())
 }
 

@@ -54,7 +54,6 @@ impl RuntimeMutation {
             read.token == root.token,
             "context Scheduling plan root changed"
         );
-        crate::diagnostics::resource_io::charge_owned_metadata(128, 1)?;
         Ok(ContextSchedulingPlan {
             read,
             source: source.clone(),
@@ -88,7 +87,6 @@ impl super::resident_state::AgentSnapshot {
             "context Scheduling scope differs"
         );
         let scheduling = source.capture(&SchedulingCaptureRequest::current())?;
-        crate::diagnostics::resource_io::charge_owned_metadata(128, 1)?;
         Ok(ContextSchedulingPlan {
             read: SchedulingReadSnapshot {
                 token: self.token,
@@ -126,53 +124,9 @@ mod tests;
 
 pub(in crate::runtime) struct OwnedSchedulingTriggers {
     pub records: Vec<ExternalTriggerRecord>,
-    _material: Arc<super::input_evidence_budget::BudgetViewGuard>,
 }
 impl CapturedScheduling {
-    pub(in crate::runtime) fn clone_trigger_records(
-        &self,
-        ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
-        _record_limit: usize,
-        _byte_limit: usize,
-    ) -> Result<OwnedSchedulingTriggers> {
-        use super::input_evidence_budget::{
-            serialized_bytes, InputMemoryCategory, OwnedBytesEstimate,
-        };
-        let mut count = 0usize;
-        let mut bytes = 0u64;
-        for record in &self.records {
-            if let CanonicalSchedulingFact::ExternalTrigger(trigger) = &record.fact {
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("Trigger count overflow"))?;
-                bytes = bytes
-                    .checked_add(serialized_bytes(trigger)?)
-                    .ok_or_else(|| anyhow::anyhow!("Trigger copy bytes overflow"))?;
-            }
-        }
-        let bytes = bytes
-            .checked_add(
-                u64::try_from(count)?
-                    .checked_mul(128)
-                    .ok_or_else(|| anyhow::anyhow!("Trigger slot bytes overflow"))?,
-            )
-            .and_then(|n| n.checked_add(512))
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| anyhow::anyhow!("Trigger owned material overflow"))?;
-        let (_selected, _selected_records) = self.selected_material_estimate()?;
-        let _output_records = count
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| anyhow::anyhow!("Trigger output records overflow"))?;
-
-        let material = ledger.register_owned_bytes(
-            &self.scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
+    pub(in crate::runtime) fn clone_trigger_records(&self) -> Result<OwnedSchedulingTriggers> {
         let mut records: Vec<_> = self
             .records
             .iter()
@@ -186,9 +140,6 @@ impl CapturedScheduling {
                 .cmp(&a.created_at)
                 .then_with(|| a.external_trigger_id.cmp(&b.external_trigger_id))
         });
-        Ok(OwnedSchedulingTriggers {
-            records,
-            _material: material,
-        })
+        Ok(OwnedSchedulingTriggers { records })
     }
 }

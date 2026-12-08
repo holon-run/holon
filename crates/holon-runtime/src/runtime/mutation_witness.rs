@@ -46,10 +46,6 @@ pub struct MutationWitness {
         super::resident_input_evidence::InputEvidenceScope,
         super::mutation_owner::KnownCommit,
     )>,
-    input_pending: Vec<(
-        super::input_evidence_budget::InputEvidenceBudgetLedger,
-        super::input_evidence_budget::PendingAdmissionTicket,
-    )>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,10 +76,6 @@ impl MutationWitness {
     pub(crate) fn input_mutation(
         operation_id: String,
         attempt: crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt,
-        pending: Vec<(
-            super::input_evidence_budget::InputEvidenceBudgetLedger,
-            super::input_evidence_budget::PendingAdmissionTicket,
-        )>,
     ) -> Result<Self> {
         ensure!(
             operation_id == attempt.prepared().command_nonce(),
@@ -93,12 +85,6 @@ impl MutationWitness {
             !attempt.original_attempt_finished(),
             "input witness attempt already finished"
         );
-        if let Some((ledger, _)) = pending.first() {
-            ensure!(
-                pending.iter().all(|(other, _)| ledger.same_ledger(other)),
-                "original pending tickets require one coordinator ledger"
-            );
-        }
         Ok(Self {
             operation_id,
             family: MutationWitnessFamily::InputMutation {
@@ -108,7 +94,6 @@ impl MutationWitness {
             control_cancellation: None,
             control_owner_epoch: None,
             input_attempt: Some(attempt),
-            input_pending: pending,
             input_runtime: Vec::new(),
             input_stop_readonly: Vec::new(),
             input_stop_parent: None,
@@ -295,7 +280,6 @@ impl MutationWitness {
     pub(super) fn retain_original_command_notifications(
         &self,
         proof: &crate::runtime_db::command_task_terminal::OriginalCommandTaskSparseRecovery,
-        ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<()> {
         let attempt = self
             .input_attempt()
@@ -312,7 +296,7 @@ impl MutationWitness {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
             .context("original Command notification responsibility unavailable")?;
-        source.retain_sparse_notifications(proof, ledger)
+        source.retain_sparse_notifications(proof)
     }
     /// Freeze only the true parent phase's already published observation before SQL.
     pub(crate) fn with_task_stop_parent_observation(
@@ -494,52 +478,18 @@ impl MutationWitness {
     pub(crate) fn input_storage_replayed(&self) -> bool {
         self.input_storage_replayed.load(Ordering::Acquire)
     }
-    fn resolve_pending(
-        &self,
-        resolution: super::input_evidence_budget::PendingTicketResolution,
-    ) -> Result<()> {
-        if let Some((ledger, _)) = self.input_pending.first() {
-            ledger.resolve_original_tickets(
-                &self
-                    .input_pending
-                    .iter()
-                    .map(|(_, ticket)| ticket)
-                    .collect::<Vec<_>>(),
-                resolution,
-            )?;
+    fn finish_input_plan_preparation(&self) {
+        for facts in &self.input_runtime {
+            facts.finish_plan_preparation();
         }
-        if matches!(
-            resolution,
-            super::input_evidence_budget::PendingTicketResolution::Accepted
-                | super::input_evidence_budget::PendingTicketResolution::DefinitelyNotCommitted
-                | super::input_evidence_budget::PendingTicketResolution::FreshNotCommitted
-        ) {
-            for facts in &self.input_runtime {
-                facts.finish_plan_preparation();
-            }
-        }
-        Ok(())
     }
-    pub(crate) fn mark_pending_started(&self) -> Result<()> {
-        self.resolve_pending(super::input_evidence_budget::PendingTicketResolution::Started)
-    }
-    pub(crate) fn mark_pending_unknown(&self) -> Result<()> {
-        self.resolve_pending(super::input_evidence_budget::PendingTicketResolution::Unknown)
-    }
-    #[cfg(test)]
-    pub(crate) fn mark_pending_accepted(&self) -> Result<()> {
-        self.mark_pending_result(true, false)
-    }
-    /// A committed Stop continuation may deliberately admit no input. Only its
-    /// original typed ACK can resolve this attempt's new admission tickets.
+
     pub(crate) fn mark_original_input_receipt_pending(
         &self,
         receipt: &crate::runtime_db::input_mutation_receipts::InputMutationReceipt,
         fresh_receipt: bool,
     ) -> Result<()> {
-        use crate::runtime_db::{
-            input_mutation_receipts::InputMutationResult, task_stop::TaskStopResultOutcome,
-        };
+        use crate::runtime_db::input_mutation_receipts::InputMutationResult;
         let attempt = self
             .input_attempt()
             .context("input receipt has no original attempt")?;
@@ -552,63 +502,42 @@ impl MutationWitness {
             !fresh_receipt || self.original_attempt_finished(),
             "fresh pending ACK requires the original finished attempt"
         );
-        let accepted = match &receipt.outcome.result {
+        match &receipt.outcome.result {
             InputMutationResult::ChildTaskTerminal { ack } => {
                 ensure!(
                     receipt.prepared.scopes().contains(&ack.original.scope),
                     "child pending ACK original scope differs"
                 );
-                matches!(
-                    &ack.result,
-                    crate::runtime_db::child_task_terminal::ChildTaskTerminalResult::Delivered { .. }
-                )
             }
             InputMutationResult::CommandTaskTerminal { ack } => {
                 ensure!(
                     ack.original.scope == receipt.prepared.scopes()[0],
                     "Command pending ACK original scope differs"
                 );
-                matches!(&ack.result,crate::runtime_db::command_task_terminal::CommandTaskTerminalResult::Delivered{..})
             }
-            InputMutationResult::TaskStopPhase { ack } => match &ack.result {
-                Some(result) => {
+            InputMutationResult::TaskStopPhase { ack } => {
+                if let Some(result) = &ack.result {
                     ensure!(
                         result.phase_nonce == receipt.prepared.command_nonce(),
                         "Stop Result pending ACK has another phase identity"
                     );
-                    matches!(&result.outcome, TaskStopResultOutcome::Delivered { .. })
                 }
-                None => {
-                    ensure!(
-                        self.input_pending.is_empty(),
-                        "Stop progress ACK cannot account for Result admission tickets"
-                    );
-                    false
-                }
-            },
-            _ => receipt.outcome.applied,
-        };
-        self.mark_pending_result(accepted, fresh_receipt)
+            }
+            _ => {}
+        }
+        self.mark_pending_result(receipt.outcome.applied, fresh_receipt)
     }
-    pub(crate) fn mark_pending_result(&self, accepted: bool, fresh_receipt: bool) -> Result<()> {
-        if !self.input_pending_accepted.load(Ordering::Acquire) {
-            self.resolve_pending(if accepted {
-                super::input_evidence_budget::PendingTicketResolution::Accepted
-            } else if fresh_receipt {
-                super::input_evidence_budget::PendingTicketResolution::FreshNotCommitted
-            } else {
-                super::input_evidence_budget::PendingTicketResolution::DefinitelyNotCommitted
-            })?;
-            self.input_pending_accepted.store(true, Ordering::Release);
+
+    pub(crate) fn mark_pending_result(&self, _accepted: bool, _fresh_receipt: bool) -> Result<()> {
+        if !self.input_pending_accepted.swap(true, Ordering::AcqRel) {
+            self.finish_input_plan_preparation();
         }
         Ok(())
     }
-    pub(crate) fn release_pending_not_committed(&self, fresh_proof: bool) -> Result<()> {
-        self.resolve_pending(if fresh_proof {
-            super::input_evidence_budget::PendingTicketResolution::FreshNotCommitted
-        } else {
-            super::input_evidence_budget::PendingTicketResolution::DefinitelyNotCommitted
-        })
+
+    pub(crate) fn release_pending_not_committed(&self, _fresh_proof: bool) -> Result<()> {
+        self.finish_input_plan_preparation();
+        Ok(())
     }
     pub(crate) fn matches_scope_group(
         &self,
@@ -642,7 +571,6 @@ impl MutationWitness {
             control_cancellation: None,
             control_owner_epoch: None,
             input_attempt: None,
-            input_pending: Vec::new(),
             input_runtime: Vec::new(),
             input_stop_readonly: Vec::new(),
             input_stop_parent: None,
@@ -679,7 +607,6 @@ impl MutationWitness {
             control_cancellation: Some(cancellation),
             control_owner_epoch: Some(owner_epoch),
             input_attempt: None,
-            input_pending: Vec::new(),
             input_runtime: Vec::new(),
             input_stop_readonly: Vec::new(),
             input_stop_parent: None,
@@ -790,7 +717,6 @@ mod tests {
             control_cancellation: None,
             control_owner_epoch: None,
             input_attempt: None,
-            input_pending: Vec::new(),
             input_runtime: Vec::new(),
             input_stop_readonly: Vec::new(),
             input_stop_parent: None,

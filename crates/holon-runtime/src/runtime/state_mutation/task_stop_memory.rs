@@ -82,7 +82,7 @@ fn attach_dispatch_memory_with_binding(
 
 pub(crate) fn attach_task_stop_phase_memory_to_original_owner(
     db: &crate::runtime_db::RuntimeDb,
-    ledger: &super::super::input_evidence_budget::InputEvidenceBudgetLedger,
+    _ledger: &super::super::input_evidence_budget::InputEvidenceBudgetLedger,
     reservation: &MutationReservation,
     prepared: PreparedInputTransition,
     now: chrono::DateTime<Utc>,
@@ -117,7 +117,6 @@ pub(crate) fn attach_task_stop_phase_memory_to_original_owner(
                 tx,
                 scope,
                 root.as_ref().map(|root| root.state.as_ref()),
-                ledger,
             )
         },
         || now,
@@ -142,7 +141,7 @@ impl RuntimeHandle {
 /// A genuine original producer facet is required; this is not the Stop-phase facade.
 pub(crate) fn attach_original_command_terminal_memory_to_owner(
     db: &crate::runtime_db::RuntimeDb,
-    ledger: &super::super::input_evidence_budget::InputEvidenceBudgetLedger,
+    _ledger: &super::super::input_evidence_budget::InputEvidenceBudgetLedger,
     reservation: &MutationReservation,
     prepared: PreparedInputTransition,
     now: chrono::DateTime<Utc>,
@@ -161,72 +160,40 @@ pub(crate) fn attach_original_command_terminal_memory_to_owner(
     {
         return Ok(prepared);
     }
-    let material = std::cell::RefCell::new(Vec::new());
-    let prepared = attach_dispatch_memory_with_binding(
+    attach_dispatch_memory_with_binding(
         db,
         prepared,
         |tx, prepared| {
             let intent = prepared
                 .original_command_terminal()
                 .context("Command Memory original source lost")?;
-            let limits = ledger.limits();
-            let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-                recovery_at: None,
-                query: Default::default(),
-                capture: super::super::resident_task::TaskCaptureRequest::current(),
-                record_limit: usize::try_from(limits.record_limit)?,
-                byte_limit: usize::try_from(
-                    limits
-                        .history_per_agent_bytes
-                        .checked_add(limits.pending_per_agent_bytes)
-                        .context("Command Memory cap overflow")?,
-                )?,
-            };
             let owner = crate::runtime_db::command_task_terminal::observe_original_owner_tx(
                 tx,
                 &intent.original.scope,
-                &request,
-                ledger,
             )?;
             if owner.mode
                 != crate::runtime_db::command_task_terminal::CommandTaskTerminalInstallMode::Current
             {
                 return Ok(None);
             }
-            let (state, state_guard) =
-                crate::runtime_db::command_task_terminal::read_original_state_tx(
-                    tx,
-                    &intent.original.scope,
-                    &request,
-                    ledger,
-                )?;
-            let binding_guard =
-                crate::runtime_db::command_task_terminal::memory_binding_material_tx(
-                    tx,
-                    &intent.original.scope,
-                    &state,
-                    &request,
-                    ledger,
-                )?;
-            let binding = crate::runtime_db::dispatch_memory::load_dispatch_memory_binding_tx(
+            let state = crate::runtime_db::command_task_terminal::read_original_state_tx(
+                tx,
+                &intent.original.scope,
+            )?;
+            crate::runtime_db::dispatch_memory::load_dispatch_memory_binding_tx(
                 tx,
                 &intent.original.scope,
                 &state,
-            )?;
-            material.borrow_mut().extend(owner.into_material());
-            material.borrow_mut().push(state_guard);
-            material.borrow_mut().extend(binding_guard);
-            Ok(binding)
+            )
         },
         || now,
-    )?;
-    prepared.with_original_command_material(material.into_inner())
+    )
 }
 
 /// The other closed producer borrows the same bounded binding reader.
 pub(crate) fn attach_original_child_memory_to_owner(
     db: &crate::runtime_db::RuntimeDb,
-    ledger: &super::super::input_evidence_budget::InputEvidenceBudgetLedger,
+    _ledger: &super::super::input_evidence_budget::InputEvidenceBudgetLedger,
     reservation: &MutationReservation,
     prepared: PreparedInputTransition,
     now: chrono::DateTime<Utc>,
@@ -252,54 +219,27 @@ pub(crate) fn attach_original_child_memory_to_owner(
     }) {
         return Ok(prepared);
     }
-    let material = std::cell::RefCell::new(Vec::new());
-    let prepared =
-        attach_dispatch_memory_with_binding(
-            db,
-            prepared,
-            |tx, prepared| {
-                let limits = ledger.limits();
-                let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-                    recovery_at: None,
-                    query: Default::default(),
-                    capture: super::super::resident_task::TaskCaptureRequest::current(),
-                    record_limit: usize::try_from(limits.record_limit)?,
-                    byte_limit: usize::try_from(
-                        limits
-                            .history_per_agent_bytes
-                            .checked_add(limits.pending_per_agent_bytes)
-                            .context("child Memory cap overflow")?,
-                    )?,
-                };
-                let owner = crate::runtime_db::command_task_terminal::observe_original_owner_tx(
-                    tx, &scope, &request, ledger,
-                )?;
-                if owner.mode
+    attach_dispatch_memory_with_binding(
+        db,
+        prepared,
+        |tx, prepared| {
+            let owner =
+                crate::runtime_db::command_task_terminal::observe_original_owner_tx(tx, &scope)?;
+            if owner.mode
                 != crate::runtime_db::command_task_terminal::CommandTaskTerminalInstallMode::Current
             {
-                anyhow::ensure!(prepared.original_child_running().is_none(),
-                    "Running Memory lost its original Current owner");
+                anyhow::ensure!(
+                    prepared.original_child_running().is_none(),
+                    "Running Memory lost its original Current owner"
+                );
                 return Ok(None);
             }
-                let (state, state_guard) =
-                    crate::runtime_db::command_task_terminal::read_original_state_tx(
-                        tx, &scope, &request, ledger,
-                    )?;
-                let binding_guard =
-                    crate::runtime_db::command_task_terminal::memory_binding_material_tx(
-                        tx, &scope, &state, &request, ledger,
-                    )?;
-                let binding = crate::runtime_db::dispatch_memory::load_dispatch_memory_binding_tx(
-                    tx, &scope, &state,
-                )?;
-                material.borrow_mut().extend(owner.into_material());
-                material.borrow_mut().push(state_guard);
-                material.borrow_mut().extend(binding_guard);
-                Ok(binding)
-            },
-            || now,
-        )?;
-    prepared.with_original_child_material(material.into_inner())
+            let state =
+                crate::runtime_db::command_task_terminal::read_original_state_tx(tx, &scope)?;
+            crate::runtime_db::dispatch_memory::load_dispatch_memory_binding_tx(tx, &scope, &state)
+        },
+        || now,
+    )
 }
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]

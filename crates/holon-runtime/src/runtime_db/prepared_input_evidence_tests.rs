@@ -23,12 +23,7 @@ mod turn_barrier_tests;
 
 #[test]
 fn idle_batch_validation_borrows_all_unchanged_fields_and_preserves_fences() -> Result<()> {
-    use crate::{
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
     let f = Fixture::new()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let mut prior = TurnRecord::new(&f.scope.agent_id, "borrowed-idle-turn", 1);
     prior.tool_execution_ids = vec!["existing-tool".into(); 32];
     let mut record = prior.clone();
@@ -43,21 +38,13 @@ fn idle_batch_validation_borrows_all_unchanged_fields_and_preserves_fences() -> 
         rendered_bytes: 0,
         items: Vec::new(),
     });
-    let header_bytes = u64::try_from(f.scope.agent_id.len() + 256)? * 8;
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &f.scope, header_bytes, 64)?;
-    let header = phase.finish()?;
-    phase.read(|| {
-        assert!(idle_batch_invariants(&prior) == idle_batch_invariants(&record));
-        Ok(())
-    })?;
-    assert_eq!(phase.finish()?, header);
+    assert!(idle_batch_invariants(&prior) == idle_batch_invariants(&record));
     PreparedInputEvidence::turn_idle_batch(
         f.scope.clone(),
         "borrowed-idle-prepare".into(),
         f.at,
         &prior,
         record.clone(),
-        &ledger,
     )?;
     for (index, field) in [
         "run_id",
@@ -87,7 +74,6 @@ fn idle_batch_validation_borrows_all_unchanged_fields_and_preserves_fences() -> 
             f.at,
             &prior,
             changed,
-            &ledger,
         )
         .unwrap_err();
         assert_eq!(
@@ -223,19 +209,13 @@ fn native_query_prepares_complete_interval_and_capture_survives_writer_invalidat
         .context("body domain remains available")?;
     assert!(next.capture_for_request(&request).is_err());
     assert_eq!(query.birth_cursor, 3);
-    assert!(ledger.report()?.observed_bytes > 0);
     // The committed delta is also a real holder of the newly observed body.
     drop((next, resident, request, value));
-    assert!(
-        ledger.report()?.observed_bytes > 0,
-        "last capture owns its material"
-    );
     drop(f);
     for record in &capture.records {
         assert!(capture.lookup(&record.locator.key)?.is_some());
     }
     drop(capture);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -298,7 +278,6 @@ fn native_query_rejects_duplicate_births_future_frontiers_and_unqualified_body_a
         error.downcast_ref::<crate::runtime::resident_input_evidence::InputQueryError>(),
         Some(crate::runtime::resident_input_evidence::InputQueryError::Incomplete)
     ));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -359,7 +338,6 @@ fn native_input_birth_uses_actual_ack_and_does_not_repeat_on_replay_or_noop() ->
     assert!(advance
         .validate_delta(&foreign, &value.input_delta.records)
         .is_err());
-    let weak = advance.weak_guard_for_fixture();
     assert_eq!(f.birth_cursor()?, Some(1));
     let InputMutationExecution::Replayed {
         receipt: replay, ..
@@ -390,12 +368,7 @@ fn native_input_birth_uses_actual_ack_and_does_not_repeat_on_replay_or_noop() ->
         body.upgrade().is_none(),
         "birth facts must not retain body ownership"
     );
-    assert!(
-        weak.upgrade().is_some(),
-        "last publication holder retains original phase"
-    );
     drop(advance);
-    assert!(weak.upgrade().is_none());
     Ok(())
 }
 
@@ -495,7 +468,6 @@ fn native_input_ignores_legacy_hints_and_receipt_failure_rolls_back_birth() -> R
         }
         assert_eq!(f.transcript_birth_count()?, 1);
         assert_eq!(f.birth_cursor()?, Some(1));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     f.db.connection()?.execute_batch(
         "CREATE TRIGGER reject_native_receipt BEFORE INSERT ON input_mutation_receipts BEGIN SELECT RAISE(ABORT,'original receipt fault'); END;",
@@ -517,49 +489,16 @@ fn native_input_ignores_legacy_hints_and_receipt_failure_rolls_back_birth() -> R
 }
 
 #[test]
-fn native_input_phase_rejects_foreign_tx_and_ledger_without_losing_original_guards() -> Result<()> {
+fn native_input_empty_cut_does_not_initialize_birth_cursor() -> Result<()> {
     use super::super::input_evidence_snapshot::native_birth::NativeInputWriteProof;
-    use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
     let f = Fixture::new()?;
-    let other = Fixture::new()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let foreign_ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     f.db.transaction(|tx| {
-        let mut proof = NativeInputWriteProof::prepare_tx(
-            tx,
-            &f.scope,
-            &ledger,
-            (64 * 1024 * 1024, 65_536),
-            None,
-            |visit| visit(Family::Transcript, "native-bound"),
-        )?
+        let proof = NativeInputWriteProof::prepare_tx(tx, &f.scope, |visit| {
+            visit(Family::Transcript, "native-bound")
+        })?
         .expect("installed Native source");
-        other.db.transaction(|foreign_tx| {
-            assert!(proof
-                .with_input_phase(foreign_tx, &ledger, None, |_| Ok(()))
-                .is_err());
-            Ok(())
-        })?;
-        assert!(proof
-            .with_input_phase(tx, &foreign_ledger, None, |_| Ok(()))
-            .is_err());
-        proof
-            .with_input_phase(tx, &ledger, None, |_| -> Result<()> {
-                anyhow::bail!("original material action failed");
-            })
-            .expect_err("action error preserves phase");
-        proof.with_input_phase(tx, &ledger, None, |_| Ok(()))?;
-        proof.with_input_phase(tx, &ledger, None, |material| {
-            use crate::runtime::input_evidence_budget::BudgetViewGuard;
-            let (bytes, records) = material.remaining_limits();
-            let guard_metadata = std::mem::size_of::<BudgetViewGuard>()
-                + 2 * std::mem::size_of::<std::sync::Arc<BudgetViewGuard>>();
-            material.observe_native_footprint(bytes - guard_metadata, records - 1)?;
-            assert_eq!(material.remaining_limits(), (0, 0));
-            Ok(())
-        })?;
         let mut delta = Default::default();
-        proof.finish_delta_tx(tx, &mut delta, &ledger, None)?;
+        proof.finish_delta_tx(tx, &mut delta)?;
         delta
             .query_advance
             .as_ref()

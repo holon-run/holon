@@ -77,22 +77,13 @@ async fn run_once_event_report_retains_original_body_without_an_owned_body_copy(
     let read = runtime.capture_run_once(&session)?;
     assert_eq!(read.events().count(), 1);
     let original = std::ptr::from_ref(read.events().next().unwrap());
-    let before = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let (tasks, messages, holder) = runtime.run_once_records(read)?;
     assert!(tasks.is_empty() && messages.is_empty());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes - before,
-        128 * 4,
-        "only the original fixed product metadata is owned"
-    );
     assert_eq!(
         std::ptr::from_ref(holder.events().next().unwrap()),
         original
     );
-    let copies = Arc::downgrade(&holder._copies);
     drop(holder);
-    assert!(copies.upgrade().is_none());
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes <= before);
     Ok(())
 }
 
@@ -272,7 +263,6 @@ async fn poll_task_status_union_keeps_one_cut_and_releases_the_old_root() -> Res
         )?;
         Ok(())
     })?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let current = runtime.capture_run_once_statuses(&session)?;
     for _ in 0..16 {
         assert_eq!(old.task_output_status(&prior.id)?, TaskStatus::Queued);
@@ -285,10 +275,6 @@ async fn poll_task_status_union_keeps_one_cut_and_releases_the_old_root() -> Res
     }
     assert!(retained.upgrade().is_some());
     drop(current);
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     drop(old);
     assert!(retained.upgrade().is_none());
     Ok(())
@@ -341,7 +327,6 @@ async fn combined_birth_capture_uses_one_cut_without_history_sql_or_root_retenti
     drop(old_root);
     assert!(old_weak.upgrade().is_none());
     assert_eq!(old_read.messages().count(), 1);
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
             "ALTER TABLE messages RENAME TO messages_run_once_forbidden;
@@ -368,12 +353,7 @@ async fn combined_birth_capture_uses_one_cut_without_history_sql_or_root_retenti
         ["a-second"]
     );
     assert_eq!(late_read.tools().count(), 0);
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     drop((messages, holder, late_read));
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     Ok(())
 }
 
@@ -384,24 +364,17 @@ async fn repeated_pure_polls_do_not_spend_or_reset_the_original_source_phase() -
     let (_, session) = runtime.begin_task_birth_session().await?;
     runtime.enqueue(message("born-message")).await?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let source = root
+    let _source = root
         .input_evidence
         .as_ref()
         .unwrap()
         .original_query_source()?
         .unwrap();
-    let original = source.acquisition().finish()?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     for _ in 0..64 {
         let read = runtime.capture_run_once(&session)?;
         assert_eq!(read.messages().count(), 1);
         assert!(read.task_ids()?.next().is_none());
         drop(read);
-        assert_eq!(source.acquisition().finish()?, original);
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
     }
     Ok(())
 }
@@ -449,32 +422,13 @@ async fn final_tool_loan_is_exact_bounded_and_retained_until_product_release() -
     // unrelated resource acquisitions out of this exact loan accounting cut.
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let read = runtime.capture_run_once(&session)?;
-    let before_report = runtime.inner.input_evidence_budget.report()?;
-    let before = before_report.observed_bytes;
-    let (tools, material) = runtime.run_once_tools(&read)?;
-    let loan_guard = Arc::downgrade(&material.guard()?);
+    let tools = runtime.run_once_tools(&read)?;
     assert_eq!(
         serde_json::to_value(&tools[0])?,
         serde_json::to_value(&original)?
     );
-    let (_, _, mut holder) = runtime.run_once_records(read)?;
-    holder.retain_tools(material);
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > before);
-    let retained = runtime.inner.input_evidence_budget.report()?;
-    drop(tools);
-    let released = runtime.inner.input_evidence_budget.report()?;
-    assert!(loan_guard.upgrade().is_some());
-    assert_eq!(
-        released.observed_bytes, retained.observed_bytes,
-        "retained: {retained:#?}\nreleased: {released:#?}"
-    );
-    drop(holder);
-    assert!(loan_guard.upgrade().is_none());
-    let after = runtime.inner.input_evidence_budget.report()?;
-    assert!(
-        after.observed_bytes < before,
-        "before: {before_report:#?}\nretained: {retained:#?}\nreleased: {released:#?}\nafter: {after:#?}"
-    );
+    let (_, _, holder) = runtime.run_once_records(read)?;
+    drop((tools, holder));
     Ok(())
 }
 
@@ -488,7 +442,6 @@ async fn final_tool_loan_refuses_foreign_ledger_changed_body_and_pruned_record()
     let read = runtime.capture_run_once(&session)?;
     let foreign = LifecycleHarness::new();
     assert!(foreign.runtime().run_once_tools(&read).is_err());
-    let before = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
             "UPDATE tool_executions SET payload_json=json_set(payload_json,'$.duration_ms',42)
@@ -502,10 +455,6 @@ async fn final_tool_loan_refuses_foreign_ledger_changed_body_and_pruned_record()
         .err()
         .context("changed Tool body accepted")?;
     assert!(error.to_string().contains("digest changed"), "{error:#}");
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        before
-    );
     let incarnation = i64::try_from(read.tasks.scope.identity_incarnation)
         .context("RunOnce Tool scope incarnation overflows i64")?;
     // The retired current alias no longer gates this loan; a prune tombstone
@@ -524,9 +473,5 @@ async fn final_tool_loan_refuses_foreign_ledger_changed_body_and_pruned_record()
         .err()
         .context("pruned Tool record accepted")?;
     assert!(error.to_string().contains("unavailable"), "{error:#}");
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        before
-    );
     Ok(())
 }

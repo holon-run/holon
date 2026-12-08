@@ -1,10 +1,7 @@
 //! An accepted child monitor keeps its exact lease and one terminal responsibility.
 use super::{
     control_cancellation::ControlJoinLease,
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate, OwnedCompletionBudget,
-    },
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_task::{CanonicalTaskFact, QualifiedTaskFact},
     state_mutation::RuntimeMutation,
 };
@@ -45,7 +42,6 @@ pub(crate) struct OriginalChildTaskProducer {
     delegation:
         Mutex<Option<Arc<crate::runtime_db::child_task_terminal::OriginalChildDelegationChoice>>>,
     pub(in crate::runtime) prepared: tokio::sync::Mutex<Option<Arc<PreparedInputTransition>>>,
-    completion: Mutex<Option<Arc<OwnedCompletionBudget>>>,
     notifications: Mutex<Option<OriginalChildNotifications>>,
     monitor_stage: Mutex<Option<Arc<ChildTaskMonitorStage>>>,
     binding: monitor_binding::MonitorBindingState,
@@ -65,12 +61,9 @@ pub(crate) struct OriginalChildTaskProducer {
     terminal_conflict_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     running_fault_for_test: Mutex<Option<TransitionFaultPoint>>,
-    _address_material: Arc<BudgetViewGuard>,
 }
 struct ChildTaskSource {
     fact: Arc<QualifiedTaskFact>,
-    _view: Arc<BudgetViewGuard>,
-    _owned: Arc<BudgetViewGuard>,
     target: Option<Arc<crate::runtime_db::child_task_terminal::OriginalChildTaskTarget>>,
 }
 /// The original completion body survives definite failure, Unknown and owner replacement.
@@ -83,10 +76,7 @@ pub(crate) struct FrozenChildTaskTerminal {
     pub(crate) child_id: Option<String>,
     pub(crate) deletion: Option<AgentDeletionRequest>,
     pub(crate) audits: Vec<crate::types::AuditEvent>,
-    material_bytes: usize,
-    material_records: usize,
     fault: Mutex<Option<TransitionFaultPoint>>,
-    _material: Arc<BudgetViewGuard>,
 }
 /// Independent of Binding: one immutable Running body and exact Task baseline.
 pub(crate) struct FrozenChildTaskRunning {
@@ -95,9 +85,6 @@ pub(crate) struct FrozenChildTaskRunning {
     pub(crate) before: TaskRecord,
     pub(crate) task: TaskRecord,
     pub(crate) message: MessageEnvelope,
-    pub(crate) material_bytes: usize,
-    pub(crate) material_records: usize,
-    _material: Arc<BudgetViewGuard>,
 }
 impl OriginalChildTaskProducer {
     pub(in crate::runtime) fn admitted(
@@ -106,40 +93,12 @@ impl OriginalChildTaskProducer {
         original: &TaskRecord,
         lease: &Arc<ControlJoinLease>,
         owner_epoch: u64,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Arc<Self>> {
         let scope = &qualified.locator.scope;
         registration.validate_original_command_source_scope(scope, owner_epoch)?;
         let CanonicalTaskFact::Task(task) = &qualified.fact else {
             anyhow::bail!("child monitor selected another Task family")
         };
-        let bytes = serialized_bytes(&(
-            qualified.as_ref(),
-            original,
-            lease.lease_id(),
-            lease.domain_generation(),
-            owner_epoch,
-        ))?
-        .checked_add(1024)
-        .and_then(|n| n.checked_mul(8))
-        .context("child producer source material overflow")?;
-        let records = completion_value_nodes(original.detail.as_ref())?
-            .checked_add(8)
-            .and_then(|n| n.checked_mul(8))
-            .context("child source nodes overflow")?;
-        let _limits = ledger.limits();
-        let node_bytes = u64::try_from(records)?
-            .checked_mul(256)
-            .context("child source node bytes overflow")?;
-
-        let owned = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: node_bytes,
-            },
-        )?;
         qualified.validate(scope)?;
         ensure!(
             (task.kind.is_child_agent() || task.kind == crate::types::TaskKind::ActorInvocation)
@@ -153,36 +112,6 @@ impl OriginalChildTaskProducer {
                 && lease.matches_task_generation(task),
             "child monitor crossed its admitted generation"
         );
-        let address_material = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: serialized_bytes(&(
-                    &qualified.locator,
-                    owner_epoch,
-                    lease.lease_id(),
-                ))?
-                .checked_add(256)
-                .and_then(|n| n.checked_mul(4))
-                .context("child address material overflow")?,
-            },
-        )?;
-        let view = ledger.register_task_view(
-            scope,
-            InputMemoryCategory::Pins,
-            std::iter::once(qualified),
-        )?;
-        // Registered before the monitor can produce a terminal body. Growing this
-        // same observation cannot discard an already accepted completion.
-        let completion = ledger.reserve_owned_completion(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: 256,
-            },
-        )?;
         let address = OriginalChildTaskAddress {
             scope: scope.clone(),
             admitted: qualified.locator.clone(),
@@ -203,8 +132,6 @@ impl OriginalChildTaskProducer {
             lease: Arc::downgrade(lease),
             source: Mutex::new(Some(ChildTaskSource {
                 fact: qualified.clone(),
-                _view: view,
-                _owned: owned,
                 target: None,
             })),
             terminal: Mutex::new(None),
@@ -215,7 +142,6 @@ impl OriginalChildTaskProducer {
             completed_observation: Mutex::new(None),
             delegation: Mutex::new(None),
             prepared: tokio::sync::Mutex::new(None),
-            completion: Mutex::new(Some(Arc::new(completion))),
             notifications: Mutex::new(None),
             monitor_stage: Mutex::new(None),
             binding: Default::default(),
@@ -235,7 +161,6 @@ impl OriginalChildTaskProducer {
             terminal_conflict_attempts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             running_fault_for_test: Mutex::new(None),
-            _address_material: address_material,
         }))
     }
     pub(in crate::runtime) fn retain_monitor_stage(
@@ -267,19 +192,6 @@ impl OriginalChildTaskProducer {
                 "original monitor stage changed"
             );
         } else {
-            let bytes = serialized_bytes(&(
-                &task, &authority, worktree, recovered, lifecycle, &child, baseline, &delivery,
-                &detail,
-            ))
-            .unwrap_or(u64::MAX);
-            let nodes = completion_value_nodes(Some(&detail))
-                .unwrap_or(usize::MAX)
-                .saturating_add(completion_value_nodes(task.detail.as_ref()).unwrap_or(usize::MAX));
-            let material = self.completion_material()?;
-            material.observe_material(
-                bytes.saturating_mul(8),
-                (nodes as u64).saturating_add(64).saturating_mul(8 * 256),
-            );
             *slot = Some(Arc::new(ChildTaskMonitorStage {
                 task,
                 authority,
@@ -291,7 +203,6 @@ impl OriginalChildTaskProducer {
                 delivery,
                 detail,
                 running_status: Mutex::new(None),
-                _material: material.guard(),
             }));
         }
         Ok(())
@@ -326,13 +237,6 @@ impl OriginalChildTaskProducer {
         &self,
         failure: &crate::host::ChildTaskSpawnFailure,
     ) -> Result<()> {
-        let completion = self.completion_material()?;
-        completion.observe_material(
-            (failure.child_agent_id().len() as u64)
-                .saturating_add(256)
-                .saturating_mul(8),
-            1024,
-        );
         let mut slot = self.failed_spawn.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(saved) = slot.as_ref() {
             ensure!(
@@ -379,17 +283,6 @@ impl OriginalChildTaskProducer {
         );
         Ok(())
     }
-    pub(in crate::runtime) fn runner_material(&self) -> Result<Arc<BudgetViewGuard>> {
-        let source = self
-            .source
-            .lock()
-            .map_err(|_| anyhow::anyhow!("child source material poisoned"))?;
-        Ok(source
-            .as_ref()
-            .context("child source already acknowledged")?
-            ._owned
-            .clone())
-    }
     pub(crate) fn address(&self) -> &OriginalChildTaskAddress {
         &self.address
     }
@@ -407,14 +300,6 @@ impl OriginalChildTaskProducer {
             "child original lease changed"
         );
         Ok(lease)
-    }
-    pub(in crate::runtime) fn completion_material(&self) -> Result<Arc<OwnedCompletionBudget>> {
-        self.completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("child completion budget poisoned"))?
-            .as_ref()
-            .cloned()
-            .context("child completion already acknowledged")
     }
     pub(in crate::runtime) fn has_terminal_responsibility(&self) -> bool {
         !self.is_durable_finished()
@@ -464,40 +349,9 @@ impl OriginalChildTaskProducer {
                     "original child terminal has no exact observed target or Host failure"
                 );
             }
-            // Only the helper's generated Result turn may be removed from an
-            // originally partial contract. It remains on the Message itself.
-            let metadata = original
-                .detail
-                .as_ref()
-                .and_then(serde_json::Value::as_object);
-            let values = (
-                metadata.and_then(|detail| detail.get("rejoin_obligation_id")),
-                metadata.and_then(|detail| detail.get("rejoin_generation")),
-                metadata.and_then(|detail| detail.get("parent_turn_id")),
-            );
-            self.completion_material()?.observe_material(
-                serialized_bytes(&values)
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(8),
-                8 * 256,
-            );
             normalize_original_partial_result_contract(original, &mut task, &mut message)?;
             view.validate_generation(&task)?;
         }
-        let completion = self.completion_material()?;
-        let bytes = serialized_bytes(&(&task, &message, &child_id, &deletion)).unwrap_or(u64::MAX);
-        let nodes = completion_value_nodes(task.detail.as_ref())
-            .unwrap_or(usize::MAX)
-            .saturating_add(
-                completion_value_nodes(message.metadata.as_ref()).unwrap_or(usize::MAX),
-            );
-        completion.observe_material(
-            bytes.saturating_mul(8),
-            (nodes as u64)
-                .saturating_mul(128)
-                .saturating_mul(8)
-                .saturating_add(1024),
-        );
         let mut slot = self.observed.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(Arc::new(ObservedChildTerminal {
@@ -506,7 +360,6 @@ impl OriginalChildTaskProducer {
                 child_id,
                 deletion,
                 worktree,
-                _material: completion.guard(),
             }));
         }
         self.monitor_stage
@@ -530,7 +383,7 @@ impl OriginalChildTaskProducer {
             .clone()
     }
     /// No fallible audit/encoding step may intervene between a successful FS
-    /// return and moving its actual outcome here. The reservation predates FS.
+    /// return and moving its actual outcome here.
     pub(in crate::runtime) fn save_completed_terminal_observation(
         &self,
         task: TaskRecord,
@@ -538,25 +391,7 @@ impl OriginalChildTaskProducer {
         child_id: Option<String>,
         deletion: Option<AgentDeletionRequest>,
         audits: Vec<crate::types::AuditEvent>,
-        completion: Arc<OwnedCompletionBudget>,
     ) -> Arc<CompletedChildTerminalObservation> {
-        let nodes = completion_value_nodes(task.detail.as_ref())
-            .unwrap_or(usize::MAX)
-            .saturating_add(
-                completion_value_nodes(message.metadata.as_ref()).unwrap_or(usize::MAX),
-            );
-        let nodes = audits.iter().fold(nodes, |n, event| {
-            n.saturating_add(completion_value_nodes(Some(&event.data)).unwrap_or(usize::MAX))
-        });
-        completion.observe_material(
-            serialized_bytes(&(&task, &message, &audits))
-                .unwrap_or(u64::MAX)
-                .saturating_mul(8),
-            (nodes as u64)
-                .saturating_mul(128)
-                .saturating_mul(8)
-                .saturating_add(1024),
-        );
         let mut slot = self
             .completed_observation
             .lock()
@@ -568,27 +403,9 @@ impl OriginalChildTaskProducer {
                 child_id,
                 deletion,
                 audits,
-                _material: completion.guard(),
             })
         })
         .clone()
-    }
-    pub(crate) fn validate_material_ledger(
-        &self,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<()> {
-        let completion = self
-            .completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("child completion budget poisoned"))?;
-        ensure!(
-            completion
-                .as_ref()
-                .is_some_and(|budget| budget.matches_scope(&self.address.scope)
-                    && budget.matches_ledger(ledger)),
-            "child terminal material crossed its original scope/actual ledger"
-        );
-        Ok(())
     }
     pub(crate) fn source_view(&self) -> Result<OriginalChildTaskSourceView<'_>> {
         let lease = self
@@ -704,37 +521,6 @@ impl OriginalChildTaskProducer {
             matches!(message.body, crate::types::MessageBody::Text { .. }),
             "child monitor terminal requires its actual text result"
         );
-        let nodes = completion_value_nodes(task.detail.as_ref())?
-            .checked_add(completion_value_nodes(message.metadata.as_ref())?)
-            .and_then(|n| n.checked_add(64))
-            .context("child terminal owned nodes overflow")?;
-        let nodes = audits
-            .iter()
-            .try_fold(nodes, |n, event| {
-                n.checked_add(completion_value_nodes(Some(&event.data))?)
-                    .context("child terminal audit nodes overflow")
-            })?
-            .checked_mul(8)
-            .context("child terminal node copies overflow")?;
-        let bytes = serialized_bytes(&(task, message, child_id, deletion, audits, &self.address))?
-            .checked_add(1024)
-            .and_then(|n| n.checked_mul(8))
-            .context("child terminal material overflow")?;
-        let completion = self
-            .completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("child completion budget poisoned"))?;
-        let completion = completion
-            .as_ref()
-            .context("child completion already acknowledged")?;
-        let bytes = bytes
-            .checked_add(
-                u64::try_from(nodes)?
-                    .checked_mul(128)
-                    .context("child terminal node bytes overflow")?,
-            )
-            .context("child terminal combined bytes overflow")?;
-        completion.observe_material(bytes, 512);
         let frozen = Arc::new(FrozenChildTaskTerminal {
             nonce: format!("child-terminal:{}", self.address.lease_id),
             at: task.updated_at,
@@ -743,10 +529,7 @@ impl OriginalChildTaskProducer {
             child_id: child_id.map(str::to_owned),
             deletion: deletion.cloned(),
             audits: audits.to_vec(),
-            material_bytes: usize::try_from(bytes)?,
-            material_records: nodes,
             fault: Mutex::new(fault),
-            _material: completion.guard(),
         });
         *slot = Some(frozen.clone());
         Ok(frozen)
@@ -831,9 +614,7 @@ impl OriginalChildTaskProducer {
     pub(in crate::runtime) fn retain_sparse_notifications(
         &self,
         proof: &crate::runtime_db::child_task_terminal::OriginalChildTerminalRecovery,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<()> {
-        self.validate_material_ledger(ledger)?;
         if proof.mode(&self.address.scope)?
             == crate::runtime_db::child_task_terminal::ChildTaskTerminalInstallMode::Current
         {
@@ -850,20 +631,8 @@ impl OriginalChildTaskProducer {
             );
             return Ok(());
         }
-        let bytes = serialized_bytes(proof.receipt())?
-            .checked_mul(8)
-            .context("child notification material overflow")?;
-        let completion = self
-            .completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("child completion budget poisoned"))?;
-        let completion = completion
-            .as_ref()
-            .context("child completion already acknowledged")?;
-        completion.observe_material(bytes, 512);
         *slot = Some(OriginalChildNotifications {
             receipt: proof.receipt().clone(),
-            _material: completion.guard(),
         });
         Ok(())
     }
@@ -922,10 +691,6 @@ impl OriginalChildTaskProducer {
             .lock()
             .map_err(|_| anyhow::anyhow!("child delegation capsule poisoned"))?
             .take();
-        self.completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("child completion budget poisoned"))?
-            .take();
         self.finished.store(true, Ordering::Release);
         Ok(())
     }
@@ -983,14 +748,6 @@ fn same_original_child_rejoin_contract(before: &TaskRecord, actual: &TaskRecord)
     super::task_generation::same_task_rejoin_generation(before, actual)
 }
 impl FrozenChildTaskTerminal {
-    pub(crate) fn material_estimate(
-        &self,
-    ) -> crate::runtime_db::task_snapshot::TaskMaintenanceMaterial {
-        crate::runtime_db::task_snapshot::TaskMaintenanceMaterial {
-            bytes: self.material_bytes,
-            records: self.material_records,
-        }
-    }
     pub(crate) fn digest(&self) -> Result<String> {
         canonical_command_digest(&(
             &self.task,
@@ -1026,32 +783,9 @@ impl std::fmt::Debug for FrozenChildTaskTerminal {
     }
 }
 
-pub(in crate::runtime) fn completion_value_nodes(
-    value: Option<&serde_json::Value>,
-) -> Result<usize> {
-    fn visit(value: &serde_json::Value) -> Result<usize> {
-        let children = match value {
-            serde_json::Value::Array(values) => values.iter().try_fold(0usize, |n, v| {
-                n.checked_add(visit(v)?)
-                    .context("child terminal node overflow")
-            })?,
-            serde_json::Value::Object(values) => values.values().try_fold(0usize, |n, v| {
-                n.checked_add(visit(v)?)
-                    .context("child terminal node overflow")
-            })?,
-            _ => 0,
-        };
-        children
-            .checked_add(1)
-            .context("child terminal node overflow")
-    }
-    value.map(visit).transpose().map(|n| n.unwrap_or(0))
-}
-
 pub(in crate::runtime) struct OriginalChildNotifications {
     pub(in crate::runtime) receipt:
         crate::runtime_db::input_mutation_receipts::InputMutationReceipt,
-    _material: Arc<BudgetViewGuard>,
 }
 
 pub(in crate::runtime) struct ObservedChildTerminal {
@@ -1060,7 +794,6 @@ pub(in crate::runtime) struct ObservedChildTerminal {
     pub(in crate::runtime) child_id: Option<String>,
     pub(in crate::runtime) deletion: Option<AgentDeletionRequest>,
     pub(in crate::runtime) worktree: bool,
-    _material: Arc<BudgetViewGuard>,
 }
 pub(in crate::runtime) struct CompletedChildTerminalObservation {
     pub(in crate::runtime) task: TaskRecord,
@@ -1068,7 +801,6 @@ pub(in crate::runtime) struct CompletedChildTerminalObservation {
     pub(in crate::runtime) child_id: Option<String>,
     pub(in crate::runtime) deletion: Option<AgentDeletionRequest>,
     pub(in crate::runtime) audits: Vec<crate::types::AuditEvent>,
-    _material: Arc<BudgetViewGuard>,
 }
 
 /// Exact actual monitor parameters, saved before its first fallible operation.
@@ -1084,7 +816,6 @@ pub(in crate::runtime) struct ChildTaskMonitorStage {
     pub(in crate::runtime) delivery: Option<String>,
     pub(in crate::runtime) detail: serde_json::Value,
     running_status: Mutex<Option<(String, String)>>,
-    _material: Arc<BudgetViewGuard>,
 }
 
 /// A local abort is not an actual child terminal result or a durable handoff.
@@ -1229,16 +960,6 @@ impl OriginalChildTaskProducer {
                     == Some(&serde_json::to_value(&before.detail)?),
             "original child Running status changed its accepted source"
         );
-        let completion = self.completion_material()?;
-        completion.observe_material(
-            serialized_bytes(message)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(8),
-            u64::try_from(completion_value_nodes(message.metadata.as_ref())?)
-                .unwrap_or(u64::MAX)
-                .saturating_add(64)
-                .saturating_mul(8 * 256),
-        );
         let digest = original_running_status_digest(message)?;
         let mut slot = stage
             .running_status
@@ -1256,25 +977,12 @@ impl OriginalChildTaskProducer {
         let mut task = before.clone();
         task.status = TaskStatus::Running;
         task.updated_at = message.created_at.max(before.updated_at);
-        let bytes = serialized_bytes(&(before, &task, message, &self.address))?
-            .checked_add(1024)
-            .and_then(|n| n.checked_mul(8))
-            .context("Running capsule bytes overflow")?;
-        let records = completion_value_nodes(before.detail.as_ref())?
-            .checked_add(completion_value_nodes(message.metadata.as_ref())?)
-            .and_then(|n| n.checked_add(128))
-            .and_then(|n| n.checked_mul(8))
-            .context("Running capsule nodes overflow")?;
-        completion.observe_material(bytes, u64::try_from(records)?.saturating_mul(256));
         *running = Some(Arc::new(FrozenChildTaskRunning {
             nonce: format!("child-running:{}", self.address.lease_id),
             at: message.created_at,
             before: before.clone(),
             task,
             message: message.clone(),
-            material_bytes: usize::try_from(bytes)?,
-            material_records: records,
-            _material: completion.guard(),
         }));
         *slot = Some((message.id.clone(), digest));
         Ok(())
@@ -1772,10 +1480,6 @@ impl OriginalChildTaskProducer {
             .lock()
             .map_err(|_| anyhow::anyhow!("original monitor source poisoned"))?
             .take();
-        self.completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("original monitor completion poisoned"))?
-            .take();
         self.finished.store(true, Ordering::Release);
         Ok(())
     }
@@ -1965,10 +1669,6 @@ impl OriginalChildTaskProducer {
         self.source
             .lock()
             .map_err(|_| anyhow::anyhow!("original monitor source poisoned"))?
-            .take();
-        self.completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("original monitor completion poisoned"))?
             .take();
         self.finished.store(true, Ordering::Release);
         Ok(())

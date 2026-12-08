@@ -500,7 +500,6 @@ fn startup_finalization_result_budget_precedes_damaged_body_decode() -> Result<(
         "{error:#}"
     );
     assert_eq!(db.connection()?.query_row("SELECT lifecycle_state FROM execution_protocol_attempts WHERE attempt_id='activation:message:startup-task-source'", [], |r| r.get::<_,String>(0))?, "open");
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -625,7 +624,6 @@ fn exclusive_startup_invalidates_only_derived_task_metadata_then_named_prepare_r
         "no actual Attempt change must not bump again"
     );
     drop(old);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -663,7 +661,6 @@ fn exclusive_startup_no_state_keeps_sparse_task_none_without_body_or_alias_grant
         ));
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -693,7 +690,6 @@ fn exclusive_startup_queue_readback_cannot_qualify_a_raw_preimage() -> Result<()
         )?,
         (None, None)
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -729,7 +725,6 @@ fn exclusive_startup_task_metadata_fault_rolls_back_original_execution_and_queue
         .execute_batch("DROP TRIGGER fail_startup_task_metadata")?;
     recover(&db, &lease, &path, &guard, &ledger)?;
     drop(old);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -765,7 +760,6 @@ fn exclusive_startup_task_tuple_budget_precedes_large_damaged_projection_decode(
         ),
         "{error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -790,7 +784,6 @@ fn exclusive_startup_current_legacy_identity_defaults_absent_incarnation_to_one(
     assert_eq!(current.scope(), &scope());
     drop(current);
     drop(old);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -826,7 +819,6 @@ fn exclusive_startup_identity_rejects_null_string_zero_and_foreign_incarnation()
             "{value}: {error:#}"
         );
         assert_eq!(db.connection()?.query_row("SELECT lifecycle_state FROM execution_protocol_attempts WHERE attempt_id='activation:message:startup-task-source'", [], |r|r.get::<_,String>(0))?, "open");
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

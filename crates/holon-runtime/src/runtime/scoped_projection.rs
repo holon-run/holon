@@ -129,57 +129,51 @@ impl RuntimeHandle {
                 .checked_add(limits.pending_per_agent_bytes)
                 .context("observer material overflow")?,
         )?;
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(ledger, &scope)?;
-        let selected = material.read(|| {
-            db.with_read(|connection| {
-                let tx = connection.transaction()?;
-                let facts = crate::runtime_db::context_inputs::ContextDurableRead::new(
-                    &tx,
-                    &scope.agent_id,
-                )
-                .scope_facts()?;
+        let selected = db.with_read(|connection| {
+            let tx = connection.transaction()?;
+            let facts =
+                crate::runtime_db::context_inputs::ContextDurableRead::new(&tx, &scope.agent_id)
+                    .scope_facts()?;
+            anyhow::ensure!(
+                facts.state.as_deref() == Some(root.state.as_ref()),
+                "observer canonical State differs from its publication"
+            );
+            let query = crate::runtime_db::current_query::prepare(
+                &tx,
+                &scope,
+                None,
+                ledger,
+                (bytes, records),
+            )?;
+            let mut selected = root.as_ref().clone();
+            if selected.scheduling.is_none() {
+                let loaded =
+                    crate::runtime_db::scheduling_snapshot::load_scheduling_domain_snapshot_tx(
+                        &tx,
+                        &scope,
+                        &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest {
+                            capture: resident_scheduling::SchedulingCaptureRequest::current(),
+                            record_limit: records,
+                            byte_limit: bytes,
+                        },
+                        ledger,
+                    )?
+                    .require_current()?;
                 anyhow::ensure!(
-                    facts.state.as_deref() == Some(root.state.as_ref()),
-                    "observer canonical State differs from its publication"
+                    loaded.facts.state.as_deref() == Some(root.state.as_ref())
+                        && loaded.facts.identity.as_ref() == Some(query.identity.as_ref())
+                        && loaded.facts.control_revision.is_some(),
+                    "observer Scheduling and State observations differ"
                 );
-                let query = crate::runtime_db::current_query::prepare(
-                    &tx,
-                    &scope,
-                    None,
-                    ledger,
-                    (bytes, records),
-                )?;
-                let mut selected = root.as_ref().clone();
-                if selected.scheduling.is_none() {
-                    let loaded =
-                        crate::runtime_db::scheduling_snapshot::load_scheduling_domain_snapshot_tx(
-                            &tx,
-                            &scope,
-                            &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest {
-                                capture: resident_scheduling::SchedulingCaptureRequest::current(),
-                                record_limit: records,
-                                byte_limit: bytes,
-                            },
-                            ledger,
-                        )?
-                        .require_current()?;
-                    anyhow::ensure!(
-                        loaded.facts.state.as_deref() == Some(root.state.as_ref())
-                            && loaded.facts.identity.as_ref() == Some(query.identity.as_ref())
-                            && loaded.facts.control_revision.is_some(),
-                        "observer Scheduling and State observations differ"
-                    );
-                    selected.scheduling = Some(Arc::new(loaded.resident));
-                }
-                selected.current = Some(Arc::new(
-                    crate::runtime_db::current_read_writes::CommittedCurrentWrites::prepared_query(
-                        query,
-                    ),
-                ));
-                tx.commit()?;
-                Ok(selected)
-            })
+                selected.scheduling = Some(Arc::new(loaded.resident));
+            }
+            selected.current = Some(Arc::new(
+                crate::runtime_db::current_read_writes::CommittedCurrentWrites::prepared_query(
+                    query,
+                ),
+            ));
+            tx.commit()?;
+            Ok(selected)
         });
         if selected.as_ref().err().is_some_and(|error| {
             error
@@ -298,58 +292,30 @@ impl RuntimeHandle {
         db: &RuntimeDb,
     ) -> Result<lifecycle::ChildAgentSummaryObservation> {
         let read = self.capture_child_observer_scheduler_from_root(root, self.now(), db)?;
-        let material = read.acquisition.clone();
-        material.read(|| {
-            let active_task_count = task_reads::active_task_count(&read.tasks)?;
-            anyhow::ensure!(
-                active_task_count == read.projection.active_tasks.len(),
-                "scoped child Task metadata differs from selected active facts"
-            );
-            let closure = Self::closure_decision_from_projection(
-                &read.state,
-                &read.projection,
-                None,
-                &read.acquisition,
-            )?;
-            let metadata_bytes = std::mem::size_of::<Vec<&TaskRecord>>()
-                .checked_add(
-                    active_task_count
-                        .checked_mul(std::mem::size_of::<&TaskRecord>())
-                        .context("scoped child Task reference slots overflow")?,
-                )
-                .context("scoped child Task metadata overflow")?;
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(metadata_bytes)?,
-                active_task_count,
-            )?;
-            let _references = self.inner.input_evidence_budget.register_owned_bytes(
-                &read.tasks.scope,
-                input_evidence_budget::InputMemoryCategory::Pins,
-                input_evidence_budget::OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: u64::try_from(metadata_bytes)?,
-                },
-            )?;
-            let active_tasks = read.projection.active_tasks.iter().collect::<Vec<_>>();
-            let briefs =
-                read.observability_briefs
-                    .iter()
-                    .filter_map(|record| match &record.record {
-                        resident_input_evidence::PreparedInputEvidence::Brief(brief) => Some(brief),
-                        _ => None,
-                    });
-            let observability = lifecycle::build_child_agent_observability_with_active_tasks(
-                &read.state,
-                closure.waiting_reason,
-                &active_tasks,
-                briefs,
-            )?;
-            Ok(lifecycle::ChildAgentSummaryObservation {
-                state: read.state.clone(),
-                active_task_count,
-                observability,
-                acquisition: material.clone(),
-            })
+        let active_task_count = task_reads::active_task_count(&read.tasks)?;
+        anyhow::ensure!(
+            active_task_count == read.projection.active_tasks.len(),
+            "scoped child Task metadata differs from selected active facts"
+        );
+        let closure = Self::closure_decision_from_projection(&read.state, &read.projection, None)?;
+        let active_tasks = read.projection.active_tasks.iter().collect::<Vec<_>>();
+        let briefs = read
+            .observability_briefs
+            .iter()
+            .filter_map(|record| match &record.record {
+                resident_input_evidence::PreparedInputEvidence::Brief(brief) => Some(brief),
+                _ => None,
+            });
+        let observability = lifecycle::build_child_agent_observability_with_active_tasks(
+            &read.state,
+            closure.waiting_reason,
+            &active_tasks,
+            briefs,
+        )?;
+        Ok(lifecycle::ChildAgentSummaryObservation {
+            state: read.state.clone(),
+            active_task_count,
+            observability,
         })
     }
 }

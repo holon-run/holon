@@ -66,18 +66,6 @@ impl SelectedEvidence {
             .expect("metadata constraint bound") = Some(constraint);
     }
 
-    fn footprint(&self) -> (usize, usize) {
-        let fields = self.fields.iter().flatten().count();
-        let constraints = self.constraints.iter().flatten().count();
-        // BTree nodes and Vec capacity, including both formatted constraint scalars.
-        let scalar_bytes = 2 * (usize::MAX.ilog10() as usize + 1);
-        let bytes = fields
-            * (std::mem::size_of::<(ModelMetadataField, ModelMetadataOrigin)>()
-                + 4 * std::mem::size_of::<usize>())
-            + constraints * (std::mem::size_of::<ModelMetadataConstraint>() + scalar_bytes);
-        (bytes, fields + 3 * constraints)
-    }
-
     fn into_owned(self) -> ModelMetadataEvidence {
         let mut constraints = Vec::with_capacity(self.constraints.iter().flatten().count());
         constraints.extend(
@@ -100,20 +88,6 @@ pub(super) enum SelectedReasoningOptions<'a> {
 }
 
 impl SelectedReasoningOptions<'_> {
-    fn footprint(&self) -> (usize, usize) {
-        let (bytes, count) = match self {
-            Self::Configured(options) => (
-                options.iter().map(String::len).sum::<usize>(),
-                options.len(),
-            ),
-            Self::Derived(options) => (
-                options.iter().map(|value| value.len()).sum::<usize>(),
-                options.len(),
-            ),
-        };
-        (bytes + count * std::mem::size_of::<String>(), count)
-    }
-
     fn into_owned(self) -> Vec<String> {
         match self {
             Self::Configured(options) => options.to_vec(),
@@ -150,22 +124,6 @@ pub(super) struct ModelMetadataSelection<'a> {
 
 impl ModelMetadataSelection<'_> {
     pub fn try_into_policy(self) -> anyhow::Result<ResolvedRuntimeModelPolicy> {
-        let (options_bytes, options) = self.reasoning_effort_options.footprint();
-        let (evidence_bytes, evidence_nodes) = self.evidence.footprint();
-        let model_bytes = self.model_ref.provider.as_str().len() + self.model_ref.model.len();
-        let name_bytes = self.display_name.map_or(model_bytes + 1, String::len);
-        let bytes = std::mem::size_of::<ResolvedRuntimeModelPolicy>()
-            .saturating_add(model_bytes)
-            .saturating_add(name_bytes)
-            .saturating_add(self.description.len())
-            .saturating_add(options_bytes)
-            .saturating_add(evidence_bytes);
-        holon_system::resource_material::charge_owned_metadata(
-            u64::try_from(bytes)?,
-            5usize
-                .saturating_add(options)
-                .saturating_add(evidence_nodes),
-        )?;
         Ok(self.into_policy())
     }
 

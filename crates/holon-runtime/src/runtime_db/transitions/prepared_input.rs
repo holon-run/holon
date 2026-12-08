@@ -19,9 +19,7 @@ use crate::runtime_db::input_mutation_receipts::{
     InputMutationFamily, InputMutationOutcome, InputMutationReceipt, InputMutationResult,
     InputMutationScopeOutcome, PreparedInputMutation,
 };
-use crate::runtime_db::provider_admission::{
-    acknowledge_frozen_stopped_provider_pause_tx, charge_frozen_stopped_provider_pause_tx,
-};
+use crate::runtime_db::provider_admission::acknowledge_frozen_stopped_provider_pause_tx;
 use crate::runtime_db::repositories;
 use crate::runtime_db::write_queue::RuntimeDbWriteContext;
 use crate::types::MessageOrigin;
@@ -416,31 +414,16 @@ struct PreparedTaskBaseline {
     resident: std::sync::Arc<crate::runtime::resident_task::ResidentTaskDomain>,
     coverage_json: String,
     unpublished: bool,
-    _guard: std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
 }
 
 impl PreparedTaskBaseline {
     fn new(
         resident: std::sync::Arc<crate::runtime::resident_task::ResidentTaskDomain>,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<Self> {
-        use crate::runtime::input_evidence_budget::{
-            serialized_bytes, InputMemoryCategory, OwnedBytesEstimate,
-        };
-        let bytes = serialized_bytes(resident.coverage())?;
-        let guard = ledger.register_owned_bytes(
-            resident.scope(),
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         Ok(Self {
             coverage_json: serde_json::to_string(resident.coverage())?,
             resident,
             unpublished: false,
-            _guard: guard,
         })
     }
 }
@@ -630,10 +613,6 @@ impl PreparedInputTransition {
         event: AuditEvent,
         fault: Option<TransitionFaultPoint>,
     ) -> Result<Self> {
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(std::mem::size_of::<AuditEvent>())?,
-            1,
-        )?;
         Self::audit_many(scope, command_nonce, prepared_at, vec![event], fault)
     }
 
@@ -1020,11 +999,11 @@ impl PreparedInputTransition {
     pub(crate) fn with_task_bases(
         mut self,
         tasks: Vec<std::sync::Arc<crate::runtime::resident_task::ResidentTaskDomain>>,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        _ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         self.task_bases = tasks
             .into_iter()
-            .map(|resident| PreparedTaskBaseline::new(resident, ledger))
+            .map(PreparedTaskBaseline::new)
             .collect::<Result<_>>()?;
         Ok(self)
     }
@@ -1033,15 +1012,6 @@ impl PreparedInputTransition {
         self.task_bases
             .iter()
             .find(|tasks| tasks.resident.scope() == scope)
-    }
-
-    pub(crate) fn owned_payload_bytes(&self) -> Result<u64> {
-        Ok(crate::runtime::input_evidence_budget::serialized_bytes(&(
-            self.command.as_ref(),
-            &self.memory,
-            &self.ended_memory,
-            &self.auto_base_descriptor,
-        ))?)
     }
 
     pub(crate) fn dispatch_memory_candidate(&self) -> bool {
@@ -2287,26 +2257,18 @@ pub(crate) enum InputMutationExecution<T> {
     },
     Replayed {
         receipt: InputMutationReceipt,
-        _material_budget_views:
-            Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     },
 }
 
-// Keep all original proofs and material guards alive through receipt finalization,
+// Keep all original proofs alive through receipt finalization,
 // without retaining preflight's temporary construction frames during business SQL.
 struct PreparedTransitionContext<'tx, 'connection, 'command> {
-    result_receipt_guard:
-        Option<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     memory_budget: Option<crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
-    recovery_source_material:
-        Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     scope_read: crate::runtime_db::context_inputs::ContextScopeRead<'tx>,
     scheduling_transaction: Option<timer_writes::SchedulingTransaction<'tx, 'connection>>,
     supervised_parent_transaction: Option<task_writes::TaskTransaction<'tx, 'connection, 'command>>,
     task_transaction: Option<task_writes::TaskTransaction<'tx, 'connection, 'command>>,
     unchanged_live_task: Option<live_task::UnchangedLiveTask>,
-    _creation_material:
-        Option<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     stop_proof: Option<crate::runtime_db::task_stop::TaskStopWriteProof<'tx, 'connection>>,
     work_proof: Option<crate::runtime_db::work_snapshot::WorkWriteProof>,
     _producer_input: Option<
@@ -2332,32 +2294,19 @@ struct PreparedTransitionContext<'tx, 'connection, 'command> {
 }
 
 struct PreparedTransitionValidationContext<'tx> {
-    child_entry: Option<child_terminal::ChildCurrentEntryMaterial>,
-    result_receipt_guard:
-        Option<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     memory_budget: Option<crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
-    recovery_source_material:
-        Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     scope_read: crate::runtime_db::context_inputs::ContextScopeRead<'tx>,
     deleting: bool,
 }
 
 enum PreparedTransitionValidation<'tx> {
     Ready(PreparedTransitionValidationContext<'tx>),
-    Replayed {
-        receipt: Box<InputMutationReceipt>,
-        material_budget_views:
-            Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
-    },
+    Replayed { receipt: Box<InputMutationReceipt> },
 }
 
 enum PreparedTransitionPreflight<'tx, 'connection, 'command> {
     Ready(Box<PreparedTransitionContext<'tx, 'connection, 'command>>),
-    Replayed {
-        receipt: Box<InputMutationReceipt>,
-        material_budget_views:
-            Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
-    },
+    Replayed { receipt: Box<InputMutationReceipt> },
 }
 
 impl RuntimeTransitionRepository<'_> {
@@ -2370,7 +2319,6 @@ impl RuntimeTransitionRepository<'_> {
         fault: Option<TransitionFaultPoint>,
     ) -> Result<(TransitionCommit, InputMutationResult)> {
         inject_fault(fault, TransitionFaultPoint::AfterValidation)?;
-        super::AuditEventAck::admit_slots(events.len())?;
         let mut audit_events = Vec::with_capacity(events.len());
         for event in events {
             let (actual, _) =
@@ -2689,32 +2637,14 @@ impl RuntimeTransitionRepository<'_> {
         scope: &'tx InputEvidenceScope,
         work_request: &crate::runtime_db::work_snapshot::WorkDomainLoadRequest,
         memory_ledger: &'tx crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        task_request: &'tx crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
     ) -> Result<PreparedTransitionValidation<'tx>> {
-        let child_entry = if prepared.original_child_terminal().is_some() {
-            Some(child_terminal::preflight_current_entry_tx(
-                tx,
-                prepared,
-                task_request,
-                memory_ledger,
-            )?)
+        if prepared.original_child_terminal().is_some() {
+            child_terminal::preflight_current_entry_tx(prepared)?;
         } else if prepared.original_child_monitor_binding().is_some() {
-            Some(child_binding::preflight_current_entry_tx(
-                tx,
-                prepared,
-                task_request,
-                memory_ledger,
-            )?)
+            child_binding::preflight_current_entry_tx(tx, prepared)?;
         } else if prepared.original_child_running().is_some() {
-            Some(child_running::preflight_current_entry_tx(
-                tx,
-                prepared,
-                task_request,
-                memory_ledger,
-            )?)
-        } else {
-            None
-        };
+            child_running::preflight_current_entry_tx(tx, prepared)?;
+        }
         // Current authorization precedes replay; OCC and canonical aliases
         // follow it. A later current version never invalidates exact replay.
         for reserved_scope in prepared.descriptor.scopes() {
@@ -2763,29 +2693,9 @@ impl RuntimeTransitionRepository<'_> {
             }
         }
         prepared.validate_primary_namespace()?;
-        let result_receipt_guard = if matches!(
-            prepared.command.as_ref(),
-            InputTransitionCommand::Task(_)
-                | InputTransitionCommand::TaskResult(_)
-                | InputTransitionCommand::LiveInputAttachment(_)
-                | InputTransitionCommand::LiveInputRecovery(_)
-                | InputTransitionCommand::ProviderResultHandoff(_)
-                | InputTransitionCommand::Timer(_)
-        ) {
-            Some(super::prepared_task_result::receipt_budget_tx(
-                tx,
-                &prepared.descriptor,
-                scope,
-                task_request,
-                memory_ledger,
-            )?)
-        } else {
-            None
-        };
         if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
             return Ok(PreparedTransitionValidation::Replayed {
                 receipt: Box::new(receipt),
-                material_budget_views: result_receipt_guard.into_iter().collect(),
             });
         }
         // Exact replay above is legal after later dispatches. A new claim
@@ -2812,8 +2722,6 @@ impl RuntimeTransitionRepository<'_> {
                 .as_ref()
                 .and_then(|trigger| trigger.message_id.as_deref())
             {
-                // Only booleans are acquired here; malformed/unbounded assignment
-                // addresses cannot allocate before the transaction material budget.
                 let assignment: Option<(bool,bool)> = rusqlite::OptionalExtension::optional(tx.query_row(
                     "SELECT COALESCE(t.agent_id=?1 AND json_extract(t.payload_json,'$.agent_id')=?1,0),t.turn_id IS NOT ?3 AND json_type(t.payload_json,'$.terminal') IS NOT 'object' FROM conversation_input_assignments a LEFT JOIN turn_records t ON t.turn_id=a.turn_id WHERE a.agent_id=?1 AND a.message_id=?2",
                     rusqlite::params![scope.agent_id,source,turn.turn_id],|r|Ok((r.get(0)?,r.get(1)?)),
@@ -2830,7 +2738,7 @@ impl RuntimeTransitionRepository<'_> {
             }
         }
         prepared.validate_primary_targets_tx(tx)?;
-        let mut memory_budget = prepared
+        let memory_budget = prepared
             .memory
             .as_ref()
             .map(|memory| {
@@ -2842,35 +2750,7 @@ impl RuntimeTransitionRepository<'_> {
                 )
             })
             .transpose()?;
-        let recovery_source_material = match prepared.command.as_ref() {
-            InputTransitionCommand::Queue(queue) => match &queue.command.mutation {
-                QueueMutation::ConsumeSettledTaskResultRecovery { source, .. } => {
-                    crate::runtime_db::task_snapshot::prepare_settled_recovery_source_material_tx(
-                        tx,
-                        scope,
-                        source,
-                        task_request,
-                        memory_ledger,
-                        memory_budget.as_mut(),
-                    )?
-                }
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
-        if let Some(authorization) = &prepared.ended_memory {
-            let (bytes, records) = authorization.proof_material_tx(tx)?;
-            memory_budget
-                .as_mut()
-                .context("ended memory omitted budget")?
-                .additional_material(bytes, records, 12)?;
-        }
         if let Some(claim) = &prepared.original_dispatch_claim {
-            let (bytes, records) = claim.proof_material_tx(tx)?;
-            memory_budget
-                .as_mut()
-                .context("original claim omitted Start memory budget")?
-                .additional_material(bytes, records, 4)?;
             let InputTransitionCommand::Posture {
                 command,
                 started_turn: Some(turn),
@@ -2901,10 +2781,7 @@ impl RuntimeTransitionRepository<'_> {
         }
         Ok(PreparedTransitionValidation::Ready(
             PreparedTransitionValidationContext {
-                child_entry,
-                result_receipt_guard,
                 memory_budget,
-                recovery_source_material,
                 scope_read,
                 deleting,
             },
@@ -2921,7 +2798,6 @@ impl RuntimeTransitionRepository<'_> {
         task_request: &'tx crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
         scheduling_request: &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest,
         deleting: bool,
-        child_entry: Option<child_terminal::ChildCurrentEntryMaterial>,
         context: &mut PreparedTransitionContext<'tx, 'connection, 'command>,
         task_bases: Option<&PreparedTaskBaselines>,
     ) -> Result<()> {
@@ -2931,7 +2807,6 @@ impl RuntimeTransitionRepository<'_> {
             supervised_parent_transaction,
             task_transaction,
             unchanged_live_task,
-            _creation_material,
             stop_proof,
             work_proof,
             _producer_input: producer_input,
@@ -2950,8 +2825,6 @@ impl RuntimeTransitionRepository<'_> {
             tx,
             prepared,
             task_request,
-            memory_ledger,
-            memory_budget.as_mut(),
             task_bases,
         )?;
         *unchanged_live_task = live_task::UnchangedLiveTask::prepare_tx(
@@ -2959,24 +2832,10 @@ impl RuntimeTransitionRepository<'_> {
             prepared,
             scope,
             task_request,
-            memory_ledger,
-            memory_budget.as_mut(),
             task_bases,
         )?;
         *task_transaction = if unchanged_live_task.is_some() {
             None
-        } else if let Some(entry) = child_entry {
-            task_writes::prepare_child_task_transaction_tx(
-                tx,
-                prepared,
-                scope,
-                deleting,
-                task_request,
-                memory_ledger,
-                memory_budget.as_mut(),
-                entry,
-                task_bases,
-            )?
         } else {
             task_writes::prepare_task_transaction_tx(
                 tx,
@@ -2985,67 +2844,27 @@ impl RuntimeTransitionRepository<'_> {
                 deleting,
                 task_request,
                 memory_ledger,
-                memory_budget.as_mut(),
                 task_bases,
             )?
-        };
-        *_creation_material = if let InputTransitionCommand::Task(task) = prepared.command.as_ref()
-        {
-            if let Some(creation) = &task.original_command_creation {
-                let bytes = creation
-                    .original_bytes()?
-                    .checked_mul(8)
-                    .context("Command creation material overflow")?;
-                if let Some(memory) = memory_budget.as_mut() {
-                    memory.additional_material(bytes, 8, 1)?;
-                }
-                Some(crate::runtime_db::command_task_terminal::charge_material(
-                    scope,
-                    bytes,
-                    8,
-                    task_request,
-                    memory_ledger,
-                )?)
-            } else {
-                None
-            }
-        } else {
-            None
         };
         if prepared.original_command_terminal().is_some() {
             let InputTransitionCommand::Task(command) = prepared.command.as_ref() else {
                 unreachable!()
             };
-            task_transaction
-                .as_mut()
-                .context("Command terminal omitted W1 proof")?
-                .prepare_original_terminal_material_tx(
-                    tx,
-                    &command.command,
-                    memory_ledger,
-                    memory_budget.as_mut(),
-                )?;
-            command_terminal::validate_current_task_proof(
-                prepared,
-                task_transaction
-                    .as_ref()
-                    .context("Command terminal omitted W1 proof")?
-                    .task_write_proof(),
-            )?;
+            let tasks = task_transaction
+                .as_ref()
+                .context("Command terminal omitted W1 proof")?;
+            tasks.validate_original_terminal_tx(tx, &command.command)?;
+            command_terminal::validate_current_task_proof(prepared, tasks.task_write_proof())?;
         }
         if prepared.original_child_terminal().is_some() {
             let InputTransitionCommand::Task(command) = prepared.command.as_ref() else {
                 unreachable!()
             };
             let tasks = task_transaction
-                .as_mut()
+                .as_ref()
                 .context("child terminal omitted W1 proof")?;
-            tasks.prepare_original_terminal_material_tx(
-                tx,
-                &command.command,
-                memory_ledger,
-                memory_budget.as_mut(),
-            )?;
+            tasks.validate_original_terminal_tx(tx, &command.command)?;
             child_terminal::validate_current_task_proof(prepared, tasks.task_write_proof())?;
         }
         if prepared.original_child_monitor_binding().is_some() {
@@ -3069,23 +2888,13 @@ impl RuntimeTransitionRepository<'_> {
         *stop_proof = if let InputTransitionCommand::Task(task) = prepared.command.as_ref() {
             if let Some(intent) = &task.stop_intent {
                 let tasks = task_transaction
-                    .as_mut()
+                    .as_ref()
                     .context("TaskStop omitted original Task proof")?;
-                tasks.prepare_stop_material_tx(
-                    tx,
-                    &prepared.descriptor,
-                    intent,
-                    &task.command.task,
-                    memory_ledger,
-                    memory_budget.as_mut(),
-                )?;
                 Some(crate::runtime_db::task_stop::prepare_task_stop_tx(
                     tx,
                     &prepared.descriptor,
                     intent,
                     tasks.task_write_proof(),
-                    task_request,
-                    memory_ledger,
                 )?)
             } else {
                 None
@@ -3098,7 +2907,6 @@ impl RuntimeTransitionRepository<'_> {
             scope,
             deleting,
             work_request,
-            memory_ledger,
             memory_budget.as_mut(),
             scheduling_transaction.as_ref(),
         )?;
@@ -3157,7 +2965,6 @@ impl RuntimeTransitionRepository<'_> {
         context: &mut PreparedTransitionContext<'tx, 'connection, 'command>,
     ) -> Result<()> {
         let PreparedTransitionContext {
-            memory_budget,
             scope_read,
             work_proof,
             detached_memory,
@@ -3201,10 +3008,13 @@ impl RuntimeTransitionRepository<'_> {
         };
         // Source may write Input before the main command; observe absence
         // before either phase, not after the first canonical writer.
-        *native_input = crate::runtime_db::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_with_scope_read_tx(
-            tx, scope, memory_ledger, crate::runtime_db::input_evidence_snapshot::native_birth::original_material_limits(memory_ledger)?,
-            memory_budget.as_mut(), Some(scope_read), |visit| native_input::visit_original(tx, prepared, visit),
-        )?;
+        *native_input =
+            crate::runtime_db::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_with_scope_read_tx(
+                tx,
+                scope,
+                Some(scope_read),
+                |visit| native_input::visit_original(tx, prepared, visit),
+            )?;
         if let Some(native) = native_input.as_mut() {
             native.bind_query_source(input_query_source, memory_ledger)?;
         }
@@ -3216,23 +3026,19 @@ impl RuntimeTransitionRepository<'_> {
             // Task-result recovery without an attached memory write owns no
             // Current addresses. Do not read the Event log to make an empty ACK.
             None
-        } else if let Some(native) = native_input.as_mut() {
-            native.with_input_phase(tx, memory_ledger, memory_budget.as_mut(), |material| {
-                let mut current =
-                    crate::runtime_db::current_read_writes::OriginalCurrentWrites::prepare(
-                        tx,
-                        scope,
-                        material,
-                        |visit| {
-                            current_writes::visit_original(prepared, finish_memory.as_ref(), visit)
-                        },
-                    )?;
-                if let Some(current) = &mut current {
-                    current.bind_query_source(current_query_source, material)?;
-                    current_writes::prepare_generated(prepared, current, material)?;
-                }
-                Ok(current)
-            })?
+        } else if native_input.is_some() {
+            let mut current =
+                crate::runtime_db::current_read_writes::OriginalCurrentWrites::prepare(
+                    tx,
+                    scope,
+                    memory_ledger,
+                    |visit| current_writes::visit_original(prepared, finish_memory.as_ref(), visit),
+                )?;
+            if let Some(current) = &mut current {
+                current.bind_query_source(current_query_source)?;
+                current_writes::prepare_generated(prepared, current)?;
+            }
+            current
         } else {
             None
         };
@@ -3241,26 +3047,17 @@ impl RuntimeTransitionRepository<'_> {
 
     #[inline(never)]
     fn materialize_transition_context<'tx, 'connection, 'command>(
-        result_receipt_guard: Option<
-            std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
-        >,
         memory_budget: Option<crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
-        recovery_source_material: Vec<
-            std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
-        >,
         scope_read: crate::runtime_db::context_inputs::ContextScopeRead<'tx>,
     ) -> Box<PreparedTransitionContext<'tx, 'connection, 'command>> {
         // Retire the boxed context's construction frame before preparing products.
         Box::new(PreparedTransitionContext {
-            result_receipt_guard,
             memory_budget,
-            recovery_source_material,
             scope_read,
             scheduling_transaction: None,
             supervised_parent_transaction: None,
             task_transaction: None,
             unchanged_live_task: None,
-            _creation_material: None,
             stop_proof: None,
             work_proof: None,
             _producer_input: None,
@@ -3289,41 +3086,21 @@ impl RuntimeTransitionRepository<'_> {
         >,
         task_bases: Option<&PreparedTaskBaselines>,
     ) -> Result<PreparedTransitionPreflight<'tx, 'connection, 'command>> {
-        let validation = Self::preflight_validate_tx(
-            tx,
-            prepared,
-            scope,
-            work_request,
-            memory_ledger,
-            task_request,
-        )?;
+        let validation =
+            Self::preflight_validate_tx(tx, prepared, scope, work_request, memory_ledger)?;
         let PreparedTransitionValidationContext {
-            child_entry,
-            result_receipt_guard,
             memory_budget,
-            recovery_source_material,
             scope_read,
             deleting,
         } = match validation {
             PreparedTransitionValidation::Ready(context) => context,
-            PreparedTransitionValidation::Replayed {
-                receipt,
-                material_budget_views,
-            } => {
-                return Ok(PreparedTransitionPreflight::Replayed {
-                    receipt,
-                    material_budget_views,
-                });
+            PreparedTransitionValidation::Replayed { receipt } => {
+                return Ok(PreparedTransitionPreflight::Replayed { receipt });
             }
         };
         // Each construction stage releases its temporaries before the next one;
         // the original proofs themselves stay in this one heap-owned context.
-        let mut context = Self::materialize_transition_context(
-            result_receipt_guard,
-            memory_budget,
-            recovery_source_material,
-            scope_read,
-        );
+        let mut context = Self::materialize_transition_context(memory_budget, scope_read);
         Self::preflight_task_products_tx(
             tx,
             prepared,
@@ -3333,7 +3110,6 @@ impl RuntimeTransitionRepository<'_> {
             task_request,
             scheduling_request,
             deleting,
-            child_entry,
             context.as_mut(),
             task_bases,
         )?;
@@ -3359,7 +3135,6 @@ impl RuntimeTransitionRepository<'_> {
         let Some(pending) = queue_pending.filter(|pending| *pending != state.pending) else {
             return Ok(None);
         };
-        crate::diagnostics::resource_io::admit_cloned_value(state)?;
         Ok(Some(Box::new(AgentState {
             pending,
             ..state.clone()
@@ -3463,33 +3238,22 @@ impl RuntimeTransitionRepository<'_> {
                 );
             }
             if prepared.original_child_monitor_binding().is_some() {
-                if let Some(execution) =
-                    child_binding::replay_tx(tx, prepared, task_request, memory_ledger)?
-                {
+                if let Some(execution) = child_binding::replay_tx(tx, prepared)? {
                     return Ok(execution);
                 }
             }
             if prepared.original_child_running().is_some() {
-                if let Some(execution) =
-                    child_running::replay_tx(tx, prepared, task_request, memory_ledger)?
-                {
+                if let Some(execution) = child_running::replay_tx(tx, prepared)? {
                     return Ok(execution);
                 }
             }
             if prepared.original_child_terminal().is_some() {
-                if let Some(execution) =
-                    child_terminal::replay_or_sparse_tx(tx, prepared, task_request, memory_ledger)?
-                {
+                if let Some(execution) = child_terminal::replay_or_sparse_tx(tx, prepared)? {
                     return Ok(execution);
                 }
             }
             if prepared.original_command_terminal().is_some() {
-                if let Some(execution) = command_terminal::replay_or_sparse_tx(
-                    tx,
-                    prepared,
-                    task_request,
-                    memory_ledger,
-                )? {
+                if let Some(execution) = command_terminal::replay_or_sparse_tx(tx, prepared)? {
                     return Ok(execution);
                 }
             }
@@ -3534,14 +3298,8 @@ impl RuntimeTransitionRepository<'_> {
             drop((settle_preflight, defer_preflight, queue_preflight));
             let mut preflight = match preflight? {
                 PreparedTransitionPreflight::Ready(context) => context,
-                PreparedTransitionPreflight::Replayed {
-                    receipt,
-                    material_budget_views,
-                } => {
-                    return Ok(InputMutationExecution::Replayed {
-                        receipt: *receipt,
-                        _material_budget_views: material_budget_views,
-                    });
+                PreparedTransitionPreflight::Replayed { receipt } => {
+                    return Ok(InputMutationExecution::Replayed { receipt: *receipt });
                 }
             };
             if let Some(lane) = &prepared.work_command_lane {
@@ -3562,12 +3320,7 @@ impl RuntimeTransitionRepository<'_> {
                         .task_transaction
                         .as_mut()
                         .context("child Source omitted enclosing Task proof")?
-                        .apply_original_child_source_tx(
-                            tx,
-                            prepared,
-                            memory_ledger,
-                            preflight.memory_budget.as_mut(),
-                        )?,
+                        .apply_original_child_source_tx(tx, prepared)?,
                 )
             } else {
                 None
@@ -3904,16 +3657,8 @@ impl RuntimeTransitionRepository<'_> {
                         true
                     };
                     let mut stopped_pause_ack = None;
-                    let stopped_pause_guard = if let Some(frozen) = &queue.stopped_provider_pause {
+                    if let Some(frozen) = &queue.stopped_provider_pause {
                         frozen.require_original_ack_shape_tx(tx, queue)?;
-                        let guard = charge_frozen_stopped_provider_pause_tx(
-                            tx,
-                            frozen,
-                            scope,
-                            task_request,
-                            memory_ledger,
-                            preflight.memory_budget.as_mut(),
-                        )?;
                         mark_write_upgrade();
                         let _business = WriteCallbackPhase::QueueBusiness.start(phases);
                         acknowledge_frozen_stopped_provider_pause_tx(tx, frozen)?;
@@ -3924,11 +3669,8 @@ impl RuntimeTransitionRepository<'_> {
                         // Queue, Turn, attempt and AgentState stay untouched.
                         stopped_pause_ack =
                             Some(repository.commit_prepared_stopped_pause_tx(tx, scope, queue)?);
-                        Some(guard)
-                    } else {
-                        None
-                    };
-                    let mut value = if let Some(ack) = stopped_pause_ack {
+                    }
+                    let value = if let Some(ack) = stopped_pause_ack {
                         ack
                     } else if apply {
                         let message_wait_budget = match queue.delivery.as_ref() {
@@ -3966,9 +3708,6 @@ impl RuntimeTransitionRepository<'_> {
                     } else {
                         TransitionCommit::default()
                     };
-                    if let Some(guard) = stopped_pause_guard {
-                        value.effects.task_material_budget_views.push(guard);
-                    }
                     let result = if let Some(admission) = &queue.supervised_invocation {
                         let [message] = queue.command.message_evidence.as_slice() else {
                             anyhow::bail!("supervised invocation omitted its original source");
@@ -4232,7 +3971,7 @@ impl RuntimeTransitionRepository<'_> {
                 && !matches!(prepared.command.as_ref(), InputTransitionCommand::Timer(_))
             {
                 mark_write_upgrade();
-                if let Some((delta, guards)) =
+                if let Some(delta) =
                     crate::runtime_db::task_snapshot::register_task_source_metadata_tx(
                         tx,
                         scope,
@@ -4244,10 +3983,8 @@ impl RuntimeTransitionRepository<'_> {
                 {
                     value.effects.task_delta = Some(delta);
                     value.effects.task_delta_requires_prepared_domain = true;
-                    value.effects.task_material_budget_views.extend(guards);
                 }
             }
-            let mut child_usage = None;
             if let Some(unchanged) = preflight.unchanged_live_task.take() {
                 unchanged.finish(&mut value)?;
             }
@@ -4256,27 +3993,16 @@ impl RuntimeTransitionRepository<'_> {
                 let _defer_finalization =
                     measure_defer.then(|| attribution::TASK_RESULT_DEFER_FINALIZATION.start());
                 if prepared.original_child_terminal().is_some() {
-                    child_usage = Some(tasks.finish_original_child(
-                        tx,
-                        &mut value,
-                        memory_ledger,
-                        preflight.memory_budget.as_mut(),
-                    )?);
+                    tasks.finish_original_child(tx, &mut value, memory_ledger)?;
                 } else {
                     match inserted_stop.as_ref() {
                         Some(observation) => tasks.finish_with_stop_observation(
                             tx,
                             &mut value,
                             memory_ledger,
-                            preflight.memory_budget.as_mut(),
                             observation,
                         )?,
-                        None => tasks.finish(
-                            tx,
-                            &mut value,
-                            memory_ledger,
-                            preflight.memory_budget.as_mut(),
-                        )?,
+                        None => tasks.finish(tx, &mut value, memory_ledger)?,
                     }
                 }
             }
@@ -4285,17 +4011,8 @@ impl RuntimeTransitionRepository<'_> {
                     InputMutationResult::Task { deletion, .. } => deletion,
                     _ => anyhow::bail!("child Task ACK placeholder changed"),
                 };
-                result = child_terminal::finish_related_tx(
-                    tx,
-                    prepared,
-                    phase,
-                    &mut value,
-                    deletion,
-                    child_usage.context("child Task omitted cumulative final material")?,
-                    task_request,
-                    memory_ledger,
-                    preflight.memory_budget.as_mut(),
-                )?;
+                result =
+                    child_terminal::finish_related_tx(tx, prepared, phase, &mut value, deletion)?;
                 // The original Task may be a no-op while this compound phase
                 // still writes its source, related heads and mandatory receipt.
                 let InputTransitionCommand::Task(task) = prepared.command.as_ref() else {
@@ -4313,62 +4030,38 @@ impl RuntimeTransitionRepository<'_> {
                     preflight.memory_budget.as_mut(),
                 )?;
             }
-            value
-                .effects
-                .task_material_budget_views
-                .extend(preflight.result_receipt_guard);
-            value
-                .effects
-                .task_material_budget_views
-                .extend(preflight.recovery_source_material);
-            if let (Some(current), Some(native)) =
-                (preflight.original_current, preflight.native_input.as_mut())
-            {
-                value.effects.current_read_writes = Some(native.with_input_phase(
-                    tx,
-                    memory_ledger,
-                    preflight.memory_budget.as_mut(),
-                    |material| {
-                        current
-                            .finish_with_audit_acks(
-                                material,
-                                &value.effects.audit_events,
-                                |visit| {
-                                    crate::runtime_db::current_read_writes::visit_effects(
-                                        &value.effects,
-                                        visit,
-                                    )?;
-                                    // Source audits stay durable-only notifications, but
-                                    // their Current facts belong to this original ACK.
-                                    if prepared.original_child_terminal().is_some() {
-                                        child_terminal::visit_source_audits(prepared, visit)?;
-                                    }
-                                    Ok(())
-                                },
+            if let Some(current) = preflight.original_current {
+                value.effects.current_read_writes = Some(
+                    current
+                        .finish_with_audit_acks(&value.effects.audit_events, |visit| {
+                            crate::runtime_db::current_read_writes::visit_effects(
+                                &value.effects,
+                                visit,
+                            )?;
+                            // Source audits stay durable-only notifications, but
+                            // their Current facts belong to this original ACK.
+                            if prepared.original_child_terminal().is_some() {
+                                child_terminal::visit_source_audits(prepared, visit)?;
+                            }
+                            Ok(())
+                        })
+                        .with_context(|| {
+                            format!(
+                                "Current {:?} publication, original audit kinds={:?}",
+                                prepared.command.family(),
+                                value
+                                    .effects
+                                    .audit_events
+                                    .iter()
+                                    .map(|event| event.kind.as_str())
+                                    .collect::<Vec<_>>()
                             )
-                            .with_context(|| {
-                                format!(
-                                    "Current {:?} publication, original audit kinds={:?}",
-                                    prepared.command.family(),
-                                    value
-                                        .effects
-                                        .audit_events
-                                        .iter()
-                                        .map(|event| event.kind.as_str())
-                                        .collect::<Vec<_>>()
-                                )
-                            })
-                    },
-                )?);
+                        })?,
+                );
             }
             if let Some(native) = preflight.native_input {
                 mark_write_upgrade();
-                native.finish_delta_tx(
-                    tx,
-                    &mut value.effects.input_evidence_delta,
-                    memory_ledger,
-                    preflight.memory_budget.as_mut(),
-                )?;
+                native.finish_delta_tx(tx, &mut value.effects.input_evidence_delta)?;
             }
             if let Some(tasks) = preflight.supervised_parent_transaction {
                 if supervised_parent_applied {
@@ -4376,13 +4069,7 @@ impl RuntimeTransitionRepository<'_> {
                         value.applied,
                         "supervised parent binding omitted child admission"
                     );
-                    task_writes::finish_supervised_parent_tx(
-                        tx,
-                        tasks,
-                        &mut value,
-                        memory_ledger,
-                        preflight.memory_budget.as_mut(),
-                    )?;
+                    task_writes::finish_supervised_parent_tx(tx, tasks, &mut value, memory_ledger)?;
                 }
             }
 
@@ -5040,8 +4727,7 @@ impl PreparedInputTransition {
         scope: &InputEvidenceScope,
         cleanup: bool,
         request: &crate::runtime_db::work_snapshot::WorkDomainLoadRequest,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        mut memory_budget: Option<
+        memory_budget: Option<
             &mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget,
         >,
         scheduling: Option<&timer_writes::SchedulingTransaction<'_, '_>>,
@@ -5049,7 +4735,6 @@ impl PreparedInputTransition {
         use crate::runtime::resident_work::{WorkFamily, WorkKey};
         let mut keys = BTreeSet::new();
         let mut waits = Vec::new();
-        let mut projection_guards = Vec::new();
         match self.command.as_ref() {
             InputTransitionCommand::ExternalTrigger(_) => return Ok(None),
             InputTransitionCommand::ContextBudgetStopRecovery { protocol, .. } => {
@@ -5068,22 +4753,11 @@ impl PreparedInputTransition {
                             .map(|id| WorkKey::new(WorkFamily::Work, id))
                     }));
                     waits.extend(cancelled_waits);
-                } else if let Some(plan) = scheduling.filter(|plan| plan.fires_wake()) {
+                } else if scheduling.is_some_and(|plan| plan.fires_wake()) {
                     let (message, queue) = timer
                         .new_wake()
                         .context("Timer plan has another pending branch")?;
-                    let _prediction_material = plan.enter_prediction_material()?;
-                    let (wait, guard) = predicted_trigger_wait_tx(
-                        tx,
-                        scope,
-                        message,
-                        queue,
-                        request,
-                        ledger,
-                        memory_budget.as_deref_mut(),
-                    )?;
-                    projection_guards.extend(guard);
-                    waits.extend(wait);
+                    waits.extend(predicted_trigger_wait_tx(tx, scope, message, queue)?);
                 } else if self.memory.is_none() {
                     return Ok(None);
                 }
@@ -5100,17 +4774,7 @@ impl PreparedInputTransition {
                     let [message] = task.command.message_evidence.as_slice() else {
                         anyhow::bail!("Task trigger requires exactly one frozen Message");
                     };
-                    let (wait, guard) = predicted_trigger_wait_tx(
-                        tx,
-                        scope,
-                        message,
-                        queue,
-                        request,
-                        ledger,
-                        memory_budget.as_deref_mut(),
-                    )?;
-                    projection_guards.extend(guard);
-                    waits.extend(wait);
+                    waits.extend(predicted_trigger_wait_tx(tx, scope, message, queue)?);
                 }
             }
             InputTransitionCommand::Work { command, .. } => {
@@ -5192,17 +4856,12 @@ impl PreparedInputTransition {
                             "TriggerWaitAndEnqueue requires exactly one admitted message"
                         );
                     };
-                    let (wait, guard) = predicted_trigger_wait_tx(
+                    waits.extend(predicted_trigger_wait_tx(
                         tx,
                         scope,
                         message,
                         queue_mutation_record(&queue.command.mutation),
-                        request,
-                        ledger,
-                        memory_budget.as_deref_mut(),
-                    )?;
-                    projection_guards.extend(guard);
-                    waits.extend(wait);
+                    )?);
                 }
             }
             InputTransitionCommand::Terminal(_)
@@ -5215,15 +4874,11 @@ impl PreparedInputTransition {
         keys.extend(crate::runtime_db::work_snapshot::work_wait_write_keys_tx(
             tx, &waits,
         )?);
-        // Budget preparation observes this fresh view without changing alias or
-        // coverage revision. Original proof base remains the published base.
-        let mut proof = if cleanup {
+        let proof = if cleanup {
             crate::runtime_db::work_snapshot::prepare_original_work_write_tx(tx, scope, &keys)?
         } else {
             crate::runtime_db::work_snapshot::prepare_work_write_tx(tx, scope, &keys)?
         };
-        proof.retain_preparation_budget(projection_guards);
-        // Wait material and Memory share one allowance before Work preflight.
         let proof_request = memory_budget
             .as_ref()
             .map(|budget| budget.work_request(request))
@@ -5679,15 +5334,7 @@ pub(in crate::runtime_db) fn predicted_trigger_wait_tx(
     scope: &InputEvidenceScope,
     message: &MessageEnvelope,
     queue: &QueueEntryRecord,
-    _request: &crate::runtime_db::work_snapshot::WorkDomainLoadRequest,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    memory_budget: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
-) -> Result<(
-    Option<WaitConditionRecord>,
-    Option<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
-)> {
-    use crate::runtime::input_evidence_budget::{InputMemoryCategory, OwnedBytesEstimate};
-    use crate::runtime_db::work_snapshot::WorkSnapshotError;
+) -> Result<Option<WaitConditionRecord>> {
     anyhow::ensure!(
         message.id == queue.message_id
             && message.agent_id == queue.agent_id
@@ -5696,60 +5343,28 @@ pub(in crate::runtime_db) fn predicted_trigger_wait_tx(
         "TriggerWaitAndEnqueue admission identity differs"
     );
     let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE message_id=?1) OR EXISTS(SELECT 1 FROM queue_entries WHERE message_id=?1)", [&message.id], |row| row.get(0))?;
-    // Lengths precede every typed Wait. The original reducer decodes the
-    // same pool again; retain this view through that SQL and the Work proof.
-    let (count, bytes): (usize, usize) = tx.query_row(
-        "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM wait_conditions WHERE agent_id=?1 AND status IN ('active','triggered')",
-        [&message.agent_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let exhausted = || WorkSnapshotError::ResourceExhausted("TriggerWaitAndEnqueue projection");
-    let copies = 4usize;
-    let records = count.checked_mul(copies).context(exhausted())?;
-    let payload_bytes = bytes.checked_mul(copies).context(exhausted())?;
-    let metadata_bytes = records.checked_mul(256).context(exhausted())?;
-    let _total_bytes = payload_bytes
-        .checked_add(metadata_bytes)
-        .context(exhausted())?;
-
-    let guard = if let Some(budget) = memory_budget {
-        budget.additional_material(bytes, count, copies)?;
-        None
-    } else if count > 0 {
-        Some(ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: payload_bytes as u64,
-                metadata_estimate_bytes: metadata_bytes as u64,
-            },
-        )?)
-    } else {
-        None
-    };
-    // The original reducer still materializes its pool on an existing admission.
     if existing {
-        return Ok((None, guard));
+        return Ok(None);
     }
-    let conditions = trigger_wait_conditions_tx(tx, &message.agent_id, Some(count))?;
+    let conditions = trigger_wait_conditions_tx(tx, &message.agent_id, None)?;
     let crate::wake_contract::WaitTriggerSelection::Match { condition, .. } =
         crate::wake_contract::select_wait_to_trigger(message, &conditions)?
     else {
-        return Ok((None, guard));
+        return Ok(None);
     };
     if condition.status != WaitConditionStatus::Active
         || !wait_generation_matches_tx(tx, message, condition)?
     {
-        return Ok((None, guard));
+        return Ok(None);
     }
     let trigger_id = agent_message_reply_trigger_tx(tx, message)?.unwrap_or(&message.id);
     let claimed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM wait_conditions WHERE agent_id=?1 AND trigger_message_id=?2 AND wait_condition_id!=?3)", params![message.agent_id,trigger_id,condition.id], |row| row.get(0))?;
     if claimed {
-        return Ok((None, guard));
+        return Ok(None);
     }
-    crate::diagnostics::resource_io::admit_cloned_value(condition)?;
     let mut triggered = condition.clone();
-    crate::diagnostics::resource_io::admit_cloned_value(&trigger_id)?;
     triggered.mark_triggered(trigger_id, queue.updated_at);
-    Ok((Some(triggered), guard))
+    Ok(Some(triggered))
 }
 
 /// Read one exact child identity in this original view. This does not activate

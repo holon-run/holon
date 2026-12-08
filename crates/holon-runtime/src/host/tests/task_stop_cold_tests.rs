@@ -18,12 +18,7 @@ fn request() -> TaskDomainLoadRequest {
         byte_limit: 4 * 1024 * 1024,
     }
 }
-fn source(
-    host: &RuntimeHost,
-) -> Result<(
-    Arc<crate::runtime_db::task_stop::TaskStopRecord>,
-    Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
-)> {
+fn source(host: &RuntimeHost) -> Result<(Arc<crate::runtime_db::task_stop::TaskStopRecord>, ())> {
     let scope = InputEvidenceScope {
         agent_id: host.config().default_agent_id.clone(),
         identity_incarnation: 1,
@@ -39,18 +34,13 @@ fn source(
 async fn cold_stop_result_failure_still_acknowledges_missing_monitor_and_retries_original_result_once(
 ) -> Result<()> {
     let (_home, host) = test_host();
-    let (original, material) = source(&host)?;
+    let (original, ()) = source(&host)?;
     assert_eq!(original.progress.physical, TaskStopPhysicalState::Pending);
     host.runtime_db().connection()?.execute_batch("CREATE TRIGGER cold_stop_result_fault BEFORE INSERT ON input_mutation_receipts WHEN NEW.command_nonce='original-frozen-result-phase' BEGIN SELECT RAISE(ABORT,'cold-result-only-fault'); END;")?;
-    let error = continue_original_task_stop_metadata(
-        &host.bridge(),
-        original.clone(),
-        material.clone(),
-        request(),
-    )
-    .await
-    .err()
-    .context("Result failure")?;
+    let error = continue_original_task_stop_metadata(&host.bridge(), original.clone(), request())
+        .await
+        .err()
+        .context("Result failure")?;
     assert!(format!("{error:#}").contains("durable responsibility retained"));
     let current = host
         .bridge()
@@ -74,13 +64,7 @@ async fn cold_stop_result_failure_still_acknowledges_missing_monitor_and_retries
     host.runtime_db()
         .connection()?
         .execute_batch("DROP TRIGGER cold_stop_result_fault;")?;
-    continue_original_task_stop_metadata(
-        &host.bridge(),
-        original.clone(),
-        material.clone(),
-        request(),
-    )
-    .await?;
+    continue_original_task_stop_metadata(&host.bridge(), original.clone(), request()).await?;
     let current = host
         .bridge()
         .read_original_task_stop_metadata(&original, &request())
@@ -99,8 +83,7 @@ async fn cold_stop_result_failure_still_acknowledges_missing_monitor_and_retries
         [],
         |r| r.get(0),
     )?;
-    continue_original_task_stop_metadata(&host.bridge(), original.clone(), material, request())
-        .await?;
+    continue_original_task_stop_metadata(&host.bridge(), original.clone(), request()).await?;
     let after: u64 = host.runtime_db().connection()?.query_row(
         "SELECT COUNT(*) FROM input_mutation_receipts",
         [],
@@ -124,13 +107,12 @@ async fn cold_stop_result_failure_still_acknowledges_missing_monitor_and_retries
 async fn cold_stop_retired_original_is_unavailable_and_never_reads_poisoned_successor_state(
 ) -> Result<()> {
     let (_home, host) = test_host();
-    let (original, material) = source(&host)?;
+    let (original, ()) = source(&host)?;
     host.runtime_db().transaction(|tx|{
         tx.execute("UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',2) WHERE agent_id=?1",[&original.intent.task.scope.agent_id])?;
         tx.execute("UPDATE agent_states SET payload_json='poisoned-successor-state' WHERE agent_id=?1",[&original.intent.task.scope.agent_id])?;Ok(())
     })?;
-    continue_original_task_stop_metadata(&host.bridge(), original.clone(), material, request())
-        .await?;
+    continue_original_task_stop_metadata(&host.bridge(), original.clone(), request()).await?;
     let current = host
         .bridge()
         .read_original_task_stop_metadata(&original, &request())
@@ -159,13 +141,11 @@ async fn cold_stop_retired_original_is_unavailable_and_never_reads_poisoned_succ
     Ok(())
 }
 #[tokio::test]
-async fn original_stop_named_read_rejects_changed_binding_before_any_phase_and_releases_failed_guard(
-) -> Result<()> {
+async fn original_stop_named_read_rejects_changed_binding_before_any_phase() -> Result<()> {
     let (_home, host) = test_host();
-    let (original, _material) = source(&host)?;
+    let (original, ()) = source(&host)?;
     let mut forged = original.as_ref().clone();
     forged.intent_digest = "0".repeat(64);
-    let before = host.inner.input_evidence_budget.report()?.owned;
     let error = host
         .bridge()
         .read_original_task_stop_metadata(&forged, &request())
@@ -173,7 +153,6 @@ async fn original_stop_named_read_rejects_changed_binding_before_any_phase_and_r
         .err()
         .context("immutable binding must fail")?;
     assert!(format!("{error:#}").contains("immutable address changed"));
-    assert_eq!(host.inner.input_evidence_budget.report()?.owned, before);
     let current = host
         .bridge()
         .read_original_task_stop_metadata(&original, &request())
@@ -239,7 +218,6 @@ async fn original_stop_owner_identity_rejects_malformed_json_without_size_quota(
         "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
         rusqlite::params!["{".repeat(8192), original.intent.task.scope.agent_id],
     )?;
-    let before = host.inner.input_evidence_budget.report()?.owned;
     let mut tiny = request();
     tiny.byte_limit = 4096;
     let error = host
@@ -255,7 +233,6 @@ async fn original_stop_owner_identity_rejects_malformed_json_without_size_quota(
         ),
         "{error:#}"
     );
-    assert_eq!(host.inner.input_evidence_budget.report()?.owned, before);
     // Discovery failed before any phase ACK; no Ready or business effects.
     let owner = host
         .bridge()
@@ -317,7 +294,6 @@ async fn finished_stop_host_read_ignores_byte_quota_and_preserves_exact_original
     let finished = runtime
         .original_task_stop_finished_host_fixture("task:finished-budget")
         .await?;
-    let before = host.inner.input_evidence_budget.report()?.owned;
     let mut tiny = request();
     tiny.byte_limit = 1;
     let current = host
@@ -328,7 +304,6 @@ async fn finished_stop_host_read_ignores_byte_quota_and_preserves_exact_original
     assert_eq!(current.record().prepared, *finished.prepared());
     assert!(!current.record().progress.is_pending());
     drop(current);
-    assert_eq!(host.inner.input_evidence_budget.report()?.owned, before);
     let current = host
         .bridge()
         .read_finished_original_task_stop_attempt(&finished, &request())
@@ -348,7 +323,6 @@ async fn original_stop_current_callback_holds_exact_owner_without_promoting_a_co
 ) -> Result<()> {
     let (_home, host) = test_host();
     let (original, _source) = source(&host)?;
-    let before = host.inner.input_evidence_budget.report()?.owned;
     let observed = host
         .bridge()
         .with_original_task_stop_metadata(&original, &request(), |reservation, current| {
@@ -374,7 +348,6 @@ async fn original_stop_current_callback_holds_exact_owner_without_promoting_a_co
         })
         .await?;
     assert_eq!(observed, original.effect_seq);
-    assert_eq!(host.inner.input_evidence_budget.report()?.owned, before);
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     let error = host
         .bridge()

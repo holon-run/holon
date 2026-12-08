@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{InputEvidenceBudgetLedger, InputMemoryCategory},
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_task::{CanonicalTaskFact, TaskCaptureRequest, TaskFamily, TaskKey},
 };
 use crate::runtime_db::{
@@ -412,7 +412,6 @@ fn prepared_stop_alias_or_whole_receipt_fault_rolls_back_task_intent_audit_and_m
         assert_eq!(rows(&f)?, before);
         drop(error);
         drop(prepared);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -842,7 +841,6 @@ fn task_and_stop_receipt_preflight_bounds_all_material_before_direct_and_fresh_l
             |_,_| -> Result<()> { panic!("Task/Stop budget must reject before receipt lookup/callback") },
         ).unwrap_err();
         assert_budget(error);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

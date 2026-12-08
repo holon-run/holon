@@ -268,14 +268,6 @@ impl Fixture {
         Ok(frozen)
     }
 
-    fn frozen_material(&self, frozen: &FrozenStoppedProviderPause) -> Result<(usize, usize)> {
-        self.db().transaction(|tx| {
-            let proof = stopped_provider_pause_material_tx(tx, &self.original())?;
-            let memory = stopped_pause_memory::frozen_material_tx(tx, frozen)?;
-            Ok((proof.0 + memory.0, proof.1 + memory.1))
-        })
-    }
-
     fn original(&self) -> ControlStoppedRun<'_> {
         ControlStoppedRun {
             agent_id: &self.source.agent_id,
@@ -539,8 +531,6 @@ fn stopped_pause_acknowledgement_is_read_only_and_replayable() -> Result<()> {
     f.stop()?;
     f.db().transaction(|tx| {
         let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
-        let (bytes, records) = stopped_provider_pause_material_tx(tx, &f.original())?;
-        assert!(bytes > 0 && records > 1);
         for _ in 0..2 {
             assert!(acknowledge_stopped_provider_pause_tx(
                 tx,
@@ -664,31 +654,13 @@ fn frozen_stopped_provider_pause_freezes_only_its_original_dispatch() -> Result<
 }
 
 #[test]
-fn frozen_stopped_provider_pause_final_queue_tx_charges_then_reverifies() -> Result<()> {
+fn frozen_stopped_provider_pause_final_queue_tx_reverifies_without_writes() -> Result<()> {
     let f = Fixture::new()?;
     f.stop()?;
     let ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
         crate::config::StateMemoryLimits::default(),
     )?;
-    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
-        agent_id: f.source.agent_id.clone(),
-        identity_incarnation: 1,
-    };
     let frozen = f.frozen_memory(&ledger)?;
-    let (bytes, records) = f.frozen_material(&frozen)?;
-    assert!(
-        bytes > 4096 && bytes <= 16 * 1024 && records <= 16,
-        "the finite Stop fixture exceeds 4096 but must stay small"
-    );
-    let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-        // Admit exactly the independently measured proof, not a larger budget.
-        byte_limit: bytes,
-        record_limit: records,
-    };
-    let observed = ledger.report()?.observed_bytes;
     f.db().transaction(|tx| {
         let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         let state_before: String = tx.query_row(
@@ -696,12 +668,6 @@ fn frozen_stopped_provider_pause_final_queue_tx_charges_then_reverifies() -> Res
             [&f.source.agent_id],
             |row| row.get(0),
         )?;
-        let _guard =
-            charge_frozen_stopped_provider_pause_tx(tx, &frozen, &scope, &request, &ledger, None)?;
-        assert_eq!(
-            ledger.report()?.observed_bytes,
-            observed + u64::try_from(bytes)?
-        );
         for _ in 0..2 {
             acknowledge_frozen_stopped_provider_pause_tx(tx, &frozen)?;
         }
@@ -715,55 +681,6 @@ fn frozen_stopped_provider_pause_final_queue_tx_charges_then_reverifies() -> Res
         assert_eq!(state_before, state_after, "AgentState stays byte-identical");
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, observed);
-    Ok(())
-}
-
-#[test]
-fn frozen_stopped_provider_pause_ignores_size_hints_and_releases_guards() -> Result<()> {
-    let f = Fixture::new()?;
-    f.stop()?;
-    let ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
-        crate::config::StateMemoryLimits::default(),
-    )?;
-    let scope = InputEvidenceScope {
-        agent_id: f.source.agent_id.clone(),
-        identity_incarnation: 1,
-    };
-    let frozen = f.frozen_memory(&ledger)?;
-    let (bytes, records) = f.frozen_material(&frozen)?;
-    assert!(
-        bytes > 4096 && bytes <= 16 * 1024 && records > 0 && records <= 16,
-        "the finite Stop fixture must exercise the original small-budget refusal"
-    );
-    let observed = ledger.report()?.observed_bytes;
-    let evidence_before = f.evidence_counts()?;
-    for (label, byte_limit, record_limit) in [
-        ("original 4096-byte budget", 4096, records),
-        ("one byte below exact material", bytes - 1, records),
-        ("one record below exact material", bytes, records - 1),
-    ] {
-        let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-            byte_limit,
-            record_limit,
-        };
-        f.db().transaction(|tx| {
-            let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
-            let material = charge_frozen_stopped_provider_pause_tx(
-                tx, &frozen, &scope, &request, &ledger, None,
-            )?;
-            assert!(ledger.report()?.observed_bytes > observed);
-            drop(material);
-            assert_eq!(ledger.report()?.observed_bytes, observed, "{label}");
-            let after: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
-            assert_eq!(before, after, "{label}: refusal must write nothing");
-            Ok(())
-        })?;
-    }
-    assert_eq!(f.evidence_counts()?, evidence_before);
     Ok(())
 }
 
@@ -823,10 +740,6 @@ fn frozen_stopped_provider_pause_ack_commits_only_original_brief_and_audit() -> 
         value.effects.audit_events.len(),
         3,
         "only the original pause events commit"
-    );
-    assert!(
-        !value.effects.task_material_budget_views.is_empty(),
-        "frozen ACK keeps its charged material guard in the same transaction"
     );
     let briefs: i64 = f.db().connection()?.query_row(
         "SELECT COUNT(*) FROM briefs WHERE agent_id=?1",

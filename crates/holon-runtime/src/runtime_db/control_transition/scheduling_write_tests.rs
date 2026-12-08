@@ -227,7 +227,6 @@ fn control_stop_cancels_completed_owner_wake_and_publishes_one_final_scheduling_
     assert_eq!(receipt, replay);
     assert_eq!(fingerprint(&f)?, original);
     drop((capture, current, before, delta, command, replay, receipt));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -303,7 +302,6 @@ fn control_stop_raw_existing_cleanup_never_adopts_scheduling_body() -> Result<()
         Ok(())
     })?;
     drop((delta, command));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -326,7 +324,6 @@ fn control_scheduling_finalizer_and_original_receipt_fault_roll_back_all_busines
             assert!(format!("{error:#}").contains("final Scheduling fault"));
         }
         assert_eq!(fingerprint(&f)?, before);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -361,7 +358,6 @@ fn control_scheduling_rejects_corrupt_concurrent_body_without_quota() -> Result<
         "{error:#}"
     );
     assert_eq!(fingerprint(&f)?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -427,7 +423,6 @@ fn original_deleting_no_state_scheduling_maintenance_is_incomplete_and_existing_
     let guards = ack.take_budget_views();
     assert!(!guards.is_empty());
     drop((guards, ack));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -447,7 +442,6 @@ fn original_scheduling_maintenance_rejects_successor_before_poison_state_or_alia
     }).unwrap_err();
     assert!(format!("{error:#}").contains("Scheduling scope retired"));
     assert_eq!(fingerprint(&f)?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -479,7 +473,6 @@ fn control_exact_original_receipt_precedes_new_scope_and_scheduling_budget() -> 
     };
     assert_eq!(replay, receipt);
     assert_eq!(fingerprint(&f)?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -532,7 +525,6 @@ fn existing_scheduling_cleanup_rejects_removal_and_undeclared_body_changes() -> 
             "{text}"
         );
         assert_eq!(fingerprint(&f)?, before);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

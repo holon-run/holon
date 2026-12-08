@@ -11,12 +11,10 @@ use crate::runtime_db::{
 pub(in crate::runtime) struct PreparedChildTerminalKnown {
     original: crate::runtime_db::input_mutation_receipts::PreparedInputMutation,
     known: Vec<KnownCommit>,
-    _guards: Vec<Arc<super::super::input_evidence_budget::BudgetViewGuard>>,
 }
 pub(in crate::runtime) struct ChildTerminalKnown {
     evidence: OriginalChildTerminalRecovery,
     known: Vec<KnownCommit>,
-    _guards: Vec<Arc<super::super::input_evidence_budget::BudgetViewGuard>>,
 }
 impl PreparedChildTerminalKnown {
     pub(super) fn finish(
@@ -31,7 +29,6 @@ impl PreparedChildTerminalKnown {
         Ok(ChildTerminalKnown {
             evidence,
             known: self.known,
-            _guards: self._guards,
         })
     }
 }
@@ -80,7 +77,6 @@ pub(super) fn prepare_known_tx(
     let scope = &ack.original.scope;
     let record_limit = reader.request().record_limit;
     let byte_limit = reader.request().byte_limit;
-    reader.observe_known_slots(tx)?;
     let mut known = Vec::with_capacity(receipt.prepared.scopes().len());
     for (member, outcome) in receipt
         .prepared
@@ -212,9 +208,6 @@ pub(super) fn prepare_known_tx(
         let context = models.resolved_context_config(config, state.model_override.as_ref());
         let model = models.effective_model(state.model_override.as_ref());
         let history = super::super::turn::context_history_preparation(&state.id, &model);
-        let acquisition =
-            crate::diagnostics::resource_io::ResourceReadMaterial::new(budget, member)?;
-        let _entry = acquisition.enter();
         let mut input = super::super::context_capture::context_input_evidence_request(
             &state,
             None,
@@ -234,13 +227,11 @@ pub(super) fn prepare_known_tx(
             live_roles.and_then(|queries| queries.input_for(member, reservation.owner_epoch()))
         {
             roles.validate_binding(member, budget)?;
-            crate::diagnostics::resource_io::admit_cloned_value(&roles.selection)?;
             input.query = Some(super::super::resident_input_evidence::InputQueryRead {
                 selection: roles.selection.clone(),
                 ledger: budget.clone(),
             });
         }
-        reader.observe_primary_selectors(tx)?;
         let mut work = super::super::resident_work::WorkCaptureRequest::current();
         use super::super::resident_work::{WorkFamily, WorkKey};
         work.mandatory_roots.extend(
@@ -304,46 +295,6 @@ pub(super) fn prepare_known_tx(
         let tasks = current
             .tasks
             .context("child recovery omitted current Tasks")?;
-        // Containers, ID heap and the temporary PendingBodyCharge slots are
-        // admitted before constructing either fresh queue or the charge vector.
-        let slots = current.pending.len();
-        let id_bytes = current.pending.iter().try_fold(0u64, |n, m| {
-            n.checked_add(serialized_bytes(&m.id)?)
-                .context("child pending ID overflow")
-        })?;
-        let queue_bytes = u64::try_from(std::mem::size_of::<super::super::RuntimeQueue>())?
-            .checked_add(
-                u64::try_from(slots)?
-                    .checked_mul(u64::try_from(
-                        std::mem::size_of::<Arc<crate::types::MessageEnvelope>>()
-                            + std::mem::size_of::<PendingBodyCharge>(),
-                    )?)
-                    .context("child Queue slots overflow")?,
-            )
-            .and_then(|n| n.checked_add(id_bytes))
-            .and_then(|n| n.checked_mul(4))
-            .context("child Queue metadata overflow")?;
-
-        reader.observe_queue_metadata(tx, usize::try_from(queue_bytes)?, slots)?;
-        let queue_guard = budget.register_owned_bytes(
-            member,
-            super::super::input_evidence_budget::InputMemoryCategory::Candidate,
-            super::super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: queue_bytes,
-            },
-        )?;
-        let charges = current
-            .pending
-            .iter()
-            .map(|message| {
-                Ok(PendingBodyCharge {
-                    message_id: message.id.clone(),
-                    body_bytes: serialized_bytes(&message.body)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        budget.install_actual_pending(member, &charges)?;
         let state = Arc::new(state);
         let episodes = Arc::new(current.episodes);
         let inputs = Arc::new(current.inputs.with_budget(budget.clone())?);
@@ -369,28 +320,24 @@ pub(super) fn prepare_known_tx(
             receipt.outcome.applied,
             view.identity(member).cloned(),
             cache,
-        )?
-        .with_task_stop_queue_metadata(queue_guard);
+        )?;
         if let Some(roles) =
             live_roles.and_then(|queries| queries.current_for(member, reservation.owner_epoch()))
         {
             roles.validate(member, reservation.owner_epoch(), roles.selection())?;
-            let query = acquisition.read(|| {
-                crate::runtime_db::current_query::prepare(
-                    tx,
-                    member,
-                    Some(roles.selection()),
-                    budget,
-                    (byte_limit, record_limit),
-                )
-            })?;
+            let query = crate::runtime_db::current_query::prepare(
+                tx,
+                member,
+                Some(roles.selection()),
+                budget,
+                (byte_limit, record_limit),
+            )?;
             runtime.current = Some(Arc::new(
                 crate::runtime_db::current_read_writes::CommittedCurrentWrites::prepared_query(
                     query,
                 ),
             ));
         }
-        acquisition.finish()?;
         if witness.input_storage_replayed() {
             runtime.suppress_observed_input_replay_publication();
         }
@@ -407,6 +354,5 @@ pub(super) fn prepare_known_tx(
     Ok(PreparedChildTerminalKnown {
         original: receipt.prepared.clone(),
         known,
-        _guards: Vec::new(),
     })
 }

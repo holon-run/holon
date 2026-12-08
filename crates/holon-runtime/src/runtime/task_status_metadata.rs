@@ -1,8 +1,5 @@
 //! Owned Control completion keeps its exact evidence until whole publication.
-use super::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-    OwnedBytesEstimate,
-};
+use super::input_evidence_budget::InputEvidenceBudgetLedger;
 use super::mutation_owner::MutationReservation;
 use super::mutation_witness::MutationWitness;
 use super::*;
@@ -24,7 +21,6 @@ pub(crate) struct OriginalControlMetadataCapsule {
     pending_evidence: Option<serde_json::Value>,
     pending_audits: Vec<AuditEvent>,
     physical_failed: bool,
-    completion: Arc<super::input_evidence_budget::OwnedCompletionBudget>,
     frozen: Option<Arc<FrozenControlWorktreeCompletion>>,
     nonce: String,
     prepared: Option<Arc<PreparedInputTransition>>,
@@ -38,7 +34,6 @@ impl OriginalControlMetadataCapsule {
         target: &ControlCancellationTarget,
         evidence: serde_json::Value,
         at: chrono::DateTime<chrono::Utc>,
-        completion: Arc<super::input_evidence_budget::OwnedCompletionBudget>,
     ) -> Self {
         Self {
             scope,
@@ -48,7 +43,6 @@ impl OriginalControlMetadataCapsule {
             pending_evidence: Some(evidence),
             pending_audits: Vec::new(),
             physical_failed: false,
-            completion,
             frozen: None,
             nonce: format!("control-worktree-metadata-{}", uuid::Uuid::new_v4()),
             prepared: None,
@@ -62,9 +56,8 @@ impl OriginalControlMetadataCapsule {
         audits: Vec<AuditEvent>,
         physical_failed: bool,
         at: chrono::DateTime<chrono::Utc>,
-        completion: Arc<super::input_evidence_budget::OwnedCompletionBudget>,
     ) -> Self {
-        let mut value = Self::completed(scope, key, target, evidence, at, completion);
+        let mut value = Self::completed(scope, key, target, evidence, at);
         value.pending_audits = audits;
         value.physical_failed = physical_failed;
         value
@@ -82,7 +75,6 @@ impl OriginalControlMetadataCapsule {
         &mut self,
         selected: Option<TaskStatusMetadataSelection>,
         fault: Option<crate::runtime_db::transitions::TransitionFaultPoint>,
-        request: &TaskDomainLoadRequest,
     ) -> Result<&PreparedInputTransition> {
         if self.frozen.is_none() {
             let evidence = self
@@ -96,8 +88,6 @@ impl OriginalControlMetadataCapsule {
                 &self.pending_audits,
                 !self.physical_failed,
                 self.at,
-                request,
-                self.completion.clone(),
             )?;
             self.frozen = Some(Arc::new(frozen));
             self.pending_evidence = None;
@@ -123,15 +113,12 @@ impl OriginalControlMetadataCapsule {
 }
 pub(crate) struct TaskStatusMetadataRead {
     pub(crate) ack: Box<TaskStatusMetadataAck>,
-    _material: Arc<BudgetViewGuard>,
 }
 
 /// A source outside the currently selected heads requires no Task hydration.
 pub(crate) fn select_original_control_status_head(
     reservation: &MutationReservation,
     task_id: &str,
-    request: &TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<Option<TaskStatusMetadataSelection>> {
     use super::resident_task::{TaskCaptureRequest, TaskFamily, TaskKey};
     let Some(root) = reservation.capture_ready_snapshot()? else {
@@ -159,8 +146,6 @@ pub(crate) fn select_original_control_status_head(
         tasks.scope(),
         tasks.coverage().revision,
         record,
-        request,
-        ledger,
     )?))
 }
 
@@ -187,7 +172,6 @@ pub(crate) fn execute_original_control_metadata(
     let witness = MutationWitness::input_mutation(
         prepared.descriptor().command_nonce().to_owned(),
         OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-        vec![],
     )?
     .with_input_runtime(original_runtime)?
     .with_task_status_parent_observation(&reservations[0], prepared)?;
@@ -196,11 +180,6 @@ pub(crate) fn execute_original_control_metadata(
         prepared.descriptor().command_nonce().to_owned(),
         witness.clone(),
     )?;
-    if let Err(error) = witness.mark_pending_started() {
-        witness.finish_original_attempt();
-        MutationReservation::definitely_not_committed_all(reservations)?;
-        return Err(error);
-    }
     let work = crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
         capture: super::resident_work::WorkCaptureRequest::current(),
         record_limit: request.record_limit,
@@ -221,50 +200,29 @@ pub(crate) fn execute_original_control_metadata(
             if crate::runtime_db::persistence_certainty(&error)
                 == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
             {
-                witness.release_pending_not_committed(false)?;
                 MutationReservation::definitely_not_committed_all(reservations)?;
-            } else {
-                witness.mark_pending_unknown()?;
             }
             return Err(error);
         }
     };
-    let (receipt, _actual_material, fault) = match execution {
+    let (receipt, fault) = match execution {
         InputMutationExecution::Committed { value, receipt } => {
             witness.mark_original_input_receipt_pending(&receipt, false)?;
-            (
-                receipt,
-                value.effects.task_material_budget_views,
-                value.effects.fault,
-            )
+            (receipt, value.effects.fault)
         }
-        InputMutationExecution::Replayed {
-            receipt,
-            _material_budget_views,
-        } => {
+        InputMutationExecution::Replayed { receipt } => {
             witness.mark_original_input_receipt_pending(&receipt, true)?;
-            (receipt, _material_budget_views, None)
+            (receipt, None)
         }
     };
     let InputMutationResult::TaskStatusMetadata { ack } = &receipt.outcome.result else {
         anyhow::bail!("Control metadata whole ACK has another family")
     };
-    let guard = ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Pins,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: serialized_bytes(ack.as_ref())?,
-        },
-    )?;
     super::input_recovery::resolve_input_recovery(db, reservations, ledger, config, models)?;
     if fault == Some(crate::runtime_db::transitions::TransitionFaultPoint::BeforeCacheUpdate) {
         anyhow::bail!("original Control metadata ACK requires publication recovery")
     }
-    Ok(TaskStatusMetadataRead {
-        ack: ack.clone(),
-        _material: guard,
-    })
+    Ok(TaskStatusMetadataRead { ack: ack.clone() })
 }
 impl RuntimeHandle {
     pub(super) async fn commit_control_worktree_metadata(
@@ -290,13 +248,8 @@ impl RuntimeHandle {
                 .await?,
             ));
         }
-        let selected = select_original_control_status_head(
-            &reservations[0],
-            capsule.task_id(),
-            request,
-            &self.inner.input_evidence_budget,
-        )?;
-        let prepared = capsule.prepare(selected, None, request)?;
+        let selected = select_original_control_status_head(&reservations[0], capsule.task_id())?;
+        let prepared = capsule.prepare(selected, None)?;
         let version = self.inner.config_snapshot.load_full();
         let result = execute_original_control_metadata(
             &self.inner.runtime_db,
@@ -329,15 +282,6 @@ mod tests {
             agent_id: "original-capsule".into(),
             identity_incarnation: 1,
         };
-        let budget = Arc::new(ledger.reserve_owned_completion(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 1024,
-                metadata_estimate_bytes: 0,
-            },
-        )?);
-        budget.observe_material(65 * 1024 * 8, 0);
         let evidence =
             serde_json::json!({"detail":{"worktree":{"cleanup_error":"x".repeat(65*1024)}}});
         let key = ControlKey {
@@ -358,7 +302,6 @@ mod tests {
             &target,
             evidence,
             chrono::Utc::now(),
-            budget,
         );
         let request = TaskDomainLoadRequest {
             recovery_at: None,
@@ -367,32 +310,21 @@ mod tests {
             byte_limit: 4096,
             record_limit: 65536,
         };
-        let prepared = capsule.prepare(None, None, &request)?;
+        let prepared = capsule.prepare(None, None)?;
         let descriptor = prepared.descriptor().clone();
-        let before = ledger.report()?.observed_bytes;
         let work = crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
             capture: super::super::resident_work::WorkCaptureRequest::current(),
             record_limit: 65536,
             byte_limit: 4096,
         };
-        let error = db
+        let _error = db
             .transitions_in_scope(&scope)
             .commit_prepared_transition_with_work_request_and_memory_budget(
                 prepared, &work, &ledger, &request,
             )
             .err()
             .context("SQL phase should reject completed material")?;
-        assert!(
-            !(matches!(
-                error.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>(),
-                Some(crate::runtime_db::task_snapshot::TaskSnapshotError::ResourceExhausted(_))
-            ))
-        );
-        assert_eq!(ledger.report()?.observed_bytes, before);
-        assert_eq!(
-            capsule.prepare(None, None, &request)?.descriptor(),
-            &descriptor
-        );
+        assert_eq!(capsule.prepare(None, None)?.descriptor(), &descriptor);
         assert!(capsule.pending_evidence.is_none() && capsule.frozen.is_some());
         assert!(
             serde_json::to_value(capsule.frozen.as_deref().unwrap())?["evidence"]["detail"]
@@ -402,8 +334,6 @@ mod tests {
                 .len()
                 == 65 * 1024
         );
-        drop(capsule);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 }

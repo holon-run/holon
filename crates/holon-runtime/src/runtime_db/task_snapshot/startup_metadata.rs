@@ -2,9 +2,7 @@
 use super::*;
 use crate::{
     domain::execution_protocol::ExecutionProtocolCommand,
-    runtime::input_evidence_budget::{
-        BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory, OwnedBytesEstimate,
-    },
+    runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     runtime_db::{
         input_evidence_snapshot::legacy_recovery::ExclusiveStartupInputRecovery,
         transitions::StartupInputRecoveryScope,
@@ -18,10 +16,7 @@ struct ScopeMetadata {
     scope: InputEvidenceScope,
     revision: u64,
     before: BTreeMap<String, serde_json::Value>,
-    bytes: usize,
-    records: usize,
     canonical_changed: bool,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 /// Borrows the real global startup transaction and its exclusive lease/handoff.
 /// Result write authority still requires the qualified original before-version
@@ -29,82 +24,9 @@ struct ScopeMetadata {
 pub(crate) struct StartupTaskMetadataProof<'tx, 'connection, 'capability> {
     tx: &'tx Transaction<'connection>,
     capability: &'tx ExclusiveStartupInputRecovery<'capability>,
-    ledger: &'tx InputEvidenceBudgetLedger,
     byte_limit: usize,
     record_limit: usize,
     scopes: Vec<ScopeMetadata>,
-}
-fn charge(
-    scope: &mut ScopeMetadata,
-    bytes: usize,
-    records: usize,
-    ledger: &InputEvidenceBudgetLedger,
-    byte_limit: usize,
-    record_limit: usize,
-) -> Result<()> {
-    let bytes = bytes
-        .checked_mul(4)
-        .context("startup Task metadata byte overflow")?;
-    let records = records
-        .checked_mul(4)
-        .context("startup Task metadata count overflow")?;
-    reserve(
-        scope,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: u64::try_from(bytes)?,
-        },
-        records,
-        ledger,
-        byte_limit,
-        record_limit,
-    )
-}
-fn reserve(
-    scope: &mut ScopeMetadata,
-    estimate: OwnedBytesEstimate,
-    records: usize,
-    ledger: &InputEvidenceBudgetLedger,
-    byte_limit: usize,
-    record_limit: usize,
-) -> Result<()> {
-    let bytes = usize::try_from(
-        estimate
-            .payload_bytes
-            .checked_add(estimate.metadata_estimate_bytes)
-            .context("startup Task owned bytes overflow")?,
-    )?;
-    scope.bytes = scope
-        .bytes
-        .checked_add(bytes)
-        .context("startup Task metadata byte overflow")?;
-    scope.records = scope
-        .records
-        .checked_add(records)
-        .context("startup Task metadata count overflow")?;
-    observe_material(
-        scope.records,
-        scope.bytes,
-        Some(&TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: TaskCaptureRequest {
-                include_active: false,
-                include_unsettled: false,
-                terminal_limit: 0,
-                recovery_source_ids: BTreeSet::new(),
-                required_keys: BTreeSet::new(),
-            },
-            record_limit,
-            byte_limit,
-        }),
-    )?;
-    scope._guards.push(ledger.register_owned_bytes(
-        &scope.scope,
-        InputMemoryCategory::Candidate,
-        estimate,
-    )?);
-    Ok(())
 }
 fn validate_identity(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<()> {
     let (agent, status, payload_agent, payload_status, incarnation): (String,String,String,String,Option<u64>) = tx.query_row(
@@ -183,48 +105,14 @@ pub(crate) fn prepare_exclusive_startup_task_metadata_tx<'tx, 'connection, 'capa
             // Deleted never accesses a successor.
             _ => continue,
         };
-        let coverage_bytes:Option<usize>=tx.query_row("SELECT length(CAST(coverage_json AS BLOB)) FROM task_domain_current WHERE agent_id=?1 AND identity_incarnation=?2",
-            params![scope.agent_id,scope.identity_incarnation],|r|r.get(0)).optional()?;
-        // The old coverage is never read into Rust. Enforce its original hard
-        // structural ceiling, without reserving copies that do not exist.
-        if let Some(bytes) = coverage_bytes {
-            observe_material(1, bytes, None)?;
-        }
         let mut observed = ScopeMetadata {
             scope,
             revision: 0,
             before: BTreeMap::new(),
-            bytes: 0,
-            records: 0,
             canonical_changed: false,
-            _guards: Vec::new(),
         };
-        let identity_bytes:usize=tx.query_row("SELECT COALESCE(length(CAST(agent_id AS BLOB)),0)+COALESCE(length(CAST(status AS BLOB)),0)+COALESCE(length(CAST(json_extract(payload_json,'$.agent_id') AS BLOB)),0)+COALESCE(length(CAST(json_extract(payload_json,'$.status') AS BLOB)),0) FROM agent_identities WHERE agent_id=?1",
-            [&observed.scope.agent_id],|r|r.get(0))?;
-        let address_bytes = identity_bytes
-            .checked_add(observed.scope.agent_id.len())
-            .and_then(|n| n.checked_add(512))
-            .context("startup Task metadata overflow")?;
-        charge(
-            &mut observed,
-            address_bytes,
-            2,
-            ledger,
-            byte_limit,
-            record_limit,
-        )?;
         validate_identity(tx, &observed.scope)?;
         observed.revision = revision(tx, &observed.scope)?.unwrap_or(1);
-        let (count,bytes):(usize,usize)=tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(length(CAST({ATTEMPT} AS BLOB))+128),0) FROM execution_protocol_attempts WHERE agent_id=?1 AND {AFFECTED}"),
-            [&observed.scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        charge(
-            &mut observed,
-            bytes,
-            count,
-            ledger,
-            byte_limit,
-            record_limit,
-        )?;
         let mut query=tx.prepare(&format!("SELECT attempt_id,{ATTEMPT} FROM execution_protocol_attempts WHERE agent_id=?1 AND {AFFECTED} ORDER BY attempt_id"))?;
         for row in query.query_map([&observed.scope.agent_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -246,7 +134,6 @@ pub(crate) fn prepare_exclusive_startup_task_metadata_tx<'tx, 'connection, 'capa
     Ok(StartupTaskMetadataProof {
         tx,
         capability,
-        ledger,
         byte_limit,
         record_limit,
         scopes,
@@ -271,87 +158,50 @@ impl StartupTaskMetadataProof<'_, '_, '_> {
             return results::settle_activation_tx(tx, agent, activation, disposition, now);
         };
         validate_identity(tx, &scope.scope)?;
-        let retained = (scope.bytes, scope.records, scope._guards.len());
-        let result = (|| {
-            let limits = results::TaskResultWriteLimits {
-                record_limit: self.record_limit,
-                byte_limit: self.byte_limit,
-            };
-            let selection = results::select_settle_activation_tx(
-                tx,
-                agent,
-                activation,
-                disposition,
-                now,
-                limits,
-            )?;
-            let estimate = selection.material_estimate();
-            // The native inventory contains only addresses/lengths. Reserve all
-            // original, typed and post-write copies before either body decoder.
-            reserve(
-                scope,
-                OwnedBytesEstimate {
-                    payload_bytes: u64::try_from(estimate.payload_bytes)?,
-                    metadata_estimate_bytes: u64::try_from(estimate.metadata_estimate_bytes)?,
-                },
-                estimate
-                    .records
-                    .checked_mul(4)
-                    .context("startup Result count overflow")?,
-                self.ledger,
-                self.byte_limit,
-                self.record_limit,
-            )?;
-            let prepared = selection.materialize(limits)?;
-            let candidates = prepared
-                .candidate_result_ids()
+        let limits = results::TaskResultWriteLimits {
+            record_limit: self.record_limit,
+            byte_limit: self.byte_limit,
+        };
+        let selection =
+            results::select_settle_activation_tx(tx, agent, activation, disposition, now, limits)?;
+        let prepared = selection.materialize(limits)?;
+        let candidates = prepared
+            .candidate_result_ids()
+            .iter()
+            .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id))
+            .collect();
+        let qualified =
+            read_preparation::qualified_task_recovery_selectors_tx(tx, &scope.scope, &candidates)?;
+        let seed = binding(tx, &scope.scope)?;
+        let mut before = BTreeMap::new();
+        for key in &qualified {
+            let stored = stored_on(tx, agent, key)?.context("startup original Result missing")?;
+            validate_member(tx, &scope.scope, seed.as_deref(), key, &stored)?;
+            before.insert(key.clone(), stored);
+        }
+        let ack = prepared.execute()?;
+        ensure!(
+            ack.actual_result_ids
                 .iter()
-                .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id))
-                .collect();
-            let qualified = read_preparation::qualified_task_recovery_selectors_tx(
-                tx,
-                &scope.scope,
-                &candidates,
-            )?;
-            let seed = binding(tx, &scope.scope)?;
-            let mut before = BTreeMap::new();
-            for key in &qualified {
-                let stored =
-                    stored_on(tx, agent, key)?.context("startup original Result missing")?;
-                validate_member(tx, &scope.scope, seed.as_deref(), key, &stored)?;
-                before.insert(key.clone(), stored);
+                .all(|id| candidates.contains(&TaskKey::new(TaskFamily::ResultSettlement, id))),
+            "startup Result native ACK exceeds original predicate"
+        );
+        for id in &ack.actual_result_ids {
+            let key = TaskKey::new(TaskFamily::ResultSettlement, id);
+            let Some(original) = before.get(&key) else {
+                continue;
+            };
+            let after = stored_on(tx, agent, &key)?.context("startup Result readback missing")?;
+            if original != &after {
+                let next = scope
+                    .revision
+                    .checked_add(1)
+                    .context("startup Task revision overflow")?;
+                publish_owned(tx, &scope.scope, &key, next)?;
+                scope.canonical_changed = true;
             }
-            let ack = prepared.execute()?;
-            ensure!(
-                ack.actual_result_ids
-                    .iter()
-                    .all(|id| candidates.contains(&TaskKey::new(TaskFamily::ResultSettlement, id))),
-                "startup Result native ACK exceeds original predicate"
-            );
-            for id in &ack.actual_result_ids {
-                let key = TaskKey::new(TaskFamily::ResultSettlement, id);
-                let Some(original) = before.get(&key) else {
-                    continue;
-                };
-                let after =
-                    stored_on(tx, agent, &key)?.context("startup Result readback missing")?;
-                if original != &after {
-                    let next = scope
-                        .revision
-                        .checked_add(1)
-                        .context("startup Task revision overflow")?;
-                    publish_owned(tx, &scope.scope, &key, next)?;
-                    scope.canonical_changed = true;
-                }
-            }
-            ack.into_count()
-        })();
-        // Result bodies and readbacks have left scope. Keep only the original
-        // Attempt metadata guards; later activations reuse this allowance.
-        scope._guards.truncate(retained.2);
-        scope.bytes = retained.0;
-        scope.records = retained.1;
-        result
+        }
+        ack.into_count()
     }
 
     /// Consume only actual canonical recovery commands already ACKed in this Tx.
@@ -387,15 +237,6 @@ impl StartupTaskMetadataProof<'_, '_, '_> {
                     if !scope.before.contains_key(id) {
                         continue;
                     }
-                    let bytes:usize=tx.query_row(&format!("SELECT length(CAST({ATTEMPT} AS BLOB))+128 FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2"),params![scope.scope.agent_id,id],|r|r.get(0))?;
-                    charge(
-                        scope,
-                        bytes,
-                        1,
-                        self.ledger,
-                        self.byte_limit,
-                        self.record_limit,
-                    )?;
                     let original = &scope.before[id];
                     let raw:String=tx.query_row(&format!("SELECT {ATTEMPT} FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?2"),params![scope.scope.agent_id,id],|r|r.get(0))?;
                     let after: serde_json::Value = serde_json::from_str(&raw)?;

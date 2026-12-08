@@ -154,8 +154,6 @@ pub(crate) struct PreparedInputEvidence {
     descriptor: PreparedInputMutation,
     primary_scope: InputEvidenceScope,
     command: Box<EvidenceCommand>,
-    original_material:
-        Option<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
 }
 // Exhaustive destructuring makes every non-batch Turn field part of the fence.
 fn idle_batch_invariants(record: &TurnRecord) -> impl PartialEq + '_ {
@@ -213,15 +211,7 @@ fn idle_batch_invariants(record: &TurnRecord) -> impl PartialEq + '_ {
     )
 }
 
-/// One canonical Value tree, not a completion decode/resolver/projection graph.
-/// Admit its owning shape before allocation and hash without an output Vec.
 fn admitted_canonical_digest(value: &impl serde::Serialize) -> Result<String> {
-    use crate::diagnostics::resource_io::{charge_owned_metadata, cloned_value_material};
-
-    // The pure one-tree estimate includes string/key/container capacity. Unlike
-    // admit_serialized_value, this operation creates no aggregate copies.
-    let (bytes, records) = cloned_value_material(value)?;
-    charge_owned_metadata(u64::try_from(bytes)?, records)?;
     let mut canonical = serde_json::to_value(value)?;
     canonical.sort_all_objects();
     struct DigestWriter(Sha256);
@@ -271,7 +261,6 @@ impl PreparedInputEvidence {
             descriptor,
             primary_scope: scope,
             command: Box::new(command),
-            original_material: None,
         })
     }
     #[cfg(test)]
@@ -308,43 +297,20 @@ impl PreparedInputEvidence {
         prior: &TurnRecord,
         possible: bool,
         tool_call_id: Option<&str>,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         ensure!(
             prior.terminal.is_none() && prior.external_side_effect_possible != possible,
             "Turn barrier requires an unfinished changed flag"
         );
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(ledger, &scope)?;
-        let mut prepared = material.read(|| {
-            use crate::diagnostics::resource_io::{
-                admit_cloned_value, admit_serialized_value, charge_owned_metadata,
-            };
-            // Count shape without an intermediate Value before either digest
-            // builds its sorted JSON tree or the command clones its Turn.
-            admit_serialized_value(prior)?;
-            let prior_digest = canonical_command_digest(prior)?;
-            admit_cloned_value(prior)?;
-            let mut record = prior.clone();
-            record.external_side_effect_possible = possible;
-            record.external_side_effect_tool_call_id = tool_call_id.map(str::to_owned);
-            let command = EvidenceCommand::TurnBarrier {
-                record,
-                prior_digest,
-            };
-            admit_serialized_value(&command)?;
-            let descriptor_bytes = scope
-                .agent_id
-                .len()
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(nonce.len()))
-                .and_then(|n| n.checked_add(512))
-                .ok_or_else(|| anyhow::anyhow!("Turn barrier material overflow"))?;
-            charge_owned_metadata(u64::try_from(descriptor_bytes)?, 8)?;
-            Self::new(scope, nonce, at, command)
-        })?;
-        prepared.original_material = Some(material.guard()?);
-        Ok(prepared)
+        let prior_digest = canonical_command_digest(prior)?;
+        let mut record = prior.clone();
+        record.external_side_effect_possible = possible;
+        record.external_side_effect_tool_call_id = tool_call_id.map(str::to_owned);
+        let command = EvidenceCommand::TurnBarrier {
+            record,
+            prior_digest,
+        };
+        Self::new(scope, nonce, at, command)
     }
     pub(crate) fn transcript(
         scope: InputEvidenceScope,
@@ -360,39 +326,21 @@ impl PreparedInputEvidence {
         at: DateTime<Utc>,
         prior: &TurnRecord,
         record: TurnRecord,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<Self> {
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(ledger, &scope)?;
-        let mut prepared = material.read(|| {
-            use crate::diagnostics::resource_io::charge_owned_metadata;
-            ensure!(
-                prior.terminal.is_none() && prior.idle_input_batch.is_none(),
-                "idle batch requires an unfinished unattached Turn"
-            );
-            ensure!(
-                idle_batch_invariants(prior) == idle_batch_invariants(&record),
-                "idle batch changed unrelated Turn fields"
-            );
-            let prior_digest = admitted_canonical_digest(prior)?;
-            let command = EvidenceCommand::TurnIdleBatch {
-                record,
-                prior_digest,
-            };
-            // Scope copies, descriptor JSON/digest and the owned command header
-            // are separate from the two admitted Turn trees.
-            let descriptor_bytes = scope
-                .agent_id
-                .len()
-                .checked_mul(8)
-                .and_then(|n| n.checked_add(nonce.len()))
-                .and_then(|n| n.checked_add(2048))
-                .ok_or_else(|| anyhow::anyhow!("idle batch descriptor material overflow"))?;
-            charge_owned_metadata(u64::try_from(descriptor_bytes)?, 64)?;
-            Self::new_with_digest(scope, nonce, at, command, admitted_canonical_digest)
-        })?;
-        prepared.original_material = Some(material.guard()?);
-        Ok(prepared)
+        ensure!(
+            prior.terminal.is_none() && prior.idle_input_batch.is_none(),
+            "idle batch requires an unfinished unattached Turn"
+        );
+        ensure!(
+            idle_batch_invariants(prior) == idle_batch_invariants(&record),
+            "idle batch changed unrelated Turn fields"
+        );
+        let prior_digest = admitted_canonical_digest(prior)?;
+        let command = EvidenceCommand::TurnIdleBatch {
+            record,
+            prior_digest,
+        };
+        Self::new_with_digest(scope, nonce, at, command, admitted_canonical_digest)
     }
     pub(crate) fn tool(
         scope: InputEvidenceScope,
@@ -558,25 +506,6 @@ impl PreparedInputEvidence {
     pub(crate) fn descriptor(&self) -> &PreparedInputMutation {
         &self.descriptor
     }
-    pub(crate) fn owned_payload_bytes(&self) -> Result<u64> {
-        Ok(crate::runtime::input_evidence_budget::serialized_bytes(
-            self.command.as_ref(),
-        )?)
-    }
-    pub(crate) fn original_material(
-        &self,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    ) -> Result<Option<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>>
-    {
-        if let Some(material) = &self.original_material {
-            material.validate_owned_material_binding(
-                &self.primary_scope,
-                ledger,
-                self.owned_payload_bytes()?,
-            )?;
-        }
-        Ok(self.original_material.clone())
-    }
     pub(crate) fn primary_scope(&self) -> &InputEvidenceScope {
         &self.primary_scope
     }
@@ -723,10 +652,7 @@ impl EvidenceRepository<'_> {
                 }
             }
             if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
-                return Ok(InputMutationExecution::Replayed {
-                    receipt,
-                    _material_budget_views: Vec::new(),
-                });
+                return Ok(InputMutationExecution::Replayed { receipt });
             }
             let fallback_ledger;
             let ledger = if let Some((_, ledger)) = task_budget {
@@ -743,9 +669,6 @@ impl EvidenceRepository<'_> {
                 super::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_tx(
                     tx,
                     scope,
-                    ledger,
-                    super::input_evidence_snapshot::native_birth::original_material_limits(ledger)?,
-                    None,
                     |visit| {
                         visit(family, id)?;
                         if let EvidenceCommand::ToolResult {
@@ -761,42 +684,35 @@ impl EvidenceRepository<'_> {
             if let Some(native) = &mut native_input {
                 native.bind_query_source(input_query_source, ledger)?;
             }
-            let original_current = if !begins_external_command {
-                native_input.as_mut()
-            } else {
-                None
-            };
-            let original_current = if let Some(native) = original_current {
-                native.with_input_phase(tx, ledger, None, |material| {
-                    let mut current = super::current_read_writes::OriginalCurrentWrites::prepare(
-                        tx,
-                        scope,
-                        material,
-                        |visit| {
-                            if let EvidenceCommand::BriefCreated { event, .. } =
-                                prepared.command.as_ref()
-                            {
-                                visit(super::current_read_writes::CurrentFamily::Event, &event.id)?;
+            let original_current = if !begins_external_command && native_input.is_some() {
+                let mut current = super::current_read_writes::OriginalCurrentWrites::prepare(
+                    tx,
+                    scope,
+                    ledger,
+                    |visit| {
+                        if let EvidenceCommand::BriefCreated { event, .. } =
+                            prepared.command.as_ref()
+                        {
+                            visit(super::current_read_writes::CurrentFamily::Event, &event.id)?;
+                        }
+                        if let EvidenceCommand::ToolResult { event, barrier, .. } =
+                            prepared.command.as_ref()
+                        {
+                            visit(super::current_read_writes::CurrentFamily::Event, &event.id)?;
+                            if let Some(barrier) = barrier {
+                                visit(
+                                    super::current_read_writes::CurrentFamily::Event,
+                                    &barrier.event.id,
+                                )?;
                             }
-                            if let EvidenceCommand::ToolResult { event, barrier, .. } =
-                                prepared.command.as_ref()
-                            {
-                                visit(super::current_read_writes::CurrentFamily::Event, &event.id)?;
-                                if let Some(barrier) = barrier {
-                                    visit(
-                                        super::current_read_writes::CurrentFamily::Event,
-                                        &barrier.event.id,
-                                    )?;
-                                }
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    if let Some(current) = &mut current {
-                        current.bind_query_source(current_query_source, material)?;
-                    }
-                    Ok(current)
-                })?
+                        }
+                        Ok(())
+                    },
+                )?;
+                if let Some(current) = &mut current {
+                    current.bind_query_source(current_query_source)?;
+                }
+                current
             } else {
                 None
             };
@@ -815,33 +731,6 @@ impl EvidenceRepository<'_> {
                 } else {
                     None
                 };
-            if matches!(
-                prepared.command.as_ref(),
-                EvidenceCommand::TurnBarrier { .. } | EvidenceCommand::TurnIdleBatch { .. }
-            ) {
-                native_input
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("Turn barrier requires original Native Input"))?
-                    .with_input_phase(tx, ledger, None, |material| {
-                        let raw: usize = tx.query_row(
-                            "SELECT length(CAST(payload_json AS BLOB)) FROM turn_records WHERE agent_id=?1 AND turn_id=?2",
-                            params![agent, id], |row| row.get(0),
-                        )?;
-                        material.observe_native_footprint(
-                            raw.checked_mul(8).ok_or_else(|| anyhow::anyhow!("Turn barrier payload overflow"))?,
-                            16,
-                        )?;
-                        let nodes: usize = tx.query_row(
-                            "SELECT COUNT(*)+COUNT(CASE WHEN typeof(j.key)='text' THEN 1 END) FROM turn_records t,json_tree(t.payload_json) j WHERE t.agent_id=?1 AND t.turn_id=?2",
-                            params![agent, id], |row| row.get(0),
-                        )?;
-                        material.observe_native_footprint(
-                            nodes.checked_mul(256 * 8).ok_or_else(|| anyhow::anyhow!("Turn barrier tree overflow"))?,
-                            nodes.checked_mul(8).ok_or_else(|| anyhow::anyhow!("Turn barrier nodes overflow"))?,
-                        )?;
-                        Ok(())
-                    })?;
-            }
             validate_existing_input_evidence_tx(tx, scope, &InputEvidenceKey::new(family, id))?;
             let before = if tool_result || begins_external_command {
                 None
@@ -1070,33 +959,28 @@ impl EvidenceRepository<'_> {
                 )?;
             }
             if let Some((task_request, ledger)) = task_budget {
-                if let Some((delta, guards)) =
-                    super::task_snapshot::register_task_source_metadata_tx(
-                        tx,
-                        scope,
-                        &value.input_delta,
-                        task_request,
-                        ledger,
-                        None,
-                    )?
-                {
+                if let Some(delta) = super::task_snapshot::register_task_source_metadata_tx(
+                    tx,
+                    scope,
+                    &value.input_delta,
+                    task_request,
+                    ledger,
+                    None,
+                )? {
                     value.task_delta = Some(delta);
-                    value.task_material_budget_views = guards;
                 }
             }
-            if let (Some(current), Some(native)) = (original_current, native_input.as_mut()) {
+            if let Some(current) = original_current {
                 value.current_read_writes =
-                    Some(native.with_input_phase(tx, ledger, None, |material| {
-                        current.finish_with_audit_acks(material, &audit_events, |visit| {
-                            for event in &audit_events {
-                                visit(super::current_read_writes::CurrentFamily::Event, &event.id)?;
-                            }
-                            Ok(())
-                        })
+                    Some(current.finish_with_audit_acks(&audit_events, |visit| {
+                        for event in &audit_events {
+                            visit(super::current_read_writes::CurrentFamily::Event, &event.id)?;
+                        }
+                        Ok(())
                     })?);
             }
             if let Some(native) = native_input {
-                native.finish_delta_tx(tx, &mut value.input_delta, ledger, None)?;
+                native.finish_delta_tx(tx, &mut value.input_delta)?;
             }
             let applied = if let Some((before_marker, before_index)) = before {
                 value.agent_state.is_some()
@@ -1329,13 +1213,9 @@ impl RuntimeDb {
                             receipt,
                         }
                     }
-                    InputMutationExecution::Replayed {
-                        receipt,
-                        _material_budget_views,
-                    } => InputMutationExecution::Replayed {
-                        receipt,
-                        _material_budget_views,
-                    },
+                    InputMutationExecution::Replayed { receipt } => {
+                        InputMutationExecution::Replayed { receipt }
+                    }
                 },
             ),
             PreparedExternalInputEvidence::Retention(prepared) => self.transaction_with_context(
@@ -1347,10 +1227,7 @@ impl RuntimeDb {
                     if let Some(receipt) =
                         lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)?
                     {
-                        return Ok(InputMutationExecution::Replayed {
-                            receipt,
-                            _material_budget_views: Vec::new(),
-                        });
+                        return Ok(InputMutationExecution::Replayed { receipt });
                     }
                     // Recheck actual reservation inventory only for a new command;
                     // previously pruned rows cannot invalidate exact original replay.
@@ -1385,7 +1262,7 @@ impl RuntimeDb {
                     }
                     if let Some((task_request, ledger)) = task_budget {
                         for (scope, input) in &value.input_deltas {
-                            if let Some((delta, guards)) =
+                            if let Some(delta) =
                                 super::task_snapshot::register_task_source_metadata_tx(
                                     tx,
                                     scope,
@@ -1395,7 +1272,7 @@ impl RuntimeDb {
                                     None,
                                 )?
                             {
-                                value.task_deltas.push((scope.clone(), delta, guards));
+                                value.task_deltas.push((scope.clone(), delta));
                             }
                         }
                     }

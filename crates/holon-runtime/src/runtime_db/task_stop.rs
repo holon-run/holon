@@ -15,10 +15,6 @@ use super::input_mutation_receipts::{
 use crate::{
     domain::execution_protocol::RejoinFence,
     runtime::{
-        input_evidence_budget::{
-            serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-            OwnedBytesEstimate,
-        },
         resident_input_evidence::InputEvidenceScope,
         resident_task::{TaskAvailability, TaskFactLocator, TaskFamily},
     },
@@ -31,8 +27,8 @@ use crate::{
 #[path = "task_stop_child.rs"]
 mod child;
 pub(crate) use child::{
-    prepare_task_stop_archive_material_tx, prepare_task_stop_child_identity_tx,
-    tombstone_task_stop_child_tx, PreparedTaskStopChildIdentity,
+    prepare_task_stop_child_identity_tx, tombstone_task_stop_child_tx,
+    PreparedTaskStopChildIdentity,
 };
 
 mod worktree;
@@ -60,14 +56,12 @@ pub(crate) use scope_inventory::pending_task_stop_scope_inventory_tx;
 mod phase;
 mod readonly_recovery;
 mod sparse_recovery;
+pub(in crate::runtime_db) use phase::observe_task_stop_phase_mode_tx;
 pub(crate) use phase::{
     apply_task_stop_progress_tx, prepare_task_stop_phase_tx, validate_task_stop_phase_ack_tx,
     ActualTaskStopProgress, TaskStopDomainInvalidation, TaskStopPhaseAck, TaskStopPhaseAddress,
     TaskStopPhaseError, TaskStopPhaseInstallMode, TaskStopProgressAction,
     TaskStopProgressAuthorization,
-};
-pub(in crate::runtime_db) use phase::{
-    observe_task_stop_phase_mode_tx, task_stop_phase_identity_material_tx,
 };
 pub(crate) use readonly_recovery::{
     observe_initial_task_stop_readonly_recovery_tx, observe_task_stop_readonly_identity_tx,
@@ -422,7 +416,7 @@ pub(crate) struct TaskStopRecord {
 }
 impl TaskStopRecord {
     pub(crate) fn resident_bytes(&self) -> Result<u64> {
-        serialized_bytes(self)?
+        u64::try_from(serde_json::to_vec(self)?.len())?
             .checked_add(u64::try_from(std::mem::size_of::<Self>())?)
             .context("TaskStop resident estimate overflow")
     }
@@ -486,19 +480,13 @@ pub(crate) struct TaskStopWriteProof<'tx, 'connection> {
     tx: &'tx Transaction<'connection>,
     prepared: &'tx PreparedInputMutation,
     intent: &'tx PreparedTaskStop,
-    request: &'tx super::task_snapshot::TaskDomainLoadRequest,
-    ledger: &'tx InputEvidenceBudgetLedger,
     original: TaskRecord,
-    _budget: Arc<BudgetViewGuard>,
-    _original_budget: Arc<BudgetViewGuard>,
 }
 pub(crate) fn prepare_task_stop_tx<'tx, 'connection>(
     tx: &'tx Transaction<'connection>,
     prepared: &'tx PreparedInputMutation,
     intent: &'tx PreparedTaskStop,
     original: &super::task_snapshot::TaskWriteProof,
-    request: &'tx super::task_snapshot::TaskDomainLoadRequest,
-    ledger: &'tx InputEvidenceBudgetLedger,
 ) -> Result<TaskStopWriteProof<'tx, 'connection>> {
     ensure!(
         prepared.family() == InputMutationFamily::Task
@@ -518,22 +506,6 @@ pub(crate) fn prepare_task_stop_tx<'tx, 'connection>(
         "TaskStop continuation reused original nonce"
     );
     let before = original.task_before(&intent.task.key.id)?;
-    let scope_bytes:usize = tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(mode AS BLOB))+COALESCE(length(CAST(seed_id AS BLOB)),0) FROM agent_episode_continuity WHERE agent_id=?1 AND identity_incarnation=?2 AND policy_version=1),0)",
-        params![intent.task.scope.agent_id,intent.task.scope.identity_incarnation],|row|row.get(0))?;
-    let material = serialized_bytes(&(prepared, intent, before))?
-        .checked_add(u64::try_from(scope_bytes)?)
-        .and_then(|n| n.checked_mul(8))
-        .and_then(|n| n.checked_add(2048))
-        .context("TaskStop intent material overflow")?;
-
-    let budget = ledger.register_owned_bytes(
-        &intent.task.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: material,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
     original.validate_task_stop_scope_tx(tx)?;
     intent.validate_original(before)?;
     ensure!(
@@ -549,8 +521,6 @@ pub(crate) fn prepare_task_stop_tx<'tx, 'connection>(
         tx,
         &intent.task.scope,
         &intent.task.key.id,
-        request,
-        ledger,
     )?;
     ensure!(
         &actual.task == before
@@ -562,11 +532,7 @@ pub(crate) fn prepare_task_stop_tx<'tx, 'connection>(
         tx,
         prepared,
         intent,
-        request,
-        ledger,
         original: actual.task,
-        _budget: budget,
-        _original_budget: actual.budget,
     })
 }
 
@@ -629,8 +595,6 @@ pub(crate) struct TaskStopInsertedObservation<'tx, 'connection> {
     intent_digest: String,
     generation_digest: String,
     ack_task_digest: String,
-    _budget: Arc<BudgetViewGuard>,
-    _readback_budget: Arc<BudgetViewGuard>,
 }
 impl TaskStopInsertedObservation<'_, '_> {
     pub(in crate::runtime_db) fn validate_presence_tx(&self, tx: &Transaction<'_>) -> Result<()> {
@@ -688,8 +652,6 @@ pub(crate) fn insert_task_stop_with_observation_ack_tx<'tx, 'connection>(
         tx,
         &proof.intent.task.scope,
         &proof.intent.task.key.id,
-        proof.request,
-        proof.ledger,
     )?;
     proof.intent.validate_original(&actual.task)?;
     ensure!(
@@ -747,20 +709,7 @@ pub(crate) fn insert_task_stop_with_observation_ack_tx<'tx, 'connection>(
             serde_json::to_string(&record.progress)?,super::migrations::timestamp(record.updated_at),serde_json::to_string(&record.ack_task)?,record.ack_task_digest])?;
     record.effect_seq = u64::try_from(tx.last_insert_rowid())?;
     record.validate()?;
-    let ack_material = record
-        .resident_bytes()?
-        .checked_mul(8)
-        .context("Stop INSERT ACK budget overflow")?;
-
-    let budget = proof.ledger.register_owned_bytes(
-        &proof.intent.task.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: ack_material,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
-    let mut ack = TaskStopInsertedObservation {
+    let ack = TaskStopInsertedObservation {
         tx: proof.tx,
         prepared: proof.prepared,
         intent: proof.intent,
@@ -769,37 +718,12 @@ pub(crate) fn insert_task_stop_with_observation_ack_tx<'tx, 'connection>(
         intent_digest: record.intent_digest.clone(),
         generation_digest: record.generation_digest.clone(),
         ack_task_digest: record.ack_task_digest.clone(),
-        _budget: budget.clone(),
-        _readback_budget: budget,
     };
-    // This private local cap is not returned until the actual inserted row has
-    // passed the same normalized decoder and its exact expected digest.
     let mut observed = observe_task_stops_tx(
         tx,
         &proof.intent.task.scope,
         Some(record.effect_seq),
         false,
-        |bytes, count| {
-            let bytes = bytes
-                .checked_mul(8)
-                .and_then(|n| n.checked_add(512))
-                .context("Stop inserted row material overflow")?;
-            ensure!(
-                count == 1,
-                "Stop inserted row ResourceExhausted before decode"
-            );
-            proof
-                .ledger
-                .register_owned_bytes(
-                    &proof.intent.task.scope,
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: u64::try_from(bytes)?,
-                        metadata_estimate_bytes: 0,
-                    },
-                )
-                .map_err(Into::into)
-        },
         Some(&ack),
     )?;
     let actual = observed
@@ -808,7 +732,6 @@ pub(crate) fn insert_task_stop_with_observation_ack_tx<'tx, 'connection>(
         .context("actual inserted Stop missing")?;
     let actual = Arc::try_unwrap(actual)
         .map_err(|_| anyhow::anyhow!("inserted Stop ACK unexpectedly shared"))?;
-    ack._readback_budget = observed._budget;
     Ok((actual, ack))
 }
 fn state_name(value: impl Serialize) -> Result<String> {
@@ -818,39 +741,21 @@ fn state_name(value: impl Serialize) -> Result<String> {
         .context("TaskStop state is not a string")
 }
 
-/// Carries actual Candidate observation until current-root installation or Drop.
 #[derive(Debug)]
 pub(crate) struct PreparedTaskStops {
     pub records: Vec<Arc<TaskStopRecord>>,
-    _budget: Arc<BudgetViewGuard>,
 }
 
 /// This inventory is by original scope and independent of active Task/Queue.
 /// latest terminal heads are a separate exact per-selected-Task request.
 const STOP_PROJECTION: &str = "json_array(effect_seq,command_nonce,agent_id,identity_incarnation,task_id,task_created_at,generation_digest,intent_digest,revision,physical_state,child_state,worktree_state,result_state,result_nonce,created_at,updated_at,ack_task_digest)";
-const STOP_RECEIPT_BYTES: &str = "COALESCE((SELECT length(CAST(json_array(receipt.family,receipt.phase_version,receipt.command_digest,receipt.scope_digest,receipt.scopes_json,receipt.prepared_at,receipt.prepared_json,receipt.outcome_json,receipt.committed_at,receipt.result_digest) AS BLOB)) FROM input_mutation_receipts receipt WHERE receipt.command_nonce=task_stop_effects.command_nonce),0)";
 const STOP_PENDING: &str = "(physical_state='pending' OR child_state='pending' OR worktree_state='pending' OR result_state='pending')";
-
-// Called only after raw Stop/initial-receipt material has a real owner guard.
-// In particular intent_json must never be parsed in the first lengths gate.
-fn result_receipt_material_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    selected_seq: Option<u64>,
-    pending_only: bool,
-) -> Result<(usize, usize)> {
-    tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(json_array(receipt.family,receipt.phase_version,receipt.command_digest,receipt.scope_digest,receipt.scopes_json,receipt.prepared_at,receipt.prepared_json,receipt.outcome_json,receipt.committed_at,receipt.result_digest) AS BLOB))),0) FROM task_stop_effects JOIN input_mutation_receipts receipt ON receipt.command_nonce=json_extract(task_stop_effects.intent_json,'$.result.phase_nonce') WHERE task_stop_effects.agent_id=?1 AND identity_incarnation=?2 AND (?3 IS NULL OR effect_seq=?3) AND (?4=0 OR {STOP_PENDING})"),
-        params![scope.agent_id,scope.identity_incarnation,selected_seq,pending_only],|r|Ok((r.get(0)?,r.get(1)?))).map_err(Into::into)
-}
 
 pub(crate) fn load_pending_task_stops_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    record_limit: usize,
-    byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedTaskStops> {
-    load_task_stops_selection_tx(tx, scope, None, true, record_limit, byte_limit, ledger)
+    observe_task_stops_with_result_tx(tx, scope, None, true, None, None)
 }
 
 /// Exact original address, including terminal progress; never a latest-by-id read.
@@ -858,150 +763,37 @@ pub(crate) fn load_task_stop_by_sequence_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     effect_seq: u64,
-    byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedTaskStops> {
-    load_task_stops_selection_tx(tx, scope, Some(effect_seq), false, 1, byte_limit, ledger)
+    observe_task_stops_with_result_tx(tx, scope, Some(effect_seq), false, None, None)
 }
 
-fn load_task_stops_selection_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    selected_seq: Option<u64>,
-    pending_only: bool,
-    _record_limit: usize,
-    _byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<PreparedTaskStops> {
-    let (count, bytes): (usize, usize) = tx.query_row(
-        &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(prepared_json AS BLOB))+length(CAST(intent_json AS BLOB))+length(CAST(progress_json AS BLOB))+length(CAST(ack_task_json AS BLOB))+length(CAST({STOP_PROJECTION} AS BLOB))+{STOP_RECEIPT_BYTES}),0) FROM task_stop_effects WHERE agent_id=?1 AND identity_incarnation=?2 AND (?3 IS NULL OR effect_seq=?3) AND (?4=0 OR {STOP_PENDING})"),
-        params![scope.agent_id,scope.identity_incarnation,selected_seq,pending_only],|r|Ok((r.get(0)?,r.get(1)?)),
-    )?;
-    let material = bytes
-        .checked_mul(8)
-        .and_then(|n| count.checked_mul(512).and_then(|m| n.checked_add(m)))
-        .context("TaskStop material overflow")?;
-
-    let guard = ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(material)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
-    let (receipt_count, receipt_bytes) =
-        result_receipt_material_tx(tx, scope, selected_seq, pending_only)?;
-    let receipt_material = receipt_bytes
-        .checked_mul(8)
-        .and_then(|n| {
-            receipt_count
-                .checked_mul(512)
-                .and_then(|m| n.checked_add(m))
-        })
-        .context("TaskStop Result receipt material overflow")?;
-    ensure!(
-        receipt_count <= count,
-        "TaskStop Result receipt count changed"
-    );
-    // These decoded receipt values do not escape row validation. The original
-    // Stop body retains its separate guard in PreparedTaskStops after return.
-    let _receipt_guard = if receipt_count > 0 {
-        Some(ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: u64::try_from(receipt_material)?,
-                metadata_estimate_bytes: 0,
-            },
-        )?)
-    } else {
-        None
-    };
-    load_task_stop_rows_precharged_tx(
-        tx,
-        scope,
-        selected_seq,
-        pending_only,
-        count,
-        guard,
-        None,
-        None,
-    )
-}
-
-/// The charge callback must reserve the scalar estimate through the actual owner
-/// ledger and combined allowance before the shared decoder allocates any body.
 pub(in crate::runtime_db) fn observe_task_stops_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     selected_seq: Option<u64>,
     pending_only: bool,
-    charge: impl FnMut(usize, usize) -> Result<Arc<BudgetViewGuard>>,
     inserted: Option<&TaskStopInsertedObservation<'_, '_>>,
 ) -> Result<PreparedTaskStops> {
-    observe_task_stops_with_result_tx(
-        tx,
-        scope,
-        selected_seq,
-        pending_only,
-        charge,
-        inserted,
-        None,
-    )
+    observe_task_stops_with_result_tx(tx, scope, selected_seq, pending_only, inserted, None)
 }
 pub(in crate::runtime_db) fn observe_task_stops_with_result_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     selected_seq: Option<u64>,
     pending_only: bool,
-    mut charge: impl FnMut(usize, usize) -> Result<Arc<BudgetViewGuard>>,
     inserted: Option<&TaskStopInsertedObservation<'_, '_>>,
     result: Option<&TaskStopResultObservation<'_, '_>>,
 ) -> Result<PreparedTaskStops> {
     if let Some(ack) = inserted {
         ack.validate_presence_tx(tx)?;
     }
-    let (count,bytes):(usize,usize)=tx.query_row(
-        &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(prepared_json AS BLOB))+length(CAST(intent_json AS BLOB))+length(CAST(progress_json AS BLOB))+length(CAST(ack_task_json AS BLOB))+length(CAST({STOP_PROJECTION} AS BLOB))+{STOP_RECEIPT_BYTES}),0) FROM task_stop_effects WHERE agent_id=?1 AND identity_incarnation=?2 AND (?3 IS NULL OR effect_seq=?3) AND (?4=0 OR {STOP_PENDING})"),
-        params![scope.agent_id,scope.identity_incarnation,selected_seq,pending_only],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let guard = charge(bytes, count)?;
-    let (receipt_count, receipt_bytes) =
-        result_receipt_material_tx(tx, scope, selected_seq, pending_only)?;
-    let _receipt_guard = if receipt_count > 0 {
-        Some(charge(receipt_bytes, receipt_count)?)
-    } else {
-        None
-    };
-    load_task_stop_rows_precharged_tx(
-        tx,
-        scope,
-        selected_seq,
-        pending_only,
-        count,
-        guard,
-        inserted,
-        result,
-    )
-}
-fn load_task_stop_rows_precharged_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    selected_seq: Option<u64>,
-    pending_only: bool,
-    count: usize,
-    guard: Arc<BudgetViewGuard>,
-    inserted: Option<&TaskStopInsertedObservation<'_, '_>>,
-    result: Option<&TaskStopResultObservation<'_, '_>>,
-) -> Result<PreparedTaskStops> {
-    let mut statement = tx.prepare(&format!("SELECT effect_seq,prepared_json,intent_json,intent_digest,generation_digest,revision,progress_json,result_nonce,updated_at,{STOP_PROJECTION},ack_task_json,ack_task_digest FROM task_stop_effects WHERE agent_id=?1 AND identity_incarnation=?2 AND (?3 IS NULL OR effect_seq=?3) AND (?4=0 OR {STOP_PENDING}) ORDER BY effect_seq LIMIT ?5"))?;
+    let mut statement = tx.prepare(&format!("SELECT effect_seq,prepared_json,intent_json,intent_digest,generation_digest,revision,progress_json,result_nonce,updated_at,{STOP_PROJECTION},ack_task_json,ack_task_digest FROM task_stop_effects WHERE agent_id=?1 AND identity_incarnation=?2 AND (?3 IS NULL OR effect_seq=?3) AND (?4=0 OR {STOP_PENDING}) ORDER BY effect_seq"))?;
     let raw = statement.query_map(
         params![
             scope.agent_id,
             scope.identity_incarnation,
             selected_seq,
             pending_only,
-            i64::try_from(count)?
         ],
         |r| {
             Ok((
@@ -1020,7 +812,7 @@ fn load_task_stop_rows_precharged_tx(
             ))
         },
     )?;
-    let mut records = Vec::with_capacity(count);
+    let mut records = Vec::new();
     for row in raw {
         let (
             effect_seq,
@@ -1084,7 +876,7 @@ fn load_task_stop_rows_precharged_tx(
             .transpose()?
             .unwrap_or(false)
         {
-            validate_task_stop_receipt_precharged_tx(tx, &record)?;
+            validate_task_stop_receipt_tx(tx, &record)?;
         }
         if !result
             .map(|cap| cap.permits(tx, &record))
@@ -1095,51 +887,19 @@ fn load_task_stop_rows_precharged_tx(
         }
         records.push(Arc::new(record));
     }
-    ensure!(
-        records.len() == count,
-        "TaskStop pending inventory changed in read view"
-    );
-    Ok(PreparedTaskStops {
-        records,
-        _budget: guard,
-    })
+    Ok(PreparedTaskStops { records })
 }
 
-/// Original receipt validation never grants current Task/child write authority.
-/// Caller holds the original effect plan and actual owner reservation; body and
-/// receipt material must already have an explicit bounded Candidate guard.
 #[cfg(test)]
 pub(crate) fn validate_original_task_stop_receipt_tx(
     tx: &Transaction<'_>,
     record: &TaskStopRecord,
-    _byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<Arc<BudgetViewGuard>> {
-    let bytes: usize = tx.query_row("SELECT length(CAST(json_array(family,phase_version,command_digest,scope_digest,scopes_json,prepared_at,prepared_json,outcome_json,committed_at,result_digest) AS BLOB)) FROM input_mutation_receipts WHERE command_nonce=?1",
-        [record.prepared.command_nonce()],|row|row.get(0))?;
-    let material = u64::try_from(bytes)?
-        .checked_add(serialized_bytes(record)?)
-        .and_then(|n| n.checked_mul(8))
-        .and_then(|n| n.checked_add(512))
-        .context("TaskStop receipt material overflow")?;
-
-    let guard = ledger.register_owned_bytes(
-        &record.intent.task.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(material)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
+) -> Result<()> {
     record.validate()?;
-    validate_task_stop_receipt_precharged_tx(tx, record)?;
-    Ok(guard)
+    validate_task_stop_receipt_tx(tx, record)
 }
 
-fn validate_task_stop_receipt_precharged_tx(
-    tx: &Transaction<'_>,
-    record: &TaskStopRecord,
-) -> Result<()> {
+fn validate_task_stop_receipt_tx(tx: &Transaction<'_>, record: &TaskStopRecord) -> Result<()> {
     let receipt = lookup_input_mutation_receipt_tx(tx, &record.prepared)?
         .context("TaskStop original whole receipt missing")?;
     ensure!(
@@ -1174,7 +934,6 @@ pub(crate) fn validate_task_stop_ack_binding_tx(
 pub(crate) struct PreparedTaskStopProgress {
     pub record: Arc<TaskStopRecord>,
     pub changed: bool,
-    _budget: Arc<BudgetViewGuard>,
 }
 
 /// Only focused progress changes here. The enclosing original owner transaction
@@ -1186,20 +945,13 @@ pub(crate) fn mark_task_stop_monitor_joined_tx(
     expected: &TaskStopRecord,
     joined: &crate::runtime::task_stop_join::TaskStopMonitorJoin,
     at: DateTime<Utc>,
-    byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedTaskStopProgress> {
     ensure!(
         joined.matches(expected),
         "TaskStop join proof differs from original effect"
     );
-    let observed = load_task_stop_by_sequence_tx(
-        tx,
-        &expected.intent.task.scope,
-        expected.effect_seq,
-        byte_limit,
-        ledger,
-    )?;
+    let observed =
+        load_task_stop_by_sequence_tx(tx, &expected.intent.task.scope, expected.effect_seq)?;
     let current = observed
         .records
         .first()
@@ -1214,7 +966,6 @@ pub(crate) fn mark_task_stop_monitor_joined_tx(
         return Ok(PreparedTaskStopProgress {
             record: current.clone(),
             changed: false,
-            _budget: observed._budget.clone(),
         });
     }
     ensure!(
@@ -1251,7 +1002,6 @@ pub(crate) fn mark_task_stop_monitor_joined_tx(
     Ok(PreparedTaskStopProgress {
         record: Arc::new(next),
         changed: true,
-        _budget: observed._budget.clone(),
     })
 }
 

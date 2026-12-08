@@ -109,7 +109,6 @@ use crate::{
 
 pub(in crate::runtime) struct OwnerTaskRequestMaterial {
     _queries: super::super::task_queries::TaskQuerySnapshot,
-    _mandatory: Arc<super::super::input_evidence_budget::BudgetViewGuard>,
 }
 
 impl RuntimeMutation {
@@ -150,10 +149,7 @@ impl RuntimeMutation {
         &self,
         lease: &super::super::task_queries::TaskQueryLease,
         message_id: &str,
-    ) -> Result<(
-        Option<String>,
-        Arc<super::super::input_evidence_budget::BudgetViewGuard>,
-    )> {
+    ) -> Result<Option<String>> {
         let root = self.capture_published_root()?;
         let tasks = self.capture_reply_tasks(lease, message_id)?;
         let work = root
@@ -167,25 +163,7 @@ impl RuntimeMutation {
         let request = super::super::task_reads::reply_work_request(&tasks, message_id)?;
         let work = work.capture(&request)?;
         let owner = super::super::task_reads::reply_work_owner(&tasks, &work, message_id)?;
-        let (_, _records, _bytes) = self.context_input_evidence_policy()?;
-        let estimate = super::super::input_evidence_budget::serialized_bytes(&owner)?
-            .checked_add(128)
-            .and_then(|n| n.checked_mul(8))
-            .context("reply Work owner bytes overflow")?;
-
-        let guard = self
-            .runtime
-            .inner
-            .input_evidence_budget
-            .register_owned_bytes(
-                &tasks.scope,
-                super::super::input_evidence_budget::InputMemoryCategory::Pins,
-                super::super::input_evidence_budget::OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: estimate,
-                },
-            )?;
-        Ok((owner.map(str::to_owned), guard))
+        Ok(owner.map(str::to_owned))
     }
 
     /// Materialization choice only; the command's frozen business digest is unchanged.
@@ -201,13 +179,11 @@ impl RuntimeMutation {
                 .is_none_or(|tasks| tasks.scope() == &scope),
             "owner Task request scope differs"
         );
-        let queries = self.runtime.inner.task_queries.snapshot(
-            &scope,
-            self.reservations[self.primary_index].owner_epoch(),
-            &self.runtime.inner.input_evidence_budget,
-            record_limit,
-            byte_limit,
-        )?;
+        let queries = self
+            .runtime
+            .inner
+            .task_queries
+            .snapshot(&scope, self.reservations[self.primary_index].owner_epoch())?;
         let activation = self
             .base
             .state
@@ -228,29 +204,6 @@ impl RuntimeMutation {
                 && coverage.unsettled_complete && coverage.unsettled_result_ids.contains(id),
                 "current Task activation differs from complete unsettled metadata");
         }
-        let count = ids.map_or(0, BTreeSet::len);
-        let metadata = super::super::input_evidence_budget::serialized_bytes(&ids)?
-            .checked_add(
-                u64::try_from(count)?
-                    .checked_mul(256)
-                    .context("current Task selector nodes overflow")?,
-            )
-            .and_then(|bytes| bytes.checked_add(128))
-            .and_then(|bytes| bytes.checked_mul(4))
-            .context("current Task selector bytes overflow")?;
-
-        let mandatory = self
-            .runtime
-            .inner
-            .input_evidence_budget
-            .register_owned_bytes(
-                &scope,
-                super::super::input_evidence_budget::InputMemoryCategory::Candidate,
-                super::super::input_evidence_budget::OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: metadata,
-                },
-            )?;
         // The prior coverage's required_keys are a past observation, not an
         // immortal query role. Current active/unsettled frontiers stay complete.
         let mut required_keys = queries.selection.required_keys.clone();
@@ -271,10 +224,7 @@ impl RuntimeMutation {
                 record_limit,
                 byte_limit,
             },
-            OwnerTaskRequestMaterial {
-                _queries: queries,
-                _mandatory: mandatory,
-            },
+            OwnerTaskRequestMaterial { _queries: queries },
         ))
     }
 

@@ -95,7 +95,6 @@ impl Fixture {
         let witness = MutationWitness::input_mutation(
             command.descriptor().command_nonce().into(),
             OriginalInputMutationAttempt::new(command.descriptor().clone()),
-            Vec::new(),
         )?;
         let mut reservation = self.owner.try_reserve()?;
         MutationReservation::begin_all_with_witness(

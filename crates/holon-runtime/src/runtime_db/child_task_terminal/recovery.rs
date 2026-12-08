@@ -1,18 +1,14 @@
 //! One fresh view of the exact finished child terminal receipt and all its owners.
 use super::*;
-use crate::runtime::{
-    input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
-    OriginalChildTaskProducer,
-};
+use crate::runtime::{input_evidence_budget::InputEvidenceBudgetLedger, OriginalChildTaskProducer};
 use crate::runtime_db::{
     input_mutation_receipts::{
-        with_fresh_input_mutation_preparation_and_preflight, InputMutationReceipt,
-        InputMutationResolution, InputMutationResult, OriginalInputMutationAttempt,
+        with_fresh_input_mutation_preparation, InputMutationReceipt, InputMutationResolution,
+        InputMutationResult, OriginalInputMutationAttempt,
     },
     task_snapshot::TaskDomainLoadRequest,
 };
 use rusqlite::Transaction;
-use std::sync::Arc;
 
 pub(crate) struct OriginalChildTerminalRecovery {
     attempt: OriginalInputMutationAttempt,
@@ -21,7 +17,6 @@ pub(crate) struct OriginalChildTerminalRecovery {
         InputEvidenceScope,
         super::super::command_task_terminal::CommandTaskOwnerObservation,
     )>,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 impl OriginalChildTerminalRecovery {
     pub(crate) fn matches_original(&self, attempt: &OriginalInputMutationAttempt) -> bool {
@@ -89,7 +84,6 @@ impl super::super::RuntimeDb {
             &mut OriginalChildTerminalRecoveryMaterial<'_, '_, '_>,
         ) -> Result<T>,
     ) -> Result<Option<(OriginalChildTerminalRecovery, T)>> {
-        source.validate_material_ledger(ledger)?;
         ensure!(
             attempt.prepared().family() == InputMutationFamily::Task
                 && attempt
@@ -98,138 +92,53 @@ impl super::super::RuntimeDb {
                     .contains(&source.address().scope),
             "child terminal recovery lacks original Task scope"
         );
-        let material = std::cell::RefCell::new(
-            super::super::task_status_metadata::PhaseMaterial::new(request),
-        );
-        let guards = std::cell::RefCell::new(Vec::new());
-        with_fresh_input_mutation_preparation_and_preflight(
-            self,
-            attempt,
-            |tx| {
-                let mut phase = material.borrow_mut();
-                let (receipt_guards, bytes, records) = super::child_receipt_material_tx(
-                    tx,
-                    attempt.prepared(),
-                    &source.address().scope,
-                    &phase.remaining()?,
-                    ledger,
-                )?;
-                phase.include(bytes, records)?;
-                let raw = receipt_guards
-                    .first()
-                    .context("Child raw receipt guard missing")?
-                    .clone();
-                guards.borrow_mut().extend(receipt_guards);
-                Ok(raw)
-            },
-            |tx, resolution| {
-                let InputMutationResolution::Present(receipt) = resolution else {
-                    return Ok(None);
-                };
-                let InputMutationResult::ChildTaskTerminal { ack } = &receipt.outcome.result else {
-                    return Ok(None);
-                };
-                ack.validate(attempt.prepared())?;
-                ensure!(
-                    &ack.original == source.address(),
-                    "fresh child receipt returned another original lease"
-                );
-                let mut phase = material.borrow_mut();
-                let group_bytes = attempt
-                    .prepared()
-                    .scopes()
-                    .iter()
-                    .try_fold(256usize, |n, s| {
-                        n.checked_add(s.agent_id.len() + 256)
-                            .context("child fresh owner group overflow")
-                    })?
-                    .checked_mul(8)
-                    .context("child fresh owner copies overflow")?;
-                let group_count = attempt
-                    .prepared()
-                    .scopes()
-                    .len()
-                    .checked_mul(8)
-                    .context("child fresh owner count overflow")?;
-                let guard = super::super::command_task_terminal::charge_material(
-                    &source.address().scope,
-                    group_bytes,
-                    group_count,
-                    &phase.remaining()?,
-                    ledger,
-                )?;
-                phase.include(group_bytes, group_count)?;
-                guards.borrow_mut().push(guard);
-                let mut owners = Vec::with_capacity(attempt.prepared().scopes().len());
-                for scope in attempt.prepared().scopes() {
-                    let raw:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)",[&scope.agent_id],|r|r.get(0))?;
-                    let bytes = raw
-                        .checked_add(scope.agent_id.len() + 256)
-                        .and_then(|n| n.checked_mul(8))
-                        .context("child fresh identity material overflow")?;
-                    let owner = super::super::command_task_terminal::observe_original_owner_tx(
-                        tx,
-                        scope,
-                        &phase.remaining()?,
-                        ledger,
-                    )?;
-                    phase.include(bytes, 8)?;
-                    owners.push((scope.clone(), owner));
-                }
-                let mut evidence = OriginalChildTerminalRecovery {
-                    attempt: attempt.clone(),
-                    receipt,
-                    owners,
-                    _guards: guards.borrow_mut().drain(..).collect(),
-                };
-                let request = phase.remaining()?;
-                let view = OriginalChildTerminalReadView {
-                    tx,
-                    evidence: &evidence,
-                };
-                let mut reader = OriginalChildTerminalRecoveryMaterial {
-                    view: &view,
-                    request: &request,
-                    ledger,
-                    material: super::super::task_snapshot::read_preparation::TaskReadMaterial::new(
-                        &source.address().scope,
-                        &request,
-                        Some(ledger),
-                    ),
-                };
-                let value = read(tx, &view, &mut reader)?;
-                evidence._guards.extend(reader.material.into_guards());
-                Ok(Some((evidence, value)))
-            },
-        )
+        with_fresh_input_mutation_preparation(self, attempt, |tx, resolution| {
+            let InputMutationResolution::Present(receipt) = resolution else {
+                return Ok(None);
+            };
+            let InputMutationResult::ChildTaskTerminal { ack } = &receipt.outcome.result else {
+                return Ok(None);
+            };
+            ack.validate(attempt.prepared())?;
+            ensure!(
+                &ack.original == source.address(),
+                "fresh child receipt returned another original lease"
+            );
+            let mut owners = Vec::with_capacity(attempt.prepared().scopes().len());
+            for scope in attempt.prepared().scopes() {
+                let owner =
+                    super::super::command_task_terminal::observe_original_owner_tx(tx, scope)?;
+                owners.push((scope.clone(), owner));
+            }
+            let evidence = OriginalChildTerminalRecovery {
+                attempt: attempt.clone(),
+                receipt,
+                owners,
+            };
+            let view = OriginalChildTerminalReadView {
+                tx,
+                evidence: &evidence,
+            };
+            let mut reader = OriginalChildTerminalRecoveryMaterial {
+                view: &view,
+                request,
+                ledger,
+            };
+            let value = read(tx, &view, &mut reader)?;
+            Ok(Some((evidence, value)))
+        })
     }
 }
 
-/// This callback-only reader exposes no general TaskReadMaterial or new body grant.
 /// Every State/head acquisition is limited by the exact original fresh receipt.
 pub(crate) struct OriginalChildTerminalRecoveryMaterial<'a, 'tx, 'conn> {
     view: &'a OriginalChildTerminalReadView<'tx, 'conn>,
     request: &'a TaskDomainLoadRequest,
     ledger: &'a InputEvidenceBudgetLedger,
-    material: super::super::task_snapshot::read_preparation::TaskReadMaterial<'a>,
 }
 impl OriginalChildTerminalRecoveryMaterial<'_, '_, '_> {
     pub(crate) fn request(&self) -> &TaskDomainLoadRequest {
         self.request
-    }
-    pub(crate) fn observe_known_slots(&mut self, tx: &Transaction<'_>) -> Result<()> {
-        let scope = match &self.view.receipt().outcome.result {
-            InputMutationResult::ChildTaskTerminal { ack } => &ack.original.scope,
-            _ => unreachable!(),
-        };
-        self.view.validate_tx(tx, scope)?;
-        let count = self.view.receipt().prepared.scopes().len();
-        self.material.charge_ids(
-            count
-                .checked_mul(512)
-                .context("child Known slots overflow")?,
-            count,
-        )
     }
     pub(crate) fn read_primary_state(
         &mut self,
@@ -245,88 +154,7 @@ impl OriginalChildTerminalRecoveryMaterial<'_, '_, '_> {
             self.view.mode(scope)? == ChildTaskTerminalInstallMode::Current,
             "child primary State is unavailable"
         );
-        let bytes:usize=tx.query_row("SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(current_run_id AS BLOB)),0) FROM agent_states WHERE agent_id=?1",[&scope.agent_id],|r|r.get(0))?;
-        self.material.charge_ids(
-            bytes
-                .checked_add(256)
-                .and_then(|n| n.checked_mul(2))
-                .context("child fresh State material overflow")?,
-            2,
-        )?;
-        let nodes: usize = tx.query_row(
-            "SELECT COUNT(*) FROM agent_states s,json_tree(s.payload_json) WHERE s.agent_id=?1",
-            [&scope.agent_id],
-            |row| row.get(0),
-        )?;
-        self.material.charge_ids(
-            nodes
-                .checked_mul(2 * 256)
-                .context("child fresh State node bytes overflow")?,
-            nodes
-                .checked_mul(2)
-                .context("child fresh State nodes overflow")?,
-        )?;
-        let (state, _guard) = super::super::command_task_terminal::read_original_state_tx(
-            tx,
-            scope,
-            self.request,
-            self.ledger,
-        )?;
-        // The shared eight-copy material remains until the entire group publishes.
-        Ok(state)
-    }
-    pub(crate) fn observe_primary_selectors(&mut self, tx: &Transaction<'_>) -> Result<()> {
-        let InputMutationResult::ChildTaskTerminal { ack } = &self.view.receipt().outcome.result
-        else {
-            unreachable!()
-        };
-        self.view.validate_tx(tx, &ack.original.scope)?;
-        let keys = &self
-            .view
-            .receipt()
-            .outcome
-            .scopes
-            .iter()
-            .find(|outcome| outcome.scope == ack.original.scope)
-            .context("child primary selector outcome missing")?
-            .install_keys;
-        let count = keys
-            .work_items
-            .len()
-            .checked_add(keys.wait_conditions.len())
-            .and_then(|n| n.checked_add(keys.continuations.len()))
-            .and_then(|n| n.checked_add(keys.tasks.len()))
-            .and_then(|n| n.checked_add(keys.task_result_settlements.len()))
-            .context("child recovery selectors overflow")?;
-        let bytes = usize::try_from(crate::runtime::input_evidence_budget::serialized_bytes(
-            keys,
-        )?)?
-        .checked_add(
-            count
-                .checked_mul(256)
-                .context("child selector slots overflow")?,
-        )
-        .and_then(|n| n.checked_mul(2))
-        .context("child selector copies overflow")?;
-        self.material.charge_ids(
-            bytes,
-            count
-                .checked_mul(2)
-                .context("child selector count overflow")?,
-        )
-    }
-    pub(crate) fn observe_queue_metadata(
-        &mut self,
-        tx: &Transaction<'_>,
-        bytes: usize,
-        count: usize,
-    ) -> Result<()> {
-        let InputMutationResult::ChildTaskTerminal { ack } = &self.view.receipt().outcome.result
-        else {
-            unreachable!()
-        };
-        self.view.validate_tx(tx, &ack.original.scope)?;
-        self.material.charge_ids(bytes, count)
+        super::super::command_task_terminal::read_original_state_tx(tx, scope)
     }
     pub(crate) fn read_primary_input_domains(
         &mut self,
@@ -348,7 +176,6 @@ impl OriginalChildTerminalRecoveryMaterial<'_, '_, '_> {
             work,
             tasks,
             query,
-            &mut self.material,
         )
     }
     pub(crate) fn read_related_status(
@@ -373,13 +200,12 @@ impl OriginalChildTerminalRecoveryMaterial<'_, '_, '_> {
             .iter()
             .find(|row| &row.scope == scope)
             .context("child related ACK absent")?;
-        super::super::task_snapshot::read_child_status_metadata_using_material_tx(
+        super::super::task_snapshot::read_child_status_metadata_for_scope_tx(
             tx,
             scope,
             before,
             related.revision,
             storage_replayed,
-            &mut self.material,
         )
     }
 }

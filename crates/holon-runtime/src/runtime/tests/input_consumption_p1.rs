@@ -691,7 +691,6 @@ impl AgentProvider for ResultFallbackProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: request.material,
             blocks: vec![ModelBlock::Text {
                 text: "result handled".into(),
             }],
@@ -1260,11 +1259,9 @@ impl AgentProvider for BatchProvider {
         if let Some(before_complete) = self.before_complete.lock().await.as_ref() {
             before_complete();
         }
-        let material = request.material.clone();
         self.requests.lock().await.push(request);
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material,
             blocks: vec![ModelBlock::Text {
                 text: "done".into(),
             }],

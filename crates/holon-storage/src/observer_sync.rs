@@ -11,10 +11,9 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
 
-use crate::agent_registry::{relations::AgentRelations, AgentRegistryMaterial};
+use crate::agent_registry::relations::AgentRelations;
 use crate::diagnostics::{StorageDiagnostics, StorageStage};
 use holon_domain::conversation::ConversationSourceKind;
-use holon_domain::ObservationMaterial;
 use holon_domain::{
     AgentCanonicalRelationsProjection, AgentIdentityRecord, AgentKind, AgentOwnership,
     AgentProfilePreset, AgentRegistryStatus, AgentVisibility, AuditEvent,
@@ -70,36 +69,12 @@ pub const PUBLIC_SCOPE_ENTITLEMENT: &str = "public";
 /// `runtime_id`, `event_log_epoch`, and `visibility_policy_generation`
 /// come from the same view as every per-Agent row, so a response built
 /// from this struct never mixes facts from different commits.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentRosterSnapshotRows {
     pub runtime_id: String,
     pub event_log_epoch: String,
     pub visibility_policy_generation: u64,
     pub rows: Vec<AgentRosterRow>,
-    // Release the original caller phase after its owned fields.
-    pub _material: Option<ObservationMaterial>,
-}
-
-impl Clone for AgentRosterSnapshotRows {
-    fn clone(&self) -> Self {
-        let material = self._material.as_ref().map(ObservationMaterial::fork_owned);
-        Self {
-            runtime_id: self.runtime_id.clone(),
-            event_log_epoch: self.event_log_epoch.clone(),
-            visibility_policy_generation: self.visibility_policy_generation,
-            rows: self.rows.clone(),
-            _material: material,
-        }
-    }
-}
-
-impl PartialEq for AgentRosterSnapshotRows {
-    fn eq(&self, other: &Self) -> bool {
-        self.runtime_id == other.runtime_id
-            && self.event_log_epoch == other.event_log_epoch
-            && self.visibility_policy_generation == other.visibility_policy_generation
-            && self.rows == other.rows
-    }
 }
 
 /// One roster member's anchors from the shared read view: the serialized
@@ -135,7 +110,7 @@ pub struct AgentRosterLatestBriefRow {
 /// built from this struct never mixes facts from different commits.
 /// Runtime identity metadata is read by the caller inside the same
 /// transaction and returned alongside.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentProjectionSnapshotRows {
     pub runtime_id: String,
     pub event_log_epoch: String,
@@ -143,30 +118,6 @@ pub struct AgentProjectionSnapshotRows {
     /// `None` when the Agent is not an active public member: unknown,
     /// private, or deleted identities are indistinguishable by design.
     pub row: Option<AgentProjectionSnapshotRow>,
-    // Release the original caller phase after its owned fields.
-    pub _material: Option<ObservationMaterial>,
-}
-
-impl Clone for AgentProjectionSnapshotRows {
-    fn clone(&self) -> Self {
-        let material = self._material.as_ref().map(ObservationMaterial::fork_owned);
-        Self {
-            runtime_id: self.runtime_id.clone(),
-            event_log_epoch: self.event_log_epoch.clone(),
-            visibility_policy_generation: self.visibility_policy_generation,
-            row: self.row.clone(),
-            _material: material,
-        }
-    }
-}
-
-impl PartialEq for AgentProjectionSnapshotRows {
-    fn eq(&self, other: &Self) -> bool {
-        self.runtime_id == other.runtime_id
-            && self.event_log_epoch == other.event_log_epoch
-            && self.visibility_policy_generation == other.visibility_policy_generation
-            && self.row == other.row
-    }
 }
 
 /// Per-Agent projection anchor row. `event_head_seq` doubles as the
@@ -628,11 +579,8 @@ pub fn read_foundations(connection: &Connection) -> Result<ObserverSyncFoundatio
     })
 }
 
-/// Resource and diagnostic hooks supplied by the connection owner.
+/// Diagnostic and reservation probe hooks supplied by the connection owner.
 pub struct ObserverSync {
-    pub material: AgentRegistryMaterial,
-    pub active_material: fn() -> Result<Option<ObservationMaterial>>,
-    pub check_active_budget: fn() -> Result<()>,
     pub write_probe_identity: fn(&Transaction<'_>, &AgentIdentityRecord) -> Result<()>,
     pub diagnostics: &'static StorageDiagnostics,
 }
@@ -891,7 +839,6 @@ impl ObserverSync {
         connection: &Connection,
         agent_id: &str,
     ) -> Result<AgentProjectionSnapshotRows> {
-        let material = (self.active_material)()?;
         let runtime_id = self.read_metadata(connection, "runtime_id")?;
         let event_log_epoch = self.read_metadata(connection, "event_log_epoch")?;
         let visibility_policy_generation: u64 = self
@@ -923,14 +870,11 @@ impl ObserverSync {
                 event_log_epoch,
                 visibility_policy_generation,
                 row: None,
-                _material: material,
             });
         };
-        let canonical_relations = AgentRelations {
-            material: self.material,
-        }
-        .canonical_relations_from_connection(connection, agent_id)?
-        .context("public projection member has no canonical relation projection")?;
+        let canonical_relations = AgentRelations
+            .canonical_relations_from_connection(connection, agent_id)?
+            .context("public projection member has no canonical relation projection")?;
 
         let (oldest, head): (i64, i64) = connection.query_row(
             "SELECT
@@ -1004,10 +948,6 @@ impl ObserverSync {
                 .optional()?
         };
 
-        (self.material.charge_owned_metadata)(
-            agent_id.len().saturating_add(std::mem::size_of::<String>()) as u64,
-            1,
-        )?;
         Ok(AgentProjectionSnapshotRows {
             runtime_id,
             event_log_epoch,
@@ -1025,7 +965,6 @@ impl ObserverSync {
                 latest_transcript_entry_id,
                 latest_brief,
             }),
-            _material: material,
         })
     }
 
@@ -1036,7 +975,6 @@ impl ObserverSync {
         &self,
         connection: &Connection,
     ) -> Result<AgentRosterSnapshotRows> {
-        let material = (self.active_material)()?;
         let runtime_id = self.read_metadata(connection, "runtime_id")?;
         let event_log_epoch = self.read_metadata(connection, "event_log_epoch")?;
         let visibility_policy_generation: u64 = self
@@ -1056,13 +994,7 @@ impl ObserverSync {
                 ))
             })?;
             for row in rows {
-                let member = row?;
-                (self.material.charge_owned_metadata)(
-                    std::mem::size_of::<(String, String, i64, i64)>() as u64,
-                    1,
-                )?;
-                identities.try_reserve(1)?;
-                identities.push(member);
+                identities.push(row?);
             }
         }
 
@@ -1084,11 +1016,6 @@ impl ObserverSync {
             })?;
             for row in rows {
                 let (agent_id, brief_id, created_event_seq, created_at, preview) = row?;
-                (self.material.charge_owned_metadata)(
-                    std::mem::size_of::<(String, AgentRosterLatestBriefRow)>() as u64,
-                    1,
-                )?;
-                latest_briefs.try_reserve(1)?;
                 latest_briefs.insert(
                     agent_id,
                     AgentRosterLatestBriefRow {
@@ -1113,11 +1040,6 @@ impl ObserverSync {
             })?;
             for row in rows {
                 let (agent_id, payload, pending) = row?;
-                (self.material.charge_owned_metadata)(
-                    std::mem::size_of::<(String, String, usize)>() as u64,
-                    1,
-                )?;
-                agent_states.try_reserve(1)?;
                 agent_states.insert(agent_id, (payload, pending));
             }
         }
@@ -1125,12 +1047,12 @@ impl ObserverSync {
         let to_seq = |value: i64| -> Result<u64> {
             u64::try_from(value).context("stored audit event sequence is negative")
         };
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(identities.len());
         for (agent_id, identity_json, head, oldest) in identities {
             let (agent_state_json, pending_input_count) = agent_states
                 .remove(&agent_id)
                 .map_or((None, 0), |(payload, pending)| (Some(payload), pending));
-            let row = AgentRosterRow {
+            rows.push(AgentRosterRow {
                 event_head_seq: to_seq(head)?,
                 oldest_retained_seq: to_seq(oldest)?,
                 latest_brief: latest_briefs.remove(&agent_id),
@@ -1138,17 +1060,13 @@ impl ObserverSync {
                 pending_input_count,
                 agent_id,
                 identity_json,
-            };
-            (self.material.charge_owned_metadata)(std::mem::size_of::<AgentRosterRow>() as u64, 1)?;
-            rows.try_reserve(1)?;
-            rows.push(row);
+            });
         }
         Ok(AgentRosterSnapshotRows {
             runtime_id,
             event_log_epoch,
             visibility_policy_generation,
             rows,
-            _material: material,
         })
     }
 
@@ -1228,7 +1146,6 @@ impl ObserverSync {
                     reason,
                     source: "trusted_append",
                 };
-                self.material.admit_serialized_value(&detail)?;
                 let detail = serde_json::to_string(&detail)?;
                 connection.execute(
                     "UPDATE observer_sync_capability_verifications
@@ -1269,10 +1186,6 @@ impl ObserverSync {
         connection: &Connection,
         agent_id: Option<&str>,
     ) -> Result<AgentEventRecoveryWindow> {
-        (self.material.charge_owned_metadata)(
-            u64::try_from(agent_id.map_or(4, |id| id.len().saturating_add(6)))?,
-            1,
-        )?;
         let scope_key = crate::sequences::audit_event_sequence_scope(agent_id);
         let mut statement = connection.prepare(
             "SELECT
@@ -1291,14 +1204,6 @@ impl ObserverSync {
         let epoch = row.get_ref(0)?.as_str()?;
         let oldest: i64 = row.get(1)?;
         let head: i64 = row.get(2)?;
-        (self.material.charge_owned_metadata)(
-            u64::try_from(
-                epoch
-                    .len()
-                    .saturating_add(std::mem::size_of::<AgentEventRecoveryWindow>()),
-            )?,
-            1,
-        )?;
         Ok(AgentEventRecoveryWindow {
             event_log_epoch: epoch.to_owned(),
             oldest_retained_seq: u64::try_from(oldest)
@@ -1309,7 +1214,6 @@ impl ObserverSync {
     }
 
     fn verification_success_detail(&self, detail: &impl serde::Serialize) -> Result<String> {
-        self.material.admit_serialized_value(detail)?;
         Ok(serde_json::to_string(detail)?)
     }
 
@@ -1334,7 +1238,6 @@ impl ObserverSync {
             error: ErrorText(error),
             source,
         };
-        self.material.admit_serialized_value(&detail)?;
         Ok(serde_json::to_string(&detail)?)
     }
 
@@ -1477,13 +1380,6 @@ impl ObserverSync {
         let text = value.as_str().map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(column, value.data_type(), Box::new(error))
         })?;
-        (self.material.charge_owned_metadata)(
-            text.len().saturating_add(std::mem::size_of::<String>()) as u64,
-            1,
-        )
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(column, value.data_type(), Box::new(error))
-        })?;
         Ok(text.to_owned())
     }
 
@@ -1579,20 +1475,6 @@ impl ObserverSync {
     }
 
     fn inventory_diagnostic(&self, arguments: std::fmt::Arguments<'_>) -> Result<String> {
-        struct Bytes(usize);
-        impl std::fmt::Write for Bytes {
-            fn write_str(&mut self, value: &str) -> std::fmt::Result {
-                self.0 = self.0.saturating_add(value.len());
-                Ok(())
-            }
-        }
-        let mut bytes = Bytes(0);
-        std::fmt::write(&mut bytes, arguments)?;
-        // Admit the formatted String and its destination list slot together.
-        (self.material.charge_owned_metadata)(
-            bytes.0.saturating_add(2 * std::mem::size_of::<String>()) as u64,
-            2,
-        )?;
         Ok(std::fmt::format(arguments))
     }
 
@@ -1600,17 +1482,6 @@ impl ObserverSync {
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<String> {
-        let year = chrono::Datelike::year(&now);
-        let year_bytes = if (0..=9999).contains(&year) {
-            4
-        } else {
-            (year.unsigned_abs().ilog10() as usize + 1).max(4) + 1
-        };
-        // UTC RFC3339 milliseconds: year plus "-MM-DDTHH:MM:SS.sssZ".
-        (self.material.charge_owned_metadata)(
-            (year_bytes + 20 + std::mem::size_of::<String>()) as u64,
-            1,
-        )?;
         Ok(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
     }
 
@@ -1627,10 +1498,6 @@ impl ObserverSync {
              VALUES (?1, 'retired', ?2, NULL, 'verification_probe')",
             rusqlite::params![probe_id, now],
         )?;
-        (self.material.charge_owned_metadata)(
-            (probe_id.len() + std::mem::size_of::<String>()) as u64,
-            1,
-        )?;
         let mut probe = AgentIdentityRecord::new(
             probe_id,
             AgentKind::Named,
@@ -1641,11 +1508,9 @@ impl ObserverSync {
             None,
         );
         let availability_write = (self.write_probe_identity)(&transaction, &probe);
-        (self.check_active_budget)()?;
         let rejected_availability_write = availability_write.is_err();
         probe.status = AgentRegistryStatus::Deleted;
         let tombstone_write = (self.write_probe_identity)(&transaction, &probe);
-        (self.check_active_budget)()?;
         let accepted_tombstone_write = tombstone_write.is_ok();
         transaction.rollback()?;
         Ok(rejected_availability_write && accepted_tombstone_write)
@@ -1659,7 +1524,6 @@ impl ObserverSync {
         while let Some(row) = rows.next()? {
             let row_agent_id = row.get_ref(0)?.as_str()?;
             let payload_json = row.get_ref(1)?.as_str()?;
-            (self.material.admit_json_payload)(payload_json)?;
             let payload = serde_json::from_str::<serde_json::Value>(payload_json).ok();
             let payload_agent_id = payload
                 .as_ref()
@@ -1680,10 +1544,6 @@ impl ObserverSync {
             .next()?
             .ok_or_else(|| anyhow::anyhow!("runtime metadata key {key} is missing"))?;
         let value = row.get_ref(0)?.as_str()?;
-        (self.material.charge_owned_metadata)(
-            value.len().saturating_add(std::mem::size_of::<String>()) as u64,
-            1,
-        )?;
         Ok(value.to_owned())
     }
 }

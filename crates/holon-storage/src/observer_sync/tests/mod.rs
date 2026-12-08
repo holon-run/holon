@@ -8,12 +8,9 @@ mod inventory;
 mod projection_members;
 mod state_identity;
 
-use crate::tests::{seed_runtime_metadata, write_identity, MATERIAL};
+use crate::tests::{seed_runtime_metadata, write_identity};
 
 const SYNC: ObserverSync = ObserverSync {
-    material: MATERIAL,
-    active_material: || Ok(None),
-    check_active_budget: || Ok(()),
     write_probe_identity: write_identity,
     diagnostics: &NO_DIAGNOSTICS,
 };

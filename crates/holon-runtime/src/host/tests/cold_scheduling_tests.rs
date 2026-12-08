@@ -24,8 +24,6 @@ impl AgentProvider for FailedColdStateProvider {
 
 #[tokio::test]
 async fn cold_scheduler_error_posture_never_reads_event_bodies() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-
     let (_home, host) = test_host();
     let identity = host.ensure_default_agent_identity()?;
     let state = AgentState::new(&identity.agent_id);
@@ -54,66 +52,22 @@ async fn cold_scheduler_error_posture_never_reads_event_bodies() -> Result<()> {
     let storage = host
         .agent_storage_read_only(&identity.agent_id)
         .map_err(|error| anyhow!("{error:?}"))?;
-    let scope = InputEvidenceScope {
-        agent_id: identity.agent_id.clone(),
-        identity_incarnation: identity.incarnation,
-    };
-    let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
-    let phase = ResourceReadMaterial::new(&host.inner.input_evidence_budget, &scope)?;
-    let projection = crate::runtime::SchedulerProjection::from_state_with_scheduling_observation(
-        &storage,
-        &state,
-        Default::default(),
-        0,
-        &phase,
-    )?;
+    let projection =
+        crate::runtime::SchedulerProjection::from_state_with_shared_scheduling_observation(
+            &storage,
+            &state,
+            &Default::default(),
+            0,
+        )?;
     assert!(projection.runtime_error);
-    phase.finish()?;
-    let first = phase.guard()?;
-    let last = first.clone();
-    let held = host.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > baseline);
-    drop((phase, projection, first));
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
-    drop(last);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
-    let failed = ResourceReadMaterial::with_test_limits(
-        &host.inner.input_evidence_budget,
-        &scope,
-        64 * 1024 * 1024,
-        64,
-    )?;
-    for _ in 0..2 {
-        assert!(
-            crate::runtime::SchedulerProjection::from_state_with_scheduling_observation(
-                &storage,
-                &state,
-                Default::default(),
-                0,
-                &failed,
-            )
-            .is_err()
-        );
-        assert!(failed.finish().is_err());
-    }
-    drop(failed);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
+    drop(projection);
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     host.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn cold_lightweight_owned_state_keeps_rich_fields_and_original_holder() -> Result<()> {
+async fn cold_lightweight_owned_state_keeps_rich_fields() -> Result<()> {
     for status in [
         AgentStatus::AwakeIdle,
         AgentStatus::Asleep,
@@ -137,7 +91,6 @@ async fn cold_lightweight_owned_state_keeps_rich_fields_and_original_holder() ->
             .agent_states()
             .initialize_cold_for_fixture(&state, identity.incarnation)?;
         let expected_wire = serde_json::to_value(&state)?;
-        let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
         let projection = host
             .local_agent_lightweight_projection(&identity.agent_id)
             .await
@@ -147,27 +100,13 @@ async fn cold_lightweight_owned_state_keeps_rich_fields_and_original_holder() ->
             projection.lifecycle,
             AgentLifecycleHint::from_status(&identity.agent_id, status)
         );
-        assert!(projection._scheduling_material.is_some());
         assert_eq!(projection.active_task_count, 0);
         assert!(crate::http_dto::SlimAgentDto::from(&projection)
             .active_children
             .is_empty());
-        let held = host.inner.input_evidence_budget.report()?.observed_bytes;
-        assert!(held > baseline);
-        let first = Arc::new(projection);
-        let last = first.clone();
-        drop(first);
-        assert_eq!(serde_json::to_value(&last.agent)?, expected_wire);
-        assert_eq!(
-            host.inner.input_evidence_budget.report()?.observed_bytes,
-            held
-        );
+        assert_eq!(serde_json::to_value(&projection.agent)?, expected_wire);
         assert!(host.inner.runtimes.read().await.agents.is_empty());
-        drop(last);
-        assert_eq!(
-            host.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
+        drop(projection);
         assert_eq!(
             host.runtime_db()
                 .agent_states()
@@ -183,20 +122,13 @@ async fn cold_lightweight_owned_state_keeps_rich_fields_and_original_holder() ->
 async fn cold_lightweight_owned_state_keeps_empty_fallback_and_rejection() -> Result<()> {
     let (_home, host) = test_host();
     let identity = host.ensure_default_agent_identity()?;
-    let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
     let projection = host
         .local_agent_lightweight_projection(&identity.agent_id)
         .await
         .map_err(|error| anyhow!("{error:?}"))?;
     assert_eq!(projection.agent, stopped_unloaded_agent(&identity.agent_id));
     assert!(!projection.lifecycle.accepts_external_messages);
-    assert!(projection._scheduling_material.is_some());
-    assert!(host.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     drop(projection);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     let timer = TimerRecord {
         paused_remaining_ms: None,
         schedule_generation: 0,
@@ -230,10 +162,6 @@ async fn cold_lightweight_owned_state_keeps_empty_fallback_and_rejection() -> Re
         )),
         "{error:?}"
     );
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     assert!(host
         .runtime_db()
@@ -245,8 +173,7 @@ async fn cold_lightweight_owned_state_keeps_empty_fallback_and_rejection() -> Re
 }
 
 #[tokio::test]
-async fn cold_host_observed_trigger_borrow_preserves_all_three_consumers_and_holder() -> Result<()>
-{
+async fn cold_host_observed_trigger_borrow_preserves_all_three_consumers() -> Result<()> {
     let (_home, host) = test_host();
     let config = host.config().as_ref().clone();
     let runtime = host.default_runtime().await?;
@@ -265,52 +192,33 @@ async fn cold_host_observed_trigger_borrow_preserves_all_three_consumers_and_hol
     drop(host);
 
     let cold = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
-    let baseline = cold.inner.input_evidence_budget.report()?.observed_bytes;
-    let summary = Arc::new(
-        cold.local_agent_summary(&id)
-            .await
-            .map_err(|e| anyhow!("{e:?}"))?,
-    );
+    let summary = cold
+        .local_agent_summary(&id)
+        .await
+        .map_err(|e| anyhow!("{e:?}"))?;
     assert_eq!(summary.agent.id, id);
     assert_eq!(summary.active_external_triggers.len(), 1);
     assert_eq!(
         summary.active_external_triggers[0].external_trigger_id,
         expected.external_trigger_id
     );
-    let held = cold.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > baseline);
-    let last = summary.clone();
-    drop(summary);
-    let wire = serde_json::to_value(last.as_ref())?;
+    let wire = serde_json::to_value(&*summary)?;
     assert_eq!(
         wire["active_external_triggers"][0]["external_trigger_id"],
         expected.external_trigger_id
     );
-    assert_eq!(
-        cold.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
     assert!(cold.inner.runtimes.read().await.agents.is_empty());
-    drop((last, wire));
-    assert_eq!(
-        cold.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
+    drop((summary, wire));
 
     let light = cold
         .local_agent_lightweight_projection(&id)
         .await
         .map_err(|e| anyhow!("{e:?}"))?;
     assert_eq!(light.agent.id, id);
-    assert!(cold.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     let state_wire = serde_json::to_value(&light.agent)?;
     assert_eq!(state_wire["id"], id);
     assert!(cold.inner.runtimes.read().await.agents.is_empty());
     drop((light, state_wire));
-    assert_eq!(
-        cold.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
 
     let projection = cold
         .operator_agent_state_projection(&id, 0, 0)
@@ -318,24 +226,10 @@ async fn cold_host_observed_trigger_borrow_preserves_all_three_consumers_and_hol
         .map_err(|e| anyhow!("{e:?}"))?;
     assert_eq!(projection.source, AgentStateProjectionSource::Storage);
     assert_eq!(projection.external_triggers, [expected.clone()]);
-    assert!(projection.material._scheduling.is_some());
-    let held = cold.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > baseline);
-    let first = Arc::new(projection);
-    let last = first.clone();
-    drop(first);
-    let wire = serde_json::to_value(&last.external_triggers)?;
+    let wire = serde_json::to_value(&projection.external_triggers)?;
     assert_eq!(wire, serde_json::to_value([expected])?);
-    assert_eq!(
-        cold.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
     assert!(cold.inner.runtimes.read().await.agents.is_empty());
-    drop((last, wire));
-    assert_eq!(
-        cold.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
+    drop((projection, wire));
     cold.shutdown().await?;
     Ok(())
 }
@@ -432,7 +326,6 @@ async fn cold_host_timestamp_order_matches_repository_millis_through_last_holder
             .context("fixture final state")?;
         register_scheduling_writes_tx(tx, &proof, &keys, &state, &request)
     })?);
-    assert_eq!(fixture_ledger.report()?.observed_bytes, 0);
     drop(storage);
     timers.sort_by(|a, b| {
         timestamp(timer_updated_at(b))
@@ -447,37 +340,23 @@ async fn cold_host_timestamp_order_matches_repository_millis_through_last_holder
     });
     let cold = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let identity = cold.active_agent_identity(&agent_id)?;
-    let baseline = cold.inner.input_evidence_budget.report()?.observed_bytes;
     for limit in [0, 1, 3, 9] {
         let mut expected = timers[..limit].to_vec();
         expected.reverse();
         let read = cold.acquire_cold_scheduling_query(&identity, limit).await?;
         assert_eq!(read.timers, expected);
         assert_eq!(read.triggers, triggers);
-        let held = cold.inner.input_evidence_budget.report()?.observed_bytes;
-        assert!(held > baseline);
-        let first = Arc::new(read);
-        let last = first.clone();
-        drop(first);
-        let wire = serde_json::to_value((&last.timers, &last.triggers))?;
+        let wire = serde_json::to_value((&read.timers, &read.triggers))?;
         assert_eq!(wire, serde_json::to_value((&expected, &triggers))?);
-        assert_eq!(
-            cold.inner.input_evidence_budget.report()?.observed_bytes,
-            held
-        );
         assert!(cold.inner.runtimes.read().await.agents.is_empty());
-        drop((wire, last));
-        assert_eq!(
-            cold.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
+        drop((wire, read));
     }
     cold.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn cold_host_output_vectors_keep_typed_capacity_and_last_original_material() -> Result<()> {
+async fn cold_host_output_vectors_keep_typed_capacity() -> Result<()> {
     let (_home, host) = test_host();
     let config = host.config().as_ref().clone();
     let runtime = host.default_runtime().await?;
@@ -495,28 +374,14 @@ async fn cold_host_output_vectors_keep_typed_capacity_and_last_original_material
     drop(host);
     let cold = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let identity = cold.active_agent_identity(&agent_id)?;
-    let baseline = cold.inner.input_evidence_budget.report()?.observed_bytes;
     let read = cold.acquire_cold_scheduling_query(&identity, 3).await?;
     assert_eq!((read.timers.len(), read.timers.capacity()), (3, 3));
     assert_eq!((read.triggers.len(), read.triggers.capacity()), (1, 1));
-    let held = cold.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > baseline);
-    let first = Arc::new(read);
-    let last = first.clone();
-    drop(first);
-    let wire = serde_json::to_value((&last.timers, &last.triggers))?;
+    let wire = serde_json::to_value((&read.timers, &read.triggers))?;
     assert_eq!(wire[0].as_array().unwrap().len(), 3);
     assert_eq!(wire[1].as_array().unwrap().len(), 1);
-    assert_eq!(
-        cold.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
     assert!(cold.inner.runtimes.read().await.agents.is_empty());
-    drop((wire, last));
-    assert_eq!(
-        cold.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
+    drop((wire, read));
     cold.shutdown().await?;
     Ok(())
 }
@@ -541,7 +406,6 @@ async fn cold_host_projects_actual_qualified_timer_and_trigger_without_activatio
     drop(host);
     let cold = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     assert!(cold.inner.runtimes.read().await.agents.is_empty());
-    let baseline = cold.inner.input_evidence_budget.report()?.observed_bytes;
     let projection = cold
         .operator_agent_state_projection(&scope.agent_id, 40, 50)
         .await
@@ -555,29 +419,20 @@ async fn cold_host_projects_actual_qualified_timer_and_trigger_without_activatio
         .any(|row| row.external_trigger_id == trigger.external_trigger_id
             && row.target_agent_id == scope.agent_id
             && row.status == ExternalTriggerStatus::Active));
-    assert!(projection.material._scheduling.is_some());
-    assert!(cold.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     let wire = serde_json::to_value((&projection.timers, &projection.external_triggers))?;
     assert_eq!(wire[0][0]["id"], timer.id);
     assert!(cold.inner.runtimes.read().await.agents.is_empty());
     drop(wire);
     drop(projection);
-    assert_eq!(
-        cold.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     cold.shutdown().await?;
     Ok(())
 }
 #[tokio::test]
-async fn no_state_cold_empty_display_checks_canonical_material_and_ignores_shadows() -> Result<()> {
+async fn no_state_cold_empty_display_checks_canonical_material() -> Result<()> {
     for (origin, expect_empty) in [
         ("empty", true),
         ("raw_timer", false),
         ("tombstone", false),
-        ("qualified", true),
-        ("fixed", true),
-        ("import", true),
         ("wake", false),
     ] {
         let (_home, host) = test_host();
@@ -611,13 +466,6 @@ async fn no_state_cold_empty_display_checks_canonical_material_and_ignores_shado
                         rusqlite::params![scope.agent_id, scope.identity_incarnation],
                     )?;
                 }
-                "qualified"=>{tx.execute("INSERT INTO scheduling_domain_records(agent_id,identity_incarnation,family,record_id,revision,availability) VALUES(?1,?2,'timer','known-absent',1,'absent')",rusqlite::params![scope.agent_id,scope.identity_incarnation])?;}
-                "fixed"=>{
-                    tx.execute("INSERT INTO scheduling_fixed_manifests(inventory_id,agent_id,tables_json,member_count,metadata_bytes,content_digest,sealed) VALUES('cold-fixed',?1,'[\"timer\"]',1,128,?2,0)",rusqlite::params![scope.agent_id,"0".repeat(64)])?;
-                    tx.execute("INSERT INTO scheduling_fixed_members(inventory_id,family,record_id,content_digest,projection_digest,status,sort_at,created_at) VALUES('cold-fixed','timer','fixed-absent',?1,?1,'active','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z')",["0".repeat(64)])?;
-                    tx.execute("UPDATE scheduling_fixed_manifests SET sealed=1 WHERE inventory_id='cold-fixed'",[])?;
-                }
-                "import"=>{tx.execute("INSERT INTO scheduling_import_inventory(agent_id,family,record_id,received_digest,content_digest,projection_digest) VALUES(?1,'timer','original-import',?2,?2,?2)",rusqlite::params![scope.agent_id,"0".repeat(64)])?;}
                 "wake"=>{
                     let timer=TimerRecord {
     paused_remaining_ms: None,
@@ -636,7 +484,6 @@ async fn no_state_cold_empty_display_checks_canonical_material_and_ignores_shado
             }
             Ok(())
         })?;
-        let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
         let result = host
             .operator_agent_state_projection(&identity.agent_id, 10, 10)
             .await;
@@ -644,7 +491,6 @@ async fn no_state_cold_empty_display_checks_canonical_material_and_ignores_shado
             let projection = result.map_err(|error| anyhow!("{origin}: {error:?}"))?;
             assert_eq!(projection.agent.agent.status, AgentStatus::Stopped);
             assert!(projection.timers.is_empty() && projection.external_triggers.is_empty());
-            assert!(projection.material._scheduling.is_some());
             drop(projection);
         } else {
             let error = result
@@ -657,10 +503,6 @@ async fn no_state_cold_empty_display_checks_canonical_material_and_ignores_shado
                 "{origin}: {error:?}"
             );
         }
-        assert_eq!(
-            host.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
         assert!(host.inner.runtimes.read().await.agents.is_empty());
         let counts:(u64,u64)=host.runtime_db().connection()?.query_row(
             "SELECT (SELECT COUNT(*) FROM scheduling_domain_current),(SELECT COUNT(*) FROM agent_states)",[],|row|Ok((row.get(0)?,row.get(1)?)))?;
@@ -689,7 +531,6 @@ fn cold_preparation_rejects_corrupt_state_without_quota_and_checks_retired_scope
         Ok(())
     })?;
     let ledger = &host.inner.input_evidence_budget;
-    let baseline = ledger.report()?.observed_bytes;
     let mut small = query_request();
     small.record_limit = 64;
     let error = host
@@ -704,7 +545,6 @@ fn cold_preparation_rejects_corrupt_state_without_quota_and_checks_retired_scope
         ),
         "{error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     host.runtime_db().transaction(|tx| {
         tx.execute("UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',2) WHERE agent_id=?1",[&scope.agent_id])?;
         Ok(())
@@ -721,6 +561,5 @@ fn cold_preparation_rejects_corrupt_state_without_quota_and_checks_retired_scope
         ),
         "{error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     Ok(())
 }

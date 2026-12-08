@@ -1,7 +1,4 @@
 //! Accepted query acquisition and owned Scheduling wire material.
-use super::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-};
 use super::resident_scheduling::{
     CanonicalSchedulingFact, CapturedScheduling, SchedulingCaptureRequest, SchedulingFamily,
     SchedulingKey, SchedulingReadError,
@@ -25,13 +22,6 @@ impl PartialEq for TimerRecordLoan {
 }
 pub(crate) struct SchedulingReadSource {
     _selected: Option<CapturedScheduling>,
-    _owned: Arc<BudgetViewGuard>,
-    _selector: Option<Arc<BudgetViewGuard>>,
-    _read: Vec<Arc<BudgetViewGuard>>,
-    _body: Option<Arc<BudgetViewGuard>>,
-    _work_queue: std::sync::OnceLock<Arc<BudgetViewGuard>>,
-    _scheduler_work: std::sync::OnceLock<Arc<BudgetViewGuard>>,
-    _acquisition: std::sync::OnceLock<Arc<BudgetViewGuard>>,
 }
 impl std::ops::Deref for SchedulingReadMaterial {
     type Target = SchedulingReadSource;
@@ -129,17 +119,6 @@ impl ExternalTriggerRecordLoan {
 pub(super) fn external_trigger_state_snapshot(
     record: &ExternalTriggerRecord,
 ) -> Result<ExternalTriggerStateSnapshot> {
-    crate::diagnostics::resource_io::admit_cloned_value(&(
-        &record.external_trigger_id,
-        &record.target_agent_id,
-        &record.scope,
-        &record.delivery_mode,
-        &record.status,
-        record.delivery_count,
-        record.created_at,
-        record.revoked_at,
-        record.last_delivered_at,
-    ))?;
     Ok(ExternalTriggerStateSnapshot {
         external_trigger_id: record.external_trigger_id.clone(),
         target_agent_id: record.target_agent_id.clone(),
@@ -265,8 +244,6 @@ impl SchedulingRecordsRead {
 pub(crate) struct TimerRecordRead {
     selected: CapturedScheduling,
     key: SchedulingKey,
-    _owned: Arc<BudgetViewGuard>,
-    _selector: Arc<BudgetViewGuard>,
 }
 impl TimerRecordRead {
     pub(crate) fn record(&self) -> Result<Option<&TimerRecord>> {
@@ -285,77 +262,35 @@ impl TimerRecordRead {
 pub(crate) fn project_selected_scheduling_records(
     selected: CapturedScheduling,
     timer_limit: usize,
-    ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
-    byte_limit: usize,
-    record_limit: usize,
-    prior: (usize, usize),
-    read_guards: Vec<Arc<BudgetViewGuard>>,
 ) -> Result<(
     Vec<TimerRecordLoan>,
     Vec<ExternalTriggerRecordLoan>,
     SchedulingReadMaterial,
 )> {
-    project_scheduling_records(
-        selected,
-        timer_limit,
-        ledger,
-        byte_limit,
-        record_limit,
-        prior,
-        read_guards,
-        false,
-        false,
-    )
+    project_scheduling_records(selected, timer_limit, false, false)
 }
 
 pub(crate) fn project_cold_scheduling_records(
     selected: CapturedScheduling,
     timer_limit: usize,
-    ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
-    byte_limit: usize,
-    record_limit: usize,
-    prior: (usize, usize),
-    read_guards: Vec<Arc<BudgetViewGuard>>,
 ) -> Result<(
     Vec<TimerRecordLoan>,
     Vec<ExternalTriggerRecordLoan>,
     SchedulingReadMaterial,
 )> {
-    project_scheduling_records(
-        selected,
-        timer_limit,
-        ledger,
-        byte_limit,
-        record_limit,
-        prior,
-        read_guards,
-        true,
-        false,
-    )
+    project_scheduling_records(selected, timer_limit, true, false)
 }
 
 pub(crate) fn project_state_scheduling_records(
     selected: CapturedScheduling,
     timer_limit: usize,
-    ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
-    read_guards: Vec<Arc<BudgetViewGuard>>,
     cold: bool,
 ) -> Result<(
     Vec<TimerRecordLoan>,
     Vec<ExternalTriggerRecordLoan>,
     SchedulingReadMaterial,
 )> {
-    project_scheduling_records(
-        selected,
-        timer_limit,
-        ledger,
-        0,
-        0,
-        (0, 0),
-        read_guards,
-        cold,
-        true,
-    )
+    project_scheduling_records(selected, timer_limit, cold, true)
 }
 
 // Match repository UTC millisecond text, including signed expanded years and
@@ -493,11 +428,6 @@ fn select_timer_output(
 fn project_scheduling_records(
     selected: CapturedScheduling,
     timer_limit: usize,
-    ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
-    _byte_limit: usize,
-    _record_limit: usize,
-    _prior: (usize, usize),
-    read_guards: Vec<Arc<BudgetViewGuard>>,
     cold: bool,
     active_only: bool,
 ) -> Result<(
@@ -525,93 +455,16 @@ fn project_scheduling_records(
                 )
         };
     let timer_capacity = selected_timers.iter().flatten().count();
-    let mut trigger_capacity = 0usize;
-    let mut bytes = 512u64;
-    for index in selected_timers.iter().flatten() {
-        let timer = timer_at(&selected, *index);
-        bytes = bytes
-            .checked_add(serialized_bytes(timer)?)
-            .context("Timer output bytes overflow")?;
-    }
-    for record in &selected.records {
-        match &record.fact {
-            CanonicalSchedulingFact::ExternalTrigger(trigger)
-                if selected_trigger(&selected, record) =>
-            {
-                bytes = bytes
-                    .checked_add(serialized_bytes(trigger)?)
-                    .context("Trigger output bytes overflow")?;
-                trigger_capacity += 1;
-            }
-            _ => {}
-        }
-    }
-    let count = timer_capacity
-        .checked_add(trigger_capacity)
-        .context("Scheduling output count overflow")?;
-    let slots = timer_capacity
-        .checked_mul(std::mem::size_of::<TimerRecord>())
-        .and_then(|bytes| {
-            trigger_capacity
-                .checked_mul(std::mem::size_of::<ExternalTriggerRecord>())
-                .and_then(|triggers| bytes.checked_add(triggers))
+    let trigger_capacity = selected
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(&record.fact, CanonicalSchedulingFact::ExternalTrigger(_))
+                && selected_trigger(&selected, record)
         })
-        .context("Scheduling output slots overflow")?;
-    let bytes = bytes
-        .checked_add(u64::try_from(slots)?)
-        .and_then(|n| n.checked_mul(4))
-        .context("Scheduling output copies overflow")?;
-    let _records = count
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(4))
-        .context("Scheduling output records overflow")?;
-    let (_retained, _retained_records) = selected.selected_material_estimate()?;
-
-    let owned = ledger.register_owned_bytes(
-        &selected.scope,
-        InputMemoryCategory::Pins,
-        OwnedBytesEstimate {
-            payload_bytes: bytes,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
-    // Cold Host callers have no ambient phase. Keep this synchronous output
-    // boundary explicit and retain the original allowance through consumption.
-    let body_phase = cold
-        .then(|| {
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-                ledger,
-                &selected.scope,
-            )
-        })
-        .transpose()?;
-    let _body_entry = body_phase.as_ref().map(|phase| phase.enter());
-    let loan_slots = timer_capacity
-        .checked_mul(std::mem::size_of::<TimerRecordLoan>())
-        .and_then(|n| {
-            trigger_capacity
-                .checked_mul(std::mem::size_of::<ExternalTriggerRecordLoan>())
-                .and_then(|m| n.checked_add(m))
-        })
-        .and_then(|n| n.checked_add(std::mem::size_of::<SchedulingReadSource>() + 128))
-        .context("Scheduling loan slots overflow")?;
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(loan_slots)?,
-        count
-            .checked_add(1)
-            .context("Scheduling loan count overflow")?,
-    )?;
-    // A detached handle retains all selected bodies and original read/Pins
-    // guards, without constructing a second owning body.
+        .count();
     let source = Arc::new(SchedulingReadSource {
         _selected: Some(selected),
-        _owned: owned,
-        _selector: None,
-        _read: read_guards,
-        _body: body_phase.as_ref().map(|phase| phase.guard()).transpose()?,
-        _work_queue: std::sync::OnceLock::new(),
-        _scheduler_work: std::sync::OnceLock::new(),
-        _acquisition: std::sync::OnceLock::new(),
     });
     let mut timers = Vec::new();
     let mut external_triggers = Vec::new();
@@ -661,27 +514,6 @@ fn project_scheduling_records(
     Ok((timers, external_triggers, SchedulingReadMaterial { source }))
 }
 impl SchedulingReadMaterial {
-    pub(crate) fn with_acquisition_material(self, guard: Arc<BudgetViewGuard>) -> Result<Self> {
-        self._acquisition
-            .set(guard)
-            .map_err(|_| anyhow!("Scheduling acquisition material already attached"))?;
-        Ok(self)
-    }
-
-    pub(crate) fn with_scheduler_work_material(self, guard: Arc<BudgetViewGuard>) -> Result<Self> {
-        self._scheduler_work
-            .set(guard)
-            .map_err(|_| anyhow!("Scheduling scheduler work material already attached"))?;
-        Ok(self)
-    }
-
-    pub(crate) fn with_work_queue_material(self, guard: Arc<BudgetViewGuard>) -> Result<Self> {
-        self._work_queue
-            .set(guard)
-            .map_err(|_| anyhow!("Scheduling Work queue material already attached"))?;
-        Ok(self)
-    }
-
     pub(crate) fn active_timer_count(&self) -> Result<usize> {
         let Some(selected) = self._selected.as_ref() else {
             return Ok(0);
@@ -696,90 +528,22 @@ impl SchedulingReadMaterial {
         ).count())
     }
 
-    pub(crate) fn proven_empty_cold(
-        scope: &super::resident_input_evidence::InputEvidenceScope,
-        ledger: &super::input_evidence_budget::InputEvidenceBudgetLedger,
-        _byte_limit: usize,
-        _record_limit: usize,
-        _usage: (usize, usize),
-        read_guards: Vec<Arc<BudgetViewGuard>>,
-    ) -> Result<Self> {
-        let owned = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: 2048,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(std::mem::size_of::<SchedulingReadSource>() + 128)?,
-            1,
-        )?;
-        Ok(Self {
-            source: Arc::new(SchedulingReadSource {
-                _selected: None,
-                _owned: owned,
-                _selector: None,
-                _read: read_guards,
-                _body: None,
-                _work_queue: std::sync::OnceLock::new(),
-                _scheduler_work: std::sync::OnceLock::new(),
-                _acquisition: std::sync::OnceLock::new(),
-            }),
-        })
+    pub(crate) fn proven_empty_cold() -> Self {
+        Self {
+            source: Arc::new(SchedulingReadSource { _selected: None }),
+        }
     }
 }
 impl RuntimeHandle {
     pub(super) fn scheduling_observation_material(
         &self,
         selected: CapturedScheduling,
-    ) -> Result<SchedulingReadMaterial> {
-        // This view is used only for scalar closure/posture observations.
-        let owned = self.scheduling_output_budget(&selected, 512, 1, 0, 0)?;
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(std::mem::size_of::<SchedulingReadSource>() + 128)?,
-            1,
-        )?;
-        Ok(SchedulingReadMaterial {
+    ) -> SchedulingReadMaterial {
+        SchedulingReadMaterial {
             source: Arc::new(SchedulingReadSource {
                 _selected: Some(selected),
-                _owned: owned,
-                _selector: None,
-                _read: Vec::new(),
-                _body: None,
-                _work_queue: std::sync::OnceLock::new(),
-                _scheduler_work: std::sync::OnceLock::new(),
-                _acquisition: std::sync::OnceLock::new(),
             }),
-        })
-    }
-
-    fn scheduling_output_budget(
-        &self,
-        selected: &CapturedScheduling,
-        bytes: u64,
-        _count: usize,
-        _selector_bytes: u64,
-        _selector_records: usize,
-    ) -> Result<Arc<BudgetViewGuard>> {
-        let (_retained, _retained_count) = selected.selected_material_estimate()?;
-        let limits = self.inner.input_evidence_budget.limits();
-        let _byte_limit = limits
-            .history_per_agent_bytes
-            .checked_add(limits.pending_per_agent_bytes)
-            .context("Scheduling output limit overflow")?
-            .min(64 * 1024 * 1024);
-        let _record_limit = usize::try_from(limits.record_limit)?.min(65536);
-
-        Ok(self.inner.input_evidence_budget.register_owned_bytes(
-            &selected.scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?)
+        }
     }
 
     pub(in crate::runtime) fn scheduling_records_from_capture(
@@ -804,31 +568,10 @@ impl RuntimeHandle {
         timer_limit: usize,
         active_only: bool,
     ) -> Result<SchedulingRecordsRead> {
-        let limits = self.inner.input_evidence_budget.limits();
-        let byte_limit = usize::try_from(
-            limits
-                .history_per_agent_bytes
-                .checked_add(limits.pending_per_agent_bytes)
-                .context("Scheduling output limit overflow")?,
-        )?;
         let (timers, external_triggers, material) = if active_only {
-            project_state_scheduling_records(
-                read.scheduling,
-                timer_limit,
-                &self.inner.input_evidence_budget,
-                Vec::new(),
-                false,
-            )?
+            project_state_scheduling_records(read.scheduling, timer_limit, false)?
         } else {
-            project_selected_scheduling_records(
-                read.scheduling,
-                timer_limit,
-                &self.inner.input_evidence_budget,
-                byte_limit,
-                usize::try_from(limits.record_limit)?,
-                (0, 0),
-                Vec::new(),
-            )?
+            project_selected_scheduling_records(read.scheduling, timer_limit)?
         };
         Ok(SchedulingRecordsRead {
             token: read.token,
@@ -886,21 +629,6 @@ impl RuntimeHandle {
     /// Accepted exact query may prepare only original current/fixed qualification.
     pub(crate) async fn acquire_timer_record_read(&self, id: &str) -> Result<TimerRecordRead> {
         let mut owner = self.begin_mutation().await?;
-        let (_, _record_limit, _byte_limit) = owner.context_input_evidence_policy()?;
-        let scope = owner.input_evidence_scope();
-        let selector_bytes = serialized_bytes(&id)?
-            .checked_add(512)
-            .and_then(|n| n.checked_mul(8))
-            .context("Timer selector material overflow")?;
-
-        let selector = self.inner.input_evidence_budget.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: selector_bytes,
-            },
-        )?;
         let key = SchedulingKey::new(SchedulingFamily::Timer, id);
         let mut request = SchedulingCaptureRequest::current();
         request.required_keys.insert(key.clone());
@@ -933,16 +661,9 @@ impl RuntimeHandle {
             Err(error) => return Err(error),
         }
         let read = owner.capture_scheduling_read(&request)?;
-        let bytes = serialized_bytes(&read.scheduling.timer(id)?)?
-            .checked_add(512)
-            .and_then(|n| n.checked_mul(4))
-            .context("Timer wire material overflow")?;
-        let owned = self.scheduling_output_budget(&read.scheduling, bytes, 4, selector_bytes, 8)?;
         Ok(TimerRecordRead {
             selected: read.scheduling,
             key,
-            _owned: owned,
-            _selector: selector,
         })
     }
 }
@@ -966,7 +687,3 @@ mod trigger_list_read_tests;
 #[cfg(test)]
 #[path = "timer_list_read_tests.rs"]
 mod timer_list_read_tests;
-
-#[cfg(test)]
-#[path = "scheduling_output_material_tests.rs"]
-mod material_tests;

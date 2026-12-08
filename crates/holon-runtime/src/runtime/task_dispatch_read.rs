@@ -239,48 +239,15 @@ pub(in crate::runtime) fn scheduler_recovery_source_required(source: &MessageEnv
 }
 
 pub(crate) fn scheduler_task_request(
-    scope: &super::super::resident_input_evidence::InputEvidenceScope,
     work: &WorkCaptureRequest,
     coverage: Option<&super::super::resident_task::TaskCoverage>,
     recovery_source_ids: Option<&BTreeSet<String>>,
-    ledger: &super::super::input_evidence_budget::InputEvidenceBudgetLedger,
-    _record_limit: usize,
-    _byte_limit: usize,
-) -> Result<(TaskCaptureRequest, Arc<BudgetViewGuard>)> {
+) -> Result<TaskCaptureRequest> {
     let recovery_source_ids = recovery_source_ids.unwrap_or(&work.required_trigger_message_ids);
     anyhow::ensure!(
         recovery_source_ids.is_subset(&work.required_trigger_message_ids),
         "Task recovery selectors differ from the original scheduler sources"
     );
-    // These are the original finite command's Task/Wait addresses, not a new
-    // historical role. Reserve the independent selector before copying IDs.
-    let count = work
-        .required_task_ids
-        .len()
-        .checked_add(recovery_source_ids.len())
-        .context("dispatch Task selector count overflow")?;
-    let bytes = serialized_bytes(&work.required_task_ids)?
-        .checked_add(serialized_bytes(recovery_source_ids)?)
-        .context("dispatch recovery selector bytes overflow")?
-        .checked_add(
-            u64::try_from(count)?
-                .checked_mul(128)
-                .context("dispatch Task selector nodes overflow")?,
-        )
-        .and_then(|n| n.checked_add(256))
-        .and_then(|n| n.checked_mul(8))
-        .context("dispatch Task selector bytes overflow")?;
-
-    let guard = ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: bytes,
-        },
-    )?;
-    // At most one borrowed entry per requested Task. The selector guard is
-    // already live, and the complete Result inventory is traversed only once.
     let invalid: BTreeSet<&str> = coverage
         .into_iter()
         .flat_map(|coverage| {
@@ -304,21 +271,18 @@ pub(crate) fn scheduler_task_request(
                 .map(|row| row.task_id.as_str())
         })
         .collect();
-    Ok((
-        TaskCaptureRequest {
-            include_active: true,
-            include_unsettled: true,
-            terminal_limit: 0,
-            recovery_source_ids: recovery_source_ids.clone(),
-            required_keys: work
-                .required_task_ids
-                .iter()
-                .filter(|id| !invalid.contains(id.as_str()))
-                .map(|id| TaskKey::new(TaskFamily::Task, id))
-                .collect(),
-        },
-        guard,
-    ))
+    Ok(TaskCaptureRequest {
+        include_active: true,
+        include_unsettled: true,
+        terminal_limit: 0,
+        recovery_source_ids: recovery_source_ids.clone(),
+        required_keys: work
+            .required_task_ids
+            .iter()
+            .filter(|id| !invalid.contains(id.as_str()))
+            .map(|id| TaskKey::new(TaskFamily::Task, id))
+            .collect(),
+    })
 }
 
 pub(in crate::runtime) fn dispatch_task_record<'a>(
@@ -627,56 +591,6 @@ pub(in crate::runtime) fn task_result_recovery_delivery<'a>(
 
 // Only borrowed traversal; no encoded body or temporary node vector exists
 // before the plan's independent owned allocation has a guard.
-pub(in crate::runtime) fn dispatch_plan_material(
-    message: &MessageEnvelope,
-    task: Option<&TaskRecord>,
-) -> Result<(u64, u64)> {
-    fn nodes(value: &serde_json::Value) -> Result<u64> {
-        let children = match value {
-            serde_json::Value::Array(values) => values.iter().try_fold(0u64, |n, value| {
-                n.checked_add(nodes(value)?)
-                    .context("dispatch Task array nodes overflow")
-            })?,
-            serde_json::Value::Object(values) => values.values().try_fold(0u64, |n, value| {
-                n.checked_add(nodes(value)?)
-                    .and_then(|n| n.checked_add(1))
-                    .context("dispatch Task object nodes overflow")
-            })?,
-            _ => 0,
-        };
-        children
-            .checked_add(1)
-            .context("dispatch Task nodes overflow")
-    }
-    let count = message
-        .metadata
-        .as_ref()
-        .map(nodes)
-        .transpose()?
-        .unwrap_or(0)
-        .checked_add(
-            task.and_then(|task| task.detail.as_ref())
-                .map(nodes)
-                .transpose()?
-                .unwrap_or(0),
-        )
-        .and_then(|n| n.checked_add(8))
-        .context("dispatch Task material nodes overflow")?;
-    let records = count
-        .checked_mul(8)
-        .context("dispatch Task material records overflow")?;
-    let bytes = serialized_bytes(&(message, task))?
-        .checked_add(
-            count
-                .checked_mul(std::mem::size_of::<serde_json::Value>() as u64 + 128)
-                .context("dispatch Task material slots overflow")?,
-        )
-        .and_then(|n| n.checked_add(std::mem::size_of::<TaskRecord>() as u64 + 512))
-        .and_then(|n| n.checked_mul(8))
-        .context("dispatch Task material bytes overflow")?;
-    Ok((bytes, records))
-}
-
 #[cfg(holon_lib_test_shard = "a")]
 #[cfg(test)]
 mod tests {
@@ -728,39 +642,23 @@ mod tests {
 
     #[test]
     fn scheduler_task_request_keeps_recovery_subset_and_strict_default() -> Result<()> {
-        let scope = super::super::super::resident_input_evidence::InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: 1,
-        };
-        let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
         let mut work = WorkCaptureRequest::current();
         work.required_trigger_message_ids = (0..100).map(|n| format!("operator-{n}")).collect();
         let recovery = BTreeSet::from(["recovery".into(), "result".into()]);
         work.required_trigger_message_ids.extend(recovery.clone());
         work.required_task_ids.insert("task".into());
         let original_triggers = work.required_trigger_message_ids.clone();
-        let (selected, _selected_budget) =
-            scheduler_task_request(&scope, &work, None, Some(&recovery), &ledger, 4096, 1 << 20)?;
+        let selected = scheduler_task_request(&work, None, Some(&recovery))?;
         assert_eq!(selected.recovery_source_ids, recovery);
         assert_eq!(
             selected.required_keys,
             BTreeSet::from([TaskKey::new(TaskFamily::Task, "task")])
         );
         assert_eq!(work.required_trigger_message_ids, original_triggers);
-        let (ordinary, _ordinary_budget) =
-            scheduler_task_request(&scope, &work, None, None, &ledger, 4096, 1 << 20)?;
+        let ordinary = scheduler_task_request(&work, None, None)?;
         assert_eq!(ordinary.recovery_source_ids, original_triggers);
         let foreign = BTreeSet::from(["unselected".into()]);
-        assert!(scheduler_task_request(
-            &scope,
-            &work,
-            None,
-            Some(&foreign),
-            &ledger,
-            4096,
-            1 << 20
-        )
-        .is_err());
+        assert!(scheduler_task_request(&work, None, Some(&foreign)).is_err());
         Ok(())
     }
 

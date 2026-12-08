@@ -191,7 +191,6 @@ async fn stop_progress_original_join_is_whole_receipt_and_one_current_task_revis
     assert_eq!(original, receipt);
     assert_eq!(rows(&f)?, after);
     drop((value, current, old, phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -230,7 +229,6 @@ fn stop_progress_receipt_last_and_finalizer_fault_roll_back_actual_progress() ->
         };
         assert_eq!(ack(&receipt).revision, source.record.revision + 1);
         drop((phase, source));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -316,7 +314,6 @@ fn stop_progress_no_state_and_successor_only_invalidate_original_metadata_withou
         assert_eq!(rows(&f)?, after);
         // The actual ACK owns Candidate guards through publication.
         drop((value, original, receipt, phase, source));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -372,7 +369,6 @@ fn stop_progress_cannot_turn_safe_observation_into_physical_proof_or_replace_ori
     ));
     assert_eq!(rows(&f)?, after);
     drop((changed, phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -449,7 +445,6 @@ fn sparse_stop_recovery_requires_finished_original_arc_and_positive_whole_ack() 
         .is_none());
     assert_eq!(rows(&f)?, before, "absence must not mint sparse success");
     drop((absent, phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -510,7 +505,6 @@ fn sparse_stop_recovery_uses_fresh_retired_mode_and_revalidates_initial_whole_re
     );
     assert_eq!(rows(&f)?, corrupt);
     drop((phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -597,7 +591,6 @@ fn ready_runtime_stop_tag_cannot_install_sparse_first_ack_or_sparse_replay_as_re
         };
         assert_eq!(original, receipt);
         drop((ready, flexible, source));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -664,6 +657,5 @@ fn sparse_stop_identity_material_is_admitted_before_malformed_decode_and_release
     assert_eq!(ledger.report()?.observed_bytes, before_next);
     assert_eq!(rows(&f)?, before);
     drop((next, phase, source));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

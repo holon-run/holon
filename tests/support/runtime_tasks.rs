@@ -298,7 +298,6 @@ impl AgentProvider for TaskResultReentryProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -339,7 +338,6 @@ impl AgentProvider for SleepThenRecordTaskResultProvider {
         match call {
             1 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep-1".into(),
                     name: "Sleep".into(),
@@ -359,7 +357,6 @@ impl AgentProvider for SleepThenRecordTaskResultProvider {
             }),
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "background command result observed".into(),
                 }],
@@ -568,7 +565,6 @@ impl AgentProvider for FastPathWaitProvider {
         let response = |blocks: Vec<ModelBlock>| {
             Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks,
                 stop_reason: None,
                 input_tokens: 10,

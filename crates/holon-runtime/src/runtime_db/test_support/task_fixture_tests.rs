@@ -120,7 +120,6 @@ fn state_only_stays_cold_until_explicit_prepare_and_can_prepare_again() -> Resul
             vec![0, 1, 0, 0, 0, 0, 0]
         );
         drop(current);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -163,7 +162,6 @@ fn unqualified_task_is_not_adopted_and_rejection_preserves_original_cause() -> R
         f.db.tasks().latest(&task.id)?.unwrap().summary,
         task.summary
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -199,7 +197,6 @@ fn budget_rejection_is_not_retried_or_expanded_and_keeps_its_cause() -> Result<(
         original.root_cause().to_string()
     );
     assert_eq!(f.task_and_qualification_counts()?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 

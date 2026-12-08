@@ -1,10 +1,7 @@
 //! Original producer attempts retain one nonce/body until whole publication.
 use super::super::*;
 use super::producer_maintenance::OriginalCommandTaskProducer;
-use crate::runtime::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-    OwnedBytesEstimate, PendingAdmission,
-};
+use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 use crate::runtime::mutation_owner::MutationReservation;
 use crate::runtime_db::{
     command_task_terminal::{CommandTaskTerminalAck, CommandTaskTerminalInstallMode},
@@ -17,7 +14,6 @@ use std::sync::Arc;
 
 pub(crate) struct OriginalCommandTerminalRead {
     pub(crate) ack: Box<CommandTaskTerminalAck>,
-    _material: Arc<BudgetViewGuard>,
 }
 /// Only the original source's finished synchronous attempt may create a Known
 /// receipt. The caller installs the whole group before acknowledging the capsule.
@@ -47,49 +43,14 @@ pub(crate) fn execute_original_command_terminal(
         reservations,
         ledger,
     )?;
-    let mut pending = Vec::new();
-    for message in prepared.pending_messages()? {
-        match ledger.reserve_pending(scope, &message.id, serialized_bytes(&message.body)?) {
-            Ok(PendingAdmission::Reserved(ticket)) => pending.push((ledger.clone(), ticket)),
-            Ok(PendingAdmission::ExistingAccepted) => {}
-            Err(error) => {
-                for (ledger, ticket) in &pending {
-                    ledger.definitely_not_committed(ticket)?;
-                }
-                return Err(error.into());
-            }
-        }
-    }
     let operation = prepared.descriptor().command_nonce().to_owned();
-    let cleanup = pending.clone();
-    let witness = match super::super::mutation_witness::MutationWitness::input_mutation(
+    let witness = super::super::mutation_witness::MutationWitness::input_mutation(
         operation.clone(),
         OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-        pending,
     )
     .and_then(|witness| witness.with_input_runtime(runtime_facts))
-    .and_then(|witness| witness.with_original_command_producer(source, prepared))
-    {
-        Ok(witness) => witness,
-        Err(error) => {
-            for (ledger, ticket) in &cleanup {
-                ledger.definitely_not_committed(ticket)?;
-            }
-            return Err(error);
-        }
-    };
-    if let Err(error) =
-        MutationReservation::begin_all_with_witness(reservations, operation, witness.clone())
-    {
-        witness.release_pending_not_committed(false)?;
-        return Err(error.into());
-    }
-    if let Err(error) = witness.mark_pending_started() {
-        witness.finish_original_attempt();
-        witness.release_pending_not_committed(false)?;
-        MutationReservation::definitely_not_committed_all(reservations)?;
-        return Err(error);
-    }
+    .and_then(|witness| witness.with_original_command_producer(source, prepared))?;
+    MutationReservation::begin_all_with_witness(reservations, operation, witness.clone())?;
     let work = WorkDomainLoadRequest {
         capture: super::super::resident_work::WorkCaptureRequest::current(),
         record_limit: request.record_limit,
@@ -114,29 +75,19 @@ pub(crate) fn execute_original_command_terminal(
             if crate::runtime_db::persistence_certainty(&error)
                 == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
             {
-                witness.release_pending_not_committed(false)?;
                 MutationReservation::definitely_not_committed_all(reservations)?;
-            } else {
-                witness.mark_pending_unknown()?;
             }
             return Err(error);
         }
     };
-    let (receipt, _guards, fault) = match execution {
+    let (receipt, fault) = match execution {
         InputMutationExecution::Committed { value, receipt } => {
             witness.mark_original_input_receipt_pending(&receipt, false)?;
-            (
-                receipt,
-                value.effects.task_material_budget_views,
-                value.effects.fault,
-            )
+            (receipt, value.effects.fault)
         }
-        InputMutationExecution::Replayed {
-            receipt,
-            _material_budget_views,
-        } => {
+        InputMutationExecution::Replayed { receipt } => {
             witness.mark_original_input_receipt_pending(&receipt, true)?;
-            (receipt, _material_budget_views, None)
+            (receipt, None)
         }
     };
     let InputMutationResult::CommandTaskTerminal { ack } = &receipt.outcome.result else {
@@ -146,18 +97,7 @@ pub(crate) fn execute_original_command_terminal(
         &ack.original == source.address(),
         "Command terminal ACK returned another original lease"
     );
-    let guard = ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Pins,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: serialized_bytes(ack.as_ref())?,
-        },
-    )?;
-    let read = OriginalCommandTerminalRead {
-        ack: ack.clone(),
-        _material: guard,
-    };
+    let read = OriginalCommandTerminalRead { ack: ack.clone() };
     super::super::input_recovery::resolve_input_recovery_with_queries(
         db,
         reservations,
@@ -213,11 +153,7 @@ impl RuntimeHandle {
             if pending.is_none() {
                 let prepared = self.inner.runtime_db.transaction(|tx| {
                     PreparedInputTransition::prepare_original_command_terminal_tx(
-                        tx,
-                        &source,
-                        &frozen,
-                        request,
-                        &self.inner.input_evidence_budget,
+                        tx, &source, &frozen,
                     )
                 })?;
                 let prepared =
@@ -299,12 +235,7 @@ impl RuntimeHandle {
         if source.is_durable_finished() {
             return Ok(());
         }
-        source.freeze_terminal(
-            task,
-            message,
-            &self.inner.input_evidence_budget,
-            self.take_transition_fault(),
-        )?;
+        source.freeze_terminal(task, message, self.take_transition_fault())?;
         self.continue_original_command_terminal(source.clone())
             .await
     }
@@ -316,25 +247,10 @@ impl RuntimeHandle {
         if !self.accepts_execution_admission() {
             return Ok(());
         }
-        let limits = self.inner.input_evidence_budget.limits();
-        let request = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: super::super::resident_task::TaskCaptureRequest::current(),
-            record_limit: usize::try_from(limits.record_limit)?,
-            byte_limit: usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("Command running limits overflow")?,
-            )?,
-        };
         let observation = self.inner.runtime_db.transaction(|tx| {
             crate::runtime_db::command_task_terminal::observe_original_owner_tx(
                 tx,
                 &source.address().scope,
-                &request,
-                &self.inner.input_evidence_budget,
             )
         })?;
         if observation.mode != CommandTaskTerminalInstallMode::Current

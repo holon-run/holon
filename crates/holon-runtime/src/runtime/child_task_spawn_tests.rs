@@ -92,7 +92,6 @@ async fn registered_host_spawn_keeps_success_and_failure_after_original_monitor_
                 },
                 at,
             )?;
-            let completion_weak = Arc::downgrade(&source.completion_material()?.guard());
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             source.set_original_spawn_identity_gate_for_test(gate.clone())?;
             if mode == 3 {
@@ -174,18 +173,11 @@ async fn registered_host_spawn_keeps_success_and_failure_after_original_monitor_
                 if mode == 1 && !before_first_poll {
                     // Adversarial normalized/raw identity drift, not a public
                     // Host recreation path. No new scope proof is minted here.
-                    let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-                        recovery_at: None,
-                        query: Default::default(),
-                        capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-                        record_limit: 65_536,
-                        byte_limit: 64 * 1024 * 1024,
-                    };
                     let failure = source.failed_spawn().unwrap();
                     runtime.runtime_db().transaction(|tx| {
                         let original:String=tx.query_row("SELECT payload_json FROM agent_identities WHERE agent_id=?1",[&created.0],|row|row.get(0))?;
                         tx.execute("UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',?2) WHERE agent_id=?1",rusqlite::params![created.0,created.1+1])?;
-                        let error=crate::runtime_db::child_task_terminal::bind_failed_original_child_target_tx(tx,&source,&failure,&request,&runtime.inner.input_evidence_budget).err().context("failed source adopted a successor incarnation")?;
+                        let error=crate::runtime_db::child_task_terminal::bind_failed_original_child_target_tx(tx,&source,&failure).err().context("failed source adopted a successor incarnation")?;
                         assert!(format!("{error:#}").contains("original created incarnation"));
                         tx.execute("UPDATE agent_identities SET payload_json=?2 WHERE agent_id=?1",rusqlite::params![created.0,original])?;
                         Ok(())
@@ -391,10 +383,6 @@ async fn registered_host_spawn_keeps_success_and_failure_after_original_monitor_
             assert!(source.is_durable_finished());
             assert!(source.original_created_spawn_scope()?.is_none());
             assert!(!source.has_terminal_responsibility());
-            assert!(
-                completion_weak.upgrade().is_none(),
-                "confirmed whole ACK releases the finite-spawn body guard"
-            );
             let children:usize=runtime.runtime_db().connection()?.query_row("SELECT COUNT(*) FROM agent_identities WHERE json_extract(payload_json,'$.parent_agent_id')=?1 AND json_extract(payload_json,'$.delegated_from_task_id')=?2",rusqlite::params![task.agent_id,task.id],|r|r.get(0))?;
             assert_eq!(children, 1, "no second physical spawn");
             runtime.join_owned_mutations().await?;
@@ -605,7 +593,6 @@ async fn cancelled_before_handle_publication_hands_unstarted_task_to_original_bo
             }
         })
         .await?;
-        let completion = Arc::downgrade(&source.completion_material()?.guard());
         assert!(!source.original_child_spawn_registered());
         caller.abort();
         assert!(caller
@@ -635,50 +622,25 @@ async fn cancelled_before_handle_publication_hands_unstarted_task_to_original_bo
             .await
             .expect_err("sealed no-start cannot register a physical worker");
         assert!(source.original_child_spawn_cancellation_error(&denied));
-        let request = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-            record_limit: 65536,
-            byte_limit: 64 * 1024 * 1024,
-        };
-        let small = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-            record_limit: 128,
-            byte_limit: 64 * 1024 * 1024,
-        };
         let resource_refresh = runtime.hold_resource_refresh_for_test().await?;
-        let baseline = runtime.inner.input_evidence_budget.report()?.owned;
         let observation = runtime.runtime_db().transaction(|tx| {
-            observe_original_child_spawn_no_start_handoff_tx(
-                tx,
-                &source,
-                &token,
-                &small,
-                &runtime.inner.input_evidence_budget,
-            )
+            observe_original_child_spawn_no_start_handoff_tx(tx, &source, &token)
         })?;
         drop(observation);
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.owned,
-            baseline
-        );
         drop(resource_refresh);
-        assert!(source.has_terminal_responsibility() && completion.upgrade().is_some());
+        assert!(source.has_terminal_responsibility());
         runtime.runtime_db().transaction(|tx| {
         // Same-TX adversarial observations: neither an absent original State nor
         // a retired incarnation may decode the poisoned Task/successor State.
         tx.execute_batch("SAVEPOINT no_start_absent")?;
         tx.execute("DELETE FROM agent_states WHERE agent_id=?1",[&task.agent_id])?;
         tx.execute("UPDATE tasks SET payload_json='bad task body' WHERE task_id=?1",[&id])?;
-        assert!(observe_original_child_spawn_no_start_handoff_tx(tx,&source,&token,&request,&runtime.inner.input_evidence_budget)?.is_none());
+        assert!(observe_original_child_spawn_no_start_handoff_tx(tx,&source,&token)?.is_none());
         tx.execute_batch("ROLLBACK TO no_start_absent; RELEASE no_start_absent; SAVEPOINT no_start_retired")?;
         tx.execute("UPDATE agent_identities SET payload_json=json_set(payload_json,'$.incarnation',2) WHERE agent_id=?1",[&task.agent_id])?;
         tx.execute("UPDATE agent_states SET payload_json='poison successor State' WHERE agent_id=?1",[&task.agent_id])?;
         tx.execute("UPDATE tasks SET payload_json='bad task body' WHERE task_id=?1",[&id])?;
-        assert!(observe_original_child_spawn_no_start_handoff_tx(tx,&source,&token,&request,&runtime.inner.input_evidence_budget)?.is_none());
+        assert!(observe_original_child_spawn_no_start_handoff_tx(tx,&source,&token)?.is_none());
         tx.execute_batch("ROLLBACK TO no_start_retired; RELEASE no_start_retired")?;Ok(())
     })?;
         assert_eq!(runtime.runtime_db().tasks().latest(&id)?.unwrap(), original);
@@ -741,10 +703,6 @@ async fn cancelled_before_handle_publication_hands_unstarted_task_to_original_bo
         )?;
         assert_eq!((children, messages, stops), (0, 0, 0));
         drop(token);
-        assert!(
-            completion.upgrade().is_none(),
-            "confirmed handoff must release the original command body"
-        );
         runtime.join_owned_mutations().await?;
         host.unload_runtime(runtime.instance_agent_id()).await;
         let current = host.default_runtime().await?;

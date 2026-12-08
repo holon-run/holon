@@ -23,16 +23,13 @@ pub(crate) use preparation::{
 };
 mod deletion_maintenance;
 mod loader;
+mod maintenance;
+mod original_cleanup;
+mod original_result_predicate;
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 #[path = "task_snapshot/preparation_tests.rs"]
 mod preparation_tests;
-#[cfg(all(test, holon_lib_test_shard = "a"))]
-pub(crate) mod test_probe;
-pub(in crate::runtime_db) use loader::publish_using_material;
-mod maintenance;
-mod original_cleanup;
-mod original_result_predicate;
 mod qualified_input_read;
 mod query_sources;
 mod recovery_sources;
@@ -40,6 +37,8 @@ mod running_sources;
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 mod running_sources_tests;
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+pub(crate) mod test_probe;
 pub(in crate::runtime_db) mod unchanged;
 pub(in crate::runtime_db) use qualified_input_read::TaskInputReadAuthorization;
 mod reply_owner;
@@ -78,7 +77,7 @@ pub(crate) use source_writes::register_task_source_metadata_tx;
 pub(in crate::runtime_db) use status_control_source::register_control_worktree_completion_tx;
 pub(in crate::runtime_db) use status_delegation_source::register_delegation_write_tx;
 pub(in crate::runtime_db) use status_metadata::refresh_task_status_metadata_tx;
-pub(in crate::runtime_db) use status_metadata_recovery::read_status_metadata_using_material_tx as read_child_status_metadata_using_material_tx;
+pub(in crate::runtime_db) use status_metadata_recovery::read_status_metadata_for_scope_tx as read_child_status_metadata_for_scope_tx;
 pub(crate) use status_metadata_recovery::read_task_status_metadata_recovery_tx;
 #[cfg(all(test, holon_lib_test_shard = "e"))]
 pub(in crate::runtime_db) use status_observation::observe_tx as observe_task_status_headers_tx;
@@ -113,23 +112,19 @@ pub(crate) use loader::{
 };
 pub(crate) use maintenance::{
     prepare_existing_task_maintenance_tx, register_existing_task_maintenance_tx,
-    task_maintenance_material_tx, ExistingTaskMaintenanceProof, TaskMaintenanceAck,
-    TaskMaintenanceMaterial,
+    ExistingTaskMaintenanceProof, TaskMaintenanceAck,
 };
 pub(crate) use original_cleanup::{
-    original_task_result_cleanup_material_tx, prepare_original_task_result_cleanup_tx,
-    register_original_task_result_cleanup_tx, OriginalTaskResultCleanupProof,
-    OriginalTaskResultCleanupSource,
+    prepare_original_task_result_cleanup_tx, register_original_task_result_cleanup_tx,
+    OriginalTaskResultCleanupProof, OriginalTaskResultCleanupSource,
 };
 pub(crate) use original_result_predicate::{
     prepare_original_result_predicate_tx, OriginalResultPredicateProof,
     OriginalResultPredicateRetention,
 };
 pub(crate) use read_preparation::qualified_task_recovery_selectors_tx;
-pub(in crate::runtime_db) use recovery_sources::prepare_settled_recovery_source_material_tx;
 pub(in crate::runtime_db) use result_relation::{
-    checkpoint_result_dependency_on, prepare_pending_task_result_dependency_using_material_tx,
-    TaskCheckpointDependency,
+    checkpoint_result_dependency_on, TaskCheckpointDependency,
 };
 pub(crate) use result_relation::{
     prepare_pending_task_result_dependency_tx, PreparedTaskResultDependency,
@@ -138,19 +133,16 @@ pub(crate) use startup_metadata::{
     prepare_exclusive_startup_task_metadata_tx, StartupTaskMetadataProof,
 };
 pub(crate) use task_stop_readback::prepare_task_sql_readback_tx;
+pub(in crate::runtime_db) use writes::PreparedTaskDefer;
 pub(crate) use writes::{
     adopt_task_write_baseline_tx, preflight_task_write_snapshot_with_budget_tx,
-    preflight_task_write_snapshot_with_memory_budget_tx, prepare_original_task_cleanup_tx,
-    prepare_task_write_tx, register_task_writes_with_budget_tx,
+    prepare_original_task_cleanup_tx, prepare_task_write_tx, register_task_writes_with_budget_tx,
     register_task_writes_with_stop_result_observation_tx, TaskWriteBaselineStale, TaskWriteProof,
 };
 #[cfg(test)]
 pub(crate) use writes::{
     preflight_task_write_snapshot_tx, register_task_writes_tx,
     register_task_writes_with_stop_observation_tx, CommittedTaskFacts,
-};
-pub(in crate::runtime_db) use writes::{
-    register_original_task_writes_using_material_tx, PreparedTaskDefer,
 };
 mod stop_progress;
 pub(crate) use stop_progress::invalidate_task_scope_for_stop_progress_tx;
@@ -245,9 +237,7 @@ impl StoredTask {
                 content_digest: self.digest(),
                 projection_digest: self.projection_digest.clone(),
             },
-            resident_bytes: usize::try_from(
-                crate::runtime::input_evidence_budget::serialized_bytes(&self.fact)?,
-            )?,
+            resident_bytes: self.payload.len(),
             fact: self.fact.clone(),
         });
         fact.validate(scope)?;
@@ -458,14 +448,6 @@ fn parse_availability(x: &str) -> Result<TaskAvailability> {
         _ => anyhow::bail!("invalid Task availability"),
     }
 }
-fn observe_material(
-    count: usize,
-    bytes: usize,
-    request: Option<&TaskDomainLoadRequest>,
-) -> Result<()> {
-    tracing::trace!(count, bytes, ?request, "Task material observation");
-    Ok(())
-}
 fn scope_facts(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
@@ -567,7 +549,6 @@ fn canonical_result_metadata_sql(connection: &Connection) -> Result<String> {
 fn canonical_observation_on(
     connection: &Connection,
     key: &TaskKey,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<Option<CanonicalRecordObservation>> {
     if key.family == TaskFamily::Task {
         return Ok(connection
@@ -580,25 +561,14 @@ fn canonical_observation_on(
             .map(CanonicalRecordObservation::TaskRevision));
     }
     let metadata = canonical_result_metadata_sql(connection)?;
-    let bytes: Option<usize> = connection
+    let metadata: Option<String> = connection
         .query_row(
-            &format!("SELECT length(CAST({metadata} AS BLOB)) FROM task_result_settlements WHERE result_identity=?1"),
+            &format!("SELECT {metadata} FROM task_result_settlements WHERE result_identity=?1"),
             [&key.id],
             |row| row.get(0),
         )
         .optional()?;
-    let Some(bytes) = bytes else {
-        return Ok(None);
-    };
-    // Charge the owned metadata before acquiring it. Neither side reads or
-    // hashes payload_json to establish this dependency.
-    material.charge_relation(bytes)?;
-    let metadata: String = connection.query_row(
-        &format!("SELECT {metadata} FROM task_result_settlements WHERE result_identity=?1"),
-        [&key.id],
-        |row| row.get(0),
-    )?;
-    Ok(Some(CanonicalRecordObservation::ResultMetadata(metadata)))
+    Ok(metadata.map(CanonicalRecordObservation::ResultMetadata))
 }
 
 fn canonical_observation_matches_on(
@@ -632,11 +602,6 @@ fn canonical_observation_matches_on(
 }
 fn stored_on(connection: &Connection, agent: &str, key: &TaskKey) -> Result<Option<StoredTask>> {
     let (table, id, owner) = family_table(key.family);
-    let material: Option<usize> = connection.query_row(
-        &format!("SELECT length(CAST(payload_json AS BLOB))+length(CAST({} AS BLOB)) FROM {table} WHERE {id}=?1", projection_sql(connection, key.family)?),
-        [&key.id], |row| row.get(0),
-    ).optional()?;
-    observe_material(1, material.unwrap_or_default(), None)?;
     let raw: Option<(String, String)> = connection
         .query_row(
             &format!("SELECT {owner},payload_json FROM {table} WHERE {id}=?1"),
@@ -846,29 +811,6 @@ pub(in crate::runtime_db) fn checkpoint_material_size_on(
         &format!("SELECT length(CAST(payload_json AS BLOB))+length(CAST({} AS BLOB)) FROM {table} WHERE {id}=?1", projection_sql(connection, key.family)?),
         [&key.id], |row| row.get(0),
     ).optional().map_err(Into::into)
-}
-fn lengths(
-    connection: &Connection,
-    keys: &BTreeSet<TaskKey>,
-    request: Option<&TaskDomainLoadRequest>,
-) -> Result<()> {
-    let mut bytes = 0usize;
-    for key in keys {
-        let (table, id, _) = family_table(key.family);
-        let n: Option<usize> = connection
-            .query_row(
-                &format!("SELECT length(CAST(payload_json AS BLOB))+length(CAST({} AS BLOB)) FROM {table} WHERE {id}=?1", projection_sql(connection, key.family)?),
-                [&key.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        bytes = bytes
-            .checked_add(n.unwrap_or_default())
-            .and_then(|n| n.checked_add(key.id.len() + 128))
-            .context("Task read material overflow")?;
-        observe_material(keys.len(), bytes, request)?;
-    }
-    Ok(())
 }
 pub(in crate::runtime_db) fn checkpoint_fact_on(
     connection: &Connection,

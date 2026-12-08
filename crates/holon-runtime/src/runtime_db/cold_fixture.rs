@@ -11,8 +11,8 @@ use super::{
     current_read_writes::{CurrentFamily, OriginalCurrentWrites},
     evidence,
     input_evidence_snapshot::{
-        native_birth::{original_material_limits, NativeInputWriteProof},
-        register_committed_input_evidence_tx, CanonicalInputEvidence as Fact,
+        native_birth::NativeInputWriteProof, register_committed_input_evidence_tx,
+        CanonicalInputEvidence as Fact,
     },
     input_evidence_writes::{
         acknowledge_input_evidence_tx, merge_input_evidence_delta, validate_input_evidence_scope_tx,
@@ -218,9 +218,8 @@ impl<'db> ColdFixtureWriter<'db> {
                 )?;
                 ensure!(!exists, "cold fixture cannot adopt existing Queue");
             }
-            let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-            let mut native = NativeInputWriteProof::prepare_tx(
-                tx, &self.scope, &ledger, original_material_limits(&ledger)?, None,
+            let native = NativeInputWriteProof::prepare_tx(
+                tx, &self.scope,
                 |visit| {
                     for (family, id) in &keys {
                         visit(*family, id)?;
@@ -228,11 +227,10 @@ impl<'db> ColdFixtureWriter<'db> {
                     Ok(())
                 },
             )?.context("cold fixture requires Native Input writer")?;
+            let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
             let current = if let Some(queue) = queue {
-                native.with_input_phase(tx, &ledger, None, |material| {
-                    OriginalCurrentWrites::prepare(tx, &self.scope, material, |visit| {
-                        visit(CurrentFamily::Queue, &queue.message_id)
-                    })
+                OriginalCurrentWrites::prepare(tx, &self.scope, &ledger, |visit| {
+                    visit(CurrentFamily::Queue, &queue.message_id)
                 })?
             } else {
                 None
@@ -285,13 +283,11 @@ impl<'db> ColdFixtureWriter<'db> {
                 tx, completion, &result_ids, &work_request(),
             )?;
             if let (Some(current), Some(queue)) = (current, queue) {
-                native.with_input_phase(tx, &ledger, None, |material| {
-                    current.finish_with_audit_acks(material, &[], |visit| {
-                        visit(CurrentFamily::Queue, &queue.message_id)
-                    })
+                current.finish_with_audit_acks(&[], |visit| {
+                    visit(CurrentFamily::Queue, &queue.message_id)
                 })?;
             }
-            native.finish_delta_tx(tx, &mut input_delta, &ledger, None)?;
+            native.finish_delta_tx(tx, &mut input_delta)?;
             Ok(())
         })
     }

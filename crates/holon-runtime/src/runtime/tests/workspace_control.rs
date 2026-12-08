@@ -155,7 +155,6 @@ impl AgentProvider for WorktreeLifecycleProvider {
             });
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: request.material,
             blocks: vec![block],
             stop_reason: None,
             input_tokens: 0,

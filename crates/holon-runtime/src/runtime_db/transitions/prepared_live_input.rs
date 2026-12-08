@@ -176,30 +176,6 @@ pub(super) fn has_result_writes_tx(
     )?)
 }
 
-/// Reserve address copies before constructing the original Task candidate set.
-pub(super) fn result_address_material_tx(
-    tx: &Transaction<'_>,
-    prepared: &PreparedInputTransition,
-) -> Result<(usize, usize)> {
-    let Some((sql, selector)) = selector(prepared.command.as_ref())? else {
-        return Ok((0, 0));
-    };
-    let (bytes, records): (usize, usize) = tx.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(length(CAST(result_identity AS BLOB))
-            +length(CAST(task_id AS BLOB))+256),0), COUNT(*) FROM ({sql})"
-        ),
-        params![prepared.primary_scope.agent_id, selector],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    Ok((
-        bytes,
-        records
-            .checked_mul(2)
-            .context("live Result key count overflow")?,
-    ))
-}
-
 pub(super) fn result_keys_tx(
     tx: &Transaction<'_>,
     prepared: &PreparedInputTransition,

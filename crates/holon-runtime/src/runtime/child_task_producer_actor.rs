@@ -3,9 +3,7 @@
 #[path = "child_task_baseline_tests.rs"]
 mod baseline_tests;
 use super::*;
-use crate::runtime::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, PendingAdmission,
-};
+use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 use crate::runtime::mutation_owner::MutationReservation;
 use crate::runtime_db::{
     child_task_terminal::ChildTaskTerminalAck,
@@ -17,7 +15,6 @@ use crate::runtime_db::{
 use std::sync::Arc;
 pub(crate) struct OriginalChildTerminalRead {
     pub(crate) ack: Box<ChildTaskTerminalAck>,
-    _material: Arc<BudgetViewGuard>,
 }
 /// Only the original source's finished synchronous attempt may create a Known
 /// receipt. The caller installs the whole group before acknowledging the capsule.
@@ -47,49 +44,14 @@ pub(crate) fn execute_original_child_terminal(
         reservations,
         ledger,
     )?;
-    let mut pending = Vec::new();
-    for message in prepared.pending_messages()? {
-        match ledger.reserve_pending(scope, &message.id, serialized_bytes(&message.body)?) {
-            Ok(PendingAdmission::Reserved(ticket)) => pending.push((ledger.clone(), ticket)),
-            Ok(PendingAdmission::ExistingAccepted) => {}
-            Err(error) => {
-                for (ledger, ticket) in &pending {
-                    ledger.definitely_not_committed(ticket)?;
-                }
-                return Err(error.into());
-            }
-        }
-    }
     let operation = prepared.descriptor().command_nonce().to_owned();
-    let cleanup = pending.clone();
-    let witness = match super::mutation_witness::MutationWitness::input_mutation(
+    let witness = super::mutation_witness::MutationWitness::input_mutation(
         operation.clone(),
         OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-        pending,
     )
     .and_then(|witness| witness.with_input_runtime(runtime_facts))
-    .and_then(|witness| witness.with_original_child_producer(source, prepared, reservations))
-    {
-        Ok(witness) => witness,
-        Err(error) => {
-            for (ledger, ticket) in &cleanup {
-                ledger.definitely_not_committed(ticket)?;
-            }
-            return Err(error);
-        }
-    };
-    if let Err(error) =
-        MutationReservation::begin_all_with_witness(reservations, operation, witness.clone())
-    {
-        witness.release_pending_not_committed(false)?;
-        return Err(error.into());
-    }
-    if let Err(error) = witness.mark_pending_started() {
-        witness.finish_original_attempt();
-        witness.release_pending_not_committed(false)?;
-        MutationReservation::definitely_not_committed_all(reservations)?;
-        return Err(error);
-    }
+    .and_then(|witness| witness.with_original_child_producer(source, prepared, reservations))?;
+    MutationReservation::begin_all_with_witness(reservations, operation, witness.clone())?;
     let work = WorkDomainLoadRequest {
         capture: super::resident_work::WorkCaptureRequest::current(),
         record_limit: request.record_limit,
@@ -114,29 +76,19 @@ pub(crate) fn execute_original_child_terminal(
             if crate::runtime_db::persistence_certainty(&error)
                 == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
             {
-                witness.release_pending_not_committed(false)?;
                 MutationReservation::definitely_not_committed_all(reservations)?;
-            } else {
-                witness.mark_pending_unknown()?;
             }
             return Err(error);
         }
     };
-    let (receipt, _guards, fault) = match execution {
+    let (receipt, fault) = match execution {
         InputMutationExecution::Committed { value, receipt } => {
             witness.mark_original_input_receipt_pending(&receipt, false)?;
-            (
-                receipt,
-                value.effects.task_material_budget_views,
-                value.effects.fault,
-            )
+            (receipt, value.effects.fault)
         }
-        InputMutationExecution::Replayed {
-            receipt,
-            _material_budget_views,
-        } => {
+        InputMutationExecution::Replayed { receipt } => {
             witness.mark_original_input_receipt_pending(&receipt, true)?;
-            (receipt, _material_budget_views, None)
+            (receipt, None)
         }
     };
     let InputMutationResult::ChildTaskTerminal { ack } = &receipt.outcome.result else {
@@ -146,23 +98,7 @@ pub(crate) fn execute_original_child_terminal(
         &ack.original == source.address(),
         "child terminal ACK returned another original lease"
     );
-    let guard = crate::runtime_db::command_task_terminal::charge_material(
-        scope,
-        usize::try_from(serialized_bytes(ack.as_ref())?)?
-            .checked_mul(8)
-            .context("child ACK material overflow")?,
-        ack.status_scopes
-            .len()
-            .checked_add(8)
-            .and_then(|n| n.checked_mul(8))
-            .context("child ACK count overflow")?,
-        request,
-        ledger,
-    )?;
-    let read = OriginalChildTerminalRead {
-        ack: ack.clone(),
-        _material: guard,
-    };
+    let read = OriginalChildTerminalRead { ack: ack.clone() };
     super::input_recovery::resolve_input_recovery_with_queries(
         db,
         reservations,
@@ -187,31 +123,6 @@ impl RuntimeHandle {
         Arc<OriginalChildTaskProducer>,
     )> {
         let mut registration = self.admit_control_task_handle_registration(task).await?;
-        let limits = self.inner.input_evidence_budget.limits();
-        let scope = registration.input_evidence_scope();
-        let limits_request = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: super::resident_task::TaskCaptureRequest::current(),
-            record_limit: usize::try_from(limits.record_limit)?,
-            byte_limit: usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("child source limits overflow")?,
-            )?,
-        };
-        let _selector = crate::runtime_db::command_task_terminal::charge_material(
-            &scope,
-            task.id
-                .len()
-                .checked_add(256)
-                .and_then(|n| n.checked_mul(8))
-                .context("child source selector overflow")?,
-            8,
-            &limits_request,
-            &self.inner.input_evidence_budget,
-        )?;
         let mut capture = super::resident_task::TaskCaptureRequest::current();
         capture
             .required_keys
@@ -234,7 +145,6 @@ impl RuntimeHandle {
             task,
             &lease,
             self.inner.mutation_owner.owner_epoch(),
-            &self.inner.input_evidence_budget,
         ) {
             Ok(source) => source,
             Err(error) => {
@@ -260,28 +170,9 @@ impl RuntimeHandle {
         delivery: Option<&str>,
         baseline: u64,
     ) -> Result<()> {
-        let limits = self.inner.input_evidence_budget.limits();
-        let request = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: super::resident_task::TaskCaptureRequest::current(),
-            record_limit: usize::try_from(limits.record_limit)?,
-            byte_limit: usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("child monitor limits overflow")?,
-            )?,
-        };
         let target = self.inner.runtime_db.transaction(|tx| {
             crate::runtime_db::child_task_terminal::bind_original_child_target_tx(
-                tx,
-                source,
-                child,
-                delivery,
-                baseline,
-                &request,
-                &self.inner.input_evidence_budget,
+                tx, source, child, delivery, baseline,
             )
         })?;
         source.validate_monitor_target_incarnation(target.target_scope())?;
@@ -383,7 +274,11 @@ impl RuntimeHandle {
                     view.target().is_none()
                 };
                 if target_missing {
-                    let target=self.inner.runtime_db.transaction(|tx|crate::runtime_db::child_task_terminal::bind_failed_original_child_target_tx(tx,&source,&failure,&request,&self.inner.input_evidence_budget))?;
+                    let target = self.inner.runtime_db.transaction(|tx| {
+                        crate::runtime_db::child_task_terminal::bind_failed_original_child_target_tx(
+                            tx, &source, &failure,
+                        )
+                    })?;
                     source.install_target(target)?;
                 }
             }
@@ -393,15 +288,6 @@ impl RuntimeHandle {
                     let observed = source
                         .observed_terminal()
                         .context("child producer has no actual terminal observation")?;
-                    let completion = source.completion_material()?;
-                    // Both clones and all derived cleanup output are covered by
-                    // the reservation acquired at original lease registration.
-                    completion.observe_material(
-                        serialized_bytes(&(&observed.task, &observed.message))
-                            .unwrap_or(u64::MAX)
-                            .saturating_mul(8),
-                        1024,
-                    );
                     let mut task = observed.task.clone();
                     let mut message = observed.message.clone();
                     let mut audits = Vec::new();
@@ -410,29 +296,39 @@ impl RuntimeHandle {
                             crate::runtime_db::command_task_terminal::observe_original_owner_tx(
                                 tx,
                                 &source.address().scope,
-                                &request,
-                                &self.inner.input_evidence_budget,
                             )
                         })?;
-                        if owner.mode==crate::runtime_db::command_task_terminal::CommandTaskTerminalInstallMode::Current {
-                            if let Some(detail)=task.detail.as_mut() {
-                                let path=detail.get("worktree").and_then(|v|v.get("worktree_path")).and_then(serde_json::Value::as_str).map(PathBuf::from);
-                                if let Ok(Some(cleanup))=self.cleanup_original_control_worktree_in_detail(&task.id,detail,"terminal_task_result",completion.clone(),&request).await {
-                                    if let (Some(path),MessageBody::Text{text})=(path,message.body.clone()) {
-                                        let mut text=text;super::tasks::append_task_owned_worktree_cleanup_note(&mut text,&cleanup.cleanup,&path);
-                                        message.body=MessageBody::Text{text};
+                        if owner.mode == crate::runtime_db::command_task_terminal::CommandTaskTerminalInstallMode::Current {
+                            if let Some(detail) = task.detail.as_mut() {
+                                let path = detail
+                                    .get("worktree")
+                                    .and_then(|v| v.get("worktree_path"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(PathBuf::from);
+                                if let Ok(Some(cleanup)) = self
+                                    .cleanup_original_control_worktree_in_detail(
+                                        &task.id,
+                                        detail,
+                                        "terminal_task_result",
+                                    )
+                                    .await
+                                {
+                                    if let (Some(path), MessageBody::Text { text }) =
+                                        (path, message.body.clone())
+                                    {
+                                        let mut text = text;
+                                        super::tasks::append_task_owned_worktree_cleanup_note(
+                                            &mut text,
+                                            &cleanup.cleanup,
+                                            &path,
+                                        );
+                                        message.body = MessageBody::Text { text };
                                     }
-                                    audits=cleanup.audits;
+                                    audits = cleanup.audits;
                                 }
                             }
                         }
                     }
-                    completion.observe_material(
-                        serialized_bytes(&message.body)
-                            .unwrap_or(u64::MAX)
-                            .saturating_mul(8),
-                        1024,
-                    );
                     if let (Some(detail), MessageBody::Text { text }) =
                         (task.detail.as_mut(), &message.body)
                     {
@@ -455,7 +351,6 @@ impl RuntimeHandle {
                         observed.child_id.clone(),
                         observed.deletion.clone(),
                         audits,
-                        completion,
                     )
                 }
             };
@@ -487,10 +382,20 @@ impl RuntimeHandle {
                 let live = self.original_command_task_request(&reservations[0], &request)?;
                 let request = &live.request;
                 if pending.is_none() {
-                    let prepared=self.inner.runtime_db.transaction(|tx|{
-                    let inventory=crate::runtime_db::child_task_terminal::discover_original_child_observers_tx(tx,&source,request,&self.inner.input_evidence_budget)?;
-                    PreparedInputTransition::prepare_original_child_terminal_tx(tx,&source,&frozen,inventory,Vec::new(),None,request,&self.inner.input_evidence_budget)
-                })?;
+                    let prepared = self.inner.runtime_db.transaction(|tx| {
+                        let inventory =
+                            crate::runtime_db::child_task_terminal::discover_original_child_observers_tx(
+                                tx, &source,
+                            )?;
+                        PreparedInputTransition::prepare_original_child_terminal_tx(
+                            tx,
+                            &source,
+                            &frozen,
+                            inventory,
+                            Vec::new(),
+                            None,
+                        )
+                    })?;
                     let prepared = super::state_mutation::attach_original_child_memory_to_owner(
                         &self.inner.runtime_db,
                         &self.inner.input_evidence_budget,

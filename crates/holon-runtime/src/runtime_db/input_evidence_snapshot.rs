@@ -41,9 +41,7 @@ pub(in crate::runtime_db) use task_output::{
     prepare_authorized_task_output_domain_tx, prepare_authorized_task_output_inputs_tx,
     read_authorized_result_parent_members_tx, read_authorized_task_input_tx,
 };
-pub(crate) use task_output::{
-    OutputRecallInvalidation, TaskOutputInputRecall, TaskOutputRecallMaterial,
-};
+pub(crate) use task_output::{OutputRecallInvalidation, TaskOutputInputRecall};
 
 #[path = "input_evidence_attempt_turn.rs"]
 mod attempt_turn;
@@ -67,9 +65,6 @@ mod execution;
 mod execution_work;
 #[path = "input_evidence_task_cleanup.rs"]
 mod task_cleanup;
-
-#[path = "input_read_material.rs"]
-pub(in crate::runtime_db) mod read_material;
 
 #[path = "input_evidence_canonical.rs"]
 pub(in crate::runtime_db) mod canonical_input;
@@ -204,63 +199,24 @@ impl InputEvidenceLoadRequest {
     }
 
     pub(crate) fn insert_admitted_root(&mut self, family: Family, id: &str) -> Result<()> {
-        crate::diagnostics::resource_io::check_active()?;
         if self.contains_root(family, id) {
             return Ok(());
         }
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&(family, id))?;
         self.mandatory_roots.insert(Key::new(family, id));
         Ok(())
     }
 
-    /// The source borrows a stable owner selection for both admission and insertion.
+    /// The source borrows a stable owner selection for insertion.
     pub(crate) fn extend_admitted_roots<'a, I>(&mut self, roots: impl Fn() -> I) -> Result<()>
     where
         I: Iterator<Item = (Family, &'a str)>,
     {
-        crate::diagnostics::resource_io::check_active()?;
-        if !roots().any(|(family, id)| !self.contains_root(family, id)) {
-            return Ok(());
-        }
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&NewRequestRoots {
-            existing: &self.mandatory_roots,
-            roots: &roots,
-        })?;
         for (family, id) in roots() {
             if !self.contains_root(family, id) {
                 self.mandatory_roots.insert(Key::new(family, id));
             }
         }
         Ok(())
-    }
-}
-
-struct NewRequestRoots<'a, F> {
-    existing: &'a BTreeSet<Key>,
-    roots: F,
-}
-
-impl<'a, F, I> Serialize for NewRequestRoots<'_, F>
-where
-    F: Fn() -> I,
-    I: Iterator<Item = (Family, &'a str)>,
-{
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut sequence = serializer.serialize_seq(None)?;
-        for (family, id) in (self.roots)() {
-            if !self
-                .existing
-                .iter()
-                .any(|key| key.family == family && key.id == id)
-            {
-                sequence.serialize_element(&(family, id))?;
-            }
-        }
-        sequence.end()
     }
 }
 
@@ -275,20 +231,8 @@ pub(crate) struct InputEvidenceLoadRequestView<'a> {
     pub(crate) byte_limit: usize,
 }
 
-fn own_request_set<T: Clone + Ord + Serialize>(set: &mut Cow<'_, BTreeSet<T>>) -> Result<()> {
-    crate::diagnostics::resource_io::check_active()?;
-    if matches!(set, Cow::Borrowed(_)) {
-        if !set.is_empty() {
-            crate::diagnostics::resource_io::admit_typed_cloned_value(set.as_ref())?;
-        }
-        let _ = set.to_mut();
-    }
-    Ok(())
-}
-
 impl InputEvidenceLoadRequestView<'_> {
     pub(crate) fn insert_admitted_root(&mut self, family: Family, id: &str) -> Result<()> {
-        crate::diagnostics::resource_io::check_active()?;
         if self
             .mandatory_roots
             .iter()
@@ -296,19 +240,14 @@ impl InputEvidenceLoadRequestView<'_> {
         {
             return Ok(());
         }
-        own_request_set(&mut self.mandatory_roots)?;
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&(family, id))?;
         self.mandatory_roots.to_mut().insert(Key::new(family, id));
         Ok(())
     }
 
     pub(crate) fn insert_admitted_completion_brief(&mut self, id: &str) -> Result<()> {
-        crate::diagnostics::resource_io::check_active()?;
         if self.selected_completion_brief_ids.contains(id) {
             return Ok(());
         }
-        own_request_set(&mut self.selected_completion_brief_ids)?;
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&id)?;
         self.selected_completion_brief_ids
             .to_mut()
             .insert(id.into());
@@ -1507,41 +1446,15 @@ fn snapshot_request_tx(
     scope_read: Option<ContextScopeRead<'_>>,
     source: prepare_attribution::Source,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
-    let acquisition = request
-        .query
-        .as_ref()
-        .map(|query| {
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-                &query.ledger,
-                scope,
-            )
-        })
-        .transpose()?;
-    if let Some(material) = &acquisition {
-        material.read(|| {
-            snapshot_inner_tx(
-                tx,
-                scope,
-                request,
-                prepare,
-                original_recovery,
-                acquisition.clone(),
-                scope_read,
-                source,
-            )
-        })
-    } else {
-        snapshot_inner_tx(
-            tx,
-            scope,
-            request,
-            prepare,
-            original_recovery,
-            None,
-            scope_read,
-            source,
-        )
-    }
+    snapshot_inner_tx(
+        tx,
+        scope,
+        request,
+        prepare,
+        original_recovery,
+        scope_read,
+        source,
+    )
 }
 fn snapshot_inner_tx(
     tx: &Transaction<'_>,
@@ -1549,7 +1462,6 @@ fn snapshot_inner_tx(
     request: InputEvidenceLoadRequestView<'_>,
     prepare: bool,
     original_recovery: bool,
-    acquisition: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     scope_read: Option<ContextScopeRead<'_>>,
     source: prepare_attribution::Source,
 ) -> Result<InputEvidenceBootstrapSnapshot> {
@@ -1583,7 +1495,6 @@ fn snapshot_inner_tx(
         scope,
         request,
         prepare,
-        acquisition,
         scope_read.as_ref(),
         true,
         source,
@@ -1624,7 +1535,6 @@ pub(crate) fn prepare_named_input_evidence_tx(
         scope,
         request.borrowed(),
         false,
-        None,
         Some(read),
         false,
         prepare_attribution::Source::Context,
@@ -1702,7 +1612,6 @@ fn prepare_input_records_tx(
     scope: &InputEvidenceScope,
     request: InputEvidenceLoadRequestView<'_>,
     _prepare: bool,
-    acquisition: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     scope_read: Option<&ContextScopeRead<'_>>,
     include_live_protocol: bool,
     source: prepare_attribution::Source,
@@ -1718,15 +1627,7 @@ fn prepare_input_records_tx(
     let query = request
         .query
         .as_ref()
-        .map(|query| {
-            query_source::prepare_tx(
-                tx,
-                scope,
-                &query.selection,
-                &query.ledger,
-                (request.byte_limit, request.record_limit),
-            )
-        })
+        .map(|query| query_source::prepare_tx(tx, scope, &query.selection))
         .transpose()?;
     let mut windows = Vec::new();
     // Keep the loader's existing owning snapshot admission. An expanded
@@ -2232,9 +2133,7 @@ fn prepare_input_records_tx(
         resident_bytes: bytes as u64,
         ..Default::default()
     });
-    let (query, query_guards) = query
-        .map(|query| (Some(query.coverage), query.guards))
-        .unwrap_or_default();
+    let query = query.map(|query| query.coverage);
     let resident = ResidentInputEvidence::bootstrap_with_query(
         scope.clone(),
         records.into_values().collect(),
@@ -2254,8 +2153,6 @@ fn prepare_input_records_tx(
             byte_limit: request.byte_limit,
         },
         query,
-        query_guards,
-        acquisition,
     )?;
     Ok(resident)
 }
@@ -2914,7 +2811,6 @@ pub(crate) fn qualified_source_body_matches_tx(
     tx: &Transaction<'_>,
     accepted: &QualifiedInputEvidence,
 ) -> Result<bool> {
-    crate::diagnostics::resource_io::check_active()?;
     let locator = &accepted.locator;
     let sql = match &accepted.record {
         PreparedInputEvidence::Message(message)
@@ -2982,15 +2878,11 @@ pub(crate) fn qualified_tool_body_on(
         .next()?
         .context("RunOnce accepted Tool body is unavailable")?;
     let payload = row.get_ref(0)?.as_str()?;
-    // Borrow SQLite text and gate the complete JSON before allocating a Value.
-    crate::diagnostics::resource_io::admit_json_payload(payload)?;
-    crate::diagnostics::resource_io::charge_owned_metadata(128, 2)?;
     ensure!(
         prepare_attribution::hash(payload.as_bytes()) == locator.content_digest,
         "RunOnce accepted Tool body digest changed"
     );
     let record: ToolExecutionRecord = serde_json::from_str(payload)?;
-    crate::diagnostics::resource_io::admit_cloned_value(projected)?;
     ensure!(
         project_tool_record(&record)? == *projected,
         "RunOnce accepted Tool projection changed"

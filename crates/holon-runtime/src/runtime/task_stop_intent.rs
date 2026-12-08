@@ -1,15 +1,9 @@
 //! Pure operator Stop planning. SQL ACK and physical actions remain separate.
-use std::sync::Arc;
-
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 
 use super::{
     command_task::ManagedTaskHandle,
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
     resident_task::{CanonicalTaskFact, QualifiedTaskFact},
 };
 use crate::{
@@ -27,7 +21,6 @@ use crate::{
 pub(super) struct FrozenTaskStopIntent {
     pub(super) task: TaskRecord,
     pub(super) intent: PreparedTaskStop,
-    _material: Arc<BudgetViewGuard>,
 }
 impl FrozenTaskStopIntent {
     /// The caller holds the original mutation reservation through handle lookup.
@@ -38,7 +31,6 @@ impl FrozenTaskStopIntent {
         owner_epoch: u64,
         child: Option<&TaskStopChildTarget>,
         at: DateTime<Utc>,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         let CanonicalTaskFact::Task(original) = &qualified.fact else {
             anyhow::bail!("TaskStop requires the original qualified Task");
@@ -50,25 +42,6 @@ impl FrozenTaskStopIntent {
                 && owner_epoch > 0,
             "TaskStop original namespace/owner differs"
         );
-        let bytes = serialized_bytes(&(qualified, child, at, owner_epoch))?
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(4096))
-            .context("TaskStop frozen intent material overflow")?;
-        let limits = ledger.limits();
-        let _byte_limit = limits
-            .history_per_agent_bytes
-            .checked_add(limits.pending_per_agent_bytes)
-            .context("TaskStop frozen intent limit overflow")?
-            .min(64 * 1024 * 1024);
-
-        let material = ledger.register_owned_bytes(
-            &qualified.locator.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         let lease = handle.and_then(ManagedTaskHandle::control_lease);
         ensure!(
             super::task_generation::TaskRejoinGeneration::of(original).is_some()
@@ -217,11 +190,7 @@ impl FrozenTaskStopIntent {
             result,
         };
         intent.validate_original(original)?;
-        Ok(Self {
-            task,
-            intent,
-            _material: material,
-        })
+        Ok(Self { task, intent })
     }
 }
 
@@ -272,7 +241,6 @@ mod tests {
     #[tokio::test]
     async fn new_force_comes_from_canonical_cancel_request_without_sending_either_signal(
     ) -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let mut original = fact(TaskKind::CommandTask);
         let CanonicalTaskFact::Task(task) = &original.fact else {
             unreachable!()
@@ -294,7 +262,7 @@ mod tests {
             control_lease: Some(lease),
         });
         let at = task.updated_at;
-        let first = FrozenTaskStopIntent::prepare(&original, Some(&handle), 1, None, at, &ledger)?;
+        let first = FrozenTaskStopIntent::prepare(&original, Some(&handle), 1, None, at)?;
         assert_eq!(first.intent.signal, TaskStopSignal::Cancel);
         assert_eq!(first.task.status, TaskStatus::Cancelling);
         assert!(first.intent.result.is_none());
@@ -302,7 +270,7 @@ mod tests {
         if let CanonicalTaskFact::Task(task) = &mut original.fact {
             task.detail.as_mut().unwrap()["cancel_requested"] = serde_json::json!(true);
         }
-        let force = FrozenTaskStopIntent::prepare(&original, Some(&handle), 1, None, at, &ledger)?;
+        let force = FrozenTaskStopIntent::prepare(&original, Some(&handle), 1, None, at)?;
         assert_eq!(force.intent.signal, TaskStopSignal::Force);
         assert_eq!(
             first.intent, first_intent,
@@ -318,19 +286,17 @@ mod tests {
         ));
         drop(first);
         drop(force);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
     #[test]
     fn absent_monitor_keeps_frozen_result_and_missing_artifact_responsibilities() -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let mut original = fact(TaskKind::WorktreeSubagentTask);
         let CanonicalTaskFact::Task(task) = &mut original.fact else {
             unreachable!()
         };
         task.detail.as_mut().unwrap()["child_agent_id"] = serde_json::json!("original-child");
         let at = task.updated_at;
-        let frozen = FrozenTaskStopIntent::prepare(&original, None, 1, None, at, &ledger)?;
+        let frozen = FrozenTaskStopIntent::prepare(&original, None, 1, None, at)?;
         assert_eq!(frozen.intent.signal, TaskStopSignal::NoHandle);
         assert_eq!(frozen.task.status, TaskStatus::Cancelled);
         assert!(frozen.intent.child.is_none() && frozen.intent.child_unavailable.is_some());
@@ -348,12 +314,10 @@ mod tests {
         );
         assert!(!result.phase_nonce.is_empty() && !result.message.id.is_empty());
         drop(frozen);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
     #[test]
     fn frozen_result_preserves_original_work_binding_for_pending_rejoin() -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         for work in [None, Some("original-work")] {
             let mut original = fact(TaskKind::AgentMessageWait);
             let CanonicalTaskFact::Task(task) = &mut original.fact else {
@@ -373,7 +337,7 @@ mod tests {
                 serde_json::json!("legacy-detail-work"),
             );
             let at = task.updated_at;
-            let frozen = FrozenTaskStopIntent::prepare(&original, None, 1, None, at, &ledger)?;
+            let frozen = FrozenTaskStopIntent::prepare(&original, None, 1, None, at)?;
             let result = frozen
                 .intent
                 .result
@@ -396,13 +360,11 @@ mod tests {
             assert_eq!(pending.message_id, result.message.id);
             assert_eq!(pending.task_id, frozen.task.id);
             drop(frozen);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
         }
         Ok(())
     }
     #[test]
     fn command_without_handle_preserves_force_request_without_fabricating_a_signal() -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let original = fact(TaskKind::CommandTask);
         let frozen = FrozenTaskStopIntent::prepare(
             &original,
@@ -410,7 +372,6 @@ mod tests {
             1,
             None,
             "2026-10-01T00:00:00Z".parse()?,
-            &ledger,
         )?;
         assert_eq!(frozen.intent.signal, TaskStopSignal::NoHandle);
         assert!(frozen.intent.lease_id.is_none());
@@ -425,17 +386,14 @@ mod tests {
 
     #[test]
     fn large_frozen_task_material_is_observed_until_last_plan_drop() -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let mut original = fact(TaskKind::AgentMessageWait);
         let CanonicalTaskFact::Task(task) = &mut original.fact else {
             unreachable!()
         };
         task.summary = Some("large task".repeat(1024 * 1024));
         let at = task.updated_at;
-        let plan = FrozenTaskStopIntent::prepare(&original, None, 1, None, at, &ledger)?;
-        assert!(ledger.report()?.observed_bytes > 64 * 1024 * 1024);
+        let plan = FrozenTaskStopIntent::prepare(&original, None, 1, None, at)?;
         drop(plan);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 }

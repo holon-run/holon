@@ -85,7 +85,6 @@ fn current_stopped_cancellation_has_actual_sparse_revision_and_whole_transaction
         )
         .is_err());
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     let (_, states, ack) = db
         .agent_states()
         .reconcile_stale_waits_at_startup_with_scheduling(
@@ -100,10 +99,7 @@ fn current_stopped_cancellation_has_actual_sparse_revision_and_whole_transaction
     assert_eq!(states[&scope().agent_id].pending, 0);
     assert_eq!(ack._invalidations.len(), 1);
     db.transaction(|tx| {
-        let input = scope();
-        let load = request();
-        let mut material = Material::new(&input, &load, &budget);
-        let coverage = loader::current(tx, &scope(), &mut material)?.unwrap();
+        let coverage = loader::current(tx, &scope())?.unwrap();
         assert!(
             !coverage.active_timers_complete
                 && !coverage.pending_wakes_complete
@@ -112,7 +108,6 @@ fn current_stopped_cancellation_has_actual_sparse_revision_and_whole_transaction
         Ok(())
     })?;
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -153,7 +148,6 @@ fn startup_material_rejects_large_corrupt_state_before_decode_and_wrong_scope_be
         error.downcast_ref::<SchedulingSnapshotError>(),
         Some(SchedulingSnapshotError::ResourceExhausted(_))
     ));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     let mut successor = identity();
     successor.incarnation += 1;
     db.connection()?.execute(
@@ -177,7 +171,6 @@ fn startup_material_rejects_large_corrupt_state_before_decode_and_wrong_scope_be
         error.downcast_ref::<SchedulingSnapshotError>(),
         Some(SchedulingSnapshotError::RetiredScope)
     ));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -207,7 +200,6 @@ fn startup_wrong_database_cap_rejects_before_body_decode() -> Result<()> {
             None
         )
         .is_err());
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -259,7 +251,6 @@ fn startup_wait_dependency_pool_does_not_decode_unreferenced_historical_task_bod
         0
     );
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -308,7 +299,6 @@ fn startup_large_state_collections_consume_record_allowance_before_bad_typed_fie
         "{error:#}"
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -417,6 +407,5 @@ fn startup_finite_task_detail_nodes_are_admitted_before_original_task_decoder() 
         )?,
         task_before
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

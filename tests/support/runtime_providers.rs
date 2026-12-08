@@ -50,7 +50,6 @@ impl AgentProvider for ToolUsingProvider {
             assert!(!request.tools.is_empty());
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "tool-1".into(),
                     name: "GetAgent".into(),
@@ -71,7 +70,6 @@ impl AgentProvider for ToolUsingProvider {
         assert!(preserves_prior_tool_context(&request));
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "tool loop complete".into(),
             }],
@@ -109,7 +107,6 @@ impl AgentProvider for FileEditingProvider {
             assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "patch-1".into(),
@@ -144,7 +141,6 @@ impl AgentProvider for FileEditingProvider {
         assert!(preserves_prior_tool_context(&request));
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "file tools complete".into(),
             }],
@@ -184,7 +180,6 @@ impl AgentProvider for TerminalResultBriefProvider {
                 assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![
                         ModelBlock::Text {
                             text: "Let me create a summary document of what was changed.".into(),
@@ -220,7 +215,6 @@ impl AgentProvider for TerminalResultBriefProvider {
             }
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "Verification is complete. I'll package the final answer now.".into(),
@@ -256,7 +250,6 @@ impl AgentProvider for TerminalResultBriefProvider {
                 );
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![ModelBlock::Text {
                         text: "What changed: notes/result.txt\nWhy: to address the requested task: write and verify a file.\nVerification: successful verification command completed with exit status 0.".into()
                     }],
@@ -297,7 +290,6 @@ impl AgentProvider for SleepOnlyCompletionAfterTextProvider {
                 assert!(request.tools.iter().any(|tool| tool.name == "ApplyPatch"));
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![
                         ModelBlock::Text {
                             text: "Updated notes/result.txt and verified the requested change."
@@ -324,7 +316,6 @@ impl AgentProvider for SleepOnlyCompletionAfterTextProvider {
             }
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "sleep-1".into(),
                     name: "Sleep".into(),
@@ -369,7 +360,6 @@ impl AgentProvider for ShellProvider {
             assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-1".into(),
                     name: "ExecCommand".into(),
@@ -406,7 +396,6 @@ impl AgentProvider for ShellProvider {
         assert!(tool_result_text.contains("shell_ok"));
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "shell tools complete".into(),
             }],
@@ -445,7 +434,6 @@ impl AgentProvider for TruncatedShellReinjectionProvider {
             assert!(request.tools.iter().any(|tool| tool.name == "ExecCommand"));
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-truncated-1".into(),
                     name: "ExecCommand".into(),
@@ -498,7 +486,6 @@ impl AgentProvider for TruncatedShellReinjectionProvider {
         assert!(!tool_result_text.contains(&self.payload));
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "truncated shell reinjection observed".into(),
             }],
@@ -534,7 +521,6 @@ impl AgentProvider for LongShellProvider {
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "exec-long-1".into(),
                     name: "ExecCommand".into(),
@@ -574,7 +560,6 @@ impl AgentProvider for LongShellProvider {
         assert!(tool_result_text.contains("Initial output:"));
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "auto promotion observed".into(),
             }],
@@ -614,7 +599,6 @@ impl AgentProvider for DelegatedBoundaryProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text { text: text.into() }],
             stop_reason: None,
             input_tokens: 100,
@@ -677,7 +661,6 @@ impl AgentProvider for WakeHintProvider {
                 .forget();
             Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::Text {
                         text: "waiting for wake hint".into(),
@@ -705,7 +688,6 @@ impl AgentProvider for WakeHintProvider {
         } else {
             Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "wake follow-up complete".into(),
                 }],
@@ -792,7 +774,6 @@ impl AgentProvider for RecordingPromptProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text { text: reply }],
             stop_reason: None,
             input_tokens: 100,
@@ -826,7 +807,6 @@ impl AgentProvider for ToolErrorProvider {
         if *calls == 1 {
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![
                     ModelBlock::ToolUse {
                         id: "bad-exec".into(),
@@ -895,7 +875,6 @@ impl AgentProvider for ToolErrorProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "tool failures handled".into(),
             }],
@@ -979,7 +958,6 @@ impl AgentProvider for UseWorkspaceProvider {
                 .any(|tool| tool.name == "CreateWorktree"));
             return Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::ToolUse {
                     id: "workspace-1".into(),
                     name: "CreateWorktree".into(),
@@ -1020,7 +998,6 @@ impl AgentProvider for UseWorkspaceProvider {
         assert!(tool_result_text.contains("\"activated\":true"));
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "entered worktree successfully".into(),
             }],
@@ -1075,7 +1052,6 @@ impl AgentProvider for WorktreeLifecycleProvider {
                     .any(|tool| tool.name == "CreateWorktree"));
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![ModelBlock::ToolUse {
                         id: "use-1".into(),
                         name: "CreateWorktree".into(),
@@ -1098,7 +1074,6 @@ impl AgentProvider for WorktreeLifecycleProvider {
             }
             2 => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "entered worktree".into(),
                 }],
@@ -1117,7 +1092,6 @@ impl AgentProvider for WorktreeLifecycleProvider {
                     .any(|tool| tool.name == "SwitchWorkspace"));
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![ModelBlock::ToolUse {
                         id: "use-home-1".into(),
                         name: "SwitchWorkspace".into(),
@@ -1151,7 +1125,6 @@ impl AgentProvider for WorktreeLifecycleProvider {
                     .any(|result| result.content.contains(&self.expected_exit_result)));
                 Ok(ProviderTurnResponse {
                     normalized_token_usage: None,
-                    material: Default::default(),
                     blocks: vec![ModelBlock::Text {
                         text: "exited worktree".into(),
                     }],
@@ -1166,7 +1139,6 @@ impl AgentProvider for WorktreeLifecycleProvider {
             }
             _ => Ok(ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: vec![ModelBlock::Text {
                     text: "done".into(),
                 }],
@@ -1210,7 +1182,6 @@ impl AgentProvider for WorktreeCapturingProvider {
             .push(request.prompt_frame.system_prompt.clone());
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: self.reply.clone(),
             }],
@@ -1234,7 +1205,6 @@ impl AgentProvider for DelayedTextProvider {
         sleep(Duration::from_millis(250)).await;
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "Made changes in worktree".into(),
             }],

@@ -2,11 +2,7 @@
 use super::*;
 use crate::{
     runtime::{
-        cleanup_frozen_worktree,
-        input_evidence_budget::{
-            serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-            OwnedBytesEstimate,
-        },
+        cleanup_frozen_worktree, input_evidence_budget::InputEvidenceBudgetLedger,
         FrozenWorktreeCleanup, ObservedWorktreeCleanup, TaskOwnedWorktreeCleanupStatus,
     },
     runtime_db::{
@@ -19,8 +15,6 @@ use crate::{
 };
 
 /// Derived result of the gated original FS operation. SQL/serde cannot mint it.
-/// It retains only immutable addresses, original producer probes and charged
-/// audit material; it has no Runtime, root, Host or storage reference.
 pub(crate) struct TaskStopWorktreeCleanupObserved {
     original: PreparedInputMutation,
     binding: TaskStopReceiptBinding,
@@ -28,7 +22,6 @@ pub(crate) struct TaskStopWorktreeCleanupObserved {
     at: chrono::DateTime<Utc>,
     audits: Vec<AuditEvent>,
     producer: Option<Arc<TaskStopWorktreeProducerExit>>,
-    guards: Vec<Arc<BudgetViewGuard>>,
 }
 impl TaskStopWorktreeCleanupObserved {
     fn from_actual(
@@ -55,7 +48,6 @@ impl TaskStopWorktreeCleanupObserved {
             status,
             observed.audits,
             Some(producer),
-            observed.guards,
             request,
             ledger,
         )
@@ -78,7 +70,6 @@ impl TaskStopWorktreeCleanupObserved {
             TaskStopWorktreeState::Retained,
             vec![event],
             None,
-            Vec::new(),
             request,
             ledger,
         )
@@ -111,7 +102,6 @@ impl TaskStopWorktreeCleanupObserved {
                 }),
             )],
             None,
-            Vec::new(),
             request,
             ledger,
         )
@@ -122,22 +112,9 @@ impl TaskStopWorktreeCleanupObserved {
         status: TaskStopWorktreeState,
         audits: Vec<AuditEvent>,
         producer: Option<Arc<TaskStopWorktreeProducerExit>>,
-        mut guards: Vec<Arc<BudgetViewGuard>>,
         _request: &TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
+        _ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
-        let bytes = serialized_bytes(&(&original.prepared, original.receipt_binding(), &audits))?
-            .checked_mul(16)
-            .context("worktree observation material overflow")?;
-
-        guards.push(ledger.register_owned_bytes(
-            &original.intent.task.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?);
         Ok(Self {
             original: original.prepared.clone(),
             binding: original.receipt_binding(),
@@ -145,7 +122,6 @@ impl TaskStopWorktreeCleanupObserved {
             at,
             audits,
             producer,
-            guards,
         })
     }
     pub(crate) fn matches(&self, record: &TaskStopRecord) -> bool {
@@ -167,9 +143,6 @@ impl TaskStopWorktreeCleanupObserved {
     }
     pub(crate) fn audit_events(&self) -> &[AuditEvent] {
         &self.audits
-    }
-    pub(crate) fn budget_views(&self) -> impl Iterator<Item = Arc<BudgetViewGuard>> + '_ {
-        self.guards.iter().cloned()
     }
 }
 impl RuntimeHostBridge {
@@ -193,10 +166,7 @@ impl RuntimeHost {
         exit: Arc<TaskStopWorktreeProducerExit>,
         request: TaskDomainLoadRequest,
     ) -> Result<()> {
-        let ledger = &self.inner.input_evidence_budget;
-        let probe = PreparedInputTransition::task_stop_worktree_cleanup_request(
-            &original, &request, ledger,
-        )?;
+        let probe = PreparedInputTransition::task_stop_worktree_cleanup_request(&original)?;
         let mut scopes = vec![(
             original.intent.task.scope.agent_id.clone(),
             original.intent.task.scope.identity_incarnation,
@@ -221,9 +191,7 @@ impl RuntimeHost {
         // A failed fresh resolution leaves the gate closed and returns here.
         let reservations = self.reserve_mutation_scopes(&scopes).await?;
         let replay = self.runtime_db().transaction(|tx| {
-            crate::runtime_db::transitions::task_stop_worktree_receipt_exists_tx(
-                tx, &probe, &request, ledger,
-            )
+            crate::runtime_db::transitions::task_stop_worktree_receipt_exists_tx(tx, &probe)
         })?;
         if replay {
             drop(reservations);
@@ -238,8 +206,6 @@ impl RuntimeHost {
                 tx,
                 &original.intent.task.scope,
                 original.effect_seq,
-                request.byte_limit,
-                ledger,
             )
         })?;
         let current = loaded
@@ -261,13 +227,12 @@ impl RuntimeHost {
                 at,
                 "producer_exit_unavailable",
                 &request,
-                ledger,
+                &self.inner.input_evidence_budget,
             )?
         } else {
-            let facts: Option<task_stop::OriginalTaskStopWorktreeRead> =
-                self.runtime_db().transaction(|tx| {
-                    task_stop::prepare_original_task_stop_worktree_tx(tx, current, &request, ledger)
-                })?;
+            let facts: Option<task_stop::OriginalTaskStopWorktreeRead> = self
+                .runtime_db()
+                .transaction(|tx| task_stop::prepare_original_task_stop_worktree_tx(tx, current))?;
             if let Some(mut facts) = facts {
                 use task_stop::OriginalTaskStopWorktreeDisposition::*;
                 let retain_reason = match facts.disposition {
@@ -280,23 +245,17 @@ impl RuntimeHost {
                     }
                     RequireOriginalChildTeardown { .. } => Some("original_child_teardown_unproven"),
                 };
-                let mut cap = if let Some(reason) = retain_reason {
+                if let Some(reason) = retain_reason {
                     TaskStopWorktreeCleanupObserved::retained_target(
                         current,
                         at,
                         facts.metadata,
                         reason,
                         &request,
-                        ledger,
+                        &self.inner.input_evidence_budget,
                     )?
                 } else {
-                    let frozen = FrozenWorktreeCleanup::new(
-                        facts.execution,
-                        facts.repo_root,
-                        current.intent.task.scope.clone(),
-                        ledger.clone(),
-                        &request,
-                    )?;
+                    let frozen = FrozenWorktreeCleanup::new(facts.execution, facts.repo_root)?;
                     let actual = cleanup_frozen_worktree(
                         frozen,
                         &current.intent.task.key.id,
@@ -310,28 +269,22 @@ impl RuntimeHost {
                         actual,
                         exit,
                         &request,
-                        ledger,
+                        &self.inner.input_evidence_budget,
                     )?
-                };
-                // Owners and sorted bootstrap gates still cover the original
-                // association through branch inspection, dirty check and FS.
-                cap.guards.extend(facts.guards);
-                cap
+                }
             } else {
                 TaskStopWorktreeCleanupObserved::retained(
                     current,
                     at,
                     "original_association_unavailable",
                     &request,
-                    ledger,
+                    &self.inner.input_evidence_budget,
                 )?
             }
         };
         let prepared = PreparedInputTransition::task_stop_worktree_cleanup_observed(
             current,
             Arc::new(observation),
-            &request,
-            ledger,
         )?;
         // The phase actor reserves its own original parent owner. Never nest it
         // beneath the FS reservation, or hold SQLite while crossing Git/FS.

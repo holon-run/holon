@@ -496,7 +496,3 @@ mod tests {
         assert_eq!(explicit.runtime_max_output_tokens, 1_024);
     }
 }
-
-#[cfg(all(test, holon_lib_test_shard = "c"))]
-#[path = "transports/openai/oauth_material_tests.rs"]
-mod oauth_material_tests;

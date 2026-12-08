@@ -1,11 +1,36 @@
-use super::{registry_incarnation_budget_tests::*, *};
-use crate::{
-    config::StateMemoryLimits,
-    diagnostics::resource_io::{charge_owned_metadata, ResourceReadMaterial},
-    runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    types::{AgentOwnership, AgentProfilePreset, AgentVisibility},
-};
-use std::sync::Arc;
+use super::*;
+use crate::types::{AgentOwnership, AgentProfilePreset, AgentVisibility};
+
+fn fixture() -> Result<(tempfile::TempDir, crate::runtime_db::RuntimeDb)> {
+    let home = tempfile::tempdir()?;
+    let db = crate::runtime_db::RuntimeDb::open_and_migrate(
+        home.path().join("runtime.sqlite"),
+        home.path().join("runtime.lock"),
+    )?;
+    Ok((home, db))
+}
+
+fn identity() -> AgentIdentityRecord {
+    AgentIdentityRecord::new(
+        "registry-enum-agent",
+        AgentKind::Named,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    )
+}
+
+fn snapshot(db: &crate::runtime_db::RuntimeDb) -> Result<Vec<(String, String, String)>> {
+    let conn = db.connection()?;
+    let mut stmt = conn
+        .prepare("SELECT agent_id, status, payload_json FROM agent_identities ORDER BY agent_id")?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
 
 fn columns(db: &crate::runtime_db::RuntimeDb, id: &str) -> Result<serde_json::Value> {
     Ok(db.connection()?.query_row(
@@ -76,68 +101,11 @@ fn registry_enum_columns_match_serde_for_all_variants_and_null_combinations() ->
         }
     }
     assert_eq!(cases, 162);
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     Ok(())
 }
 
 #[test]
-fn registry_enum_updates_reuse_exact_caller_phase_and_last_holder() -> Result<()> {
-    let (_home, db) = fixture()?;
-    let original = identity();
-    db.agent_identities().upsert(&original)?;
-    let mut replacement = original.clone();
-    replacement.kind = AgentKind::Child;
-    replacement.visibility = AgentVisibility::Private;
-    replacement.ownership = None;
-    replacement.profile_preset = None;
-    replacement.status = AgentRegistryStatus::Deleting;
-    replacement.updated_at += chrono::Duration::seconds(1);
-    let first = add(
-        decode_cost(&serde_json::to_string(&original)?),
-        add(
-            name_key_cost(&replacement),
-            upsert_timestamp_cost(&replacement),
-        ),
-    );
-    let second = add(
-        decode_cost(&serde_json::to_string(&replacement)?),
-        add(
-            name_key_cost(&replacement),
-            upsert_timestamp_cost(&replacement),
-        ),
-    );
-    let before = add(header(), (31 * 8, 3 * 8));
-    let exact = add(add(before, first), second);
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), exact.0, exact.1)?;
-    let holder = phase.guard()?;
-    {
-        let _entry = phase.enter();
-        charge_owned_metadata(31, 3)?;
-        db.agent_identities().upsert(&replacement)?;
-        assert_eq!(phase.finish()?, add(before, first));
-        db.agent_identities().upsert(&replacement)?;
-        assert_eq!(phase.finish()?, exact);
-        assert!(Arc::ptr_eq(
-            &ResourceReadMaterial::active_guard()?.unwrap(),
-            &holder,
-        ));
-    }
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    assert_eq!(
-        columns(&db, &replacement.agent_id)?,
-        expected(&replacement)?
-    );
-    let last = holder.clone();
-    drop((phase, holder));
-    assert_eq!(ledger.report()?.observed_bytes, exact.0);
-    drop(last);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn registry_enum_sql_failure_rolls_back_with_original_phase_intact() -> Result<()> {
+fn registry_enum_sql_failure_rolls_back() -> Result<()> {
     for existing in [false, true] {
         let (_home, db) = fixture()?;
         let mut record = identity();
@@ -145,18 +113,6 @@ fn registry_enum_sql_failure_rolls_back_with_original_phase_intact() -> Result<(
             db.agent_identities().upsert(&record)?;
         }
         let before_sql = snapshot(&db)?;
-        let before = add(header(), (29 * 8, 2 * 8));
-        let exact = add(
-            add(
-                before,
-                add(name_key_cost(&record), upsert_timestamp_cost(&record)),
-            ),
-            if existing {
-                decode_cost(&serde_json::to_string(&record)?)
-            } else {
-                (0, 0)
-            },
-        );
         record.kind = AgentKind::Default;
         record.visibility = AgentVisibility::Private;
         record.ownership = None;
@@ -166,37 +122,19 @@ fn registry_enum_sql_failure_rolls_back_with_original_phase_intact() -> Result<(
             "CREATE TRIGGER reject_enum_write BEFORE INSERT ON agent_identities
              BEGIN SELECT RAISE(ABORT, 'registry_enum_sql_failure'); END;",
         )?;
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), exact.0, exact.1)?;
-        let holder = phase.guard()?;
-        {
-            let _entry = phase.enter();
-            charge_owned_metadata(29, 2)?;
-            let error = db
-                .transaction(|tx| {
-                    tx.execute(
-                        "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
-                         VALUES ('enum_marker', 'rollback',
-                                 '2026-10-17T22:00:00Z', '2026-10-17T22:00:00Z')",
-                        [],
-                    )?;
-                    upsert_agent_identity_tx(tx, &record)
-                })
-                .unwrap_err();
-            assert!(format!("{error:#}").contains("registry_enum_sql_failure"));
-            assert_eq!(phase.finish()?, exact);
-            assert!(Arc::ptr_eq(
-                &ResourceReadMaterial::active_guard()?.unwrap(),
-                &holder,
-            ));
-        }
-        assert!(ResourceReadMaterial::active_guard()?.is_none());
+        let error = db
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO runtime_metadata (key, value, created_at, updated_at)
+                     VALUES ('enum_marker', 'rollback',
+                             '2026-10-17T22:00:00Z', '2026-10-17T22:00:00Z')",
+                    [],
+                )?;
+                upsert_agent_identity_tx(tx, &record)
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("registry_enum_sql_failure"));
         assert_eq!(snapshot(&db)?, before_sql);
-        let last = holder.clone();
-        drop((phase, holder));
-        assert_eq!(ledger.report()?.observed_bytes, exact.0);
-        drop(last);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

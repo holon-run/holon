@@ -79,15 +79,6 @@ fn complete_parent_turn_headers_exceed_terminal_window_without_hydrating_history
             .parent_turn_task_headers("observed-empty")?
             .is_empty());
         assert!(captured.parent_turn_task_headers("unobserved").is_err());
-        let native: usize = tx.query_row(
-            "SELECT COUNT(*)-1 FROM json_tree(?1,'$.parent_turn_tasks')",
-            [serde_json::to_string(&captured.coverage.query)?],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            captured.coverage.query.owned_metadata_record_count()?,
-            native
-        );
         Ok(captured)
     })?;
     db.transaction(|tx| { tx.execute_batch("ALTER TABLE tasks RENAME TO parent_task_bodies_forbidden; ALTER TABLE agent_states RENAME TO parent_state_bodies_forbidden; ALTER TABLE agent_identities RENAME TO parent_identity_bodies_forbidden;")?; Ok(()) })?;
@@ -179,7 +170,6 @@ fn sqlite_upgrade_parent_headers_preserve_status_without_late_adoption() -> Resu
 #[test]
 fn parent_turn_scalar_budget_precedes_header_decode_and_native_coverage_gate() -> Result<()> {
     let (_home, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     db.transaction(|tx| {
         let scope = scope();
         actual(
@@ -199,22 +189,14 @@ fn parent_turn_scalar_budget_precedes_header_decode_and_native_coverage_gate() -
             params![scope.agent_id, "y".repeat(65536)],
         )?;
         let requested = load(&["observed-parent"]);
-        let mut material =
-            read_preparation::TaskReadMaterial::new(&scope, &requested, Some(&ledger));
-        let error =
-            query_relations::observe_tx(tx, &scope, &requested.query, &mut material).unwrap_err();
+        let error = query_relations::observe_tx(tx, &scope, &requested.query).unwrap_err();
         assert!(error.to_string().contains("not-a-status"));
-        assert!(material.material_estimate().bytes >= 65536);
 
         let requested = load(&["pruned-parent"]);
-        let mut material =
-            read_preparation::TaskReadMaterial::new(&scope, &requested, Some(&ledger));
-        let coverage = query_relations::observe_tx(tx, &scope, &requested.query, &mut material)?;
+        let coverage = query_relations::observe_tx(tx, &scope, &requested.query)?;
         assert_eq!(coverage.pruned_parent_turn_tasks["pruned-parent"].len(), 1);
-        assert!(material.material_estimate().bytes >= 65536);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let (_home, db) = fresh()?;
     let load = load(&["observed-parent"]);
     db.transaction(|tx| {
@@ -226,14 +208,8 @@ fn parent_turn_scalar_budget_precedes_header_decode_and_native_coverage_gate() -
         Ok(())
     })?;
     db.transaction(|tx| {
-        let mut small = load.clone();
-        small.record_limit = 1;
-        let original_scope = scope();
-        let mut material =
-            read_preparation::TaskReadMaterial::new(&original_scope, &small, Some(&ledger));
-        assert!(material.read_current_metadata(tx)?.is_some());
+        assert!(super::loader::current_coverage(tx, &scope())?.is_some());
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

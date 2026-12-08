@@ -114,7 +114,6 @@ fn fresh_and_legacy_bootstrap_initialize_before_receipt_reader_admission() -> Re
                 .is_some());
         }
         drop(prepared);
-        assert_eq!(budget.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -227,7 +226,6 @@ fn receipt_reader_candidate_legacy_inventory_only_member_uses_exact_metadata() -
         .remove(&TaskKey::new(TaskFamily::Task, "never-existed"));
     assert!(prepared.resident.capture(&capture)?.lookup(&key)?.is_some());
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -266,7 +264,6 @@ fn receipt_reader_candidate_commits_without_retired_fixed_capture_marker() -> Re
         .lookup(&key)?
         .is_some());
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 

@@ -17,7 +17,7 @@ use super::{
     },
 };
 use crate::runtime::{
-    input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_input_evidence::InputEvidenceScope,
     resident_scheduling::SchedulingCaptureRequest,
     resident_work::{WorkCaptureRequest, WorkFamily, WorkKey},
@@ -30,8 +30,6 @@ pub(crate) struct ColdSummaryRead {
     pub domains: Option<SchedulerReadDomains>,
     pub metadata: CurrentSchedulerMetadata,
     pub notifications: Vec<OperatorNotificationRecord>,
-    pub scheduling_usage: (usize, usize),
-    pub scheduling_guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 pub(crate) fn prepare_tx(
@@ -81,11 +79,7 @@ fn snapshot_tx(
     let metadata = scheduler_metadata(tx, scope)?;
     let current = match scheduling {
         ColdSchedulingQuery::Current(current) => current,
-        ColdSchedulingQuery::ProvenEmptyNoState {
-            identity,
-            material_usage,
-            guards,
-        } => {
+        ColdSchedulingQuery::ProvenEmptyNoState { identity } => {
             prove_empty_summary_domains(tx, scope)?;
             let notifications =
                 super::repositories::read_operator_notifications_on(tx, &scope.agent_id, 10)?;
@@ -94,8 +88,6 @@ fn snapshot_tx(
                 domains: None,
                 metadata,
                 notifications,
-                scheduling_usage: material_usage,
-                scheduling_guards: guards,
             });
         }
     };
@@ -105,15 +97,7 @@ fn snapshot_tx(
         .as_deref()
         .context("cold Summary State missing")?;
     let mut work_request = WorkCaptureRequest::current();
-    let (task_request, task_selector_budget) = crate::runtime::scheduler_task_request(
-        scope,
-        &work_request,
-        None,
-        None,
-        ledger,
-        records,
-        bytes,
-    )?;
+    let task_request = crate::runtime::scheduler_task_request(&work_request, None, None)?;
     let tasks = (if prepare {
         super::task_snapshot::prepare_task_domain_snapshot_with_budget_tx
     } else {
@@ -131,14 +115,12 @@ fn snapshot_tx(
         ledger,
     )?
     .require_current()?;
-    crate::diagnostics::resource_io::admit_cloned_value(&tasks.work_roots)?;
     work_request.mandatory_roots.extend(
         tasks
             .work_roots
             .iter()
             .map(|id| WorkKey::new(WorkFamily::Work, id)),
     );
-    crate::diagnostics::resource_io::admit_cloned_value(&state.current_work_item_id)?;
     work_request
         .latest_result_work_ids
         .extend(state.current_work_item_id.clone());
@@ -208,7 +190,6 @@ fn snapshot_tx(
         scheduling: current
             .resident
             .capture(&SchedulingCaptureRequest::current())?,
-        task_selector_budget,
     };
     Ok(ColdSummaryRead {
         identity: facts
@@ -222,8 +203,6 @@ fn snapshot_tx(
             &scope.agent_id,
             10,
         )?,
-        scheduling_usage: current.material_usage,
-        scheduling_guards: current._read_material,
     })
 }
 

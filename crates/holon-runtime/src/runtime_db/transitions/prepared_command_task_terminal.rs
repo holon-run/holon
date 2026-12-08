@@ -2,7 +2,6 @@
 use super::*;
 use crate::{
     runtime::{
-        input_evidence_budget::{serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger},
         resident_task::{TaskFamily, TaskKey},
         {FrozenCommandTaskTerminal, OriginalCommandTaskProducer},
     },
@@ -18,8 +17,6 @@ pub(super) struct PreparedOriginalCommandTerminal {
     original_message: Option<MessageEnvelope>,
     #[serde(skip)]
     authorization: Weak<OriginalCommandTaskProducer>,
-    #[serde(skip)]
-    guards: Vec<Arc<BudgetViewGuard>>,
 }
 impl PreparedInputTransition {
     pub(crate) fn original_command_terminal(
@@ -32,35 +29,18 @@ impl PreparedInputTransition {
             .as_ref()
             .map(|command| &command.intent)
     }
-    pub(crate) fn with_original_command_material(
-        mut self,
-        guards: Vec<Arc<BudgetViewGuard>>,
-    ) -> Result<Self> {
-        let InputTransitionCommand::Task(task) = self.command.as_mut() else {
-            anyhow::bail!("Command material requires original Task facade")
-        };
-        task.original_command_terminal
-            .as_mut()
-            .context("Command material requires original producer facet")?
-            .guards
-            .extend(guards);
-        Ok(self)
-    }
     /// The source capability comes from the real registered Command lease. The
     /// same owner remains held until this frozen business command is attempted.
     pub(crate) fn prepare_original_command_terminal_tx(
         tx: &Transaction<'_>,
         source: &Arc<OriginalCommandTaskProducer>,
         frozen: &FrozenCommandTaskTerminal,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         let view = source.source_view()?;
         view.validate_frozen(frozen)?;
         let original = view.address();
         let scope = &original.scope;
-        let owner = producer::observe_original_owner_tx(tx, scope, request, ledger)?;
-        let mut guards = vec![owner.material()];
+        let owner = producer::observe_original_owner_tx(tx, scope)?;
         let mut before = None;
         let actual;
         let mut no_op = false;
@@ -70,18 +50,10 @@ impl PreparedInputTransition {
         } else {
             let key = TaskKey::new(TaskFamily::Task, &original.admitted.key.id);
             let keys = std::collections::BTreeSet::from([key.clone()]);
-            let material = tasks::task_maintenance_material_tx(tx, scope, &keys)?;
-            guards.push(producer::charge_material(
-                scope,
-                material.bytes,
-                material.records,
-                request,
-                ledger,
-            )?);
             let proof = tasks::prepare_existing_task_maintenance_tx(tx, scope, &keys)?;
             let row = proof.qualified_task_before(&key.id)?;
             view.validate_original_generation(row)?;
-            actual = tasks::prepare_task_sql_readback_tx(tx, scope, &key.id, request, ledger)?;
+            actual = tasks::prepare_task_sql_readback_tx(tx, scope, &key.id)?;
             anyhow::ensure!(
                 &actual.task == row,
                 "Command qualified Task readback changed"
@@ -90,7 +62,6 @@ impl PreparedInputTransition {
                 content_digest: actual.content_digest.clone(),
                 projection_digest: actual.projection_digest.clone(),
             });
-            guards.push(actual.budget.clone());
             no_op = crate::runtime::original_task_update_is_ignored(Some(row), &frozen.task);
             task_will_change = !no_op
                 && !crate::runtime::original_task_status_is_terminal(&row.status)
@@ -118,9 +89,6 @@ impl PreparedInputTransition {
                 no_op,
                 task_will_change,
                 "command_task_terminal_persisted",
-                request,
-                ledger,
-                &mut guards,
             )?;
         let requested =
             requested.map(
@@ -137,23 +105,12 @@ impl PreparedInputTransition {
             requested,
             no_op,
         };
-        let extra = serialized_bytes(&(&command, &intent, &frozen.message))?
-            .checked_mul(8)
-            .context("Command prepared material overflow")?;
-        guards.push(producer::charge_material(
-            scope,
-            usize::try_from(extra)?,
-            32,
-            request,
-            ledger,
-        )?);
         let mut task =
             PreparedTaskTransition::new(command, Default::default(), !no_op, None, None)?;
         task.original_command_terminal = Some(PreparedOriginalCommandTerminal {
             intent,
             original_message: frozen.message.clone(),
             authorization: Arc::downgrade(source),
-            guards,
         });
         Self::task(scope.clone(), frozen.nonce.clone(), frozen.at, task)
     }
@@ -163,8 +120,6 @@ fn authorize_tx<'tx, 'connection>(
     tx: &'tx Transaction<'connection>,
     prepared: &PreparedInputTransition,
     command: &PreparedOriginalCommandTerminal,
-    request: &tasks::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<(
     producer::CommandTaskOwnerObservation,
     Option<tasks::ExistingTaskMaintenanceProof<'tx, 'connection>>,
@@ -179,8 +134,7 @@ fn authorize_tx<'tx, 'connection>(
         view.address() == &command.intent.original,
         "Command terminal capability address differs"
     );
-    let mut owner =
-        producer::observe_original_owner_tx(tx, &command.intent.original.scope, request, ledger)?;
+    let owner = producer::observe_original_owner_tx(tx, &command.intent.original.scope)?;
     anyhow::ensure!(
         owner.mode == command.intent.mode,
         "Command original owner changed before terminal commit"
@@ -197,28 +151,13 @@ fn authorize_tx<'tx, 'connection>(
             TaskFamily::Task,
             &command.intent.original.admitted.key.id,
         )]);
-        let material =
-            tasks::task_maintenance_material_tx(tx, &command.intent.original.scope, &keys)?;
-        // This guard is attached to the returned owner before any full decode.
-        let guard = producer::charge_material(
-            &command.intent.original.scope,
-            material.bytes,
-            material.records,
-            request,
-            ledger,
-        )?;
         let proof =
             tasks::prepare_existing_task_maintenance_tx(tx, &command.intent.original.scope, &keys)?;
         let actual = proof.qualified_task_before(&command.intent.original.admitted.key.id)?;
         view.validate_original_generation(actual)?;
         view.validate_terminal_generation(&task.command.task, command.original_message.as_ref())?;
-        let read = tasks::prepare_task_sql_readback_tx(
-            tx,
-            &command.intent.original.scope,
-            &actual.id,
-            request,
-            ledger,
-        )?;
+        let read =
+            tasks::prepare_task_sql_readback_tx(tx, &command.intent.original.scope, &actual.id)?;
         anyhow::ensure!(
             command
                 .intent
@@ -229,8 +168,6 @@ fn authorize_tx<'tx, 'connection>(
                 && &read.task == actual,
             "Command original before-version changed"
         );
-        owner.retain(guard);
-        owner.retain(read.budget);
         Some(proof)
     } else {
         anyhow::ensure!(
@@ -245,8 +182,6 @@ fn authorize_tx<'tx, 'connection>(
 pub(super) fn replay_or_sparse_tx(
     tx: &Transaction<'_>,
     prepared: &PreparedInputTransition,
-    request: &tasks::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<Option<InputMutationExecution<TransitionCommit>>> {
     let InputTransitionCommand::Task(task) = prepared.command.as_ref() else {
         unreachable!()
@@ -255,27 +190,17 @@ pub(super) fn replay_or_sparse_tx(
         .original_command_terminal
         .as_ref()
         .context("Command terminal omitted source facet")?;
-    let receipt_guard = super::super::prepared_task_result::receipt_budget_tx(
-        tx,
-        &prepared.descriptor,
-        &prepared.primary_scope,
-        request,
-        ledger,
-    )?;
     if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
         anyhow::ensure!(
             matches!(&receipt.outcome.result,InputMutationResult::CommandTaskTerminal{ack} if ack.original==original.intent.original),
             "Command replay returned another producer"
         );
-        return Ok(Some(InputMutationExecution::Replayed {
-            receipt,
-            _material_budget_views: vec![receipt_guard],
-        }));
+        return Ok(Some(InputMutationExecution::Replayed { receipt }));
     }
     if original.intent.mode == producer::CommandTaskTerminalInstallMode::Current {
         return Ok(None);
     }
-    let (owner, proof) = authorize_tx(tx, prepared, original, request, ledger)?;
+    let (owner, proof) = authorize_tx(tx, prepared, original)?;
     anyhow::ensure!(
         prepared.memory.is_none()
             && task.command.queue_entry.is_none()
@@ -303,23 +228,6 @@ pub(super) fn replay_or_sparse_tx(
         let ack = tasks::register_existing_task_maintenance_tx(tx, proof, &actual)?;
         effects.task_write_keys.extend(ack.qualified_actual_keys);
         effects.task_observation_keys.insert(key);
-        // Existing audit bodies may be larger than this frozen event. Charge
-        // before the append helper's duplicate-content readback.
-        for event in &task.command.audit_events {
-            let bytes:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(data_json AS BLOB))+COALESCE(length(CAST(agent_id AS BLOB)),0) FROM audit_events WHERE audit_event_id=?1),0)+COALESCE((SELECT length(CAST(value AS BLOB)) FROM runtime_metadata WHERE key='event_log_epoch'),0)",[&event.id],|r|r.get(0))?;
-            effects
-                .task_material_budget_views
-                .push(producer::charge_material(
-                    &prepared.primary_scope,
-                    bytes
-                        .checked_add(256)
-                        .and_then(|n| n.checked_mul(8))
-                        .context("Command audit material overflow")?,
-                    8,
-                    request,
-                    ledger,
-                )?);
-        }
         if task_changed {
             crate::runtime_db::evidence::insert_runtime_index_changes_at_tx(
                 tx,
@@ -350,12 +258,6 @@ pub(super) fn replay_or_sparse_tx(
             },
         },
     };
-    effects
-        .task_material_budget_views
-        .extend(original.guards.iter().cloned());
-    effects
-        .task_material_budget_views
-        .extend(owner.into_material());
     effects.fault = task.command.fault;
     let install_keys =
         crate::runtime_db::input_recovery_install::InputMutationInstallKeys::from_effects(

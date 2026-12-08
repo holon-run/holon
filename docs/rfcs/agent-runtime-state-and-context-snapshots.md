@@ -266,8 +266,7 @@ replay of its canonical head and payload. Publishing a new Task status requires
 a new Message ID and its own evidence acknowledgment.
 
 Storage reads and writes Dispatch Memory checkpoints on the caller's SQLite
-view, including the metadata used before decoding. Runtime owns the budget
-guards and validates the original Turn, Work writes, and Episode Memory
+view. Runtime validates the original Turn, Work writes, and Episode Memory
 receipt before committing the checkpoint with its business effects.
 
 Domain computes the post-dispatch Episode Memory plan from supplied State, Turn
@@ -279,27 +278,27 @@ index and checkpoint changes in the original transaction.
 ## Retired Over-Defense Mechanisms
 
 To keep upgrades, offline repairs, and steady-state writes simple and resilient,
-the following transitional mechanisms from the initial `#3793` rollout are
-deprecated and scheduled for removal:
+the following transitional mechanisms from the initial `#3793` rollout have been
+retired (`#4706` / `#4709` / `#4828`):
 
 1. **Per-record qualification and JSON byte-digest shadow tables (`ProjectionChanged` quarantine)**:
    Canonical SQLite tables (`messages`, `turn_records`, `briefs`, `work_items`,
    `tasks`, `timers`, `external_triggers`, `audit_events`) are authoritative on
-   their own. Read, bootstrap, and repair paths must not recompute SHA-256
-   digests over raw `payload_json` against shadow tables (`input_evidence_current`,
-   `*_eligibility`, `*_captures`, `*_seed_recovery_current`) or quarantine
+   their own (`v133` physically dropped the 50 shadow objects and `v134` retired
+   `storage_domains`). Read, bootstrap, and repair paths do not recompute
+   SHA-256 digests over raw `payload_json` against shadow tables or quarantine
    agents with `ProjectionChanged` when canonical columns or JSON fields evolve.
-   Concurrent domain version mismatches (`CanonicalChanged`) must reload
-   canonical state and retry rather than failing as non-retryable fatal errors.
+   Concurrent domain version mismatches (`CanonicalChanged`) reload canonical
+   state and retry rather than failing as non-retryable fatal errors.
 2. **Read-preparation fallback onto the global SQLite writer**:
-   Window hydration and cold historical reads must stay strictly read-only and
-   never acquire the writer lock to stamp birth cursors or qualification ACKs.
+   Window hydration and cold historical reads stay strictly read-only and never
+   acquire the writer lock to stamp birth cursors or qualification ACKs.
 3. **Hot-path heap estimation ledgers and duplicate admission tickets**:
    Per-clone `ResourceReadMaterial` / `BudgetViewGuard` charging, SQLite
    `json_tree` node counting inside write transactions, and in-memory
-   `PendingAdmissionTicket` state machines are superseded by structural window
-   bounds and canonical `queue_entries` persistence.
+   `PendingAdmissionTicket` state machines have been removed in favor of
+   structural window bounds and canonical `queue_entries` persistence.
 4. **Read-path historical fingerprint carve-outs**:
    Readers consume current canonical schemas directly; per-migration digest
-   exceptions (such as `v113` WorkItem or legacy Brief byte-hash carve-outs) and
-   `refreeze` migration scaffolding are retired alongside the shadow tables.
+   exceptions and `refreeze` migration scaffolding have been retired alongside
+   the shadow tables.

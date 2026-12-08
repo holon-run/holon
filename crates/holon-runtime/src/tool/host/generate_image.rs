@@ -26,23 +26,13 @@ use std::path::PathBuf;
 
 pub(crate) use holon_tools::builtins::generate_image::*;
 
-#[cfg(holon_lib_test_shard = "c")]
-#[cfg(test)]
-#[path = "generate_image_material_tests.rs"]
-mod material_tests;
-
 pub(crate) async fn execute(
     runtime: &RuntimeHandle,
     agent_id: &str,
     _authority_class: &AuthorityClass,
     input: &Value,
 ) -> Result<crate::tool::ToolResult> {
-    let acquisition = runtime.context_resource_material()?;
-    let material = crate::provider::ProviderRequestMaterial::scoped(acquisition.clone());
-    let args: GenerateImageArgs = material.read(|| {
-        crate::diagnostics::resource_io::admit_serialized_value(input)?;
-        parse_tool_args(NAME, input)
-    })?;
+    let args: GenerateImageArgs = parse_tool_args(NAME, input)?;
     let prompt = validate_non_empty(args.prompt, NAME, "prompt")?;
     let size = args.size;
     let background = optional_enum(args.background, "background", VALID_BACKGROUNDS)?;
@@ -52,34 +42,18 @@ pub(crate) async fn execute(
         .map(|value| validate_filename_stem(&value))
         .transpose()?;
 
-    let request = material.read(|| {
-        material.admit_value(&(
-            &prompt,
-            &size,
-            &args.aspect_ratio,
-            &args.resolution,
-            &background,
-            &output_format,
-        ))?;
-        Ok(ProviderGenerateImageRequest {
-            prompt: prompt.clone(),
-            size: size.clone(),
-            aspect_ratio: args.aspect_ratio.clone(),
-            resolution: args.resolution.clone(),
-            background: background.clone(),
-            output_format: output_format.clone(),
-            material: material.clone(),
-        })
-    })?;
+    let request = ProviderGenerateImageRequest {
+        prompt: prompt.clone(),
+        size: size.clone(),
+        aspect_ratio: args.aspect_ratio.clone(),
+        resolution: args.resolution.clone(),
+        background: background.clone(),
+        output_format: output_format.clone(),
+    };
     let execution = runtime
         .generate_image(args.model.as_deref(), request)
         .await
         .map_err(generate_image_failed)?;
-    material.read(|| {
-        Ok(crate::diagnostics::resource_io::charge_owned_metadata(
-            4096, 32,
-        )?)
-    })?;
     let generated_dir = runtime.agent_home().join("media").join("generated");
     fs::create_dir_all(&generated_dir).map_err(|error| {
         ToolError::new(
@@ -96,16 +70,6 @@ pub(crate) async fn execute(
     let mut conversions = Vec::new();
     let mut sources = Vec::new();
     for image in execution.response.images {
-        material.read(|| {
-            crate::diagnostics::resource_io::admit_serialized_value(&(
-                &generated_dir,
-                &name,
-                &workspace_id,
-                &image.mime,
-            ))?;
-            crate::diagnostics::resource_io::charge_owned_metadata(4096, 32)?;
-            Ok(())
-        })?;
         let source_sha256 = format!("{:x}", Sha256::digest(&image.bytes));
         let source_format = source_format(&image.bytes);
         let stem = name.clone().unwrap_or_else(|| "generated".into());
@@ -134,19 +98,12 @@ pub(crate) async fn execute(
             width: None,
             height: None,
         };
-        material.admit_value(&execution.parameters.delivery_format)?;
         let target = execution.parameters.delivery_format.clone();
-        let delivery_material = material.clone();
-        let (delivered, _delivery_material) = tokio::task::spawn_blocking(move || {
-            match delivery_material.read(|| Ok(deliver_image(&image.bytes, &target))) {
-                Ok(delivered) => Ok((delivered, delivery_material)),
-                Err(error) => Err(delivery_material.hold_error(error)),
-            }
-        })
+        let delivered = tokio::task::spawn_blocking(move || deliver_image(&image.bytes, &target))
             .await
             .map_err(|error| ToolError::new("image_conversion_failed", format!("local delivery worker failed: {error}"))
                 .with_details(json!({"generation_succeeded": true, "source": source, "selection": execution.selection}))
-                .with_recovery_hint("recover the saved original locally; do not regenerate"))??;
+                .with_recovery_hint("recover the saved original locally; do not regenerate"))?;
         let delivered = delivered
             .map_err(|error| ToolError::new(error.code, format!("image generation succeeded; local delivery failed: {error}"))
                 .with_details(json!({"generation_succeeded": true, "source": source, "selection": execution.selection,
@@ -219,22 +176,11 @@ pub(crate) async fn execute(
         conversion: conversions,
         summary_text: Some("GenerateImage created one image; original retained".into()),
     };
-    material.read(|| {
-        material.admit_value(&payload)?;
-        let mut result = serialize_success(NAME, &payload)?;
-        result.runtime_state.resource_material = Some(acquisition);
-        Ok(result)
-    })
+    serialize_success(NAME, &payload)
 }
 
 pub(crate) fn render_for_model(result: &ToolResult) -> Result<String> {
-    let material = result
-        .runtime_state
-        .resource_material
-        .clone()
-        .map(crate::provider::ProviderRequestMaterial::scoped)
-        .unwrap_or_default();
-    material.read(|| holon_tools::builtins::generate_image::render_for_model(result))
+    holon_tools::builtins::generate_image::render_for_model(result)
 }
 
 fn generate_image_failed(error: anyhow::Error) -> anyhow::Error {

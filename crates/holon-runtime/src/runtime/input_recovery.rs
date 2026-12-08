@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 
 use super::{
-    input_evidence_budget::{serialized_bytes, InputEvidenceBudgetLedger, PendingBodyCharge},
+    input_evidence_budget::InputEvidenceBudgetLedger,
     mutation_owner::{IdentityMutationFacts, KnownCommit, MutationReservation},
     mutation_witness::MutationWitnessFamily,
     state_mutation::RuntimeMutationFacts,
@@ -101,20 +101,11 @@ pub(crate) fn resolve_input_recovery_with_queries(
                     .required_keys
                     .extend(queries.required_keys.iter().cloned());
             }
-            let retained_queue = witness
-                .input_runtime(&source.address().scope.agent_id)
-                .map(|facts| facts.original_child_binding_queue_material())
-                .transpose()?
-                .unwrap_or(crate::runtime_db::task_snapshot::TaskMaintenanceMaterial {
-                    bytes: 0,
-                    records: 0,
-                });
             if let Some((proof, known)) = db.with_original_child_monitor_binding_recovery(
                 attempt,
                 &source,
                 original,
                 &request,
-                retained_queue,
                 budget,
                 |tx, view| child_monitor_binding::prepare_known_tx(tx, view, witness),
             )? {
@@ -152,7 +143,7 @@ pub(crate) fn resolve_input_recovery_with_queries(
             )? {
                 witness.mark_original_input_receipt_pending(proof.receipt(), true)?;
                 if !witness.input_storage_replayed() {
-                    source.retain_sparse_notifications(&proof, budget)?;
+                    source.retain_sparse_notifications(&proof)?;
                 }
                 let known = Arc::new(partial.finish(proof)?);
                 MutationReservation::resolve_child_terminal_input_unknown(
@@ -170,14 +161,11 @@ pub(crate) fn resolve_input_recovery_with_queries(
                 == crate::runtime_db::input_mutation_receipts::InputMutationFamily::Task
             && prepared.scopes().len() == 1
         {
-            if let Some((proof, partial)) = db.with_task_status_metadata_recovery(
-                attempt,
-                &task_load,
-                budget,
-                |tx, view, remaining| {
-                    task_status_metadata::prepare_known_tx(tx, view, witness, remaining, budget)
-                },
-            )? {
+            if let Some((proof, partial)) =
+                db.with_task_status_metadata_recovery(attempt, |tx, view| {
+                    task_status_metadata::prepare_known_tx(tx, view, witness, &task_load, budget)
+                })?
+            {
                 witness.mark_original_input_receipt_pending(proof.receipt(), true)?;
                 let partial = Arc::new(partial.finish(proof)?);
                 let known = vec![partial.known()];
@@ -191,11 +179,9 @@ pub(crate) fn resolve_input_recovery_with_queries(
                 resolved = true;
                 continue;
             }
-            if let Some(proof) =
-                db.observe_original_command_task_sparse_recovery(attempt, &task_load, budget)?
-            {
+            if let Some(proof) = db.observe_original_command_task_sparse_recovery(attempt)? {
                 witness.mark_original_input_receipt_pending(proof.receipt(), true)?;
-                witness.retain_original_command_notifications(&proof, budget)?;
+                witness.retain_original_command_notifications(&proof)?;
                 let known = vec![KnownCommit::Metadata(Arc::new(IdentityMutationFacts {
                     identity: proof.identity().cloned().map(Arc::new),
                     state: None,
@@ -211,7 +197,7 @@ pub(crate) fn resolve_input_recovery_with_queries(
                 continue;
             }
             if let Some((proof, partial)) =
-                db.with_task_stop_sparse_recovery(attempt, &task_load, budget, |tx, view| {
+                db.with_task_stop_sparse_recovery(attempt, |tx, view| {
                     let reservation = reservations
                         .iter()
                         .find(|r| {
@@ -269,40 +255,7 @@ pub(crate) fn resolve_input_recovery_with_queries(
             &task_load,
             budget,
             live,
-            |tx| {
-                use crate::runtime_db::{
-                    input_mutation_receipts::InputMutationFamily,
-                    task_snapshot::TaskDomainLoadRequest,
-                    transitions::task_result_receipt_budget_tx,
-                };
-                if !matches!(
-                    prepared.family(),
-                    InputMutationFamily::Task
-                        | InputMutationFamily::TaskResult
-                        | InputMutationFamily::Timer
-                ) {
-                    return Ok(None);
-                }
-                let limits = budget.limits();
-                let request = TaskDomainLoadRequest {
-                    recovery_at: None,
-                    query: Default::default(),
-                    capture: super::resident_task::TaskCaptureRequest::current(),
-                    record_limit: usize::try_from(limits.record_limit)?,
-                    byte_limit: usize::try_from(
-                        limits
-                            .history_per_agent_bytes
-                            .checked_add(limits.pending_per_agent_bytes)
-                            .context("Result recovery receipt limit overflow")?,
-                    )?,
-                };
-                let (owner, incarnation) = witness.owner();
-                let scope = super::resident_input_evidence::InputEvidenceScope {
-                    agent_id: owner.to_owned(),
-                    identity_incarnation: incarnation,
-                };
-                task_result_receipt_budget_tx(tx, prepared, &scope, &request, budget).map(Some)
-            },
+            |_tx| Ok(()),
             |tx, result, task_preparation| {
                 readonly_proofs.clear();
                 let InputMutationResolution::Present(receipt) = result else {
@@ -333,8 +286,9 @@ pub(crate) fn resolve_input_recovery_with_queries(
                         })
                         .context("original input owner group is incomplete")?;
                     if let Some(original) = witness.initial_task_stop_readonly(&scope.agent_id) {
-                        let proof=crate::runtime_db::task_stop::observe_initial_task_stop_readonly_recovery_tx(
-                            tx,attempt,&receipt,original.target(),&task_load,budget)?;
+                        let proof = crate::runtime_db::task_stop::observe_initial_task_stop_readonly_recovery_tx(
+                            tx, attempt, &receipt, original.target(),
+                        )?;
                         let original_known = original.known();
                         let facts = if proof.child().state_present() == Some(true)
                             && matches!(original_known, KnownCommit::State { .. })
@@ -365,7 +319,6 @@ pub(crate) fn resolve_input_recovery_with_queries(
                                 original_running.is_none(),
                                 "Running whole ACK cannot degrade to a retired install"
                             );
-                            budget.install_actual_pending(scope, &[])?;
                             known.push(KnownCommit::Metadata(Arc::new(IdentityMutationFacts {
                                 identity: identity.map(Arc::new),
                                 state: None,
@@ -397,9 +350,6 @@ pub(crate) fn resolve_input_recovery_with_queries(
                                 AgentRegistryStatus::Active | AgentRegistryStatus::Deleting
                             )
                     }) {
-                        // Withdraw this retired namespace's accepted accounting;
-                        // its successor's State and pending bodies are never read.
-                        budget.install_actual_pending(scope, &[])?;
                         known.push(KnownCommit::Metadata(Arc::new(IdentityMutationFacts {
                             identity: facts.identity.map(Arc::new),
                             state: None,
@@ -412,16 +362,12 @@ pub(crate) fn resolve_input_recovery_with_queries(
                             pending.count == 0,
                             "cold input recovery has pending work without State"
                         );
-                        budget.install_actual_pending(scope, &[])?;
                         known.push(KnownCommit::Metadata(Arc::new(IdentityMutationFacts {
                             identity: facts.identity.map(Arc::new),
                             state: None,
                         })));
                         continue;
                     };
-                    let acquisition =
-                        crate::diagnostics::resource_io::ResourceReadMaterial::new(budget, scope)?;
-                    let _entry = acquisition.enter();
                     // Original producers may settle while Deleting, but that
                     // does not authorize an active Current query publication.
                     let live_roles = facts
@@ -459,7 +405,6 @@ pub(crate) fn resolve_input_recovery_with_queries(
                         .and_then(|queries| queries.input_for(scope, reservation.owner_epoch()))
                     {
                         roles.validate_binding(scope, budget)?;
-                        crate::diagnostics::resource_io::admit_cloned_value(&roles.selection)?;
                         request.query = Some(super::resident_input_evidence::InputQueryRead {
                             selection: roles.selection.clone(),
                             ledger: budget.clone(),
@@ -550,17 +495,6 @@ pub(crate) fn resolve_input_recovery_with_queries(
                     let tasks = current
                         .tasks
                         .context("input recovery omitted current Task domain")?;
-                    let charges = current
-                        .pending
-                        .iter()
-                        .map(|message| {
-                            Ok(PendingBodyCharge {
-                                message_id: message.id.clone(),
-                                body_bytes: serialized_bytes(&message.body)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    budget.install_actual_pending(scope, &charges)?;
                     let state = Arc::new(state.clone());
                     let episodes = Arc::new(current.episodes);
                     let inputs = Arc::new(current.inputs.with_budget(budget.clone())?);
@@ -625,7 +559,6 @@ pub(crate) fn resolve_input_recovery_with_queries(
                             (request.byte_limit, request.record_limit),
                         )?;
                     }
-                    acquisition.finish()?;
                     let runtime = Arc::new(runtime);
                     known.push(KnownCommit::State {
                         work: Some(work),
@@ -641,12 +574,7 @@ pub(crate) fn resolve_input_recovery_with_queries(
                 Ok(Some(known))
             },
         )?;
-        // Validate again before the fallible whole-ticket release. The owner
-        // gates stay unknown if ledger validation fails for any original member.
         MutationReservation::validate_input_unknown(reservations, &recovery.key, witness)?;
-        if current.is_none() {
-            witness.release_pending_not_committed(true)?;
-        }
         if readonly_proofs.is_empty() {
             MutationReservation::resolve_input_unknown(
                 reservations,

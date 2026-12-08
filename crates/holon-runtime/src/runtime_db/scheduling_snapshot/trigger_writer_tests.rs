@@ -26,7 +26,6 @@ fn fixture(
     drop(db.transaction(|tx| {
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request(), &budget)
     })?);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok((home, db, budget))
 }
 #[test]
@@ -76,20 +75,7 @@ fn four_trigger_commit_bodies_keep_transaction_material_until_last_ack_holder() 
             if operation == 1 { 2 } else { 1 }
         );
         assert_eq!(side_effects(&db)?, (0, 0, 0, 0));
-        let held = std::mem::take(&mut value.effects.scheduling_material_budget_views);
-        assert!(!held.is_empty());
         drop((committed, prepared));
-        assert!(budget.report()?.observed_bytes > 0);
-        // The whole ACK owns these views; its final membership view may be empty.
-        let last = held.clone();
-        assert!(held
-            .iter()
-            .zip(&last)
-            .all(|(first, second)| std::sync::Arc::ptr_eq(first, second)));
-        drop(held);
-        assert!(budget.report()?.observed_bytes > 0);
-        drop(last);
-        assert_eq!(budget.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -237,7 +223,6 @@ fn external_trigger_ensure_original_ack_has_actual_scheduling_only_and_exact_rep
     );
     assert_eq!(saved(&db)?, exact);
     drop((p, value, receipt));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -313,7 +298,6 @@ fn default_noop_ignores_unused_new_id_collision_and_replays_original_record_afte
     assert!(commit(&db, &budget, &changed, &request()).is_err());
     assert_eq!(saved(&db)?, exact);
     drop((account, changed, p, value, receipt));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -352,7 +336,6 @@ fn missing_token_ensure_replaces_original_default_and_advances_domain_once() -> 
         matches!(&receipt.outcome.result,InputMutationResult::ExternalTrigger{outcome} if matches!(outcome.as_ref(),ExternalTriggerMutationOutcome::Ensured{record,created:true,revoked:Some(old)} if record.external_trigger_id=="replacement"&&old.external_trigger_id==original.external_trigger_id))
     );
     drop((p, before, value, receipt));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -365,10 +348,8 @@ fn trigger_reset_faults_roll_back_both_canonical_rows_aliases_and_whole_receipt(
         let (_home, db, budget) = fixture(Some(trigger()))?;
         let p = reset_command(&db, &budget, "reset-fault", "reset-new", Some(fault))?;
         let exact = saved(&db)?;
-        let observed = budget.report()?.observed_bytes;
         assert!(commit(&db, &budget, &p, &request()).is_err());
         assert_eq!(saved(&db)?, exact);
-        assert_eq!(budget.report()?.observed_bytes, observed);
         assert!(db.external_triggers().latest("reset-new")?.is_none());
         let retry = reset_command(&db, &budget, "reset-fault", "reset-new", None)?;
         assert_eq!(p.descriptor(), retry.descriptor());
@@ -382,7 +363,6 @@ fn trigger_reset_faults_roll_back_both_canonical_rows_aliases_and_whole_receipt(
             matches!(&receipt.outcome.result,InputMutationResult::ExternalTrigger{outcome} if matches!(outcome.as_ref(),ExternalTriggerMutationOutcome::Reset{record,revoked:Some(_)} if record.external_trigger_id=="reset-new"))
         );
         drop((p, retry, value, receipt));
-        assert_eq!(budget.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -455,7 +435,6 @@ fn fresh_post_wake_accounting_keeps_revoked_status_clock_and_original_dispositio
     assert_eq!(saved(&db)?, exact);
     assert_eq!(side_effects(&db)?, (0, 0, 0, 0));
     drop((revoke, account, value, receipt));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -497,7 +476,6 @@ fn trigger_new_admission_deleting_rejected_but_original_qualified_revoke_can_fin
     );
     assert_eq!(side_effects(&db)?, (0, 0, 0, 0));
     drop((reset, revoke));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -532,7 +510,6 @@ fn stale_default_replacement_and_foreign_existing_id_never_write_original_scope(
         Some(foreign)
     );
     drop((stale, replace, collision));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -555,7 +532,6 @@ fn normalized_trigger_material_is_budgeted_before_corrupt_body_and_scope_guards_
         ),
         "{error:#}"
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
     assert_eq!(side_effects(&db)?, (0, 0, 0, 0));
     Ok(())
 }
@@ -568,21 +544,18 @@ fn trigger_original_observation_cannot_move_to_another_actual_ledger() -> Result
     let error = commit(&db, &different, &p, &request()).unwrap_err();
     assert!(format!("{error:#}").contains("another ledger"));
     assert_eq!(saved(&db)?, exact);
-    assert_eq!(different.report()?.observed_bytes, 0);
     drop(p);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn trigger_observation_and_intent_above_legacy_hint_commit_one_exact_noop_receipt() -> Result<()> {
+fn trigger_observation_and_intent_commit_one_exact_noop_receipt() -> Result<()> {
     let mut original = trigger();
     original.token = Some("t".repeat(8192));
     let (_home, db, budget) = fixture(Some(original))?;
     let observed =
         db.external_triggers()
             .observe_default_for_writer(&scope(), &request(), &budget, None)?;
-    let (observation_bytes, _) = observed.material(&budget)?;
     let command = PreparedExternalTriggerTransition::ensure(
         observed,
         "unused-for-noop".into(),
@@ -590,13 +563,6 @@ fn trigger_observation_and_intent_above_legacy_hint_commit_one_exact_noop_receip
         at(),
         None,
     )?;
-    let intent_bytes = usize::try_from(serialized_bytes(&command)?)?
-        .checked_add(1024)
-        .and_then(|n| n.checked_mul(8))
-        .context("fixture intent estimate overflow")?;
-    let mut tiny = request();
-    tiny.byte_limit = observation_bytes + intent_bytes - 1;
-    assert!(observation_bytes < tiny.byte_limit && intent_bytes < tiny.byte_limit);
     let p = PreparedInputTransition::external_trigger(
         scope(),
         "combined-trigger-allowance".into(),
@@ -604,8 +570,7 @@ fn trigger_observation_and_intent_above_legacy_hint_commit_one_exact_noop_receip
         command,
     )?;
     let exact = saved(&db)?;
-    let held = budget.report()?.observed_bytes;
-    let ack = commit(&db, &budget, &p, &tiny)?;
+    let ack = commit(&db, &budget, &p, &request())?;
     assert!(matches!(ack, InputMutationExecution::Committed { .. }));
     let after = saved(&db)?;
     assert_eq!(
@@ -615,75 +580,17 @@ fn trigger_observation_and_intent_above_legacy_hint_commit_one_exact_noop_receip
     assert_eq!(after.3, exact.3 + 1);
     assert_eq!(side_effects(&db)?, (0, 0, 0, 0));
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, held);
     drop(p);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn trigger_selector_phase_resumes_original_and_survives_real_writer_ack() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
+fn trigger_reset_and_replay_commit_once() -> Result<()> {
     let (_home, db, budget) = fixture(Some(trigger()))?;
-    let phase = ResourceReadMaterial::new(&budget, &scope())?;
-    let p = {
-        let _entry = phase.enter();
-        reset_command(
-            &db,
-            &budget,
-            "selector-phase-ack",
-            "replacement-trigger",
-            None,
-        )?
-    };
-    let before = phase.finish()?;
-    let original_guard = phase.guard()?;
-    let unrelated = ResourceReadMaterial::new(&budget, &scope())?;
-    let unrelated_before = unrelated.finish()?;
-    let (mut value, receipt) = {
-        let _other = unrelated.enter();
-        let InputMutationExecution::Committed { value, receipt } =
-            commit(&db, &budget, &p, &request())?
-        else {
-            anyhow::bail!("expected original Trigger ACK")
-        };
-        // Restoring the original scope must also restore the caller's TLS.
-        let active = ResourceReadMaterial::active_guard()?.unwrap();
-        assert!(Arc::ptr_eq(&active, &unrelated.guard()?));
-        (value, receipt)
-    };
-    assert_eq!(unrelated.finish()?, unrelated_before);
-    assert!(phase.finish()?.0 > before.0);
-    assert!(phase.finish()?.1 > before.1);
-    assert!(value
-        .effects
-        .scheduling_material_budget_views
-        .iter()
-        .any(|guard| Arc::ptr_eq(guard, &original_guard)));
-    assert_eq!(value.effects.scheduling_write_keys.len(), 2);
-    assert_eq!(side_effects(&db)?, (0, 0, 0, 0));
-    let ack_guards = std::mem::take(&mut value.effects.scheduling_material_budget_views);
-    drop((p, phase, original_guard, unrelated, value, receipt));
-    assert!(budget.report()?.observed_bytes > 0);
-    drop(ack_guards);
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    assert_eq!(budget.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn trigger_body_construction_outside_tls_keeps_real_observation_through_replay() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    let (_home, db, budget) = fixture(Some(trigger()))?;
-    let phase = ResourceReadMaterial::new(&budget, &scope())?;
-    let observed = {
-        let _entry = phase.enter();
+    let observed =
         db.external_triggers()
-            .observe_default_for_writer(&scope(), &request(), &budget, None)?
-    };
+            .observe_default_for_writer(&scope(), &request(), &budget, None)?;
     assert_eq!(observed.record(), Some(&trigger()));
-    let before = phase.finish()?;
-    let guard = phase.guard()?;
     let command = PreparedExternalTriggerTransition::reset(
         observed,
         "body-replacement".into(),
@@ -691,102 +598,14 @@ fn trigger_body_construction_outside_tls_keeps_real_observation_through_replay()
         at(),
         None,
     )?;
-    assert!(phase.finish()?.0 > before.0);
-    assert!(phase.finish()?.1 > before.1);
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     let p =
         PreparedInputTransition::external_trigger(scope(), "body-replay".into(), at(), command)?;
     let committed = commit(&db, &budget, &p, &request())?;
     let before_replay = saved(&db)?;
     let replay = commit(&db, &budget, &p, &request())?;
-    let InputMutationExecution::Replayed {
-        _material_budget_views,
-        ..
-    } = &replay
-    else {
-        anyhow::bail!("expected original Trigger replay")
-    };
-    assert!(_material_budget_views
-        .iter()
-        .any(|view| Arc::ptr_eq(view, &guard)));
+    assert!(matches!(replay, InputMutationExecution::Replayed { .. }));
     assert_eq!(saved(&db)?, before_replay);
     assert_eq!(side_effects(&db)?, (0, 0, 0, 0));
-    drop((committed, p, phase, guard));
-    assert!(budget.report()?.observed_bytes > 0);
-    drop(replay);
-    assert_eq!(budget.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn trigger_failed_observation_phase_cannot_refresh_at_commit_or_observe() -> Result<()> {
-    use crate::diagnostics::resource_io::{charge_owned_metadata, ResourceReadMaterial};
-    let (_home, db, budget) = fixture(None)?;
-    let phase = ResourceReadMaterial::new(&budget, &scope())?;
-    let p = {
-        let _entry = phase.enter();
-        let p = ensure_command(&db, &budget, "selector-failed", "refused-trigger", None)?;
-        assert!(charge_owned_metadata(u64::MAX, 1).is_err());
-        p
-    };
-    let before = saved(&db)?;
-    let held = budget.report()?.observed_bytes;
-    for _ in 0..2 {
-        let error = commit(&db, &budget, &p, &request()).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("resourceexhausted"),
-            "{error:#}"
-        );
-        assert!(phase.finish().is_err());
-        assert_eq!(saved(&db)?, before);
-        assert_eq!(budget.report()?.observed_bytes, held);
-    }
-    {
-        let _entry = phase.enter();
-        let error = db
-            .external_triggers()
-            .observe_default_for_writer(&scope(), &request(), &budget, None)
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("resourceexhausted"),
-            "{error:#}"
-        );
-    }
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    assert_eq!(side_effects(&db)?, (0, 0, 0, 0));
-    drop((p, phase));
-    assert_eq!(budget.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn trigger_replay_retains_original_selector_phase_until_last_ack_holder() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    let (_home, db, budget) = fixture(None)?;
-    let phase = ResourceReadMaterial::new(&budget, &scope())?;
-    let p = {
-        let _entry = phase.enter();
-        ensure_command(&db, &budget, "selector-replay", "replay-trigger", None)?
-    };
-    let committed = commit(&db, &budget, &p, &request())?;
-    let before = saved(&db)?;
-    let replay = commit(&db, &budget, &p, &request())?;
-    let InputMutationExecution::Replayed {
-        _material_budget_views,
-        ..
-    } = &replay
-    else {
-        anyhow::bail!("expected original Trigger replay")
-    };
-    let guard = phase.guard()?;
-    assert!(_material_budget_views
-        .iter()
-        .any(|view| Arc::ptr_eq(view, &guard)));
-    assert_eq!(saved(&db)?, before);
-    drop((committed, p, phase, guard));
-    assert!(budget.report()?.observed_bytes > 0);
-    drop(replay);
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    assert_eq!(budget.report()?.observed_bytes, 0);
+    drop((committed, p, replay));
     Ok(())
 }

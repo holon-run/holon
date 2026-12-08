@@ -5,9 +5,7 @@ use crate::runtime::resident_input_evidence::{
     CapturedInputEvidence, EvidenceLocator, InputEvidenceFamily as Family, InputEvidenceKey as Key,
     ResidentInputEvidence,
 };
-use crate::runtime_db::input_evidence_snapshot::{
-    InputEvidenceLoadRequest, TaskOutputInputRecall, TaskOutputRecallMaterial,
-};
+use crate::runtime_db::input_evidence_snapshot::{InputEvidenceLoadRequest, TaskOutputInputRecall};
 use crate::types::{TaskKind, TaskStatus};
 
 /// Neither raw Task/Source DTOs nor a query lease can construct this facet.
@@ -24,7 +22,7 @@ pub(in crate::runtime_db) struct TaskOutputReadAuthorization<'a, 'read, 'tx, 'co
 pub(crate) struct TaskOutputInputBatch {
     domain: ResidentInputEvidence,
     facets: BTreeMap<TaskKey, (TaskFactLocator, BTreeSet<Key>)>,
-    material: TaskOutputRecallMaterial,
+    ledger: InputEvidenceBudgetLedger,
     record_limit: usize,
     byte_limit: usize,
 }
@@ -55,14 +53,6 @@ fn require_output_source(
 }
 
 impl TaskOutputInputBatch {
-    pub(crate) fn admitted_material(&self) -> (usize, usize) {
-        self.material.admitted_material()
-    }
-
-    pub(crate) fn into_material(self) -> Arc<TaskOutputRecallMaterial> {
-        Arc::new(self.material)
-    }
-
     pub(crate) fn capture(
         &mut self,
         task: &TaskFactLocator,
@@ -73,9 +63,10 @@ impl TaskOutputInputBatch {
             .get(&task.key)
             .context("Output batch Task not selected")?;
         ensure!(accepted == task, "Output batch Task version differs");
-        self.material.validate_ledger(ledger)?;
-        let (bytes, records) = self.domain.task_output_recall_copy_material(0)?;
-        self.material.admit_copy(ledger, bytes, records)?;
+        ensure!(
+            self.ledger.same_ledger(ledger),
+            "Output batch crossed its actual SQL ledger"
+        );
         self.domain.capture_for_request(&InputEvidenceLoadRequest {
             query: None,
             windows: Vec::new(),
@@ -89,7 +80,7 @@ impl TaskOutputInputBatch {
 }
 
 /// Every target and Source comes from one captured Task publication. The shared
-/// scope, closure and material phase are read once in this original transaction.
+/// scope and closure are read once in this original transaction.
 pub(crate) fn prepare_task_output_input_batch_tx(
     tx: &Transaction<'_>,
     expected_state: &AgentState,
@@ -116,45 +107,6 @@ pub(crate) fn prepare_task_output_input_batch_tx(
         request,
         ledger,
     )?;
-    read.material.charge_ids(
-        read_preparation::encoded_metadata_bytes(&(&tasks.scope, ids))?
-            .checked_add(
-                ids.len()
-                    .checked_mul(512)
-                    .context("Output batch selectors overflow")?,
-            )
-            .context("Output batch selectors overflow")?,
-        ids.len()
-            .checked_mul(8)
-            .context("Output batch count overflow")?,
-    )?;
-    for id in ids {
-        let task = tasks
-            .lookup(&TaskKey::new(TaskFamily::Task, *id))?
-            .context("Output batch Task absent")?;
-        let CanonicalTaskFact::Task(body) = &task.fact else {
-            anyhow::bail!("Output batch target is not a Task");
-        };
-        let reply = (body.kind == TaskKind::AgentMessageWait
-            && body.status == TaskStatus::Completed)
-            .then(|| {
-                body.detail
-                    .as_ref()
-                    .and_then(|d| d.get("message_id"))
-                    .and_then(serde_json::Value::as_str)
-            })
-            .flatten();
-        read.material.charge_ids(
-            read_preparation::encoded_metadata_bytes(&(
-                &task.locator,
-                tasks.output_source(id)?,
-                reply,
-            ))?
-            .checked_mul(4)
-            .context("Output batch facet material overflow")?,
-            8,
-        )?;
-    }
     let mut locators = Vec::with_capacity(ids.len());
     let mut facets = BTreeMap::new();
     let mut roots = BTreeSet::new();
@@ -187,10 +139,7 @@ pub(crate) fn prepare_task_output_input_batch_tx(
         facets.insert(key, (task.locator.clone(), selected));
         locators.push(&task.locator);
     }
-    let actual =
-        query_sources::observe_output_heads_tx(tx, &tasks.scope, &locators, |bytes, count| {
-            read.material.charge_ids(bytes, count)
-        })?;
+    let actual = query_sources::observe_output_heads_tx(tx, &tasks.scope, &locators)?;
     for id in ids {
         ensure!(
             actual.heads.get(*id).and_then(|head| head.source.as_ref())
@@ -211,20 +160,10 @@ pub(crate) fn prepare_task_output_input_batch_tx(
             request.record_limit,
             request.byte_limit,
         )?;
-    drop(authorization);
-    let admitted = read.material.admitted_material();
-    let material = TaskOutputRecallMaterial::new(
-        read.material.into_guards(),
-        ledger.clone(),
-        admitted.0,
-        admitted.1,
-        request.byte_limit.min(MAX_BYTES),
-        request.record_limit.min(MAX_RECORDS),
-    )?;
     Ok(Some(TaskOutputInputBatch {
         domain: domain.with_budget(ledger.clone())?,
         facets,
-        material,
+        ledger: ledger.clone(),
         record_limit: request.record_limit,
         byte_limit: request.byte_limit,
     }))
@@ -247,11 +186,6 @@ impl<'a, 'tx, 'conn> TaskOutputReadAuthorization<'a, '_, 'tx, 'conn> {
                 .collect(),
             sources: Vec::new(),
         }
-    }
-
-    pub(in crate::runtime_db) fn charge_result_brief_ids(&mut self, ids: &[String]) -> Result<()> {
-        self.read
-            .charge(read_preparation::encoded_metadata_bytes(&ids)?, ids.len())
     }
 
     pub(in crate::runtime_db) fn read(
@@ -280,7 +214,6 @@ impl<'a, 'tx, 'conn> TaskOutputReadAuthorization<'a, '_, 'tx, 'conn> {
 }
 
 /// Called with the held owner and the exact captured Task + Source observation.
-/// Every decoded canonical/header/manifest allocation is admitted first.
 pub(crate) fn prepare_task_output_input_recall_tx(
     tx: &Transaction<'_>,
     expected_state: &AgentState,
@@ -309,10 +242,7 @@ pub(crate) fn prepare_task_output_input_recall_tx(
     if let Some(source) = source {
         require_output_source(tx, scope, source)?;
     }
-    let actual_output =
-        query_sources::observe_output_heads_tx(tx, scope, &[&task.locator], |bytes, count| {
-            read.material.charge_ids(bytes, count)
-        })?;
+    let actual_output = query_sources::observe_output_heads_tx(tx, scope, &[&task.locator])?;
     ensure!(
         actual_output
             .heads
@@ -321,8 +251,6 @@ pub(crate) fn prepare_task_output_input_recall_tx(
             == source,
         "Task output Source advanced from its original observation"
     );
-    let roots_bytes = read_preparation::encoded_metadata_bytes(&(source, &task.fact))?;
-    read.material.charge_ids(roots_bytes, 8)?;
     let mut roots = BTreeSet::new();
     roots.extend(source.map(|head| head.message.key.clone()));
     let CanonicalTaskFact::Task(current) = &task.fact else {
@@ -350,14 +278,5 @@ pub(crate) fn prepare_task_output_input_recall_tx(
         request.record_limit,
         request.byte_limit,
     )?;
-    drop(authorization);
-    let (bytes, records) = read.material.admitted_material();
-    recall.with_material(
-        read.material.into_guards(),
-        ledger.clone(),
-        bytes,
-        records,
-        request.byte_limit.min(MAX_BYTES),
-        request.record_limit.min(MAX_RECORDS),
-    )
+    Ok(recall.with_ledger(ledger.clone()))
 }

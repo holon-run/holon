@@ -59,15 +59,7 @@ fn read_orders(
     } else {
         crate::runtime::project_selected_scheduling_records
     };
-    let (timers, triggers, _material) = project(
-        captured,
-        timer_limit,
-        ledger,
-        request.byte_limit,
-        request.record_limit,
-        current.material_usage,
-        current._read_material,
-    )?;
+    let (timers, triggers, _) = project(captured, timer_limit)?;
     Ok((
         timers.iter().map(|t| t.id.clone()).collect(),
         triggers
@@ -105,7 +97,6 @@ fn loaded_and_cold_history_keep_original_nanosecond_and_sql_orders() -> Result<(
             .map(|t| t.external_trigger_id)
             .collect::<Vec<_>>()
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -133,19 +124,11 @@ fn loaded_history_selects_original_top_k_beyond_cold_same_millisecond_cutoff() -
         cold.0,
         repository.into_iter().map(|t| t.id).collect::<Vec<_>>()
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    db.connection()?.execute(
-        "UPDATE scheduling_domain_records SET created_at='1900-01-01T00:00:00.000Z' WHERE family='timer' AND record_id='timer-z-newest'",
-        [],
-    )?;
-    let after_shadow_drift = read_orders(&db, &ledger, false, window, window)?;
-    assert_eq!(after_shadow_drift.0.len(), window);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn loaded_history_boundary_bucket_budget_precedes_malformed_body_header() -> Result<()> {
+fn loaded_history_boundary_bucket_rejects_malformed_body_header() -> Result<()> {
     let (_home, db) = seeded(2)?;
     let ledger = ledger()?;
     let mut original_request = request();
@@ -153,7 +136,6 @@ fn loaded_history_boundary_bucket_budget_precedes_malformed_body_header() -> Res
     drop(db.transaction(|tx| {
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &original_request, &ledger)
     })?);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     db.transaction(|tx| {
         tx.execute(
             "UPDATE timers SET payload_json=?1 WHERE timer_id='timer-z-newest'",
@@ -172,12 +154,11 @@ fn loaded_history_boundary_bucket_budget_precedes_malformed_body_header() -> Res
         );
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn saved_loaded_history_collections_are_admitted_before_revision_validation() -> Result<()> {
+fn saved_loaded_history_collections_reject_invalid_revision() -> Result<()> {
     let (_home, db) = legacy(true, |_| Ok(()))?;
     let ledger = ledger()?;
     let mut request = request();
@@ -185,7 +166,6 @@ fn saved_loaded_history_collections_are_admitted_before_revision_validation() ->
     let current = db.transaction(|tx| {
         prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger)?.require_current()
     })?;
-    let material_record_baseline = current.material_usage.1;
     let mut coverage = serde_json::to_value(current.resident.coverage())?;
     drop(current);
     coverage["history"]["timer"]["loaded_keys"] = serde_json::to_value(
@@ -196,7 +176,6 @@ fn saved_loaded_history_collections_are_admitted_before_revision_validation() ->
     coverage["revision"] = serde_json::json!(0);
     db.transaction(|tx| {tx.execute("UPDATE scheduling_domain_current SET coverage_json=?1 WHERE agent_id=?2 AND identity_incarnation=?3",
         params![serde_json::to_string(&coverage)?,scope().agent_id,scope().identity_incarnation])?;Ok(())})?;
-    request.record_limit = material_record_baseline + 512;
     let error = db
         .transaction(|tx| prepare_scheduling_domain_snapshot_tx(tx, &scope(), &request, &ledger))
         .unwrap_err();
@@ -207,37 +186,19 @@ fn saved_loaded_history_collections_are_admitted_before_revision_validation() ->
         ),
         "{error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn history_head_trusts_canonical_over_shadow_drift_and_rejects_column_payload_mismatch(
-) -> Result<()> {
-    for (current_alias, body_drift, head_drift) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, true, false),
-        (true, false, true),
-    ] {
+fn history_head_rejects_column_payload_mismatch() -> Result<()> {
+    for (current_alias, body_drift) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let (_home, db) = seeded(2)?;
         let ledger = ledger()?;
         if current_alias {
             drop(read_orders(&db, &ledger, false, 1, 2)?);
         }
-        let before: u64 = db.connection()?.query_row(
-            "SELECT COUNT(*) FROM scheduling_domain_records",
-            [],
-            |r| r.get(0),
-        )?;
-        if head_drift {
-            db.connection()?.execute(
-                "UPDATE scheduling_domain_records SET created_at='1900-01-01T00:00:00.000Z' WHERE family='timer' AND record_id='timer-z-newest'",
-                [],
-            )?;
-            drop(read_orders(&db, &ledger, false, 1, 2)?);
-        } else if body_drift {
+        if body_drift {
             db.connection()?.execute(
                 "UPDATE timers SET payload_json=json_set(payload_json,'$.created_at','2026-10-01T00:00:00.123000001Z') WHERE timer_id='timer-z-newest'",
                 [],
@@ -255,14 +216,7 @@ fn history_head_trusts_canonical_over_shadow_drift_and_rejects_column_payload_mi
                     .contains("Scheduling normalized columns/payload differ"),
                 "{error:#}"
             );
-            let after: u64 = db.connection()?.query_row(
-                "SELECT COUNT(*) FROM scheduling_domain_records",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(after, before);
         }
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -361,7 +315,6 @@ fn history_keeps_late_raw_tail_unqualified_and_rejects_foreign_missing_or_pruned
                 _ => unreachable!(),
             }
         }
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

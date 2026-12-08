@@ -1351,10 +1351,8 @@ impl RuntimeDb {
                 fallback_ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(Default::default())?;
                 &fallback_ledger
             };
-            let input_limits = work_request.map(|request| (request.byte_limit, request.record_limit))
-                .unwrap_or((64 * 1024 * 1024, 65_536));
             let mut native_input = super::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_tx(
-                tx, &input_scope, input_ledger, input_limits, None, |visit| {
+                tx, &input_scope, |visit| {
                     for result in &command.task_results {
                         visit(crate::runtime::resident_input_evidence::InputEvidenceFamily::Message, &result.message.id)?;
                     }
@@ -1367,27 +1365,25 @@ impl RuntimeDb {
             if let Some(native) = &mut native_input {
                 native.bind_query_source(input_query_source, input_ledger)?;
             }
-            let original_current = if let Some(native) = &mut native_input {
-                native.with_input_phase(tx, input_ledger, None, |material| {
-                    let mut current = super::current_read_writes::OriginalCurrentWrites::prepare(
-                        tx, &input_scope, material, |visit| {
-                            use super::current_read_writes::CurrentFamily;
-                            for event in &command.audit_events { visit(CurrentFamily::Event, &event.id)?; }
-                            for queue in &command.expected.queue_entries { visit(CurrentFamily::Queue, &queue.message_id)?; }
-                            for result in &command.task_results { visit(CurrentFamily::Queue, &result.message.id)?; }
-                            Ok(())
-                        },
-                    )?;
-                    if let Some(current) = &mut current {
-                        current.bind_query_source(current_query_source, material)?;
-                        for result in &command.task_results {
-                            current.prepare_trigger_events(
-                                &result.message.id, std::iter::empty(), material,
-                            )?;
-                        }
+            let original_current = if native_input.is_some() {
+                let mut current = super::current_read_writes::OriginalCurrentWrites::prepare(
+                    tx, &input_scope, input_ledger, |visit| {
+                        use super::current_read_writes::CurrentFamily;
+                        for event in &command.audit_events { visit(CurrentFamily::Event, &event.id)?; }
+                        for queue in &command.expected.queue_entries { visit(CurrentFamily::Queue, &queue.message_id)?; }
+                        for result in &command.task_results { visit(CurrentFamily::Queue, &result.message.id)?; }
+                        Ok(())
+                    },
+                )?;
+                if let Some(current) = &mut current {
+                    current.bind_query_source(current_query_source)?;
+                    for result in &command.task_results {
+                        current.prepare_trigger_events(
+                            &result.message.id, std::iter::empty(),
+                        )?;
                     }
-                    Ok(current)
-                })?
+                }
+                current
             } else { None };
             #[cfg(test)] inject_fault(command, ControlFaultPoint::AfterValidation)?;
             let mut wait_condition_writes = WaitConditionWrites::default();
@@ -1549,18 +1545,16 @@ impl RuntimeDb {
             }
             #[cfg(test)] inject_fault(command, ControlFaultPoint::AfterIndexWrites)?;
             let audit_events = super::transitions::AuditEventAck::from_events(audit_events)?;
-            let current_read_writes = if let (Some(current), Some(native)) = (original_current, native_input.as_mut()) {
-                Some(native.with_input_phase(tx, input_ledger, None, |material|
-                    current.finish_with_shared_records(material, &audit_events, &final_queue, |visit| {
-                        use super::current_read_writes::CurrentFamily;
-                        for event in &audit_events { visit(CurrentFamily::Event, &event.id)?; }
-                        for queue in &final_queue { visit(CurrentFamily::Queue, &queue.message_id)?; }
-                        Ok(())
-                    }),
-                )?)
+            let current_read_writes = if let Some(current) = original_current {
+                Some(current.finish_with_shared_records(&audit_events, &final_queue, |visit| {
+                    use super::current_read_writes::CurrentFamily;
+                    for event in &audit_events { visit(CurrentFamily::Event, &event.id)?; }
+                    for queue in &final_queue { visit(CurrentFamily::Queue, &queue.message_id)?; }
+                    Ok(())
+                })?)
             } else { None };
             if let Some(native) = native_input {
-                native.finish_delta_tx(tx, &mut input_delta, input_ledger, None)?;
+                native.finish_delta_tx(tx, &mut input_delta)?;
             }
             let revision: i64 = tx.query_row("SELECT control_revision FROM agent_states WHERE agent_id = ?1",
                 [&command.key.agent_id], |row| row.get(0))?;
@@ -1633,8 +1627,7 @@ impl RuntimeDb {
                 messages: result_messages.clone(), turns: turns.clone(), execution_protocol: execution_protocol.clone(), input_evidence_delta: input_delta,
                 audit_events, notify_memory_index: !changes.is_empty(), notify_scheduler: true, ..Default::default()
             }), ..Default::default() };
-            if let Some(mut scheduling) = scheduling_facts {
-                transition.effects.scheduling_material_budget_views = scheduling.facts.take_budget_views();
+            if let Some(scheduling) = scheduling_facts {
                 transition.effects.scheduling_delta_requires_prepared_domain = true;
                 transition.effects.scheduling_write_keys = scheduling.actual;
                 transition.effects.scheduling_delta = Some(Box::new(scheduling.facts.delta));
@@ -1644,7 +1637,6 @@ impl RuntimeDb {
                 transition.effects.task_delta_requires_prepared_domain = true;
                 transition.effects.task_write_keys = tasks.actual;
                 transition.effects.task_observation_keys = tasks.observations;
-                transition.effects.task_material_budget_views = tasks.guards;
             }
             Ok(ControlCommit::Applied { receipt, delta: Box::new(ControlCommittedDelta { state: persisted, tasks, waits,
                 timers, timer_wakes, queue_entries: final_queue, external_triggers, workspace_occupancy: occupancy,
@@ -3260,10 +3252,6 @@ pub(crate) struct ControlStoppedRun<'a> {
     pub activation_id: Option<&'a str>,
     pub source: &'a MessageEnvelope,
 }
-
-#[path = "control_stopped_run_budget.rs"]
-mod stopped_run_budget;
-pub(crate) use stopped_run_budget::stopped_run_proof_material_tx;
 
 #[path = "control_stopped_run.rs"]
 mod stopped_run;

@@ -54,7 +54,6 @@ async fn current_queue_body_publishes_with_state_and_does_not_pin_old_root() -> 
         .clone();
     let weak_root = Arc::downgrade(&root);
     let weak_ack = Arc::downgrade(current);
-    let guard = selected.weak_material();
     let state = root.state.clone();
     drop(root);
     let second = message("next Current cut");
@@ -81,9 +80,7 @@ async fn current_queue_body_publishes_with_state_and_does_not_pin_old_root() -> 
         panic!("expected original Queue body");
     };
     assert_eq!(record.message_id, first.id);
-    assert!(guard.upgrade().is_some());
     drop(selected);
-    assert!(guard.upgrade().is_none());
     Ok(())
 }
 
@@ -226,7 +223,6 @@ async fn generate_image_route_uses_captured_state_without_sql_or_mutable_agent_l
         runtime.generate_image(
             None,
             ProviderGenerateImageRequest {
-                material: Default::default(),
                 prompt: "no provider call".into(),
                 size: None,
                 aspect_ratio: None,
@@ -267,7 +263,6 @@ async fn explicit_media_override_failures_report_available_routes_without_sql_or
         .generate_image(
             Some("not a valid route"),
             ProviderGenerateImageRequest {
-                material: Default::default(),
                 prompt: "no provider call".into(),
                 size: None,
                 aspect_ratio: None,
@@ -290,7 +285,6 @@ async fn explicit_media_override_failures_report_available_routes_without_sql_or
         .generate_image(
             Some("openai@default/missing-image-model"),
             ProviderGenerateImageRequest {
-                material: Default::default(),
                 prompt: "no provider call".into(),
                 size: None,
                 aspect_ratio: None,

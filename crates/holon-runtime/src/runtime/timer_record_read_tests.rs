@@ -1,5 +1,4 @@
 use super::*;
-use crate::diagnostics::resource_io::ResourceReadMaterial;
 use crate::runtime::tests::support::{context_config, tempdir, StubProvider};
 
 async fn with_timer(home: &std::path::Path) -> Result<(RuntimeHandle, TimerRecord)> {
@@ -25,12 +24,10 @@ async fn with_timer(home: &std::path::Path) -> Result<(RuntimeHandle, TimerRecor
 async fn public_timer_record_keeps_complete_read_until_last_holder_without_sql() -> Result<()> {
     let home = tempdir()?;
     let (runtime, timer) = with_timer(home.path()).await?;
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
     let original = runtime
         .capture_scheduling_read(&SchedulingCaptureRequest::current())
         .await?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE timers RENAME TO record_timers_forbidden; ALTER TABLE timer_wakes RENAME TO record_wakes_forbidden; ALTER TABLE external_triggers RENAME TO record_triggers_forbidden")?;
         Ok(())
@@ -38,8 +35,6 @@ async fn public_timer_record_keeps_complete_read_until_last_holder_without_sql()
     let read = Arc::new(runtime.latest_timer(&timer.id).await?.unwrap());
     let borrowed: &TimerRecord = &read;
     assert_eq!(borrowed, &timer);
-    let output = Arc::downgrade(&read._material._owned);
-    let selector = Arc::downgrade(&read._material._selector);
     assert_eq!(
         read._material.selected.records.len(),
         original.scheduling.records.len()
@@ -53,31 +48,16 @@ async fn public_timer_record_keeps_complete_read_until_last_holder_without_sql()
     {
         assert!(Arc::ptr_eq(selected, original));
     }
-    let held = runtime.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > baseline);
     assert_eq!(serde_json::to_value(&*read)?, serde_json::to_value(&timer)?);
     assert_eq!(format!("{:?}", &*read), format!("{timer:?}"));
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     assert_eq!(
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         root.token
     );
     let last = read.clone();
     drop(read);
-    assert!(output.upgrade().is_some());
-    assert!(selector.upgrade().is_some());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
     assert_eq!(last.status, TimerStatus::Active);
     drop(last);
-    assert!(output.upgrade().is_none());
-    assert!(selector.upgrade().is_none());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE record_triggers_forbidden RENAME TO external_triggers; ALTER TABLE record_wakes_forbidden RENAME TO timer_wakes; ALTER TABLE record_timers_forbidden RENAME TO timers")?;
         Ok(())
@@ -91,20 +71,14 @@ async fn absent_public_timer_record_returns_null_and_releases_temporary_read() -
     let (runtime, _) = with_timer(home.path()).await?;
     assert!(runtime.latest_timer("missing-record").await?.is_none());
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     for _ in 0..2 {
         let absent = runtime.latest_timer("missing-record").await?;
         assert!(absent.is_none());
         assert_eq!(serde_json::to_string(&absent)?, "null");
         assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
-        assert_eq!(
             runtime.inner.mutation_owner.capture()?.unwrap().token,
             root.token
         );
-        assert!(ResourceReadMaterial::active_guard()?.is_none());
     }
     Ok(())
 }
@@ -128,7 +102,6 @@ async fn public_timer_record_rejects_foreign_bad_body_and_never_adopts_raw_late_
         Ok(())
     })?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let error = runtime.latest_timer(&foreign.id).await.unwrap_err();
     assert_eq!(
         error
@@ -162,11 +135,6 @@ async fn public_timer_record_rejects_foreign_bad_body_and_never_adopts_raw_late_
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         root.token
     );
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     Ok(())
 }
 
@@ -183,29 +151,12 @@ async fn failed_timer_record_serialization_keeps_live_read_material() -> Result<
     }
     let home = tempdir()?;
     let (runtime, timer) = with_timer(home.path()).await?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let read = runtime.latest_timer(&timer.id).await?.unwrap();
-    let output = Arc::downgrade(&read._material._owned);
-    let selector = Arc::downgrade(&read._material._selector);
-    let held = runtime.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > baseline);
     assert!(serde_json::to_writer(RefuseWrite, &read)
         .unwrap_err()
         .is_io());
-    assert!(output.upgrade().is_some());
-    assert!(selector.upgrade().is_some());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
     assert_eq!(serde_json::to_value(&read)?, serde_json::to_value(&timer)?);
     drop(read);
-    assert!(output.upgrade().is_none());
-    assert!(selector.upgrade().is_none());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     Ok(())
 }
 
@@ -213,10 +164,7 @@ async fn failed_timer_record_serialization_keeps_live_read_material() -> Result<
 async fn public_timer_record_keeps_old_body_across_publication_and_runtime_drop() -> Result<()> {
     let home = tempdir()?;
     let (runtime, timer) = with_timer(home.path()).await?;
-    let ledger = runtime.inner.input_evidence_budget.clone();
     let old = Arc::new(runtime.latest_timer(&timer.id).await?.unwrap());
-    let output = Arc::downgrade(&old._material._owned);
-    let selector = Arc::downgrade(&old._material._selector);
     let body = Arc::downgrade(&old._material.selected.records[0]);
     runtime.cancel_timer(&timer.id).await?;
     runtime.join_idle_owned_tasks().await?;
@@ -230,19 +178,11 @@ async fn public_timer_record_keeps_old_body_across_publication_and_runtime_drop(
     ));
     drop(new);
     drop(runtime);
-    let held = ledger.report()?.observed_bytes;
-    assert!(held > 0);
     let last = old.clone();
     drop(old);
-    assert!(output.upgrade().is_some());
-    assert!(selector.upgrade().is_some());
     assert!(body.upgrade().is_some());
-    assert_eq!(ledger.report()?.observed_bytes, held);
     assert_eq!(serde_json::to_value(&*last)?, serde_json::to_value(&timer)?);
     drop(last);
-    assert!(output.upgrade().is_none());
-    assert!(selector.upgrade().is_none());
     assert!(body.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

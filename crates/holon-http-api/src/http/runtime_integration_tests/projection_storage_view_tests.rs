@@ -1,14 +1,5 @@
 use super::*;
-use crate::{
-    config::StateMemoryLimits,
-    diagnostics::resource_io::ResourceReadMaterial,
-    provider::StubProvider,
-    runtime::{
-        input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
-        resident_input_evidence::InputEvidenceScope,
-    },
-    types::AgentSchedulingPosture,
-};
+use crate::{provider::StubProvider, types::AgentSchedulingPosture};
 
 async fn fixture() -> Result<(tempfile::TempDir, RuntimeHost)> {
     let home = tempfile::tempdir()?;
@@ -37,24 +28,14 @@ fn store_state(host: &RuntimeHost, status: AgentStatus) -> Result<()> {
     Ok(())
 }
 
-fn entry(
-    host: &RuntimeHost,
-    roster: bool,
-) -> Result<(AgentListEntry, Option<Arc<BudgetViewGuard>>)> {
+fn entry(host: &RuntimeHost, roster: bool) -> Result<AgentListEntry> {
     if roster {
         let mut snapshot = host.agent_roster_snapshot()?;
         assert_eq!(snapshot.agents.len(), 1);
-        Ok((snapshot.agents.pop().unwrap().agent, snapshot._material))
+        Ok(snapshot.agents.pop().unwrap().agent)
     } else {
         let snapshot = host.agent_projection_snapshot("web")?.unwrap();
-        Ok((snapshot.agent, snapshot._material))
-    }
-}
-
-fn scope() -> InputEvidenceScope {
-    InputEvidenceScope {
-        agent_id: "projection-storage-view".into(),
-        identity_incarnation: 1,
+        Ok(snapshot.agent)
     }
 }
 
@@ -63,24 +44,13 @@ async fn snapshot_storage_view_keeps_original_holder_through_wire_success_and_fa
 {
     let (_home, host) = fixture().await?;
     for roster in [false, true] {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-        let holder = phase.guard()?;
-        let (agent, retained) = {
-            let _entry = phase.enter();
-            entry(&host, roster)?
-        };
+        let agent = entry(&host, roster)?;
         assert_eq!(
             agent.scheduling_posture.posture,
             AgentSchedulingPosture::Idle
         );
-        assert!(Arc::ptr_eq(retained.as_ref().unwrap(), &holder));
-        let cost = phase.finish()?;
-        drop((phase, holder));
         struct Checked<'a> {
             agent: &'a AgentListEntry,
-            ledger: &'a InputEvidenceBudgetLedger,
-            bytes: u64,
             fail: bool,
         }
         impl serde::Serialize for Checked<'_> {
@@ -88,10 +58,6 @@ async fn snapshot_storage_view_keeps_original_holder_through_wire_success_and_fa
                 &self,
                 serializer: S,
             ) -> std::result::Result<S::Ok, S::Error> {
-                assert_eq!(
-                    self.ledger.report_for_http_test().unwrap().observed_bytes,
-                    self.bytes
-                );
                 if self.fail {
                     return Err(serde::ser::Error::custom("storage-view fixture failure"));
                 }
@@ -103,8 +69,6 @@ async fn snapshot_storage_view_keeps_original_holder_through_wire_success_and_fa
                 "/storage-view-fixture",
                 &Checked {
                     agent: &agent,
-                    ledger: &ledger,
-                    bytes: cost.0,
                     fail,
                 },
             );
@@ -115,12 +79,7 @@ async fn snapshot_storage_view_keeps_original_holder_through_wire_success_and_fa
                     serde_json::to_value(&agent)?
                 );
             }
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, cost.0);
         }
-        drop(agent);
-        assert_eq!(ledger.report_for_http_test()?.observed_bytes, cost.0);
-        drop(retained);
-        assert_eq!(ledger.report_for_http_test()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -133,7 +92,7 @@ async fn snapshot_storage_view_preserves_both_real_http_routes() -> Result<()> {
     };
     use tower::ServiceExt;
     let (_home, host) = fixture().await?;
-    let expected = serde_json::to_value(entry(&host, false)?.0)?;
+    let expected = serde_json::to_value(entry(&host, false)?)?;
     let router = crate::http::router(crate::http::AppState::for_tcp(host));
     for (uri, pointer) in [
         ("/api/agents/snapshot", "/agents/0/agent"),

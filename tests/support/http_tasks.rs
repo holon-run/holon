@@ -54,7 +54,6 @@ impl AgentProvider for BlockingCompletionProvider {
         self.release.notified().await;
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![holon::provider::ModelBlock::Text {
                 text: "active execution released".into(),
             }],

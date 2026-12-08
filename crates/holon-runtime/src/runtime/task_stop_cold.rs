@@ -1,7 +1,6 @@
 //! A Host-owned continuation has no in-process monitor or signal authority.
 use crate::{
     host::RuntimeHostBridge,
-    runtime::input_evidence_budget::BudgetViewGuard,
     runtime_db::{
         task_snapshot::TaskDomainLoadRequest,
         task_stop::{
@@ -31,11 +30,8 @@ fn failed(
 pub(crate) async fn continue_original_task_stop_metadata(
     bridge: &RuntimeHostBridge,
     original: Arc<TaskStopRecord>,
-    source_material: Arc<BudgetViewGuard>,
     request: TaskDomainLoadRequest,
 ) -> Result<()> {
-    let _source_material = source_material;
-    let ledger = bridge.input_evidence_budget()?;
     let mut any_failed = false;
     // Result is attempted first and never depends on physical/child/worktree.
     match bridge
@@ -44,8 +40,7 @@ pub(crate) async fn continue_original_task_stop_metadata(
     {
         Ok(current) if current.record().progress.result == TaskStopResultState::Pending => {
             let result = async {
-                let prepared =
-                    PreparedInputTransition::task_stop_result(current.record(), &request, &ledger)?;
+                let prepared = PreparedInputTransition::task_stop_result(current.record())?;
                 let read = bridge
                     .commit_task_stop_phase_metadata(prepared, request.clone())
                     .await?;
@@ -103,8 +98,6 @@ pub(crate) async fn continue_original_task_stop_metadata(
                         reason: "original in-process monitor unavailable after Host takeover"
                             .into(),
                     },
-                    &request,
-                    &ledger,
                 )?;
                 let read = bridge
                     .commit_task_stop_phase_metadata(prepared, request.clone())
@@ -148,8 +141,6 @@ pub(crate) async fn continue_original_task_stop_metadata(
                         crate::ids::audit_event_id(),
                         Utc::now(),
                         retired,
-                        &request,
-                        &ledger,
                     )?;
                     let read = bridge
                         .commit_task_stop_phase_metadata(prepared, request.clone())
@@ -190,7 +181,6 @@ pub(crate) async fn continue_original_task_stop_metadata(
                         current.record(),crate::ids::audit_event_id(),Utc::now(),
                         TaskStopProgressAction::WorktreeRetained{
                             reason:"complete original producer exit proof unavailable after Host takeover".into()},
-                        &request,&ledger,
                     )?;
                     let read=bridge.commit_task_stop_phase_metadata(prepared,request.clone()).await?;
                     anyhow::ensure!(read.ack.original_nonce==original.prepared.command_nonce()

@@ -1,20 +1,14 @@
 //! Fresh finite original Stop observation; no Runtime or new Host admission.
 use super::*;
-use crate::{
-    runtime::input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-    },
-    runtime_db::{
-        task_snapshot::TaskDomainLoadRequest,
-        task_stop::{load_task_stop_by_sequence_tx, TaskStopRecord},
-    },
+use crate::runtime_db::{
+    task_snapshot::TaskDomainLoadRequest,
+    task_stop::{load_task_stop_by_sequence_tx, TaskStopRecord},
 };
 
 /// Construction requires actual original-row/whole-receipt validation under its
 /// scope owner. It grants only this Stop's existing continuation address.
 pub(crate) struct OriginalTaskStopMetadataRead {
     pub(crate) original: Arc<TaskStopRecord>,
-    _source: Arc<BudgetViewGuard>,
     _owner_state: crate::runtime_db::task_stop::OriginalTaskStopOwnerState,
 }
 impl OriginalTaskStopMetadataRead {
@@ -29,12 +23,11 @@ impl OriginalTaskStopMetadataRead {
         self.original.clone()
     }
 }
-/// Keeps the current owner and all selector/source accounting alive through a
-/// synchronous original-ACK publication check. No root is retained here.
+/// Keeps the current owner alive through a synchronous original-ACK publication
+/// check. No root is retained here.
 struct HeldOriginalTaskStopMetadataRead {
     reservation: MutationReservation,
     read: OriginalTaskStopMetadataRead,
-    _selectors: Arc<BudgetViewGuard>,
 }
 impl RuntimeHostBridge {
     /// The opaque local capability proves the original SQL invocation ended.
@@ -43,27 +36,13 @@ impl RuntimeHostBridge {
     pub(crate) async fn read_finished_original_task_stop_attempt(
         &self,
         finished: &crate::runtime::FinishedOriginalTaskStopAttempt,
-        request: &TaskDomainLoadRequest,
+        _request: &TaskDomainLoadRequest,
     ) -> Result<Option<OriginalTaskStopMetadataRead>> {
         use rusqlite::OptionalExtension;
         let prepared = finished.prepared();
         let intent = finished.intent();
         let scope = &intent.task.scope;
         let host = self.host()?;
-        let ledger = &host.inner.input_evidence_budget;
-        let bytes = serialized_bytes(&(scope, prepared.command_nonce(), prepared.scopes()))?
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(1024))
-            .context("finished original Stop selector overflow")?;
-
-        let _selectors = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let reservations = host
             .reserve_mutation_scopes(&[(scope.agent_id.clone(), scope.identity_incarnation)])
             .await?;
@@ -86,8 +65,8 @@ impl RuntimeHostBridge {
                 return Ok(None);
             };
             anyhow::ensure!(matching_scope,"finished original Stop normalized scope differs");
-            let owner_state=crate::runtime_db::task_stop::observe_original_task_stop_owner_state_tx(tx,scope,request,ledger)?;
-            let selected=load_task_stop_by_sequence_tx(tx,scope,seq,request.byte_limit,ledger)?;
+            let owner_state=crate::runtime_db::task_stop::observe_original_task_stop_owner_state_tx(tx,scope)?;
+            let selected=load_task_stop_by_sequence_tx(tx,scope,seq)?;
             Ok(Some((selected,owner_state)))
         })?;
         let Some((selected, owner_state)) = observed else {
@@ -101,14 +80,8 @@ impl RuntimeHostBridge {
             original.prepared == *prepared && original.intent == *intent,
             "finished original Stop immutable source changed"
         );
-        let source = ledger.register_task_stop_view(
-            scope,
-            InputMemoryCategory::Candidate,
-            std::iter::once(original),
-        )?;
         let result = OriginalTaskStopMetadataRead {
             original: original.clone(),
-            _source: source,
             _owner_state: owner_state,
         };
         drop(reservations);
@@ -161,7 +134,6 @@ impl RuntimeHostBridge {
         // The current Runtime's named actor acquires its own owner. Keep only
         // the exact original body/guard across that await; never a reservation.
         drop(held.reservation);
-        drop(held._selectors);
         current
             .prepare_current_task_stop_publication(original.record(), request)
             .await
@@ -170,42 +142,18 @@ impl RuntimeHostBridge {
     async fn hold_original_task_stop_metadata(
         &self,
         expected: &TaskStopRecord,
-        request: &TaskDomainLoadRequest,
+        _request: &TaskDomainLoadRequest,
     ) -> Result<HeldOriginalTaskStopMetadataRead> {
         let host = self.host()?;
-        let ledger = &host.inner.input_evidence_budget;
         let scope = &expected.intent.task.scope;
-        let bytes = serialized_bytes(&(scope, expected.effect_seq))?
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(1024))
-            .context("original Stop selector overflow")?;
-
-        let selectors = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let mut reservations = host
             .reserve_mutation_scopes(&[(scope.agent_id.clone(), scope.identity_incarnation)])
             .await?;
         anyhow::ensure!(reservations.len() == 1, "original Stop owner group changed");
         let (selected, owner_state) = host.runtime_db().transaction(|tx| {
-            // The existing identity observer parses JSON scalar predicates only
-            // after actual length/request/Host ledger admission.
             let owner_state =
-                crate::runtime_db::task_stop::observe_original_task_stop_owner_state_tx(
-                    tx, scope, request, ledger,
-                )?;
-            let selected = load_task_stop_by_sequence_tx(
-                tx,
-                scope,
-                expected.effect_seq,
-                request.byte_limit,
-                ledger,
-            )?;
+                crate::runtime_db::task_stop::observe_original_task_stop_owner_state_tx(tx, scope)?;
+            let selected = load_task_stop_by_sequence_tx(tx, scope, expected.effect_seq)?;
             Ok((selected, owner_state))
         })?;
         let original = selected
@@ -221,21 +169,14 @@ impl RuntimeHostBridge {
                 && original.ack_task_digest == expected.ack_task_digest,
             "original Stop immutable address changed"
         );
-        let source = ledger.register_task_stop_view(
-            scope,
-            InputMemoryCategory::Candidate,
-            std::iter::once(original),
-        )?;
         let result = OriginalTaskStopMetadataRead {
             original: original.clone(),
-            _source: source,
             _owner_state: owner_state,
         };
         let reservation = reservations.pop().context("original Stop owner missing")?;
         Ok(HeldOriginalTaskStopMetadataRead {
             reservation,
             read: result,
-            _selectors: selectors,
         })
     }
 

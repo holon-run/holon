@@ -9,10 +9,9 @@ pub use holon_tools::spec::{
     ToolInputCoercion, ToolResultEnvelope, ToolResultStatus, ToolSpec,
 };
 
-/// Deferred commits and resource guards that the runtime must keep alive.
+/// Deferred commits that the runtime must keep alive.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeToolState {
-    pub(crate) resource_material: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     pub(crate) prepared_work_item_completion:
         Option<Box<crate::runtime::PreparedWorkItemCompletion>>,
     pub(crate) prepared_wait_for: Option<Box<crate::runtime::PreparedWaitForSettlement>>,

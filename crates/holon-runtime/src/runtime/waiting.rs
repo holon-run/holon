@@ -180,7 +180,6 @@ pub(crate) struct PreparedWaitForSettlement {
     pub(crate) tool_execution: Option<crate::types::ToolExecutionRecord>,
     pub(crate) brief: Option<crate::types::BriefRecord>,
     pub(crate) brief_publication_scope: Option<WaitForBriefPublicationScope>,
-    _scheduling_material: Vec<Arc<super::input_evidence_budget::BudgetViewGuard>>,
 }
 
 pub(crate) enum PrepareWaitForOutcome {
@@ -567,12 +566,11 @@ impl RuntimeHandle {
                 == matches!(wake, WaitForWakeKind::Timer | WaitForWakeKind::External),
             "Wait Scheduling read differs from its original wake family"
         );
-        let (timer_wake_at, pending_timer_wake, external_trigger_id, scheduling_material) =
+        let (timer_wake_at, pending_timer_wake, external_trigger_id) =
             if let Some(read) = scheduling {
-                let (at, pending, trigger, material) = read.into_parts();
-                (at, pending, trigger, Some(material))
+                read.into_parts()
             } else {
-                (None, None, None, None)
+                (None, None, None)
             };
         let (kind, subject_ref, wake_sources) =
             wait_condition_parts(wake, resource.clone(), timer_wake_at, external_trigger_id)?;
@@ -804,7 +802,6 @@ impl RuntimeHandle {
                 tool_execution: None,
                 brief: None,
                 brief_publication_scope: None,
-                _scheduling_material: scheduling_material.into_iter().collect(),
             },
         )))
     }
@@ -930,18 +927,6 @@ impl RuntimeHandle {
                 },
             ));
         };
-        let settlement_material = self.inner.input_evidence_budget.register_owned_bytes(
-            &task_read.tasks.scope,
-            super::input_evidence_budget::InputMemoryCategory::Candidate,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: super::input_evidence_budget::serialized_bytes(settlement_record)?
-                    .checked_mul(8)
-                    .context("Task result admission material overflow")?,
-                metadata_estimate_bytes: u64::try_from(std::mem::size_of_val(settlement_record))?
-                    .checked_mul(8)
-                    .context("Task result admission metadata overflow")?,
-            },
-        )?;
         let settlement_record = settlement_record.clone();
         let state = task_read.state.as_ref().clone();
         let current_activation_id = state
@@ -1033,13 +1018,8 @@ impl RuntimeHandle {
             result_message
         };
         let result_message_id = result_message.id.clone();
-        let source_material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-                &self.inner.input_evidence_budget,
-                &task_read.tasks.scope,
-            )?;
         let (dropped, existing_entry, aborted_reply_recoverable) =
-            self.with_idle_read(Some(&state), &source_material, |read| {
+            self.with_idle_read(Some(&state), |read| {
                 if read.queue_is_dropped(&result_message_id)? {
                     return Ok((true, None, false));
                 }
@@ -1049,12 +1029,7 @@ impl RuntimeHandle {
                         .as_ref()
                         .is_some_and(|queue| queue.status == QueueEntryStatus::Aborted)
                     && read.reply_source_recoverable(&settlement_record)?;
-                let queue = queue
-                    .map(|queue| {
-                        crate::diagnostics::resource_io::admit_cloned_value(&*queue)?;
-                        Ok::<_, anyhow::Error>((*queue).clone())
-                    })
-                    .transpose()?;
+                let queue = queue.map(|queue| (*queue).clone());
                 Ok((false, queue, aborted_recoverable))
             })?;
         let source_message_id = result_message_id.clone();
@@ -1114,7 +1089,7 @@ impl RuntimeHandle {
         }
         mutation.prepare_owner_work_request(&work_request).await?;
         let work = mutation.capture_work(&work_request)?;
-        let (wait_witness, wait_material) = self.capture_task_result_wait_witness(
+        let wait_witness = self.capture_task_result_wait_witness(
             mutation,
             &work,
             condition_id.as_deref(),
@@ -1441,11 +1416,6 @@ impl RuntimeHandle {
                 tool_execution: None,
                 brief: None,
                 brief_publication_scope: None,
-                _scheduling_material: vec![
-                    settlement_material,
-                    wait_material,
-                    source_material.guard()?,
-                ],
             },
         )))
     }
@@ -2135,7 +2105,6 @@ impl RuntimeHandle {
             let super::timer_mutation_reads::TimerMutationRead {
                 timer: expected,
                 pending: pending_wake,
-                material: _route_material,
                 ..
             } = read;
             if expected.agent_id != agent_id {
@@ -2260,30 +2229,6 @@ impl RuntimeHandle {
         if count == 0 {
             return Ok(());
         }
-        let limits = self.inner.input_evidence_budget.limits();
-        let byte_limit = limits
-            .history_per_agent_bytes
-            .checked_add(limits.pending_per_agent_bytes)
-            .context("Timer recovery byte limit overflow")?
-            .min(64 * 1024 * 1024);
-        let record_limit = usize::try_from(limits.record_limit)?.min(65536);
-        let order_bytes = u64::try_from(count)?
-            .checked_mul(std::mem::size_of::<&TimerRecord>() as u64)
-            .and_then(|bytes| bytes.checked_add(512))
-            .context("Timer recovery order overflow")?;
-        let _order_records = count
-            .checked_add(1)
-            .context("Timer recovery order count overflow")?;
-        let (_retained, _retained_records) = timers.selected_material_estimate()?;
-
-        let _order_material = self.inner.input_evidence_budget.register_owned_bytes(
-            &timers.scope,
-            super::input_evidence_budget::InputMemoryCategory::Pins,
-            super::input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: order_bytes,
-            },
-        )?;
         let mut active = timers
             .records
             .iter()
@@ -2316,12 +2261,7 @@ impl RuntimeHandle {
                 continue;
             }
             let owned = super::timer_producer_reads::OwnedTimerProducerRead::from_selected(
-                &timers,
-                &timer.id,
-                None,
-                &self.inner.input_evidence_budget,
-                record_limit,
-                usize::try_from(byte_limit)?,
+                &timers, &timer.id, None,
             )?;
             self.recover_timer(owned).await?;
         }
@@ -2355,7 +2295,6 @@ impl RuntimeHandle {
             .control_cancellations
             .timer(&timer, token.clone());
         let handle = tokio::spawn(async move {
-            let _producer_material = owned.material;
             let mut timer = timer;
             loop {
                 let Some(next_fire_at) = timer.next_fire_at else {
@@ -2396,7 +2335,6 @@ impl RuntimeHandle {
         &self,
         owned: super::timer_producer_reads::OwnedTimerProducerRead,
     ) -> Result<()> {
-        let _producer_material = owned.material;
         let now = self.now();
         let timer = normalize_recovered_timer(owned.timer, now)?;
         if timer
@@ -2422,8 +2360,6 @@ impl RuntimeHandle {
             .prepare_timer_mutation_read(&timer.id, Some(timer), true)
             .await?
             .context("original Timer is canonically absent")?;
-        // Keep the first frozen Timer/source copies covered across State OCC retries.
-        let _original_material = first_read.material.clone();
         let expected = first_read.timer.clone();
         if expected.status != TimerStatus::Active
             || expected.schedule_generation != timer.schedule_generation
@@ -2492,7 +2428,6 @@ impl RuntimeHandle {
                     .context("original Timer disappeared during State OCC retry")?;
                 (guard, route)
             };
-            let _route_material = route.material;
             if route.timer.schedule_generation != timer.schedule_generation
                 || route.timer.status != TimerStatus::Active
                 || route.timer.fire_count != expected.fire_count

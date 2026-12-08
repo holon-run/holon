@@ -39,38 +39,14 @@ use holon_storage::codec::timestamp;
 
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 fn registry_timestamp(value: DateTime<Utc>) -> Result<String> {
-    super::AGENT_REGISTRY_MATERIAL.timestamp(value)
+    Ok(timestamp(value))
 }
 
 pub(crate) const AUDIT_EVENT_SEQUENCE_DOMAIN: &str = "audit_event";
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
-#[path = "evidence/audit_sql_budget_tests.rs"]
-mod audit_sql_budget_tests;
-
-#[cfg(test)]
-mod registry_incarnation_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod registry_post_write_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
 mod registry_enum_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod registry_name_key_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod registry_timestamp_budget_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod registry_clock_budget_tests;
 
 pub(crate) use holon_storage::sequences::{
     agent_sequence_scope, allocate_runtime_sequence_tx, audit_event_sequence_scope,
@@ -81,10 +57,6 @@ fn audit_write_sequence_scope(agent_id: Option<&str>) -> Result<Cow<'static, str
     let Some(agent_id) = agent_id else {
         return Ok(Cow::Borrowed("host"));
     };
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        ("agent:".len() + agent_id.len() + std::mem::size_of::<String>()) as u64,
-        1,
-    )?;
     Ok(Cow::Owned(agent_sequence_scope(agent_id)))
 }
 
@@ -129,8 +101,8 @@ pub(crate) fn upsert_agent_state_at_tx(
         tx,
         record,
         updated_at,
-        crate::diagnostics::resource_io::admit_json_buffer,
-        crate::diagnostics::resource_io::admit_serialized_value,
+        |_| Ok(()),
+        |_| Ok(()),
     )
 }
 
@@ -139,27 +111,17 @@ pub(crate) fn reserve_agent_identity_tx(
     tx: &Transaction<'_>,
     record: &AgentIdentityRecord,
 ) -> Result<()> {
-    super::AGENT_REGISTRY_MATERIAL.reserve_agent_identity_tx(tx, record)
+    holon_storage::agent_registry::reserve_agent_identity_tx(tx, record)
 }
 
 pub(crate) fn release_agent_identity_reservation_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<()> {
-    super::AGENT_REGISTRY_MATERIAL.release_agent_identity_reservation_tx(tx, agent_id)
+    holon_storage::agent_registry::release_agent_identity_reservation_tx(tx, agent_id)
 }
 
 fn registry_agent_name_key(name: &str) -> Result<String> {
-    use unicode_casefold::UnicodeCaseFold;
-
-    let bytes =
-        name.case_fold()
-            .try_fold(std::mem::size_of::<String>() as u64, |bytes, character| {
-                bytes
-                    .checked_add(character.len_utf8() as u64)
-                    .ok_or_else(|| anyhow!("ResourceExhausted: registry name key"))
-            })?;
-    crate::diagnostics::resource_io::charge_owned_metadata(bytes, 1)?;
     Ok(crate::types::agent_name_key(name))
 }
 
@@ -167,11 +129,8 @@ pub(crate) fn upsert_agent_identity_tx(
     tx: &Transaction<'_>,
     record: &AgentIdentityRecord,
 ) -> Result<()> {
-    if super::AGENT_REGISTRY_MATERIAL.upsert_agent_identity_tx(
-        tx,
-        record,
-        registry_agent_name_key,
-    )? {
+    if holon_storage::agent_registry::upsert_agent_identity_tx(tx, record, registry_agent_name_key)?
+    {
         super::episode_snapshot::ensure_fresh_episode_continuity_tx(tx, record, record.updated_at)?;
     }
     Ok(())
@@ -360,7 +319,6 @@ pub(crate) fn append_audit_event_tx(
         ensure_same_audit_event_content(&existing, event, "audit_event_id")?;
         return Ok((existing, false));
     }
-    crate::diagnostics::resource_io::admit_cloned_value(event)?;
     let mut event = event.clone();
     event.event_log_epoch = event_log_epoch_tx(tx, None)?.into_owned();
     event.event_seq = allocate_runtime_sequence_tx(
@@ -378,19 +336,13 @@ pub(crate) fn append_audit_event_tx(
     Ok((event, true))
 }
 
-/// Capture material only at the canonical writer/decoder, not from a later
-/// ambient phase or an arbitrary owned event. This carries no Current authority.
 pub(crate) fn append_audit_event_ack_tx(
     tx: &Transaction<'_>,
     agent_id: Option<&str>,
     event: &AuditEvent,
 ) -> Result<(super::transitions::AuditEventAck, bool)> {
     let (event, inserted) = append_audit_event_tx(tx, agent_id, event)?;
-    let material = crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?;
-    Ok((
-        super::transitions::AuditEventAck::with_original_material(event, material)?,
-        inserted,
-    ))
+    Ok((super::transitions::AuditEventAck::new(event)?, inserted))
 }
 
 // Historical SQL replay fixtures; runtime writers use append_audit_event_tx.
@@ -404,7 +356,6 @@ pub(crate) fn import_audit_event_tx(
         tx,
         (!event.event_log_epoch.is_empty()).then_some(event.event_log_epoch.as_str()),
     )?;
-    crate::diagnostics::resource_io::admit_cloned_value(event)?;
     let mut event = event.clone();
     if let Cow::Owned(current_epoch) = current_epoch {
         event.event_log_epoch = current_epoch;
@@ -449,18 +400,12 @@ pub(super) fn audit_event_by_id_tx(
     agent_id: Option<&str>,
     event_id: &str,
 ) -> Result<Option<AuditEvent>> {
-    holon_storage::evidence::audit_event_by_id_tx(
-        tx,
-        agent_id,
-        event_id,
-        crate::diagnostics::resource_io::admit_json_payload,
-    )
+    holon_storage::evidence::audit_event_by_id_tx(tx, agent_id, event_id, |_| Ok(()))
 }
 
 #[cfg(test)]
 fn decode_audit_event_row(row: &rusqlite::Row<'_>, column: usize) -> Result<AuditEvent> {
     let payload = row.get_ref(column)?.as_str()?;
-    crate::diagnostics::resource_io::admit_json_payload(payload)?;
     serde_json::from_str(payload).map_err(Into::into)
 }
 
@@ -479,10 +424,6 @@ fn event_log_epoch_tx<'a>(tx: &Transaction<'_>, expected: Option<&'a str>) -> Re
         );
         return Ok(Cow::Borrowed(expected));
     }
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        (current.len() + std::mem::size_of::<String>()) as u64,
-        1,
-    )?;
     Ok(Cow::Owned(current.to_owned()))
 }
 
@@ -529,8 +470,8 @@ fn insert_audit_event_with_sequence_tx(
         tx,
         agent_id,
         event,
-        crate::diagnostics::resource_io::admit_serialized_value,
-        crate::diagnostics::resource_io::admit_serialized_value,
+        |_| Ok(()),
+        |_| Ok(()),
     )?;
     crate::runtime_db::observer_sync::record_appended_event_projection_effect(tx, event)?;
     Ok(())

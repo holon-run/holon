@@ -140,7 +140,6 @@ pub(super) fn visit_original(
 pub(super) fn prepare_generated(
     prepared: &PreparedInputTransition,
     current: &mut crate::runtime_db::current_read_writes::OriginalCurrentWrites<'_, '_>,
-    material: &mut crate::runtime_db::input_evidence_snapshot::read_material::InputReadMaterial<'_>,
 ) -> Result<()> {
     match prepared.command.as_ref() {
         InputTransitionCommand::Task(task) if task.command.queue_entry.is_some() => {
@@ -151,7 +150,6 @@ pub(super) fn prepare_generated(
                         .wait_conditions
                         .iter()
                         .map(|wait| wait.id.as_str()),
-                    material,
                 )?;
             }
         }
@@ -166,16 +164,15 @@ pub(super) fn prepare_generated(
                         .iter()
                         .flat_map(|command| &command.wait_conditions)
                         .map(|wait| wait.id.as_str()),
-                    material,
                 )?;
             }
         }
         InputTransitionCommand::Timer(timer) => {
             if let Some((message, _)) = timer.new_wake() {
-                current.prepare_trigger_events(&message.id, std::iter::empty(), material)?;
+                current.prepare_trigger_events(&message.id, std::iter::empty())?;
             }
             if let PreparedTimerTransition::Cancel { command, .. } = timer {
-                current.prepare_timer_cancellation_events(command, material)?;
+                current.prepare_timer_cancellation_events(command)?;
             }
         }
         _ => {}

@@ -115,7 +115,6 @@ async fn real_lost_ack_without_observed_replay_still_publishes_original_brief_ev
     let witness = MutationWitness::input_mutation(
         event.id.clone(),
         OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-        Vec::new(),
     )?;
     {
         let mut permits =

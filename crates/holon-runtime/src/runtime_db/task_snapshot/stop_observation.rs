@@ -7,7 +7,6 @@ pub(super) fn observe_with_result(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     records: &[Arc<QualifiedTaskFact>],
-    material: &mut read_preparation::TaskReadMaterial<'_>,
     inserted: Option<&TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
 ) -> Result<(TaskStopCoverage, Vec<Arc<TaskStopRecord>>)> {
@@ -20,15 +19,7 @@ pub(super) fn observe_with_result(
     let pending:usize=tx.query_row("SELECT COUNT(*) FROM task_stop_effects WHERE agent_id=?1 AND identity_incarnation=?2 AND (physical_state='pending' OR child_state='pending' OR worktree_state='pending' OR result_state='pending')",
         params![scope.agent_id,scope.identity_incarnation],|r|r.get(0))?;
     if pending > 0 {
-        let pending = observe_task_stops_with_result_tx(
-            tx,
-            scope,
-            None,
-            true,
-            |bytes, count| material.charge_stops(bytes, count),
-            inserted,
-            result,
-        )?;
+        let pending = observe_task_stops_with_result_tx(tx, scope, None, true, inserted, result)?;
         for record in pending.records {
             coverage.pending_effect_seqs.insert(record.effect_seq);
             coverage.records.insert(
@@ -45,8 +36,6 @@ pub(super) fn observe_with_result(
         let CanonicalTaskFact::Task(task) = &record.fact else {
             continue;
         };
-        // Reserve each head address and locator copy before cloning metadata.
-        material.charge_relation(read_preparation::encoded_metadata_bytes(&record.locator)?)?;
         let generation = task_stop_generation_digest(&record.locator, task)?;
         let head:Option<u64>=tx.query_row("SELECT MAX(effect_seq) FROM task_stop_effects WHERE agent_id=?1 AND identity_incarnation=?2 AND task_id=?3 AND task_created_at=?4 AND generation_digest=?5",
             params![scope.agent_id,scope.identity_incarnation,task.id,super::super::migrations::timestamp(task.created_at),generation],|r|r.get(0))?;
@@ -57,7 +46,6 @@ pub(super) fn observe_with_result(
                     scope,
                     Some(seq),
                     false,
-                    |bytes, count| material.charge_stops(bytes, count),
                     inserted,
                     result,
                 )?;

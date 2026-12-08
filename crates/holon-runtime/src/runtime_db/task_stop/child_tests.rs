@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     config::StateMemoryLimits,
+    runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     runtime_db::{evidence::upsert_agent_identity_tx, RuntimeDb},
     types::AgentProfilePreset,
 };
@@ -46,18 +47,16 @@ fn fixture() -> Result<(
 
 #[test]
 fn original_child_identity_rechecks_exact_generation_parent_task_and_retired_state() -> Result<()> {
-    let (_dir, db, ledger, target, identity) = fixture()?;
+    let (_dir, db, _ledger, target, identity) = fixture()?;
     db.transaction(|tx| {
         // This boundary only needs identity, never a successor's State or Task.
         tx.execute(
             "ALTER TABLE agent_states RENAME TO hidden_successor_states",
             [],
         )?;
-        let (found, guard) =
-            read_original_child_identity_tx(tx, &target, false, MAX_BYTES, &ledger)?;
+        let found = read_original_child_identity_tx(tx, &target, false)?;
         assert_eq!(found, identity);
-        drop(guard);
-        let error = read_original_child_identity_tx(tx, &target, true, MAX_BYTES, &ledger)
+        let error = read_original_child_identity_tx(tx, &target, true)
             .err()
             .context("Active child accepted as retired")?;
         assert!(error.to_string().contains("not retired before cleanup"));
@@ -69,7 +68,7 @@ fn original_child_identity_rechecks_exact_generation_parent_task_and_retired_sta
                 _ => changed.delegated_from_task_id = Some("another-task".into()),
             };
             upsert_agent_identity_tx(tx, &changed)?;
-            let error = read_original_child_identity_tx(tx, &target, false, MAX_BYTES, &ledger)
+            let error = read_original_child_identity_tx(tx, &target, false)
                 .err()
                 .context("successor or reassociated child accepted")?;
             assert!(
@@ -83,29 +82,25 @@ fn original_child_identity_rechecks_exact_generation_parent_task_and_retired_sta
         deleted.status = AgentRegistryStatus::Deleted;
         deleted.deleted_at = Some(Utc::now());
         upsert_agent_identity_tx(tx, &deleted)?;
-        let (found, guard) =
-            read_original_child_identity_tx(tx, &target, true, MAX_BYTES, &ledger)?;
+        let found = read_original_child_identity_tx(tx, &target, true)?;
         assert_eq!(found.status, AgentRegistryStatus::Deleted);
-        drop(guard);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
-fn original_child_identity_rejects_normalized_drift_and_budgets_bad_payload_first() -> Result<()> {
-    let (_dir, db, ledger, target, _identity) = fixture()?;
+fn original_child_identity_rejects_normalized_drift_and_bad_payload() -> Result<()> {
+    let (_dir, db, _ledger, target, _identity) = fixture()?;
     db.transaction(|tx| {
         tx.execute("UPDATE agent_identities SET parent_agent_id='another-parent' WHERE agent_id='original-child'",[])?;
-        let error=read_original_child_identity_tx(tx,&target,false,MAX_BYTES,&ledger).err().context("normalized drift accepted")?;
+        let error=read_original_child_identity_tx(tx,&target,false).err().context("normalized drift accepted")?;
         assert!(error.to_string().contains("normalized identity differs"));
         tx.execute("UPDATE agent_identities SET payload_json=CAST(zeroblob(8192) AS TEXT) WHERE agent_id='original-child'",[])?;
-        let error=read_original_child_identity_tx(tx,&target,false,4096,&ledger).err().context("unbounded bad payload decoded")?;
+        let error=read_original_child_identity_tx(tx,&target,false).err().context("unbounded bad payload decoded")?;
         assert!(!error.to_string().contains("ResourceExhausted before decode"),"{error:#}");
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -117,7 +112,7 @@ fn original_parent_generation_gate_rejects_successor_and_reused_task_without_sta
         runtime_db::task_snapshot::*,
         types::AgentState,
     };
-    let (_dir, db, ledger, target, _identity) = fixture()?;
+    let (_dir, db, _ledger, target, _identity) = fixture()?;
     let scope = InputEvidenceScope {
         agent_id: target.parent_agent_id.clone(),
         identity_incarnation: 1,
@@ -205,17 +200,16 @@ fn original_parent_generation_gate_rejects_successor_and_reused_task_without_sta
     })?;
     db.transaction(|tx| {
         tx.execute("ALTER TABLE agent_states RENAME TO hidden_successor_states",[])?;
-        drop(validate_current_parent_generation_tx(tx,&original,MAX_BYTES,&ledger)?);
+        validate_current_parent_generation_tx(tx,&original)?;
         parent.incarnation=2;upsert_agent_identity_tx(tx,&parent)?;
-        let error=validate_current_parent_generation_tx(tx,&original,MAX_BYTES,&ledger).err().context("successor parent accepted")?;
+        let error=validate_current_parent_generation_tx(tx,&original).err().context("successor parent accepted")?;
         assert!(error.to_string().contains("parent identity generation changed"));
         parent.incarnation=1;upsert_agent_identity_tx(tx,&parent)?;
         let later=crate::runtime_db::migrations::timestamp(created+chrono::Duration::days(1));
         tx.execute("UPDATE tasks SET created_at=?2,payload_json=json_set(payload_json,'$.created_at',?2) WHERE task_id=?1",params![task.id,later])?;
-        let error=validate_current_parent_generation_tx(tx,&original,MAX_BYTES,&ledger).err().context("reused Task generation accepted")?;
+        let error=validate_current_parent_generation_tx(tx,&original).err().context("reused Task generation accepted")?;
         assert!(error.to_string().contains("original generation differs"),"{error:#}");
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

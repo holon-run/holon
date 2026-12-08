@@ -26,8 +26,6 @@ pub(crate) struct ExternalInputEvidenceEffects {
     pub(crate) input_delta: crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
     pub(crate) work_delta: Option<crate::runtime::resident_work::CommittedWorkDelta>,
     pub(crate) task_delta: Option<crate::runtime::resident_task::CommittedTaskDelta>,
-    pub(crate) task_material_budget_views:
-        Vec<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     pub(crate) briefs: Vec<BriefRecord>,
     pub(crate) audit_events: Vec<crate::runtime_db::transitions::AuditEventAck>,
     pub(crate) notify_memory_index: bool,
@@ -42,7 +40,6 @@ impl From<ExternalInputEvidenceEffects> for PostCommitEffects {
             work_delta_requires_prepared_domain: true,
             task_delta: effects.task_delta,
             task_delta_requires_prepared_domain: true,
-            task_material_budget_views: effects.task_material_budget_views,
             briefs: effects.briefs,
             audit_events: effects.audit_events,
             notify_memory_index: effects.notify_memory_index,
@@ -82,19 +79,6 @@ impl RuntimeHost {
             command.descriptor().scopes() == scopes,
             "external prepared input differs from the complete reserved group"
         );
-        let _owned = match &command {
-            PreparedExternalInputEvidence::BriefCreated(command) => {
-                Some(self.inner.input_evidence_budget.register_owned_bytes(
-                    command.primary_scope(),
-                    crate::runtime::input_evidence_budget::InputMemoryCategory::Candidate,
-                    crate::runtime::input_evidence_budget::OwnedBytesEstimate {
-                        payload_bytes: command.owned_payload_bytes()?,
-                        metadata_estimate_bytes: 0,
-                    },
-                )?)
-            }
-            PreparedExternalInputEvidence::Retention(_) => None,
-        };
         let mut prepared = Vec::with_capacity(reservations.len());
         for ((reservation, identity), scope) in reservations.iter().zip(identities).zip(&scopes) {
             anyhow::ensure!(
@@ -172,7 +156,6 @@ impl RuntimeHost {
         let witness = crate::runtime::mutation_witness::MutationWitness::input_mutation(
             command.descriptor().command_nonce().to_owned(),
             OriginalInputMutationAttempt::new(command.descriptor().clone()),
-            Vec::new(),
         )?
         .with_input_runtime(original_runtime)?;
         let limits = self.inner.input_evidence_budget.limits();
@@ -211,10 +194,7 @@ impl RuntimeHost {
         }
         witness.finish_original_attempt();
         let (result, effects) = match committed {
-            Ok(InputMutationExecution::Replayed {
-                receipt,
-                _material_budget_views,
-            }) => {
+            Ok(InputMutationExecution::Replayed { receipt }) => {
                 self.reconcile_external_mutations(reservations).await?;
                 return Ok(receipt.outcome.result);
             }
@@ -241,7 +221,6 @@ impl RuntimeHost {
                                 input_delta: ack.input_delta,
                                 work_delta: ack.work_delta,
                                 task_delta: ack.task_delta,
-                                task_material_budget_views: ack.task_material_budget_views,
                                 briefs: vec![actual.brief],
                                 audit_events: if actual.event_inserted {
                                     vec![crate::runtime_db::transitions::AuditEventAck::new(
@@ -294,7 +273,7 @@ impl RuntimeHost {
                                 "retention ACK repeated its Work scope"
                             );
                         }
-                        for (scope, task_delta, guards) in ack.task_deltas {
+                        for (scope, task_delta) in ack.task_deltas {
                             let key = (scope.agent_id.clone(), scope.identity_incarnation);
                             let (_, effect) = effects.entry(key).or_insert_with(|| {
                                 (
@@ -310,7 +289,6 @@ impl RuntimeHost {
                                 effect.task_delta.replace(task_delta).is_none(),
                                 "retention ACK repeated its Task scope"
                             );
-                            effect.task_material_budget_views.extend(guards);
                         }
                         effects.into_values().collect()
                     }

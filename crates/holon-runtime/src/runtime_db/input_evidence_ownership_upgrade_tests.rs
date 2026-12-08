@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
     runtime_db::{
+        evidence::upsert_agent_identity_tx,
         input_evidence_snapshot::capture_input_evidence_seed_tx,
         migrations::{apply_migration, current_schema_version, ensure_migration_table, MIGRATIONS},
-        AGENT_REGISTRY_MATERIAL,
     },
     types::{AgentKind, AgentOwnership, AgentProfilePreset, AgentVisibility},
 };
@@ -46,8 +46,7 @@ fn legacy_scope(tx: &Transaction<'_>, agent: &str, inc: i64) -> Result<String> {
     );
     identity.incarnation = u64::try_from(inc)?;
     // Install registry facts without the live writer's fresh continuity binding.
-    AGENT_REGISTRY_MATERIAL
-        .upsert_agent_identity_tx(tx, &identity, |name| Ok(crate::types::agent_name_key(name)))?;
+    upsert_agent_identity_tx(tx, &identity)?;
     let seed = format!("seed-{agent}");
     tx.execute(
         "INSERT INTO episode_continuity_seeds
@@ -74,8 +73,7 @@ fn fresh_scope(tx: &Transaction<'_>, agent: &str, inc: i64) -> Result<()> {
         None,
     );
     identity.incarnation = u64::try_from(inc)?;
-    AGENT_REGISTRY_MATERIAL
-        .upsert_agent_identity_tx(tx, &identity, |name| Ok(crate::types::agent_name_key(name)))?;
+    upsert_agent_identity_tx(tx, &identity)?;
     tx.execute(
         "INSERT INTO agent_episode_continuity
          (agent_id,identity_incarnation,policy_version,mode,seed_id,bound_at)

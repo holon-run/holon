@@ -1,12 +1,4 @@
 use super::*;
-use crate::{
-    config::StateMemoryLimits,
-    diagnostics::resource_io::{charge_owned_metadata, ResourceReadMaterial},
-    runtime::{
-        input_evidence_budget::InputEvidenceBudgetLedger,
-        resident_input_evidence::InputEvidenceScope,
-    },
-};
 use serde::de::{EnumAccess, VariantAccess, Visitor};
 use std::fmt;
 
@@ -178,35 +170,5 @@ fn relation_enum_variant_borrows_original_input_not_a_json_string() -> Result<()
     let value = decode_enum::<BorrowedVariant>(&source, "probe")?;
     assert_eq!((value.0, value.1), (source.as_ptr() as usize, source.len()));
     assert!(old_decode::<BorrowedVariant>(&source, "probe").is_err());
-    Ok(())
-}
-
-#[test]
-fn relation_enum_decoding_uses_no_extra_original_phase_quota() -> Result<()> {
-    let scope = InputEvidenceScope {
-        agent_id: "relation-enum".into(),
-        identity_incarnation: 1,
-    };
-    let exact = ((scope.agent_id.len() as u64 + 256) * 8 + 13 * 8, 64 + 8);
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, exact.0, exact.1)?;
-    {
-        let _entry = phase.enter();
-        charge_owned_metadata(13, 1)?;
-        fn check<T>(variants: &[(&str, T)]) -> Result<()>
-        where
-            T: serde::de::DeserializeOwned + Copy + PartialEq + fmt::Debug,
-        {
-            for &(text, expected) in variants {
-                assert_eq!(decode_enum::<T>(text, "relation enum")?, expected);
-            }
-            Ok(())
-        }
-        each_enum!(check);
-    }
-    assert_eq!(phase.finish()?, exact);
-    assert_eq!(ledger.report()?.observed_bytes, exact.0);
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

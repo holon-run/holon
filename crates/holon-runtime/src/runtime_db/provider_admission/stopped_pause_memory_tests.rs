@@ -74,7 +74,6 @@ fn stopped_pause_memory_rejects_missing_corrupt_or_unrelated_seed() -> Result<()
         )?;
         let ack = prepared.stopped_provider_pause_ack().context("typed ACK")?;
         f.db().connection()?.execute(sql, [])?;
-        let observed = f.ledger.report()?.observed_bytes;
         f.db().transaction(|tx| {
             let before: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
             assert!(
@@ -85,11 +84,6 @@ fn stopped_pause_memory_rejects_missing_corrupt_or_unrelated_seed() -> Result<()
             assert_eq!(before, after);
             Ok(())
         })?;
-        assert_eq!(
-            f.ledger.report()?.observed_bytes,
-            observed,
-            "failed read releases guards"
-        );
     }
     let f = Fixture::new()?;
     f.stop()?;

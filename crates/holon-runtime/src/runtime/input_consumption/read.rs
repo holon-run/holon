@@ -2,7 +2,6 @@
 //! SQL addresses never qualify Message, Turn, Work, or Task bodies.
 use super::*;
 use crate::{
-    diagnostics::resource_io::{self, ResourceReadMaterial},
     runtime::{
         resident_input_evidence::{
             InputEvidenceFamily as Family, InputEvidenceKey as Key, PreparedInputEvidence as Fact,
@@ -107,26 +106,6 @@ fn pending_projections_digest(
     let mut writer = DigestWriter(Sha256::new());
     serde_json::to_writer(&mut writer, &(source, reply))?;
     Ok(writer.0.finalize().into())
-}
-
-/// Borrow the complete key-set shape before allocating its owning entries.
-struct ResultSourceKeys<I>(I);
-
-impl<'a, I> serde::Serialize for ResultSourceKeys<I>
-where
-    I: Iterator<Item = &'a str> + Clone,
-{
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut sequence = serializer.serialize_seq(None)?;
-        for id in self.0.clone() {
-            sequence.serialize_element(&(TaskFamily::ResultSettlement, id))?;
-        }
-        sequence.end()
-    }
 }
 
 fn same_pending_result(
@@ -258,7 +237,6 @@ pub(in crate::runtime) struct IdleRead<'a, 'connection> {
     pub tx: &'a Transaction<'connection>,
     pub scope: crate::runtime::resident_input_evidence::InputEvidenceScope,
     scope_read: ContextScopeRead<'a>,
-    task_material: ResourceReadMaterial,
     source_read: results::TaskResultSourceRead<'a, 'connection>,
     input_reads: RefCell<
         BTreeMap<
@@ -307,14 +285,11 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
             "idle read differs from held owner State"
         );
         let limits = runtime.inner.input_evidence_budget.limits();
-        let task_material =
-            ResourceReadMaterial::current_or_new(&runtime.inner.input_evidence_budget, &scope)?;
         Ok(Self {
             runtime,
             tx,
             scope,
             scope_read: facts,
-            task_material,
             source_read: results::TaskResultSourceRead::new(
                 tx,
                 runtime.inner.mutation_owner.agent_id(),
@@ -360,11 +335,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         let captured = resident
             .with_budget(self.runtime.inner.input_evidence_budget.clone())?
             .capture_for_request(request)?;
-        resource_io::admit_cloned_value(&request.mandatory_roots)?;
-        resource_io::charge_owned_metadata(
-            u64::try_from(std::mem::size_of_val(&captured))?.saturating_add(128),
-            3,
-        )?;
         let captured = Arc::new(captured);
         self.input_reads
             .borrow_mut()
@@ -410,7 +380,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         id: &str,
         read: impl FnOnce(&MessageEnvelope) -> Result<T>,
     ) -> Result<Option<T>> {
-        resource_io::check_active()?;
         self.fact(Family::Message, id)?
             .map(|row| {
                 let Fact::Message(value) = &row.record else {
@@ -421,19 +390,14 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
             .transpose()
     }
 
-    /// Owning consumers still admit their full copy before allocating it.
     #[cfg(test)]
     pub(in crate::runtime) fn message(&self, id: &str) -> Result<Option<MessageEnvelope>> {
-        self.with_message(id, |value| {
-            resource_io::admit_cloned_value(value)?;
-            Ok(value.clone())
-        })
+        self.with_message(id, |value| Ok(value.clone()))
     }
     pub(in crate::runtime) fn shared_message(
         &self,
         id: &str,
     ) -> Result<Option<QualifiedMessageRead>> {
-        resource_io::check_active()?;
         let Some(fact) = self.fact(Family::Message, id)? else {
             return Ok(None);
         };
@@ -456,15 +420,9 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         }))
     }
     pub(in crate::runtime) fn turn(&self, id: &str) -> Result<Option<TurnRecord>> {
-        self.shared_turn(id)?
-            .map(|turn| {
-                resource_io::admit_cloned_value(&*turn)?;
-                Ok((*turn).clone())
-            })
-            .transpose()
+        Ok(self.shared_turn(id)?.map(|turn| (*turn).clone()))
     }
     pub(in crate::runtime) fn shared_turn(&self, id: &str) -> Result<Option<QualifiedTurnRead>> {
-        resource_io::check_active()?;
         self.scope_read.validate(self.tx, &self.scope)?;
         if !crate::runtime_db::input_evidence_snapshot::optional_turn_present_tx(
             self.tx,
@@ -523,7 +481,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         id: &str,
         read: impl FnOnce(&WorkItemRecord) -> Result<T>,
     ) -> Result<Option<T>> {
-        resource_io::check_active()?;
         self.scope_read.validate(self.tx, &self.scope)?;
         if let Some(work) = self.work_reads.borrow().get(id) {
             return work.work_item(id)?.map(read).transpose();
@@ -546,15 +503,12 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
             .resident
             .with_budget(self.runtime.inner.input_evidence_budget.clone())?
             .capture(&request.capture)?;
-        resource_io::admit_cloned_value(&id)?;
-        resource_io::charge_owned_metadata(128, 3)?;
         let work = Arc::new(work);
         let result = work.work_item(id)?.map(read).transpose();
         self.work_reads.borrow_mut().insert(id.to_owned(), work);
         result
     }
     pub(in crate::runtime) fn validate_task_observation(&self, revision: u64) -> Result<()> {
-        resource_io::check_active()?;
         crate::runtime_db::task_snapshot::validate_task_domain_observation_with_scope_tx(
             self.tx,
             &self.scope,
@@ -568,7 +522,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         I: IntoIterator<Item = &'b str>,
         I::IntoIter: Clone,
     {
-        resource_io::check_active()?;
         self.scope_read.validate(self.tx, &self.scope)?;
         let missing = identities.into_iter().filter(|id| {
             !self
@@ -580,7 +533,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         if missing.clone().next().is_none() {
             return Ok(());
         }
-        resource_io::admit_cloned_value(&ResultSourceKeys(missing.clone()))?;
         self.prepare_tasks(
             missing
                 .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id))
@@ -592,7 +544,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         if let Some(tasks) = self.task_reads.borrow().get(&key) {
             return Ok(tasks.clone());
         }
-        resource_io::admit_cloned_value(&key)?;
         self.prepare_tasks(BTreeSet::from([key.clone()]))?;
         self.task_reads
             .borrow()
@@ -632,11 +583,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
             .resident
             .with_budget(self.runtime.inner.input_evidence_budget.clone())?
             .capture(&request.capture)?;
-        resource_io::admit_cloned_value(&request.capture.required_keys)?;
-        resource_io::charge_owned_metadata(
-            128 * u64::try_from(request.capture.required_keys.len())?,
-            3 * request.capture.required_keys.len(),
-        )?;
         let tasks = Arc::new(tasks);
         let mut cache = self.task_reads.borrow_mut();
         for key in &request.capture.required_keys {
@@ -682,32 +628,18 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
             .transpose()
             .map(Option::flatten)
     }
-    pub(in crate::runtime) fn ids<P: rusqlite::Params + Clone>(
+    pub(in crate::runtime) fn ids<P: rusqlite::Params>(
         &self,
         sql: &str,
         params: P,
     ) -> Result<Vec<String>> {
-        let (count, bytes): (usize, u64) = self.tx.query_row(
-            &format!(
-                "SELECT COUNT(*),COALESCE(SUM(length(CAST(id AS BLOB))),0) FROM ({sql}) selected"
-            ),
-            params.clone(),
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-
-        resource_io::charge_owned_metadata(
-            bytes
-                .checked_add((count as u64) * 128)
-                .context("idle selector overflow")?,
-            count,
-        )?;
         self.tx
             .prepare(sql)?
             .query_map(params, |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()
             .map_err(Into::into)
     }
-    fn records<P: rusqlite::Params + Clone>(
+    fn records<P: rusqlite::Params>(
         &self,
         sql: &str,
         params: P,
@@ -715,8 +647,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         let ids = self.ids(sql, params)?;
         // One bounded selection must not repeatedly decode the scope,
         // namespace metadata and shared Task dependencies for every result.
-        resource_io::admit_cloned_value(&ids)?;
-        resource_io::charge_owned_metadata(128 * u64::try_from(ids.len())?, ids.len())?;
         let missing = ids
             .iter()
             .filter(|id| {
@@ -729,10 +659,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
             .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id))
             .collect();
         self.prepare_tasks(missing)?;
-        resource_io::charge_owned_metadata(
-            u64::try_from(ids.len() * std::mem::size_of::<QualifiedResultRead>())?,
-            ids.len(),
-        )?;
         ids.iter()
             .map(|id| self.record(id)?.context("idle selected Result missing"))
             .collect()
@@ -803,7 +729,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
     }
 
     pub(in crate::runtime) fn queue(&self, id: &str) -> Result<Option<QualifiedQueueRead>> {
-        resource_io::admit_cloned_value(&id)?;
         let selection = crate::runtime_db::current_query::CurrentSelection {
             queue_ids: BTreeSet::from([id.to_owned()]),
             events_after: None,
@@ -843,21 +768,19 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         key: &str,
         id: &str,
     ) -> Result<Option<T>> {
-        let bytes: Option<u64> = self.tx.query_row(&format!("SELECT length(CAST(payload_json AS BLOB)) FROM {table} WHERE {key}=?1 ORDER BY rowid DESC LIMIT 1"),
-            [id], |row| row.get(0)).optional()?;
-        let Some(bytes) = bytes else {
-            return Ok(None);
-        };
-        resource_io::charge_owned_payload(
-            bytes.checked_mul(8).context("idle source row overflow")?,
-        )?;
-        resource_io::charge_owned_metadata(256, 1)?;
-        let payload: String = self.tx.query_row(
-            &format!("SELECT payload_json FROM {table} WHERE {key}=?1 ORDER BY rowid DESC LIMIT 1"),
-            [id],
-            |row| row.get(0),
-        )?;
-        Ok(Some(serde_json::from_str(&payload)?))
+        let payload: Option<String> = self
+            .tx
+            .query_row(
+                &format!(
+                    "SELECT payload_json FROM {table} WHERE {key}=?1 ORDER BY rowid DESC LIMIT 1"
+                ),
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|raw| Ok(serde_json::from_str(&raw)?))
+            .transpose()
     }
     pub(in crate::runtime) fn source_matches(
         &self,
@@ -924,7 +847,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         I: IntoIterator<Item = &'b TaskResultSettlementRecord>,
         I::IntoIter: Clone,
     {
-        resource_io::check_active()?;
         self.scope_read.validate(self.tx, &self.scope)?;
         let records = records.into_iter();
         // This scan already visits every selected Message. Prepare their
@@ -964,11 +886,9 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
                 continue;
             }
             if !capture.required_task_ids.contains(&record.task_id) {
-                resource_io::admit_cloned_value(&record.task_id)?;
                 capture.required_task_ids.insert(record.task_id.clone());
             }
             if !capture.required_trigger_message_ids.contains(reply_id) {
-                resource_io::admit_cloned_value(&reply_id)?;
                 capture
                     .required_trigger_message_ids
                     .insert(reply_id.to_owned());
@@ -998,7 +918,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
     }
 
     fn reply_work_covers(&self, task: &str, reply: &str) -> Result<bool> {
-        resource_io::check_active()?;
         self.scope_read.validate(self.tx, &self.scope)?;
         Ok(self.reply_work_read.borrow().as_ref().is_some_and(|work| {
             work.scope == self.scope
@@ -1024,10 +943,7 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         let Fact::Message(message) = &message_row.record else {
             bail!("idle Message has another family");
         };
-        // Reply Message/Turn bodies are borrowed through the resolver below.
-        // Non-reply predicates still own their independent Message decode.
-        let mut bytes = 0;
-        if let Some(id) = crate::wake_contract::agent_message_reply_reference(&message) {
+        if let Some(id) = crate::wake_contract::agent_message_reply_reference(message) {
             let Some(source_row) = self.fact(Family::Message, id)? else {
                 return Ok(false);
             };
@@ -1039,21 +955,11 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
                 let mut capture = WorkCaptureRequest::current();
                 capture.include_live = false;
                 capture.nonopen_limit = 0;
-                resource_io::admit_cloned_value(&(&record.task_id, id))?;
                 capture.required_task_ids.insert(record.task_id.clone());
                 capture.required_trigger_message_ids.insert(id.to_owned());
                 self.prepare_reply_work(capture)?;
             }
-        } else {
-            bytes = crate::runtime::input_evidence_budget::serialized_bytes(&message)?;
         }
-        // The source reader admits Task bytes only when it actually decodes
-        // the current row; same-cut metadata loans do not create another body.
-        resource_io::charge_owned_payload(
-            bytes
-                .checked_mul(16)
-                .context("idle predicate material overflow")?,
-        )?;
         self.source_read
             .validate_cut(self.tx, &self.scope.agent_id)?;
         self.with_source_resolver(|resolver| {
@@ -1077,7 +983,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         };
         let resolve_task = |id: &str| {
             self.scope_read.validate(self.tx, &self.scope)?;
-            self.task_material.finish()?;
             for captured in self.task_reads.borrow().values() {
                 if let Some(fact) = captured.records.iter().find(|fact| {
                     fact.locator.key.family == TaskFamily::Task && fact.locator.key.id == id
@@ -1086,7 +991,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
                         self.tx,
                         fact.clone(),
                         captured.clone(),
-                        self.task_material.clone(),
                     )));
                 }
             }
@@ -1095,7 +999,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         let resolver = results::TaskResultSourceResolver::with_scope_read(
             self.tx,
             &self.scope,
-            &self.runtime.inner.input_evidence_budget,
             &self.scope_read,
             &resolve,
         )?
@@ -1140,7 +1043,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
         &self,
         records: impl Iterator<Item = PendingResultView<'records>> + Clone,
     ) -> Result<()> {
-        resource_io::check_active()?;
         self.scope_read.validate(self.tx, &self.scope)?;
         let mut previews = self.pending_previews.borrow_mut();
         for (index, view) in records.clone().enumerate() {
@@ -1174,11 +1076,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
                 record,
                 view.source_projection,
                 view.reply_projection,
-            )?;
-            resource_io::admit_cloned_value(&record.result_identity)?;
-            resource_io::charge_owned_metadata(
-                u64::try_from(std::mem::size_of::<PendingResultPreview>())?,
-                1,
             )?;
             previews.insert(
                 record.result_identity.clone(),
@@ -1223,31 +1120,6 @@ impl<'a, 'connection> IdleRead<'a, 'connection> {
                 _ => bail!("idle pending reply has another family"),
             })
             .transpose()?;
-        // Project once from borrowed qualified bodies. Capacity trials only
-        // count immutable fragments, never copying the source bodies.
-        // This projects strings from borrowed facts, not a JSON decode or
-        // an envelope clone. Bound temporary text and the fixed line/header
-        // containers before formatting; JSON body shape adds no parser cells.
-        let bytes = crate::runtime::input_evidence_budget::serialized_bytes(&(
-            record,
-            source_projection,
-            reply_projection,
-            message,
-            reply,
-        ))?
-        .checked_mul(4)
-        .context("idle pending preview material overflow")?;
-        resource_io::charge_owned_payload(bytes)?;
-        // Fixed preview lines plus the temporary header labels. Source
-        // strings above and the retained map key/record below are separate.
-        let cells = crate::context::PENDING_TASK_RESULT_PREVIEW_LINES + 16;
-        resource_io::charge_owned_metadata(
-            u64::try_from(
-                std::mem::size_of::<crate::context::PendingTaskResultPreview>()
-                    + cells * std::mem::size_of::<String>(),
-            )?,
-            cells + 1,
-        )?;
         Ok(
             crate::context::pending_task_result_preview_with_projections(
                 record,
@@ -1385,7 +1257,6 @@ impl<'connection> IdleRead<'_, 'connection> {
         &self,
         records: Vec<TaskResultSettlementRecord>,
     ) -> Result<Vec<QualifiedResultRead>> {
-        resource_io::admit_cloned_value(&records)?;
         self.prepare_result_sources(records.iter().map(|record| record.result_identity.as_str()))?;
         records
             .iter()
@@ -1447,10 +1318,6 @@ impl<'connection> IdleRead<'_, 'connection> {
         // intermediate decoded Result vector would only be discarded here.
         let identities = snapshot.candidate_identities(owner, at, INPUT_BATCH_SCAN)?;
         self.prepare_result_sources(identities.iter().map(String::as_str))?;
-        resource_io::charge_owned_metadata(
-            u64::try_from(identities.len() * std::mem::size_of::<QualifiedResultRead>())?,
-            identities.len(),
-        )?;
         identities
             .iter()
             .map(|id| {
@@ -1468,20 +1335,7 @@ impl<'connection> IdleRead<'_, 'connection> {
     ) -> Result<Vec<QualifiedResultRead>> {
         self.scope_read.validate(self.tx, &self.scope)?;
         snapshot.validate_cut(self.tx, &self.scope.agent_id)?;
-        resource_io::charge_owned_metadata(
-            u64::try_from(
-                records.len()
-                    * (std::mem::size_of::<std::borrow::Cow<'_, TaskResultSettlementRecord>>()
-                        + std::mem::size_of::<QualifiedResultRead>()),
-            )?,
-            records.len() * 2,
-        )?;
         let selected = snapshot.filter(records, at)?;
-        for record in &selected {
-            if let std::borrow::Cow::Owned(record) = record {
-                resource_io::admit_cloned_value(record)?;
-            }
-        }
         self.prepare_result_sources(
             selected
                 .iter()
@@ -1498,7 +1352,6 @@ impl<'connection> IdleRead<'_, 'connection> {
         turn: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<String>> {
-        resource_io::check_active()?;
         self.scope_read.validate(self.tx, &self.scope)?;
         self.ids(
             results::live_turn::SAME_TURN_CANDIDATE_IDS_SQL,
@@ -1517,7 +1370,6 @@ impl<'connection> IdleRead<'_, 'connection> {
         turn: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<QualifiedResultRead>> {
-        resource_io::check_active()?;
         let Some(record) = self.record(identity)? else {
             return Ok(None);
         };
@@ -1545,7 +1397,7 @@ impl<'connection> IdleRead<'_, 'connection> {
         results::interrupted_admitted_result_anchor_tx(self.tx, &self.scope.agent_id, message, at)
     }
 
-    /// Trials reuse immutable previews; changed projections get a new charge.
+    /// Trials reuse immutable previews.
     pub(in crate::runtime) fn pending_text(
         &self,
         anchor: &MessageEnvelope,
@@ -1558,16 +1410,6 @@ impl<'connection> IdleRead<'_, 'connection> {
                 .map(PendingResultView::from),
         )?;
         let cached = self.pending_previews.borrow();
-        // The byte counter and final formatter each deduplicate up to one
-        // identity and two Message IDs per Result. Reserve their tree slots
-        // as well as the aggregate preview references before formatting.
-        resource_io::charge_owned_metadata(
-            u64::try_from(
-                records.len()
-                    * (std::mem::size_of::<&crate::context::PendingTaskResultPreview>() + 6 * 64),
-            )?,
-            7 * records.len(),
-        )?;
         let mut previews = Vec::with_capacity(records.len());
         for (index, record) in records.iter().enumerate() {
             let record = record.borrow();
@@ -1580,9 +1422,6 @@ impl<'connection> IdleRead<'_, 'connection> {
             }
             previews.push(&cached[&record.result_identity].preview);
         }
-        let bytes =
-            crate::context::pending_task_results_preview_bytes(previews.iter().copied(), anchor);
-        resource_io::charge_owned_payload(u64::try_from(bytes)?)?;
         Ok(crate::context::render_pending_task_result_previews(
             previews.into_iter(),
             anchor,
@@ -1594,46 +1433,37 @@ impl RuntimeHandle {
     pub(in crate::runtime) fn with_idle_read<T>(
         &self,
         expected: Option<&AgentState>,
-        material: &ResourceReadMaterial,
         prepare: impl FnOnce(&IdleRead<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        material.read(|| {
-            self.inner
-                .runtime_db
-                .read_for_preparation(|tx| prepare(&IdleRead::new(self, tx, expected)?))
-        })
+        self.inner
+            .runtime_db
+            .read_for_preparation(|tx| prepare(&IdleRead::new(self, tx, expected)?))
     }
 
     pub(in crate::runtime) fn observe_idle_read<T>(
         &self,
         expected: &AgentState,
-        material: &ResourceReadMaterial,
         observe: impl FnOnce(&IdleRead<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        material.read(|| {
-            self.inner
-                .runtime_db
-                .read_for_preparation(|tx| observe(&IdleRead::new(self, tx, Some(expected))?))
-        })
+        self.inner
+            .runtime_db
+            .read_for_preparation(|tx| observe(&IdleRead::new(self, tx, Some(expected))?))
     }
 
     pub(super) fn with_idle_preparation_read<T>(
         &self,
         owner: &super::super::state_mutation::RuntimeMutation,
-        material: &ResourceReadMaterial,
         mut observe: impl FnMut(&IdleRead<'_, '_>) -> Result<T>,
     ) -> Result<T> {
         let scope = owner.input_evidence_scope();
         let state = owner.committed_state();
-        material.read(|| {
-            super::super::input_preparation::read_owner_input(
-                &self.inner.runtime_db,
-                &scope,
-                state,
-                false,
-                |tx| observe(&IdleRead::new(self, tx, Some(state))?),
-            )
-        })
+        super::super::input_preparation::read_owner_input(
+            &self.inner.runtime_db,
+            &scope,
+            state,
+            false,
+            |tx| observe(&IdleRead::new(self, tx, Some(state))?),
+        )
     }
 }
 

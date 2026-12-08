@@ -56,12 +56,6 @@ pub(crate) fn candidate_identities_for_owner_tx(
     let mut identities = Vec::new();
     while let Some(row) = rows.next()? {
         let id = row.get_ref(0)?.as_str()?;
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(id.len())?
-                .checked_add(128)
-                .ok_or_else(|| anyhow::anyhow!("recovery selector material overflow"))?,
-            1,
-        )?;
         identities.push(id.to_owned());
     }
     Ok(identities)

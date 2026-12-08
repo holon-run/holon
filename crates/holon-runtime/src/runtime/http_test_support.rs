@@ -194,7 +194,6 @@ pub fn queue_mutation_witness(
             "a".repeat(64),
             now,
         )?),
-        Vec::new(),
     )
 }
 

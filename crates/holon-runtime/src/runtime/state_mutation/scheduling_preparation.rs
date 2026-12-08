@@ -51,11 +51,6 @@ impl RuntimeMutation {
                 && root.state.id == domain.scope().agent_id,
             "Scheduling publication scope differs"
         );
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-            &self.runtime.inner.input_evidence_budget,
-            domain.scope(),
-        )?;
-        let _resource_io = material.enter();
         Ok((root.token, root.state.clone(), domain.capture(request)?))
     }
 
@@ -64,32 +59,12 @@ impl RuntimeMutation {
         &'a mut self,
         capture: &'a SchedulingCaptureRequest,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            let reservation = &self.reservations[self.primary_index];
-            let material =
-                crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                    &self.runtime.inner.input_evidence_budget,
-                    reservation.agent_id(),
-                    reservation.identity_incarnation(),
-                )?;
-            self.prepare_owner_scheduling_request_inner(capture, &material)
-                .await
-        })
-    }
-
-    #[inline(never)]
-    pub(in crate::runtime) fn prepare_owner_scheduling_request_with_material<'a>(
-        &'a mut self,
-        capture: &'a SchedulingCaptureRequest,
-        material: &'a crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(self.prepare_owner_scheduling_request_inner(capture, material))
+        Box::pin(self.prepare_owner_scheduling_request_inner(capture))
     }
 
     async fn prepare_owner_scheduling_request_inner(
         &mut self,
         capture: &SchedulingCaptureRequest,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<()> {
         let version = self.runtime.inner.config_snapshot.load_full();
         let config = if version.provider_reconfig.is_some() {
@@ -106,24 +81,20 @@ impl RuntimeMutation {
         let history =
             super::super::turn::context_history_preparation(&self.candidate.state.id, &model);
         let (roots, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        let mut request = {
-            let _resource_io = material.enter();
-            super::super::context_capture::context_input_evidence_request(
-                &self.candidate.state,
-                None,
-                &config,
-                history,
-                roots,
-                record_limit,
-                byte_limit,
-            )?
-        };
+        let mut request = super::super::context_capture::context_input_evidence_request(
+            &self.candidate.state,
+            None,
+            &config,
+            history,
+            roots,
+            record_limit,
+            byte_limit,
+        )?;
         super::super::scheduler::include_scheduler_brief_window(&mut request.windows);
         self.prepare_owner_input_request_inner(
             &request,
             config.recent_episode_candidates,
             Some(capture),
-            Some(material),
         )
         .await
         .map(|_| ())
@@ -158,60 +129,50 @@ impl RuntimeMutation {
             );
         }
         let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-            &self.runtime.inner.input_evidence_budget,
-            &scope,
-        )?;
-        let load_request = {
-            let _resource_io = material.enter();
-            crate::diagnostics::resource_io::admit_cloned_value(&capture.required_keys)?;
-            SchedulingDomainLoadRequest {
-                capture: capture.clone(),
-                record_limit,
-                byte_limit,
-            }
+        let load_request = SchedulingDomainLoadRequest {
+            capture: capture.clone(),
+            record_limit,
+            byte_limit,
         };
-        let scheduling = material.read(|| {
-            self.runtime.inner.runtime_db.transaction(|tx| {
-                let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
-                anyhow::ensure!(
-                    facts.state.as_deref() == Some(root.state.as_ref())
-                        && facts.control_revision.is_some(),
-                    "Scheduling reload canonical State differs from the published root"
-                );
-                let identity = facts
-                    .identity
-                    .as_ref()
-                    .context("Scheduling reload identity missing")?;
-                anyhow::ensure!(
-                    identity.agent_id == scope.agent_id
-                        && identity.incarnation == scope.identity_incarnation,
-                    "Scheduling reload incarnation differs"
-                );
-                let prepared = if identity.status == crate::types::AgentRegistryStatus::Deleting {
-                    prepare_original_scheduling_recovery_snapshot_tx(
-                        tx,
-                        &scope,
-                        &load_request,
-                        &self.runtime.inner.input_evidence_budget,
-                    )?
-                } else {
-                    prepare_scheduling_domain_snapshot_tx(
-                        tx,
-                        &scope,
-                        &load_request,
-                        &self.runtime.inner.input_evidence_budget,
-                    )?
-                }
-                .require_current()?;
-                anyhow::ensure!(
-                    prepared.facts.identity == facts.identity
-                        && prepared.facts.state == facts.state
-                        && prepared.facts.control_revision == facts.control_revision,
-                    "Scheduling reload domains differ from the same read view"
-                );
-                Ok(prepared.resident)
-            })
+        let scheduling = self.runtime.inner.runtime_db.transaction(|tx| {
+            let facts = ContextDurableRead::new(tx, &scope.agent_id).scope_facts()?;
+            anyhow::ensure!(
+                facts.state.as_deref() == Some(root.state.as_ref())
+                    && facts.control_revision.is_some(),
+                "Scheduling reload canonical State differs from the published root"
+            );
+            let identity = facts
+                .identity
+                .as_ref()
+                .context("Scheduling reload identity missing")?;
+            anyhow::ensure!(
+                identity.agent_id == scope.agent_id
+                    && identity.incarnation == scope.identity_incarnation,
+                "Scheduling reload incarnation differs"
+            );
+            let prepared = if identity.status == crate::types::AgentRegistryStatus::Deleting {
+                prepare_original_scheduling_recovery_snapshot_tx(
+                    tx,
+                    &scope,
+                    &load_request,
+                    &self.runtime.inner.input_evidence_budget,
+                )?
+            } else {
+                prepare_scheduling_domain_snapshot_tx(
+                    tx,
+                    &scope,
+                    &load_request,
+                    &self.runtime.inner.input_evidence_budget,
+                )?
+            }
+            .require_current()?;
+            anyhow::ensure!(
+                prepared.facts.identity == facts.identity
+                    && prepared.facts.state == facts.state
+                    && prepared.facts.control_revision == facts.control_revision,
+                "Scheduling reload domains differ from the same read view"
+            );
+            Ok(prepared.resident)
         })?;
         let current = self.reservations[self.primary_index]
             .capture_ready_snapshot()?
@@ -259,14 +220,10 @@ impl RuntimeMutation {
     ) -> Result<super::super::timer_producer_reads::OwnedTimerProducerRead> {
         let request = SchedulingCaptureRequest::current();
         let captured = self.capture_scheduling_read(&request)?;
-        let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
         super::super::timer_producer_reads::OwnedTimerProducerRead::from_selected(
             &captured.scheduling,
             &previous.id,
             Some(previous),
-            &self.runtime.inner.input_evidence_budget,
-            record_limit,
-            byte_limit,
         )
     }
 }

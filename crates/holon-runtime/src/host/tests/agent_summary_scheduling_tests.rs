@@ -77,23 +77,15 @@ async fn cold_summary_owned_queue_preserves_rich_closure_posture_and_last_holder
             );
         }
         let posture = storage.agent_posture_projection_with_work_queue(&state, &queue)?;
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &host.inner.input_evidence_budget,
-                &identity.agent_id,
-                identity.incarnation,
-            )?;
         let scheduler =
-            crate::runtime::SchedulerProjection::from_state_with_scheduling_observation(
+            crate::runtime::SchedulerProjection::from_snapshot_with_queue_len_and_work_queue_at(
                 &storage,
-                &state,
+                crate::runtime::SchedulerAgentSnapshot::from_state(&state),
+                state.pending,
                 queue.clone(),
-                0,
-                &material,
+                Utc::now(),
             )?;
-        let closure =
-            RuntimeHandle::closure_decision_from_projection(&state, &scheduler, None, &material)?;
-        let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
+        let closure = RuntimeHandle::closure_decision_from_projection(&state, &scheduler, None)?;
         let summary = host
             .local_agent_summary(&identity.agent_id)
             .await
@@ -106,22 +98,9 @@ async fn cold_summary_owned_queue_preserves_rich_closure_posture_and_last_holder
         assert_eq!(summary.active_wait_conditions.len(), 1);
         assert_eq!(summary.active_wait_conditions[0].id, "wait-system-blocked");
         let expected_wire = serde_json::to_value(&*summary)?;
-        let held = host.inner.input_evidence_budget.report()?.observed_bytes;
-        assert!(held > baseline);
-        let first = Arc::new(summary);
-        let last = first.clone();
-        drop(first);
-        assert_eq!(serde_json::to_value(last.as_ref())?, expected_wire);
-        assert_eq!(
-            host.inner.input_evidence_budget.report()?.observed_bytes,
-            held
-        );
+        assert_eq!(serde_json::to_value(&*summary)?, expected_wire);
         assert!(host.inner.runtimes.read().await.agents.is_empty());
-        drop(last);
-        assert_eq!(
-            host.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
+        drop(summary);
         assert_eq!(
             host.runtime_db()
                 .agent_states()
@@ -143,19 +122,13 @@ async fn cold_summary_owned_queue_preserves_rich_closure_posture_and_last_holder
 async fn cold_summary_owned_queue_keeps_empty_fallback_and_scheduling_rejection() -> Result<()> {
     let (_home, host) = test_host();
     let identity = host.ensure_default_agent_identity()?;
-    let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
     let summary = host
         .local_agent_summary(&identity.agent_id)
         .await
         .map_err(|error| anyhow!("{error:?}"))?;
     assert_eq!(summary.agent, stopped_unloaded_agent(&identity.agent_id));
     assert!(!summary.lifecycle.accepts_external_messages);
-    assert!(host.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     drop(summary);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     let timer = TimerRecord {
         paused_remaining_ms: None,
         schedule_generation: 0,
@@ -189,10 +162,6 @@ async fn cold_summary_owned_queue_keeps_empty_fallback_and_scheduling_rejection(
         )),
         "{error:?}"
     );
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     assert!(host
         .runtime_db()
@@ -216,7 +185,6 @@ async fn cold_summary_no_state_pruned_timer_is_typed_and_never_becomes_empty_rea
         )?;
         Ok(())
     })?;
-    let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
     for full in [true, false] {
         let error = if full {
             host.local_agent_summary(&identity.agent_id).await.err()
@@ -231,10 +199,6 @@ async fn cold_summary_no_state_pruned_timer_is_typed_and_never_becomes_empty_rea
             if matches!(error.downcast_ref::<crate::runtime::resident_scheduling::SchedulingReadError>(),
                 Some(crate::runtime::resident_scheduling::SchedulingReadError::IncompleteLive))),
             "{error:?}"
-        );
-        assert_eq!(
-            host.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
         );
     }
     assert!(host

@@ -4,7 +4,6 @@ use crate::runtime_db::{
     input_evidence_snapshot::InputEvidenceLoadRequest,
     input_evidence_snapshot::TaskOutputInputRecall,
 };
-use anyhow::Context;
 
 impl ResidentInputEvidence {
     pub(crate) fn with_task_output_recall(
@@ -12,32 +11,21 @@ impl ResidentInputEvidence {
         recall: TaskOutputInputRecall,
         budget: InputEvidenceBudgetLedger,
     ) -> Result<Self> {
-        let (mut selected, task, mut material) = recall.into_parts()?;
+        let (mut selected, task, recall_ledger) = recall.into_parts()?;
+        ensure!(
+            recall_ledger.same_ledger(&budget),
+            "Output recall crossed its actual SQL ledger"
+        );
         let limits = budget.limits();
         ensure!(
             original.is_none_or(|original| original.scope == selected.scope),
             "Output recall crossed Input namespace"
         );
-        let (metadata, count) = original
-            .map(|domain| domain.task_output_recall_copy_material(selected.records.len()))
-            .transpose()?
-            .unwrap_or_default();
-        // SQL/predecode guards are still alive. Admit this overlapping copy
-        // against that exact original request before cloning the old domain.
-        material.admit_copy(&budget, metadata, count)?;
         let byte_limit = limits
             .history_per_agent_bytes
             .checked_add(limits.pending_per_agent_bytes)
             .ok_or_else(|| anyhow::anyhow!("Output recall byte limit overflow"))?;
 
-        let _original_copy = budget.register_owned_bytes(
-            &selected.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: metadata,
-            },
-        )?;
         let roots = std::mem::take(&mut selected.coverage.mandatory_roots);
         let mut next = if let Some(original) = original {
             let mut next = original.clone();
@@ -91,22 +79,6 @@ impl ResidentInputEvidence {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn task_output_recall_copy_material(
-        &self,
-        selected_records: usize,
-    ) -> Result<(u64, usize)> {
-        Ok((
-            self.metadata_estimate_bytes()?
-                .checked_mul(4)
-                .context("Output original metadata copies overflow")?,
-            self.records
-                .len()
-                .checked_add(selected_records)
-                .and_then(|count| count.checked_mul(4))
-                .context("Output merged metadata count overflow")?,
-        ))
     }
 
     /// Task-only changes must revalidate the exact Task facet. An older recall

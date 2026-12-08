@@ -28,29 +28,6 @@ pub struct OpenAiCompactionCandidate<'a> {
     pub latest_compaction_index: Option<usize>,
 }
 
-fn admit_tool_call_sets(items: &[Value]) -> Result<()> {
-    // Both boundary and pairing scans own only set entries, never call-id text.
-    let entries = items
-        .iter()
-        .filter(|item| item.get("call_id").and_then(Value::as_str).is_some())
-        .count();
-    crate::resource_io::charge_owned_metadata(
-        u64::try_from(entries)?
-            .checked_mul(256)
-            .ok_or_else(|| anyhow::anyhow!("tool-call set size overflow"))?,
-        entries
-            .checked_mul(2)
-            .ok_or_else(|| anyhow::anyhow!("tool-call set count overflow"))?,
-    )?;
-    Ok(())
-}
-
-fn is_compact_material_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<crate::provider::ProviderTransportError>()
-        .is_none()
-}
-
 pub async fn maybe_compact_openai_provider_window(
     continuation: &Arc<Mutex<OpenAiContinuationState>>,
     scope: Option<&ContinuationScopeId>,
@@ -84,14 +61,7 @@ pub async fn maybe_compact_openai_provider_window(
     else {
         return Ok(None);
     };
-    let source_material = window.material.clone();
-    let material = &source_material;
-    let result = async {
-    material.admit_value(request_shape)?;
-    let candidate = match material.read(|| {
-        admit_tool_call_sets(&window.items)?;
-        Ok(openai_provider_window_compaction_candidate(&window))
-    })? {
+    let candidate = match openai_provider_window_compaction_candidate(&window) {
         Ok(candidate) => candidate,
         Err(skip_reason) => {
             return Ok(Some(ProviderOpenAiRemoteCompactionDiagnostics {
@@ -130,8 +100,6 @@ pub async fn maybe_compact_openai_provider_window(
             None,
         )));
     }
-    material.admit_value(request_shape)?;
-    material.read(|| crate::resource_io::admit_cloned_value(&candidate.items))?;
     let compact_body = build_openai_compact_request_body(request_shape, candidate.items);
     let compacted = match send_openai_compact_request(
         client,
@@ -143,7 +111,6 @@ pub async fn maybe_compact_openai_provider_window(
         provider,
         model_ref,
         dispatch_guard,
-        material,
     )
     .await
     {
@@ -151,9 +118,6 @@ pub async fn maybe_compact_openai_provider_window(
         Err(error) if error.is::<AuxiliaryDispatchSkipped>() => return Ok(None),
         Err(error) if error.is::<DispatchGuardRejected>() => return Err(error),
         Err(error) => {
-            if is_compact_material_error(&error) {
-                return Err(material.hold_error(error));
-            }
             if is_non_persisted_compact_item_id_error(&error) {
                 return Ok(Some(ProviderOpenAiRemoteCompactionDiagnostics {
                     status: "invalid_non_persisted_item_id".into(),
@@ -277,18 +241,16 @@ pub async fn maybe_compact_openai_provider_window(
                 )),
             }));
         }
-        let mut items = material.cloned_slice(openai_compacted_replay_items(&compacted))?;
-        items.extend(material.cloned_slice(candidate.retained_tail)?);
+        let mut items = openai_compacted_replay_items(&compacted).to_vec();
+        items.extend_from_slice(candidate.retained_tail);
         let latest_compaction_index = latest_openai_compaction_index(&items);
-        let request_shape = material.cloned(request_shape)?;
-        let append_match_items = material.cloned(&window.append_match_items)?;
-        admit_openai_window_header(material)?;
+        let request_shape = request_shape.clone();
+        let append_match_items = window.append_match_items.clone();
         state.next_generation = state.next_generation.saturating_add(1);
         let generation = state.next_generation;
         state.windows.insert(
             scope.clone(),
             Arc::new(OpenAiProviderWindow {
-                material: material.clone(),
                 response_id: None,
                 request_shape,
                 items,
@@ -319,8 +281,6 @@ pub async fn maybe_compact_openai_provider_window(
         continuation_generation: Some(generation),
         error: None,
     }))
-    }.await;
-    result.map_err(|error| material.hold_error(error))
 }
 
 pub async fn maybe_compact_openai_request_plan(
@@ -361,23 +321,9 @@ pub async fn maybe_compact_openai_request_plan(
     else {
         return Ok(None);
     };
-    plan.material
-        .read(|| {
-            crate::resource_io::admit_cloned_value(&scope.as_str())?;
-            Ok(())
-        })
-        .map_err(|error| plan.material.hold_error(error))?;
-    let scope = scope.clone();
-    let source_material = plan.material.clone();
-    let material = &source_material;
-    let result = async {
-    material.admit_value(&plan.request_shape)?;
-    let mut compactable_items = material.cloned(&previous.items)?;
-    compactable_items.extend(material.cloned(&plan.provider_input)?);
-    let candidate = match material.read(|| {
-        admit_tool_call_sets(&compactable_items)?;
-        Ok(openai_compaction_candidate(&compactable_items))
-    })? {
+    let mut compactable_items = previous.items.clone();
+    compactable_items.extend(plan.provider_input.clone());
+    let candidate = match openai_compaction_candidate(&compactable_items) {
         Ok(candidate) => candidate,
         Err(skip_reason) => {
             return Ok(Some(ProviderOpenAiRemoteCompactionDiagnostics {
@@ -416,8 +362,6 @@ pub async fn maybe_compact_openai_request_plan(
             None,
         )));
     }
-    material.admit_value(&plan.request_shape)?;
-    material.read(|| crate::resource_io::admit_cloned_value(&candidate.items))?;
     let compact_body = build_openai_compact_request_body(&plan.request_shape, candidate.items);
     let compacted = match send_openai_compact_request(
         client,
@@ -429,7 +373,6 @@ pub async fn maybe_compact_openai_request_plan(
         provider,
         model_ref,
         dispatch_guard,
-        material,
     )
     .await
     {
@@ -449,9 +392,6 @@ pub async fn maybe_compact_openai_request_plan(
             return Err(error)
         }
         Err(error) => {
-            if is_compact_material_error(&error) {
-                return Err(material.hold_error(error));
-            }
             if is_non_persisted_compact_item_id_error(&error) {
                 return Ok(Some(ProviderOpenAiRemoteCompactionDiagnostics {
                     status: "invalid_non_persisted_item_id".into(),
@@ -577,9 +517,9 @@ pub async fn maybe_compact_openai_request_plan(
     }
 
     let output_items = compacted.len();
-    let mut provider_input = material.cloned_slice(openai_compacted_replay_items(&compacted))?;
-    provider_input.extend(material.cloned_slice(candidate.retained_tail)?);
-    plan.body["input"] = Value::Array(material.cloned(&provider_input)?);
+    let mut provider_input = openai_compacted_replay_items(&compacted).to_vec();
+    provider_input.extend_from_slice(candidate.retained_tail);
+    plan.body["input"] = Value::Array(provider_input.clone());
     if let Some(object) = plan.body.as_object_mut() {
         object.remove("previous_response_id");
     }
@@ -603,8 +543,6 @@ pub async fn maybe_compact_openai_request_plan(
         continuation_generation: Some(previous.generation),
         error: None,
     }))
-    }.await;
-    result.map_err(|error| material.hold_error(error))
 }
 
 fn compact_endpoint_unsupported_status(
@@ -942,7 +880,6 @@ fn sanitize_openai_store_false_compact_items(items: &[Value]) -> Vec<Value> {
 
 pub struct OpenAiCompactedItems {
     pub items: Vec<Value>,
-    pub _material: crate::provider::ProviderRequestMaterial,
 }
 
 impl std::ops::Deref for OpenAiCompactedItems {
@@ -962,24 +899,19 @@ pub async fn send_openai_compact_request(
     provider: &str,
     model_ref: &str,
     dispatch_guard: Option<&dyn ProviderDispatchGuard>,
-    material: &crate::provider::ProviderRequestMaterial,
 ) -> Result<OpenAiCompactedItems> {
     let result = async {
-        let request_trace = trace
-            .map(|trace| {
-                trace.begin_request_with_material(
-                    agent_id,
-                    provider,
-                    Some(model_ref),
-                    url.as_str(),
-                    OPENAI_RESPONSES_COMPACT_ENDPOINT_KIND,
-                    &headers,
-                    &body,
-                    material,
-                )
-            })
-            .transpose()?
-            .flatten();
+        let request_trace = trace.and_then(|trace| {
+            trace.begin_request(
+                agent_id,
+                provider,
+                Some(model_ref),
+                url.as_str(),
+                OPENAI_RESPONSES_COMPACT_ENDPOINT_KIND,
+                &headers,
+                &body,
+            )
+        });
         let mut request = client.post(&url).header("content-type", "application/json");
         for (name, value) in headers {
             request = request.header(name, value);
@@ -994,7 +926,7 @@ pub async fn send_openai_compact_request(
 
         let auxiliary_guard = dispatch_guard.map(AuxiliaryDispatchGuard);
         let response = send_openai_request(
-            request.body(material.json_bytes(&body)?),
+            request.body(serde_json::to_vec(&body)?),
             "OpenAI compact request failed",
             "request_send",
             provider,
@@ -1016,7 +948,7 @@ pub async fn send_openai_compact_request(
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = read_error_response_body(response, request_trace.as_ref(), material).await?;
+            let body = read_error_response_body(response, request_trace.as_ref()).await?;
             return Err(classify_status_error_with_trace(
                 "OpenAI compact request failed",
                 "response_status",
@@ -1030,15 +962,9 @@ pub async fn send_openai_compact_request(
             ));
         }
         let response_body =
-            match tokio::time::timeout(response_body_timeout(), material.response_text(response))
-                .await
-            {
+            match tokio::time::timeout(response_body_timeout(), response.text()).await {
                 Ok(Ok(text)) => text,
                 Ok(Err(error)) => {
-                    let error = match error.downcast::<reqwest::Error>() {
-                        Ok(error) => error,
-                        Err(error) => return Err(error),
-                    };
                     return Err(classify_reqwest_transport_error_with_trace(
                         "OpenAI compact response body failed",
                         "response_body",
@@ -1062,7 +988,6 @@ pub async fn send_openai_compact_request(
                 }
             };
         trace_response_body(request_trace.as_ref(), &response_body);
-        material.read(|| crate::resource_io::admit_json_payload(&response_body))?;
         let parsed: Value = serde_json::from_str(&response_body)
             .map_err(|error| invalid_response_error("invalid OpenAI compact JSON", error))?;
         let output = parsed
@@ -1074,18 +999,16 @@ pub async fn send_openai_compact_request(
                     "missing output array",
                 )
             })?;
-        material.read(|| crate::resource_io::admit_cloned_value(output))?;
         Ok(OpenAiCompactedItems {
             items: output
                 .iter()
                 .map(canonicalize_openai_provider_item)
                 .collect(),
-            _material: material.clone(),
         })
     }
     .await;
     if let Some(guard) = dispatch_guard {
         guard.after_request(result.as_ref().map(|_| None))?;
     }
-    result.map_err(|error| material.hold_error(error))
+    result
 }

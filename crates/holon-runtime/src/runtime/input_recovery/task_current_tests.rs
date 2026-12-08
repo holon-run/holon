@@ -31,11 +31,8 @@ impl Fixture {
             "2026-11-16T00:00:00Z".parse()?,
         )?;
         let attempt = OriginalInputMutationAttempt::new(descriptor);
-        let witness = MutationWitness::input_mutation(
-            "task-current-original".into(),
-            attempt.clone(),
-            Vec::new(),
-        )?;
+        let witness =
+            MutationWitness::input_mutation("task-current-original".into(), attempt.clone())?;
         Ok(Self {
             _directory: directory,
             db,

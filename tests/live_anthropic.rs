@@ -89,7 +89,6 @@ async fn live_anthropic_builtin_web_search_reports_backend() -> Result<()> {
         .complete_turn(ProviderTurnRequest {
             dispatch_guard: None,
             provider_session_id: None,
-            material: Default::default(),
             continuation_scope_id: None,
             prompt_frame: ProviderPromptFrame::plain(
                 "Use web search if needed. Reply in one short sentence.",
@@ -136,7 +135,6 @@ async fn live_provider_accepts_tool_result_continuation_with_runtime_tools() -> 
         .complete_turn(ProviderTurnRequest {
             dispatch_guard: None,
             provider_session_id: None,
-            material: Default::default(),
             continuation_scope_id: None,
             prompt_frame: ProviderPromptFrame::structured(
                 "Reply to the user briefly.",

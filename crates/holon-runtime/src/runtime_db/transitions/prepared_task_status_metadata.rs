@@ -64,48 +64,15 @@ pub(super) fn commit_tx(
 ) -> Result<InputMutationExecution<TransitionCommit>> {
     let scope = command.scope();
     anyhow::ensure!(
-        command.frozen.completion.matches_ledger(ledger),
-        "Control completion material belongs to another actual ledger"
-    );
-    anyhow::ensure!(
         prepared.primary_scope == *scope
             && prepared.descriptor.scopes() == std::slice::from_ref(scope),
         "Control metadata requires only its original scope"
     );
-    let mut material = status::PhaseMaterial::new(request);
-    material.include(command.frozen.bytes, command.frozen.records)?;
-    if let Some(selected) = &command.selected {
-        material.include(selected.bytes, selected.records_count)?;
-    }
-    let (receipt_guard, receipt_bytes, receipt_records) =
-        super::super::prepared_task_result::receipt_budget_with_material_tx(
-            tx,
-            prepared.descriptor(),
-            scope,
-            &material.remaining()?,
-            ledger,
-        )?;
-    material.include(receipt_bytes, receipt_records)?;
     if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, prepared.descriptor())? {
-        return Ok(InputMutationExecution::Replayed {
-            receipt,
-            _material_budget_views: vec![receipt_guard],
-        });
+        return Ok(InputMutationExecution::Replayed { receipt });
     }
-    let mut guards = command.frozen.guards.clone();
-    guards.push(receipt_guard);
-    let owner = material.owner_tx(tx, scope, ledger)?;
+    let owner = crate::runtime_db::command_task_terminal::observe_original_owner_tx(tx, scope)?;
     let mode: status::TaskStatusMetadataInstallMode = owner.mode.into();
-    guards.extend(owner.into_material());
-    let (pool, pool_bytes, pool_records) = status::control_completion_material_tx(
-        tx,
-        scope,
-        &command.frozen.key,
-        &material.remaining()?,
-        ledger,
-    )?;
-    material.include(pool_bytes, pool_records)?;
-    guards.extend(pool);
     let changed = if command.frozen.completed {
         crate::runtime_db::control_transition::complete_control_obligation_tx(
             tx,
@@ -122,13 +89,6 @@ pub(super) fn commit_tx(
         );
         false
     };
-    guards.extend(status::audit_material_tx(
-        tx,
-        scope,
-        &command.frozen.audits,
-        &mut material,
-        ledger,
-    )?);
     let mut audit_inserted = false;
     for event in &command.frozen.audits {
         let (_, inserted) =
@@ -145,16 +105,15 @@ pub(super) fn commit_tx(
                     .all(|record| record.locator.key.id == command.frozen.task_id()),
                 "Control metadata selection differs from its original Task"
             );
-            if let Some((delta, views)) = tasks::refresh_task_status_metadata_tx(
+            if let Some(delta) = tasks::refresh_task_status_metadata_tx(
                 tx,
                 scope,
                 selected.revision,
                 &selected.records,
-                &material.remaining()?,
+                request,
                 ledger,
                 None,
             )? {
-                guards.extend(views);
                 effects.task_delta = Some(delta);
                 effects.task_delta_requires_prepared_domain = true;
             }
@@ -174,7 +133,6 @@ pub(super) fn commit_tx(
         install_mode: mode,
         task_revision: effects.task_delta.as_ref().map(|delta| delta.revision),
     };
-    effects.task_material_budget_views.extend(guards);
     effects.fault = command.fault;
     let applied = changed || audit_inserted || effects.task_delta.is_some();
     let install_keys =

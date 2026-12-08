@@ -15,7 +15,6 @@ mod image_tests;
 struct GeneratedImageInputs {
     tools: Vec<crate::types::ToolExecutionRecord>,
     _source: super::resident_input_evidence::CapturedInputEvidence,
-    material: crate::diagnostics::resource_io::ResourceReadMaterial,
 }
 
 const OPERATOR_MESSAGE_SCAN_MIN: usize = 256;
@@ -222,15 +221,10 @@ impl RuntimeHandle {
 
     async fn read_generated_image_inputs(&self, turn_id: &str) -> Result<GeneratedImageInputs> {
         let owner = self.begin_mutation().await?;
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-            &self.inner.input_evidence_budget,
-            &owner.input_evidence_scope(),
-        )?;
-        let (tools, inputs) = owner.prepare_brief_image_inputs(turn_id, &material)?;
+        let (tools, inputs) = owner.prepare_brief_image_inputs(turn_id)?;
         Ok(GeneratedImageInputs {
             tools,
             _source: inputs,
-            material,
         })
     }
 
@@ -249,53 +243,39 @@ impl RuntimeHandle {
 
 impl GeneratedImageInputs {
     fn attach_to(&self, brief: &mut BriefRecord) -> Result<()> {
-        use crate::diagnostics::resource_io::{
-            admit_cloned_value, admit_serialized_value, charge_owned_metadata,
-        };
-        self.material.read(|| {
-            let existing = brief.attachments.get_or_insert_with(Vec::new);
-            for record in &self.tools {
-                let Some(value) = record.output.get("result") else {
+        let existing = brief.attachments.get_or_insert_with(Vec::new);
+        for record in &self.tools {
+            let Some(value) = record.output.get("result") else {
+                continue;
+            };
+            let Ok(result) = <GenerateImageResult as serde::Deserialize>::deserialize(value) else {
+                continue;
+            };
+            for image in result.images {
+                if existing
+                    .iter()
+                    .any(|attachment| attachment.uri.as_ref() == Some(&image.uri))
+                {
                     continue;
-                };
-                // Decode the borrowed full body; never clone the Tool's JSON tree.
-                admit_serialized_value(value)?;
-                let Ok(result) = <GenerateImageResult as serde::Deserialize>::deserialize(value)
-                else {
-                    continue;
-                };
-                for image in result.images {
-                    if existing
-                        .iter()
-                        .any(|attachment| attachment.uri.as_ref() == Some(&image.uri))
-                    {
-                        continue;
-                    }
-                    let name = image
-                        .path
-                        .file_name()
-                        .and_then(|value| value.to_str())
-                        .unwrap_or(image.id.as_str());
-                    admit_cloned_value(&("image", name))?;
-                    admit_serialized_value(&image)?;
-                    charge_owned_metadata(
-                        u64::try_from(std::mem::size_of::<BriefAttachment>())?,
-                        1,
-                    )?;
-                    existing.try_reserve_exact(1)?;
-                    existing.push(BriefAttachment {
-                        kind: "image".to_string(),
-                        name: name.to_string(),
-                        value: Some(to_json_value(&image)),
-                        uri: Some(image.uri),
-                    });
                 }
+                let name = image
+                    .path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(image.id.as_str());
+                existing.try_reserve_exact(1)?;
+                existing.push(BriefAttachment {
+                    kind: "image".to_string(),
+                    name: name.to_string(),
+                    value: Some(to_json_value(&image)),
+                    uri: Some(image.uri),
+                });
             }
-            if existing.is_empty() {
-                brief.attachments = None;
-            }
-            Ok(())
-        })
+        }
+        if existing.is_empty() {
+            brief.attachments = None;
+        }
+        Ok(())
     }
 }
 

@@ -35,9 +35,6 @@ impl ContextResourceInput<'_> {
         &self,
         item: &WorkItemRecord,
     ) -> Result<Option<Cow<'_, WorkItemPlanArtifact>>> {
-        if matches!(self, Self::Loaded(_)) {
-            crate::diagnostics::resource_io::check_active_budget()?;
-        }
         match self {
             Self::Filesystem(resources) => Ok(resources.plan(item)?.map(Cow::Owned)),
             Self::Loaded(observation) => match observation.body().plans.get(&item.id) {
@@ -100,11 +97,6 @@ impl ContextResourceViews {
                 plans.insert(id.to_owned(), artifact.into_owned());
             }
             Self::Loaded { selected_plans, .. } => {
-                // Only the selector is new; the original guard owns the body.
-                crate::diagnostics::resource_io::charge_owned_metadata(
-                    (id.len() + std::mem::size_of::<String>() + 128) as u64,
-                    1,
-                )?;
                 selected_plans.insert(id.to_owned());
             }
             Self::Empty => anyhow::bail!("resource views were not prepared"),
@@ -127,20 +119,11 @@ impl ContextResourceViews {
     }
 
     pub(super) fn digest(&self) -> Result<String> {
-        if matches!(self, Self::Loaded { .. }) {
-            crate::diagnostics::resource_io::check_active_budget()?;
-        }
         let digest = match self {
             Self::Loaded { observation, .. } => Sha256::digest(observation.digest()),
             Self::Owned { plans, notes } => Sha256::digest(serde_json::to_vec(&(plans, notes))?),
             Self::Empty => anyhow::bail!("resource views were not prepared"),
         };
-        if matches!(self, Self::Loaded { .. }) {
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                (std::mem::size_of::<String>() + 64) as u64,
-                1,
-            )?;
-        }
         use std::fmt::Write;
         let mut encoded = String::with_capacity(64);
         write!(&mut encoded, "{digest:x}")?;
@@ -155,11 +138,6 @@ impl ContextResourceViews {
         }
     }
 }
-
-#[cfg(holon_lib_test_shard = "d")]
-#[cfg(test)]
-#[path = "resources_tests.rs"]
-mod tests;
 
 impl PlanArtifactLookup for ContextResourceViews {
     fn plan(&self, id: &str) -> Option<&WorkItemPlanArtifact> {

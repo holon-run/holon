@@ -1,9 +1,6 @@
 //! Named recovery acquisition. Decisions retain selected facts, never an owner.
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-    },
     resident_input_evidence::{
         CapturedInputEvidence, InputEvidenceFamily as Family, InputEvidenceKey as Key,
         InputEvidenceScope, PreparedInputEvidence,
@@ -82,18 +79,14 @@ pub(super) fn select_due_results<'a>(
 struct QueueObservation {
     /// Original Message SQL order reversed, restricted to still-active Queue IDs.
     ids: Vec<String>,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 /// The adapter acquires only active queue addresses; Message bodies are qualified
-/// Input facts. Scope/State material is reserved before its existing decoder.
+/// Input facts.
 fn queue_observation_tx(
     tx: &Transaction<'_>,
-    runtime: &RuntimeHandle,
     scope: &InputEvidenceScope,
     state: &AgentState,
-    _record_limit: usize,
-    _byte_limit: usize,
     work_revision: Option<u64>,
     task_revision: Option<u64>,
 ) -> Result<QueueObservation> {
@@ -101,30 +94,6 @@ fn queue_observation_tx(
         identity_incarnation=scope.identity_incarnation)
     .entered();
     let mut timer = crate::diagnostics::attribution::TASK_RESULT_RECOVERY_QUEUE.start();
-    let (count, id_bytes) =
-        crate::runtime_db::task_result_queue::address_footprint(tx, &scope.agent_id)?;
-    timer.rows(count);
-    let scope_bytes: u64 = tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)",
-        [&scope.agent_id], |r| r.get(0))?;
-    let bytes = id_bytes
-        .checked_add(
-            u64::try_from(count)?
-                .checked_mul(128)
-                .context("recovery Queue nodes overflow")?,
-        )
-        .and_then(|n| n.checked_add(scope_bytes))
-        .and_then(|n| n.checked_mul(8))
-        .context("recovery Queue material overflow")?;
-
-    let guard = runtime.inner.input_evidence_budget.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: bytes,
-        },
-    )?;
     let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
     let facts = scope_read.facts();
     anyhow::ensure!(
@@ -158,19 +127,12 @@ fn queue_observation_tx(
         )?;
     }
     let ids = crate::runtime_db::task_result_queue::addresses(tx, &scope.agent_id)?;
+    timer.rows(ids.len());
     anyhow::ensure!(
-        ids.len() == count
-            && ids.iter().all(|id| !id.is_empty())
-            && ids.iter().try_fold(0u64, |n, id| n
-                .checked_add(id.len() as u64)
-                .context("recovery Queue bytes overflow"))?
-                == id_bytes,
+        ids.iter().all(|id| !id.is_empty()),
         "recovery Queue scalar observation differs"
     );
-    Ok(QueueObservation {
-        ids,
-        _guards: vec![guard],
-    })
+    Ok(QueueObservation { ids })
 }
 
 fn source_message<'a>(inputs: &'a CapturedInputEvidence, id: &str) -> Result<&'a MessageEnvelope> {
@@ -214,7 +176,6 @@ pub(super) struct RecoveryRead {
     processed_replies: BTreeSet<String>,
     dropped_replies: BTreeSet<String>,
     recoverable_replies: BTreeSet<String>,
-    _selectors: Vec<Arc<BudgetViewGuard>>,
 }
 
 impl RecoveryRead {
@@ -321,40 +282,6 @@ impl RecoveryRead {
     }
 }
 
-// prepare_owner_input_request preserves old mandatory roots. Account those
-// independent request copies too, without retaining the resident/root map.
-fn input_selector_guard(
-    runtime: &RuntimeHandle,
-    mutation: &RuntimeMutation,
-    request: &InputEvidenceLoadRequest,
-) -> Result<Arc<BudgetViewGuard>> {
-    let root = mutation.capture_published_root()?;
-    let old = root
-        .input_evidence
-        .as_ref()
-        .map(|inputs| inputs.mandatory_roots());
-    let count = request
-        .mandatory_roots
-        .len()
-        .checked_add(old.map_or(0, BTreeSet::len))
-        .context("recovery Input selector count overflow")?;
-    let bytes = serialized_bytes(&request.mandatory_roots)?
-        .checked_add(serialized_bytes(&old)?)
-        .and_then(|n| n.checked_add(u64::try_from(count).ok()?.checked_mul(128)?))
-        .and_then(|n| n.checked_add(1024))
-        .and_then(|n| n.checked_mul(8))
-        .context("recovery Input selector bytes overflow")?;
-
-    Ok(runtime.inner.input_evidence_budget.register_owned_bytes(
-        &mutation.input_evidence_scope(),
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: bytes,
-        },
-    )?)
-}
-
 impl RuntimeMutation {
     fn capture_recovery_domains(
         &self,
@@ -362,7 +289,6 @@ impl RuntimeMutation {
         task_request: &TaskCaptureRequest,
         input_request: &InputEvidenceLoadRequest,
         queue: QueueObservation,
-        selectors: Vec<Arc<BudgetViewGuard>>,
         due: Vec<String>,
     ) -> Result<RecoveryRead> {
         let root = self.capture_published_root()?;
@@ -390,7 +316,6 @@ impl RuntimeMutation {
             processed_replies: Default::default(),
             dropped_replies: Default::default(),
             recoverable_replies: Default::default(),
-            _selectors: selectors,
         })
     }
 
@@ -455,27 +380,11 @@ impl RuntimeMutation {
             return Ok(None);
         }
         let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        let bytes = serialized_bytes(&due)?
-            .checked_add(1024)
-            .and_then(|n| n.checked_mul(8))
-            .context("recovery selector bytes overflow")?;
-
-        let selectors = runtime.inner.input_evidence_budget.register_owned_bytes(
-            &self.input_evidence_scope(),
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let queue = runtime.inner.runtime_db.read_for_preparation(|tx| {
             queue_observation_tx(
                 tx,
-                runtime,
                 &self.input_evidence_scope(),
                 &root.state,
-                record_limit,
-                byte_limit,
                 None,
                 Some(coverage.revision),
             )
@@ -539,36 +448,6 @@ impl RuntimeMutation {
         drop(selected);
         self.prepare_owner_work_request(&work_request).await?;
         let work = self.capture_work(&work_request)?;
-        let (_work_keys, work_bytes) =
-            work.records
-                .iter()
-                .try_fold((0usize, 0u64), |(count, bytes), record| {
-                    if let CanonicalWorkRecord::Work(row) = &record.record {
-                        Ok((
-                            count
-                                .checked_add(1)
-                                .context("recovery Work selector count overflow")?,
-                            bytes
-                                .checked_add(serialized_bytes(&row.id)?)
-                                .and_then(|n| n.checked_add(128))
-                                .context("recovery Work selectors overflow")?,
-                        ))
-                    } else {
-                        Ok::<_, anyhow::Error>((count, bytes))
-                    }
-                })?;
-        let work_bytes = work_bytes
-            .checked_mul(8)
-            .context("recovery Work selector copies overflow")?;
-
-        let work_selectors = runtime.inner.input_evidence_budget.register_owned_bytes(
-            &work.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: work_bytes,
-            },
-        )?;
         for record in &work.records {
             if let CanonicalWorkRecord::Work(row) = &record.record {
                 roots.insert(Key::new(Family::WorkExecution, &row.id));
@@ -593,7 +472,6 @@ impl RuntimeMutation {
             .load_full()
             .base_context_config
             .recent_episode_candidates;
-        let input_selectors = input_selector_guard(runtime, self, &input_request)?;
         self.prepare_owner_input_request(&input_request, episode_limit)
             .await?;
         let mut capture_request = input_request.clone();
@@ -603,13 +481,11 @@ impl RuntimeMutation {
             &task_request,
             &capture_request,
             queue,
-            vec![selectors, work_selectors, input_selectors],
             due_ids,
         )?;
         runtime.inner.runtime_db.read_for_preparation(|tx| {
-            let verified=queue_observation_tx(tx,runtime,&read.tasks.scope,&read.state,record_limit,byte_limit,Some(read.work.revision),Some(read.tasks.revision))?;
+            let verified=queue_observation_tx(tx,&read.tasks.scope,&read.state,Some(read.work.revision),Some(read.tasks.revision))?;
             anyhow::ensure!(verified.ids==read.queue.ids,"recovery Queue observation changed during named preparation");
-            read.queue._guards.extend(verified._guards);
             for result_id in &read.due {
                 if let Some(id)=read.tasks.coverage.result_metadata.get(result_id).and_then(|row| row.reply_message_id.as_ref()) {
                     let status:Option<(bool,bool,bool,bool)>=tx.query_row("SELECT agent_id=?1,status='processed',status='dropped',CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.message_id') IS message_id AND json_extract(payload_json,'$.agent_id') IS agent_id AND json_extract(payload_json,'$.status') IS status ELSE 0 END FROM queue_entries WHERE message_id=?2",params![read.state.id,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
@@ -622,31 +498,31 @@ impl RuntimeMutation {
             }
             Ok(())
         })?;
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-            &runtime.inner.input_evidence_budget,
-            &read.tasks.scope,
-        )?;
-        let recoverable = runtime.observe_idle_read(&read.state, &material, |idle| {
+        let recoverable = runtime.observe_idle_read(&read.state, |idle| {
             let mut recoverable = BTreeSet::new();
             idle.validate_task_observation(read.tasks.revision)?;
-            idle.prepare_result_sources(read.due()
-                .filter(|row| row.reply_message_id.is_some())
-                .map(|row| row.result_identity.as_str()))?;
+            idle.prepare_result_sources(
+                read.due()
+                    .filter(|row| row.reply_message_id.is_some())
+                    .map(|row| row.result_identity.as_str()),
+            )?;
             // Borrow exactly this frozen due selection; do not clone Result
             // bodies or expand a single-record Work capture into a union cache.
             let mut source_records = [None; RESULT_RECHECK_LIMIT];
-            for (slot, row) in source_records.iter_mut().zip(
-                read.due().filter(|row| row.reply_message_id.is_some())
-            ) {
+            for (slot, row) in source_records
+                .iter_mut()
+                .zip(read.due().filter(|row| row.reply_message_id.is_some()))
+            {
                 *slot = Some(read.record(row)?);
             }
             idle.prepare_reply_source_work_records(source_records.into_iter().flatten())?;
             for row in read.due() {
                 if row.reply_message_id.is_some() {
                     let record = read.record(&row)?;
-                    if record.state != crate::runtime_db::task_result_settlement::TaskResultSettlementState::Settled
-                        && idle.reply_source_recoverable(record)? {
-                        crate::diagnostics::resource_io::admit_cloned_value(&row.result_identity)?;
+                    if record.state
+                        != crate::runtime_db::task_result_settlement::TaskResultSettlementState::Settled
+                        && idle.reply_source_recoverable(record)?
+                    {
                         recoverable.insert(row.result_identity.clone());
                     }
                 }
@@ -662,7 +538,6 @@ pub(in crate::runtime) struct OutstandingRecoveryMessage {
     id: String,
     _inputs: CapturedInputEvidence,
     _queue: QueueObservation,
-    _input_selectors: Arc<BudgetViewGuard>,
 }
 impl OutstandingRecoveryMessage {
     pub(in crate::runtime) fn id(&self) -> &str {
@@ -678,18 +553,10 @@ pub(in crate::runtime) async fn prepare_outstanding_recovery_message_id(
 ) -> Result<Option<OutstandingRecoveryMessage>> {
     let scope = mutation.input_evidence_scope();
     let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let queue = runtime.inner.runtime_db.transaction(|tx| {
-        queue_observation_tx(
-            tx,
-            runtime,
-            &scope,
-            &mutation.state,
-            record_limit,
-            byte_limit,
-            None,
-            None,
-        )
-    })?;
+    let queue = runtime
+        .inner
+        .runtime_db
+        .transaction(|tx| queue_observation_tx(tx, &scope, &mutation.state, None, None))?;
     if queue.ids.is_empty() {
         return Ok(None);
     }
@@ -713,7 +580,6 @@ pub(in crate::runtime) async fn prepare_outstanding_recovery_message_id(
         .load_full()
         .base_context_config
         .recent_episode_candidates;
-    let input_selectors = input_selector_guard(runtime, mutation, &request)?;
     mutation
         .prepare_owner_input_request(&request, episode_limit)
         .await?;
@@ -731,18 +597,10 @@ pub(in crate::runtime) async fn prepare_outstanding_recovery_message_id(
         );
         inputs.capture_for_request(&capture_request)?
     };
-    let verified = runtime.inner.runtime_db.transaction(|tx| {
-        queue_observation_tx(
-            tx,
-            runtime,
-            &scope,
-            &mutation.state,
-            record_limit,
-            byte_limit,
-            None,
-            None,
-        )
-    })?;
+    let verified = runtime
+        .inner
+        .runtime_db
+        .transaction(|tx| queue_observation_tx(tx, &scope, &mutation.state, None, None))?;
     anyhow::ensure!(
         verified.ids == queue.ids,
         "recovery admission Queue observation changed"
@@ -751,13 +609,10 @@ pub(in crate::runtime) async fn prepare_outstanding_recovery_message_id(
     let Some(id) = id else {
         return Ok(None);
     };
-    let mut queue = queue;
-    queue._guards.extend(verified._guards);
     Ok(Some(OutstandingRecoveryMessage {
         id,
         _inputs: inputs,
         _queue: queue,
-        _input_selectors: input_selectors,
     }))
 }
 
@@ -858,25 +713,10 @@ mod tests {
         let mutation = runtime.begin_mutation().await?;
         let scope = mutation.input_evidence_scope();
         runtime.inner.runtime_db.transaction(|tx| {
-            let normal = queue_observation_tx(
-                tx,
-                &runtime,
-                &scope,
-                &mutation.state,
-                4096,
-                256 * 1024,
-                None,
-                None,
-            )?;
+            let normal = queue_observation_tx(tx, &scope, &mutation.state, None, None)?;
             assert_eq!(normal.ids, vec![id.clone()]);
             Ok(())
         })?;
-        let before = runtime
-            .inner
-            .input_evidence_budget
-            .report()?
-            .owned
-            .metadata_estimate_bytes;
         runtime.inner.runtime_db.transaction(|tx| {
             let huge = "q".repeat(512 * 1024);
             // Inject corruption below the JSON expression index, not through it.
@@ -889,18 +729,9 @@ mod tests {
                 "UPDATE queue_entries SET message_id=?1 WHERE message_id=?2",
                 params![huge, id],
             )?;
-            let error = queue_observation_tx(
-                tx,
-                &runtime,
-                &scope,
-                &mutation.state,
-                4096,
-                256 * 1024,
-                None,
-                None,
-            )
-            .err()
-            .context("oversize rejected")?;
+            let error = queue_observation_tx(tx, &scope, &mutation.state, None, None)
+                .err()
+                .context("oversize rejected")?;
             assert!(
                 !(matches!(
                     error.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>(),
@@ -913,15 +744,6 @@ mod tests {
             );
             Ok(())
         })?;
-        assert_eq!(
-            runtime
-                .inner
-                .input_evidence_budget
-                .report()?
-                .owned
-                .metadata_estimate_bytes,
-            before
-        );
         Ok(())
     }
 }

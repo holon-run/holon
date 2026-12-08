@@ -216,9 +216,7 @@ fn original_timer_merge_kernel_keeps_existing_pending_identity_and_no_new_source
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     assert_eq!(counts, baseline);
-    assert!(budget.report()?.observed_bytes > 0);
     drop((ack, observed));
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -234,7 +232,6 @@ fn pending_timer_observation_keeps_global_none_and_checks_normalized_owner_befor
             .pending_wake_for_writer(&scope(), "globally-missing", &request(), &budget)?;
     assert!(absent.record.is_none());
     drop(absent);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     db.connection()?.execute(
         "UPDATE timers SET agent_id='foreign' WHERE timer_id='owner-check'",
         [],
@@ -248,6 +245,5 @@ fn pending_timer_observation_keeps_global_none_and_checks_normalized_owner_befor
         .pending_wake_for_writer(&scope(), "owner-check", &request(), &budget)
         .unwrap_err();
     assert!(format!("{error:#}").contains("owner differs"), "{error:#}");
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

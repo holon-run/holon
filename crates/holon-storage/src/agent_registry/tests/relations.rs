@@ -2,8 +2,8 @@ use anyhow::Result;
 use chrono::{TimeZone, Utc};
 use holon_domain::*;
 
-use super::{name_key, registry_connection, MATERIAL, RELATIONS};
-use crate::agent_registry::relations::LegacySupervisionTaskEvidence;
+use super::{name_key, registry_connection, RELATIONS};
+use crate::agent_registry::{relations::LegacySupervisionTaskEvidence, upsert_agent_identity_tx};
 
 fn identity(
     agent_id: &str,
@@ -262,9 +262,9 @@ fn repository_round_trips_mixed_canonical_and_legacy_axes() -> Result<()> {
         Some("parent"),
         Some("task-child"),
     );
-    assert!(MATERIAL.upsert_agent_identity_tx(&tx, &parent, name_key)?);
-    assert!(!MATERIAL.upsert_agent_identity_tx(&tx, &parent, name_key)?);
-    MATERIAL.upsert_agent_identity_tx(&tx, &child, name_key)?;
+    assert!(upsert_agent_identity_tx(&tx, &parent, name_key)?);
+    assert!(!upsert_agent_identity_tx(&tx, &parent, name_key)?);
+    upsert_agent_identity_tx(&tx, &child, name_key)?;
 
     RELATIONS.upsert_lineage_tx(
         &tx,
@@ -396,7 +396,7 @@ fn lineage_children_merges_canonical_and_legacy_records() -> Result<()> {
         Some("task-legacy"),
     );
     for record in [&parent, &canonical_child, &legacy_child] {
-        MATERIAL.upsert_agent_identity_tx(&tx, record, name_key)?;
+        upsert_agent_identity_tx(&tx, record, name_key)?;
     }
     RELATIONS.upsert_lineage_tx(
         &tx,
@@ -464,7 +464,7 @@ fn repository_rejects_two_active_supervisors_for_one_child() -> Result<()> {
             Some("task-child"),
         ),
     ] {
-        MATERIAL.upsert_agent_identity_tx(&tx, &identity, name_key)?;
+        upsert_agent_identity_tx(&tx, &identity, name_key)?;
     }
     let created_at = Utc.with_ymd_and_hms(2026, 9, 6, 0, 0, 0).unwrap();
     RELATIONS.upsert_supervision_tx(

@@ -1,4 +1,4 @@
-//! Runtime material acquisition for provider turn requests.
+//! Runtime builder for provider turn requests.
 
 use std::path::{Path, PathBuf};
 
@@ -6,11 +6,10 @@ use base64::Engine as _;
 use holon_context::provider_request::{self, AttachmentBytes, MarkdownImageSource};
 
 use crate::{
-    diagnostics::resource_io::{self, ResourceReadMaterial},
     prompt::EffectivePrompt,
     provider::{
-        AgentProvider, ConversationMessage, ProviderImageData, ProviderNativeWebSearchRequest,
-        ProviderPromptFrame, ProviderRequestMaterial, ProviderSessionId, ProviderTurnRequest,
+        AgentProvider, ProviderImageData, ProviderNativeWebSearchRequest, ProviderPromptFrame,
+        ProviderSessionId, ProviderTurnRequest,
     },
     system::ExecutionSnapshot,
     tool::ToolSpec,
@@ -24,13 +23,10 @@ pub(super) fn build_provider_prompt_frame(prompt: &EffectivePrompt) -> ProviderP
 
 struct RuntimeMarkdownImages<'a> {
     execution: &'a ExecutionSnapshot,
-    material: Option<&'a ResourceReadMaterial>,
 }
 
 impl MarkdownImageSource for RuntimeMarkdownImages<'_> {
-    fn resolve(&self, alt: &str, src: &str) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
-        resource_io::admit_cloned_value(&(alt, src))?;
-        resource_io::charge_owned_metadata(1024, 12)?;
+    fn resolve(&self, _alt: &str, src: &str) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
         Ok(
             provider_request::resolve_markdown_image_src(src, self.execution).map(|path| {
                 let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
@@ -53,67 +49,42 @@ impl MarkdownImageSource for RuntimeMarkdownImages<'_> {
     }
 
     fn encode(&self, bytes: Vec<u8>) -> anyhow::Result<ProviderImageData> {
-        resource_io::charge_owned_metadata(
-            u64::try_from(std::mem::size_of::<ConversationMessage>())?,
-            1,
-        )?;
-        match self.material {
-            Some(material) => crate::provider::encode_image(&bytes, material),
-            None => Ok(base64::engine::general_purpose::STANDARD
-                .encode(bytes)
-                .into()),
-        }
+        Ok(base64::engine::general_purpose::STANDARD
+            .encode(bytes)
+            .into())
     }
 }
 
-/// Runtime entry: the explicit acquisition survives in each encoded image.
-pub(crate) fn build_initial_provider_turn_request_with_material(
+pub(crate) fn build_initial_provider_turn_request(
     provider: &dyn AgentProvider,
     effective_prompt: &EffectivePrompt,
     available_tools: Vec<ToolSpec>,
     native_web_search: Option<ProviderNativeWebSearchRequest>,
-    material: &ResourceReadMaterial,
     provider_session_id: Option<ProviderSessionId>,
 ) -> anyhow::Result<ProviderTurnRequest> {
-    anyhow::ensure!(
-        material.matches_identity(
-            &effective_prompt.identity.agent_id,
-            effective_prompt.identity.incarnation,
-        ),
-        "provider image material differs from the prompt identity"
-    );
-    material.read(|| {
-        let source = RuntimeMarkdownImages {
-            execution: &effective_prompt.execution,
-            material: Some(material),
-        };
-        let images = provider
-            .resolved_image_input_support()
-            .unwrap_or(true)
-            .then_some(&source as &dyn MarkdownImageSource);
-        let mut request = provider_request::build_provider_turn_request(
-            &effective_prompt.rendered,
-            available_tools,
-            native_web_search,
-            images,
-        )?;
-        request.material = ProviderRequestMaterial::from_images(&request.conversation)?;
-        request.provider_session_id = provider_session_id;
-        Ok(request)
-    })
+    let source = RuntimeMarkdownImages {
+        execution: &effective_prompt.execution,
+    };
+    let images = provider
+        .resolved_image_input_support()
+        .unwrap_or(true)
+        .then_some(&source as &dyn MarkdownImageSource);
+    let mut request = provider_request::build_provider_turn_request(
+        &effective_prompt.rendered,
+        available_tools,
+        native_web_search,
+        images,
+    )?;
+    request.provider_session_id = provider_session_id;
+    Ok(request)
 }
-
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-#[path = "provider_image_material_tests.rs"]
-mod image_material_tests;
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 mod tests {
     use super::*;
     use crate::{
         config::{AppConfig, ModelRouteRef},
-        provider::build_provider_from_model_chain,
+        provider::{build_provider_from_model_chain, ConversationMessage},
         system::ExecutionProfile,
         types::{
             AgentIdentityView, AgentKind, AgentOwnership, AgentProfilePreset, AgentRegistryStatus,
@@ -133,7 +104,6 @@ mod tests {
     ) -> anyhow::Result<ProviderTurnRequest> {
         let source = RuntimeMarkdownImages {
             execution: &effective_prompt.execution,
-            material: None,
         };
         provider_request::build_provider_turn_request(
             &effective_prompt.rendered,
@@ -161,21 +131,10 @@ mod tests {
                 },
                 &references.join("\n"),
             )];
-            let ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(
-                crate::config::StateMemoryLimits::default(),
-            )
-            .unwrap();
-            let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
-                agent_id: prompt.identity.agent_id.clone(),
-                identity_incarnation: prompt.identity.incarnation,
-            };
-            let material = ResourceReadMaterial::new(&ledger, &scope).unwrap();
-            let result = build_initial_provider_turn_request_with_material(
+            let result = build_initial_provider_turn_request(
                 &crate::runtime::tests::support::StubProvider::new("unused"),
                 &prompt,
                 vec![],
-                None,
-                &material,
                 None,
             );
             if optional_history {
@@ -193,7 +152,6 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(images.len(), MAX_INLINE_IMAGES);
-                assert!(images.iter().all(|image| image.material().is_some()));
                 assert!(matches!(
                     request.conversation.last(),
                     Some(ConversationMessage::UserText(note))
@@ -214,14 +172,12 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(images.len(), MAX_INLINE_IMAGES);
-                assert!(images.iter().all(|image| image.material().is_some()));
                 assert!(matches!(
                     request.conversation.last(),
                     Some(ConversationMessage::UserText(note))
                         if note.contains("1 required markdown image(s) exceeded")
                 ));
             }
-            assert!(material.finish().is_ok());
         }
     }
 

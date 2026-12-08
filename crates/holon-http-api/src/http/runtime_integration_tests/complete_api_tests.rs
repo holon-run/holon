@@ -40,22 +40,8 @@ async fn global_hint_http_keeps_raw_event_body_out_of_metadata_stream() -> Resul
     )?;
     assert_eq!(hint, serde_json::json!({ "agent_id": identity.agent_id }));
     assert!(!text.contains("private_body"));
-    let slice = bytes.slice(1..);
     drop(bytes);
     drop(body);
-    assert!(
-        crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()?
-            .observed_bytes
-            > 0
-    );
-    drop(slice);
-    assert_eq!(
-        crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()?
-            .observed_bytes,
-        0
-    );
     assert!(crate::runtime::http_test_support::has_no_loaded_agents(&host).await);
     host.shutdown().await?;
     Ok(())

@@ -144,7 +144,6 @@ impl AgentProvider for DelayedProvider {
 
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: format!("Completed candidate worktree attempt for: {}", prompt),
             }],

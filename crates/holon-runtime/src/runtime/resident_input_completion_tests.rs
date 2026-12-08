@@ -226,23 +226,11 @@ fn newly_committed_completion_head_reuses_its_resident_strict_closure() {
         .coverage
         .selected_completion_brief_ids
         .contains("new-head"));
-    let ledger =
-        InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
-    let header_bytes = (scope().agent_id.len() as u64 + 256) * 8;
-    let material = crate::diagnostics::resource_io::ResourceReadMaterial::with_test_limits(
-        &ledger,
-        &scope(),
-        header_bytes,
-        64,
-    )
-    .unwrap();
-    let baseline = material.finish().unwrap();
     assert!(resident
-        .preparation_request_is_covered(&request("new-head"), &material)
+        .preparation_request_is_covered(&request("new-head"))
         .unwrap());
-    assert_eq!(material.finish().unwrap(), baseline);
     assert!(!original
-        .preparation_request_is_covered(&request("new-head"), &material)
+        .preparation_request_is_covered(&request("new-head"))
         .unwrap());
     let mut window_coverage = resident.coverage.clone();
     window_coverage.mandatory_roots.clear();
@@ -259,16 +247,8 @@ fn newly_committed_completion_head_reuses_its_resident_strict_closure() {
     )
     .unwrap();
     assert!(window_resident
-        .preparation_request_is_covered(&request("new-head"), &material)
+        .preparation_request_is_covered(&request("new-head"))
         .unwrap());
-    assert_eq!(material.finish().unwrap(), baseline);
-    // The borrowed proof does not create space for the actual owning capture.
-    assert!(window_resident
-        .capture_for_request_with_material(&request("new-head"), &material)
-        .is_err());
-    assert!(window_resident
-        .preparation_request_is_covered(&request("new-head"), &material)
-        .is_err());
     let captured = resident.capture_for_request(&request("new-head")).unwrap();
     assert!(captured
         .records
@@ -307,12 +287,8 @@ fn newly_selected_head_cannot_borrow_another_heads_source_absence() {
     let other = self::head("new-head");
     // An extra candidate is not an owning path or an absence observation.
     resident.records.insert(other.locator.key.clone(), other);
-    let ledger =
-        InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
-    let material =
-        crate::diagnostics::resource_io::ResourceReadMaterial::new(&ledger, &scope()).unwrap();
     assert!(!resident
-        .preparation_request_is_covered(&request("new-head"), &material)
+        .preparation_request_is_covered(&request("new-head"))
         .unwrap());
     let error = resident
         .capture_for_request(&request("new-head"))
@@ -327,10 +303,9 @@ fn newly_selected_head_cannot_borrow_another_heads_source_absence() {
 }
 
 #[test]
-fn current_budget_counts_completion_bodies_after_request_pins_are_released() {
+fn completion_bodies_are_retained_until_resident_and_request_pins_are_released() {
     let head = head("head");
     let source = source();
-    let bytes = (head.resident_bytes + source.resident_bytes) as u64;
     let weak_head = Arc::downgrade(&head);
     let weak_source = Arc::downgrade(&source);
     let prepared = coverage(&head, &source);
@@ -338,25 +313,11 @@ fn current_budget_counts_completion_bodies_after_request_pins_are_released() {
         InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
     let resident = ResidentInputEvidence::bootstrap(scope(), vec![head, source], prepared)
         .unwrap()
-        .with_budget(budget.clone())
+        .with_budget(budget)
         .unwrap();
-    let before = budget.report().unwrap();
-    assert_eq!(before.physical_records.allocations, 2);
-    assert_eq!(before.physical_records.bytes, bytes);
-    assert!(before.categories[&InputMemoryCategory::Current].bytes >= bytes);
     let captured = resident.capture_for_request(&request("head")).unwrap();
-    assert_eq!(
-        budget.report().unwrap().physical_records.allocations,
-        2,
-        "shared current and Pins are deduplicated"
-    );
     drop(captured);
-    let after = budget.report().unwrap();
-    assert_eq!(after.physical_records.allocations, 2);
-    assert_eq!(after.physical_records.bytes, bytes);
-    assert!(!after.categories.contains_key(&InputMemoryCategory::Pins));
     assert!(weak_head.upgrade().is_some() && weak_source.upgrade().is_some());
     drop(resident);
     assert!(weak_head.upgrade().is_none() && weak_source.upgrade().is_none());
-    assert_eq!(budget.report().unwrap().observed_bytes, 0);
 }

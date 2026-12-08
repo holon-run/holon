@@ -11,13 +11,11 @@ const QUEUE_HEAD_NO_PROGRESS_MAX_ATTEMPTS: u32 = 3;
 pub(crate) struct TaskResultReplayProjection {
     source: resident_input_evidence::EvidenceLocator,
     source_turn_id: String,
-    material: (usize, usize),
-    _budget: Arc<input_evidence_budget::BudgetViewGuard>,
 }
 
 impl TaskResultReplayProjection {
     fn prepare(
-        runtime: &RuntimeHandle,
+        _runtime: &RuntimeHandle,
         source: &resident_input_evidence::QualifiedInputEvidence,
         source_turn_id: &str,
     ) -> Result<Self> {
@@ -26,30 +24,10 @@ impl TaskResultReplayProjection {
                 if message.kind == MessageKind::TaskResult),
             "TaskResult replay requires its qualified Message"
         );
-        let bytes = input_evidence_budget::serialized_bytes(&(&source.locator, source_turn_id))?
-            .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(512))
-            .context("TaskResult replay metadata overflow")?;
-        let _limits = runtime.inner.input_evidence_budget.limits();
-
-        let budget = runtime.inner.input_evidence_budget.register_owned_bytes(
-            &source.locator.scope,
-            input_evidence_budget::InputMemoryCategory::Pins,
-            input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         Ok(Self {
             source: source.locator.clone(),
             source_turn_id: source_turn_id.to_owned(),
-            material: (usize::try_from(bytes)?, 32),
-            _budget: budget,
         })
-    }
-
-    pub(super) fn material(&self) -> (usize, usize) {
-        self.material
     }
 
     pub(super) fn validate(
@@ -220,7 +198,6 @@ pub(super) struct ScheduledMessage {
     pub(super) scheduler_decision: scheduler::SchedulerDecision,
     // Own physical processing completion even if the scheduled value is dropped.
     pub(super) run_completion: super::control_cancellation::ControlRunCompletionGuard,
-    pub(super) _reply_owner_budget: Option<Arc<super::input_evidence_budget::BudgetViewGuard>>,
 }
 
 struct CanonicalClaimPlan {
@@ -1112,24 +1089,16 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         .peek()
                         .filter(|head| !waiting.ids.contains(&head.id))
                     {
-                        let material = crate::diagnostics::resource_io::ResourceReadMaterial::new(
-                            &self.runtime.inner.input_evidence_budget,
-                            &guard.input_evidence_scope(),
-                        )?;
                         // The diagnostic observes one same-view qualified Queue body;
                         // it does not fall back to an unscoped history read.
-                        let entry =
-                            self.runtime
-                                .with_idle_read(Some(&guard.state), &material, |read| {
-                                    read.queue(&head.id)
-                                })?;
+                        let entry = self
+                            .runtime
+                            .with_idle_read(Some(&guard.state), |read| read.queue(&head.id))?;
                         if let Some(entry) = entry {
-                            let event = material.read(|| {
-                                self.pending_queue_head_starved_advisory_if_due(
-                                    &entry,
-                                    guard.queue.len(),
-                                )
-                            })?;
+                            let event = self.pending_queue_head_starved_advisory_if_due(
+                                &entry,
+                                guard.queue.len(),
+                            )?;
                             if let Some(event) = event {
                                 guard.append_original_audit_event(event).await?;
                             }
@@ -1327,17 +1296,14 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         } else {
             None
         };
-        let _reply_owner_budget = if let Some(role) = reply_role.as_ref() {
+        if let Some(role) = reply_role.as_ref() {
             let guard = planning_guard.as_mut().expect("planning reservation");
             guard.prepare_owner_task_query(role).await?;
             let request = guard.reply_work_owner_request(role, &persisted_message.id)?;
             guard.prepare_owner_work_request(&request).await?;
-            let (owner, budget) = guard.capture_reply_work_owner(role, &persisted_message.id)?;
+            let owner = guard.capture_reply_work_owner(role, &persisted_message.id)?;
             persisted_message.work_item_id = owner;
-            Some(budget)
-        } else {
-            None
-        };
+        }
         let preparation_roots = self.planner_preparation_roots(&persisted_message)?;
         let planning_now = self.runtime.now();
         let read = planning_guard
@@ -1359,12 +1325,8 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
         require_interrupted_source_allocations(inputs, &persisted_message.id)?;
         let projection = &read.projection;
-        let prior_closure = RuntimeHandle::closure_decision_from_projection(
-            &read.state,
-            projection,
-            None,
-            &read.acquisition,
-        )?;
+        let prior_closure =
+            RuntimeHandle::closure_decision_from_projection(&read.state, projection, None)?;
         let mut dispatch_plan = self.runtime.build_message_dispatch_plan_from_captured(
             &persisted_message,
             prior_closure,
@@ -1383,21 +1345,19 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             },
         );
         let mut claim_observation = CanonicalClaimObservation::default();
-        let mut canonical_claim = match read.acquisition.read(|| {
-            self.canonical_activation_plan(
-                projection,
-                &persisted_message,
-                &dispatch_plan,
-                continuation_decision.model_reentry,
-                &mut claim_observation,
-                inputs,
-                &read.work,
-                &read.state,
-                &read.triggers.records,
-                &read.tasks,
-                &read.recovered_replies,
-            )
-        }) {
+        let mut canonical_claim = match self.canonical_activation_plan(
+            projection,
+            &persisted_message,
+            &dispatch_plan,
+            continuation_decision.model_reentry,
+            &mut claim_observation,
+            inputs,
+            &read.work,
+            &read.state,
+            &read.triggers.records,
+            &read.tasks,
+            &read.recovered_replies,
+        ) {
             Ok(CanonicalClaimOutcome::ReduceOnly) => None,
             Ok(CanonicalClaimOutcome::ConsumeSettledRecoverySource) => {
                 drop(planning_guard.take());
@@ -2023,24 +1983,18 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     .unwrap_or_default();
                 // Commit the wait fence that authorized this admission. A
                 // newer Work view must cause OCC/replan, not replace its fence.
-                let (_, record_limit, byte_limit) = guard.context_input_evidence_policy()?;
-                let timer_claim = scheduling
+                let timer_wake_claim = scheduling
                     .as_ref()
                     .map(|read| {
                         super::timer_mutation_reads::TimerWakeClaimRead::from_selected(
                             &read.scheduling,
                             &work,
                             &persisted_message,
-                            &self.runtime.inner.input_evidence_budget,
-                            record_limit,
-                            byte_limit,
                         )
                     })
                     .transpose()?
-                    .flatten();
-                let (timer_wake_claim, _timer_claim_material) = timer_claim
-                    .map(|read| (Some(read.claim), Some(read.material)))
-                    .unwrap_or((None, None));
+                    .flatten()
+                    .map(|read| read.claim);
                 let mut attempt_audit_events = claim_audit_events.clone();
                 if let Some(wait_transition) = wait_transition.as_ref() {
                     let mut wait_condition_ids =
@@ -2195,7 +2149,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                 dispatch_plan,
                 scheduler_decision: effective_decision,
                 run_completion,
-                _reply_owner_budget,
             },
         )))
     }

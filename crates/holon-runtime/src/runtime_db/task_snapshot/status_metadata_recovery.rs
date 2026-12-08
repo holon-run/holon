@@ -1,6 +1,6 @@
 //! Only the original metadata phase may replace heads in an already held Task view.
 use super::*;
-use crate::runtime::input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger};
+use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 use crate::runtime_db::{
     input_mutation_receipts::InputMutationResult,
     task_status_metadata::{TaskStatusMetadataInstallMode, TaskStatusMetadataReadView},
@@ -11,10 +11,10 @@ pub(crate) fn read_task_status_metadata_recovery_tx(
     view: &TaskStatusMetadataReadView<'_, '_>,
     scope: &InputEvidenceScope,
     before: &TaskCoverage,
-    request: &TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
+    _request: &TaskDomainLoadRequest,
+    _ledger: &InputEvidenceBudgetLedger,
     storage_replayed: bool,
-) -> Result<(CommittedTaskDelta, Vec<Arc<BudgetViewGuard>>)> {
+) -> Result<CommittedTaskDelta> {
     view.validate_tx(tx, scope)?;
     ensure!(
         view.mode() == TaskStatusMetadataInstallMode::Current,
@@ -23,31 +23,20 @@ pub(crate) fn read_task_status_metadata_recovery_tx(
     let InputMutationResult::TaskStatusMetadata { ack } = &view.receipt().outcome.result else {
         anyhow::bail!("Status recovery result missing")
     };
-    let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(ledger));
-    let delta = read_status_metadata_using_material_tx(
-        tx,
-        scope,
-        before,
-        ack.task_revision,
-        storage_replayed,
-        &mut material,
-    )?;
-    Ok((delta, material.into_guards()))
+    read_status_metadata_for_scope_tx(tx, scope, before, ack.task_revision, storage_replayed)
 }
 
 /// Business-neutral metadata readback shared only by the two sealed source actors.
 /// Each caller proves its actual fresh TX, original receipt and related scope first.
-pub(in crate::runtime_db) fn read_status_metadata_using_material_tx(
+pub(in crate::runtime_db) fn read_status_metadata_for_scope_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     before: &TaskCoverage,
     expected_revision: Option<u64>,
     storage_replayed: bool,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<CommittedTaskDelta> {
-    let current = material
-        .read_current_metadata_for_scope(tx, scope)?
-        .context("original Status Task view disappeared")?;
+    let current =
+        loader::current_coverage(tx, scope)?.context("original Status Task view disappeared")?;
     if storage_replayed && current == *before {
         return Ok(CommittedTaskDelta {
             scope: scope.clone(),

@@ -1,9 +1,6 @@
 //! Exact Task output reads. Metadata polling is pure; body acquisition is named.
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-    },
     resident_input_evidence::{
         CapturedInputEvidence, InputEvidenceFamily, InputEvidenceKey, InputEvidenceReadError,
         PreparedInputEvidence,
@@ -15,16 +12,12 @@ use crate::runtime::{
 };
 use crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest;
 
-/// Only selected Arcs/Pins and owned accounting; no root/domain/Runtime backref.
+/// Only selected Arcs/Pins; no root/domain/Runtime backref.
 #[derive(Debug)]
 struct TaskOutputRead {
     tasks: Arc<CapturedTasks>,
     fact_index: usize,
     inputs: Option<CapturedInputEvidence>,
-    _selectors: Arc<BudgetViewGuard>,
-    material: OutputMaterialAllowance,
-    _batch_material:
-        Option<Arc<crate::runtime_db::input_evidence_snapshot::TaskOutputRecallMaterial>>,
 }
 
 /// An internal read carrier owns every selected/derived allocation until the
@@ -33,72 +26,25 @@ pub struct TaskOutputResultRead {
     pub result: TaskOutputResult,
     _role: TaskQueryLease,
     _selected: TaskOutputRead,
-    _render_budget: Arc<BudgetViewGuard>,
-    _file_budget: Option<Arc<BudgetViewGuard>>,
 }
 
 struct TaskOutputSnapshotRead {
     snapshot: TaskOutputSnapshot,
     selected: TaskOutputRead,
-    render_budget: Arc<BudgetViewGuard>,
-    file_budget: Option<Arc<BudgetViewGuard>>,
-    material: OutputMaterialAllowance,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct OutputMaterialAllowance {
-    bytes: u64,
-    records: usize,
-    byte_limit: u64,
-    record_limit: usize,
 }
 
 pub(crate) struct RunOnceTaskOutputRead {
     reads: Vec<TaskOutputRead>,
-    material: OutputMaterialAllowance,
 }
 
 #[derive(Debug)]
 pub(crate) struct RunOnceTaskOutputRetention {
-    selected: Vec<TaskOutputRead>,
-    render: Vec<Arc<BudgetViewGuard>>,
-    files: Vec<Arc<BudgetViewGuard>>,
+    _selected: Vec<TaskOutputRead>,
 }
 
 pub(crate) struct RunOnceTaskOutputs {
     pub(crate) snapshots: Vec<TaskOutputSnapshot>,
     pub(crate) retention: Arc<RunOnceTaskOutputRetention>,
-}
-impl OutputMaterialAllowance {
-    fn new(limits: crate::config::StateMemoryLimits) -> Result<Self> {
-        Ok(Self {
-            bytes: 0,
-            records: 0,
-            byte_limit: limits
-                .history_per_agent_bytes
-                .checked_add(limits.pending_per_agent_bytes)
-                .context("Task Output combined limit overflow")?,
-            record_limit: usize::try_from(limits.record_limit)?,
-        })
-    }
-    fn additional(self, bytes: u64, records: usize) -> Result<Self> {
-        let next = Self {
-            bytes: self
-                .bytes
-                .checked_add(bytes)
-                .context("Task Output combined bytes overflow")?,
-            records: self
-                .records
-                .checked_add(records)
-                .context("Task Output combined count overflow")?,
-            ..self
-        };
-
-        Ok(next)
-    }
-    fn remaining(self) -> (u64, usize) {
-        (self.byte_limit, self.record_limit)
-    }
 }
 impl TaskOutputRead {
     fn fact(&self) -> &QualifiedTaskFact {
@@ -213,25 +159,17 @@ impl RuntimeHandle {
             } else {
                 None
             };
-        let bytes =
-            serialized_bytes(&(id, source.map(|head| head.message.key.id.as_str()), reply))?
-                .checked_add(512)
-                .and_then(|n| n.checked_mul(8))
-                .context("Task output selector bytes overflow")?;
         let limits = self.inner.input_evidence_budget.limits();
-        let (task_bytes, task_records) = tasks.selected_material_estimate()?;
-        let (role_bytes, role_records) = role.material_estimate();
-        let mut material = OutputMaterialAllowance::new(limits)?
-            .additional(role_bytes, role_records)?
-            .additional(task_bytes, task_records)?
-            .additional(bytes, 24)?;
-        let selectors = self.task_output_owned_budget(&tasks.scope, bytes, 24)?;
+        let remaining_bytes = limits
+            .history_per_agent_bytes
+            .checked_add(limits.pending_per_agent_bytes)
+            .context("Task Output combined limit overflow")?;
+        let remaining_records = usize::try_from(limits.record_limit)?;
         let mut roots = BTreeSet::new();
         if bodies {
             roots.extend(source.map(|head| head.message.key.clone()));
             roots.extend(reply.map(|id| InputEvidenceKey::new(InputEvidenceFamily::Message, id)));
         }
-        let (remaining_bytes, remaining_records) = material.remaining();
 
         let request = InputEvidenceLoadRequest {
             query: None,
@@ -260,17 +198,10 @@ impl RuntimeHandle {
                     &request,
                 )?)
             };
-        if let Some(inputs) = &inputs {
-            let (bytes, records) = inputs.selected_material_estimate()?;
-            material = material.additional(bytes, records)?;
-        }
         Ok(TaskOutputRead {
             tasks: Arc::new(tasks),
             fact_index,
             inputs,
-            _selectors: selectors,
-            material,
-            _batch_material: None,
         })
     }
     /// Named final-product acquisition, never called by the polling path.
@@ -285,39 +216,8 @@ impl RuntimeHandle {
     )> {
         let owner = self.begin_mutation().await?;
         let read = self.capture_run_once(session)?;
-        let (mut request, _request_material) = owner.owner_task_load_request()?;
-        let count = read.task_ids()?.count();
-        let selector_bytes = serialized_bytes(&read.tasks.scope)?
-            .checked_add(
-                u64::try_from(count)?
-                    .checked_mul(u64::try_from(
-                        std::mem::size_of::<TaskOutputRead>()
-                            + std::mem::size_of::<TaskOutputSnapshot>()
-                            + 512,
-                    )?)
-                    .context("Output batch selector size overflow")?,
-            )
-            .and_then(|n| n.checked_mul(4))
-            .context("Output batch selector size overflow")?;
-        let selector_records = count
-            .checked_mul(8)
-            .context("Output batch selectors overflow")?;
-        let selectors =
-            self.task_output_owned_budget(&read.tasks.scope, selector_bytes, selector_records)?;
-        let _ids = self.task_session_id_budget(session, read.task_ids()?)?;
+        let (request, _request_material) = owner.owner_task_load_request()?;
         let ids = read.task_ids()?.collect::<Vec<_>>();
-        let (task_bytes, task_records) = read.tasks.selected_material_estimate()?;
-        let mut material = OutputMaterialAllowance {
-            bytes: 0,
-            records: 0,
-            byte_limit: u64::try_from(request.byte_limit)?,
-            record_limit: request.record_limit,
-        }
-        .additional(task_bytes, task_records)?
-        .additional(selector_bytes, selector_records)?;
-        let (bytes, records) = material.remaining();
-        request.byte_limit = usize::try_from(bytes)?;
-        request.record_limit = records;
         let mut batch = self.runtime_db().transaction(|tx| {
             crate::runtime_db::task_snapshot::prepare_task_output_input_batch_tx(
                 tx,
@@ -328,7 +228,7 @@ impl RuntimeHandle {
                 &self.inner.input_evidence_budget,
             )
         })?;
-        let mut reads = Vec::with_capacity(count);
+        let mut reads = Vec::with_capacity(ids.len());
         if let Some(batch) = &mut batch {
             for id in ids {
                 let fact_index = read
@@ -347,23 +247,12 @@ impl RuntimeHandle {
                     tasks: read.tasks.clone(),
                     fact_index,
                     inputs: Some(inputs),
-                    _selectors: selectors.clone(),
-                    material,
-                    _batch_material: None,
                 });
-            }
-        }
-        if let Some(batch) = batch {
-            let (bytes, records) = batch.admitted_material();
-            material = material.additional(u64::try_from(bytes)?, records)?;
-            let retained = batch.into_material();
-            for read in &mut reads {
-                read._batch_material = Some(retained.clone());
             }
         }
         // Same stable time ordering as the original ID-ordered Task listing.
         reads.sort_by(|left, right| left.task().created_at.cmp(&right.task().created_at));
-        Ok((read, RunOnceTaskOutputRead { reads, material }))
+        Ok((read, RunOnceTaskOutputRead { reads }))
     }
 
     pub(crate) async fn render_run_once_task_outputs(
@@ -371,45 +260,21 @@ impl RuntimeHandle {
         prepared: RunOnceTaskOutputRead,
     ) -> Result<RunOnceTaskOutputs> {
         let count = prepared.reads.len();
-        let mut material = prepared.material;
         let mut snapshots = Vec::with_capacity(count);
-        let mut retention = RunOnceTaskOutputRetention {
-            selected: Vec::with_capacity(count),
-            render: Vec::with_capacity(count),
-            files: Vec::with_capacity(count),
-        };
-        for mut read in prepared.reads {
-            read.material = material;
+        let mut selected = Vec::with_capacity(count);
+        for read in prepared.reads {
             let rendered = self.task_output_snapshot_from_read(read).await?;
-            material = rendered.material;
             snapshots.push(rendered.snapshot);
-            retention.selected.push(rendered.selected);
-            retention.render.push(rendered.render_budget);
-            retention.files.extend(rendered.file_budget);
+            selected.push(rendered.selected);
         }
         Ok(RunOnceTaskOutputs {
             snapshots,
-            retention: Arc::new(retention),
+            retention: Arc::new(RunOnceTaskOutputRetention {
+                _selected: selected,
+            }),
         })
     }
 
-    fn task_output_owned_budget(
-        &self,
-        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
-        bytes: u64,
-        _records: usize,
-    ) -> Result<Arc<BudgetViewGuard>> {
-        let _limits = self.inner.input_evidence_budget.limits();
-
-        Ok(self.inner.input_evidence_budget.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?)
-    }
     pub async fn task_output(
         &self,
         task_id: &str,
@@ -506,8 +371,6 @@ impl RuntimeHandle {
                 },
                 _role: role,
                 _selected: rendered.selected,
-                _render_budget: rendered.render_budget,
-                _file_budget: rendered.file_budget,
             });
         }
     }
@@ -520,39 +383,7 @@ impl RuntimeHandle {
                 && read.tasks.scope.identity_incarnation == self.inner.identity_incarnation,
             "Task output rendering runtime differs"
         );
-        read._selectors.validate_owned_material_binding(
-            &read.tasks.scope,
-            &self.inner.input_evidence_budget,
-            0,
-        )?;
-        if let Some(material) = &read._batch_material {
-            material.validate_ledger(&self.inner.input_evidence_budget)?;
-        }
         let projection = read.tasks.task_status_projection(&read.task().id)?;
-        let mut bytes = serialized_bytes(&(read.task(), projection))?
-            .checked_add(1024)
-            .context("Task output render bytes overflow")?;
-        if let Some(inputs) = &read.inputs {
-            for row in &inputs.records {
-                if let PreparedInputEvidence::Message(message) = &row.record {
-                    bytes = bytes
-                        .checked_add(serialized_bytes(message)?)
-                        .context("Task output Message bytes overflow")?;
-                }
-            }
-        }
-        let render_bytes = bytes
-            .checked_mul(8)
-            .context("Task output copies overflow")?;
-        let render_records = read
-            .inputs
-            .as_ref()
-            .map_or(1, |inputs| inputs.records.len() + 1)
-            .checked_mul(8)
-            .context("Task output count overflow")?;
-        let mut material = read.material.additional(render_bytes, render_records)?;
-        let render_budget =
-            self.task_output_owned_budget(&read.tasks.scope, render_bytes, render_records)?;
         let task = projection.overlay(read.fact())?;
         let latest_message = read.source()?.map(|message| TaskMessageSnapshot {
             state: task_status_from_message(
@@ -567,20 +398,14 @@ impl RuntimeHandle {
         let status = effective_task_output_status(&task.status, latest_message.as_ref());
         let summary = task.summary.clone();
 
-        let mut file_budget = None;
+        let mut file_observed = false;
         let (full_output, output_path, result_summary, exit_status) =
             if task.kind == TaskKind::CommandTask {
                 let output_path = detail_string(&task.detail, "output_path");
-                let (output, budget, spent) = self
-                    .read_command_task_output(
-                        &read.tasks.scope,
-                        &task,
-                        output_path.as_deref(),
-                        material,
-                    )
+                let (output, observed) = self
+                    .read_command_task_output(&task, output_path.as_deref())
                     .await?;
-                file_budget = budget;
-                material = spent;
+                file_observed = observed;
                 let result_summary = detail_string(&task.detail, "output_summary")
                     .or_else(|| latest_message.as_ref().map(|message| message.text.clone()));
                 let exit_status = task
@@ -624,7 +449,7 @@ impl RuntimeHandle {
         // a command output artifact is available.
         let artifact_path = output_path
             .as_deref()
-            .filter(|_| task.kind != TaskKind::CommandTask || file_budget.is_some());
+            .filter(|_| task.kind != TaskKind::CommandTask || file_observed);
         let (artifacts, output_artifact) = task_output_artifacts(artifact_path);
         let failure_artifact = task_failure_artifact(
             &task,
@@ -670,23 +495,14 @@ impl RuntimeHandle {
         Ok(TaskOutputSnapshotRead {
             snapshot,
             selected: read,
-            render_budget,
-            file_budget,
-            material,
         })
     }
 
     async fn read_command_task_output(
         &self,
-        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
         task: &TaskRecord,
         output_path: Option<&str>,
-        material: OutputMaterialAllowance,
-    ) -> Result<(
-        String,
-        Option<Arc<BudgetViewGuard>>,
-        OutputMaterialAllowance,
-    )> {
+    ) -> Result<(String, bool)> {
         use tokio::io::AsyncReadExt;
         let tokens = task
             .detail
@@ -700,25 +516,19 @@ impl RuntimeHandle {
         let fallback_output =
             || crate::tool::helpers::truncate_output_for_tokens(&fallback, tokens);
         let Some(path) = output_path else {
-            return Ok((fallback_output(), None, material));
+            return Ok((fallback_output(), false));
         };
         let file = match tokio::fs::File::open(path).await {
             Ok(file) => file,
-            Err(_) => return Ok((fallback_output(), None, material)),
+            Err(_) => return Ok((fallback_output(), false)),
         };
         let len = match file.metadata().await {
             Ok(meta) => meta.len(),
-            Err(_) => return Ok((fallback_output(), None, material)),
+            Err(_) => return Ok((fallback_output(), false)),
         };
         let limit = len
             .checked_add(1)
             .context("Task output file length overflow")?;
-        let bytes = limit
-            .checked_add(256)
-            .and_then(|n| n.checked_mul(8))
-            .context("Task output file copies overflow")?;
-        let remaining = material.additional(bytes, 8)?;
-        let guard = self.task_output_owned_budget(scope, bytes, 8)?;
         let mut content = Vec::with_capacity(usize::try_from(limit)?);
         match file.take(limit).read_to_end(&mut content).await {
             Ok(_) if u64::try_from(content.len())? > len => Err(TaskReadError::ResourceExhausted(
@@ -730,10 +540,9 @@ impl RuntimeHandle {
                     &String::from_utf8_lossy(&content),
                     tokens,
                 ),
-                Some(guard),
-                remaining,
+                true,
             )),
-            _ => Ok((fallback_output(), Some(guard), remaining)),
+            _ => Ok((fallback_output(), true)),
         }
     }
 }
@@ -801,7 +610,6 @@ mod tests {
             render_task_message_body(&read.source()?.unwrap().body),
             "original exact source body"
         );
-        let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
         runtime.runtime_db().transaction(|tx| {
             tx.execute_batch(
                 "ALTER TABLE tasks RENAME TO output_task_body_forbidden;
@@ -815,10 +623,6 @@ mod tests {
         assert_eq!(repeated.source()?.unwrap(), read.source()?.unwrap());
         assert_eq!(repeated.status()?, TaskStatus::Completed);
         drop(repeated);
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
         let mut drift = runtime.capture_task_output_query(&role, &task.id, true)?;
         Arc::get_mut(&mut drift.tasks)
             .expect("single owning test capture")
@@ -909,7 +713,7 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
-    async fn explicit_file_output_checks_actual_length_before_buffer_allocation() -> Result<()> {
+    async fn explicit_file_output_reads_bounded_tail_for_large_files() -> Result<()> {
         let harness = LifecycleHarness::new();
         let runtime = harness.runtime();
         let task = task("file-budget-output");
@@ -929,108 +733,10 @@ mod tests {
         drop(file);
         runtime.await_initial_resources().await;
         let _refresh = runtime.hold_resource_refresh_for_test().await?;
-        let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
-        let (output, guard, material) = runtime
-            .read_command_task_output(
-                &read.tasks.scope,
-                read.task(),
-                Some(path.to_str().unwrap()),
-                read.material,
-            )
+        let (output, _) = runtime
+            .read_command_task_output(read.task(), Some(path.to_str().unwrap()))
             .await?;
         assert!(!output.is_empty());
-        assert!(material.bytes > limits.history_per_agent_bytes + limits.pending_per_agent_bytes);
-        assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
-        drop((output, guard));
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
-        Ok(())
-    }
-    #[tokio::test]
-    async fn held_render_material_and_full_file_are_observed_above_legacy_size_hint() -> Result<()>
-    {
-        let harness = LifecycleHarness::new();
-        let runtime = harness.runtime();
-        let task = task("combined-file-output");
-        runtime
-            .persist_task_transition(&task, "task_queued")
-            .await?;
-        let role = runtime.register_task_query(TaskQuerySpec {
-            output_task_ids: &[&task.id],
-            ..Default::default()
-        })?;
-        let read = runtime.capture_task_output_query(&role, &task.id, false)?;
-        let size = 6 * 1024 * 1024usize;
-        // The same owned rendered-message DTO used by the real renderer. Its
-        // conservative guard precedes allocation and stays across file await.
-        let render_guard = runtime.task_output_owned_budget(
-            &read.tasks.scope,
-            u64::try_from(size + 512)?.checked_mul(8).unwrap(),
-            8,
-        )?;
-        let rendered = TaskMessageSnapshot {
-            state: TaskStatus::Completed,
-            text: "x".repeat(size),
-        };
-        let material = read.material.additional(
-            serialized_bytes(&(&rendered.state, &rendered.text))?
-                .checked_mul(8)
-                .unwrap(),
-            8,
-        )?;
-        let home = tempfile::tempdir()?;
-        let path = home.path().join("combined-output");
-        let file = std::fs::File::create(&path)?;
-        file.set_len(u64::try_from(size)?)?;
-        runtime.await_initial_resources().await;
-        let _refresh = runtime.hold_resource_refresh_for_test().await?;
-        let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
-        let (large, guard, _) = runtime
-            .read_command_task_output(
-                &read.tasks.scope,
-                read.task(),
-                Some(path.to_str().unwrap()),
-                material,
-            )
-            .await?;
-        assert!(!large.is_empty() && large.len() <= size);
-        assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
-        drop((large, guard));
-        file.set_len(1024)?;
-        drop(file);
-        let (output, file_guard, _) = runtime
-            .read_command_task_output(
-                &read.tasks.scope,
-                read.task(),
-                Some(path.to_str().unwrap()),
-                material,
-            )
-            .await?;
-        assert_eq!(output.len(), 1024);
-        assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
-        drop((output, file_guard));
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
-        drop((rendered, render_guard, read, role));
-        Ok(())
-    }
-
-    #[test]
-    fn output_material_ignores_size_hints_but_rejects_arithmetic_overflow() -> Result<()> {
-        let original = OutputMaterialAllowance {
-            bytes: 32,
-            records: 3,
-            byte_limit: 64,
-            record_limit: 4,
-        };
-        assert!(original.additional(1, 2).is_ok());
-        assert!(original.additional(u64::MAX, 0).is_err());
-        assert_eq!(original.remaining(), (64, 4));
-        assert_eq!(original.additional(32, 1)?.remaining(), (64, 4));
         Ok(())
     }
     #[tokio::test]
@@ -1074,22 +780,13 @@ mod tests {
         drop(warmed);
         runtime.await_initial_resources().await;
         let _refresh = runtime.hold_resource_refresh_for_test().await?;
-        let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
         let read = runtime
             .managed_tasks()
             .task_output_read(&task.id, false, 0)
             .await?;
         assert_eq!(read.result.task.status, TaskStatus::Completed);
         assert_eq!(read.result.task.output_preview, file_text);
-        let render = Arc::downgrade(&read._render_budget);
         let selected = Arc::downgrade(&read._selected.tasks);
-        let selectors = Arc::downgrade(&read._selected._selectors);
-        let file = Arc::downgrade(
-            read._file_budget
-                .as_ref()
-                .context("actual file guard missing")?,
-        );
-        assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
         let expected_wire = serde_json::to_value(&read.result)?;
         let http_wire = axum::Json(&read.result).into_response();
         assert_eq!(http_wire.status(), axum::http::StatusCode::OK);
@@ -1097,17 +794,8 @@ mod tests {
         let http_wire: serde_json::Value = serde_json::from_slice(&http_body)?;
         assert_eq!(http_wire, expected_wire);
         assert_eq!(http_wire["task"]["output_preview"], file_text);
-        assert!(render.upgrade().is_some() && file.upgrade().is_some());
-        assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline,
-            "actual result materials stay observed after await and through synchronous serialization");
         drop(read);
-        assert!(render.upgrade().is_none() && file.upgrade().is_none());
-        assert!(selected.upgrade().is_none() && selectors.upgrade().is_none());
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline,
-            "only final wire values escape after the internal carrier is released"
-        );
+        assert!(selected.upgrade().is_none());
         runtime.runtime_db().transaction(|tx| {
             tx.execute_batch(
                 "ALTER TABLE tasks RENAME TO wire_task_body_forbidden;
@@ -1127,10 +815,6 @@ mod tests {
         assert_eq!(actual_wire, expected_wire);
         assert_eq!(actual_wire["task"]["output_preview"], file_text);
         drop(actual_read);
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
         drop((expected_wire, http_wire, actual_wire));
         Ok(())
     }

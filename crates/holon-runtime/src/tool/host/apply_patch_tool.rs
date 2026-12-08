@@ -20,18 +20,7 @@ pub async fn execute(
     input: &Value,
 ) -> Result<crate::tool::ToolResult> {
     let surface = runtime.current_apply_patch_surface().await;
-    let input_material = runtime.context_resource_material()?;
-    let patch_input = {
-        let _io = input_material.enter();
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            crate::runtime::input_evidence_budget::serialized_bytes(input)?
-                .checked_mul(4)
-                .ok_or_else(|| anyhow::anyhow!("patch input material overflow"))?
-                + 8192,
-            128,
-        )?;
-        extract_patch_input(input, surface)?
-    };
+    let patch_input = extract_patch_input(input, surface)?;
     let contains_replacement_character = patch_input.contains('\u{FFFD}');
     let execution = runtime
         .effective_execution(ExecutionScopeKind::AgentTurn)
@@ -42,23 +31,21 @@ pub async fn execute(
     runtime.spawn_owned_mutation(async move {
         let result = tokio::task::spawn_blocking(move || {
             let _admission = admission;
-            let outcome = apply_patch::apply_patch_with_material_and_writer(
+            apply_patch::apply_patch_with_writer(
                 execution.workspace.execution_root(),
                 &patch_input,
                 surface,
-                &input_material,
                 |paths| {
                     let writer = resource_runtime.begin_context_resource_write_for_paths(paths)?;
                     writer.enter_physical()?;
                     Ok(writer)
                 },
-            );
-            (outcome, input_material)
+            )
         })
         .await;
         let _ = send.send(result);
     })?;
-    let (outcome, _input_material) = receive
+    let outcome = receive
         .await
         .map_err(|error| anyhow::anyhow!("patch physical worker ended before returning: {error}"))?
         .map_err(|error| anyhow::anyhow!("patch physical worker failed: {error}"))?;

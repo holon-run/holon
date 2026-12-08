@@ -56,7 +56,6 @@ impl RuntimeHost {
             timers,
             triggers: external_triggers,
             material: scheduling_material,
-            acquisition,
             reservations,
             observation,
         } = handle
@@ -75,52 +74,43 @@ impl RuntimeHost {
                 None,
             );
         }
-        let (work_queue, scheduling_material) = acquisition
-            .read(|| {
-                self.cold_state_work_queue_with_observed_scheduling(
-                    &identity,
-                    &storage,
-                    &agent_state,
-                    &external_triggers,
-                    scheduling_material,
-                )
-            })
+        let work_queue = self
+            .cold_state_work_queue_with_observed_scheduling(
+                &storage,
+                &agent_state,
+                &external_triggers,
+            )
             .map_err(PublicAgentError::Runtime)?;
-        let scheduling_posture = acquisition
-            .read(|| storage.agent_posture_projection_with_work_queue(&agent_state, &work_queue))
+        let scheduling_posture = storage
+            .agent_posture_projection_with_work_queue(&agent_state, &work_queue)
             .map_err(PublicAgentError::Runtime)?;
-        let (closure_projection, scheduling_material) = acquisition
-            .read(|| {
-                self.cold_scheduler_with_shared_scheduling(
-                    &identity,
-                    &storage,
-                    &agent_state,
-                    &work_queue,
-                    scheduling_material,
-                )
-            })
+        let closure_projection = self
+            .cold_scheduler_with_shared_scheduling(
+                &storage,
+                &agent_state,
+                &work_queue,
+                &scheduling_material,
+            )
             .map_err(PublicAgentError::Runtime)?;
         let closure = RuntimeHandle::closure_decision_from_projection(
             &agent_state,
             &closure_projection,
             None,
-            &acquisition,
         )
         .map_err(PublicAgentError::Runtime)?;
         let tasks_started = std::time::Instant::now();
-        let (waits, active_task_count, tasks) = acquisition
-            .read(|| {
-                let waits = storage
-                    .raw_unresolved_wait_conditions_for_agent(agent_id)?
-                    .into_iter()
-                    .take(50)
-                    .collect();
-                let mut tasks = storage.latest_active_task_records(usize::MAX)?;
-                let active_task_count = tasks.len();
-                tasks.truncate(task_limit);
-                Ok((waits, active_task_count, tasks))
-            })
-            .map_err(PublicAgentError::Runtime)?;
+        let (waits, active_task_count, tasks) = (|| -> Result<_> {
+            let waits = storage
+                .raw_unresolved_wait_conditions_for_agent(agent_id)?
+                .into_iter()
+                .take(50)
+                .collect();
+            let mut tasks = storage.latest_active_task_records(usize::MAX)?;
+            let active_task_count = tasks.len();
+            tasks.truncate(task_limit);
+            Ok((waits, active_task_count, tasks))
+        })()
+        .map_err(PublicAgentError::Runtime)?;
         crate::diagnostics::record_projection_state_tasks(tasks_started.elapsed());
         if let Some(observation) = observation {
             observation.check().map_err(PublicAgentError::Runtime)?;
@@ -142,19 +132,13 @@ impl RuntimeHost {
             scheduling_posture,
             closure,
             work_queue,
-            _scheduling_material: None,
         };
         let active_work_item_count = agent.work_queue.items.len();
         let active_timer_count = scheduling_material
             .active_timer_count()
             .map_err(PublicAgentError::Runtime)?;
         crate::diagnostics::record_projection_state_agent(agent_started.elapsed());
-        let material = crate::runtime::StateProjectionMaterial {
-            acquisition,
-            _work: None,
-            _tasks: None,
-            _scheduling: Some(scheduling_material),
-        };
+        let material = crate::runtime::StateProjectionMaterial::default();
         db.check_read_scope().map_err(PublicAgentError::Runtime)?;
         Ok(AgentStateReadProjection {
             observation: None,

@@ -1,8 +1,5 @@
 //! Named acquisition for the already accepted TaskResult reducer route.
 use super::*;
-use crate::runtime::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-};
 use crate::runtime::resident_task::{
     CanonicalTaskFact, CapturedTasks, TaskCaptureRequest, TaskFamily, TaskKey, TaskReadError,
     TaskResultDependencyRelation,
@@ -26,7 +23,6 @@ pub(crate) struct AcceptedTaskResultSource<'a> {
     message: &'a MessageEnvelope,
     candidate: &'a TaskRecord,
     replay: Option<&'a scheduler_executor::TaskResultReplayProjection>,
-    _material: Arc<BudgetViewGuard>,
 }
 impl<'a> AcceptedTaskResultSource<'a> {
     #[cfg(test)]
@@ -34,19 +30,8 @@ impl<'a> AcceptedTaskResultSource<'a> {
         scope: &resident_input_evidence::InputEvidenceScope,
         message: &'a MessageEnvelope,
         candidate: &'a TaskRecord,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        record_limit: usize,
-        byte_limit: usize,
-    ) -> Result<(Self, (usize, usize))> {
-        parsed_source_with_ledger(
-            ledger,
-            scope,
-            message,
-            candidate,
-            None,
-            record_limit,
-            byte_limit,
-        )
+    ) -> Result<Self> {
+        parsed_source_inner(scope, message, candidate, None)
     }
 
     pub(crate) fn validate_candidate(
@@ -77,34 +62,12 @@ impl<'a> AcceptedTaskResultSource<'a> {
         Ok(())
     }
 }
-fn parsed_source<'a>(
-    runtime: &RuntimeHandle,
+fn parsed_source_inner<'a>(
     scope: &resident_input_evidence::InputEvidenceScope,
     message: &'a MessageEnvelope,
     candidate: &'a TaskRecord,
     replay: Option<&'a scheduler_executor::TaskResultReplayProjection>,
-    record_limit: usize,
-    byte_limit: usize,
-) -> Result<(AcceptedTaskResultSource<'a>, (usize, usize))> {
-    parsed_source_with_ledger(
-        &runtime.inner.input_evidence_budget,
-        scope,
-        message,
-        candidate,
-        replay,
-        record_limit,
-        byte_limit,
-    )
-}
-fn parsed_source_with_ledger<'a>(
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    scope: &resident_input_evidence::InputEvidenceScope,
-    message: &'a MessageEnvelope,
-    candidate: &'a TaskRecord,
-    replay: Option<&'a scheduler_executor::TaskResultReplayProjection>,
-    _record_limit: usize,
-    _byte_limit: usize,
-) -> Result<(AcceptedTaskResultSource<'a>, (usize, usize))> {
+) -> Result<AcceptedTaskResultSource<'a>> {
     anyhow::ensure!(
         message.agent_id == scope.agent_id
             && candidate.agent_id == scope.agent_id
@@ -116,24 +79,6 @@ fn parsed_source_with_ledger<'a>(
             && matches!(&message.origin,MessageOrigin::Task{task_id} if task_id==&candidate.id),
         "TaskResult parent read requires its original runtime-owned source"
     );
-    let (bytes, records) = super::task_reads::dispatch_plan_material(message, None)?;
-    let bytes = usize::try_from(bytes)?
-        .checked_add(usize::try_from(serialized_bytes(candidate)?)?)
-        .and_then(|n| n.checked_mul(4))
-        .context("TaskResult parser material overflow")?;
-    let records = usize::try_from(records)?
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(16))
-        .context("TaskResult parser nodes overflow")?;
-
-    let guard = ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(bytes)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
     let mut actual = super::tasks::task_from_message(message, &scope.agent_id)?;
     actual.created_at = candidate.created_at;
     actual.updated_at = candidate.updated_at;
@@ -141,15 +86,11 @@ fn parsed_source_with_ledger<'a>(
         actual == *candidate,
         "TaskResult candidate differs from its original Message parser"
     );
-    Ok((
-        AcceptedTaskResultSource {
-            message,
-            candidate,
-            replay,
-            _material: guard,
-        },
-        (bytes, records),
-    ))
+    Ok(AcceptedTaskResultSource {
+        message,
+        candidate,
+        replay,
+    })
 }
 fn work_request(id: Option<&str>) -> WorkCaptureRequest {
     WorkCaptureRequest {
@@ -211,58 +152,6 @@ fn capture_domains(
         tasks.capture(task_request)?,
     ))
 }
-fn selected_capture_material(tasks: &CapturedTasks, work: &CapturedWork) -> Result<(usize, usize)> {
-    let (bytes, records) = tasks.selected_material_estimate()?;
-    let work_bytes = work.records.iter().try_fold(
-        usize::try_from(work.selected_metadata_estimate_bytes()?)?,
-        |sum, row| {
-            sum.checked_add(row.resident_bytes)
-                .context("TaskResult Work material overflow")
-        },
-    )?;
-    Ok((
-        usize::try_from(bytes)?
-            .checked_add(work_bytes)
-            .context("TaskResult selected bytes overflow")?,
-        records
-            .checked_add(work.records.len())
-            .and_then(|n| n.checked_add(work.observations.len()))
-            .and_then(|n| n.checked_add(16))
-            .context("TaskResult selected records overflow")?,
-    ))
-}
-fn restricted_route_limits(
-    actual: (usize, usize),
-    restriction: Option<(usize, usize)>,
-) -> Result<(usize, usize)> {
-    let actual = TaskDomainLoadRequest::bounded_material_limits(actual.0, actual.1);
-    let limits = restriction.map_or(actual, |(records, bytes)| {
-        (records.min(actual.0), bytes.min(actual.1))
-    });
-
-    Ok(limits)
-}
-fn combined_route_material(
-    selected: (usize, usize),
-    selector_bytes: usize,
-    other: (usize, usize),
-    _limits: (usize, usize),
-) -> Result<(usize, usize)> {
-    let combined = (
-        selected
-            .0
-            .checked_add(selector_bytes)
-            .and_then(|n| n.checked_add(other.0))
-            .context("TaskResult combined bytes overflow")?,
-        selected
-            .1
-            .checked_add(16)
-            .and_then(|n| n.checked_add(other.1))
-            .context("TaskResult combined records overflow")?,
-    );
-
-    Ok(combined)
-}
 fn owner_disposition(
     work: &CapturedWork,
     id: &str,
@@ -288,7 +177,6 @@ pub(super) struct TaskResultOwnerRead {
     tasks: Option<CapturedTasks>,
     work: Option<CapturedWork>,
     owner_id: Option<String>,
-    _selector: Option<Arc<BudgetViewGuard>>,
 }
 impl TaskResultOwnerRead {
     pub(super) fn disposition(&self) -> Result<Option<TaskResultSettlementDisposition>> {
@@ -307,7 +195,6 @@ pub(super) struct TaskResultRoutingRead {
     _work: CapturedWork,
     ignore: bool,
     parent: Option<TaskResultParentRead>,
-    _selector: Arc<BudgetViewGuard>,
 }
 impl TaskResultRoutingRead {
     pub(super) fn should_ignore(&self) -> bool {
@@ -329,38 +216,16 @@ impl RuntimeHandle {
         &self,
         settlement: &TaskResultSettlementRecord,
     ) -> Result<TaskResultOwnerRead> {
-        self.acquire_task_result_owner_inner(settlement, None).await
-    }
-    async fn acquire_task_result_owner_inner(
-        &self,
-        settlement: &TaskResultSettlementRecord,
-        restriction: Option<(usize, usize)>,
-    ) -> Result<TaskResultOwnerRead> {
         let Some(id) = settlement.work_item_id.as_deref() else {
             return Ok(TaskResultOwnerRead {
                 tasks: None,
                 work: None,
                 owner_id: None,
-                _selector: None,
             });
         };
         let mut mutation = self.begin_mutation().await?;
         required_domains(&mutation)?;
         let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-        let (record_limit, byte_limit) =
-            restricted_route_limits((record_limit, byte_limit), restriction)?;
-        let selector_bytes = serialized_bytes(&(settlement.result_identity.as_str(), id))?
-            .checked_add(512)
-            .context("TaskResult owner selector overflow")?;
-
-        let selector = self.inner.input_evidence_budget.register_owned_bytes(
-            &mutation.input_evidence_scope(),
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: selector_bytes,
-            },
-        )?;
         let task_request = exact_task_request(BTreeSet::from([TaskKey::new(
             TaskFamily::ResultSettlement,
             &settlement.result_identity,
@@ -384,18 +249,10 @@ impl RuntimeHandle {
             &relation.relation,
             TaskResultDependencyRelation::Invalid { .. }
         ) {
-            let (bytes, records) = captured.tasks.selected_material_estimate()?;
-            combined_route_material(
-                (usize::try_from(bytes)?, records),
-                usize::try_from(selector_bytes)?,
-                (usize::try_from(serialized_bytes(settlement)?)?, 1),
-                (record_limit, byte_limit),
-            )?;
             return Ok(TaskResultOwnerRead {
                 tasks: Some(captured.tasks),
                 work: None,
                 owner_id: None,
-                _selector: Some(selector),
             });
         }
         let result = captured
@@ -420,17 +277,10 @@ impl RuntimeHandle {
         mutation.prepare_owner_work_request(&request).await?;
         let (_, work, tasks) = capture_domains(&mutation, &request, &task_request)?;
         tasks.result_dependency(&settlement.result_identity)?;
-        combined_route_material(
-            selected_capture_material(&tasks, &work)?,
-            usize::try_from(selector_bytes)?,
-            (usize::try_from(serialized_bytes(settlement)?)?, 1),
-            (record_limit, byte_limit),
-        )?;
         Ok(TaskResultOwnerRead {
             tasks: Some(tasks),
             work: Some(work),
             owner_id: Some(id.to_owned()),
-            _selector: Some(selector),
         })
     }
 
@@ -440,7 +290,7 @@ impl RuntimeHandle {
         message: &MessageEnvelope,
         candidate: &TaskRecord,
     ) -> Result<TaskResultRoutingRead> {
-        self.acquire_task_result_routing_inner(message, candidate, None, None)
+        self.acquire_task_result_routing_for_dispatch(message, candidate, None)
             .await
     }
     pub(super) async fn acquire_task_result_routing_for_dispatch(
@@ -449,34 +299,10 @@ impl RuntimeHandle {
         candidate: &TaskRecord,
         replay: Option<&scheduler_executor::TaskResultReplayProjection>,
     ) -> Result<TaskResultRoutingRead> {
-        self.acquire_task_result_routing_inner(message, candidate, None, replay)
-            .await
-    }
-    async fn acquire_task_result_routing_inner(
-        &self,
-        message: &MessageEnvelope,
-        candidate: &TaskRecord,
-        restriction: Option<(usize, usize)>,
-        replay: Option<&scheduler_executor::TaskResultReplayProjection>,
-    ) -> Result<TaskResultRoutingRead> {
         let mut mutation = self.begin_mutation().await?;
         required_domains(&mutation)?;
         let scope = mutation.input_evidence_scope();
         let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-        let (record_limit, byte_limit) =
-            restricted_route_limits((record_limit, byte_limit), restriction)?;
-        let bytes = serialized_bytes(&(candidate.id.as_str(), message.id.as_str()))?
-            .checked_add(1024)
-            .context("TaskResult route selector overflow")?;
-
-        let selector = self.inner.input_evidence_budget.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let task_request = exact_task_request(BTreeSet::from([TaskKey::new(
             TaskFamily::Task,
             &candidate.id,
@@ -494,12 +320,6 @@ impl RuntimeHandle {
         // Select all three domains from one final publication. The empty Work
         // selector is explicit; it grants no additional historical Work body.
         let (state, work, tasks) = capture_domains(&mutation, &work_request, &task_request)?;
-        let selected = combined_route_material(
-            selected_capture_material(&tasks, &work)?,
-            usize::try_from(bytes)?,
-            replay.map_or((0, 0), |replay| replay.material()),
-            (record_limit, byte_limit),
-        )?;
         let current = super::task_reads::dispatch_task_record(&tasks, &candidate.id)?;
         let ignore = super::task_state_reducer::should_ignore_task_update_ref(current, candidate);
         let parent = if ignore {
@@ -507,29 +327,8 @@ impl RuntimeHandle {
         } else {
             // The incoming parent is a source relationship even when a
             // canonical Task already exists with older/missing detail.
-            let parsed = Some(parsed_source(
-                self,
-                &scope,
-                message,
-                candidate,
-                replay,
-                record_limit,
-                byte_limit,
-            )?);
+            let parsed = parsed_source_inner(&scope, message, candidate, replay)?;
             let task_fact = tasks.lookup(&TaskKey::new(TaskFamily::Task, &candidate.id))?;
-            let extra = parsed.as_ref().map_or((0, 0), |(_, material)| *material);
-            // Selector is already included once. Add only the simultaneously
-            // held parser proof before the DB phase subtracts this total.
-            let selected = (
-                selected
-                    .0
-                    .checked_add(extra.0)
-                    .context("TaskResult parsed overlap bytes overflow")?,
-                selected
-                    .1
-                    .checked_add(extra.1)
-                    .context("TaskResult parsed overlap records overflow")?,
-            );
             let request = TaskDomainLoadRequest {
                 recovery_at: None,
                 query: Default::default(),
@@ -547,8 +346,8 @@ impl RuntimeHandle {
                     task_fact.map(Arc::as_ref),
                     message,
                     candidate,
-                    parsed.as_ref().map(|(proof, _)| proof),
-                    selected,
+                    Some(&parsed),
+                    (0, 0),
                     &request,
                     &self.inner.input_evidence_budget,
                 )
@@ -559,7 +358,6 @@ impl RuntimeHandle {
             _work: work,
             ignore,
             parent,
-            _selector: selector,
         })
     }
 }

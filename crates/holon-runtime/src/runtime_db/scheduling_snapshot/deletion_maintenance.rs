@@ -9,7 +9,6 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 const BATCH: usize = 128;
-const JOB_BYTES: &str = "length(CAST(payload_json AS BLOB))+length(CAST(deletion_id AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB))+length(CAST(phase AS BLOB))+length(CAST(created_at AS BLOB))+length(CAST(updated_at AS BLOB))+COALESCE(length(CAST(completed_at AS BLOB)),0)";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeletionSchedulingSelection {
     Timers,
@@ -17,13 +16,11 @@ pub(crate) enum DeletionSchedulingSelection {
 }
 pub(crate) struct DeletionSchedulingBatch {
     pub ids: Vec<String>,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 pub(crate) struct DeletionSchedulingAck {
     pub changed: usize,
     pub qualified_actual_keys: BTreeSet<SchedulingKey>,
     pub invalidation: Option<SchedulingScopeInvalidation>,
-    pub guards: Vec<Arc<BudgetViewGuard>>,
 }
 #[derive(Clone, Copy)]
 enum Mutation<'a> {
@@ -44,20 +41,6 @@ fn request(ledger: &InputEvidenceBudgetLedger) -> Result<SchedulingDomainLoadReq
         )?
         .min(MAX_BYTES),
     })
-}
-fn job_material(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    job: &AgentDeletionJob,
-    material: &mut Material<'_, '_>,
-) -> Result<()> {
-    let size:usize=tx.query_row(&format!("SELECT COALESCE((SELECT {JOB_BYTES} FROM agent_deletion_jobs WHERE deletion_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST(status AS BLOB)) FROM agent_identities WHERE agent_id=?2),0)"),params![job.deletion_id,scope.agent_id],|r|r.get(0))?;
-    material.charge(
-        size.checked_add(usize::try_from(serialized_bytes(job)?)?)
-            .and_then(|n| n.checked_add(512))
-            .context("deletion Scheduling job bytes overflow")?,
-        3,
-    )
 }
 fn validate_job(
     tx: &Transaction<'_>,
@@ -120,64 +103,59 @@ fn source(selection: DeletionSchedulingSelection) -> (&'static str, &'static str
         ),
     }
 }
-fn charge_target(
-    tx: &Transaction<'_>,
-    key: &SchedulingKey,
-    material: &mut Material<'_, '_>,
-) -> Result<bool> {
-    let (from, id, owner, _, sort) = stored::source(key.family);
-    let projection = stored::projection(key.family);
-    let bytes:Option<usize>=tx.query_row(&format!("SELECT length(CAST(c.payload_json AS BLOB))+length(CAST({projection} AS BLOB))+length(CAST({owner} AS BLOB))+length(CAST({id} AS BLOB))+length(CAST({sort} AS BLOB))+length(CAST(c.created_at AS BLOB))+128 FROM {from} WHERE {id}=?1"),[&key.id],|r|r.get(0)).optional()?;
-    if let Some(bytes) = bytes {
-        material.charge(bytes, 1)?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-}
-fn remaining(
-    load: &SchedulingDomainLoadRequest,
-    _material: &Material<'_, '_>,
-) -> Result<SchedulingDomainLoadRequest> {
-    let next = SchedulingDomainLoadRequest {
-        capture: load.capture.clone(),
-        byte_limit: load.byte_limit,
-        record_limit: load.record_limit,
-    };
-    observe_material(0, 0, &next)?;
-    Ok(next)
+fn target_exists(tx: &Transaction<'_>, key: &SchedulingKey) -> Result<bool> {
+    let (from, id, _, _, _) = stored::source(key.family);
+    Ok(tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {from} WHERE {id}=?1)"),
+        [&key.id],
+        |r| r.get(0),
+    )?)
 }
 impl RuntimeDb {
-    /// IDs only. The original job/identity and the actual ledger precede decode.
+    /// IDs only. The original job/identity precede decode.
     pub(crate) fn deletion_scheduling_batch(
         &self,
         scope: &InputEvidenceScope,
         job: &AgentDeletionJob,
         selection: DeletionSchedulingSelection,
-        ledger: &InputEvidenceBudgetLedger,
+        _ledger: &InputEvidenceBudgetLedger,
     ) -> Result<DeletionSchedulingBatch> {
-        let load = request(ledger)?;
         self.transaction(|tx| {
-            let mut material=Material::new(scope,&load,ledger);
-            job_material(tx,scope,job,&mut material)?;
-            validate_job(tx,scope,job,if selection==DeletionSchedulingSelection::Timers {AgentDeletionPhase::Quiesce} else {AgentDeletionPhase::Ingress})?;
-            let (table,id,owner)=source(selection);
-            let (columns,order)=match selection {
-                DeletionSchedulingSelection::Timers=>(format!("{id},updated_at,created_at"),format!("updated_at ASC,created_at ASC,{id} DESC")),
-                DeletionSchedulingSelection::ExternalTriggers=>(format!("{id},created_at"),format!("created_at DESC,{id} ASC")),
+            validate_job(
+                tx,
+                scope,
+                job,
+                if selection == DeletionSchedulingSelection::Timers {
+                    AgentDeletionPhase::Quiesce
+                } else {
+                    AgentDeletionPhase::Ingress
+                },
+            )?;
+            let (table, id, owner) = source(selection);
+            let (columns, order) = match selection {
+                DeletionSchedulingSelection::Timers => (
+                    format!("{id},updated_at,created_at"),
+                    format!("updated_at ASC,created_at ASC,{id} DESC"),
+                ),
+                DeletionSchedulingSelection::ExternalTriggers => (
+                    format!("{id},created_at"),
+                    format!("created_at DESC,{id} ASC"),
+                ),
             };
             // The original per-row Quiesce decoded the legacy scheduled alias
             // as Active. ParentCleanup's bulk SQL does not select that alias.
-            let live=match selection {
-                DeletionSchedulingSelection::Timers=>"status IN ('active','scheduled','paused')",
-                DeletionSchedulingSelection::ExternalTriggers=>"status='active'",
+            let live = match selection {
+                DeletionSchedulingSelection::Timers => "status IN ('active','scheduled','paused')",
+                DeletionSchedulingSelection::ExternalTriggers => "status='active'",
             };
-            let from=format!("(SELECT {columns} FROM {table} WHERE {owner}=?1 AND {live} ORDER BY {order} LIMIT {BATCH})");
-            let (bytes,count):(usize,usize)=tx.query_row(&format!("SELECT COALESCE(SUM(length(CAST({id} AS BLOB))+128),0),COUNT(*) FROM {from}"),[&scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            material.charge(bytes,count)?;
-            let mut q=tx.prepare(&format!("SELECT {id} FROM {from} ORDER BY {order}"))?;
-            let ids=q.query_map([&scope.agent_id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(DeletionSchedulingBatch {ids,_guards:material.guards})
+            let from = format!(
+                "(SELECT {columns} FROM {table} WHERE {owner}=?1 AND {live} ORDER BY {order} LIMIT {BATCH})"
+            );
+            let mut q = tx.prepare(&format!("SELECT {id} FROM {from} ORDER BY {order}"))?;
+            let ids = q
+                .query_map([&scope.agent_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(DeletionSchedulingBatch { ids })
         })
     }
     pub(crate) fn cancel_timer_for_deletion(
@@ -218,76 +196,136 @@ impl RuntimeDb {
     ) -> Result<(DeletionSchedulingAck, AgentIdentityRecord)> {
         let load = request(ledger)?;
         self.transaction(|tx| {
-            let mut material=Material::new(scope,&load,ledger);
-            job_material(tx,scope,job,&mut material)?;
-            let identity=validate_job(tx,scope,job,if matches!(mutation,Mutation::Trigger(_)) {AgentDeletionPhase::Ingress} else {AgentDeletionPhase::Quiesce})?;
-            ensure!(!matches!(mutation,Mutation::ParentTimers) || job.mode==AgentDeletionMode::ParentCleanup,"bulk timer cleanup requires original ParentCleanup job");
-            ensure!(!matches!(mutation,Mutation::Timer(_)) || job.mode!=AgentDeletionMode::ParentCleanup,"ParentCleanup must preserve its original bulk Wake/Queue transaction");
-            if matches!(mutation,Mutation::ParentTimers) {
-                let bytes:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0)",[&scope.agent_id],|r|r.get(0))?;
-                material.charge(bytes,1)?;
-                if let Some(blocker)=super::super::reclamation::parent_cleanup_blocker_tx(tx,&scope.agent_id)? {anyhow::bail!("agent_cleanup_blocked: {blocker}");}
+            let identity = validate_job(
+                tx,
+                scope,
+                job,
+                if matches!(mutation, Mutation::Trigger(_)) {
+                    AgentDeletionPhase::Ingress
+                } else {
+                    AgentDeletionPhase::Quiesce
+                },
+            )?;
+            ensure!(
+                !matches!(mutation, Mutation::ParentTimers)
+                    || job.mode == AgentDeletionMode::ParentCleanup,
+                "bulk timer cleanup requires original ParentCleanup job"
+            );
+            ensure!(
+                !matches!(mutation, Mutation::Timer(_))
+                    || job.mode != AgentDeletionMode::ParentCleanup,
+                "ParentCleanup must preserve its original bulk Wake/Queue transaction"
+            );
+            if matches!(mutation, Mutation::ParentTimers) {
+                if let Some(blocker) =
+                    super::super::reclamation::parent_cleanup_blocker_tx(tx, &scope.agent_id)?
+                {
+                    anyhow::bail!("agent_cleanup_blocked: {blocker}");
+                }
             }
-            let mut keys=BTreeSet::new();
+            let mut keys = BTreeSet::new();
             match mutation {
-                Mutation::ParentTimers=>{
-                    // Bound the original whole bulk decode, all pending Wake
-                    // addresses and Queue payloads before collecting any IDs.
-                    let (bytes,count):(usize,usize)=tx.query_row("SELECT COALESCE((SELECT SUM(length(CAST(payload_json AS BLOB))+length(CAST(timer_id AS BLOB))+512) FROM timers WHERE agent_id=?1 AND status IN ('active','paused')),0)+COALESCE((SELECT SUM(length(CAST(w.timer_id AS BLOB))+length(CAST(w.message_id AS BLOB))+length(CAST(w.created_at AS BLOB))+length(CAST(w.updated_at AS BLOB))+256+COALESCE(length(CAST(q.payload_json AS BLOB)),0)) FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id LEFT JOIN queue_entries q ON q.message_id=w.message_id AND q.status IN ('queued','interrupted') WHERE t.agent_id=?1 AND t.status IN ('active','paused') AND w.status='pending'),0),(SELECT COUNT(*) FROM timers WHERE agent_id=?1 AND status IN ('active','paused'))+(SELECT COUNT(*) FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id WHERE t.agent_id=?1 AND t.status IN ('active','paused') AND w.status='pending')",[&scope.agent_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                    material.charge(bytes,count.checked_mul(3).context("deletion timer bulk count overflow")?)?;
-                    let mut q=tx.prepare("SELECT timer_id FROM timers WHERE agent_id=?1 AND status IN ('active','paused')")?;
-                    for id in q.query_map([&scope.agent_id],|r|r.get::<_,String>(0))? {keys.insert(SchedulingKey::new(SchedulingFamily::Timer,id?));}
-                    let mut q=tx.prepare("SELECT w.timer_id,w.message_id FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id WHERE t.agent_id=?1 AND t.status IN ('active','paused') AND w.status='pending'")?;
-                    for pair in q.query_map([&scope.agent_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {let (timer,message)=pair?;keys.insert(SchedulingKey::wake(&timer,&message));}
+                Mutation::ParentTimers => {
+                    let mut q = tx.prepare(
+                        "SELECT timer_id FROM timers WHERE agent_id=?1 AND status IN ('active','paused')",
+                    )?;
+                    for id in q.query_map([&scope.agent_id], |r| r.get::<_, String>(0))? {
+                        keys.insert(SchedulingKey::new(SchedulingFamily::Timer, id?));
+                    }
+                    let mut q = tx.prepare("SELECT w.timer_id,w.message_id FROM timer_wakes w JOIN timers t ON t.timer_id=w.timer_id WHERE t.agent_id=?1 AND t.status IN ('active','paused') AND w.status='pending'")?;
+                    for pair in q.query_map([&scope.agent_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })? {
+                        let (timer, message) = pair?;
+                        keys.insert(SchedulingKey::wake(&timer, &message));
+                    }
                 }
-                Mutation::Timer(id)|Mutation::Trigger(id)=>{
-                    let family=if matches!(mutation,Mutation::Timer(_)) {SchedulingFamily::Timer} else {SchedulingFamily::ExternalTrigger};
-                    material.charge(id.len().checked_add(128).context("deletion Scheduling key overflow")?,1)?;
-                    let key=SchedulingKey::new(family,id);
-                    if charge_target(tx,&key,&mut material)? {keys.insert(key);}
+                Mutation::Timer(id) | Mutation::Trigger(id) => {
+                    let family = if matches!(mutation, Mutation::Timer(_)) {
+                        SchedulingFamily::Timer
+                    } else {
+                        SchedulingFamily::ExternalTrigger
+                    };
+                    let key = SchedulingKey::new(family, id);
+                    if target_exists(tx, &key)? {
+                        keys.insert(key);
+                    }
                 }
             }
-            let available=remaining(&load,&material)?;
-            let proof=if identity.status==AgentRegistryStatus::Deleting && !keys.is_empty() {Some(prepare_existing_scheduling_maintenance_tx(tx,scope,&keys,&available,ledger)?)} else {None};
-            let mut actual=BTreeSet::new();
-            let changed=match mutation {
-                Mutation::ParentTimers=>{
-                    let ack=repositories::cancel_active_timers_with_writes_tx(tx,&scope.agent_id,now)?;
-                    for id in ack.timer_ids {actual.insert(SchedulingKey::new(SchedulingFamily::Timer,id));}
-                    for (timer,message) in ack.wake_pairs {actual.insert(SchedulingKey::wake(&timer,&message));}
+            let proof = if identity.status == AgentRegistryStatus::Deleting && !keys.is_empty() {
+                Some(prepare_existing_scheduling_maintenance_tx(
+                    tx, scope, &keys, &load, ledger,
+                )?)
+            } else {
+                None
+            };
+            let mut actual = BTreeSet::new();
+            let changed = match mutation {
+                Mutation::ParentTimers => {
+                    let ack =
+                        repositories::cancel_active_timers_with_writes_tx(tx, &scope.agent_id, now)?;
+                    for id in ack.timer_ids {
+                        actual.insert(SchedulingKey::new(SchedulingFamily::Timer, id));
+                    }
+                    for (timer, message) in ack.wake_pairs {
+                        actual.insert(SchedulingKey::wake(&timer, &message));
+                    }
                     // Queue writes are part of this original canonical TX;
                     // they do not grant fresh Input or dispatch authority.
                     drop(ack.queue_entries);
                     ack.cancelled_timers
                 }
-                Mutation::Timer(id)|Mutation::Trigger(id)=>{
-                    let family=if matches!(mutation,Mutation::Timer(_)) {SchedulingFamily::Timer} else {SchedulingFamily::ExternalTrigger};
-                    let key=SchedulingKey::new(family,id);
-                    match stored::read_stored(tx,&key,&scope.agent_id,None)? {
-                        Some(before)=>match before.fact {
-                            CanonicalSchedulingFact::Timer(mut timer) if timer.status.is_live()=>{
-                                timer.status=TimerStatus::Cancelled;
-                                timer.paused_remaining_ms=None;
-                                let changed=repositories::upsert_timer_with_write_tx(tx,&timer)?;
-                                if changed {actual.insert(key);} usize::from(changed)
+                Mutation::Timer(id) | Mutation::Trigger(id) => {
+                    let family = if matches!(mutation, Mutation::Timer(_)) {
+                        SchedulingFamily::Timer
+                    } else {
+                        SchedulingFamily::ExternalTrigger
+                    };
+                    let key = SchedulingKey::new(family, id);
+                    match stored::read_stored(tx, &key, &scope.agent_id)? {
+                        Some(before) => match before.fact {
+                            CanonicalSchedulingFact::Timer(mut timer) if timer.status.is_live() => {
+                                timer.status = TimerStatus::Cancelled;
+                                timer.paused_remaining_ms = None;
+                                let changed = repositories::upsert_timer_with_write_tx(tx, &timer)?;
+                                if changed {
+                                    actual.insert(key);
+                                }
+                                usize::from(changed)
                             }
-                            CanonicalSchedulingFact::ExternalTrigger(mut trigger) if trigger.status==ExternalTriggerStatus::Active=>{
-                                trigger.status=ExternalTriggerStatus::Revoked;trigger.revoked_at=Some(now);
-                                let changed=repositories::upsert_external_trigger_with_write_tx(tx,&trigger)?;
-                                if changed {actual.insert(key);} usize::from(changed)
+                            CanonicalSchedulingFact::ExternalTrigger(mut trigger)
+                                if trigger.status == ExternalTriggerStatus::Active =>
+                            {
+                                trigger.status = ExternalTriggerStatus::Revoked;
+                                trigger.revoked_at = Some(now);
+                                let changed =
+                                    repositories::upsert_external_trigger_with_write_tx(tx, &trigger)?;
+                                if changed {
+                                    actual.insert(key);
+                                }
+                                usize::from(changed)
                             }
-                            _=>0,
-                        },None=>0,
+                            _ => 0,
+                        },
+                        None => 0,
                     }
                 }
             };
-            let (qualified_actual_keys,invalidation)=if let Some(proof)=proof {
-                let mut ack=register_existing_scheduling_maintenance_tx(tx,proof,&actual,&available)?;
-                material.guards.extend(ack.take_budget_views());
-                (ack.qualified_actual_keys,ack.invalidation)
-            } else {(BTreeSet::new(),None)};
+            let (qualified_actual_keys, invalidation) = if let Some(proof) = proof {
+                let ack = register_existing_scheduling_maintenance_tx(tx, proof, &actual, &load)?;
+                (ack.qualified_actual_keys, ack.invalidation)
+            } else {
+                (BTreeSet::new(), None)
+            };
             // Deleted CleanupRepair deliberately has no qualification update.
-            Ok((DeletionSchedulingAck {changed,qualified_actual_keys,invalidation,guards:material.guards},identity))
+            Ok((
+                DeletionSchedulingAck {
+                    changed,
+                    qualified_actual_keys,
+                    invalidation,
+                },
+                identity,
+            ))
         })
     }
 }

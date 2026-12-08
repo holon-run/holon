@@ -189,14 +189,8 @@ impl RuntimeRegistry {
     pub(crate) fn child_identity_reads(
         &self,
         parent_agent_id: &str,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    ) -> Result<
-        Vec<(
-            AgentIdentityRecord,
-            crate::diagnostics::resource_io::ResourceReadMaterial,
-        )>,
-    > {
-        self.agent_identity_reads(ledger, |record| {
+    ) -> Result<Vec<AgentIdentityRecord>> {
+        self.agent_identity_reads(|record| {
             record.status == crate::types::AgentRegistryStatus::Active
                 && record.kind == crate::types::AgentKind::Child
                 && record.parent_agent_id.as_deref() == Some(parent_agent_id)
@@ -205,35 +199,19 @@ impl RuntimeRegistry {
 
     pub(crate) fn agent_identity_reads(
         &self,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
         selected: impl Fn(&AgentIdentityRecord) -> bool,
-    ) -> Result<
-        Vec<(
-            AgentIdentityRecord,
-            crate::diagnostics::resource_io::ResourceReadMaterial,
-        )>,
-    > {
-        use crate::diagnostics::resource_io::{self, ResourceReadMaterial};
+    ) -> Result<Vec<AgentIdentityRecord>> {
         let identities = self
             .inner
             .agent_identities
             .read()
             .expect("agent identities cache poisoned");
-        let mut records = Vec::new();
-        for record in identities.values().filter(|record| selected(record)) {
-            let material = ResourceReadMaterial::current_or_new_for_identity(
-                ledger,
-                &record.agent_id,
-                record.incarnation,
-            )?;
-            material.read(|| {
-                resource_io::admit_cloned_value(record)?;
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut records)?;
-                records.push((record.clone(), material.clone()));
-                Ok(())
-            })?;
-        }
-        records.sort_unstable_by(|left, right| left.0.agent_id.cmp(&right.0.agent_id));
+        let mut records = identities
+            .values()
+            .filter(|record| selected(record))
+            .cloned()
+            .collect::<Vec<_>>();
+        records.sort_unstable_by(|left, right| left.agent_id.cmp(&right.agent_id));
         Ok(records)
     }
 

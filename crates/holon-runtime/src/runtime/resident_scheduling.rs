@@ -1,28 +1,8 @@
 //! Timer, pending wake and ingress facts selected from one owner publication.
 mod capture_coverage;
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-#[path = "resident_scheduling/replacement_budget_tests.rs"]
-mod replacement_budget_tests;
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-#[path = "resident_scheduling/selection_budget_tests.rs"]
-mod selection_budget_tests;
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-#[path = "resident_scheduling/standalone_capture_budget_tests.rs"]
-mod standalone_capture_budget_tests;
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-#[path = "resident_scheduling/standalone_preparation_budget_tests.rs"]
-mod standalone_preparation_budget_tests;
 
 use super::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
-    resident_input_evidence::InputEvidenceScope,
+    input_evidence_budget::InputEvidenceBudgetLedger, resident_input_evidence::InputEvidenceScope,
 };
 use crate::types::{ExternalTriggerRecord, TimerRecord};
 use anyhow::{ensure, Context, Result};
@@ -155,21 +135,11 @@ pub(crate) struct SchedulingLocator {
     pub content_digest: String,
     pub projection_digest: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct QualifiedSchedulingFact {
     pub locator: SchedulingLocator,
     pub fact: CanonicalSchedulingFact,
     pub resident_bytes: usize,
-    // Follow the body Arc, not an ACK or a later metadata replacement.
-    #[serde(skip)]
-    pub _source_material: Option<Arc<BudgetViewGuard>>,
-}
-impl PartialEq for QualifiedSchedulingFact {
-    fn eq(&self, other: &Self) -> bool {
-        self.locator == other.locator
-            && self.fact == other.fact
-            && self.resident_bytes == other.resident_bytes
-    }
 }
 impl QualifiedSchedulingFact {
     pub(crate) fn validate(&self, scope: &InputEvidenceScope) -> Result<()> {
@@ -190,10 +160,6 @@ impl QualifiedSchedulingFact {
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
             "invalid Scheduling digest"
-        );
-        ensure!(
-            self.resident_bytes >= usize::try_from(serialized_bytes(&self.fact)?)?,
-            "Scheduling body estimate incomplete"
         );
         Ok(())
     }
@@ -274,7 +240,6 @@ impl SchedulingCoverage {
             history_limit <= SCHEDULING_HISTORY_WINDOW,
             "Scheduling history request exceeds policy"
         );
-        crate::diagnostics::resource_io::check_active()?;
         for key in required_keys {
             visit(key)?;
         }
@@ -333,7 +298,6 @@ fn extend_selection_keys<'a>(
         if selected.contains(key) {
             continue;
         }
-        crate::diagnostics::resource_io::admit_typed_cloned_value(key)?;
         selected.insert(key.clone());
     }
     Ok(())
@@ -387,11 +351,6 @@ pub(crate) struct ResidentSchedulingDomain {
     record_limit: usize,
     byte_limit: usize,
     budget: Option<InputEvidenceBudgetLedger>,
-    views: Vec<Arc<BudgetViewGuard>>,
-    // Drop owning coverage before releasing its original Context phase.
-    context_material: Option<Arc<BudgetViewGuard>>,
-    // Replacement copies have their own phase; body Arcs still share the source.
-    replacement_material: Option<Arc<BudgetViewGuard>>,
 }
 #[derive(Debug)]
 pub(crate) struct CapturedScheduling {
@@ -399,34 +358,6 @@ pub(crate) struct CapturedScheduling {
     pub revision: u64,
     pub coverage: SchedulingCoverage,
     pub records: Vec<Arc<QualifiedSchedulingFact>>,
-    _views: Vec<Arc<BudgetViewGuard>>,
-    // Drop the captured owning projections before their allocation phase.
-    _capture_material: Option<Arc<BudgetViewGuard>>,
-}
-
-fn admit_capture_vec<T>(capacity: usize) -> Result<()> {
-    let bytes = capacity
-        .checked_mul(std::mem::size_of::<T>())
-        .and_then(|n| n.checked_add(128))
-        .context("Scheduling capture vector bytes overflow")?;
-    let records = capacity
-        .checked_add(1)
-        .context("Scheduling capture vector records overflow")?;
-    crate::diagnostics::resource_io::charge_owned_metadata(u64::try_from(bytes)?, records)?;
-    Ok(())
-}
-
-fn insert_validation_reference<'a, T: Ord + ?Sized>(
-    selected: &mut BTreeSet<&'a T>,
-    value: &'a T,
-) -> Result<bool> {
-    if selected.contains(value) {
-        return Ok(false);
-    }
-    // Only the borrowed cell/node is allocated, not the referenced key/body.
-    // Keep the existing 128-byte metadata envelope and phase eightfold allowance.
-    crate::diagnostics::resource_io::charge_owned_metadata(128, 1)?;
-    Ok(selected.insert(value))
 }
 
 impl ResidentSchedulingDomain {
@@ -472,7 +403,6 @@ impl ResidentSchedulingDomain {
                 record.locator.revision <= coverage.revision,
                 "Scheduling fact revision exceeds its domain"
             );
-            crate::diagnostics::resource_io::admit_typed_cloned_value(&record.locator.key)?;
             ensure!(
                 map.insert(record.locator.key.clone(), record).is_none(),
                 "duplicate Scheduling body"
@@ -509,9 +439,6 @@ impl ResidentSchedulingDomain {
             record_limit,
             byte_limit,
             budget: None,
-            views: Vec::new(),
-            context_material: None,
-            replacement_material: None,
         };
         domain.validate()?;
         Ok(domain)
@@ -538,38 +465,11 @@ impl ResidentSchedulingDomain {
         SchedulingCoverage,
         Arc<BTreeMap<SchedulingKey, Arc<QualifiedSchedulingFact>>>,
     )> {
-        // Move the owned map into the ACK. Only its shared ownership header
-        // is new; no body-slot Vec or key copy is constructed.
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(
-                std::mem::size_of::<BTreeMap<SchedulingKey, Arc<QualifiedSchedulingFact>>>()
-                    + 2 * std::mem::size_of::<usize>(),
-            )?,
-            1,
-        )?;
         Ok((self.coverage, Arc::new(self.records)))
     }
     pub(crate) fn with_budget(mut self, budget: InputEvidenceBudgetLedger) -> Result<Self> {
         self.budget = Some(budget);
-        self.refresh_views()?;
         Ok(self)
-    }
-    pub(crate) fn with_context_material(mut self, material: Option<Arc<BudgetViewGuard>>) -> Self {
-        self.context_material = material;
-        self
-    }
-    pub(crate) fn candidate_budget_view(&self) -> Result<Option<Arc<BudgetViewGuard>>> {
-        self.budget
-            .as_ref()
-            .map(|b| {
-                b.register_scheduling_view(
-                    &self.scope,
-                    InputMemoryCategory::Candidate,
-                    self.records.values(),
-                )
-                .map_err(anyhow::Error::from)
-            })
-            .transpose()
     }
     fn optional_pruned(&self, key: &SchedulingKey) -> bool {
         self.coverage.availability(key) == Some(SchedulingAvailability::Pruned)
@@ -595,7 +495,6 @@ impl ResidentSchedulingDomain {
                         .iter()
                         .any(|key| key.family == SchedulingFamily::Timer && key.id == w.timer_id)
                     {
-                        crate::diagnostics::resource_io::admit_typed_cloned_value(&w.timer_id)?;
                         keys.insert(SchedulingKey::new(SchedulingFamily::Timer, &w.timer_id));
                     }
                 }
@@ -613,7 +512,6 @@ impl ResidentSchedulingDomain {
             .filter(|r| keys.contains(&r.locator.key))
         {
             if let CanonicalSchedulingFact::TimerWake(w) = &record.fact {
-                crate::diagnostics::resource_io::admit_typed_cloned_value(&w.timer_id)?;
                 let parent = self
                     .lookup(&SchedulingKey::new(SchedulingFamily::Timer, &w.timer_id))?
                     .context("Scheduling Wake has no qualified Timer body")?;
@@ -629,24 +527,18 @@ impl ResidentSchedulingDomain {
         match self.coverage.availability(key) {
             Some(SchedulingAvailability::Absent) => Ok(None),
             Some(SchedulingAvailability::Pruned) => {
-                crate::diagnostics::resource_io::admit_typed_cloned_value(key)?;
                 Err(SchedulingReadError::Pruned(key.clone()).into())
             }
             Some(SchedulingAvailability::HistoricalUnavailable) => {
-                crate::diagnostics::resource_io::admit_typed_cloned_value(key)?;
                 Err(SchedulingReadError::HistoricalUnavailable(key.clone()).into())
             }
             Some(SchedulingAvailability::Present) if self.records.contains_key(key) => {
                 Ok(self.records.get(key))
             }
-            _ => {
-                crate::diagnostics::resource_io::admit_typed_cloned_value(key)?;
-                Err(SchedulingReadError::NeedsPreparation(key.clone()).into())
-            }
+            _ => Err(SchedulingReadError::NeedsPreparation(key.clone()).into()),
         }
     }
     fn validate(&self) -> Result<()> {
-        crate::diagnostics::resource_io::check_active()?;
         let ordered = self
             .coverage
             .observations
@@ -660,7 +552,7 @@ impl ResidentSchedulingDomain {
                 previous = Some(&o.key);
                 distinct
             } else {
-                insert_validation_reference(&mut unique, &o.key)?
+                unique.insert(&o.key)
             };
             ensure!(distinct, "duplicate Scheduling observation");
             ensure!(
@@ -693,7 +585,7 @@ impl ResidentSchedulingDomain {
                 CanonicalSchedulingFact::TimerWake(x) => {
                     self.coverage.pending_wakes.contains(key)
                         && x.status == SchedulingWakeStatus::Pending
-                        && insert_validation_reference(&mut wake_timers, &x.timer_id)?
+                        && wake_timers.insert(&x.timer_id)
                 }
                 CanonicalSchedulingFact::ExternalTrigger(x) => {
                     self.coverage.active_triggers.contains(key)
@@ -710,7 +602,6 @@ impl ResidentSchedulingDomain {
             .visit_roots(true, 0, &self.coverage.required_keys, |key| {
                 if let Some(record) = self.lookup(key)? {
                     if let CanonicalSchedulingFact::TimerWake(wake) = &record.fact {
-                        crate::diagnostics::resource_io::admit_typed_cloned_value(&wake.timer_id)?;
                         let parent = self
                             .lookup(&SchedulingKey::new(SchedulingFamily::Timer, &wake.timer_id))?
                             .context("Scheduling Wake has no qualified Timer body")?;
@@ -730,63 +621,6 @@ impl ResidentSchedulingDomain {
                 }
             }
         }
-        let _bytes = self.records.values().try_fold(
-            metadata_bytes(&self.scope, &self.coverage, self.records.len())?,
-            |n, r| {
-                n.checked_add(u64::try_from(r.resident_bytes)?)
-                    .context("Scheduling byte overflow")
-            },
-        )?;
-
-        Ok(())
-    }
-    fn is_live_view_key(&self, key: &SchedulingKey) -> bool {
-        self.coverage.active_timers.contains(key)
-            || self.coverage.pending_wakes.contains(key)
-            || self.coverage.active_triggers.contains(key)
-            || (key.family == SchedulingFamily::Timer
-                && self.coverage.pending_wakes.iter().any(|wake_key| {
-                    self.records.get(wake_key).is_some_and(|record| {
-                        matches!(&record.fact, CanonicalSchedulingFact::TimerWake(wake)
-                            if wake.timer_id == key.id)
-                    })
-                }))
-    }
-    fn refresh_views(&mut self) -> Result<()> {
-        crate::diagnostics::resource_io::check_active()?;
-        let Some(b) = &self.budget else { return Ok(()) };
-        // Bootstrap already validates live bodies and each wake's qualified parent.
-        // Budget classification borrows those indexes instead of owning a worklist.
-        self.views = vec![
-            b.register_scheduling_view(
-                &self.scope,
-                InputMemoryCategory::Current,
-                self.records
-                    .iter()
-                    .filter(|(k, _)| self.is_live_view_key(k))
-                    .map(|(_, v)| v),
-            )?,
-            b.register_scheduling_view(
-                &self.scope,
-                InputMemoryCategory::History,
-                self.records
-                    .iter()
-                    .filter(|(k, _)| !self.is_live_view_key(k))
-                    .map(|(_, v)| v),
-            )?,
-            b.register_owned_bytes(
-                &self.scope,
-                InputMemoryCategory::Current,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: metadata_bytes(
-                        &self.scope,
-                        &self.coverage,
-                        self.records.len(),
-                    )?,
-                },
-            )?,
-        ];
         Ok(())
     }
     pub(crate) fn with_committed(&self, delta: &CommittedSchedulingDelta) -> Result<Self> {
@@ -800,53 +634,10 @@ impl ResidentSchedulingDomain {
             delta.base_revision == self.coverage.revision,
             SchedulingReadError::RevisionMismatch
         );
-        let material = self
-            .budget
-            .as_ref()
-            .map(|budget| {
-                crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(
-                    budget,
-                    &self.scope,
-                )
-            })
-            .transpose()?;
-        let _resource_io = material.as_ref().map(|material| material.enter());
-        let _candidate = self
-            .budget
-            .as_ref()
-            .map(|b| {
-                b.register_scheduling_view(
-                    &self.scope,
-                    InputMemoryCategory::Candidate,
-                    delta.records.values(),
-                )
-            })
-            .transpose()?;
-        let delta_metadata = metadata_bytes(&self.scope, &delta.coverage, delta.records.len())?;
-        let _metadata = self
-            .budget
-            .as_ref()
-            .map(|b| {
-                b.register_owned_bytes(
-                    &self.scope,
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: delta_metadata,
-                    },
-                )
-            })
-            .transpose()?;
-        admit_capture_vec::<Arc<QualifiedSchedulingFact>>(delta.records.len())?;
         let records = delta
             .records
             .values()
             .map(|r| {
-                // Domain revisions advance on every registering
-                // transaction, but an unchanged body keeps its qualified
-                // identity: reuse the previously qualified Arc whenever the
-                // body digests and fact match, so resident memory and its
-                // source material are shared instead of rebuilt (#4708).
                 self.records
                     .get(&r.locator.key)
                     .filter(|old| {
@@ -859,8 +650,6 @@ impl ResidentSchedulingDomain {
                     .unwrap_or_else(|| r.clone())
             })
             .collect();
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&self.scope)?;
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&delta.coverage)?;
         let mut next = Self::bootstrap(
             self.scope.clone(),
             delta.coverage.clone(),
@@ -869,31 +658,12 @@ impl ResidentSchedulingDomain {
             self.byte_limit,
         )?;
         next.budget = self.budget.clone();
-        next.context_material = self.context_material.clone();
-        next.refresh_views()?;
-        next.replacement_material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?;
         Ok(next)
     }
-    fn capture_request_metadata(&self, request: &SchedulingCaptureRequest) -> Result<u64> {
-        crate::diagnostics::resource_io::check_active()?;
-        let request_bytes = serialized_bytes(&request.required_keys)?
-            .checked_mul(4)
-            .context("Scheduling capture selector overflow")?;
-
-        let capture_metadata = metadata_bytes(&self.scope, &self.coverage, self.records.len())?
-            .checked_add(request_bytes)
-            .context("Scheduling capture metadata overflow")?;
-
-        Ok(capture_metadata)
-    }
-    /// Readiness borrows the same qualified roots and Wake parents. Only the
-    /// actual consumer constructs and admits the owning capture.
     pub(crate) fn validate_capture_request(
         &self,
         request: &SchedulingCaptureRequest,
     ) -> Result<()> {
-        self.capture_request_metadata(request)?;
         for key in &request.required_keys {
             self.lookup(key)?;
         }
@@ -901,7 +671,6 @@ impl ResidentSchedulingDomain {
             if self.optional_pruned(key) { return Ok(()); }
             if let Some(record) = self.lookup(key)? {
                 if let CanonicalSchedulingFact::TimerWake(wake) = &record.fact {
-                    crate::diagnostics::resource_io::admit_typed_cloned_value(&wake.timer_id)?;
                     let parent = self.lookup(&SchedulingKey::new(SchedulingFamily::Timer, &wake.timer_id))?
                         .context("Scheduling Wake has no qualified Timer body")?;
                     ensure!(matches!(&parent.fact, CanonicalSchedulingFact::Timer(timer) if timer.id == wake.timer_id), "Scheduling Wake parent family differs");
@@ -911,21 +680,6 @@ impl ResidentSchedulingDomain {
         })
     }
     pub(crate) fn capture(&self, request: &SchedulingCaptureRequest) -> Result<CapturedScheduling> {
-        let capture_metadata = self.capture_request_metadata(request)?;
-        let metadata = self
-            .budget
-            .as_ref()
-            .map(|b| {
-                b.register_owned_bytes(
-                    &self.scope,
-                    InputMemoryCategory::Pins,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: capture_metadata,
-                    },
-                )
-            })
-            .transpose()?;
         for key in &request.required_keys {
             self.lookup(key)?;
         }
@@ -934,72 +688,19 @@ impl ResidentSchedulingDomain {
             request.history_limit,
             &request.required_keys,
         )?)?;
-        admit_capture_vec::<Arc<QualifiedSchedulingFact>>(selected.len())?;
         let mut records = Vec::with_capacity(selected.len());
         records.extend(selected.iter().filter_map(|k| self.records.get(k).cloned()));
         let coverage =
             capture_coverage::clone_selected_coverage(&self.coverage, request, &selected)?;
-        let view_capacity = usize::from(self.context_material.is_some())
-            + usize::from(self.replacement_material.is_some())
-            + 2 * usize::from(self.budget.is_some());
-        admit_capture_vec::<Arc<BudgetViewGuard>>(view_capacity)?;
-        let mut views = Vec::with_capacity(view_capacity);
-        views.extend(self.context_material.iter().cloned());
-        views.extend(self.replacement_material.iter().cloned());
-        if let Some(b) = &self.budget {
-            views.push(metadata.unwrap());
-            views.push(b.register_scheduling_view(
-                &self.scope,
-                InputMemoryCategory::Pins,
-                records.iter(),
-            )?);
-        }
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&self.scope)?;
-        let capture_material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?;
         Ok(CapturedScheduling {
             scope: self.scope.clone(),
             revision: coverage.revision,
             coverage,
             records,
-            _views: views,
-            _capture_material: capture_material,
         })
     }
 }
 impl CapturedScheduling {
-    /// Pure retained selection estimate. This grants no lookup/body authority.
-    pub(crate) fn selected_material_estimate(&self) -> Result<(u64, usize)> {
-        let mut count = self
-            .records
-            .len()
-            .checked_add(self.coverage.active_timers.len())
-            .and_then(|n| n.checked_add(self.coverage.pending_wakes.len()))
-            .and_then(|n| n.checked_add(self.coverage.active_triggers.len()))
-            .and_then(|n| n.checked_add(self.coverage.required_keys.len()))
-            .and_then(|n| n.checked_add(self.coverage.observations.len()))
-            .and_then(|n| n.checked_add(self.coverage.history.len()))
-            .context("Scheduling selected metadata count overflow")?;
-        for history in self.coverage.history.values() {
-            count = count
-                .checked_add(history.keys.len())
-                .and_then(|n| n.checked_add(history.loaded_keys.len()))
-                .context("Scheduling history count overflow")?;
-        }
-        let mut bytes = serialized_bytes(&(&self.scope, &self.coverage))?
-            .checked_add(
-                u64::try_from(count)?
-                    .checked_mul(128)
-                    .context("Scheduling selected slots overflow")?,
-            )
-            .context("Scheduling selected metadata bytes overflow")?;
-        for record in &self.records {
-            bytes = bytes
-                .checked_add(u64::try_from(record.resident_bytes)?)
-                .context("Scheduling selected body bytes overflow")?;
-        }
-        Ok((bytes, count))
-    }
     pub(crate) fn lookup(
         &self,
         key: &SchedulingKey,
@@ -1084,28 +785,4 @@ impl SchedulingCoverage {
         };
         Ok(Some(trigger))
     }
-}
-
-fn metadata_bytes(
-    scope: &InputEvidenceScope,
-    coverage: &SchedulingCoverage,
-    records: usize,
-) -> Result<u64> {
-    serialized_bytes(coverage)?
-        .checked_add(
-            u64::try_from(scope.agent_id.len())?
-                .checked_mul(
-                    u64::try_from(records)?
-                        .checked_add(8)
-                        .context("Scheduling scope map overflow")?,
-                )
-                .context("Scheduling scope bytes overflow")?,
-        )
-        .context("Scheduling scope estimate overflow")?
-        .checked_add(
-            u64::try_from(records)?
-                .checked_mul(128)
-                .context("Scheduling map estimate overflow")?,
-        )
-        .context("Scheduling metadata estimate overflow")
 }

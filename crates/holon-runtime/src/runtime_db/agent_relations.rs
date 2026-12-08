@@ -31,17 +31,12 @@ use holon_storage::codec::timestamp;
 #[cfg(all(test, holon_lib_test_shard = "b"))]
 use rusqlite::params;
 
-const RELATIONS: AgentRelations = AgentRelations {
-    material: super::AGENT_REGISTRY_MATERIAL,
-};
+const RELATIONS: AgentRelations = AgentRelations;
 
-/// The original caller's material view lives through report consumption.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[serde(transparent)]
 pub struct AgentRelationBackfillSnapshot {
     report: AgentRelationBackfillReport,
-    #[serde(skip)]
-    _material: Option<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
 }
 
 impl std::ops::Deref for AgentRelationBackfillSnapshot {
@@ -49,16 +44,6 @@ impl std::ops::Deref for AgentRelationBackfillSnapshot {
 
     fn deref(&self) -> &Self::Target {
         &self.report
-    }
-}
-
-impl Clone for AgentRelationBackfillSnapshot {
-    fn clone(&self) -> Self {
-        let material = self._material.as_ref().map(|guard| guard.fork_owned());
-        Self {
-            report: self.report.clone(),
-            _material: material,
-        }
     }
 }
 
@@ -112,10 +97,7 @@ impl AgentCanonicalRelationRepository<'_> {
     pub fn lineage_children(&self, parent_agent_id: &str) -> Result<AgentLineageChildrenSnapshot> {
         self.db.with_read(|connection| {
             let records = RELATIONS.lineage_children(connection, parent_agent_id)?;
-            Ok(AgentLineageChildrenSnapshot {
-                records,
-                _material: crate::runtime::agent_observation::active_observation_material()?,
-            })
+            Ok(AgentLineageChildrenSnapshot { records })
         })
     }
 
@@ -197,7 +179,6 @@ impl AgentCanonicalRelationRepository<'_> {
             if !issues.is_empty() {
                 report.diagnostic_agents += 1;
                 if report.diagnostics.len() < diagnostic_sample_limit {
-                    RELATIONS.material.reserve_slot(&mut report.diagnostics)?;
                     report.diagnostics.push(AgentRelationBackfillDiagnostic {
                         agent_id,
                         migrated_axes,
@@ -212,10 +193,7 @@ impl AgentCanonicalRelationRepository<'_> {
             self.db
                 .transaction(|tx| RELATIONS.finish_backfill_run(tx, run_id, &report, true))?;
         }
-        Ok(AgentRelationBackfillSnapshot {
-            report,
-            _material: crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?,
-        })
+        Ok(AgentRelationBackfillSnapshot { report })
     }
 }
 
@@ -249,32 +227,4 @@ mod tests;
 
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
-mod material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod identity_task_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
 mod enum_decode_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod diagnostic_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod backfill_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod legacy_relation_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod legacy_policy_material_tests;
-
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-mod lineage_children_material_tests;

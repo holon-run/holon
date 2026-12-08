@@ -1,12 +1,8 @@
 use super::super::load_state_on;
 use super::*;
+use anyhow::Context;
 use holon_domain::execution_protocol::*;
 use rusqlite::Connection;
-
-const UNMETERED: ExecutionReadMaterial = ExecutionReadMaterial {
-    charge_owned_metadata: |_, _| Ok(()),
-    admit_typed_json_payload: |_| Ok(()),
-};
 
 fn state() -> Result<ExecutionProtocolState> {
     let mut state = ExecutionProtocolState::empty("agent-a");
@@ -103,11 +99,11 @@ fn streamed_closure_uses_the_aggregate_invariant_rules_for_every_history_row() -
     let valid = state()?;
     write(&tx, &valid)?;
     assert_eq!(
-        read_closure_rows_tx(&tx, "agent-a", UNMETERED)?.work_items,
+        read_closure_rows_tx(&tx, "agent-a")?.work_items,
         valid.work_items
     );
 
-    assert!(read_closure_rows_tx(&tx, "agent-a", UNMETERED)?
+    assert!(read_closure_rows_tx(&tx, "agent-a")?
         .into_work_items("foreign")
         .is_err());
     for index in 0..13 {
@@ -167,7 +163,7 @@ fn streamed_closure_uses_the_aggregate_invariant_rules_for_every_history_row() -
         );
         write(&tx, &bad)?;
         assert!(
-            read_closure_rows_tx(&tx, "agent-a", UNMETERED).is_err(),
+            read_closure_rows_tx(&tx, "agent-a").is_err(),
             "stream accepted corruption {index}"
         );
     }
@@ -176,7 +172,7 @@ fn streamed_closure_uses_the_aggregate_invariant_rules_for_every_history_row() -
         "UPDATE execution_protocol_attempts SET payload_json='!'",
         [],
     )?;
-    assert!(read_closure_rows_tx(&tx, "agent-a", UNMETERED).is_err());
+    assert!(read_closure_rows_tx(&tx, "agent-a").is_err());
     Ok(())
 }
 #[test]
@@ -209,7 +205,7 @@ fn closure_read_converges_the_retired_needs_repair_outcome_encoding() -> Result<
         ],
     )?;
     assert_eq!(
-        read_closure_rows_tx(&tx, "agent-a", UNMETERED)?.work_items,
+        read_closure_rows_tx(&tx, "agent-a")?.work_items,
         valid.work_items,
         "the retired needs_repair encoding must not break the closure read"
     );
@@ -232,16 +228,15 @@ fn closure_read_converges_the_retired_needs_repair_outcome_encoding() -> Result<
             "outcome-0000"
         ],
     )?;
-    assert!(read_closure_rows_tx(&tx, "agent-a", UNMETERED).is_err());
+    assert!(read_closure_rows_tx(&tx, "agent-a").is_err());
     Ok(())
 }
 #[test]
-fn retained_history_grows_inventory_without_growing_owned_row_material() -> Result<()> {
+fn retained_history_streams_work_items_matching_full_state() -> Result<()> {
     let mut connection = Connection::open_in_memory()?;
     let tx = connection.transaction()?;
     let mut state = state()?;
     write(&tx, &state)?;
-    let baseline = closure_protocol_material_tx(&tx, "agent-a")?;
     let a = state.attempts.values().next().unwrap().clone();
     let o = state.outcomes.values().next().unwrap().clone();
     for index in 1..512 {
@@ -255,51 +250,11 @@ fn retained_history_grows_inventory_without_growing_owned_row_material() -> Resu
         state.outcomes.insert(o.outcome_id.clone(), o);
     }
     write(&tx, &state)?;
-    assert_eq!(closure_protocol_material_tx(&tx, "agent-a")?, baseline);
-    let expected = load_state_on(&tx, "agent-a", UNMETERED)?.context("initialized partition")?;
+    let expected = load_state_on(&tx, "agent-a")?.context("initialized partition")?;
     assert_eq!(
-        read_closure_rows_tx(&tx, "agent-a", UNMETERED)?.work_items,
+        read_closure_rows_tx(&tx, "agent-a")?.work_items,
         expected.work_items
     );
     assert_eq!(expected.attempts.len(), 512);
-    Ok(())
-}
-
-#[test]
-fn owned_map_charges_and_admits_payload_before_decoding() -> Result<()> {
-    let mut connection = Connection::open_in_memory()?;
-    let tx = connection.transaction()?;
-    write(&tx, &state()?)?;
-    for table in [
-        "execution_protocol_attempts",
-        "execution_protocol_work_items",
-    ] {
-        tx.execute(&format!("UPDATE {table} SET payload_json='!'"), [])?;
-    }
-
-    let reject_metadata = ExecutionReadMaterial {
-        charge_owned_metadata: |_, _| Err(std::io::Error::other("metadata denied")),
-        admit_typed_json_payload: |_| panic!("metadata must be admitted first"),
-    };
-    let reject_payload = ExecutionReadMaterial {
-        charge_owned_metadata: |_, _| Ok(()),
-        admit_typed_json_payload: |payload| {
-            assert_eq!(payload, "!");
-            anyhow::bail!("payload denied");
-        },
-    };
-    for (material, expected) in [
-        (reject_metadata, "metadata denied"),
-        (reject_payload, "payload denied"),
-    ] {
-        let full = load_state_on(&tx, "agent-a", material)
-            .err()
-            .context("the full read must reject unadmitted material")?;
-        assert_eq!(full.to_string(), expected);
-        let streamed = read_closure_rows_tx(&tx, "agent-a", material)
-            .err()
-            .context("the streamed read must reject unadmitted material")?;
-        assert_eq!(streamed.to_string(), expected);
-    }
     Ok(())
 }

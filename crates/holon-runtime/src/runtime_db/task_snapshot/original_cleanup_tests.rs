@@ -155,7 +155,6 @@ fn deleting_admitted_task_first_result_and_sparse_ack_share_original_transaction
         let before_coverage = current_coverage(tx, &scope())?.unwrap();
         let pending =
             prepare_upsert_pending_tx(tx, &terminal, &result, TaskResultWriteLimits::default())?;
-        assert!(original_task_result_cleanup_material_tx(tx, &scope(), &keys, &pending)?.bytes > 0);
         let existing = prepare_existing_task_maintenance_tx(tx, &scope(), &keys)?;
         let proof = prepare_original_task_result_cleanup_tx(
             tx,

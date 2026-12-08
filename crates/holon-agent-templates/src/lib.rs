@@ -7,7 +7,7 @@ pub mod templates;
 
 pub type DirectoryEntries<'a> = dyn Iterator<Item = io::Result<DirEntry>> + 'a;
 
-/// Filesystem operations that the runtime measures and admits against its read budget.
+/// Filesystem operations used during agent template and skill discovery.
 pub trait PackageIo: Sync {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
@@ -18,12 +18,6 @@ pub trait PackageIo: Sync {
         path: &Path,
         visit: &mut dyn FnMut(&mut DirectoryEntries<'_>),
     ) -> io::Result<()>;
-
-    fn charge_owned_metadata(&self, bytes: u64, records: usize) -> io::Result<()>;
-    fn check_active_budget(&self) -> anyhow::Result<()>;
-
-    /// Call `parse` once after admission, holding the scratch allowance until it returns.
-    fn with_template_parse_budget(&self, text: &str, parse: &mut dyn FnMut()) -> io::Result<()>;
 }
 
 fn read_dir<T>(
@@ -40,13 +34,8 @@ fn read_dir<T>(
     Ok(result.expect("directory visitor ran after a successful open"))
 }
 
-fn parse_template<T>(io: &dyn PackageIo, text: &str, parse: impl FnOnce() -> T) -> io::Result<T> {
-    let mut parse = Some(parse);
-    let mut result = None;
-    io.with_template_parse_budget(text, &mut || {
-        result = Some(parse.take().expect("template parser called once")());
-    })?;
-    Ok(result.expect("template parser ran after successful budget admission"))
+fn parse_template<T>(_io: &dyn PackageIo, _text: &str, parse: impl FnOnce() -> T) -> io::Result<T> {
+    Ok(parse())
 }
 
 #[cfg(test)]

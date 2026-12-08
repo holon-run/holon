@@ -19,10 +19,7 @@ fn request() -> TaskDomainLoadRequest {
 fn source(
     host: &RuntimeHost,
     with_work: bool,
-) -> Result<(
-    Arc<crate::runtime_db::task_stop::TaskStopRecord>,
-    Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
-)> {
+) -> Result<(Arc<crate::runtime_db::task_stop::TaskStopRecord>, ())> {
     let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
         agent_id: host.config().default_agent_id.clone(),
         identity_incarnation: 1,
@@ -61,11 +58,7 @@ async fn host_incomplete_result_actual_domains_publish_once_after_known_fault() 
         .mutation_owner_for(&scope.agent_id, scope.identity_incarnation)?;
     assert!(owner.capture()?.is_none());
     host.fail_next_external_mutation_publication();
-    let p = PreparedInputTransition::task_stop_result(
-        &source,
-        &request(),
-        &host.inner.input_evidence_budget,
-    )?;
+    let p = PreparedInputTransition::task_stop_result(&source)?;
     assert!(host
         .bridge()
         .commit_task_stop_phase_metadata(p, request())
@@ -78,11 +71,7 @@ async fn host_incomplete_result_actual_domains_publish_once_after_known_fault() 
         "whole ACK must be Known before fault"
     );
     drop(reservation);
-    let p = PreparedInputTransition::task_stop_result(
-        &source,
-        &request(),
-        &host.inner.input_evidence_budget,
-    )?;
+    let p = PreparedInputTransition::task_stop_result(&source)?;
     let read = host
         .bridge()
         .commit_task_stop_phase_metadata(p, request())
@@ -114,7 +103,6 @@ async fn host_incomplete_result_actual_domains_publish_once_after_known_fault() 
         |r| r.get(0),
     )?;
     assert_eq!(count, 1);
-    assert_eq!(host.inner.input_evidence_budget.report()?.pending.count, 1);
     host.shutdown().await?;
     Ok(())
 }
@@ -128,11 +116,7 @@ async fn host_no_state_result_unavailable_releases_only_its_new_ticket_without_r
         "DELETE FROM agent_states WHERE agent_id=?1",
         [&scope.agent_id],
     )?;
-    let p = PreparedInputTransition::task_stop_result(
-        &source,
-        &request(),
-        &host.inner.input_evidence_budget,
-    )?;
+    let p = PreparedInputTransition::task_stop_result(&source)?;
     let read = host
         .bridge()
         .commit_task_stop_phase_metadata(p, request())
@@ -146,7 +130,6 @@ async fn host_no_state_result_unavailable_releases_only_its_new_ticket_without_r
         .bridge()
         .mutation_owner_for(&scope.agent_id, scope.identity_incarnation)?;
     assert!(owner.capture()?.is_none());
-    assert_eq!(host.inner.input_evidence_budget.report()?.pending.count, 0);
     let count: u64 = host.runtime_db().connection()?.query_row(
         "SELECT COUNT(*) FROM messages WHERE evidence_id='frozen-stop-feedback'",
         [],
@@ -164,11 +147,7 @@ async fn host_result_receipt_failure_rolls_back_original_ticket_and_business_the
     let scope = &source.intent.task.scope;
     incomplete(&host, &scope.agent_id)?;
     host.runtime_db().connection()?.execute_batch("CREATE TRIGGER fail_host_stop_phase BEFORE INSERT ON input_mutation_receipts WHEN NEW.command_nonce='original-frozen-result-phase' BEGIN SELECT RAISE(ABORT,'host-stop-receipt-fault'); END;")?;
-    let p = PreparedInputTransition::task_stop_result(
-        &source,
-        &request(),
-        &host.inner.input_evidence_budget,
-    )?;
+    let p = PreparedInputTransition::task_stop_result(&source)?;
     let error = host
         .bridge()
         .commit_task_stop_phase_metadata(p, request())
@@ -180,7 +159,6 @@ async fn host_result_receipt_failure_rolls_back_original_ticket_and_business_the
         .bridge()
         .mutation_owner_for(&scope.agent_id, scope.identity_incarnation)?;
     assert!(owner.capture()?.is_none());
-    assert_eq!(host.inner.input_evidence_budget.report()?.pending.count, 0);
     let count: u64 = host.runtime_db().connection()?.query_row(
         "SELECT COUNT(*) FROM messages WHERE evidence_id='frozen-stop-feedback'",
         [],
@@ -190,11 +168,7 @@ async fn host_result_receipt_failure_rolls_back_original_ticket_and_business_the
     host.runtime_db()
         .connection()?
         .execute_batch("DROP TRIGGER fail_host_stop_phase;")?;
-    let p = PreparedInputTransition::task_stop_result(
-        &source,
-        &request(),
-        &host.inner.input_evidence_budget,
-    )?;
+    let p = PreparedInputTransition::task_stop_result(&source)?;
     host.bridge()
         .commit_task_stop_phase_metadata(p, request())
         .await?;
@@ -214,11 +188,7 @@ async fn cold_started_result_attaches_original_deferred_memory_without_runtime_o
         .bridge()
         .mutation_owner_for(&scope.agent_id, scope.identity_incarnation)?;
     assert!(owner.capture()?.is_none());
-    let p = PreparedInputTransition::task_stop_result(
-        &source,
-        &request(),
-        &host.inner.input_evidence_budget,
-    )?;
+    let p = PreparedInputTransition::task_stop_result(&source)?;
     host.bridge()
         .commit_task_stop_phase_metadata(p, request())
         .await?;
@@ -259,11 +229,7 @@ async fn host_normal_first_phase_ack_keeps_actual_live_query_roles_without_recov
         "normal first ACK begins Ready"
     );
     drop(reservation);
-    let prepared = PreparedInputTransition::task_stop_result(
-        &source,
-        &request(),
-        &host.inner.input_evidence_budget,
-    )?;
+    let prepared = PreparedInputTransition::task_stop_result(&source)?;
     let read = host
         .bridge()
         .commit_task_stop_phase_metadata(prepared, request())

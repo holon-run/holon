@@ -21,9 +21,7 @@ const SOURCE_HEAD: &str = "SELECT evidence_id,input_evidence_revision,content_ha
         WHEN 'running' THEN 'running' WHEN 'cancelling' THEN 'cancelling'
         WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed'
         WHEN 'cancelled' THEN 'cancelled' WHEN 'interrupted' THEN 'interrupted'
-        ELSE 'queued' END,
-    length(CAST(evidence_id AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)
-        +COALESCE(length(CAST(task_status AS BLOB)),0)+256
+        ELSE 'queued' END
     FROM source";
 const SOURCE_COLUMNS: &str = "m.evidence_id,m.input_evidence_revision,m.content_hash,
     COALESCE(CASE WHEN json_valid(m.payload_json) THEN CASE WHEN
@@ -44,26 +42,17 @@ pub(super) fn message_source_task_id(message: &crate::types::MessageEnvelope) ->
     }
 }
 
-/// Finite normalized headers only. The original Task loader supplies actual
-/// Host + combined Memory accounting through this callback before any String.
+/// Finite normalized headers only.
 pub(super) fn observe_output_heads_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     tasks: &[&TaskFactLocator],
-    mut charge: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskOutputCoverage> {
     let mut timing = crate::diagnostics::attribution::TASK_OUTPUT_HEADS.start();
     timing.rows(tasks.len());
     // SQLite sorts NULL sequences last in DESC order.
     // Keep the all-Message window (including unrelated acknowledgements), but
     // limit scalar extraction to its bounded canonical keys.
-    charge(
-        std::mem::size_of::<(&str, [Option<usize>; 2])>()
-            .checked_add(64)
-            .and_then(|size| size.checked_mul(tasks.len()))
-            .context("Task output window selectors overflow")?,
-        0,
-    )?;
     let mut recent_heads = BTreeMap::new();
     for task in tasks {
         ensure!(
@@ -103,7 +92,6 @@ pub(super) fn observe_output_heads_tx(
             break;
         }
         let id = repositories::borrowed_payload(row)?;
-        charge(id.len() + 128, 1)?;
         if let Some(task) = row.get_ref(1)?.as_str_or_null()? {
             if let Some(heads) = recent_heads.get_mut(task) {
                 if let Some(result) = row.get::<_, Option<bool>>(2)? {
@@ -146,7 +134,7 @@ pub(super) fn observe_output_heads_tx(
             let row = rows
                 .next()?
                 .context("Task output window source disappeared")?;
-            Some(read_source_head(row, scope, place, &mut charge)?)
+            Some(read_source_head(row, scope, place)?)
         } else {
             let mut selected = None;
             for (result, place) in [
@@ -160,13 +148,12 @@ pub(super) fn observe_output_heads_tx(
                     result,
                 ])?;
                 if let Some(row) = rows.next()? {
-                    selected = Some(read_source_head(row, scope, place, &mut charge)?);
+                    selected = Some(read_source_head(row, scope, place)?);
                     break;
                 }
             }
             selected
         };
-        charge(read_preparation::encoded_metadata_bytes(task)? + 128, 1)?;
         let observed = TaskOutputHeadObservation {
             task: (*task).clone(),
             source: selected,
@@ -187,9 +174,7 @@ fn read_source_head(
     row: &rusqlite::Row<'_>,
     scope: &InputEvidenceScope,
     place: TaskOutputSourcePlace,
-    charge: &mut impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskOutputSourceHead> {
-    charge(row.get(4)?, 1)?;
     let digest = row
         .get_ref(2)?
         .as_str()?

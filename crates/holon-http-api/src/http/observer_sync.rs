@@ -12,7 +12,6 @@ pub(crate) use holon_client::wire::{
     AgentEventWindow, AgentLatestBrief, AgentRosterEntry, AgentRosterSnapshot,
 };
 
-use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -40,9 +39,6 @@ use axum::http::{HeaderMap, StatusCode};
 #[cfg(test)]
 #[path = "observer_sync/projection_decode_tests.rs"]
 mod projection_decode_tests;
-#[cfg(test)]
-#[path = "observer_sync/roster_material_tests.rs"]
-mod roster_material_tests;
 
 pub(crate) const ROSTER_SNAPSHOT_CAPABILITY: &str = "agents.roster-snapshot.v1";
 pub(crate) const PROJECTION_SNAPSHOT_CAPABILITY: &str = "agents.projection-snapshot.v1";
@@ -339,69 +335,39 @@ pub async fn agent_roster_snapshot(
                             .extension("max_agents", limits.max_agents),
                         )));
                     }
-                    // Keep the original synchronous read phase through wire assembly
-                    // and serialization. Before this move, rejection drops the holder
-                    // last as part of the original snapshot.
-                    let _material = snapshot._material;
-                    let agent_materials = snapshot.agent_materials;
-                    let acquisition = snapshot.acquisition;
-                    let snapshot = acquisition
-                        .read(|| {
-                            crate::diagnostics::resource_io::charge_owned_metadata(
-                                u64::try_from(
-                                    snapshot
-                                        .agents
-                                        .len()
-                                        .checked_mul(std::mem::size_of::<AgentRosterEntry>())
-                                        .context("observer roster slots overflow")?
-                                        .checked_add(256)
-                                        .context("observer roster framing overflow")?,
-                                )?,
-                                snapshot.agents.len() + 1,
-                            )?;
-                            let visibility_scope_id = observer_visibility_scope_for(
-                                &snapshot.runtime_id,
-                                &principal,
-                                entitlement,
-                                snapshot.visibility_policy_generation,
-                            );
-                            let snapshot = AgentRosterSnapshot {
-                                contract_version: AGENT_ROSTER_SNAPSHOT_CONTRACT_VERSION,
-                                runtime_id: snapshot.runtime_id,
-                                event_log_epoch: snapshot.event_log_epoch,
-                                visibility_scope_id,
-                                agents: snapshot
-                                    .agents
-                                    .into_iter()
-                                    .map(|entry| AgentRosterEntry {
-                                        agent: entry.agent,
-                                        event_window: AgentEventWindow {
-                                            event_head_seq: entry.event_head_seq,
-                                            oldest_retained_seq: entry.oldest_retained_seq,
-                                        },
-                                        latest_brief: entry.latest_brief.map(|brief| {
-                                            AgentLatestBrief {
-                                                brief_id: brief.brief_id,
-                                                created_event_seq: brief.created_event_seq,
-                                                created_at: brief.created_at,
-                                                preview: brief.preview,
-                                            }
-                                        }),
-                                    })
-                                    .collect(),
-                            };
-                            Ok(snapshot)
-                        })
+                    let visibility_scope_id = observer_visibility_scope_for(
+                        &snapshot.runtime_id,
+                        &principal,
+                        entitlement,
+                        snapshot.visibility_policy_generation,
+                    );
+                    let snapshot = AgentRosterSnapshot {
+                        contract_version: AGENT_ROSTER_SNAPSHOT_CONTRACT_VERSION,
+                        runtime_id: snapshot.runtime_id,
+                        event_log_epoch: snapshot.event_log_epoch,
+                        visibility_scope_id,
+                        agents: snapshot
+                            .agents
+                            .into_iter()
+                            .map(|entry| AgentRosterEntry {
+                                agent: entry.agent,
+                                event_window: AgentEventWindow {
+                                    event_head_seq: entry.event_head_seq,
+                                    oldest_retained_seq: entry.oldest_retained_seq,
+                                },
+                                latest_brief: entry.latest_brief.map(|brief| AgentLatestBrief {
+                                    brief_id: brief.brief_id,
+                                    created_event_seq: brief.created_event_seq,
+                                    created_at: brief.created_at,
+                                    preview: brief.preview,
+                                }),
+                            })
+                            .collect(),
+                    };
+                    let agent_count = snapshot.agents.len();
+                    let bytes = crate::host::observer_json_bytes(&snapshot)
                         .map_err(error_response)
                         .map_err(ProjectionFailure::from)?;
-                    let agent_count = snapshot.agents.len();
-                    let bytes = crate::host::observer_json_bytes_with_sources(
-                        &snapshot,
-                        acquisition,
-                        agent_materials,
-                    )
-                    .map_err(error_response)
-                    .map_err(ProjectionFailure::from)?;
                     if bytes.len() > limits.max_serialized_bytes {
                         return Err(ProjectionFailure::from(http_error(
                             StatusCode::PAYLOAD_TOO_LARGE,
@@ -575,94 +541,67 @@ pub async fn agent_projection_snapshot(
                                 ),
                             )));
                         };
-                        // Keep the original synchronous read phase through wire assembly
-                        // and serialization, including either failure path.
-                        let _material = snapshot._material;
-                        let acquisition = snapshot.acquisition;
-                        let snapshot = acquisition
-                            .read(|| {
-                                crate::diagnostics::resource_io::charge_owned_metadata(
-                                    u64::try_from(
-                                        snapshot
-                                            .hydration_references
-                                            .len()
-                                            .checked_mul(std::mem::size_of::<AgentHydrationKey>())
-                                            .and_then(|size| size.checked_add(256))
-                                            .context("observer projection framing overflow")?,
-                                    )?,
-                                    snapshot.hydration_references.len() + 1,
-                                )?;
-                                let visibility_scope_id = observer_visibility_scope_for(
-                                    &snapshot.runtime_id,
-                                    &principal,
-                                    entitlement,
-                                    snapshot.visibility_policy_generation,
-                                );
-                                let snapshot = AgentProjectionSnapshot {
-                                    contract_version: AGENT_PROJECTION_SNAPSHOT_CONTRACT_VERSION,
-                                    runtime_id: snapshot.runtime_id,
-                                    event_log_epoch: snapshot.event_log_epoch,
-                                    visibility_scope_id,
-                                    agent_id: snapshot.agent_id,
-                                    snapshot_through_seq: snapshot.snapshot_through_seq,
-                                    event_head_seq: snapshot.event_head_seq,
-                                    oldest_retained_seq: snapshot.oldest_retained_seq,
-                                    projection: AgentCanonicalProjection {
-                                        agent: snapshot.agent,
-                                        relations: snapshot.canonical_relations,
-                                        current_work_item: snapshot.current_work_item.map(
-                                            |work_item| AgentWorkItemAnchor {
-                                                work_item_id: work_item.work_item_id,
-                                                state: work_item.state,
-                                                plan_status: work_item.plan_status,
-                                                revision: work_item.revision,
-                                                updated_at: work_item.updated_at,
-                                            },
-                                        ),
-                                        conversation: ConversationRevisionAnchors {
-                                            latest_message_id: snapshot
-                                                .conversation
-                                                .latest_message_id,
-                                            latest_transcript_entry_id: snapshot
-                                                .conversation
-                                                .latest_transcript_entry_id,
-                                        },
-                                        latest_brief: snapshot.latest_brief.map(|brief| {
-                                            AgentLatestBrief {
-                                                brief_id: brief.brief_id,
-                                                created_event_seq: brief.created_event_seq,
-                                                created_at: brief.created_at,
-                                                preview: brief.preview,
-                                            }
-                                        }),
-                                        hydration_tombstones: Vec::new(),
-                                        hydration_references: snapshot
-                                            .hydration_references
-                                            .into_iter()
-                                            .map(|reference| {
-                                                AgentHydrationKey {
-                                record_kind: match reference.record_kind {
-                                    crate::host::ObserverSyncRecordKindData::Message => {
-                                        ObserverSyncRecordKind::Message
+                        let visibility_scope_id = observer_visibility_scope_for(
+                            &snapshot.runtime_id,
+                            &principal,
+                            entitlement,
+                            snapshot.visibility_policy_generation,
+                        );
+                        let snapshot = AgentProjectionSnapshot {
+                            contract_version: AGENT_PROJECTION_SNAPSHOT_CONTRACT_VERSION,
+                            runtime_id: snapshot.runtime_id,
+                            event_log_epoch: snapshot.event_log_epoch,
+                            visibility_scope_id,
+                            agent_id: snapshot.agent_id,
+                            snapshot_through_seq: snapshot.snapshot_through_seq,
+                            event_head_seq: snapshot.event_head_seq,
+                            oldest_retained_seq: snapshot.oldest_retained_seq,
+                            projection: AgentCanonicalProjection {
+                                agent: snapshot.agent,
+                                relations: snapshot.canonical_relations,
+                                current_work_item: snapshot.current_work_item.map(|work_item| {
+                                    AgentWorkItemAnchor {
+                                        work_item_id: work_item.work_item_id,
+                                        state: work_item.state,
+                                        plan_status: work_item.plan_status,
+                                        revision: work_item.revision,
+                                        updated_at: work_item.updated_at,
                                     }
-                                    crate::host::ObserverSyncRecordKindData::Brief => {
-                                        ObserverSyncRecordKind::Brief
-                                    }
-                                    crate::host::ObserverSyncRecordKindData::TranscriptEntry => {
-                                        ObserverSyncRecordKind::TranscriptEntry
-                                    }
+                                }),
+                                conversation: ConversationRevisionAnchors {
+                                    latest_message_id: snapshot.conversation.latest_message_id,
+                                    latest_transcript_entry_id: snapshot
+                                        .conversation
+                                        .latest_transcript_entry_id,
                                 },
-                                record_id: reference.record_id,
-                            }
-                                            })
-                                            .collect(),
-                                    },
-                                };
-                                Ok(snapshot)
-                            })
-                            .map_err(error_response)
-                            .map_err(ProjectionFailure::from)?;
-                        let bytes = crate::host::observer_json_bytes(&snapshot, acquisition)
+                                latest_brief: snapshot.latest_brief.map(|brief| AgentLatestBrief {
+                                    brief_id: brief.brief_id,
+                                    created_event_seq: brief.created_event_seq,
+                                    created_at: brief.created_at,
+                                    preview: brief.preview,
+                                }),
+                                hydration_tombstones: Vec::new(),
+                                hydration_references: snapshot
+                                    .hydration_references
+                                    .into_iter()
+                                    .map(|reference| AgentHydrationKey {
+                                        record_kind: match reference.record_kind {
+                                            crate::host::ObserverSyncRecordKindData::Message => {
+                                                ObserverSyncRecordKind::Message
+                                            }
+                                            crate::host::ObserverSyncRecordKindData::Brief => {
+                                                ObserverSyncRecordKind::Brief
+                                            }
+                                            crate::host::ObserverSyncRecordKindData::TranscriptEntry => {
+                                                ObserverSyncRecordKind::TranscriptEntry
+                                            }
+                                        },
+                                        record_id: reference.record_id,
+                                    })
+                                    .collect(),
+                            },
+                        };
+                        let bytes = crate::host::observer_json_bytes(&snapshot)
                             .map_err(error_response)
                             .map_err(ProjectionFailure::from)?;
                         if bytes.len() > limits.max_serialized_bytes {
@@ -1314,15 +1253,7 @@ mod tests {
         #[tokio::test]
         async fn lineage_children_snapshot_survives_host_clone_and_detail_http(
         ) -> anyhow::Result<()> {
-            use crate::{
-                config::StateMemoryLimits,
-                diagnostics::resource_io::ResourceReadMaterial,
-                runtime::{
-                    input_evidence_budget::InputEvidenceBudgetLedger,
-                    resident_input_evidence::InputEvidenceScope,
-                },
-                types::AgentDetail,
-            };
+            use crate::types::AgentDetail;
             let (_home, host) = projection_test_host().await;
             let empty = host.operator_agent_detail("web").unwrap();
             let empty_wire = serde_json::to_value(&empty)?;
@@ -1340,57 +1271,27 @@ mod tests {
             host.runtime_db().agent_identities().upsert(&child)?;
             let baseline = host.operator_agent_detail("web").unwrap();
             assert_eq!(baseline.lineage_children.len(), 1);
-            assert!(baseline.lineage_children._material.is_none());
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let scope = InputEvidenceScope {
-                agent_id: "lineage-detail-host".into(),
-                identity_incarnation: 1,
-            };
-            let phase = ResourceReadMaterial::new(&ledger, &scope)?;
-            let holder = phase.guard()?;
-            let detail = {
-                let _entry = phase.enter();
-                host.operator_agent_detail("web").unwrap()
-            };
-            assert_eq!(detail, baseline);
-            assert!(crate::runtime::agent_observation::same_observation_guard(
-                detail.lineage_children._material.as_ref().unwrap(),
-                &holder
-            ));
-            let used = phase.finish()?.0;
-            let cloned = detail.clone();
-            assert_eq!(cloned, detail);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used * 2);
-            drop((phase, holder, detail));
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used);
-            // Axum Json borrows the typed snapshot while serializing, then drops it.
+            let cloned = baseline.clone();
+            assert_eq!(cloned, baseline);
             let response = axum::response::IntoResponse::into_response(axum::Json(cloned));
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, 0);
             let body = to_bytes(response.into_body(), usize::MAX).await?;
             let decoded: AgentDetail = serde_json::from_slice(&body)?;
             assert_eq!(decoded, baseline);
-            assert!(decoded.lineage_children._material.is_none());
             let value: serde_json::Value = serde_json::from_slice(&body)?;
             assert!(value["lineage_children"].is_array());
             assert!(!String::from_utf8(body.to_vec())?.contains("_material"));
 
-            let phase = ResourceReadMaterial::new(&ledger, &scope)?;
             let app = crate::http::router(AppState::for_tcp(host));
-            let response = {
-                let _entry = phase.enter();
-                app.oneshot(
+            let response = app
+                .oneshot(
                     Request::builder()
                         .uri("/api/control/agents/web/detail")
                         .body(Body::empty())?,
                 )
-                .await?
-            };
+                .await?;
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), usize::MAX).await?;
             assert_eq!(serde_json::from_slice::<AgentDetail>(&body)?, baseline);
-            assert!(phase.finish()?.0 > (scope.agent_id.len() as u64 + 256) * 8);
-            drop(phase);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, 0);
             Ok(())
         }
 
@@ -1461,41 +1362,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn projection_snapshot_host_retains_original_phase_and_releases_failed_assembly() {
-            use crate::{
-                config::StateMemoryLimits,
-                diagnostics::resource_io::ResourceReadMaterial,
-                runtime::{
-                    input_evidence_budget::InputEvidenceBudgetLedger,
-                    resident_input_evidence::InputEvidenceScope,
-                },
-            };
-
+        async fn projection_snapshot_host_rejects_corrupt_agent_state_payload() {
             let (_home, host) = projection_test_host().await;
             let baseline = host.agent_projection_snapshot("web").unwrap().unwrap();
-            assert!(baseline._material.is_some());
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default()).unwrap();
-            let scope = InputEvidenceScope {
-                agent_id: "projection-host".into(),
-                identity_incarnation: 1,
-            };
-            let phase = ResourceReadMaterial::new(&ledger, &scope).unwrap();
-            let holder = phase.guard().unwrap();
-            let snapshot = {
-                let _entry = phase.enter();
-                host.agent_projection_snapshot("web").unwrap().unwrap()
-            };
-            assert_eq!(snapshot, baseline);
-            assert!(Arc::ptr_eq(snapshot._material.as_ref().unwrap(), &holder));
-            assert!(ResourceReadMaterial::active_guard().unwrap().is_none());
-            let used = phase.finish().unwrap().0;
-            let cloned = snapshot.clone();
-            assert_eq!(cloned, snapshot);
-            assert!(!Arc::ptr_eq(cloned._material.as_ref().unwrap(), &holder));
-            assert_eq!(
-                ledger.report_for_http_test().unwrap().observed_bytes,
-                used * 2
-            );
+            let cloned = baseline.clone();
+            assert_eq!(cloned, baseline);
 
             host.runtime_db()
                 .connection()
@@ -1507,42 +1378,20 @@ mod tests {
                     [],
                 )
                 .unwrap();
-            {
-                let _entry = phase.enter();
-                let error = host.agent_projection_snapshot("web").unwrap_err();
-                assert!(
-                    format!("{error:#}").contains("unreadable projection agent state payload"),
-                    "{error:#}",
-                );
-                assert!(Arc::ptr_eq(
-                    &ResourceReadMaterial::active_guard().unwrap().unwrap(),
-                    &holder,
-                ));
-            }
-            assert!(phase.finish().unwrap().0 > used);
-            // Host failure releases its temporary raw holder, not successful
-            // prior ownership or the original phase's cumulative charges.
-            drop((phase, holder, snapshot));
-            assert_eq!(ledger.report_for_http_test().unwrap().observed_bytes, used);
+            let error = host.agent_projection_snapshot("web").unwrap_err();
+            assert!(
+                format!("{error:#}").contains("unreadable projection agent state payload"),
+                "{error:#}",
+            );
             assert_eq!(cloned.runtime_id, baseline.runtime_id);
-            drop(cloned);
-            assert_eq!(ledger.report_for_http_test().unwrap().observed_bytes, 0);
         }
 
         #[tokio::test]
-        async fn projection_snapshot_typed_relation_material_survives_host_and_serialization(
+        async fn projection_snapshot_typed_relation_survives_host_and_serialization(
         ) -> anyhow::Result<()> {
-            use crate::{
-                config::StateMemoryLimits,
-                diagnostics::resource_io::ResourceReadMaterial,
-                runtime::{
-                    input_evidence_budget::InputEvidenceBudgetLedger,
-                    resident_input_evidence::InputEvidenceScope,
-                },
-                types::{
-                    AgentMessagePolicyRecord, AgentMessagePolicyRule, AgentMessagePrincipalKind,
-                    AgentPolicyEffect,
-                },
+            use crate::types::{
+                AgentMessagePolicyRecord, AgentMessagePolicyRule, AgentMessagePrincipalKind,
+                AgentPolicyEffect,
             };
             let (_home, host) = projection_test_host().await;
             let policy = AgentMessagePolicyRecord {
@@ -1563,78 +1412,27 @@ mod tests {
                         effect: AgentPolicyEffect::Deny,
                     },
                 ],
-                // Typed SQL relation timestamps have millisecond precision.
                 created_at: chrono::DateTime::from_timestamp_millis(1_760_000_000_123).unwrap(),
             };
             host.runtime_db()
                 .agent_canonical_relations()
                 .upsert_message_policy(&policy)?;
-            let baseline = host.agent_projection_snapshot("web")?.unwrap();
+            let snapshot = host.agent_projection_snapshot("web")?.unwrap();
             assert_eq!(
-                baseline.canonical_relations.message_policy.as_ref(),
+                snapshot.canonical_relations.message_policy.as_ref(),
                 Some(&policy)
             );
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let scope = InputEvidenceScope {
-                agent_id: "relation-host".into(),
-                identity_incarnation: 1,
-            };
-            let phase = ResourceReadMaterial::new(&ledger, &scope)?;
-            let holder = phase.guard()?;
-            let snapshot = {
-                let _entry = phase.enter();
-                host.agent_projection_snapshot("web")?.unwrap()
-            };
-            assert_eq!(snapshot, baseline);
-            assert!(Arc::ptr_eq(snapshot._material.as_ref().unwrap(), &holder));
-            assert!(ResourceReadMaterial::active_guard()?.is_none());
-            let used = phase.finish()?.0;
-            let cloned = snapshot.clone();
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used * 2);
-            // This is the relation value moved into AgentCanonicalProjection.
             let wire = serde_json::to_vec(&snapshot.canonical_relations)?;
             let decoded: crate::types::AgentCanonicalRelationsProjection =
                 serde_json::from_slice(&wire)?;
             assert_eq!(decoded.message_policy.as_ref(), Some(&policy));
-            host.runtime_db().connection()?.execute(
-                "INSERT INTO agent_states (agent_id, status, updated_at, payload_json)
-                 VALUES ('web', 'idle', '2026-01-01T00:00:00Z', 'null')
-                 ON CONFLICT(agent_id) DO UPDATE SET payload_json = 'null'",
-                [],
-            )?;
-            {
-                let _entry = phase.enter();
-                let error = host.agent_projection_snapshot("web").unwrap_err();
-                assert!(
-                    format!("{error:#}").contains("unreadable projection agent state payload"),
-                    "{error:#}"
-                );
-                assert!(Arc::ptr_eq(
-                    &ResourceReadMaterial::active_guard()?.unwrap(),
-                    &holder
-                ));
-            }
-            assert!(phase.finish()?.0 > used);
-            drop((phase, holder, snapshot));
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used);
-            assert_eq!(cloned.canonical_relations, decoded);
-            drop(cloned);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, 0);
             Ok(())
         }
 
         #[tokio::test]
-        async fn projection_snapshot_identity_task_material_retains_original_holder(
+        async fn projection_snapshot_identity_task_roundtrips_and_rejects_corrupt_task(
         ) -> anyhow::Result<()> {
-            use crate::{
-                config::StateMemoryLimits,
-                diagnostics::resource_io::ResourceReadMaterial,
-                runtime::{
-                    input_evidence_budget::InputEvidenceBudgetLedger,
-                    resident_input_evidence::InputEvidenceScope,
-                },
-                types::{TaskKind, TaskRecord, TaskStatus},
-            };
+            use crate::types::{TaskKind, TaskRecord, TaskStatus};
             let (_home, host) = projection_test_host().await;
             let db = host.runtime_db();
             let now = chrono::DateTime::from_timestamp_millis(1_760_000_000_123).unwrap();
@@ -1656,24 +1454,7 @@ mod tests {
             identity.delegated_from_task_id = Some(task.id.clone());
             db.agent_identities().upsert(&identity)?;
             let baseline = host.agent_projection_snapshot("web")?.unwrap();
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let scope = InputEvidenceScope {
-                agent_id: "identity-task-host".into(),
-                identity_incarnation: 1,
-            };
-            let phase = ResourceReadMaterial::new(&ledger, &scope)?;
-            let holder = phase.guard()?;
-            let snapshot = {
-                let _entry = phase.enter();
-                host.agent_projection_snapshot("web")?.unwrap()
-            };
-            assert_eq!(snapshot, baseline);
-            assert!(Arc::ptr_eq(snapshot._material.as_ref().unwrap(), &holder));
-            assert!(ResourceReadMaterial::active_guard()?.is_none());
-            let used = phase.finish()?.0;
-            let cloned = snapshot.clone();
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used * 2);
-            let wire = serde_json::to_vec(&snapshot.canonical_relations)?;
+            let wire = serde_json::to_vec(&baseline.canonical_relations)?;
             let decoded: crate::types::AgentCanonicalRelationsProjection =
                 serde_json::from_slice(&wire)?;
             assert_eq!(decoded, baseline.canonical_relations);
@@ -1682,46 +1463,25 @@ mod tests {
                 "UPDATE tasks SET payload_json = 'null' WHERE task_id = ?1",
                 [&task.id],
             )?;
-            {
-                let _entry = phase.enter();
-                let error = host.agent_projection_snapshot("web").unwrap_err();
-                assert!(
-                    format!("{error:#}").contains("decoding legacy supervision task"),
-                    "{error:#}"
-                );
-                assert!(Arc::ptr_eq(
-                    &ResourceReadMaterial::active_guard()?.unwrap(),
-                    &holder
-                ));
-                db.connection()?.execute(
-                    "UPDATE tasks SET payload_json = ?1 WHERE task_id = ?2",
-                    rusqlite::params![payload, task.id],
-                )?;
-                assert_eq!(host.agent_projection_snapshot("web")?, Some(baseline));
-            }
-            assert!(phase.finish()?.0 > used);
-            drop((phase, holder, snapshot));
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used);
-            assert_eq!(cloned.canonical_relations, decoded);
-            drop(cloned);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, 0);
+            let error = host.agent_projection_snapshot("web").unwrap_err();
+            assert!(
+                format!("{error:#}").contains("decoding legacy supervision task"),
+                "{error:#}"
+            );
+            db.connection()?.execute(
+                "UPDATE tasks SET payload_json = ?1 WHERE task_id = ?2",
+                rusqlite::params![payload, task.id],
+            )?;
+            assert_eq!(host.agent_projection_snapshot("web")?, Some(baseline));
             Ok(())
         }
 
         #[tokio::test]
-        async fn projection_snapshot_legacy_relation_ids_keep_original_holder() -> anyhow::Result<()>
-        {
-            use crate::{
-                config::StateMemoryLimits,
-                diagnostics::resource_io::ResourceReadMaterial,
-                runtime::{
-                    input_evidence_budget::InputEvidenceBudgetLedger,
-                    resident_input_evidence::InputEvidenceScope,
-                },
-                types::{
-                    AgentCanonicalRelationsProjection, AgentCanonicalValueSource, AgentOwnership,
-                    AgentSupervisionState, TaskKind, TaskRecord, TaskStatus,
-                },
+        async fn projection_snapshot_legacy_relation_ids_project_lineage_and_supervision(
+        ) -> anyhow::Result<()> {
+            use crate::types::{
+                AgentCanonicalRelationsProjection, AgentCanonicalValueSource, AgentOwnership,
+                AgentSupervisionState, TaskKind, TaskRecord, TaskStatus,
             };
             let (_home, host) = projection_test_host().await;
             host.create_named_agent("parent", None).await?;
@@ -1750,7 +1510,6 @@ mod tests {
                  DELETE FROM agent_supervisions WHERE child_agent_id = 'web';",
             )?;
             let baseline = host.agent_projection_snapshot("web")?.unwrap();
-            assert!(baseline._material.is_some());
             let expected = &baseline.canonical_relations;
             assert_eq!(
                 expected.sources.lineage,
@@ -1774,54 +1533,21 @@ mod tests {
                 Some("legacy-work-汉字\0\"\\\n")
             );
             assert_eq!(supervision.state, AgentSupervisionState::Active);
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let scope = InputEvidenceScope {
-                agent_id: "legacy-relation-host".into(),
-                identity_incarnation: 1,
-            };
-            let phase = ResourceReadMaterial::new(&ledger, &scope)?;
-            let holder = phase.guard()?;
-            let snapshot = {
-                let _entry = phase.enter();
-                host.agent_projection_snapshot("web")?.unwrap()
-            };
-            assert_eq!(snapshot, baseline);
-            assert!(Arc::ptr_eq(snapshot._material.as_ref().unwrap(), &holder));
-            assert!(ResourceReadMaterial::active_guard()?.is_none());
-            let used = phase.finish()?.0;
-            let cloned = snapshot.clone();
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used * 2);
-            drop((phase, holder));
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used * 2);
             let wire = serialize_json(
                 "/agents/{agent_id}/projection-snapshot",
-                &snapshot.canonical_relations,
+                &baseline.canonical_relations,
             )
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let decoded: AgentCanonicalRelationsProjection = serde_json::from_slice(&wire)?;
             assert_eq!(decoded, *expected);
-            drop(snapshot);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used);
-            assert_eq!(cloned.canonical_relations, decoded);
-            drop(cloned);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, 0);
             Ok(())
         }
 
         #[tokio::test]
-        async fn legacy_policy_material_moves_through_host_and_http_with_original_holder(
-        ) -> anyhow::Result<()> {
-            use crate::{
-                config::StateMemoryLimits,
-                diagnostics::resource_io::ResourceReadMaterial,
-                runtime::{
-                    input_evidence_budget::InputEvidenceBudgetLedger,
-                    resident_input_evidence::InputEvidenceScope,
-                },
-                types::{
-                    AgentCanonicalDurability, AgentCanonicalRelationsProjection,
-                    AgentCanonicalValueSource, AgentLifecycleAttachment,
-                },
+        async fn legacy_policy_moves_through_host_and_http() -> anyhow::Result<()> {
+            use crate::types::{
+                AgentCanonicalDurability, AgentCanonicalRelationsProjection,
+                AgentCanonicalValueSource, AgentLifecycleAttachment,
             };
             let (_home, host) = projection_test_host().await;
             host.runtime_db().connection()?.execute_batch(
@@ -1833,7 +1559,6 @@ mod tests {
                  DELETE FROM agent_message_policy_records WHERE agent_id = 'web';",
             )?;
             let baseline = host.agent_projection_snapshot("web")?.unwrap();
-            assert!(baseline._material.is_some());
             let expected = &baseline.canonical_relations;
             assert_eq!(expected.agent_id, "web");
             for source in [
@@ -1854,37 +1579,13 @@ mod tests {
             );
             assert_eq!(expected.capability_policy.as_ref().unwrap().rules.len(), 6);
             assert_eq!(expected.message_policy.as_ref().unwrap().rules.len(), 2);
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let scope = InputEvidenceScope {
-                agent_id: "legacy-policy-host".into(),
-                identity_incarnation: 1,
-            };
-            let phase = ResourceReadMaterial::new(&ledger, &scope)?;
-            let holder = phase.guard()?;
-            let snapshot = {
-                let _entry = phase.enter();
-                host.agent_projection_snapshot("web")?.unwrap()
-            };
-            assert_eq!(snapshot, baseline);
-            assert!(Arc::ptr_eq(snapshot._material.as_ref().unwrap(), &holder));
-            assert!(ResourceReadMaterial::active_guard()?.is_none());
-            let used = phase.finish()?.0;
-            let cloned = snapshot.clone();
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used * 2);
-            drop((phase, holder));
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used * 2);
             let wire = serialize_json(
                 "/agents/{agent_id}/projection-snapshot",
-                &snapshot.canonical_relations,
+                &baseline.canonical_relations,
             )
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let decoded: AgentCanonicalRelationsProjection = serde_json::from_slice(&wire)?;
             assert_eq!(decoded, *expected);
-            drop(snapshot);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used);
-            assert_eq!(cloned.canonical_relations, decoded);
-            drop(cloned);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, 0);
             let (status, body) = get_projection_snapshot(AppState::for_tcp(host), "web").await;
             assert_eq!(status, StatusCode::OK, "{body}");
             let served: AgentCanonicalRelationsProjection =
@@ -1894,17 +1595,8 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn relation_diagnostics_keep_original_holder_through_host_http_and_failure(
-        ) -> anyhow::Result<()> {
-            use crate::{
-                config::StateMemoryLimits,
-                diagnostics::resource_io::ResourceReadMaterial,
-                runtime::{
-                    input_evidence_budget::InputEvidenceBudgetLedger,
-                    resident_input_evidence::InputEvidenceScope,
-                },
-                types::{AgentCanonicalRelationsProjection, AgentCanonicalResolution},
-            };
+        async fn relation_diagnostics_survive_host_http_and_failure() -> anyhow::Result<()> {
+            use crate::types::{AgentCanonicalRelationsProjection, AgentCanonicalResolution};
             let (_home, host) = projection_test_host().await;
             host.runtime_db().connection()?.execute(
                 "UPDATE agent_identities SET payload_json = json_set(
@@ -1913,7 +1605,6 @@ mod tests {
                 [],
             )?;
             let baseline = host.agent_projection_snapshot("web")?.unwrap();
-            assert!(baseline._material.is_some());
             assert_eq!(
                 baseline.canonical_relations.resolution,
                 AgentCanonicalResolution::Contradictory
@@ -1931,52 +1622,21 @@ mod tests {
                     "canonical durability differs from explicit legacy durability",
                 ]
             );
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let scope = InputEvidenceScope {
-                agent_id: "diagnostic-host".into(),
-                identity_incarnation: 1,
-            };
-            let phase = ResourceReadMaterial::new(&ledger, &scope)?;
-            let holder = phase.guard()?;
-            let snapshot = {
-                let _entry = phase.enter();
-                host.agent_projection_snapshot("web")?.unwrap()
-            };
-            assert_eq!(snapshot, baseline);
-            assert!(Arc::ptr_eq(snapshot._material.as_ref().unwrap(), &holder));
-            assert!(ResourceReadMaterial::active_guard()?.is_none());
-            let used = phase.finish()?.0;
-            let cloned = snapshot.clone();
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used * 2);
             let wire = serialize_json(
                 "/agents/{agent_id}/projection-snapshot",
-                &snapshot.canonical_relations,
+                &baseline.canonical_relations,
             )
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             let decoded: AgentCanonicalRelationsProjection = serde_json::from_slice(&wire)?;
             assert_eq!(decoded, baseline.canonical_relations);
-            // A failure after diagnostic assembly must not leak the raw holder.
             host.runtime_db().connection()?.execute(
                 "INSERT INTO agent_states (agent_id, status, updated_at, payload_json)
                  VALUES ('web', 'idle', '2026-01-01T00:00:00Z', 'null')
                  ON CONFLICT(agent_id) DO UPDATE SET payload_json = 'null'",
                 [],
             )?;
-            {
-                let _entry = phase.enter();
-                let error = host.agent_projection_snapshot("web").unwrap_err();
-                assert!(format!("{error:#}").contains("unreadable projection agent state payload"));
-                assert!(Arc::ptr_eq(
-                    &ResourceReadMaterial::active_guard()?.unwrap(),
-                    &holder,
-                ));
-            }
-            assert!(phase.finish()?.0 > used);
-            drop((phase, holder, snapshot));
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, used);
-            assert_eq!(cloned.canonical_relations, decoded);
-            drop(cloned);
-            assert_eq!(ledger.report_for_http_test()?.observed_bytes, 0);
+            let error = host.agent_projection_snapshot("web").unwrap_err();
+            assert!(format!("{error:#}").contains("unreadable projection agent state payload"));
             host.runtime_db()
                 .connection()?
                 .execute("DELETE FROM agent_states WHERE agent_id = 'web'", [])?;

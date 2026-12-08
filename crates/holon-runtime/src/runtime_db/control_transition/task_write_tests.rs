@@ -262,7 +262,6 @@ fn control_task_result_joins_one_final_task_revision_and_original_receipt() -> R
         "the last Input capture must keep its material charged",
     );
     drop(input_capture);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -369,7 +368,6 @@ fn control_raw_cleanup_preserves_business_without_adopting_task_or_new_result() 
         "old raw Task/derived raw Result must not gain qualification"
     );
     drop((before, delta));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -437,7 +435,6 @@ fn control_task_alias_fault_rolls_back_task_result_queue_state_and_receipt() -> 
         old.coverage().revision + 1
     );
     drop((delta, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -475,7 +472,6 @@ fn control_task_rejects_corrupt_snapshot_without_quota_and_rolls_back() -> Resul
         0
     );
     drop(old);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -577,7 +573,6 @@ fn control_interrupt_reobserves_activation_metadata_without_task_or_result_write
     assert!(!after.coverage().result_metadata[&result_id].activation_open);
     assert!(before.coverage().result_metadata[&result_id].activation_open);
     drop((before, after, delta));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -678,7 +673,6 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
         )?;
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let (_, delta) = applied(&f, &f.command(ControlAction::Stop), &ledger)?;
     let task_delta = delta
         .transition
@@ -703,7 +697,6 @@ fn control_ack_keeps_fresh_stop_arcs_observed_until_root_or_drop() -> Result<()>
         "budget guard must not retain sidecar body"
     );
     drop(views);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -774,7 +767,6 @@ fn control_task_result_source_failure_rolls_back_original_ack_and_single_finaliz
         |row| row.get::<_, bool>(0),
     )?);
     drop((delta, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -851,7 +843,6 @@ fn control_explicit_partial_generations_validate_the_original_terminal_once() ->
         ControlCommit::Replayed {receipt: original} if original == receipt)
     );
     drop((delta, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -903,6 +894,5 @@ fn legacy_control_whole_receipt_replay_never_redecorates_or_reads_a_current_task
         "old null outcome cannot be rebound to a current partial producer"
     );
     drop((delta, old));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

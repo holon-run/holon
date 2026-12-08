@@ -2,8 +2,6 @@ pub use holon_observability::diagnostics::*;
 pub use holon_observability::panic_report::install_panic_report_hook;
 
 pub mod io_probe;
-#[doc(hidden)]
-pub mod resource_io;
 
 pub fn record_runtime_db_wal_checkpoint(
     report: &crate::runtime_db::retention::RuntimeDbWalCheckpointReport,

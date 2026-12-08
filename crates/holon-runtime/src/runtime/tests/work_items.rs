@@ -376,7 +376,6 @@ impl AgentProvider for UpdateThenCompleteWorkItemProvider {
         assert!(!blocks.is_empty(), "unexpected provider call {call}");
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: request.material,
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -537,7 +536,6 @@ impl AgentProvider for CompleteWorkItemReportProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -589,7 +587,6 @@ impl AgentProvider for DetachedCompletionThenWaitProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -1274,7 +1271,6 @@ impl AgentProvider for AbandonCompletionReportProvider {
         *calls += 1;
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::ToolUse {
                 id: format!("complete-work-{}", *calls),
                 name: "CompleteWorkItem".into(),
@@ -1473,7 +1469,6 @@ impl AgentProvider for CompletionReportCleanupProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -1519,7 +1514,6 @@ impl AgentProvider for RevisionChangeCompletionReportProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -1574,7 +1568,6 @@ impl AgentProvider for CompleteThenExecProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -1626,7 +1619,6 @@ impl AgentProvider for StaleTextThenCompleteProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -1676,7 +1668,6 @@ impl AgentProvider for MultiCompleteWorkItemReportProvider {
         };
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks,
             stop_reason: None,
             input_tokens: 10,
@@ -10635,7 +10626,6 @@ fn rebase_completion_accepts_diverged_baseline_after_concurrent_persist() {
         index_changes: Vec::new(),
         tool_execution: None,
         transcript_entries: Vec::new(),
-        _work_read_budget: None,
         plan_preparation: None,
     };
 
@@ -10684,7 +10674,6 @@ fn rebase_completion_rejects_mismatched_agent_id() {
         index_changes: Vec::new(),
         tool_execution: None,
         transcript_entries: Vec::new(),
-        _work_read_budget: None,
         plan_preparation: None,
     };
 

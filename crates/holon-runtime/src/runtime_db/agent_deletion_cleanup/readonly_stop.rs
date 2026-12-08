@@ -1,7 +1,6 @@
 //! An initial Stop observes its child readonly; the parent owns its receipt.
 use super::*;
 use crate::{
-    runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     runtime_db::{
         input_mutation_receipts::{
             InputMutationReceipt, InputMutationResult, PreparedInputMutation,
@@ -25,15 +24,7 @@ pub(super) fn assert_parent_owned_readonly_stop_tx(
     else {
         bail!("shared Stop is not an original readonly child observation");
     };
-    // A maintenance-local bounded view, never a runtime owner/capability.
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let source = task_stop::load_task_stop_by_sequence_tx(
-        tx,
-        &binding.scope,
-        binding.effect_seq,
-        64 * 1024 * 1024,
-        &ledger,
-    )?;
+    let source = task_stop::load_task_stop_by_sequence_tx(tx, &binding.scope, binding.effect_seq)?;
     let record = source
         .records
         .first()

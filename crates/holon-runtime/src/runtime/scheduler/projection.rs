@@ -218,29 +218,6 @@ impl SchedulerProjection {
         Self::from_state_with_queue_len(storage, state, state.pending)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_state_with_material(
-        storage: &AppStorage,
-        state: &AgentState,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Self> {
-        material.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&state.id)?;
-            crate::diagnostics::resource_io::admit_cloned_value(&state.current_run_id)?;
-            let snapshot = SchedulerAgentSnapshot::from_state(state);
-            let queue = storage.work_queue_prompt_projection()?;
-            Self::from_snapshot_with_timer_observation(
-                storage,
-                snapshot,
-                state.pending,
-                Cow::Owned(queue),
-                Utc::now(),
-                None,
-                Some(material),
-            )
-        })
-    }
-
     pub(crate) fn from_state_with_queue_len(
         storage: &AppStorage,
         state: &AgentState,
@@ -285,52 +262,6 @@ impl SchedulerProjection {
             Cow::Owned(work_queue),
             now,
             None,
-            None,
-        )
-    }
-    /// Cold named query keeps the original remaining adapters but supplies its
-    /// qualified Scheduling count, never another Timer body read.
-    #[cfg(test)]
-    pub(crate) fn from_state_with_scheduling_observation(
-        storage: &AppStorage,
-        state: &AgentState,
-        work_queue: WorkQueueReadModel,
-        active_timers: usize,
-        work_material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Self> {
-        let _entry = work_material.enter();
-        crate::diagnostics::resource_io::admit_cloned_value(&(&state.id, &state.current_run_id))?;
-        Self::from_snapshot_with_timer_observation(
-            storage,
-            SchedulerAgentSnapshot::from_state(state),
-            state.pending,
-            Cow::Owned(work_queue),
-            Utc::now(),
-            Some(active_timers),
-            Some(work_material),
-        )
-    }
-
-    /// Cold Host responses retain the queue; borrow it without cloning all
-    /// display groups just to derive the scheduler's retained fields.
-    #[cfg(test)]
-    pub(crate) fn from_state_with_borrowed_scheduling_observation(
-        storage: &AppStorage,
-        state: &AgentState,
-        work_queue: &WorkQueueReadModel,
-        active_timers: usize,
-        work_material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Self> {
-        let _entry = work_material.enter();
-        crate::diagnostics::resource_io::admit_cloned_value(&(&state.id, &state.current_run_id))?;
-        Self::from_snapshot_with_timer_observation(
-            storage,
-            SchedulerAgentSnapshot::from_state(state),
-            state.pending,
-            Cow::Borrowed(work_queue),
-            Utc::now(),
-            Some(active_timers),
-            Some(work_material),
         )
     }
 
@@ -340,37 +271,17 @@ impl SchedulerProjection {
         state: &AgentState,
         work_queue: &crate::runtime::resident_work::StateWorkQueue,
         active_timers: usize,
-        work_material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<Self> {
-        use crate::diagnostics::resource_io::{admit_cloned_value, charge_owned_metadata};
-        let _entry = work_material.enter();
-        admit_cloned_value(&(&state.id, &state.current_run_id))?;
         let snapshot = SchedulerAgentSnapshot::from_state(state);
         let now = Utc::now();
         Self::with_loaded_observations(
             storage,
             snapshot,
             Some(active_timers),
-            Some(work_material),
             SchedulerReadPurpose::Observer,
             |snapshot, observations| {
                 let count = work_queue.queued_runnable.len();
-                let bytes = count
-                    .checked_mul(std::mem::size_of::<StateWorkRecord>())
-                    .context("scheduler retained Work slots overflow")?;
-                charge_owned_metadata(u64::try_from(bytes)?, count)?;
-                if let Some(current) = &work_queue.current {
-                    admit_cloned_value(&**current)?;
-                }
                 let waiting_index = Self::waiting_work_item_index(work_queue);
-                if let Some(index) = waiting_index {
-                    admit_cloned_value(&*work_queue.items[index].work_item)?;
-                }
-                work_material.finish()?;
-                Self::admit_canonical_slots(
-                    observations.execution_snapshot.as_ref(),
-                    work_material,
-                )?;
                 let current_scheduling_state = work_queue
                     .items
                     .iter()
@@ -407,22 +318,13 @@ impl SchedulerProjection {
         work_queue: Cow<'_, WorkQueueReadModel>,
         now: DateTime<Utc>,
         observed_timers: Option<usize>,
-        work_material: Option<&crate::diagnostics::resource_io::ResourceReadMaterial>,
     ) -> Result<Self> {
         Self::with_loaded_observations(
             storage,
             snapshot,
             observed_timers,
-            work_material,
             SchedulerReadPurpose::Dispatch,
             |snapshot, observations| {
-                if let Some(material) = work_material {
-                    Self::admit_retained_work(&work_queue, material)?;
-                    Self::admit_canonical_slots(
-                        observations.execution_snapshot.as_ref(),
-                        material,
-                    )?;
-                }
                 Ok(match work_queue {
                     Cow::Owned(queue) => {
                         Self::from_observations(snapshot, queue_len, queue, observations, now)
@@ -443,7 +345,6 @@ impl SchedulerProjection {
         storage: &AppStorage,
         snapshot: SchedulerAgentSnapshot,
         observed_timers: Option<usize>,
-        work_material: Option<&crate::diagnostics::resource_io::ResourceReadMaterial>,
         purpose: SchedulerReadPurpose,
         build: impl FnOnce(SchedulerAgentSnapshot, SchedulerObservations<'_>) -> Result<Self>,
     ) -> Result<Self> {
@@ -465,11 +366,7 @@ impl SchedulerProjection {
         let mut activation_waits = if !include_dispatch_history {
             Vec::new()
         } else {
-            match work_material {
-                Some(material) => storage
-                    .latest_wait_conditions_for_agent_with_material(&snapshot.id, material)?,
-                None => storage.latest_wait_conditions_for_agent(&snapshot.id)?,
-            }
+            storage.latest_wait_conditions_for_agent(&snapshot.id)?
         };
         activation_waits.retain(|condition| {
             condition.status == WaitConditionStatus::Active
@@ -538,14 +435,6 @@ impl SchedulerProjection {
         };
         let mut projection = build(snapshot, observations)?;
         if let Some(work) = observer_work {
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(
-                    work.len()
-                        .checked_mul(std::mem::size_of::<(String, CanonicalWorkExecutionState)>())
-                        .context("observer Work authority slots overflow")?,
-                )?,
-                work.len(),
-            )?;
             projection.canonical_work_states = Some(
                 work.into_iter()
                     .map(|(id, record)| {
@@ -619,49 +508,6 @@ impl SchedulerProjection {
                         | WorkItemSchedulingState::WaitingSystem
                 )
         })
-    }
-
-    /// Sources, retained copies and output slots use the caller's same phase.
-    pub(crate) fn admit_retained_work(
-        queue: &Cow<'_, WorkQueueReadModel>,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<()> {
-        use crate::diagnostics::resource_io::{admit_cloned_value, charge_owned_metadata};
-        let _entry = material.enter();
-        let count = queue.queued_runnable.len();
-        let bytes = count
-            .checked_mul(std::mem::size_of::<WorkItemRecord>())
-            .context("scheduler retained Work slots overflow")?;
-        charge_owned_metadata(u64::try_from(bytes)?, count)?;
-        if matches!(queue, Cow::Borrowed(_)) {
-            if let Some(current) = &queue.current {
-                admit_cloned_value(current)?;
-            }
-            for item in &queue.queued_runnable {
-                admit_cloned_value(&item.work_item)?;
-            }
-            if let Some(index) = Self::waiting_work_item_index(queue) {
-                admit_cloned_value(&queue.items[index].work_item)?;
-            }
-        }
-        material.finish()?;
-        Ok(())
-    }
-
-    /// Keys and wait IDs move from the source; only output table slots are new.
-    pub(crate) fn admit_canonical_slots(
-        execution: Option<&crate::domain::execution_protocol::ExecutionProtocolState>,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<()> {
-        let count = execution.map_or(0, |state| state.work_items.len());
-        let bytes = count
-            .checked_mul(std::mem::size_of::<(String, CanonicalWorkExecutionState)>())
-            .context("scheduler canonical slots overflow")?;
-        let _entry = material.enter();
-        // The existing 8x metadata allowance conservatively covers table slack.
-        crate::diagnostics::resource_io::charge_owned_metadata(u64::try_from(bytes)?, count)?;
-        material.finish()?;
-        Ok(())
     }
 
     fn from_queue_observations(
@@ -820,16 +666,7 @@ impl SchedulerProjection {
     }
 
     pub(crate) fn try_work_reactivation_signal(&self) -> Result<Option<WorkReactivationSignal>> {
-        self.work_reactivation_work_item()
-            .map(|(item, reactivation_mode)| {
-                crate::diagnostics::resource_io::admit_cloned_value(&(&item.id, &item.state))?;
-                Ok(WorkReactivationSignal {
-                    work_item_id: item.id.clone(),
-                    state: item.state.clone(),
-                    reactivation_mode,
-                })
-            })
-            .transpose()
+        Ok(self.work_reactivation_signal())
     }
 
     pub(crate) fn work_reactivation_work_item(
@@ -920,13 +757,3 @@ mod agent_ownership_tests;
 #[cfg(test)]
 #[path = "projection_wait_borrow_tests.rs"]
 mod wait_borrow_tests;
-
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-#[path = "projection_cold_material_tests.rs"]
-mod cold_material_tests;
-
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-#[path = "projection_canonical_material_tests.rs"]
-mod canonical_material_tests;

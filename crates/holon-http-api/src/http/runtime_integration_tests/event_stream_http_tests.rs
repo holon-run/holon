@@ -50,17 +50,6 @@ async fn qualified_stream_http_replay_preserves_cursor_order_envelope_and_releas
             .is_some_and(|value| !value.is_empty()));
     }
     drop(body);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()
-            .unwrap()
-            .observed_bytes
-            != 0
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
     assert!(crate::runtime::http_test_support::has_no_loaded_agents(&host).await);
     host.shutdown().await?;
     Ok(())
@@ -91,12 +80,6 @@ async fn qualified_stream_http_missing_cursor_uses_original_finite_recovery_wind
         assert!(value["event_log_epoch"]
             .as_str()
             .is_some_and(|value| !value.is_empty()));
-        assert_eq!(
-            crate::runtime::http_test_support::input_evidence_budget(&host)
-                .report_for_http_test()?
-                .observed_bytes,
-            0
-        );
     }
     assert!(crate::runtime::http_test_support::has_no_loaded_agents(&host).await);
     host.shutdown().await?;
@@ -164,12 +147,6 @@ async fn qualified_stream_http_live_ack_avoids_body_sql_and_raw_notification_clo
         .await?
         .is_none());
     drop(body);
-    assert_eq!(
-        crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()?
-            .observed_bytes,
-        0
-    );
     assert!(crate::runtime::http_test_support::has_no_loaded_agents(&host).await);
     host.shutdown().await?;
     Ok(())

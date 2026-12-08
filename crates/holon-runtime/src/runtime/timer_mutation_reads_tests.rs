@@ -9,6 +9,8 @@ use crate::{
     },
     types::TimerStatus,
 };
+use anyhow::Context;
+use std::sync::Arc;
 fn runtime(home: &std::path::Path) -> Result<RuntimeHandle> {
     let runtime = RuntimeHandle::new(
         "timer-routing",
@@ -75,7 +77,6 @@ async fn timer_route_uses_one_root_without_body_sql_and_preserves_fresh_merge_ca
     assert!(prepared.pending.is_none());
     drop(prepared);
     let token = owner.capture_published_root()?.token;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE timers RENAME TO routing_timers_forbidden; ALTER TABLE timer_wakes RENAME TO routing_wakes_forbidden; ALTER TABLE external_triggers RENAME TO routing_triggers_forbidden; ALTER TABLE work_items RENAME TO routing_work_forbidden; ALTER TABLE wait_conditions RENAME TO routing_wait_forbidden")?;
         Ok(())
@@ -83,17 +84,10 @@ async fn timer_route_uses_one_root_without_body_sql_and_preserves_fresh_merge_ca
     let read = owner
         .capture_timer_mutation_read(&timer.id, Some(&timer), true)?
         .context("pure Timer missing")?;
-    let guard = Arc::downgrade(&read.material);
     assert_eq!(read.timer, timer);
     assert_eq!(read.work_item_id.as_deref(), Some(work.id.as_str()));
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     assert_eq!(owner.capture_published_root()?.token, token);
     drop(read);
-    assert!(guard.upgrade().is_none());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE routing_wait_forbidden RENAME TO wait_conditions; ALTER TABLE routing_work_forbidden RENAME TO work_items; ALTER TABLE routing_triggers_forbidden RENAME TO external_triggers; ALTER TABLE routing_wakes_forbidden RENAME TO timer_wakes; ALTER TABLE routing_timers_forbidden RENAME TO timers")?;
         Ok(())
@@ -193,29 +187,16 @@ async fn timer_route_combines_selected_work_pending_and_owned_copies_before_clon
     let owner = runtime.begin_mutation().await?;
     let selected = owner.capture_scheduling_read(&SchedulingCaptureRequest::current())?;
     let work = owner.capture_work_read(&crate::runtime::work_reads::live_work_request())?;
-    let (scheduling_bytes, scheduling_records) =
-        selected.scheduling.selected_material_estimate()?;
-    let (work_bytes, work_records) = selected_work_material(&work.work)?;
-    let pending = selected.scheduling.pending_wake(&timer.id)?.unwrap();
-    let selector = (serialized_bytes(&timer.id.as_str())? + 512) * 8;
-    let copies = (serialized_bytes(&timer)? * 2 + 512 + serialized_bytes(pending)?) * 32;
-    let bytes = scheduling_bytes + work_bytes + selector + copies;
-    let records = scheduling_records + work_records + 136;
-    let ledger = &runtime.inner.input_evidence_budget;
-    let baseline = ledger.report()?.observed_bytes;
     let read = TimerMutationRead::from_selected(
         &selected.scheduling,
         Some(&work.work),
         &timer.id,
         Some(&timer),
-        ledger,
-        records,
-        usize::try_from(bytes)?,
     )?
     .unwrap();
-    assert!(ledger.report()?.observed_bytes > baseline);
+    assert_eq!(read.timer, timer);
+    assert!(read.pending.is_some());
     drop(read);
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     drop((selected, work, owner));
     runtime.cancel_timer(&timer.id).await?;
     Ok(())
@@ -236,7 +217,6 @@ async fn accepted_timer_route_rejects_raw_late_and_old_generation_without_alias_
             .await?,
     );
     let root = owner.capture_published_root()?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
     let mut old = timer.clone();
     old.created_at -= chrono::Duration::milliseconds(1);
     let error = owner
@@ -244,10 +224,6 @@ async fn accepted_timer_route_rejects_raw_late_and_old_generation_without_alias_
         .err()
         .context("old generation accepted")?;
     assert!(format!("{error:#}").contains("another original generation"));
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     let mut raw = timer.clone();
     raw.id = "raw-late-routing-timer".into();
     runtime.runtime_db().timers().upsert(&raw)?;
@@ -263,15 +239,11 @@ async fn accepted_timer_route_rejects_raw_late_and_old_generation_without_alias_
     );
     assert_eq!(owner.capture_published_root()?.token, root.token);
     let aliases: usize = runtime.runtime_db().connection()?.query_row(
-        "SELECT COUNT(*) FROM scheduling_domain_records WHERE record_id=?1",
+        "SELECT COUNT(*) FROM timers WHERE timer_id=?1 AND scheduling_publication_revision IS NOT NULL",
         [&raw.id],
         |r| r.get(0),
     )?;
     assert_eq!(aliases, 0);
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     assert!(runtime
         .inner
         .control_cancellations
@@ -298,8 +270,6 @@ async fn timer_cancel_no_state_keeps_original_pending_responsibility_and_ready_r
     runtime.fire_timer_record(&mut timer).await?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
     let before = sql_state(&runtime, &timer.id)?;
-    let ledger = &runtime.inner.input_evidence_budget;
-    let baseline = ledger.report()?.observed_bytes;
     // Deliberate fixture corruption; ordinary Timer mutation cannot synthesize State.
     runtime.runtime_db().connection()?.execute(
         "DELETE FROM agent_states WHERE agent_id=?1",
@@ -330,7 +300,6 @@ async fn timer_cancel_no_state_keeps_original_pending_responsibility_and_ready_r
         |r| r.get(0),
     )?;
     assert_eq!(states, 0);
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     runtime.runtime_db().transaction(|tx| {
         crate::runtime_db::evidence::upsert_agent_state_tx(tx, root.state.as_ref())
     })?;
@@ -375,29 +344,16 @@ async fn timer_queue_claim_selects_published_pending_tuple_without_body_sql() ->
         .find(|message| message.id == pending.message_id)
         .cloned()
         .context("actual accepted wake source missing")?;
-    let ledger = &runtime.inner.input_evidence_budget;
-    let baseline = ledger.report()?.observed_bytes;
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE timers RENAME TO claim_timers_forbidden; ALTER TABLE timer_wakes RENAME TO claim_wakes_forbidden; ALTER TABLE external_triggers RENAME TO claim_triggers_forbidden; ALTER TABLE work_items RENAME TO claim_work_forbidden; ALTER TABLE wait_conditions RENAME TO claim_waits_forbidden")?;
         Ok(())
     })?;
-    let claim = TimerWakeClaimRead::from_selected(
-        &read.scheduling,
-        &work,
-        &source,
-        ledger,
-        65_536,
-        64 * 1024 * 1024,
-    )?
-    .context("exact pending Wake not selected")?;
+    let claim = TimerWakeClaimRead::from_selected(&read.scheduling, &work, &source)?
+        .context("exact pending Wake not selected")?;
     assert_eq!(claim.claim.timer_id, timer.id);
     assert_eq!(claim.claim.message_id, source.id);
     assert_eq!(claim.claim.fire_count, pending.fire_count);
-    let guard = Arc::downgrade(&claim.material);
-    assert!(ledger.report()?.observed_bytes > baseline);
     drop(claim);
-    assert!(guard.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     assert_eq!(owner.capture_published_root()?.token, read.token);
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE claim_waits_forbidden RENAME TO wait_conditions; ALTER TABLE claim_work_forbidden RENAME TO work_items; ALTER TABLE claim_triggers_forbidden RENAME TO external_triggers; ALTER TABLE claim_wakes_forbidden RENAME TO timer_wakes; ALTER TABLE claim_timers_forbidden RENAME TO timers")?;
@@ -426,15 +382,7 @@ async fn timer_queue_claim_selects_published_pending_tuple_without_body_sql() ->
     let owner = runtime.begin_mutation().await?;
     let captured = owner.capture_scheduling_read(&request)?;
     let work = owner.capture_work(&work_request)?;
-    assert!(TimerWakeClaimRead::from_selected(
-        &captured.scheduling,
-        &work,
-        &source,
-        ledger,
-        65_536,
-        64 * 1024 * 1024
-    )?
-    .is_none());
+    assert!(TimerWakeClaimRead::from_selected(&captured.scheduling, &work, &source)?.is_none());
     drop((captured, work, owner));
     let processing = runtime.clone();
     tokio::spawn(async move {
@@ -444,7 +392,6 @@ async fn timer_queue_claim_selects_published_pending_tuple_without_body_sql() ->
             dispatch_plan,
             scheduler_decision,
             run_completion,
-            _reply_owner_budget,
         } = scheduled;
         let run = running_state
             .current_run_id
@@ -490,62 +437,23 @@ async fn timer_claim_combines_selected_domains_and_owned_tuple_before_allocation
         .find(|message| message.id == wake.message_id)
         .cloned()
         .unwrap();
-    let (a, x) = scheduling.scheduling.selected_material_estimate()?;
-    let (b, y) = selected_work_material(&work)?;
-    let bytes = a + b + (serialized_bytes(&(&timer.id, &source.id, wake.fire_count))? + 512) * 32;
-    let records = x + y + 32;
-    let ledger = &runtime.inner.input_evidence_budget;
-    let baseline = ledger.report()?.observed_bytes;
-    let accepted = TimerWakeClaimRead::from_selected(
-        &scheduling.scheduling,
-        &work,
-        &source,
-        ledger,
-        records,
-        usize::try_from(bytes)?,
-    )?
-    .unwrap();
-    assert!(ledger.report()?.observed_bytes > baseline);
+    let accepted =
+        TimerWakeClaimRead::from_selected(&scheduling.scheduling, &work, &source)?.unwrap();
     drop(accepted);
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     let mut stale = source.as_ref().clone();
     stale.id.push_str("-not-original-Wake");
-    assert!(TimerWakeClaimRead::from_selected(
-        &scheduling.scheduling,
-        &work,
-        &stale,
-        ledger,
-        65_536,
-        64 * 1024 * 1024
-    )?
-    .is_none());
+    assert!(TimerWakeClaimRead::from_selected(&scheduling.scheduling, &work, &stale)?.is_none());
     stale.agent_id = "another-agent".into();
-    assert!(TimerWakeClaimRead::from_selected(
-        &scheduling.scheduling,
-        &work,
-        &stale,
-        ledger,
-        65_536,
-        64 * 1024 * 1024
-    )
-    .is_err());
+    assert!(TimerWakeClaimRead::from_selected(&scheduling.scheduling, &work, &stale).is_err());
     // Pure negative fixture: incomplete metadata cannot trigger a SQL lookup.
     scheduling.scheduling.coverage.pending_wakes_complete = false;
-    let error = TimerWakeClaimRead::from_selected(
-        &scheduling.scheduling,
-        &work,
-        &source,
-        ledger,
-        65_536,
-        64 * 1024 * 1024,
-    )
-    .err()
-    .context("incomplete pending coverage accepted")?;
+    let error = TimerWakeClaimRead::from_selected(&scheduling.scheduling, &work, &source)
+        .err()
+        .context("incomplete pending coverage accepted")?;
     assert!(matches!(
         error.downcast_ref::<SchedulingReadError>(),
         Some(SchedulingReadError::IncompleteLive)
     ));
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     drop((scheduling, work, owner));
     runtime.cancel_timer(&timer.id).await?;
     Ok(())

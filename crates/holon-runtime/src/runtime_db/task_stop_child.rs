@@ -9,9 +9,6 @@ pub(crate) struct PreparedTaskStopChildIdentity {
     pub identity: AgentIdentityRecord,
     original_teardown_revision: Option<u64>,
     _original: PreparedTaskStops,
-    _budget: Arc<BudgetViewGuard>,
-    _parent_budget: Arc<BudgetViewGuard>,
-    _associated_budget: Arc<BudgetViewGuard>,
 }
 
 impl PreparedTaskStopChildIdentity {
@@ -40,16 +37,9 @@ pub(crate) fn prepare_task_stop_child_identity_tx(
     tx: &Transaction<'_>,
     original: &TaskStopRecord,
     require_deleted: bool,
-    byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedTaskStopChildIdentity> {
-    let observed = load_task_stop_by_sequence_tx(
-        tx,
-        &original.intent.task.scope,
-        original.effect_seq,
-        byte_limit,
-        ledger,
-    )?;
+    let observed =
+        load_task_stop_by_sequence_tx(tx, &original.intent.task.scope, original.effect_seq)?;
     let actual = observed
         .records
         .first()
@@ -68,16 +58,13 @@ pub(crate) fn prepare_task_stop_child_identity_tx(
         ),
         "TaskStop has no original child retirement responsibility"
     );
-    let parent_budget = validate_current_parent_generation_tx(tx, actual, byte_limit, ledger)?;
+    validate_current_parent_generation_tx(tx, actual)?;
     let target = actual
         .intent
         .child
         .as_ref()
         .context("TaskStop original child identity unavailable")?;
-    let (identity, budget) =
-        read_original_child_identity_tx(tx, target, require_deleted, byte_limit, ledger)?;
-    let associated_budget =
-        prepare_child_associated_material_tx(tx, target, !require_deleted, byte_limit, ledger)?;
+    let identity = read_original_child_identity_tx(tx, target, require_deleted)?;
     let supervision_matches: bool = tx.query_row(
         "SELECT COALESCE((SELECT supervisor_agent_id=?2 AND delegated_from_task_id=?3 AND (state IN ('active','cleanup_required') OR (?4 AND state='closed')) FROM agent_supervisions WHERE child_agent_id=?1 ORDER BY revision DESC,updated_at DESC,supervision_id DESC LIMIT 1),1)",
         params![target.scope.agent_id,target.parent_agent_id,target.creation_task_id,identity.status == AgentRegistryStatus::Deleted], |row|row.get(0))?;
@@ -89,9 +76,6 @@ pub(crate) fn prepare_task_stop_child_identity_tx(
         identity,
         original_teardown_revision: None,
         _original: observed,
-        _budget: budget,
-        _parent_budget: parent_budget,
-        _associated_budget: associated_budget,
     })
 }
 
@@ -100,24 +84,15 @@ pub(crate) fn prepare_task_stop_child_identity_tx(
 fn validate_current_parent_generation_tx(
     tx: &Transaction<'_>,
     original: &TaskStopRecord,
-    byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<Arc<BudgetViewGuard>> {
+) -> Result<()> {
     let scope = &original.intent.task.scope;
-    let same_incarnation: bool=tx.query_row(
+    let same_incarnation: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_identities WHERE agent_id=?1 AND json_extract(payload_json,'$.agent_id')=?1 AND COALESCE(json_extract(payload_json,'$.incarnation'),1)=?2)",
         params![scope.agent_id,scope.identity_incarnation],|row|row.get(0))?;
     ensure!(
         same_incarnation,
         "TaskStop parent identity generation changed"
     );
-    let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-        record_limit: usize::try_from(ledger.limits().record_limit)?,
-        byte_limit,
-    };
     ensure!(
         crate::runtime_db::task_snapshot::publication(tx, scope, &original.intent.task.key)?
             .is_some_and(super::is_present_task),
@@ -127,101 +102,24 @@ fn validate_current_parent_generation_tx(
         tx,
         scope,
         &original.intent.task.key.id,
-        &request,
-        ledger,
     )?;
-    original.intent.validate_original(&actual.task)?;
-    Ok(actual.budget)
-}
-
-fn prepare_child_associated_material_tx(
-    tx: &Transaction<'_>,
-    target: &TaskStopChildTarget,
-    include_state: bool,
-    _byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<Arc<BudgetViewGuard>> {
-    let bytes:usize=tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(json_array(supervision_id,supervisor_agent_id,delegated_from_work_item_id,delegated_from_task_id,state,revision,created_at,updated_at) AS BLOB)) FROM agent_supervisions WHERE child_agent_id=?1 ORDER BY revision DESC,updated_at DESC,supervision_id DESC LIMIT 1),0)+CASE WHEN ?2 THEN COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0) ELSE 0 END",
-        params![target.scope.agent_id,include_state],|row|row.get(0))?;
-    let material = bytes
-        .checked_mul(8)
-        .and_then(|n| n.checked_add(2048))
-        .context("TaskStop child associated material overflow")?;
-
-    ledger
-        .register_owned_bytes(
-            &target.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: u64::try_from(material)?,
-                metadata_estimate_bytes: 0,
-            },
-        )
-        .map_err(Into::into)
-}
-
-/// Covers the existing archive's active Wait/linked Work filter and pending
-/// Queue observations, including cancellation clones/IDs until cleanup returns.
-pub(crate) fn prepare_task_stop_archive_material_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    _byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<Arc<BudgetViewGuard>> {
-    let (count,bytes):(usize,usize)=tx.query_row(
-        "SELECT SUM(n),SUM(bytes) FROM (SELECT COUNT(*) n,COALESCE(SUM(length(CAST(payload_json AS BLOB))+length(CAST(json_array(wait_condition_id,agent_id,work_item_id,status,kind,source,subject_ref,waiting_for,created_at,updated_at,expires_at,resolved_at,cancelled_at,last_turn_id,trigger_message_id,triggered_at,wake_sources_json,continuation_json) AS BLOB))),0) bytes FROM wait_conditions WHERE agent_id=?1 AND status='active' UNION ALL SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM work_items WHERE work_item_id IN (SELECT work_item_id FROM wait_conditions WHERE agent_id=?1 AND status='active' AND work_item_id IS NOT NULL) UNION ALL SELECT COUNT(*),COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM queue_entries WHERE agent_id=?1 AND status IN ('queued','interrupted'))",
-        [&scope.agent_id],|row|Ok((row.get(0)?,row.get(1)?)))?;
-    let _records = count
-        .checked_mul(16)
-        .context("TaskStop archive record copies overflow")?;
-    let material = count
-        .checked_mul(512)
-        .and_then(|n| n.checked_add(bytes))
-        .and_then(|n| n.checked_mul(16))
-        .context("TaskStop archive material overflow")?;
-
-    ledger
-        .register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: u64::try_from(material)?,
-                metadata_estimate_bytes: 0,
-            },
-        )
-        .map_err(Into::into)
+    original.intent.validate_original(&actual.task)
 }
 
 fn read_original_child_identity_tx(
     tx: &Transaction<'_>,
     target: &TaskStopChildTarget,
     require_deleted: bool,
-    _byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<(AgentIdentityRecord, Arc<BudgetViewGuard>)> {
+) -> Result<AgentIdentityRecord> {
     const PROJECTION: &str = "json_array(agent_id,kind,visibility,ownership,profile_preset,status,parent_agent_id,lineage_parent_agent_id,delegated_from_task_id,created_at,updated_at,archived_at)";
-    let bytes: usize = tx.query_row(&format!("SELECT length(CAST(payload_json AS BLOB))+length(CAST({PROJECTION} AS BLOB)) FROM agent_identities WHERE agent_id=?1"),
-        [&target.scope.agent_id], |row| row.get(0)).optional()?.context("TaskStop original child identity is absent")?;
-    let material = u64::try_from(bytes)?
-        .checked_add(serialized_bytes(target)?)
-        .and_then(|n| n.checked_mul(8))
-        .and_then(|n| n.checked_add(2048))
-        .context("TaskStop child material overflow")?;
-
-    let budget = ledger.register_owned_bytes(
-        &target.scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: material,
-            metadata_estimate_bytes: 0,
-        },
-    )?;
-    let (payload, projection): (String, String) = tx.query_row(
-        &format!("SELECT payload_json,{PROJECTION} FROM agent_identities WHERE agent_id=?1"),
-        [&target.scope.agent_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (payload, projection): (String, String) = tx
+        .query_row(
+            &format!("SELECT payload_json,{PROJECTION} FROM agent_identities WHERE agent_id=?1"),
+            [&target.scope.agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .context("TaskStop original child identity is absent")?;
     let identity = crate::runtime_db::repositories::decode_agent_identity_payload(&payload)?;
     let expected = serde_json::json!([
         identity.agent_id,
@@ -257,18 +155,15 @@ fn read_original_child_identity_tx(
         !require_deleted || identity.status == AgentRegistryStatus::Deleted,
         "TaskStop original child was not retired before cleanup"
     );
-    Ok((identity, budget))
+    Ok(identity)
 }
 
 /// Recheck the original receipt and identity in the actual tombstone transaction.
 pub(crate) fn tombstone_task_stop_child_tx(
     tx: &Transaction<'_>,
     original: &TaskStopRecord,
-    byte_limit: usize,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedTaskStopChildIdentity> {
-    let mut evidence =
-        prepare_task_stop_child_identity_tx(tx, original, false, byte_limit, ledger)?;
+    let mut evidence = prepare_task_stop_child_identity_tx(tx, original, false)?;
     let identity = &mut evidence.identity;
     let original_teardown = identity.status == AgentRegistryStatus::Active;
     if identity.status != AgentRegistryStatus::Deleted {

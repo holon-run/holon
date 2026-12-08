@@ -349,32 +349,6 @@ pub(crate) fn execution_snapshot_from_workspace_context(
         .len()
         .checked_add(usize::from(active_id.is_some()))
         .ok_or_else(|| anyhow!("ResourceExhausted: execution workspace slots"))?;
-    let paths = [
-        Some(workspace.workspace_anchor()),
-        Some(workspace.execution_root()),
-        Some(workspace.cwd()),
-        workspace.worktree_root(),
-    ];
-    let bytes = paths
-        .into_iter()
-        .flatten()
-        .map(|path| path.as_os_str().len())
-        .chain(workspace.workspace_id().map(str::len))
-        .chain(workspace.execution_root_id().map(str::len))
-        .chain([std::mem::size_of::<ExecutionSnapshot>()])
-        .try_fold(0usize, usize::checked_add)
-        .and_then(|bytes| {
-            capacity
-                .checked_mul(std::mem::size_of::<(String, PathBuf)>())
-                .and_then(|slots| bytes.checked_add(slots))
-        })
-        .ok_or_else(|| anyhow!("ResourceExhausted: execution workspace material"))?;
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(bytes)?,
-        capacity
-            .checked_add(8)
-            .ok_or_else(|| anyhow!("ResourceExhausted: execution workspace records"))?,
-    )?;
     let mut attached = Vec::<(String, PathBuf)>::new();
     attached
         .try_reserve_exact(capacity)
@@ -390,31 +364,17 @@ pub(crate) fn execution_snapshot_from_workspace_context(
             (workspace.workspace_id() == Some(id)).then(|| workspace.workspace_anchor())
         });
         if let Some(anchor) = anchor {
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(id.len() + anchor.as_os_str().len())?,
-                2,
-            )?;
             attached.push((id.to_owned(), anchor.to_path_buf()));
         }
     }
 
-    let mut root_bytes = 0usize;
     let mut root_count = 0usize;
     for id in attached_workspace_ids {
         let roots = context.roots(id)?;
         root_count = root_count
             .checked_add(roots.len())
             .ok_or_else(|| anyhow!("ResourceExhausted: execution root records"))?;
-        for root in roots {
-            root_bytes = root_bytes
-                .checked_add(std::mem::size_of::<ExecutionRootRef>())
-                .and_then(|bytes| bytes.checked_add(root.execution_root_id.len()))
-                .and_then(|bytes| bytes.checked_add(root.workspace_id.len()))
-                .and_then(|bytes| bytes.checked_add(root.filesystem_path.as_os_str().len()))
-                .ok_or_else(|| anyhow!("ResourceExhausted: execution root material"))?;
-        }
     }
-    crate::diagnostics::resource_io::charge_owned_metadata(u64::try_from(root_bytes)?, root_count)?;
     let mut execution =
         execution_snapshot_with_attached_entries(profile.clone(), workspace, attached);
     execution

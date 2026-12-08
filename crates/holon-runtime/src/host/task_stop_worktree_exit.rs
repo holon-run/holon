@@ -1,11 +1,6 @@
 //! Combines actual original child retirement with registered producer exit.
 use super::*;
-use crate::runtime::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-    },
-    RetiredProducerExit,
-};
+use crate::runtime::RetiredProducerExit;
 use crate::runtime_db::{
     input_mutation_receipts::TaskStopReceiptBinding,
     task_stop::{TaskStopChildTarget, TaskStopWorktreeTarget},
@@ -19,8 +14,6 @@ pub(crate) struct TaskStopWorktreeProducerExit {
     original_teardown: Option<OriginalTaskStopChildTeardown>,
     expected: BTreeMap<uuid::Uuid, u64>,
     instances: BTreeMap<uuid::Uuid, RetiredProducerExit>,
-    _fleet_material: Arc<BudgetViewGuard>,
-    _material: Arc<BudgetViewGuard>,
 }
 /// Minted only from this Stop's sealed identity transition, never a readback.
 struct OriginalTaskStopChildTeardown {
@@ -32,7 +25,7 @@ impl TaskStopWorktreeProducerExit {
     pub(super) fn from_complete_original_child_drain(
         retired: &TaskStopChildRetirement,
         complete: CompleteOriginalChildProducerExit,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        _ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<Option<Self>> {
         let record = &retired.original;
         let Some(child) = record.intent.child.as_ref() else {
@@ -53,36 +46,6 @@ impl TaskStopWorktreeProducerExit {
         } else {
             None
         };
-        let bytes = serialized_bytes(&(
-            &record.intent.task.scope,
-            record.effect_seq,
-            record.prepared.command_nonce(),
-            &record.intent_digest,
-            &record.generation_digest,
-            &record.ack_task_digest,
-            child,
-            worktree,
-            original_teardown
-                .as_ref()
-                .map(|proof| proof.identity_revision),
-        ))?
-        .checked_add(
-            u64::try_from(complete.instances.len())?
-                .checked_mul(64)
-                .context("worktree exit metadata overflow")?,
-        )
-        .and_then(|n| n.checked_mul(4))
-        .context("worktree exit metadata overflow")?;
-        let _limits = ledger.limits();
-
-        let material = ledger.register_owned_bytes(
-            &record.intent.task.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         Ok(Some(Self {
             original: record.receipt_binding(),
             original_nonce: record.prepared.command_nonce().to_owned(),
@@ -91,8 +54,6 @@ impl TaskStopWorktreeProducerExit {
             original_teardown,
             expected: complete.expected,
             instances: complete.instances,
-            _fleet_material: complete._material,
-            _material: material,
         }))
     }
     pub(crate) fn proves_original_child_teardown(
@@ -132,7 +93,6 @@ pub(super) struct CompleteOriginalChildProducerExit {
     scope: crate::runtime::resident_input_evidence::InputEvidenceScope,
     expected: BTreeMap<uuid::Uuid, u64>,
     instances: BTreeMap<uuid::Uuid, RetiredProducerExit>,
-    _material: Arc<BudgetViewGuard>,
 }
 impl CompleteOriginalChildProducerExit {
     fn is_exact_complete(&self) -> bool {
@@ -157,38 +117,10 @@ struct OriginalChildProcessInstance {
 impl HostRuntimeRegistry {
     pub(super) fn validate_retiring_process_instance_budget(
         &self,
-        agent_id: &str,
-        incarnation: u64,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        _agent_id: &str,
+        _incarnation: u64,
+        _ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<()> {
-        let matching = |runtime: &RuntimeHandle| {
-            runtime.instance_agent_id() == agent_id
-                && runtime.instance_incarnation() == incarnation
-                && !runtime.original_registered_groups_quiescent()
-        };
-        let count = self
-            .unloading_mutations
-            .values()
-            .filter(|runtime| matching(runtime))
-            .count()
-            .checked_add(
-                self.agents
-                    .get(agent_id)
-                    .filter(|entry| matching(&entry.runtime))
-                    .map_or(0, |_| 1),
-            )
-            .and_then(|n| n.checked_add(1))
-            .context("retiring instance count overflow")?;
-        let count = u64::try_from(count)?;
-        // Bound only retained instance metadata/address entries, not their native
-        // allocations or RSS. Original Runtime retention remains a D7 audit item.
-        let _bytes = serialized_bytes(&(agent_id, incarnation))?
-            .checked_add(1024)
-            .and_then(|n| n.checked_mul(count))
-            .and_then(|n| n.checked_mul(4))
-            .context("retiring instance metadata overflow")?;
-        let _limits = ledger.limits();
-
         Ok(())
     }
     // Every release path must preserve an instance whose original registered
@@ -221,7 +153,7 @@ impl RuntimeHost {
                 runtime.instance_agent_id() == scope.agent_id
                     && runtime.instance_incarnation() == scope.identity_incarnation
             };
-            let (expected, instances, material) = {
+            let (expected, instances) = {
                 let mut registry = self.inner.runtimes.write().await;
                 let count = registry
                     .agents
@@ -248,22 +180,6 @@ impl RuntimeHost {
                 if count == 0 {
                     return Ok(None);
                 }
-                // Only bounded scalar/borrowed metadata before the actual guard.
-                let bytes = serialized_bytes(scope)?
-                    .checked_add(512)
-                    .and_then(|n| n.checked_mul(u64::try_from(count).ok()?.checked_add(1)?))
-                    .and_then(|n| n.checked_mul(4))
-                    .context("TaskStop fleet metadata overflow")?;
-                let _limits = self.inner.input_evidence_budget.limits();
-
-                let material = self.inner.input_evidence_budget.register_owned_bytes(
-                    scope,
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: bytes,
-                    },
-                )?;
                 let current = if registry
                     .agents
                     .get(&scope.agent_id)
@@ -333,7 +249,7 @@ impl RuntimeHost {
                         .context("TaskStop original main instance disappeared")?
                         .main_task = Some(task);
                 }
-                (expected, instances, material)
+                (expected, instances)
             };
             let mut all_proved = true;
             let mut observations = BTreeMap::new();
@@ -422,7 +338,6 @@ impl RuntimeHost {
                 scope: scope.clone(),
                 expected,
                 instances: observations,
-                _material: material,
             };
             Ok(complete.is_exact_complete().then_some(complete))
         })
@@ -500,13 +415,7 @@ mod tests {
             !complete.is_exact_complete(),
             "same UUID with a changed producer frontier is not the original set"
         );
-        let material = Arc::downgrade(&complete._material);
-        assert!(material.upgrade().is_some());
         drop(complete);
-        assert!(
-            material.upgrade().is_none(),
-            "original collector allocation guard is released"
-        );
         host.shutdown().await?;
         Ok(())
     }

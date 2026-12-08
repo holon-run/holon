@@ -669,19 +669,10 @@ async fn original_command_foreign_generation_and_lease_cannot_mint_a_terminal_so
     terminal.updated_at = chrono::Utc::now();
     let mut foreign = terminal.clone();
     foreign.agent_id = "foreign-command-owner".into();
-    assert!(source
-        .freeze_terminal(&foreign, None, &runtime.inner.input_evidence_budget, None)
-        .is_err());
+    assert!(source.freeze_terminal(&foreign, None, None).is_err());
     let mut generation = terminal.clone();
     generation.created_at += chrono::Duration::milliseconds(1);
-    assert!(source
-        .freeze_terminal(
-            &generation,
-            None,
-            &runtime.inner.input_evidence_budget,
-            None
-        )
-        .is_err());
+    assert!(source.freeze_terminal(&generation, None, None).is_err());
     let mut registration = runtime
         .admit_control_task_handle_registration(&task)
         .await?;
@@ -728,15 +719,6 @@ async fn original_command_identity_rejects_bad_json_and_releases_its_view() -> R
 {
     let (_home, _workspace, runtime, task, process, lease, source) =
         accepted_original_producer_fixture().await?;
-    let ledger =
-        crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(Default::default())?;
-    let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-    recovery_at: None,
-        query: Default::default(),
-        capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-        record_limit: 65536,
-        byte_limit: 4096,
-    };
     let raw: String = runtime.inner.runtime_db.connection()?.query_row(
         "SELECT payload_json FROM agent_identities WHERE agent_id=?1",
         [&task.agent_id],
@@ -754,8 +736,6 @@ async fn original_command_identity_rejects_bad_json_and_releases_its_view() -> R
             crate::runtime_db::command_task_terminal::observe_original_owner_tx(
                 tx,
                 &source.address().scope,
-                &request,
-                &ledger,
             )
         })
         .err()
@@ -766,24 +746,17 @@ async fn original_command_identity_rejects_bad_json_and_releases_its_view() -> R
         )),
         "{error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     runtime.inner.runtime_db.connection()?.execute(
         "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
         rusqlite::params![raw, task.agent_id],
     )?;
-    let mut request = request;
-    request.byte_limit = 1024 * 1024;
     let observation = runtime.inner.runtime_db.transaction(|tx| {
         crate::runtime_db::command_task_terminal::observe_original_owner_tx(
             tx,
             &source.address().scope,
-            &request,
-            &ledger,
         )
     })?;
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(observation);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     *process.status.lock().await = Some(RunningProcessExitStatus::new(Some(0), None));
     await_original_durable_terminal(&source).await?;
     lease.join().await?;

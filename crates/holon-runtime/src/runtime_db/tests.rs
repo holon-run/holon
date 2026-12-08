@@ -8338,7 +8338,6 @@ CREATE TABLE storage_domains (
         assert!(!event.event_log_epoch.is_empty());
         assert_eq!(event.data["incarnation"], identity.incarnation);
         assert_eq!(event.data["requested_by"], "operator:test");
-        assert_eq!(ledger.report()?.observed_bytes, 0);
 
         // Historical visibility survives reopen without qualifying a live read.
         drop(db);
@@ -8384,7 +8383,6 @@ CREATE TABLE storage_domains (
             "tampered"
         );
         drop(page);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
@@ -8415,7 +8413,6 @@ CREATE TABLE storage_domains (
         let recreated: u64 = db.connection()?.query_row(
             "SELECT COUNT(*) FROM audit_events WHERE agent_id='reborn-event-budget' AND kind='agent_recreated'", [], |row| row.get(0))?;
         assert_eq!(recreated, 1);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 

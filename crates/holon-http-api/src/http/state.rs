@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::Context as _;
 use holon_server::trace::trace_context_from_headers;
 
 const STATE_BOOTSTRAP_FAILURE_ARTIFACT_ENTRY_LIMIT: usize = 16;
@@ -445,62 +444,60 @@ fn build_agent_state_projection(
     let material = state_projection.material;
     let projection = state_projection.agent;
     let work_queue = &projection.work_queue;
-    let snapshot = material
-        .acquisition
-        .read(|| {
-            let waits = state_projection
-                .waits
-                .into_iter()
-                .map(crate::http_dto::SlimWaitDto::from)
-                .collect();
-            let source = state_projection.source;
-            let tasks = state_projection
-                .tasks
-                .into_iter()
-                .map(crate::http_dto::SlimTaskDto::from)
-                .collect();
-            let timers = state_projection.timers;
-            let external_triggers = state_projection
-                .external_triggers
-                .iter()
-                .map(crate::runtime::ExternalTriggerRecordLoan::state_snapshot)
-                .collect::<Result<Vec<_>>>()?;
-            let work_items_started = std::time::Instant::now();
-            let work_items = slim_state_work_items(&work_queue.items)?;
-            crate::diagnostics::record_projection_state_work_items(work_items_started.elapsed());
-            let execution_driver = Some(projection.agent.execution_driver.clone());
-            let (agent, session) = slim_state_agent_runtime_dto(projection.agent)?;
-            let agent_dto = crate::http_dto::SlimAgentDto {
-                identity: projection.identity,
-                agent,
-                scheduling_posture: projection.scheduling_posture,
-                active_task_count: projection.active_task_count,
-                lifecycle: projection.lifecycle,
-                model: projection.model.into(),
-                closure: (&projection.closure).into(),
-                execution_driver,
-                active_children: Vec::new(),
-            };
-            tracing::debug!(
-                agent_id,
-                state_projection_source = source.as_str(),
-                "serializing public agent state projection"
-            );
-            Ok(crate::http_dto::AgentStateSnapshotDto {
-                observation: state_projection.observation,
-                agent: agent_dto,
-                session,
-                tasks,
-                waits,
-                timers,
-                work_items,
-                active_work_item_count: state_projection.active_work_item_count,
-                active_timer_count: state_projection.active_timer_count,
-                external_triggers,
-                workspace,
-            })
+    let snapshot = (|| -> Result<_> {
+        let waits = state_projection
+            .waits
+            .into_iter()
+            .map(crate::http_dto::SlimWaitDto::from)
+            .collect();
+        let source = state_projection.source;
+        let tasks = state_projection
+            .tasks
+            .into_iter()
+            .map(crate::http_dto::SlimTaskDto::from)
+            .collect();
+        let timers = state_projection.timers;
+        let external_triggers = state_projection
+            .external_triggers
+            .iter()
+            .map(crate::runtime::ExternalTriggerRecordLoan::state_snapshot)
+            .collect::<Result<Vec<_>>>()?;
+        let work_items_started = std::time::Instant::now();
+        let work_items = slim_state_work_items(&work_queue.items)?;
+        crate::diagnostics::record_projection_state_work_items(work_items_started.elapsed());
+        let execution_driver = Some(projection.agent.execution_driver.clone());
+        let (agent, session) = slim_state_agent_runtime_dto(projection.agent)?;
+        let agent_dto = crate::http_dto::SlimAgentDto {
+            identity: projection.identity,
+            agent,
+            scheduling_posture: projection.scheduling_posture,
+            active_task_count: projection.active_task_count,
+            lifecycle: projection.lifecycle,
+            model: projection.model.into(),
+            closure: (&projection.closure).into(),
+            execution_driver,
+            active_children: Vec::new(),
+        };
+        tracing::debug!(
+            agent_id,
+            state_projection_source = source.as_str(),
+            "serializing public agent state projection"
+        );
+        Ok(crate::http_dto::AgentStateSnapshotDto {
+            observation: state_projection.observation,
+            agent: agent_dto,
+            session,
+            tasks,
+            waits,
+            timers,
+            work_items,
+            active_work_item_count: state_projection.active_work_item_count,
+            active_timer_count: state_projection.active_timer_count,
+            external_triggers,
+            workspace,
         })
-        .map_err(|error| ProjectionFailure::from(error_response(error)))?;
+    })()
+    .map_err(|error| ProjectionFailure::from(error_response(error)))?;
     db.check_read_scope()
         .map_err(error_response)
         .map_err(ProjectionFailure::from)?;
@@ -528,15 +525,6 @@ fn slim_state_agent_runtime_dto(
     crate::http_dto::SlimAgentRuntimeDto,
     crate::http_dto::StateSessionSnapshotDto,
 )> {
-    // Move owned fields; admit only workspace conversion, session duplication,
-    // and the conservative envelopes for terminal/failure slimming.
-    crate::diagnostics::resource_io::admit_cloned_value(&(
-        &agent.active_workspace_entry,
-        &agent.current_run_id,
-        &agent.last_turn_terminal,
-        &agent.last_turn_terminal,
-        &agent.last_runtime_failure,
-    ))?;
     let session = crate::http_dto::StateSessionSnapshotDto {
         current_run_id: agent.current_run_id.clone(),
         pending_count: agent.pending,
@@ -569,12 +557,6 @@ fn slim_state_work_items<W: std::borrow::Borrow<WorkItemRecord>>(
         .iter()
         .filter(|item| item.record().state != WorkItemState::Completed);
     let count = active.clone().count().min(STATE_BOOTSTRAP_WORK_ITEM_LIMIT);
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        u64::try_from(count)?
-            .checked_mul(std::mem::size_of::<StateWorkItemDto<'_>>() as u64)
-            .context("State work item capacity overflow")?,
-        count,
-    )?;
     let mut result = Vec::new();
     result.try_reserve_exact(count)?;
     for item in active
@@ -632,9 +614,6 @@ fn borrowed_state_bootstrap_string(text: &str) -> Result<std::borrow::Cow<'_, st
     if suffix.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(prefix));
     }
-    crate::diagnostics::resource_io::charge_owned_payload(u64::try_from(
-        prefix.len() + suffix.len(),
-    )?)?;
     Ok(std::borrow::Cow::Owned(format!("{prefix}{suffix}")))
 }
 

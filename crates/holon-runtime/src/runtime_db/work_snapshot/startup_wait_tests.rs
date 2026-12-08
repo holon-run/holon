@@ -7,10 +7,6 @@ use crate::runtime_db::{
 
 #[test]
 fn startup_filtered_write_ids_keep_empty_shortcut_and_candidate_fence() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
     let (_dir, db) = fresh()?;
     let late = active_wait("unqualified-filtered-wait")?;
     db.transaction(|tx| {
@@ -24,27 +20,17 @@ fn startup_filtered_write_ids_keep_empty_shortcut_and_candidate_fence() -> Resul
             turn_ids: BTreeSet::from(["unused-turn-路".to_owned()]),
         };
         let turn_ptr = writes.turn_ids.first().unwrap().as_ptr();
-        let budget = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let header = ((scope().agent_id.len() as u64 + 256) * 8, 64);
-        let phase = ResourceReadMaterial::with_test_limits(&budget, &scope(), header.0, header.1)?;
-        {
-            let _entry = phase.enter();
-            // Even an invalid epilogue is not examined for an empty intersection.
-            assert!(
-                register_existing_work_wait_cleanup_tx(tx, &proof, &writes, None, &request(),)?
-                    .is_none()
-            );
-            writes.wait_ids.insert("not-a-prepared-candidate".into());
-            let error =
-                register_existing_work_wait_cleanup_tx(tx, &proof, &writes, None, &request())
-                    .unwrap_err();
-            assert!(error.to_string().contains("unprepared actual Wait writes"));
-            assert!(writes.primary_applied);
-            assert_eq!(writes.turn_ids.first().unwrap().as_ptr(), turn_ptr);
-        }
-        assert_eq!(phase.finish()?, header);
-        drop(phase);
-        assert_eq!(budget.report()?.observed_bytes, 0);
+        // Even an invalid epilogue is not examined for an empty intersection.
+        assert!(
+            register_existing_work_wait_cleanup_tx(tx, &proof, &writes, None, &request(),)?
+                .is_none()
+        );
+        writes.wait_ids.insert("not-a-prepared-candidate".into());
+        let error = register_existing_work_wait_cleanup_tx(tx, &proof, &writes, None, &request())
+            .unwrap_err();
+        assert!(error.to_string().contains("unprepared actual Wait writes"));
+        assert!(writes.primary_applied);
+        assert_eq!(writes.turn_ids.first().unwrap().as_ptr(), turn_ptr);
         Ok(())
     })
 }

@@ -207,15 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_runtime_view_admits_root_and_active_projections_before_owning() -> Result<()> {
-        use crate::{
-            config::StateMemoryLimits,
-            diagnostics::resource_io::ResourceReadMaterial,
-            runtime::{
-                input_evidence_budget::InputEvidenceBudgetLedger,
-                resident_input_evidence::InputEvidenceScope,
-            },
-        };
+    fn catalog_runtime_view_projects_roots_and_active_skills() -> Result<()> {
         let home = tempdir()?;
         let roots = vec![skill_root_registration(
             SkillRootSourceKind::AgentHome,
@@ -241,53 +233,15 @@ mod tests {
             activation_state: SkillActivationState::SessionActive,
             activated_at_turn: 7,
         }];
-        let project = |root_projection: bool| -> Result<()> {
-            if root_projection {
-                let output = collect_discovered_roots_from_registrations(&roots)?;
-                assert_eq!(output.len(), 1);
-                assert_eq!(output[0].path, roots[0].root_path);
-            } else {
-                let output = retain_active_skills_for_catalog(&catalog, &active)?;
-                assert_eq!(output.len(), 1);
-                assert_eq!(output[0].name, catalog[0].name);
-                assert_eq!(output[0].path, catalog[0].path);
-                assert_eq!(output[0].scope, SkillScope::Agent);
-                assert_eq!(output[0].activated_at_turn, 7);
-            }
-            Ok(())
-        };
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let scope = InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: 1,
-        };
-        for root_projection in [true, false] {
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1 << 20, 8192)?;
-            {
-                let _active = phase.enter();
-                project(root_projection)?;
-            }
-            let (bytes, records) = phase.finish()?;
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-            for (byte_limit, record_limit) in [(bytes - 1, 8192), (1 << 20, records - 1)] {
-                let phase = ResourceReadMaterial::with_test_limits(
-                    &ledger,
-                    &scope,
-                    byte_limit,
-                    record_limit,
-                )?;
-                {
-                    let _active = phase.enter();
-                    let error = project(root_projection).unwrap_err();
-                    assert!(format!("{error:#}").contains("ResourceExhausted"));
-                    assert!(project(root_projection).is_err(), "rejection stays latched");
-                }
-                assert!(phase.finish().is_err());
-                drop(phase);
-                assert_eq!(ledger.report()?.observed_bytes, 0);
-            }
-        }
+        let output = collect_discovered_roots_from_registrations(&roots)?;
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].path, roots[0].root_path);
+        let output = retain_active_skills_for_catalog(&catalog, &active)?;
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].name, catalog[0].name);
+        assert_eq!(output[0].path, catalog[0].path);
+        assert_eq!(output[0].scope, SkillScope::Agent);
+        assert_eq!(output[0].activated_at_turn, 7);
         let view = skills_runtime_view_from_catalog(
             EffectiveSkillCatalog {
                 entries: catalog,

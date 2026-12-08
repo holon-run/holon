@@ -1,6 +1,5 @@
 //! Bounded TaskStatus metadata from canonical control and delegation rows.
 use super::*;
-use crate::runtime::input_evidence_budget::serialized_bytes;
 use crate::types::{TaskKind, TaskRecord, TaskStatus};
 use serde_json::Value;
 
@@ -17,9 +16,8 @@ pub(in crate::runtime_db) fn observe_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     selected: &[Arc<QualifiedTaskFact>],
-    mut charge: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskStatusProjectionCoverage> {
-    observe_with_reused_heads_tx(tx, scope, selected, None, &mut charge)
+    observe_with_reused_heads_tx(tx, scope, selected, None)
 }
 
 pub(super) fn observe_with_reused_heads_tx(
@@ -27,7 +25,6 @@ pub(super) fn observe_with_reused_heads_tx(
     scope: &InputEvidenceScope,
     selected: &[Arc<QualifiedTaskFact>],
     mut previous: Option<&mut TaskStatusProjectionCoverage>,
-    mut charge: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskStatusProjectionCoverage> {
     let mut coverage = TaskStatusProjectionCoverage::default();
     for record in selected {
@@ -39,8 +36,7 @@ pub(super) fn observe_with_reused_heads_tx(
             "TaskStatus observation crossed its selected Task scope"
         );
         // With no cleanup artifact or child relation the projection is a pure
-        // function of this exact Task version. Move its admitted head instead
-        // of cloning/recharging it during original preflight/final readback.
+        // function of this exact Task version. Move its head instead of cloning.
         let inert = child_id(task).is_none()
             && (!matches!(
                 task.status,
@@ -59,8 +55,6 @@ pub(super) fn observe_with_reused_heads_tx(
                 && matches!(&head.worktree, TaskWorktreeObservation::Observed { fields } if fields.is_empty())
                 && matches!(&head.delegation, TaskDelegationObservation::Observed { latest: None }));
             if reusable {
-                // Only the destination map node is new; key and head move.
-                charge(128, 1)?;
                 let (key, head) = old
                     .heads
                     .remove_entry(&task.id)
@@ -72,14 +66,8 @@ pub(super) fn observe_with_reused_heads_tx(
                 continue;
             }
         }
-        charge(
-            usize::try_from(serialized_bytes(&record.locator)?)?
-                .checked_add(task.id.len() + 256)
-                .context("TaskStatus head bytes overflow")?,
-            20,
-        )?;
-        let worktree = observe_worktree(tx, scope, task, &mut charge)?;
-        let delegation = observe_delegation(tx, task, &mut charge)?;
+        let worktree = observe_worktree(tx, scope, task)?;
+        let delegation = observe_delegation(tx, task)?;
         ensure!(
             coverage
                 .heads
@@ -98,8 +86,8 @@ pub(super) fn observe_with_reused_heads_tx(
     Ok(coverage)
 }
 
-// Project only the cleanup fields. SQLite keeps the unrelated evidence and
-// target bodies out of the Rust preflight and decode paths.
+// Project only the cleanup fields. SQLite keeps unrelated evidence bodies out
+// of the Rust decode path.
 const CONTROL_CLEANUP_SCOPE: &str = "
     FROM control_cancellation_obligations c
     WHERE c.agent_id=?1 AND c.identity_incarnation=?2 AND c.target_identity=?3
@@ -115,7 +103,6 @@ fn observe_worktree(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     task: &TaskRecord,
-    charge: &mut impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskWorktreeObservation> {
     let artifact = task.detail.as_ref().and_then(|v| v.get("worktree"));
     if !matches!(
@@ -130,56 +117,6 @@ fn observe_worktree(
             fields: BTreeMap::new(),
         });
     }
-    // Measure selected values without allocating the projected object. Quote
-    // scalars for their escaped size and allow for keys and punctuation.
-    let (count, bytes): (usize, usize) = tx.query_row(
-        &format!(
-            "SELECT COUNT(*), COALESCE(SUM(
-            length(CAST(c.target_generation_json AS BLOB))+258
-            +COALESCE((SELECT SUM(length(CAST(e.key AS BLOB))+4+CASE e.type
-                WHEN 'object' THEN length(CAST(e.value AS BLOB))
-                WHEN 'array' THEN length(CAST(e.value AS BLOB))
-                WHEN 'true' THEN 5 WHEN 'false' THEN 5 WHEN 'null' THEN 5
-                ELSE length(CAST(json_quote(e.value) AS BLOB)) END)
-                {CONTROL_CLEANUP_FIELDS}),0)),0) {CONTROL_CLEANUP_SCOPE}"
-        ),
-        params![scope.agent_id, scope.identity_incarnation, task.id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    // The loader's charge_ids owns four copies. Two units cover raw JSON,
-    // decoded generation/fields and the merged projection simultaneously.
-    charge(
-        bytes
-            .checked_mul(2)
-            .context("TaskStatus cleanup bytes overflow")?,
-        count
-            .checked_mul(2)
-            .context("TaskStatus cleanup count overflow")?,
-    )?;
-    let nodes: usize = tx.query_row(
-        &format!(
-            "SELECT COALESCE(SUM(
-            (SELECT COUNT(*) FROM json_tree(c.target_generation_json))
-            +1+COALESCE((SELECT SUM(CASE e.type
-                WHEN 'object' THEN (SELECT COUNT(*) FROM json_tree(e.value))
-                WHEN 'array' THEN (SELECT COUNT(*) FROM json_tree(e.value))
-                ELSE 1 END) {CONTROL_CLEANUP_FIELDS}),0)),0) {CONTROL_CLEANUP_SCOPE}"
-        ),
-        params![scope.agent_id, scope.identity_incarnation, task.id],
-        |r| r.get(0),
-    )?;
-    charge(
-        0,
-        nodes
-            .checked_mul(2)
-            .context("TaskStatus cleanup node count overflow")?,
-    )?;
-    charge(
-        usize::try_from(serialized_bytes(&artifact)?)?
-            .checked_add(256)
-            .context("TaskStatus original artifact bytes overflow")?,
-        1,
-    )?;
     let created_at = serde_json::to_value(task.created_at)?;
     let mut query = tx.prepare(&format!(
         "SELECT c.target_generation_json,
@@ -193,7 +130,6 @@ fn observe_worktree(
     ))?;
     let mut rows = query.query(params![scope.agent_id, scope.identity_incarnation, task.id])?;
     let mut fields = BTreeMap::new();
-    let mut read = 0usize;
     while let Some(row) = rows.next()? {
         let generation: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
         let saved: BTreeMap<String, Value> = serde_json::from_str(&row.get::<_, String>(1)?)?;
@@ -203,9 +139,6 @@ fn observe_worktree(
                 .all(|name| TASK_WORKTREE_CLEANUP_FIELDS.contains(&name.as_str())),
             "TaskStatus source contains non-cleanup metadata"
         );
-        read = read
-            .checked_add(1)
-            .context("TaskStatus source row count overflow")?;
         if generation.get("created_at") == Some(&created_at)
             && rejoin_matches(&generation, task)
             && generation.get("artifact") == artifact
@@ -213,10 +146,6 @@ fn observe_worktree(
             fields.extend(saved);
         }
     }
-    ensure!(
-        read == count,
-        "TaskStatus cleanup source set changed within one view"
-    );
     Ok(TaskWorktreeObservation::Observed { fields })
 }
 
@@ -228,24 +157,33 @@ fn rejoin_matches(generation: &Value, task: &TaskRecord) -> bool {
 fn observe_delegation(
     tx: &Transaction<'_>,
     task: &TaskRecord,
-    charge: &mut impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<TaskDelegationObservation> {
     let Some(child) = child_id(task) else {
         return Ok(TaskDelegationObservation::Observed { latest: None });
     };
-    let size:Option<usize>=tx.query_row("SELECT length(CAST(delegation_id AS BLOB))+length(CAST(child_agent_id AS BLOB))+length(CAST(parent_work_item_id AS BLOB))+length(CAST(child_work_item_id AS BLOB))+256 FROM work_item_delegations WHERE child_agent_id=?1 ORDER BY updated_at DESC,created_at DESC,delegation_id ASC LIMIT 1",[child],|row|row.get(0)).optional()?;
-    let Some(size) = size else {
-        return Ok(TaskDelegationObservation::Observed { latest: None });
-    };
-    charge(size, 7)?;
-    let latest:TaskDelegationMetadata=tx.query_row("SELECT child_agent_id,parent_work_item_id,child_work_item_id,delegation_id FROM work_item_delegations WHERE child_agent_id=?1 ORDER BY updated_at DESC,created_at DESC,delegation_id ASC LIMIT 1",[child],|row|Ok(TaskDelegationMetadata {child_agent_id:row.get(0)?,parent_work_item_id:row.get(1)?,child_work_item_id:row.get(2)?,delegation_id:row.get(3)?}))?;
-    ensure!(
-        latest.child_agent_id == child,
-        "TaskStatus delegation source crossed original child"
-    );
-    Ok(TaskDelegationObservation::Observed {
-        latest: Some(latest),
-    })
+    let latest: Option<TaskDelegationMetadata> = tx
+        .query_row(
+            "SELECT child_agent_id,parent_work_item_id,child_work_item_id,delegation_id
+             FROM work_item_delegations WHERE child_agent_id=?1
+             ORDER BY updated_at DESC,created_at DESC,delegation_id ASC LIMIT 1",
+            [child],
+            |row| {
+                Ok(TaskDelegationMetadata {
+                    child_agent_id: row.get(0)?,
+                    parent_work_item_id: row.get(1)?,
+                    child_work_item_id: row.get(2)?,
+                    delegation_id: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(ref latest) = latest {
+        ensure!(
+            latest.child_agent_id == child,
+            "TaskStatus delegation source crossed original child"
+        );
+    }
+    Ok(TaskDelegationObservation::Observed { latest })
 }
 
 /// Other parents can change a selected child's latest delegation without
@@ -335,7 +273,6 @@ pub(in crate::runtime_db) fn sync_child_observers_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
     use crate::types::{WorkItemDelegationRecord, WorkItemDelegationState};
 
     fn selected(tx: &Transaction<'_>) -> Result<Arc<QualifiedTaskFact>> {
@@ -424,22 +361,15 @@ mod tests {
             };
             db.work_item_delegations().upsert(&record)?;
         }
-        let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-        let request = super::super::tests::request();
-        let (coverage, guards) = db.transaction(|tx| {
-            let mut material =
-                read_preparation::TaskReadMaterial::new(&scope, &request, Some(&ledger));
-            let coverage = observe_tx(tx, &scope, std::slice::from_ref(&task), |bytes, count| {
-                ensure!(bytes < 4096, "unrelated canonical tails were charged");
-                material.charge_ids(bytes, count)
-            })?;
+        let coverage = db.transaction(|tx| {
+            let coverage = observe_tx(tx, &scope, std::slice::from_ref(&task))?;
             assert!(delegation_heads_match_tx(
                 tx,
                 std::slice::from_ref(&task),
                 &coverage
             )?);
             sync_child_observers_tx(tx, &scope, std::slice::from_ref(&task))?;
-            Ok((coverage, material.into_guards()))
+            Ok(coverage)
         })?;
         let head = &coverage.heads[&body.id];
         let observed = head.overlay(&task)?;
@@ -454,42 +384,9 @@ mod tests {
                 .as_deref(),
             Some("a-latest")
         );
-        assert!(ledger.report()?.observed_bytes > 0);
-        drop((coverage, guards));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
-    #[test]
-    fn nested_status_metadata_is_admitted_before_rust_decode() -> Result<()> {
-        let (_home, db) = super::super::tests::fresh()?;
-        let scope = super::super::tests::scope();
-        let record = db.transaction(selected)?;
-        let CanonicalTaskFact::Task(task) = &record.fact else {
-            unreachable!()
-        };
-        db.transaction(|tx| {
-            seed_control(
-                tx,
-                &scope,
-                task,
-                "nested",
-                serde_json::json!({"changed_files":vec!["file";256]}),
-            )
-        })?;
-        let error = db
-            .transaction(|tx| {
-                observe_tx(tx, &scope, std::slice::from_ref(&record), |_, count| {
-                    ensure!(count < 256, "native nested node admission before decode");
-                    Ok(())
-                })
-            })
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("native nested node admission before decode"));
-        Ok(())
-    }
     #[test]
     fn borrowed_rejoin_comparison_preserves_null_exact_fields_and_long_parent_contract() {
         let mut task = super::super::tests::task("borrowed-fence", TaskStatus::Cancelled);
@@ -531,37 +428,24 @@ mod tests {
                 &super::super::tests::request(),
             )?;
             let records = facts.delta.records;
-            let mut old = observe_tx(tx, &scope, &records, |_, _| Ok(()))?;
+            let mut old = observe_tx(tx, &scope, &records)?;
             let expected = old.clone();
             let pointer = old.heads[&task.id].task.key.id.as_ptr();
-            let mut charged = (0, 0);
-            let next =
-                observe_with_reused_heads_tx(tx, &scope, &records, Some(&mut old), |b, r| {
-                    charged.0 += b;
-                    charged.1 += r;
-                    Ok(())
-                })?;
+            let next = observe_with_reused_heads_tx(tx, &scope, &records, Some(&mut old))?;
             assert!(old.heads.is_empty());
             assert_eq!(next, expected);
             assert_eq!(next.heads[&task.id].task.key.id.as_ptr(), pointer);
-            assert_eq!(charged, (128, 1));
             let dynamic = selected(tx)?;
-            let mut old = observe_tx(tx, &scope, std::slice::from_ref(&dynamic), |_, _| Ok(()))?;
+            let mut old = observe_tx(tx, &scope, std::slice::from_ref(&dynamic))?;
             let expected = old.clone();
-            let mut count = 0;
             let next = observe_with_reused_heads_tx(
                 tx,
                 &scope,
                 std::slice::from_ref(&dynamic),
                 Some(&mut old),
-                |_, r| {
-                    count += r;
-                    Ok(())
-                },
             )?;
             assert_eq!(next, expected);
             assert_eq!(old, expected);
-            assert!(count >= 20);
             Ok(())
         })
     }

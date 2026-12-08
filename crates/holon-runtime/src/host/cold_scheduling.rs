@@ -8,159 +8,53 @@ pub(super) struct HeldColdSchedulingRead {
     pub timers: Vec<crate::runtime::TimerRecordLoan>,
     pub triggers: Vec<crate::runtime::ExternalTriggerRecordLoan>,
     pub material: crate::runtime::SchedulingReadMaterial,
-    pub acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
     pub reservations: Vec<MutationReservation>,
     pub observation: Option<super::cold_summary::ColdObserverCut>,
 }
 impl RuntimeHost {
-    /// Sources and retained scheduler material share the caller's allowance.
-    #[cfg(test)]
-    pub(super) fn cold_scheduler_with_observed_scheduling(
-        &self,
-        identity: &AgentIdentityRecord,
-        storage: &AppStorage,
-        state: &AgentState,
-        queue: std::borrow::Cow<'_, crate::work_item_scheduling::WorkQueueReadModel>,
-        material: crate::runtime::SchedulingReadMaterial,
-    ) -> Result<(
-        crate::runtime::SchedulerProjection,
-        crate::runtime::SchedulingReadMaterial,
-    )> {
-        let active_timers = material.active_timer_count()?;
-        let phase =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &self.inner.input_evidence_budget,
-                &identity.agent_id,
-                identity.incarnation,
-            )?;
-        let projection = phase.read(|| match queue {
-            std::borrow::Cow::Owned(queue) => {
-                crate::runtime::SchedulerProjection::from_state_with_scheduling_observation(
-                    storage, state, queue, active_timers, &phase,
-                )
-            }
-            std::borrow::Cow::Borrowed(queue) => {
-                crate::runtime::SchedulerProjection::from_state_with_borrowed_scheduling_observation(
-                    storage, state, queue, active_timers, &phase,
-                )
-            }
-        })?;
-        Ok((
-            projection,
-            material.with_scheduler_work_material(phase.guard()?)?,
-        ))
-    }
-
     /// Cold State retains shared bodies before display grouping.
     pub(super) fn cold_scheduler_with_shared_scheduling(
         &self,
-        identity: &AgentIdentityRecord,
         storage: &AppStorage,
         state: &AgentState,
         queue: &crate::runtime::resident_work::StateWorkQueue,
-        material: crate::runtime::SchedulingReadMaterial,
-    ) -> Result<(
-        crate::runtime::SchedulerProjection,
-        crate::runtime::SchedulingReadMaterial,
-    )> {
+        material: &crate::runtime::SchedulingReadMaterial,
+    ) -> Result<crate::runtime::SchedulerProjection> {
         let active_timers = material.active_timer_count()?;
-        let phase =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &self.inner.input_evidence_budget,
-                &identity.agent_id,
-                identity.incarnation,
-            )?;
-        let projection = phase.read(|| {
-            crate::runtime::SchedulerProjection::from_state_with_shared_scheduling_observation(
-                storage,
-                state,
-                queue,
-                active_timers,
-                &phase,
-            )
-        })?;
-        Ok((
-            projection,
-            material.with_scheduler_work_material(phase.guard()?)?,
-        ))
+        crate::runtime::SchedulerProjection::from_state_with_shared_scheduling_observation(
+            storage,
+            state,
+            queue,
+            active_timers,
+        )
     }
 
-    /// Only capture's owning selection metadata enters this synchronous phase.
-    /// CapturedScheduling already retains the original guard through consumption.
     pub(super) fn capture_cold_scheduling(
         &self,
-        identity: &AgentIdentityRecord,
         resident: &crate::runtime::resident_scheduling::ResidentSchedulingDomain,
         request: &crate::runtime::resident_scheduling::SchedulingCaptureRequest,
     ) -> Result<crate::runtime::resident_scheduling::CapturedScheduling> {
-        let phase =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &self.inner.input_evidence_budget,
-                &identity.agent_id,
-                identity.incarnation,
-            )?;
-        let selected = {
-            let _entry = phase.enter();
-            resident.capture(request)?
-        };
-        phase.finish()?;
-        Ok(selected)
+        resident.capture(request)
     }
 
-    /// Only the synchronous Work queue adapter enters the resource phase.
-    /// Its original guard follows the existing Scheduling response holder.
     #[cfg(test)]
     pub(super) fn cold_work_queue_with_observed_scheduling(
         &self,
-        identity: &AgentIdentityRecord,
         storage: &AppStorage,
         state: &AgentState,
         triggers: &[crate::runtime::ExternalTriggerRecordLoan],
-        material: crate::runtime::SchedulingReadMaterial,
-    ) -> Result<(
-        crate::work_item_scheduling::WorkQueueReadModel,
-        crate::runtime::SchedulingReadMaterial,
-    )> {
-        let phase =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &self.inner.input_evidence_budget,
-                &identity.agent_id,
-                identity.incarnation,
-            )?;
-        let queue = {
-            let _entry = phase.enter();
-            storage.work_queue_with_observed_scheduling(state, triggers.iter().map(|row| &**row))?
-        };
-        Ok((queue, material.with_work_queue_material(phase.guard()?)?))
+    ) -> Result<crate::work_item_scheduling::WorkQueueReadModel> {
+        storage.work_queue_with_observed_scheduling(state, triggers.iter().map(|row| &**row))
     }
 
     /// Share each canonical body before constructing State display groups.
     pub(super) fn cold_state_work_queue_with_observed_scheduling(
         &self,
-        identity: &AgentIdentityRecord,
         storage: &AppStorage,
         state: &AgentState,
         triggers: &[crate::runtime::ExternalTriggerRecordLoan],
-        material: crate::runtime::SchedulingReadMaterial,
-    ) -> Result<(
-        crate::runtime::resident_work::StateWorkQueue,
-        crate::runtime::SchedulingReadMaterial,
-    )> {
-        let phase =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &self.inner.input_evidence_budget,
-                &identity.agent_id,
-                identity.incarnation,
-            )?;
-        let queue = {
-            let _entry = phase.enter();
-            storage.state_work_queue_with_observed_scheduling(
-                state,
-                triggers.iter().map(|row| &**row),
-                &phase,
-            )?
-        };
-        Ok((queue, material.with_work_queue_material(phase.guard()?)?))
+    ) -> Result<crate::runtime::resident_work::StateWorkQueue> {
+        storage.state_work_queue_with_observed_scheduling(state, triggers.iter().map(|row| &**row))
     }
 
     pub(super) async fn acquire_cold_scheduling_query(
@@ -200,39 +94,20 @@ impl RuntimeHost {
             )?,
             record_limit: usize::try_from(limits.record_limit)?,
         };
-        let project = |selected, usage, guards| {
+        let project = |selected| {
             if active_only {
-                crate::runtime::project_state_scheduling_records(
-                    selected,
-                    timer_limit,
-                    ledger,
-                    guards,
-                    true,
-                )
+                crate::runtime::project_state_scheduling_records(selected, timer_limit, true)
             } else {
-                crate::runtime::project_cold_scheduling_records(
-                    selected,
-                    timer_limit,
-                    ledger,
-                    request.byte_limit,
-                    request.record_limit,
-                    usage,
-                    guards,
-                )
+                crate::runtime::project_cold_scheduling_records(selected, timer_limit)
             }
         };
-        // Enter the allowance only for synchronous work, outside reservation awaits.
-        let acquisition =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new(ledger, &scope)?;
-        let read = acquisition.read(|| {
-            db.with_read(|connection| {
-                let tx = connection.transaction()?;
-                let read = crate::runtime_db::scheduling_snapshot::load_cold_scheduling_query_tx(
-                    &tx, &scope, &request, ledger,
-                )?;
-                tx.commit()?;
-                Ok(read)
-            })
+        let read = db.with_read(|connection| {
+            let tx = connection.transaction()?;
+            let read = crate::runtime_db::scheduling_snapshot::load_cold_scheduling_query_tx(
+                &tx, &scope, &request, ledger,
+            )?;
+            tx.commit()?;
+            Ok(read)
         });
         let (reservations, observation, ready, loaded) = match read {
             Ok(read) => {
@@ -254,7 +129,6 @@ impl RuntimeHost {
             }
             Err(error) => return Err(error),
         };
-        let _entry = acquisition.enter();
         let (identity, state, timers, triggers, material) = if let Some(root) = ready {
             anyhow::ensure!(
                 root.state.id == scope.agent_id
@@ -265,8 +139,8 @@ impl RuntimeHost {
                 .scheduling
                 .as_ref()
                 .ok_or(crate::runtime::resident_scheduling::SchedulingReadError::IncompleteLive)?;
-            let selected = self.capture_cold_scheduling(identity, resident, &request.capture)?;
-            let (mut facts, usage, guards) = db.transaction(|tx| {
+            let selected = self.capture_cold_scheduling(resident, &request.capture)?;
+            let mut facts = db.transaction(|tx| {
                 crate::runtime_db::scheduling_snapshot::read_cold_scheduling_scope_tx(
                     tx, &scope, &request, ledger,
                 )
@@ -275,7 +149,7 @@ impl RuntimeHost {
                 facts.state.as_deref() == Some(root.state.as_ref()),
                 "cold State and selected Scheduling publication differs"
             );
-            let (timers, triggers, material) = project(selected, usage, guards)?;
+            let (timers, triggers, material) = project(selected)?;
             (
                 facts
                     .identity
@@ -300,14 +174,10 @@ impl RuntimeHost {
                     let crate::runtime_db::scheduling_snapshot::SchedulingCurrentSnapshot {
                         mut facts,
                         resident,
-                        material_usage,
-                        _read_material,
                         ..
                     } = *current;
-                    let selected =
-                        self.capture_cold_scheduling(identity, &resident, &request.capture)?;
-                    let (timers, triggers, material) =
-                        project(selected, material_usage, _read_material)?;
+                    let selected = self.capture_cold_scheduling(&resident, &request.capture)?;
+                    let (timers, triggers, material) = project(selected)?;
                     (
                         facts
                             .identity
@@ -319,19 +189,8 @@ impl RuntimeHost {
                         material,
                     )
                 }
-                ColdSchedulingQuery::ProvenEmptyNoState {
-                    identity,
-                    material_usage,
-                    guards,
-                } => {
-                    let material = crate::runtime::SchedulingReadMaterial::proven_empty_cold(
-                        &scope,
-                        ledger,
-                        request.byte_limit,
-                        request.record_limit,
-                        material_usage,
-                        guards,
-                    )?;
+                ColdSchedulingQuery::ProvenEmptyNoState { identity } => {
+                    let material = crate::runtime::SchedulingReadMaterial::proven_empty_cold();
                     (identity, None, Vec::new(), Vec::new(), material)
                 }
             }
@@ -343,8 +202,7 @@ impl RuntimeHost {
                 .transpose()?,
             timers,
             triggers,
-            material: material.with_acquisition_material(acquisition.guard()?)?,
-            acquisition,
+            material,
             reservations,
             observation,
         })

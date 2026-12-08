@@ -3,12 +3,9 @@ use std::{borrow::Borrow, ops::Deref, sync::Arc};
 use anyhow::{ensure, Result};
 use serde::{Serialize, Serializer};
 
-use super::{
-    turns::HistoryTurnMaterial, PreparedInputEvidence, QualifiedInputEvidence, TranscriptEntry,
-};
-use crate::diagnostics::resource_io;
+use super::{PreparedInputEvidence, QualifiedInputEvidence, TranscriptEntry};
 
-/// Read-only history retaining its qualified transcript and original material.
+/// Read-only history retaining its qualified transcript.
 #[derive(Debug, Clone)]
 pub(crate) struct ContextHistoryTranscript(HistoryTranscript);
 
@@ -16,32 +13,20 @@ pub(crate) struct ContextHistoryTranscript(HistoryTranscript);
 enum HistoryTranscript {
     Qualified {
         evidence: Arc<QualifiedInputEvidence>,
-        _material: Arc<HistoryTurnMaterial>,
     },
     Owned(Arc<TranscriptEntry>),
 }
 
 impl ContextHistoryTranscript {
-    pub(super) fn qualified(
-        evidence: Arc<QualifiedInputEvidence>,
-        material: Arc<HistoryTurnMaterial>,
-    ) -> Result<Self> {
+    pub(super) fn qualified(evidence: Arc<QualifiedInputEvidence>) -> Result<Self> {
         ensure!(
             matches!(evidence.record, PreparedInputEvidence::Transcript(_)),
             "resident history Transcript family mismatch"
         );
-        resource_io::charge_owned_metadata(std::mem::size_of::<Self>() as u64, 1)?;
-        Ok(Self(HistoryTranscript::Qualified {
-            evidence,
-            _material: material,
-        }))
+        Ok(Self(HistoryTranscript::Qualified { evidence }))
     }
 
     pub(crate) fn owned(record: TranscriptEntry) -> Result<Self> {
-        resource_io::charge_owned_metadata(
-            (std::mem::size_of::<TranscriptEntry>() + 2 * std::mem::size_of::<usize>()) as u64,
-            1,
-        )?;
         Ok(Self(HistoryTranscript::Owned(Arc::new(record))))
     }
 }

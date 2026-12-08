@@ -46,10 +46,7 @@ impl ContextScopeFacts {
 pub(crate) fn own_state(state: Arc<AgentState>) -> Result<AgentState> {
     match Arc::try_unwrap(state) {
         Ok(state) => Ok(state),
-        Err(state) => {
-            crate::diagnostics::resource_io::admit_cloned_value(state.as_ref())?;
-            Ok(state.as_ref().clone())
-        }
+        Err(state) => Ok(state.as_ref().clone()),
     }
 }
 
@@ -61,7 +58,6 @@ pub(crate) struct ContextStateDecode {
     scope: Arc<InputEvidenceScope>,
     control_revision: u64,
     digest: [u8; 32],
-    _material: Option<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
 }
 
 /// One canonical scope read, borrowed only within its unchanged transaction.
@@ -200,13 +196,7 @@ pub(crate) struct CompletionBriefInput<'a> {
 
 impl CompletionBriefInput<'_> {
     pub(crate) fn into_brief(self) -> Result<BriefRecord> {
-        match self.brief {
-            Cow::Borrowed(brief) => {
-                crate::diagnostics::resource_io::admit_cloned_value(brief)?;
-                Ok(brief.clone())
-            }
-            Cow::Owned(brief) => Ok(brief),
-        }
+        Ok(self.brief.into_owned())
     }
 }
 
@@ -332,70 +322,30 @@ impl<'a> ContextDurableRead<'a> {
         });
         let state = match reusable {
             Some(proof) if proof.state.pending == pending => Arc::clone(&proof.state),
-            Some(proof) => {
-                crate::diagnostics::resource_io::admit_cloned_value(proof.state.as_ref())?;
-                Arc::new(AgentState {
-                    pending,
-                    ..proof.state.as_ref().clone()
-                })
-            }
+            Some(proof) => Arc::new(AgentState {
+                pending,
+                ..proof.state.as_ref().clone()
+            }),
             None => {
                 let mut stage = crate::diagnostics::attribution::INPUT_STATE_DECODE.start();
-                // A typed State or serialization match cannot mint this proof.
-                // This decoder owns one State, not a completion/resolver tree.
-                // Admit raw JSON before SQLite traversal and owning nodes before
-                // canonical decode, as the Scheduling scope reader does.
-                crate::diagnostics::resource_io::charge_owned_metadata(
-                    u64::try_from(payload.len())?
-                        .checked_add(256)
-                        .context("Context State raw bytes overflow")?,
-                    1,
-                )?;
-                let nodes: usize = match self.connection.query_row(
-                    "SELECT COUNT(*) FROM json_tree((SELECT payload_json FROM agent_states WHERE agent_id=?1))",
-                    [self.agent_id],
-                    |row| row.get(0),
-                ) {
-                    Ok(nodes) => nodes,
-                    Err(error) => {
-                        // Keep canonical field/syntax error precedence on corrupt JSON.
-                        crate::diagnostics::resource_io::admit_json_payload(payload)?;
-                        decode_agent_state_payload(payload)?;
-                        return Err(error.into());
-                    }
-                };
-                stage.rows(nodes);
-                crate::diagnostics::resource_io::charge_owned_metadata(
-                    u64::try_from(nodes)?
-                        .checked_mul(u64::try_from(std::mem::size_of::<serde_json::Value>())?)
-                        .context("Context State node bytes overflow")?,
-                    nodes,
-                )?;
-                Arc::new(repositories::decode_agent_state_projection(
-                    payload, pending,
-                )?)
+                let decoded = repositories::decode_agent_state_projection(payload, pending)?;
+                stage.rows(1);
+                Arc::new(decoded)
             }
         };
         self.check_scope(&state.id)?;
         let control_revision = u64::try_from(revision)?;
         let decoded_state = match reusable {
             Some(proof) => Some(proof.clone()),
-            None => identity
-                .map(|identity| -> Result<_> {
-                    crate::diagnostics::resource_io::admit_cloned_value(&identity.agent_id)?;
-                    Ok(ContextStateDecode {
-                        state: Arc::clone(&state),
-                        scope: Arc::new(InputEvidenceScope {
-                            agent_id: identity.agent_id.clone(),
-                            identity_incarnation: identity.incarnation,
-                        }),
-                        control_revision,
-                        digest,
-                        _material:
-                            crate::diagnostics::resource_io::ResourceReadMaterial::active_guard()?,
-                    })
-                })
-                .transpose()?,
+            None => identity.map(|identity| ContextStateDecode {
+                state: Arc::clone(&state),
+                scope: Arc::new(InputEvidenceScope {
+                    agent_id: identity.agent_id.clone(),
+                    identity_incarnation: identity.incarnation,
+                }),
+                control_revision,
+                digest,
+            }),
         };
         Ok((Some(state), Some(control_revision), decoded_state))
     }
@@ -414,7 +364,6 @@ impl<'a> ContextDurableRead<'a> {
         let payload = repositories::borrowed_payload(row)?;
         // Keep the original column/error order: revision precedes JSON decode.
         let revision = revision.then(|| row.get::<_, i64>(1)).transpose()?;
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
         Ok(Some((decode(payload)?, revision)))
     }
 
@@ -549,7 +498,6 @@ impl<'a> ContextDurableRead<'a> {
                 return Ok(None);
             };
             let payload = repositories::borrowed_payload(row)?;
-            crate::diagnostics::resource_io::admit_json_payload(payload)?;
             serde_json::from_str::<BriefRecord>(payload)?
         };
         self.check_scope(&brief.agent_id)?;
@@ -768,7 +716,6 @@ impl<'a> ContextDurableRead<'a> {
         &self,
         work_item_ids: impl Iterator<Item = &'id str>,
     ) -> Result<Vec<DeliverySummaryRecord>> {
-        crate::diagnostics::resource_io::check_active_budget()?;
         let mut selected = Vec::new();
         let mut work_item_ids = work_item_ids.peekable();
         if work_item_ids.peek().is_none() {
@@ -782,9 +729,7 @@ impl<'a> ContextDurableRead<'a> {
         for work_item_id in work_item_ids {
             let mut rows = statement.query(rusqlite::params![self.agent_id, work_item_id])?;
             while let Some(row) = rows.next()? {
-                // Borrow SQLite's row; admit before Rust String/JSON allocation.
                 let payload = row.get_ref(0)?.as_str()?;
-                crate::diagnostics::resource_io::admit_json_payload(payload)?;
                 let summary: DeliverySummaryRecord = serde_json::from_str(payload)?;
                 self.check_scope(&summary.agent_id)?;
                 ensure!(

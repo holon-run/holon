@@ -5,13 +5,11 @@ use crate::work_item_scheduling::{
 };
 
 impl CapturedWork {
-    pub(crate) fn context_work_queue_with_material(
+    pub(crate) fn context_work_queue(
         &self,
         state: &AgentState,
         triggers: &[ExternalTriggerRecord],
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<ContextWorkQueue> {
-        let _entry = material.enter();
         let ranked = self.queue_work_ranks(state, triggers)?;
         let materialize =
             |rank: &QueueWorkRank<'_>| self.materialize_queue_work(state, triggers, rank.work_item);
@@ -203,12 +201,6 @@ impl CapturedWork {
 }
 
 pub(super) fn context_slots<T>(count: usize) -> Result<Vec<T>> {
-    let bytes = count
-        .checked_mul(std::mem::size_of::<T>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| std::io::Error::other("ResourceExhausted: context queue slots"))?;
-    crate::diagnostics::resource_io::charge_owned_metadata(bytes, count)
-        .context("context queue slots admission")?;
     let mut slots = Vec::new();
     slots
         .try_reserve_exact(count)

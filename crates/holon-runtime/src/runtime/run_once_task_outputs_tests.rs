@@ -212,22 +212,9 @@ async fn run_once_batch_reads_both_files_above_legacy_record_hint() -> Result<()
             .await?;
     }
     let _refresh = runtime.hold_resource_preparation_for_test().await?;
-    let (_, mut prepared) = runtime.prepare_run_once_task_outputs(&session).await?;
-    let render_records = prepared
-        .reads
-        .iter()
-        .map(|read| (read.inputs.as_ref().map_or(0, |i| i.records.len()) + 1) * 8)
-        .sum::<usize>();
-    let exact = prepared.material.records + render_records + 16;
-    assert!(
-        exact <= prepared.material.record_limit,
-        "fixture fits the original budget"
-    );
-    prepared.material.record_limit = exact - 1;
-    let before = runtime.inner.input_evidence_budget.report()?.observed_bytes;
+    let (_, prepared) = runtime.prepare_run_once_task_outputs(&session).await?;
     let result = runtime.render_run_once_task_outputs(prepared).await?;
     assert_eq!(result.snapshots.len(), 2);
     drop(result);
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes < before);
     Ok(())
 }

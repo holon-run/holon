@@ -147,7 +147,6 @@ fn creation_source_rejects_other_task_incarnation_generation_and_body() -> Resul
                 &fence.source,
                 None,
                 Some(task),
-                |_, _| Ok(()),
             )
         };
         validate(&scope(), &original.id, 1, original)?;

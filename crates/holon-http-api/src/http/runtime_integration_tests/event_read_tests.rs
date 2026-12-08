@@ -38,19 +38,7 @@ async fn finite_history_http_page_uses_qualified_read_and_retains_its_response_b
     assert_eq!(value["events"][0]["payload"]["index"], 0);
     assert_eq!(value["events"].as_array().unwrap().len(), 2);
     assert!(crate::runtime::http_test_support::has_no_loaded_agents(&host).await);
-    assert!(
-        crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()?
-            .observed_bytes
-            > 0
-    );
     drop(bytes);
-    assert_eq!(
-        crate::runtime::http_test_support::input_evidence_budget(&host)
-            .report_for_http_test()?
-            .observed_bytes,
-        0
-    );
     for (query, expected, next_before) in [
         (
             serde_json::json!({"order": "asc", "after_seq": 2}),
@@ -102,12 +90,6 @@ async fn finite_history_http_page_uses_qualified_read_and_retains_its_response_b
             serde_json::json!(expected.iter().max())
         );
         drop(bytes);
-        assert_eq!(
-            crate::runtime::http_test_support::input_evidence_budget(&host)
-                .report_for_http_test()?
-                .observed_bytes,
-            0
-        );
     }
     host.shutdown().await?;
     Ok(())
@@ -176,12 +158,6 @@ async fn finite_history_http_budget_returns_partial_then_nonretryable_resource_e
             true
         );
         drop(bytes);
-        assert_eq!(
-            crate::runtime::http_test_support::input_evidence_budget(&host)
-                .report_for_http_test()?
-                .observed_bytes,
-            0
-        );
 
         let result = crate::http::events(
             Path("default".to_owned()),
@@ -200,12 +176,6 @@ async fn finite_history_http_budget_returns_partial_then_nonretryable_resource_e
         assert!(body.0.get("next_before_seq").is_none());
         assert!(body.0.get("next_after_seq").is_none());
         assert!(!body.0.to_string().contains("event-page-body-must-not-leak"));
-        assert_eq!(
-            crate::runtime::http_test_support::input_evidence_budget(&host)
-                .report_for_http_test()?
-                .observed_bytes,
-            0
-        );
     }
     assert!(crate::runtime::http_test_support::has_no_loaded_agents(&host).await);
     host.shutdown().await?;

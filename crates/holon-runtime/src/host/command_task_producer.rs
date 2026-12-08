@@ -47,9 +47,7 @@ impl RuntimeHostBridge {
             .map_or(request, |current| &current.request);
         if pending.is_none() {
             let prepared = host.runtime_db().transaction(|tx| {
-                PreparedInputTransition::prepare_original_command_terminal_tx(
-                    tx, source, frozen, request, ledger,
-                )
+                PreparedInputTransition::prepare_original_command_terminal_tx(tx, source, frozen)
             })?;
             let prepared = crate::runtime::attach_original_command_terminal_memory_to_owner(
                 host.runtime_db(),

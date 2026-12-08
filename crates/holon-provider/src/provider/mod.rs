@@ -13,7 +13,6 @@ pub mod fallback;
 pub mod http_trace;
 pub mod image_delivery;
 pub mod image_generation;
-pub mod material;
 pub mod quota;
 mod request_headers;
 pub mod retry;
@@ -24,7 +23,6 @@ pub mod tool_schema;
 pub mod transports;
 mod wire_fingerprint;
 pub use http_trace::ProviderHttpTraceDiagnostics;
-pub use material::ProviderRequestMaterial;
 pub use request_headers::ProviderSessionId;
 #[cfg(any(test, feature = "runtime-tests"))]
 pub use retry::provider_max_attempts;
@@ -91,7 +89,6 @@ pub trait ProviderDispatchGuard: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone)]
 pub struct ProviderTurnRequest {
     pub dispatch_guard: Option<std::sync::Arc<dyn ProviderDispatchGuard>>,
-    pub material: ProviderRequestMaterial,
     pub continuation_scope_id: Option<ContinuationScopeId>,
     pub provider_session_id: Option<ProviderSessionId>,
     pub prompt_frame: ProviderPromptFrame,
@@ -109,7 +106,6 @@ impl ProviderTurnRequest {
     ) -> Self {
         Self {
             dispatch_guard: None,
-            material: Default::default(),
             continuation_scope_id: None,
             provider_session_id: None,
             prompt_frame: ProviderPromptFrame::plain(system_prompt),
@@ -123,7 +119,6 @@ impl ProviderTurnRequest {
 
 #[derive(Debug, Clone)]
 pub struct ProviderTurnResponse {
-    pub material: ProviderRequestMaterial,
     pub blocks: Vec<ModelBlock>,
     pub stop_reason: Option<String>,
     pub input_tokens: u64,
@@ -143,8 +138,6 @@ pub struct ProviderGenerateImageRequest {
     pub resolution: Option<String>,
     pub background: Option<String>,
     pub output_format: Option<String>,
-    #[serde(skip)]
-    pub material: ProviderRequestMaterial,
 }
 
 #[derive(Debug, Clone)]
@@ -855,7 +848,6 @@ pub fn builtin_web_search_probe_turn_request(
 ) -> ProviderTurnRequest {
     ProviderTurnRequest {
         dispatch_guard: None,
-        material: Default::default(),
         continuation_scope_id: None,
         provider_session_id: None,
         prompt_frame: ProviderPromptFrame::plain("Reply with exactly OK."),
@@ -875,7 +867,6 @@ pub fn native_web_search_turn_request(
 ) -> ProviderTurnRequest {
     ProviderTurnRequest {
         dispatch_guard: None,
-        material: Default::default(),
         continuation_scope_id: None,
         provider_session_id: None,
         prompt_frame: ProviderPromptFrame::plain(query),
@@ -903,7 +894,6 @@ impl StubProvider {
 impl AgentProvider for StubProvider {
     async fn complete_turn(&self, _request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         Ok(ProviderTurnResponse {
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: self.reply.clone(),
             }],

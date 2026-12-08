@@ -61,19 +61,6 @@ impl RuntimeHandle {
                     && child.scope.identity_incarnation > 0,
                 "readonly Stop child is not a distinct original child"
             );
-            let bytes = super::super::input_evidence_budget::serialized_bytes(child)?
-                .checked_mul(8)
-                .context("readonly target material overflow")?;
-            let _limits = self.inner.input_evidence_budget.limits();
-
-            let _target_material = self.inner.input_evidence_budget.register_owned_bytes(
-                &child.scope,
-                super::super::input_evidence_budget::InputMemoryCategory::Candidate,
-                super::super::input_evidence_budget::OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: bytes,
-                },
-            )?;
             let owner = match &self.inner.host_bridge {
                 Some(bridge) => bridge
                     .mutation_owner_for(&child.scope.agent_id, child.scope.identity_incarnation)?,
@@ -99,27 +86,10 @@ impl RuntimeHandle {
                 && reservation.identity_incarnation() == target.scope.identity_incarnation,
             "readonly Stop reservation differs"
         );
-        let limits = self.inner.input_evidence_budget.limits();
-        let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: super::super::resident_task::TaskCaptureRequest::current(),
-            record_limit: usize::try_from(limits.record_limit)?,
-            byte_limit: usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("readonly Stop limit overflow")?,
-            )?,
-        };
-        let observation = self.inner.runtime_db.transaction(|tx| {
-            observe_task_stop_readonly_identity_tx(
-                tx,
-                target,
-                &request,
-                &self.inner.input_evidence_budget,
-            )
-        })?;
+        let observation = self
+            .inner
+            .runtime_db
+            .transaction(|tx| observe_task_stop_readonly_identity_tx(tx, target))?;
         let root = reservation.capture_ready_snapshot()?;
         let known = if observation.state_present() == Some(true) {
             if let Some(root) = root {
@@ -312,7 +282,6 @@ mod tests {
             f.parent.instance_owner_epoch(),
             Some(&f.target),
             f.parent.now(),
-            &f.parent.inner.input_evidence_budget,
         )?;
         let command = TaskTransitionCommand {
             agent_id: "default".into(),
@@ -411,7 +380,6 @@ mod tests {
         let witness = MutationWitness::input_mutation(
             "readonly-lost-ack".into(),
             OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-            vec![],
         )?
         .with_input_runtime(vec![Arc::new(mutation.facts(Default::default()))])?
         .with_initial_task_stop_readonly(mutation.task_stop_readonly.clone())?;
@@ -539,7 +507,6 @@ mod tests {
             f.parent.instance_owner_epoch(),
             None,
             f.parent.now(),
-            &f.parent.inner.input_evidence_budget,
         )?;
         let command = TaskTransitionCommand {
             agent_id: "default".into(),
@@ -574,8 +541,6 @@ mod tests {
                 tx,
                 &binding.scope,
                 binding.effect_seq,
-                request().byte_limit,
-                ledger,
             )?)
         })?;
         let phase = PreparedInputTransition::task_stop_safe_progress(
@@ -585,10 +550,8 @@ mod tests {
             TaskStopProgressAction::PhysicalAttention {
                 reason: "no monitor".into(),
             },
-            &request(),
-            ledger,
         )?;
-        // Create a genuinely cold State-only observation, then retain original accepted accounting.
+        // Create a genuinely cold State-only observation.
         let state = f
             .parent
             .inner
@@ -602,18 +565,9 @@ mod tests {
         reservation.begin("state-only".into())?;
         reservation.committed_prepared(state.clone(), None, None)?;
         reservation.publish(state)?;
-        let accepted = match ledger.reserve_pending(&binding.scope, "unrelated-accepted", 17)? {
-            super::super::super::input_evidence_budget::PendingAdmission::Reserved(ticket) => {
-                ticket
-            }
-            _ => unreachable!(),
-        };
-        ledger.mark_attempt_started(&accepted)?;
-        ledger.mark_accepted(&accepted)?;
         let witness = MutationWitness::input_mutation(
             "sparse-owner-phase".into(),
             OriginalInputMutationAttempt::new(phase.descriptor().clone()),
-            vec![],
         )?;
         MutationReservation::begin_all_with_witness(
             std::slice::from_mut(&mut reservation),
@@ -631,7 +585,6 @@ mod tests {
             .transitions_in_scope(&binding.scope)
             .commit_prepared_transition(&phase)?;
         witness.finish_original_attempt();
-        let pending = ledger.report()?.pending;
         super::super::super::input_recovery::resolve_input_recovery(
             &f.parent.inner.runtime_db,
             std::slice::from_mut(&mut reservation),
@@ -641,10 +594,8 @@ mod tests {
         )?;
         let known = MutationReservation::validate_group_known(std::slice::from_ref(&reservation))?;
         assert!(matches!(&known[0],Some(KnownCommit::Metadata(facts)) if facts.state.is_none()));
-        assert_eq!(ledger.report()?.pending, pending);
         MutationReservation::reconcile_all(std::slice::from_mut(&mut reservation), known)?;
         assert!(owner.capture()?.is_none());
-        assert_eq!(ledger.report()?.pending, pending);
         Ok(())
     }
     #[tokio::test]
@@ -689,36 +640,17 @@ mod tests {
             .parent
             .inner
             .runtime_db
-            .observe_task_stop_sparse_recovery(
-                &attempt,
-                &request(),
-                &f.parent.inner.input_evidence_budget
-            )?
+            .observe_task_stop_sparse_recovery(&attempt)?
             .is_none());
         f.parent.inner.runtime_db.connection()?.execute(
             "UPDATE agent_identities SET payload_json=?1 WHERE agent_id=?2",
             rusqlite::params!["{bad".repeat(4096), f.target.scope.agent_id],
         )?;
-        let mut limited = request();
-        limited.byte_limit = 1024;
-        let baseline = f
-            .parent
-            .inner
-            .input_evidence_budget
-            .report()?
-            .observed_bytes;
         let error = f
             .parent
             .inner
             .runtime_db
-            .transaction(|tx| {
-                observe_task_stop_readonly_identity_tx(
-                    tx,
-                    &f.target,
-                    &limited,
-                    &f.parent.inner.input_evidence_budget,
-                )
-            })
+            .transaction(|tx| observe_task_stop_readonly_identity_tx(tx, &f.target))
             .unwrap_err();
         assert!(
             !(matches!(
@@ -729,14 +661,6 @@ mod tests {
                     )
                 )
             ))
-        );
-        assert_eq!(
-            f.parent
-                .inner
-                .input_evidence_budget
-                .report()?
-                .observed_bytes,
-            baseline
         );
         Ok(())
     }
@@ -760,8 +684,6 @@ mod tests {
         f.child.enqueue(message).await?;
         let reservation = f.child.inner.mutation_owner.try_reserve()?;
         let root = reservation.capture_ready_snapshot()?.unwrap();
-        let ledger = &f.child.inner.input_evidence_budget;
-        let before = ledger.report()?.observed_bytes;
         let facts = Arc::new(
             f.child
                 .prepare_external_input_facts(
@@ -773,17 +695,10 @@ mod tests {
                 .await?,
         );
         assert_eq!(facts.queue.len(), 1);
-        assert!(facts._readonly_queue_metadata.is_some());
-        assert!(ledger.report()?.observed_bytes > before);
         let saved = facts.clone();
         drop(facts);
         drop(reservation);
-        assert!(
-            ledger.report()?.observed_bytes > before,
-            "saved facts/witness must retain queue containers"
-        );
         drop(saved);
-        assert_eq!(ledger.report()?.observed_bytes, before);
         Ok(())
     }
 }

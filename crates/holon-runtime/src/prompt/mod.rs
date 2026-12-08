@@ -98,22 +98,11 @@ impl Clone for EffectivePrompt {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResourcePromptMaterial {
     pub(crate) observation:
         std::sync::Arc<crate::runtime::resource_observation::ResourceObservation>,
-    pub(crate) allocation:
-        Option<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     pub(crate) model: Option<std::sync::Arc<crate::runtime::PreparedAgentModelState>>,
-}
-impl Clone for ResourcePromptMaterial {
-    fn clone(&self) -> Self {
-        Self {
-            observation: self.observation.clone(),
-            allocation: self.allocation.as_ref().map(|guard| guard.fork_owned()),
-            model: self.model.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -437,7 +426,6 @@ pub(crate) fn build_effective_prompt_from_context_snapshot(
             .resident_resources()
             .map(|observation| ResourcePromptMaterial {
                 observation: observation.clone(),
-                allocation: snapshot.resource_allocation().cloned(),
                 model: None,
             });
     Ok(prompt)

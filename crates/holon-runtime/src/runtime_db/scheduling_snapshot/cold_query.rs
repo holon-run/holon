@@ -5,8 +5,6 @@ pub(crate) enum ColdSchedulingQuery {
     Current(Box<SchedulingCurrentSnapshot>),
     ProvenEmptyNoState {
         identity: crate::types::AgentIdentityRecord,
-        material_usage: (usize, usize),
-        guards: Vec<Arc<BudgetViewGuard>>,
     },
 }
 pub(crate) fn load_cold_scheduling_query_tx(
@@ -36,10 +34,8 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
     request: &SchedulingDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
 ) -> Result<ColdSchedulingQuery> {
-    observe_material(0, 0, request)?;
-    let mut material = Material::new(scope, request, ledger);
-    let identity = loader::scope_identity(tx, scope, &mut material, false)?
-        .ok_or(SchedulingSnapshotError::RetiredScope)?;
+    let identity =
+        loader::scope_identity(tx, scope, false)?.ok_or(SchedulingSnapshotError::RetiredScope)?;
     let has_state: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_states WHERE agent_id=?1)",
         [&scope.agent_id],
@@ -49,7 +45,7 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
         // The prepare entry owns the first publication for scopes with State
         // but no published coverage; Register mode leaves the scope forever
         // unpublished and every later LoadOnly read fails the seal (#4708).
-        let mut current = loader::load_with_revision(
+        let current = loader::load_with_revision(
             tx,
             scope,
             request,
@@ -57,17 +53,14 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
             false,
             loader::SchedulingLoadMode::Publish,
             None,
-            Some((material.bytes, material.records)),
-            None,
             None,
         )?
         .require_current()?;
-        current._read_material.extend(material.guards);
         return Ok(ColdSchedulingQuery::Current(Box::new(current)));
     }
     // A missing State permits an empty result only when no canonical
     // Scheduling evidence exists. The legacy-import seal still applies.
-    ensure_sealed_tx(tx, scope, &mut material)?;
+    ensure_sealed_tx(tx, scope)?;
     let empty: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM timers WHERE agent_id=?1)
           AND NOT EXISTS(SELECT 1 FROM external_triggers WHERE target_agent_id=?1)
@@ -79,11 +72,7 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
           AND NOT EXISTS(SELECT 1 FROM scheduling_prune_tombstones WHERE agent_id=?1)",
         params![scope.agent_id, scope.identity_incarnation], |row|row.get(0))?;
     ensure!(empty, SchedulingReadError::IncompleteLive);
-    Ok(ColdSchedulingQuery::ProvenEmptyNoState {
-        identity,
-        material_usage: (material.bytes, material.records),
-        guards: material.guards,
-    })
+    Ok(ColdSchedulingQuery::ProvenEmptyNoState { identity })
 }
 
 /// A cold Host may still own a previously published ready root. Read only its
@@ -91,12 +80,9 @@ pub(crate) fn prepare_cold_scheduling_query_tx(
 pub(crate) fn read_cold_scheduling_scope_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    request: &SchedulingDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<(ContextScopeFacts, (usize, usize), Vec<Arc<BudgetViewGuard>>)> {
-    observe_material(0, 0, request)?;
-    let mut material = Material::new(scope, request, ledger);
-    let facts = loader::scope_facts(tx, scope, &mut material, false)?
-        .ok_or(SchedulingSnapshotError::RetiredScope)?;
-    Ok((facts, (material.bytes, material.records), material.guards))
+    _request: &SchedulingDomainLoadRequest,
+    _ledger: &InputEvidenceBudgetLedger,
+) -> Result<ContextScopeFacts> {
+    loader::scope_facts(tx, scope, false)?
+        .ok_or_else(|| SchedulingSnapshotError::RetiredScope.into())
 }

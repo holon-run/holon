@@ -8,8 +8,7 @@ use crate::{
     runtime::resident_input_evidence::InputEvidenceScope,
     runtime_db::{
         control_transition::{
-            prove_committed_control_stop_for_run_tx, stopped_run_proof_material_tx, ControlKey,
-            ControlStoppedRun,
+            prove_committed_control_stop_for_run_tx, ControlKey, ControlStoppedRun,
         },
         dispatch_memory::{load_dispatch_memory_binding_by_turn_tx, DispatchMemoryBinding},
         episode_memory::{EpisodeMemoryInvocation, EpisodeMemoryKey},
@@ -397,17 +396,10 @@ fn startup_interruption_proof_material_tx(
 fn stopped_binding_material_tx(
     tx: &Transaction<'_>,
     binding: &DispatchMemoryBinding,
-    run_id: &str,
-    activation_id: Option<&str>,
+    _run_id: &str,
+    _activation_id: Option<&str>,
 ) -> Result<(usize, usize)> {
-    let scope = InputEvidenceScope {
-        agent_id: binding.key().agent_id.clone(),
-        identity_incarnation: binding.key().identity_incarnation,
-    };
-    let mut material = stopped_run_proof_material_tx(tx, &scope, run_id, activation_id)?;
-    let (bytes, records) = lineage::source_assignment_material_tx(tx, binding)?;
-    add_proof_material(&mut material, bytes, records)?;
-    Ok(material)
+    lineage::source_assignment_material_tx(tx, binding)
 }
 
 fn add_proof_material(material: &mut (usize, usize), bytes: usize, records: usize) -> Result<()> {

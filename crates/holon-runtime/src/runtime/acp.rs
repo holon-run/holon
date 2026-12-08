@@ -1992,14 +1992,11 @@ async fn spawn_harness(
         agent_id: runtime.inner.mutation_owner.agent_id().to_owned(),
         identity_incarnation: runtime.inner.identity_incarnation,
     };
-    let responsibility = super::command_task::OriginalManagedProcess::before_spawn(
-        &scope,
-        &runtime.inner.input_evidence_budget,
-    )?;
+    let responsibility = super::command_task::OriginalManagedProcess::before_spawn(&scope)?;
     runtime
         .inner
         .control_cancellations
-        .retain_managed_process(responsibility.clone(), &runtime.inner.input_evidence_budget)?;
+        .retain_managed_process(responsibility.clone())?;
 
     let mut process = system
         .spawn(

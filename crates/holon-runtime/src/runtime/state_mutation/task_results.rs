@@ -7,7 +7,6 @@ use crate::runtime_db::{
 
 pub(in crate::runtime) struct TaskResultOutcomeRead {
     outcome: TaskResultWriteOutcome,
-    _owned_budget: Arc<super::super::input_evidence_budget::BudgetViewGuard>,
 }
 impl TaskResultOutcomeRead {
     pub(in crate::runtime) fn record(
@@ -75,25 +74,7 @@ impl RuntimeMutation {
         else {
             bail!("TaskResult ACK has another original result family")
         };
-        // Original SQL/replay guards still live in commit until this distinct
-        // returned owned outcome has its own observation, before any await.
-        let bytes = super::super::input_evidence_budget::serialized_bytes(outcome.as_ref())?;
-        let guard = self
-            .runtime
-            .inner
-            .input_evidence_budget
-            .register_owned_bytes(
-                &self.input_evidence_scope(),
-                super::super::input_evidence_budget::InputMemoryCategory::Pins,
-                super::super::input_evidence_budget::OwnedBytesEstimate {
-                    payload_bytes: bytes,
-                    metadata_estimate_bytes: 128,
-                },
-            )?;
-        let outcome = TaskResultOutcomeRead {
-            outcome: *outcome,
-            _owned_budget: guard,
-        };
+        let outcome = TaskResultOutcomeRead { outcome: *outcome };
         self.runtime.apply_transition_commit(commit).await;
         Ok(outcome)
     }
@@ -102,7 +83,7 @@ impl RuntimeHandle {
     #[inline(never)]
     pub(in crate::runtime) fn apply_task_result_operation<'a, S, F>(
         &'a self,
-        borrowed_material: S,
+        _borrowed_material: S,
         freeze: F,
     ) -> std::pin::Pin<
         Box<impl std::future::Future<Output = Result<TaskResultOutcomeRead>> + Send + 'a>,
@@ -112,31 +93,6 @@ impl RuntimeHandle {
         F: FnOnce() -> TaskResultOperation + Send + 'a,
     {
         Box::pin(async move {
-            // Count borrowed fields before cloning the frozen source/IDs. The
-            // guard survives the owner wait and hands off after original ACK.
-            let bytes = super::super::input_evidence_budget::serialized_bytes(&borrowed_material)?
-                .checked_mul(4)
-                .and_then(|bytes| bytes.checked_add(512))
-                .context("TaskResult frozen operation bytes overflow")?;
-            let limits = self.inner.input_evidence_budget.limits();
-            let _byte_limit = limits
-                .history_per_agent_bytes
-                .checked_add(limits.pending_per_agent_bytes)
-                .context("TaskResult frozen operation limit overflow")?
-                .min(64 * 1024 * 1024);
-
-            let scope = super::super::resident_input_evidence::InputEvidenceScope {
-                agent_id: self.inner.mutation_owner.agent_id().to_owned(),
-                identity_incarnation: self.inner.identity_incarnation,
-            };
-            let _operation_budget = self.inner.input_evidence_budget.register_owned_bytes(
-                &scope,
-                super::super::input_evidence_budget::InputMemoryCategory::Candidate,
-                super::super::input_evidence_budget::OwnedBytesEstimate {
-                    payload_bytes: bytes,
-                    metadata_estimate_bytes: 128,
-                },
-            )?;
             let operation = freeze();
             let mut mutation = self.begin_mutation().await?;
             mutation.commit_task_result_operation(operation).await

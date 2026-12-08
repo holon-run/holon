@@ -158,7 +158,6 @@ fn timestamp_projection_keeps_original_orders_limits_cost_and_last_holders() -> 
                 )?;
                 assert_eq!(timers, expected.0);
                 assert_eq!(triggers, expected.1);
-                assert_eq!(ledger.report()?.observed_bytes, 37 + cost.0 + body);
                 assert_eq!(
                     material._selected.as_ref().unwrap().records.as_ptr(),
                     selected_ptr
@@ -173,12 +172,10 @@ fn timestamp_projection_keeps_original_orders_limits_cost_and_last_holders() -> 
                 assert!(sources.iter().all(|source| source.upgrade().is_some()));
                 assert!(read_weak.upgrade().is_some());
                 assert!(output.upgrade().is_some());
-                assert_eq!(ledger.report()?.observed_bytes, 37 + cost.0 + body);
                 drop((wire, last));
                 assert!(sources.iter().all(|source| source.upgrade().is_none()));
                 assert!(read_weak.upgrade().is_none());
                 assert!(output.upgrade().is_none());
-                assert_eq!(ledger.report()?.observed_bytes, 0);
             }
         }
     }
@@ -208,10 +205,8 @@ fn timestamp_projection_keeps_both_combined_refusal_boundaries() -> Result<()> {
             Vec::new(),
         );
         let (_, _, material) = result?;
-        assert_eq!(ledger.report()?.observed_bytes, cost.0 + body);
         drop(material);
         assert!(sources.iter().all(|source| source.upgrade().is_none()));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

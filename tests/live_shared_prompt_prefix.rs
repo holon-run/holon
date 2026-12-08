@@ -445,7 +445,6 @@ async fn live_shared_prompt_prefix_six_requests() -> Result<()> {
             provider.complete_turn(ProviderTurnRequest {
                 dispatch_guard: Some(Arc::new(OneDispatch::default())),
                 provider_session_id: None,
-                material: Default::default(),
                 continuation_scope_id: None,
                 prompt_frame: sample.frame,
                 conversation: vec![ConversationMessage::UserText(INPUT.into())],

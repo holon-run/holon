@@ -47,7 +47,6 @@ fn kind_selection_does_not_hide_duplicate_canonical_fields() -> Result<()> {
                     format!("{error:#}").contains("duplicate field"),
                     "{error:#}"
                 );
-                assert_eq!(ledger.report()?.observed_bytes, 0);
             }
         }
     }
@@ -95,7 +94,6 @@ fn continuation_preserves_both_bounds_and_never_consumes_lookahead() -> Result<(
                 }
             };
             drop(page);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
             let Some(next) = continuation else { break };
             assert!(next > after.unwrap_or(0) && next < before.unwrap_or(u64::MAX));
             watermarks.push(next);
@@ -198,7 +196,6 @@ fn kind_selection_preserves_canonical_mismatch_and_corruption() -> Result<()> {
             result.is_err(),
             "untrusted selection hints cannot hide corrupt fallback rows"
         );
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

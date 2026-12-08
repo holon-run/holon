@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use holon_system::resource_material;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -117,10 +116,6 @@ impl FileState {
             });
         }
 
-        charge_lines(
-            content.len(),
-            content.bytes().filter(|byte| *byte == b'\n').count() + 1,
-        )?;
         let trailing_newline = content.ends_with('\n');
         let mut lines = content
             .split('\n')
@@ -136,31 +131,16 @@ impl FileState {
     }
 
     fn try_clone(&self) -> Result<Self> {
-        charge_lines(self.lines.iter().map(String::len).sum(), self.lines.len())?;
         Ok(self.clone())
     }
 
     fn into_content(self) -> Result<String> {
-        resource_material::charge_owned_payload(
-            self.lines.iter().map(String::len).sum::<usize>() as u64 + self.lines.len() as u64 + 1,
-        )?;
         let mut content = self.lines.join("\n");
         if self.trailing_newline && !content.is_empty() {
             content.push('\n');
         }
         Ok(content)
     }
-}
-
-fn charge_lines(bytes: usize, lines: usize) -> Result<()> {
-    resource_material::charge_owned_payload(bytes.try_into()?)?;
-    resource_material::charge_owned_metadata(
-        (lines as u64)
-            .checked_mul(64)
-            .ok_or_else(|| anyhow::anyhow!("patch line material overflow"))?,
-        lines,
-    )?;
-    Ok(())
 }
 
 /// Runtime policy for reading files and preserving diagnostic error labels.
@@ -176,21 +156,6 @@ pub fn apply_patch<W>(
     host: &PatchHost,
     begin_write: impl FnOnce(Vec<PathBuf>) -> Result<W>,
 ) -> Result<ApplyPatchOutcome> {
-    // Covers the original parser's simultaneous line/path/hunk representations.
-    // File bodies and execution copies are admitted separately from actual data.
-    charge_lines(
-        input
-            .len()
-            .checked_mul(8)
-            .ok_or_else(|| anyhow::anyhow!("patch parser material overflow"))?,
-        input
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            .saturating_add(1)
-            .checked_mul(8)
-            .ok_or_else(|| anyhow::anyhow!("patch parser records overflow"))?,
-    )?;
     let expected_format = match surface {
         ApplyPatchSurface::CodexDslFreeform => PatchFormat::CodexDsl,
         ApplyPatchSurface::UnifiedDiffJson => PatchFormat::UnifiedDiff,
@@ -1083,30 +1048,6 @@ fn apply_file_patches<W>(
 )> {
     let mut write_paths = Vec::new();
     for patch in patches {
-        let path_bytes = patch.old_path.as_workspace_path().map_or(0, str::len)
-            + patch.new_path.as_workspace_path().map_or(0, str::len)
-            + patch.rename_from.as_ref().map_or(0, String::len)
-            + patch.rename_to.as_ref().map_or(0, String::len)
-            + workspace_root.as_os_str().len();
-        let line_bytes = patch
-            .hunks
-            .iter()
-            .flat_map(|hunk| &hunk.lines)
-            .map(|line| line.text.len())
-            .sum::<usize>();
-        let line_count = patch
-            .hunks
-            .iter()
-            .map(|hunk| hunk.lines.len())
-            .sum::<usize>();
-        // Original receipt/diagnostic/diff construction happens before writes.
-        charge_lines(
-            path_bytes
-                .saturating_mul(16)
-                .saturating_add(line_bytes.saturating_mul(4))
-                .saturating_add(8192),
-            line_count.saturating_mul(4).saturating_add(128),
-        )?;
         for path in [
             patch.old_path.as_workspace_path(),
             patch.new_path.as_workspace_path(),
@@ -1247,7 +1188,6 @@ fn apply_file_patches<W>(
     let mut changed = BTreeSet::new();
 
     for (path, final_state) in state {
-        resource_material::charge_owned_metadata((path.as_os_str().len() as u64 + 256) * 4, 8)?;
         let original_state = originals.remove(&path).unwrap_or(None);
         match (original_state, final_state) {
             (Some(_), None) => {
@@ -1444,7 +1384,6 @@ fn load_state(
             return Err(error).with_context(|| format!("failed to read {}", path.display()))
         }
     };
-    resource_material::charge_owned_metadata((path.as_os_str().len() as u64 + 256) * 2, 2)?;
     state.insert(
         path.to_path_buf(),
         loaded.as_ref().map(FileState::try_clone).transpose()?,
@@ -1517,19 +1456,6 @@ fn apply_hunks(
     diagnostics: &mut Vec<ApplyPatchDiagnostic>,
 ) -> Result<FileState> {
     for hunk in hunks {
-        // Original/alternative blocks, match-index vectors, relaxed-line rebuild,
-        // and splice capacity are admitted from the actual file and hunk sizes.
-        let hunk_bytes = hunk.lines.iter().map(|line| line.text.len()).sum::<usize>();
-        charge_lines(
-            hunk_bytes
-                .checked_mul(16)
-                .ok_or_else(|| anyhow::anyhow!("patch hunk material overflow"))?,
-            hunk.lines
-                .len()
-                .checked_mul(16)
-                .ok_or_else(|| anyhow::anyhow!("patch hunk records overflow"))?,
-        )?;
-        charge_lines(state.lines.iter().map(String::len).sum(), state.lines.len())?;
         let mut effective_lines = hunk.lines.clone();
         let mut old_block = old_block_of(&effective_lines);
         let mut new_block = new_block_of(&effective_lines);

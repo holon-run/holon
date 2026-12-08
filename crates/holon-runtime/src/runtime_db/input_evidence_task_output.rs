@@ -27,11 +27,6 @@ pub(in crate::runtime_db) fn capture_fixed_task_output_inputs_on(
         ))?;
         let mut rows = query.query([authority.agent()])?;
         while let Some(row) = rows.next()? {
-            fixed_material(
-                row.get::<_, usize>(0)?
-                    .checked_add(256)
-                    .context("focused Input key bytes overflow")?,
-            )?;
             let key = Key::new(family, row.get::<_, String>(1)?);
             let (raw, related_turn) =
                 freeze_input_fingerprint(connection, authority.agent(), &key)?;
@@ -40,64 +35,14 @@ pub(in crate::runtime_db) fn capture_fixed_task_output_inputs_on(
     }
     Ok(())
 }
-fn fixed_material(_bytes: usize) -> Result<()> {
-    Ok(())
-}
 fn freeze_input_fingerprint(
     connection: &rusqlite::Connection,
     agent: &str,
     key: &Key,
 ) -> Result<(String, Option<String>)> {
-    let (table, id) = table(key.family);
-    let columns: &[&str] = match key.family {
-        Family::Turn => &[
-            "turn_id",
-            "agent_id",
-            "created_at",
-            "owner_kind",
-            "owner_id",
-        ],
-        Family::ToolExecution | Family::Brief => {
-            &["evidence_id", "agent_id", "created_at", "content_hash"]
-        }
-        Family::Transcript => &[
-            "evidence_id",
-            "agent_id",
-            "created_at",
-            "content_hash",
-            "turn_id",
-        ],
-        Family::Attempt => &[
-            "attempt_id",
-            "agent_id",
-            "lifecycle_state",
-            "terminal_outcome_id",
-            "recovery_of_attempt_id",
-        ],
-        Family::Outcome => &["outcome_id", "agent_id", "attempt_id"],
-        Family::WorkExecution => &["work_item_id", "agent_id", "lifecycle_state"],
-        Family::Message => {
-            unreachable!("Message fingerprints are already in the original fixed inventory")
-        }
-    };
-    let strings = columns
-        .iter()
-        .map(|column| format!("COALESCE(length(CAST({column} AS BLOB)),0)"))
-        .collect::<Vec<_>>()
-        .join("+");
-    let body = match key.family {
-        Family::ToolExecution => "0",
-        Family::Brief | Family::Transcript => {
-            "CASE WHEN content_hash IS NULL THEN length(CAST(payload_json AS BLOB)) ELSE 0 END"
-        }
-        _ => "length(CAST(payload_json AS BLOB))",
-    };
-    let bytes: usize = connection.query_row(
-        &format!("SELECT {strings}+{body} FROM {table} WHERE agent_id=?1 AND {id}=?2"),
-        params![agent, key.id],
-        |row| row.get(0),
-    )?;
-    fixed_material(bytes)?;
+    if key.family == Family::Message {
+        unreachable!("Message fingerprints are already in the original fixed inventory")
+    }
     let mut fingerprint =
         fingerprint_on(connection, agent, key)?.context("fixed Output Input disappeared")?;
     if requires_frozen_body_digest(key, &fingerprint) {
@@ -106,11 +51,9 @@ fn freeze_input_fingerprint(
         fingerprint.frozen_payload_digest = Some(bytes_digest(raw.as_bytes()));
     }
     let encoded = serde_json::to_string(&fingerprint)?;
-    fixed_material(encoded.len())?;
     Ok((encoded, fingerprint.related_turn_id))
 }
 
-use crate::runtime::input_evidence_budget::BudgetViewGuard;
 use crate::runtime::resident_task::TaskFactLocator;
 use crate::runtime_db::task_snapshot::{TaskInputReadAuthorization, TaskOutputReadAuthorization};
 
@@ -119,124 +62,29 @@ use crate::runtime_db::task_snapshot::{TaskInputReadAuthorization, TaskOutputRea
 pub(crate) struct TaskOutputInputRecall {
     domain: ResidentInputEvidence,
     task: TaskFactLocator,
-    material: Option<TaskOutputRecallMaterial>,
+    ledger: Option<crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
 }
 
-/// One original read request covers SQL material and its overlapping resident
-/// merge. This carrier owns only estimates/guards, never authority or records.
-#[derive(Debug)]
-pub(crate) struct TaskOutputRecallMaterial {
-    _views: Vec<Arc<BudgetViewGuard>>,
-    ledger: crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    bytes: usize,
-    records: usize,
-    byte_limit: usize,
-    record_limit: usize,
-}
-impl TaskOutputRecallMaterial {
-    pub(crate) fn admitted_material(&self) -> (usize, usize) {
-        tracing::trace!(
-            record_hint = self.record_limit,
-            byte_hint = self.byte_limit,
-            "Task output material observation"
-        );
-        (self.bytes, self.records)
-    }
-
-    pub(crate) fn validate_ledger(
-        &self,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    ) -> Result<()> {
-        ensure!(
-            self.ledger.same_ledger(ledger),
-            "Output recall crossed its actual SQL ledger"
-        );
-        Ok(())
-    }
-
-    pub(in crate::runtime_db) fn new(
-        views: Vec<Arc<BudgetViewGuard>>,
-        ledger: crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        bytes: usize,
-        records: usize,
-        byte_limit: usize,
-        record_limit: usize,
-    ) -> Result<Self> {
-        ensure!(
-            !views.is_empty(),
-            "Output recall lacks its actual SQL material guards"
-        );
-        Ok(Self {
-            _views: views,
-            ledger,
-            bytes,
-            records,
-            byte_limit,
-            record_limit,
-        })
-    }
-
-    pub(crate) fn admit_copy(
-        &mut self,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        bytes: u64,
-        records: usize,
-    ) -> Result<()> {
-        ensure!(
-            self.ledger.same_ledger(ledger),
-            "Output recall crossed its actual SQL ledger"
-        );
-        let bytes = self
-            .bytes
-            .checked_add(usize::try_from(bytes)?)
-            .context("Output recall combined bytes overflow")?;
-        let records = self
-            .records
-            .checked_add(records)
-            .context("Output recall combined records overflow")?;
-
-        self.bytes = bytes;
-        self.records = records;
-        Ok(())
-    }
-}
 impl TaskOutputInputRecall {
-    pub(in crate::runtime_db) fn with_material(
+    pub(in crate::runtime_db) fn with_ledger(
         mut self,
-        views: Vec<Arc<BudgetViewGuard>>,
         ledger: crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        bytes: usize,
-        records: usize,
-        byte_limit: usize,
-        record_limit: usize,
-    ) -> Result<Self> {
-        self.material = Some(TaskOutputRecallMaterial::new(
-            views,
-            ledger,
-            bytes,
-            records,
-            byte_limit,
-            record_limit,
-        )?);
-        Ok(self)
-    }
-    #[cfg(test)]
-    pub(crate) fn admitted_material(&self) -> Result<(usize, usize)> {
-        let material = self.material.as_ref().context("Output material missing")?;
-        Ok((material.bytes, material.records))
+    ) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
     pub(crate) fn into_parts(
         self,
     ) -> Result<(
         ResidentInputEvidence,
         TaskFactLocator,
-        TaskOutputRecallMaterial,
+        crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     )> {
         Ok((
             self.domain,
             self.task,
-            self.material
-                .context("Output recall lacks actual material admission")?,
+            self.ledger
+                .context("Output recall lacks actual SQL ledger")?,
         ))
     }
 }
@@ -279,7 +127,6 @@ pub(in crate::runtime_db) fn initialize_output_input_relations_tx(
     let mut query = tx.prepare("SELECT length(CAST(agent_id AS BLOB))+length(CAST(family AS BLOB))+length(CAST(record_id AS BLOB))+length(CAST(fingerprint_json AS BLOB)),agent_id,identity_incarnation,family,record_id,revision,fingerprint_json FROM input_evidence_current ORDER BY agent_id,identity_incarnation,family,record_id")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
-        fixed_material(row.get(0)?)?;
         let scope = InputEvidenceScope {
             agent_id: row.get(1)?,
             identity_incarnation: row.get(2)?,
@@ -314,7 +161,7 @@ pub(in crate::runtime_db) fn prepare_authorized_task_output_inputs_tx(
             .task()
             .context("Single output recall requires one Task")?
             .clone(),
-        material: None,
+        ledger: None,
     })
 }
 
@@ -345,7 +192,7 @@ pub(in crate::runtime_db) fn prepare_authorized_task_output_domain_tx(
             InputEvidenceSnapshotError::ResourceExhausted("Task output owning closure depth")
         );
         let (record, fingerprint) =
-            read_task_output_member_tx(tx, authorization, &key, false, false, edge.as_ref())?
+            read_task_output_member_tx(tx, authorization, &key, false, edge.as_ref())?
                 .context("Output owning body disappeared")?;
         for source in authorization.sources(&key) {
             ensure!(
@@ -436,7 +283,6 @@ pub(in crate::runtime_db) fn read_authorized_task_input_tx(
         authorization,
         key,
         allow_global_absent,
-        true,
         None,
     )
     .map(|record| record.map(|(record, _)| record))
@@ -452,7 +298,6 @@ fn read_task_output_member_tx(
     authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
     key: &Key,
     allow_global_absent: bool,
-    count_nodes: bool,
     edge: Option<&OutputEdge>,
 ) -> Result<Option<(Arc<QualifiedInputEvidence>, Fingerprint)>> {
     authorization.read().validates_tx(tx)?;
@@ -489,7 +334,6 @@ fn read_task_output_member_tx(
         authorization.read(),
         key,
         allow_global_absent,
-        count_nodes,
         edge.filter(|_| unversioned),
     )
 }
@@ -545,9 +389,8 @@ pub(in crate::runtime_db) fn read_authorized_result_parent_members_tx(
         .roots()
         .contains(parent_key)
         .then_some(OutputEdge::Owned);
-    let parent =
-        read_task_output_member_tx(tx, authorization, parent_key, true, true, edge.as_ref())?
-            .map(|(record, _)| record);
+    let parent = read_task_output_member_tx(tx, authorization, parent_key, true, edge.as_ref())?
+        .map(|(record, _)| record);
     let mut briefs = Vec::new();
     if let Some(record) = &parent {
         let PreparedInputEvidence::Turn(turn) = &record.record else {
@@ -557,13 +400,11 @@ pub(in crate::runtime_db) fn read_authorized_result_parent_members_tx(
             turn.agent_id == authorization.scope().agent_id && turn.turn_id == parent_key.id,
             "TaskResult parent normalized identity differs"
         );
-        authorization.charge_result_brief_ids(&turn.produced_brief_ids)?;
         for id in &turn.produced_brief_ids {
             if let Some((brief, _)) = read_task_output_member_tx(
                 tx,
                 authorization,
                 &Key::new(Family::Brief, id),
-                true,
                 true,
                 edge.as_ref(),
             )? {
@@ -587,7 +428,6 @@ fn read_authorized_task_input_with_fingerprint_tx(
     authorization: &mut TaskInputReadAuthorization<'_, '_, '_>,
     key: &Key,
     allow_global_absent: bool,
-    count_nodes: bool,
     unversioned: Option<&OutputEdge>,
 ) -> Result<Option<(Arc<QualifiedInputEvidence>, Fingerprint)>> {
     authorization.validates_tx(tx)?;
@@ -600,7 +440,6 @@ fn read_authorized_task_input_with_fingerprint_tx(
             key.id
         ))
     );
-    charge_input_key(tx, authorization, key, unversioned.is_some())?;
     let revision = canonical_input::revision_on(tx, &scope, key)?;
     ensure!(
         revision != Some(0),
@@ -636,11 +475,6 @@ fn read_authorized_task_input_with_fingerprint_tx(
             "Unversioned Output canonical hash differs"
         );
         observed_projection_drift(&key.id);
-    }
-    if count_nodes {
-        let (table, id) = table(key.family);
-        let nodes:usize=tx.query_row(&format!("SELECT (SELECT COUNT(*) FROM json_tree(payload_json)) FROM {table} WHERE agent_id=?1 AND {id}=?2"),params![scope.agent_id,key.id],|row|row.get(0))?;
-        authorization.charge(0, nodes)?;
     }
     let canonical = payload
         .as_ref()
@@ -702,34 +536,6 @@ fn read_authorized_task_input_with_fingerprint_tx(
     Ok(Some((record, fingerprint)))
 }
 
-/// Charge material before loading canonical bodies or projection strings.
-/// Guards cover subsequent Rust/native JSON materialization for the recall.
-fn charge_input_key(
-    tx: &Transaction<'_>,
-    authorization: &mut TaskInputReadAuthorization<'_, '_, '_>,
-    key: &Key,
-    unversioned: bool,
-) -> Result<()> {
-    let scope = authorization.scope();
-    let (table, id) = table(key.family);
-    let projection = match key.family {
-        Family::Message => "COALESCE(length(CAST(content_hash AS BLOB)),0)+COALESCE(length(CAST(message_id AS BLOB)),0)+length(CAST(created_at AS BLOB))+COALESCE((SELECT length(CAST(a.turn_id AS BLOB))+length(CAST(a.agent_id AS BLOB)) FROM conversation_input_assignments a WHERE a.agent_id=?1 AND a.message_id=?2),0)",
-        Family::Turn => "length(CAST(created_at AS BLOB))+COALESCE(length(CAST(owner_kind AS BLOB)),0)+COALESCE(length(CAST(owner_id AS BLOB)),0)",
-        Family::ToolExecution => "length(CAST(created_at AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)+COALESCE(length(CAST(work_item_id AS BLOB)),0)+COALESCE(length(CAST(turn_id AS BLOB)),0)",
-        Family::Brief => "length(CAST(created_at AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)",
-        Family::Transcript => "length(CAST(created_at AS BLOB))+COALESCE(length(CAST(content_hash AS BLOB)),0)+COALESCE(length(CAST(turn_id AS BLOB)),0)",
-        Family::Attempt => "length(CAST(lifecycle_state AS BLOB))+COALESCE(length(CAST(terminal_outcome_id AS BLOB)),0)+COALESCE(length(CAST(recovery_of_attempt_id AS BLOB)),0)",
-        Family::Outcome => "length(CAST(attempt_id AS BLOB))",
-        Family::WorkExecution => "length(CAST(lifecycle_state AS BLOB))",
-    };
-    let current: usize = tx.query_row(&format!("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+length(CAST({id} AS BLOB))+{projection} FROM {table} WHERE agent_id=?1 AND {id}=?2 AND (identity_incarnation=?3 OR (?4 AND identity_incarnation IS NULL))),0)"),params![scope.agent_id,key.id,scope.identity_incarnation,unversioned],|row|row.get(0))?;
-    authorization.charge_body(
-        current
-            .checked_add(key.id.len() + 512)
-            .context("Output Input material overflow")?,
-    )?;
-    Ok(())
-}
 fn output_turn_transcripts(
     tx: &Transaction<'_>,
     authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
@@ -748,28 +554,13 @@ fn output_turn_transcripts(
         UNION SELECT p.record_id FROM input_evidence_prune_tombstones p
         WHERE p.agent_id=?1 AND p.identity_incarnation=?2
           AND p.family='transcript' AND p.related_turn_id=?3";
-    let (count, bytes): (usize, usize) = tx.query_row(
-        &format!(
-            "SELECT COUNT(*),COALESCE(SUM(length(CAST(record_id AS BLOB))+128),0) FROM ({sql})"
-        ),
-        params![scope.agent_id, scope.identity_incarnation, turn],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    authorization.read().charge(bytes, count)?;
-    let scope = authorization.scope();
     let mut query = tx.prepare(&format!("{sql} ORDER BY record_id"))?;
     let rows = query.query_map(
         params![scope.agent_id, scope.identity_incarnation, turn],
         |row| row.get::<_, String>(0),
     )?;
-    let keys = rows
-        .map(|id| Ok(Key::new(Family::Transcript, id?)))
-        .collect::<Result<BTreeSet<_>>>()?;
-    ensure!(
-        keys.len() == count,
-        "Output Transcript frontier changed within its original transaction"
-    );
-    Ok(keys)
+    rows.map(|id| Ok(Key::new(Family::Transcript, id?)))
+        .collect::<Result<BTreeSet<_>>>()
 }
 
 fn output_assigned_turn(
@@ -780,25 +571,17 @@ fn output_assigned_turn(
     let scope = authorization.scope().clone();
     const ASSIGNMENT: &str =
         "FROM conversation_input_assignments a WHERE a.agent_id=?1 AND a.message_id=?2";
-    let bytes: Option<usize> = tx
+    let turn_id: Option<String> = tx
         .query_row(
-            &format!("SELECT length(CAST(a.turn_id AS BLOB)) {ASSIGNMENT}"),
+            &format!("SELECT a.turn_id {ASSIGNMENT}"),
             params![scope.agent_id, source],
             |row| row.get(0),
         )
         .optional()?;
-    let Some(bytes) = bytes else {
+    let Some(turn_id) = turn_id else {
         return Ok(None);
     };
-    authorization.charge(bytes, 1)?;
-    let key = Key::new(
-        Family::Turn,
-        tx.query_row(
-            &format!("SELECT a.turn_id {ASSIGNMENT}"),
-            params![scope.agent_id, source],
-            |row| row.get::<_, String>(0),
-        )?,
-    );
+    let key = Key::new(Family::Turn, turn_id);
     ensure!(
         canonical_input::revision_on(tx, &scope, &key)?.is_some()
             || canonical_input::prune_revision_on(tx, &scope, &key)?.is_some(),

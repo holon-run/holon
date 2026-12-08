@@ -1,11 +1,7 @@
 //! Host retains original Stop responsibility across startup and Runtime release.
 use super::*;
 use crate::{
-    runtime::{
-        input_evidence_budget::{BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate},
-        resident_input_evidence::InputEvidenceScope,
-        resident_task::TaskCaptureRequest,
-    },
+    runtime::{resident_input_evidence::InputEvidenceScope, resident_task::TaskCaptureRequest},
     runtime_db::{
         task_snapshot::TaskDomainLoadRequest,
         task_stop::{
@@ -28,23 +24,12 @@ pub(super) struct TaskStopSupervisor {
 pub(super) struct StopSweepWorkers {
     tasks: JoinSet<Result<()>>,
     failed: bool,
-    _metadata: Arc<BudgetViewGuard>,
 }
 impl StopSweepWorkers {
-    pub(super) fn new(host: &RuntimeHost) -> Result<Self> {
-        // Bounded task slots, Arc selectors and fixed futures; original record
-        // bodies have independent scope guards and are never copied here.
-        let metadata = host.inner.input_evidence_budget.register_host_owned_bytes(
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: u64::try_from(MAX_WORKERS * 4096)?,
-            },
-        )?;
+    pub(super) fn new(_host: &RuntimeHost) -> Result<Self> {
         Ok(Self {
             tasks: JoinSet::new(),
             failed: false,
-            _metadata: metadata,
         })
     }
     pub(super) async fn admit(
@@ -169,12 +154,8 @@ impl RuntimeHost {
     pub(super) async fn load_task_stop_supervisor_scope(
         &self,
         scope: &InputEvidenceScope,
-        request: &TaskDomainLoadRequest,
-    ) -> Result<(
-        PreparedTaskStops,
-        Arc<BudgetViewGuard>,
-        Option<RuntimeHandle>,
-    )> {
+        _request: &TaskDomainLoadRequest,
+    ) -> Result<(PreparedTaskStops, Option<RuntimeHandle>)> {
         // Exact old incarnation is selected by durable Stop metadata; the
         // current identity and Task terminal flag do not replace this address.
         let reservations = self
@@ -188,22 +169,11 @@ impl RuntimeHost {
             "Stop supervisor owner group changed"
         );
         let loaded = self.bridge().runtime_for_mutation(reservation).await?;
-        let rows = self.runtime_db().transaction(|tx| {
-            load_pending_task_stops_tx(
-                tx,
-                scope,
-                request.record_limit,
-                request.byte_limit,
-                &self.inner.input_evidence_budget,
-            )
-        })?;
-        let source_material = self.inner.input_evidence_budget.register_task_stop_view(
-            scope,
-            InputMemoryCategory::Candidate,
-            &rows.records,
-        )?;
+        let rows = self
+            .runtime_db()
+            .transaction(|tx| load_pending_task_stops_tx(tx, scope))?;
         drop(reservations);
-        Ok((rows, source_material, loaded))
+        Ok((rows, loaded))
     }
 
     async fn original_task_stop_runtime(
@@ -250,44 +220,8 @@ impl RuntimeHost {
     pub(super) async fn retained_task_stop_runtime_inventory(
         &self,
         _request: &TaskDomainLoadRequest,
-    ) -> Result<(Vec<RuntimeHandle>, Arc<BudgetViewGuard>)> {
+    ) -> Result<Vec<RuntimeHandle>> {
         let registry = self.inner.runtimes.read().await;
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        for runtime in registry
-            .agents
-            .values()
-            .map(|entry| &entry.runtime)
-            .chain(registry.unloading_mutations.values())
-            .chain(
-                registry
-                    .temporary_runtimes
-                    .values()
-                    .map(|entry| &entry.runtime),
-            )
-        {
-            count = count
-                .checked_add(1)
-                .context("retained Stop fleet count overflow")?;
-            bytes = bytes
-                .checked_add(runtime.instance_agent_id().len())
-                .and_then(|n| n.checked_add(128))
-                .context("retained Stop fleet bytes overflow")?;
-        }
-        let bytes = bytes
-            .checked_mul(4)
-            .context("retained Stop fleet bytes overflow")?;
-        let _count = count
-            .checked_mul(4)
-            .context("retained Stop fleet count overflow")?;
-
-        let metadata = self.inner.input_evidence_budget.register_host_owned_bytes(
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: u64::try_from(bytes)?,
-            },
-        )?;
         let mut instances = BTreeMap::new();
         for runtime in registry
             .agents
@@ -305,43 +239,34 @@ impl RuntimeHost {
                 .entry(runtime.original_process_registry_id())
                 .or_insert_with(|| runtime.clone());
         }
-        Ok((instances.into_values().collect(), metadata))
+        Ok(instances.into_values().collect())
     }
 
     async fn sweep_pending_task_stops(&self) -> Result<()> {
         let _serial = self.inner.task_stop_supervisor.sweep.lock().await;
         let request = self.task_stop_supervisor_request()?;
-        let inventory = self.runtime_db().transaction(|tx| {
-            pending_task_stop_host_scope_inventory_tx(
-                tx,
-                &request,
-                &self.inner.input_evidence_budget,
-            )
-        })?;
+        let inventory = self
+            .runtime_db()
+            .transaction(pending_task_stop_host_scope_inventory_tx)?;
         let mut workers = StopSweepWorkers::new(self)?;
         // Initial unknown/all-facets-Done plans do not appear in SQL's Pending
         // inventory. Their exact original witness must still be reconciled.
-        let (retained, _fleet_metadata) =
-            self.retained_task_stop_runtime_inventory(&request).await?;
+        let retained = self.retained_task_stop_runtime_inventory(&request).await?;
         for runtime in retained {
             workers
                 .admit(async move { runtime.continue_retained_task_stop_plans_owned().await })
                 .await;
         }
         for (scope, _) in inventory.scopes() {
-            let (rows, source_material, loaded) =
-                match self.load_task_stop_supervisor_scope(scope, &request).await {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        workers.record_error(error);
-                        continue;
-                    }
-                };
-            // The finite complete scope body inventory remains charged while
-            // selectors are moved into independently owned worker futures.
+            let (rows, loaded) = match self.load_task_stop_supervisor_scope(scope, &request).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    workers.record_error(error);
+                    continue;
+                }
+            };
             for original in &rows.records {
                 let original = original.clone();
-                let source_material = source_material.clone();
                 let bridge = self.bridge();
                 let loaded = match self
                     .original_task_stop_runtime(&original, loaded.as_ref())
@@ -358,18 +283,11 @@ impl RuntimeHost {
                     .admit(async move {
                         if let Some(runtime) = loaded {
                             runtime
-                                .continue_original_task_stop_loaded_owned(
-                                    original,
-                                    source_material,
-                                    request,
-                                )
+                                .continue_original_task_stop_loaded_owned(original, request)
                                 .await
                         } else {
                             crate::runtime::continue_original_task_stop_metadata(
-                                &bridge,
-                                original,
-                                source_material,
-                                request,
+                                &bridge, original, request,
                             )
                             .await
                         }

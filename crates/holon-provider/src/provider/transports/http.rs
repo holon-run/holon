@@ -5,7 +5,7 @@ use super::{http_timeouts, response_body_timeout, stream_idle_timeout};
 use crate::provider::{
     http_trace::ProviderHttpTraceRequest,
     retry::{classify_reqwest_transport_error_with_trace, timeout_transport_error_with_trace},
-    ProviderDispatchGuard, ProviderRequestMaterial,
+    ProviderDispatchGuard,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -29,17 +29,13 @@ mod tests;
 pub(super) async fn read_error_response_body(
     response: Response,
     trace: Option<&ProviderHttpTraceRequest>,
-    material: &ProviderRequestMaterial,
 ) -> Result<String> {
-    match tokio::time::timeout(response_body_timeout(), material.response_text(response)).await {
+    match tokio::time::timeout(response_body_timeout(), response.text()).await {
         Ok(Ok(body)) => {
             if let Some(trace) = trace {
                 trace.write_response_body(&body);
             }
             Ok(body)
-        }
-        Ok(Err(error)) if error.downcast_ref::<reqwest::Error>().is_none() => {
-            Err(material.hold_error(error))
         }
         // Keep status-based retry semantics, without claiming the body completed.
         _ => Ok(String::new()),

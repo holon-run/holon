@@ -599,7 +599,6 @@ impl AgentProvider for FailureProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "delivered".into(),
             }],
@@ -1467,7 +1466,7 @@ async fn prepared_exact_successor_rejects_a_detached_captured_owner_close_atomic
         drop(mutation);
         witness
     };
-    let (wait_witness, _wait_material) = capture_wait_witness().await;
+    let wait_witness = capture_wait_witness().await;
     let mut command = WaitTransitionCommand {
         agent_id: "default".into(),
         work_items: vec![WorkItemMutation::Update {
@@ -1556,7 +1555,7 @@ async fn prepared_exact_successor_rejects_a_detached_captured_owner_close_atomic
         .expect("owner closure must invalidate the captured Work witness");
     assert_eq!(conflict.domain(), "task_result_wait_witness");
     harness.assert_unchanged(&closed);
-    let (wait_witness, _fresh_wait_material) = capture_wait_witness().await;
+    let wait_witness = capture_wait_witness().await;
     command
         .task_result_admission
         .as_mut()

@@ -462,25 +462,6 @@ impl RuntimeHandle {
         let work_items = Vec::new();
         let mut audit_events = Vec::new();
         let mut index_changes = Vec::new();
-        let _audit_evidence_budget = transition
-            .audit_evidence
-            .filter(|_| emit_event)
-            .map(|event| {
-                self.inner.input_evidence_budget.register_owned_bytes(
-                    &agent_guard
-                        .as_ref()
-                        .expect("prepared mutation")
-                        .input_evidence_scope(),
-                    super::input_evidence_budget::InputMemoryCategory::Candidate,
-                    super::input_evidence_budget::OwnedBytesEstimate {
-                        payload_bytes: super::input_evidence_budget::serialized_bytes(event)?
-                            .checked_mul(8)
-                            .context("Task Audit evidence material overflow")?,
-                        metadata_estimate_bytes: 1024,
-                    },
-                )
-            })
-            .transpose()?;
         if task_will_change {
             index_changes.extend(self.inner.storage.index_changes_for_task(task)?);
         }
@@ -1834,7 +1815,6 @@ mod tests {
                 mut dispatch_plan,
                 mut scheduler_decision,
                 run_completion,
-                _reply_owner_budget,
             } = scheduled;
             let original_run = running_state
                 .current_run_id

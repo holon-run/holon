@@ -48,71 +48,10 @@ use storage::{
     CandidatePayloadDigest, SeedIdentityDigest, LEGACY_EPISODE_RECENT_CANDIDATES,
 };
 
-const EPISODE_STORAGE: EpisodeContinuityStorage = EpisodeContinuityStorage {
-    material: super::AGENT_REGISTRY_MATERIAL,
-    active_material: crate::runtime::agent_observation::active_observation_material,
-};
+const EPISODE_STORAGE: EpisodeContinuityStorage = EpisodeContinuityStorage;
 
 #[path = "current_read_upgrade.rs"]
 pub(super) mod current_upgrade;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_fresh_timestamp_tests.rs"]
-mod fresh_timestamp_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_legacy_timestamp_tests.rs"]
-mod legacy_timestamp_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_list_input_tests.rs"]
-mod list_input_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_digest_tests.rs"]
-mod member_digest_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_explicit_ref_tests.rs"]
-mod member_explicit_ref_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_qualification_tests.rs"]
-mod member_qualification_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_reason_tests.rs"]
-mod member_reason_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_recent_tests.rs"]
-mod member_recent_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_member_sort_tests.rs"]
-mod member_sort_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_seed_boundary_tests.rs"]
-mod seed_boundary_tests;
-#[cfg(test)]
-#[path = "episode_snapshot_seed_candidate_tests.rs"]
-mod seed_candidate_tests;
-#[cfg(test)]
-#[path = "episode_snapshot_seed_id_tests.rs"]
-mod seed_id_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_seed_identity_hex_tests.rs"]
-mod seed_identity_hex_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_seed_identity_tests.rs"]
-mod seed_identity_tests;
-#[cfg(holon_lib_test_shard = "b")]
-#[cfg(test)]
-#[path = "episode_snapshot_seed_timestamp_tests.rs"]
-mod seed_timestamp_tests;
 #[path = "episode_snapshot_task.rs"]
 pub(super) mod task_checkpoint;
 #[path = "episode_snapshot_upgrade.rs"]
@@ -576,13 +515,6 @@ fn all_episode_rows(connection: &Connection, agent_id: &str) -> Result<Vec<Episo
         let receipted = row.get::<_, bool>(1)?;
         bytes = bytes.saturating_add(payload.len());
 
-        crate::diagnostics::resource_io::admit_json_payload(payload)?;
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(payload.len())?
-                .checked_add(u64::try_from(std::mem::size_of::<EpisodeRow>())?)
-                .context("continuity input row material overflow")?,
-            1,
-        )?;
         records.push(EpisodeRow {
             record: decode_context_episode_payload(payload)?,
             payload: payload.to_owned(),
@@ -643,10 +575,6 @@ fn member_capture_order(records: &[EpisodeRow]) -> Result<Vec<usize>> {
     if records.len() < 2 {
         return Ok(Vec::new());
     }
-    crate::diagnostics::resource_io::charge_owned_metadata(
-        (records.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64),
-        records.len(),
-    )?;
     let mut order: Vec<usize> = (0..records.len()).collect();
     order.sort_unstable_by(|&left, &right| {
         records[right]

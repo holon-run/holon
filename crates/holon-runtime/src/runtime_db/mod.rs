@@ -197,13 +197,6 @@ use crate::runtime_db::migrations::{
 };
 use crate::runtime_db::write_queue::{RuntimeDbWriteContext, RuntimeDbWriter};
 
-pub(crate) const AGENT_REGISTRY_MATERIAL: holon_storage::agent_registry::AgentRegistryMaterial =
-    holon_storage::agent_registry::AgentRegistryMaterial {
-        admit_json_payload: crate::diagnostics::resource_io::admit_json_payload,
-        charge_owned_metadata: crate::diagnostics::resource_io::charge_owned_metadata,
-        admit_serialized: holon_system::resource_material::admit_serialized_material_with,
-    };
-
 /// Label for the automatic verified backup taken before a cross-version
 /// schema upgrade of an existing database (#4708).
 const SCHEMA_UPGRADE_BACKUP_LABEL: &str = "schema-upgrade";

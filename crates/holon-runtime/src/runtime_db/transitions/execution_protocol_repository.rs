@@ -12,18 +12,11 @@ use crate::runtime_db::transitions::{
     ExecutionAuthorityFences, RuntimeTransitionRepository, WorkItemMutation,
 };
 
-pub(in crate::runtime_db) use holon_storage::execution::closure_protocol_material_tx;
 pub(crate) use holon_storage::execution::ValidatedClosureProtocol;
 use holon_storage::execution::{
     self as execution_storage, partition_exists_on as partition_exists_tx, ExecutionCommandReceipt,
     ExecutionRowKind,
 };
-
-const EXECUTION_READ_MATERIAL: execution_storage::ExecutionReadMaterial =
-    execution_storage::ExecutionReadMaterial {
-        charge_owned_metadata: crate::diagnostics::resource_io::charge_owned_metadata,
-        admit_typed_json_payload: crate::diagnostics::resource_io::admit_typed_json_payload,
-    };
 
 pub(crate) struct PreparedExecutionProtocolCommands {
     state: ExecutionProtocolState,
@@ -710,12 +703,7 @@ fn persist_queue_protocol_and_qualify_tx(
     for key in prepared.touched_keys {
         match key.family {
             Family::Attempt => {
-                let actual = execution_storage::load_committed_attempt_tx(
-                    tx,
-                    agent_id,
-                    &key.id,
-                    EXECUTION_READ_MATERIAL,
-                )?;
+                let actual = execution_storage::load_committed_attempt_tx(tx, agent_id, &key.id)?;
                 anyhow::ensure!(
                     state.attempts.get(&key.id) == Some(&actual),
                     "committed attempt differs from validated command"
@@ -1739,7 +1727,6 @@ impl RuntimeTransitionRepository<'_> {
         let (_, input_delta) = persist_execution_commands_with_input_facts_tx(tx, prepared, scope)?;
         let mut events = Vec::new();
         if changed {
-            super::AuditEventAck::admit_slots(audit_events.len())?;
             events.reserve(audit_events.len());
             for event in audit_events {
                 events.push(
@@ -1909,14 +1896,14 @@ pub(crate) fn load_state_unchecked_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<ExecutionProtocolState> {
-    execution_storage::load_state_unchecked_on(tx, agent_id, EXECUTION_READ_MATERIAL)
+    execution_storage::load_state_unchecked_on(tx, agent_id)
 }
 
 pub(crate) fn load_retired_scheduler_state_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
 ) -> Result<ExecutionProtocolState> {
-    execution_storage::load_retired_scheduler_state_tx(tx, agent_id, EXECUTION_READ_MATERIAL)
+    execution_storage::load_retired_scheduler_state_tx(tx, agent_id)
 }
 
 pub(crate) fn load_state_tx(
@@ -1924,10 +1911,9 @@ pub(crate) fn load_state_tx(
     agent_id: &str,
 ) -> Result<ExecutionProtocolState> {
     let load_started = std::time::Instant::now();
-    let state = execution_storage::load_state_on(tx, agent_id, EXECUTION_READ_MATERIAL)?
-        .ok_or_else(|| {
-            anyhow!("execution protocol partition for agent {agent_id} is not initialized")
-        })?;
+    let state = execution_storage::load_state_on(tx, agent_id)?.ok_or_else(|| {
+        anyhow!("execution protocol partition for agent {agent_id} is not initialized")
+    })?;
     tracing::debug!(
         protocol_state_load_us = load_started.elapsed().as_micros(),
         attempts = state.attempts.len() as u64,
@@ -1943,7 +1929,7 @@ pub(crate) fn context_execution_protocol_on(
     connection: &Connection,
     agent_id: &str,
 ) -> Result<Option<ExecutionProtocolState>> {
-    execution_storage::load_state_on(connection, agent_id, EXECUTION_READ_MATERIAL)
+    execution_storage::load_state_on(connection, agent_id)
 }
 
 pub(crate) fn read_validated_closure_protocol_tx(
@@ -1955,10 +1941,7 @@ pub(crate) fn read_validated_closure_protocol_tx(
     if !partition_exists_tx(tx, agent_id)? {
         return Ok(None);
     }
-    let (bytes, records) = closure_protocol_material_tx(tx, agent_id)?;
-    admitted.validate_protocol_material(bytes, records)?;
-    crate::diagnostics::resource_io::charge_owned_metadata(u64::try_from(bytes)?, records)?;
-    execution_storage::read_closure_rows_tx(tx, agent_id, EXECUTION_READ_MATERIAL).map(Some)
+    execution_storage::read_closure_rows_tx(tx, agent_id).map(Some)
 }
 
 #[cfg(holon_lib_test_shard = "e")]

@@ -12,7 +12,6 @@ use std::io::Write;
 pub struct EventStreamScope {
     scope: InputEvidenceScope,
     ledger: InputEvidenceBudgetLedger,
-    _material: ResourceReadMaterial,
 }
 
 #[cfg(holon_lib_test_shard = "d")]
@@ -29,7 +28,6 @@ enum EventFrameSource {
 #[derive(Clone)]
 pub struct EventFrameRead {
     source: EventFrameSource,
-    material: ResourceReadMaterial,
 }
 
 struct EventFrameWire {
@@ -45,25 +43,13 @@ impl AsRef<[u8]> for EventFrameWire {
 
 impl RuntimeHost {
     pub fn event_stream_scope(&self, page: &OwnedEventPageRead) -> Result<EventStreamScope> {
-        page.0.material.guard()?.validate_owned_material_binding(
-            &page.0.scope,
-            &self.inner.input_evidence_budget,
-            0,
-        )?;
-        let material = ResourceReadMaterial::new(&self.inner.input_evidence_budget, &page.0.scope)?;
-        let scope = material.read(|| {
-            resource_io::charge_owned_metadata(
-                u64::try_from(
-                    std::mem::size_of::<EventStreamScope>() + page.0.scope.agent_id.len(),
-                )?,
-                1,
-            )?;
-            Ok(page.0.scope.clone())
-        })?;
+        anyhow::ensure!(
+            page.0.ledger.same_ledger(&self.inner.input_evidence_budget),
+            "Event stream page belongs to another Host ledger"
+        );
         Ok(EventStreamScope {
-            scope,
+            scope: page.0.scope.clone(),
             ledger: self.inner.input_evidence_budget.clone(),
-            _material: material,
         })
     }
 }
@@ -74,14 +60,13 @@ impl EventStreamScope {
             page.0.scope == self.scope,
             "Event replay crossed stream scope"
         );
-        page.0
-            .material
-            .guard()?
-            .validate_owned_material_binding(&self.scope, &self.ledger, 0)?;
+        anyhow::ensure!(
+            page.0.ledger.same_ledger(&self.ledger),
+            "Event replay page belongs to another Host ledger"
+        );
         anyhow::ensure!(index < page.events().len(), "Event replay index is absent");
         Ok(EventFrameRead {
             source: EventFrameSource::History(page.clone(), index),
-            material: ResourceReadMaterial::new(&self.ledger, &self.scope)?,
         })
     }
 
@@ -100,7 +85,6 @@ impl EventStreamScope {
         );
         Ok(EventFrameRead {
             source: EventFrameSource::Live(original.clone()),
-            material: ResourceReadMaterial::new(&self.ledger, &self.scope)?,
         })
     }
 }
@@ -115,47 +99,24 @@ impl EventFrameRead {
         }
     }
 
-    /// JSON and SSE framing are both written once into the final admitted buffer.
+    /// JSON and SSE framing are both written once into the final buffer.
     pub fn sse_bytes(&self, value: &impl serde::Serialize) -> Result<tokio_util::bytes::Bytes> {
-        self.material.read(|| {
-            let event = self.event();
-            anyhow::ensure!(
-                !event.kind.contains(['\r', '\n']),
-                "invalid SSE event field"
-            );
-            let mut seq = std::io::Cursor::new([0u8; 20]);
-            write!(&mut seq, "{}", event.event_seq)?;
-            let seq_len = usize::try_from(seq.position())?;
-            let json_len = usize::try_from(
-                crate::runtime::input_evidence_budget::serialized_bytes(value)?,
-            )?;
-            let size = json_len
-                .checked_add(seq_len)
-                .and_then(|n| n.checked_add(event.kind.len()))
-                .and_then(|n| n.checked_add(b"id: \nevent: \ndata: \n\n".len()))
-                .ok_or_else(|| anyhow::anyhow!("SSE frame size overflow"))?;
-            resource_io::charge_owned_buffer(u64::try_from(size)?)?;
-            resource_io::charge_owned_metadata(
-                u64::try_from(std::mem::size_of::<EventFrameWire>() + 128)?,
-                1,
-            )?;
-            let mut bytes = vec![0; size];
-            let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
-            writer.write_all(b"id: ")?;
-            writer.write_all(&seq.get_ref()[..seq_len])?;
-            writer.write_all(b"\nevent: ")?;
-            writer.write_all(event.kind.as_bytes())?;
-            writer.write_all(b"\ndata: ")?;
-            serde_json::to_writer(&mut writer, value)?;
-            writer.write_all(b"\n\n")?;
-            anyhow::ensure!(
-                usize::try_from(writer.position())? == size,
-                "SSE frame size changed"
-            );
-            Ok(tokio_util::bytes::Bytes::from_owner(EventFrameWire {
-                bytes,
-                _read: self.clone(),
-            }))
-        })
+        let event = self.event();
+        anyhow::ensure!(
+            !event.kind.contains(['\r', '\n']),
+            "invalid SSE event field"
+        );
+        let mut bytes = Vec::with_capacity(128 + event.kind.len());
+        write!(
+            &mut bytes,
+            "id: {}\nevent: {}\ndata: ",
+            event.event_seq, event.kind
+        )?;
+        serde_json::to_writer(&mut bytes, value)?;
+        bytes.write_all(b"\n\n")?;
+        Ok(tokio_util::bytes::Bytes::from_owner(EventFrameWire {
+            bytes,
+            _read: self.clone(),
+        }))
     }
 }

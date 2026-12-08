@@ -18,9 +18,6 @@ use holon_domain::model_values::{ModelRef, ModelRouteRef, ProviderEndpointId, Pr
 use holon_domain::ContextConfig;
 
 mod metadata_selection;
-
-#[cfg(test)]
-mod metadata_selection_tests;
 use metadata_selection::{
     ModelMetadataSelection, SelectedConstraint, SelectedEvidence, SelectedReasoningOptions,
 };
@@ -644,12 +641,6 @@ impl BuiltInModelCatalog {
         base_context_config: &ContextConfig,
         configured_runtime_max_output_tokens: u32,
     ) -> anyhow::Result<ResolvedRuntimeModelPolicy> {
-        holon_system::resource_material::charge_owned_metadata(
-            (std::mem::size_of::<ModelRef>()
-                + route_ref.provider.as_str().len()
-                + route_ref.model.len()) as u64,
-            2,
-        )?;
         let model_ref = route_ref.model_ref();
         self.resolve_metadata(
             &model_ref,

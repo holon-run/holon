@@ -1,6 +1,6 @@
 //! Predicate observations for qualified Results, without foreign Task body authority.
 use super::*;
-use crate::runtime::input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger};
+use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 
 // Only fields consumed by the original durable-Task predicate. In particular,
 // work_item_id is the raw Task field, not effective_work_item_id's fallback.
@@ -17,11 +17,8 @@ pub(super) const TASK_PREDICATE_SQL: &str = "json_array(task_id,owner_agent_id,s
  json_type(payload_json,'$.detail.parent_turn_id'),json_extract(payload_json,'$.detail.parent_turn_id'),
  json_type(payload_json,'$.detail.command_creation_id'),json_extract(payload_json,'$.detail.command_creation_id'))";
 
-/// The observation's guards survive its caller's preparation. Neither the
-/// observation nor the guards retain a Task body, resident domain or root.
 pub(crate) struct PreparedTaskResultDependency {
     pub observation: TaskResultDependencyObservation,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 /// `None` means no original settlement row for this exact pending pair. It does
@@ -31,72 +28,26 @@ pub(crate) fn prepare_pending_task_result_dependency_tx(
     scope: &InputEvidenceScope,
     message_id: &str,
     task_id: &str,
-    request: &TaskDomainLoadRequest,
-    budget: &InputEvidenceBudgetLedger,
+    _request: &TaskDomainLoadRequest,
+    _budget: &InputEvidenceBudgetLedger,
 ) -> Result<Option<PreparedTaskResultDependency>> {
-    let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(budget));
-    let mut dependency = prepare_pending_task_result_dependency_using_material_tx(
-        tx,
-        scope,
-        message_id,
-        task_id,
-        request,
-        &mut material,
-    )?;
-    if let Some(dependency) = &mut dependency {
-        dependency._guards = material.into_guards();
-    }
-    Ok(dependency)
-}
-
-/// An original grouped recovery shares one phase allowance before every decode.
-pub(in crate::runtime_db) fn prepare_pending_task_result_dependency_using_material_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    message_id: &str,
-    task_id: &str,
-    request: &TaskDomainLoadRequest,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
-) -> Result<Option<PreparedTaskResultDependency>> {
-    let identity_bytes: usize = tx.query_row(
-        "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)",
-        [&scope.agent_id], |r| r.get(0),
-    )?;
-    material.charge_relation(identity_bytes)?;
     maintenance::require_existing_maintenance_scope_tx(tx, scope)?;
     ensure!(
         !message_id.is_empty() && !task_id.is_empty(),
         "empty pending Task/result pair"
     );
     let seed = binding(tx, scope)?;
-    // The existing schema's agent/message uniqueness makes this a finite lookup.
-    let row: Option<(usize, usize)> = tx.query_row(
-        "SELECT length(CAST(result_identity AS BLOB)),length(CAST(payload_json AS BLOB))+length(CAST(json_array(result_identity,agent_id,task_id,message_id,work_item_id,rejoin_generation,parent_turn_id,state,activation_id,disposition,created_at,updated_at,admitted_at,settled_at,deferred_reason,deferred_at,next_recheck_at,command_creation_id) AS BLOB)) FROM task_result_settlements WHERE agent_id=?1 AND message_id=?2",
-        params![scope.agent_id,message_id], |r| Ok((r.get(0)?,r.get(1)?)),
-    ).optional()?;
-    let Some((key_bytes, bytes)) = row else {
+    let id: Option<String> = tx
+        .query_row(
+            "SELECT result_identity FROM task_result_settlements WHERE agent_id=?1 AND message_id=?2",
+            params![scope.agent_id, message_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else {
         return Ok(None);
     };
-    observe_material(
-        1,
-        bytes
-            .checked_add(key_bytes)
-            .and_then(|n| n.checked_add(128))
-            .context("Task result size overflow")?,
-        Some(request),
-    )?;
-    // Reserve the normalized address and all body/projection copies before
-    // decoding even this finite ID: uniqueness does not bound its byte length.
-    material.charge_record_address(key_bytes, bytes)?;
-    let id: String = tx.query_row(
-        "SELECT result_identity FROM task_result_settlements WHERE agent_id=?1 AND message_id=?2",
-        params![scope.agent_id, message_id],
-        |r| r.get(0),
-    )?;
-    ensure!(
-        id.len() == key_bytes && !id.is_empty(),
-        "Task result address is invalid"
-    );
+    ensure!(!id.is_empty(), "Task result address is invalid");
     let key = TaskKey::new(TaskFamily::ResultSettlement, id);
     let item = stored_on(tx, &scope.agent_id, &key)?.context("pending Task result disappeared")?;
     validate_member(tx, scope, seed.as_deref(), &key, &item)?;
@@ -107,12 +58,8 @@ pub(in crate::runtime_db) fn prepare_pending_task_result_dependency_using_materi
         result.message_id == message_id && result.task_id == task_id,
         "pending Task/result pair mismatch"
     );
-    let observation =
-        observe_result_dependency_tx(tx, scope, seed.as_deref(), &item, request, material, false)?;
-    Ok(Some(PreparedTaskResultDependency {
-        observation,
-        _guards: Vec::new(),
-    }))
+    let observation = observe_result_dependency_tx(tx, scope, seed.as_deref(), &item, false)?;
+    Ok(Some(PreparedTaskResultDependency { observation }))
 }
 
 pub(super) fn observe_result_dependency_tx(
@@ -120,8 +67,6 @@ pub(super) fn observe_result_dependency_tx(
     scope: &InputEvidenceScope,
     seed: Option<&str>,
     item: &StoredTask,
-    request: &TaskDomainLoadRequest,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
     for_load: bool,
 ) -> Result<TaskResultDependencyObservation> {
     let CanonicalTaskFact::ResultSettlement(result) = &item.fact else {
@@ -140,8 +85,7 @@ pub(super) fn observe_result_dependency_tx(
         content_digest: item.digest(),
         projection_digest: item.projection_digest.clone(),
     };
-    let (relation, _, _) =
-        observe_task_predicate_tx(tx, scope, seed, result, None, request, material, for_load)?;
+    let (relation, _, _) = observe_task_predicate_tx(tx, scope, seed, result, None, for_load)?;
     Ok(TaskResultDependencyObservation {
         result: result_locator,
         relation,
@@ -154,8 +98,6 @@ pub(super) fn observe_task_predicate_tx(
     seed: Option<&str>,
     result: &super::super::task_result_settlement::TaskResultSettlementRecord,
     prepared_task: Option<&TaskFactLocator>,
-    request: &TaskDomainLoadRequest,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
     for_load: bool,
 ) -> Result<(
     TaskResultDependencyRelation,
@@ -170,7 +112,6 @@ pub(super) fn observe_task_predicate_tx(
         &result.source,
         result.work_item_id.as_deref(),
         None,
-        |bytes, records| material.charge(bytes, records, 8, false),
     )?;
     let key = TaskKey::new(TaskFamily::Task, &result.task_id);
     let current = publication(tx, scope, &key)?;
@@ -190,21 +131,6 @@ pub(super) fn observe_task_predicate_tx(
             None,
         ));
     }
-    let size: Option<usize> = tx
-        .query_row(
-            &format!(
-                "SELECT length(CAST({TASK_PREDICATE_SQL} AS BLOB)) FROM tasks WHERE task_id=?1"
-            ),
-            [&key.id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let metadata_bytes = size
-        .unwrap_or_default()
-        .checked_add(key.id.len() + 256)
-        .context("Task predicate bytes overflow")?;
-    observe_material(1, metadata_bytes, Some(request))?;
-    material.charge_relation(metadata_bytes)?;
     let raw: Option<String> = tx
         .query_row(
             &format!("SELECT {TASK_PREDICATE_SQL} FROM tasks WHERE task_id=?1"),
@@ -241,15 +167,6 @@ pub(super) fn observe_task_predicate_tx(
         );
         Some(task.clone())
     } else if current.is_some_and(|p| p.availability == TaskAvailability::Present) {
-        let n = checkpoint_material_size_on(tx, &key)?.context("qualified Task disappeared")?;
-        observe_material(
-            1,
-            metadata_bytes
-                .checked_add(n)
-                .context("Task relation bytes overflow")?,
-            Some(request),
-        )?;
-        material.charge_record(&key, n)?;
         let stored = stored_on(tx, &scope.agent_id, &key)?.context("qualified Task missing")?;
         Some(TaskFactLocator {
             scope: scope.clone(),
@@ -392,7 +309,6 @@ pub(in crate::runtime_db) fn checkpoint_result_dependency_on(
         .unwrap_or_default()
         .checked_add(result.task_id.len() + 256)
         .context("fixed Task predicate size overflow")?;
-    observe_material(1, bytes, None)?;
     let raw: Option<String> = connection
         .query_row(
             &format!("SELECT {TASK_PREDICATE_SQL} FROM tasks WHERE task_id=?1"),

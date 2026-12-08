@@ -549,36 +549,25 @@ fn joint_current_task_keeps_legacy_detail_work_owner_without_adopting_work() -> 
 }
 
 #[test]
-fn current_source_header_reserves_real_metadata_before_decode_and_releases_it() -> Result<()> {
-    let (_dir, db, _state, budget) = fixture()?;
+fn current_source_header_reads_valid_header_and_rejects_malformed_payload() -> Result<()> {
+    let (_dir, db, _state, _budget) = fixture()?;
     db.transaction(|tx| {
-        let original_scope = scope();
         let (source, _) = append_message_tx(tx, &result_message("header-task", "bound-header"))?;
-        let baseline = budget.report()?.owned.metadata_estimate_bytes;
-        let mut material = TaskSelectorMaterial::new(&original_scope, &budget, 4096, 4 * 1024 * 1024, None);
-        let header = current_source_header_tx(tx, &source.id, &mut material)?.unwrap();
+        let header = current_source_header_tx(tx, &source.id)?.unwrap();
         assert_eq!(header.5.as_deref(), Some("header-task"));
         assert_eq!(header.6.as_deref(), Some("header-task"));
-        assert!(budget.report()?.owned.metadata_estimate_bytes > baseline);
         drop(header);
-        assert!(budget.report()?.owned.metadata_estimate_bytes > baseline);
-        drop(material);
-        assert_eq!(budget.report()?.owned.metadata_estimate_bytes, baseline);
 
-        // Oversized malformed metadata must fail before row.get::<String>.
-        // A binding may name a nonpending row, so no pending charge is assumed.
         let long_id = "x".repeat(64 * 1024);
         tx.execute(
             "UPDATE messages SET payload_json=json_set(payload_json,'$.id',7,'$.task_id',?2,'$.origin.task_id',?2) WHERE message_id=?1",
             rusqlite::params![source.id, long_id],
         )?;
-        let mut small = TaskSelectorMaterial::new(&original_scope, &budget, 4096, 4096, None);
-        let error = current_source_header_tx(tx, &source.id, &mut small).err().unwrap();
-        assert!(!matches!(error.downcast_ref::<TaskSnapshotError>(),
-            Some(TaskSnapshotError::ResourceExhausted("current selectors"))));
-        drop(small);
-        assert_eq!(budget.report()?.owned.metadata_estimate_bytes, baseline);
-        assert_eq!(tx.query_row("SELECT COUNT(*) FROM task_domain_records WHERE record_id='header-task'",[],|row|row.get::<_,usize>(0))?,0);
+        let error = current_source_header_tx(tx, &source.id).err().unwrap();
+        assert!(!matches!(
+            error.downcast_ref::<TaskSnapshotError>(),
+            Some(TaskSnapshotError::ResourceExhausted("current selectors"))
+        ));
         Ok(())
     })
 }
@@ -628,7 +617,6 @@ fn joint_invalid_result_uses_focused_relation_without_raw_parent_or_foreign_task
             }
             qualified_pending_result(tx,&mut state,&template)
         })?;
-        let before = budget.report()?.observed_bytes;
         let prepared = db.transaction(|tx| {
             prepare_original_task_domains_tx(
                 tx,
@@ -659,21 +647,8 @@ fn joint_invalid_result_uses_focused_relation_without_raw_parent_or_foreign_task
             )])
         );
         assert!(prepared.work_roots.is_empty());
-        assert!(budget.report()?.observed_bytes > before);
         drop(captured);
         drop(prepared);
-        assert_eq!(budget.report()?.observed_bytes, before);
-        db.transaction(|tx| {
-            assert_eq!(
-                tx.query_row(
-                    "SELECT COUNT(*) FROM task_domain_records WHERE family='task' AND record_id=?1",
-                    [&template.id],
-                    |r| r.get::<_, usize>(0)
-                )?,
-                0
-            );
-            Ok(())
-        })?;
     }
     Ok(())
 }
@@ -715,7 +690,6 @@ fn joint_qualified_result_keeps_actual_task_and_owning_dependencies() -> Result<
     assert!(prepared.work_roots.contains("asserted-result-work"));
     drop(captured);
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -746,7 +720,6 @@ fn joint_result_reobserves_later_valid_unqualified_task_and_keeps_active_task_st
         if key==&TaskKey::new(TaskFamily::Task,&template.id)),
         "{error:#}"
     );
-    assert_eq!(budget.report()?.observed_bytes, 0);
 
     let (_dir, db, mut state, budget) = fixture()?;
     let mut running = result_task_for_joint("current-running", "current-running-result");
@@ -786,7 +759,6 @@ fn joint_result_reobserves_later_valid_unqualified_task_and_keeps_active_task_st
     assert!(prepared.work_roots.contains("asserted-result-work"));
     drop(captured);
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 

@@ -422,7 +422,6 @@ fn original_creator_proof_reuses_holder_across_preparation_retries() -> Result<(
         }
         drop(prepared);
         assert_eq!(std::sync::Arc::strong_count(&creation), 1);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -463,7 +462,6 @@ fn original_creator_transaction_persists_source_and_replays_without_reconstructi
         .get("parent_turn_id")
         .is_none());
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let InputMutationExecution::Replayed {
         receipt: replayed, ..
     } = execute(&f, &prepared, &load_request(), &ledger)?
@@ -471,7 +469,6 @@ fn original_creator_transaction_persists_source_and_replays_without_reconstructi
         panic!("exact creator replay must return its original receipt")
     };
     assert_eq!(replayed, receipt);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -501,7 +498,6 @@ fn creator_finalizer_failure_rolls_back_origin_task_and_receipt() -> Result<()> 
     )?;
     assert_eq!(count, 0);
     assert_eq!(f.receipt_count()?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     f.db.connection()?
         .execute_batch("DROP TRIGGER fail_creator_task_publication")?;
     assert!(matches!(
@@ -537,9 +533,7 @@ fn original_task_whole_ack_installs_exact_fact_and_noop_replays_without_latest()
             .fact,
         CanonicalTaskFact::Task(command.task.clone())
     );
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let noop = freeze(&f, "task:whole-qualified:noop", command.clone())?;
     let InputMutationExecution::Committed {
         value: noop_value, ..
@@ -571,7 +565,6 @@ fn original_task_whole_ack_installs_exact_fact_and_noop_replays_without_latest()
     };
     assert_eq!(replayed, receipt);
     assert_eq!(f.db.tasks().latest("task:whole-qualified")?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -605,7 +598,6 @@ fn task_finalizer_fault_rolls_back_business_qualification_and_whole_receipt() ->
     assert!(f.db.tasks().latest(id)?.is_none());
     assert_eq!(qualification()?, before_qualification);
     assert_eq!(f.receipt_count()?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     f.db.connection()?
         .execute_batch("DROP TRIGGER fail_task_publication")?;
     assert!(matches!(
@@ -766,7 +758,6 @@ fn task_proof_budget_precedes_decode_and_original_business_sql() -> Result<()> {
         "{error:#}"
     );
     assert_eq!(f.receipt_count()?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let payload: String = f.db.connection()?.query_row(
         "SELECT payload_json FROM tasks WHERE task_id='task:oversize-before'",
         [],
@@ -869,7 +860,6 @@ fn original_queue_result_settlement_qualifies_actual_ids_once_and_preserves_repl
     };
     assert_eq!(again, receipt);
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1056,10 +1046,8 @@ fn original_protocol_only_change_reobserves_result_activation_without_task_row_w
         );
         Ok(value)
     })?;
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(value);
     drop(p);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1122,6 +1110,3 @@ mod cleanup_cap_tests;
 
 #[path = "prepared_task_input_cleanup_tests.rs"]
 mod input_cleanup_tests;
-
-#[path = "prepared_task_message_budget_tests.rs"]
-mod message_budget_tests;

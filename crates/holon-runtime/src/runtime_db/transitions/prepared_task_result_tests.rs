@@ -349,7 +349,6 @@ fn result_defer_ack_installs_the_actual_unpublished_reader_baseline() -> Result<
             .iter()
             .any(|record| record.locator.key == extra_key));
         drop((installed, oracle, value, prepared, base));
-        assert_eq!(ledger.report()?.observed_bytes, 0, "{mode}");
     }
     Ok(())
 }
@@ -544,10 +543,8 @@ fn result_successful_empty_returns_have_original_receipts_before_later_rows() ->
             panic!("original empty replays")
         };
         assert_eq!(receipt, expected);
-        assert!(ledger.report()?.observed_bytes > 0);
         drop(receipt);
         drop(_material_budget_views);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     assert_eq!(f.receipt_count()?, before_receipts);
     assert_eq!(
@@ -624,9 +621,7 @@ fn result_admit_defer_wake_and_settle_once_finalizer_preserves_original_return()
         if i == 1 {
             original_defer = Some((p, receipt));
         }
-        assert!(ledger.report()?.observed_bytes > 0);
         drop(value);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     let (p, expected) = original_defer.unwrap();
     let latest =
@@ -647,7 +642,6 @@ fn result_admit_defer_wake_and_settle_once_finalizer_preserves_original_return()
     );
     drop(receipt);
     drop(_material_budget_views);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -715,7 +709,6 @@ fn result_finalizer_and_receipt_faults_rollback_actual_row_and_allow_original_re
             InputMutationExecution::Committed { .. }
         ));
         drop(p);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -753,7 +746,6 @@ fn result_receipt_budget_precedes_corrupt_prior_outcome_decode() -> Result<()> {
         "{error:#}"
     );
     assert_eq!(f.receipt_count()?, 1);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let attempt = crate::runtime_db::input_mutation_receipts::OriginalInputMutationAttempt::new(
         p.descriptor().clone(),
     );
@@ -772,7 +764,6 @@ fn result_receipt_budget_precedes_corrupt_prior_outcome_decode() -> Result<()> {
         ),
         "{error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -838,7 +829,6 @@ fn ensure_pending_cannot_grant_raw_task_or_raw_source_qualification() -> Result<
             0
         );
         assert_eq!(f.receipt_count()?, count);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -875,7 +865,6 @@ fn prepared_result_projection_validates_original_before_writing_a_receipt() -> R
         before
     );
     assert_eq!(f.receipt_count()?, count);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let valid = freeze_result(&f, "projection:valid", command(projection.clone()))?;
     let InputMutationExecution::Committed { value, receipt } =
         execute(&f, &valid, &request(), &ledger)?
@@ -893,7 +882,6 @@ fn prepared_result_projection_validates_original_before_writing_a_receipt() -> R
         Some(record)
     );
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -958,7 +946,6 @@ fn original_admit_token_shares_remaining_material_allowance_and_rolls_back_befor
         drop(guard);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     let InputMutationExecution::Committed { value, receipt } =
         execute(&f, &original, &bounded, &ledger)?
     else {
@@ -969,9 +956,7 @@ fn original_admit_token_shares_remaining_material_allowance_and_rolls_back_befor
         matches!(outcome(&receipt),results::TaskResultWriteOutcome::Record(Some(record))
         if record.activation_id.as_deref()==Some("remaining:activation"))
     );
-    assert!(ledger.report()?.observed_bytes > 0);
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1043,7 +1028,6 @@ fn result_receipt_all_normalized_columns_are_bounded_before_direct_and_fresh_dec
         ).unwrap_err();
         assert_budget(error);
         assert_eq!(f.receipt_count()?, 1);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }

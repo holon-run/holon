@@ -13,7 +13,6 @@ pub(super) fn finish_snapshot_tx(
     baseline: TaskCurrentSnapshot,
     replacements: BTreeMap<TaskKey, Option<Arc<QualifiedTaskFact>>>,
     request: &TaskDomainLoadRequest,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
@@ -39,21 +38,6 @@ pub(super) fn finish_snapshot_tx(
 
     // These complete sets change only through this transaction's declared W1
     // writes. No canonical active/unsettled namespace is decoded a second time.
-    material.charge_ids(
-        read_preparation::encoded_metadata_bytes(&(
-            &old.active_task_ids,
-            &old.unsettled_result_ids,
-            &old.task_result_ids,
-        ))?,
-        old.active_task_ids.len()
-            + old.unsettled_result_ids.len()
-            + old
-                .task_result_ids
-                .values()
-                .map(BTreeSet::len)
-                .sum::<usize>()
-            + old.task_result_ids.len(),
-    )?;
     let mut active = old.active_task_ids.clone();
     let mut unsettled = old.unsettled_result_ids.clone();
     let mut reverse = old.task_result_ids.clone();
@@ -95,17 +79,13 @@ pub(super) fn finish_snapshot_tx(
     let mut terminal = loader::namespace_ids(
         tx,
         scope,
-        seed.as_deref(),
         TaskFamily::Task,
         "c.status NOT IN ('queued','running','cancelling')",
         Some(request.capture.terminal_limit + 1),
-        request,
-        None,
-        material,
     )?;
     let exhaustive = terminal.len() <= request.capture.terminal_limit;
     terminal.truncate(request.capture.terminal_limit);
-    let query = query_relations::observe_tx(tx, scope, &request.query, material)?;
+    let query = query_relations::observe_tx(tx, scope, &request.query)?;
     let mut keys = request.capture.required_keys.clone();
     keys.extend(
         query
@@ -119,7 +99,6 @@ pub(super) fn finish_snapshot_tx(
             .map(|id| TaskKey::new(TaskFamily::ResultSettlement, id)),
     );
     keys.extend(terminal.iter().map(|id| TaskKey::new(TaskFamily::Task, id)));
-    material.charge_ids(keys.iter().map(|key| key.id.len() + 128).sum(), keys.len())?;
     let mut available: BTreeMap<_, _> = baseline
         .resident
         .selected_install_records()
@@ -136,7 +115,6 @@ pub(super) fn finish_snapshot_tx(
     let mut observations = BTreeMap::new();
     let mut dependencies = BTreeMap::new();
     let mut pending: Vec<_> = keys.iter().cloned().collect();
-    let mut body_bytes = 0usize;
     while let Some(key) = pending.pop() {
         if observations.contains_key(&key) {
             continue;
@@ -145,17 +123,11 @@ pub(super) fn finish_snapshot_tx(
             Some(record) => Some(record),
             None => match publication(tx, scope, &key)? {
                 Some(value) if value.availability == TaskAvailability::Present => {
-                    let size =
-                        checkpoint_material_size_on(tx, &key)?.context("qualified Task missing")?;
-                    material.charge_record(&key, size)?;
                     let stored = stored_on(tx, &scope.agent_id, &key)?
                         .context("qualified Task body missing")?;
                     Some(stored.qualified(scope, value.revision)?)
                 }
-                _ => {
-                    material.charge_record(&key, 0)?;
-                    None
-                }
+                _ => None,
             },
         };
         let Some(record) = record else {
@@ -176,10 +148,6 @@ pub(super) fn finish_snapshot_tx(
             continue;
         };
         record.validate(scope)?;
-        body_bytes = body_bytes
-            .checked_add(record.resident_bytes)
-            .context("Task incremental body bytes overflow")?;
-        observe_material(keys.len(), body_bytes, Some(request))?;
         let mut related = Vec::new();
         match &record.fact {
             CanonicalTaskFact::Task(_) => {
@@ -193,13 +161,9 @@ pub(super) fn finish_snapshot_tx(
                     None => loader::namespace_ids(
                         tx,
                         scope,
-                        seed.as_deref(),
                         TaskFamily::ResultSettlement,
                         &format!("c.task_id='{}'", key.id.replace('\'', "''")),
                         None,
-                        request,
-                        None,
-                        material,
                     )?,
                 };
                 related.extend(
@@ -232,8 +196,6 @@ pub(super) fn finish_snapshot_tx(
                                 .get(&task_key)
                                 .or_else(|| selected.get(&task_key))
                                 .map(|task| &task.locator),
-                            request,
-                            material,
                             false,
                         )?;
                         TaskResultDependencyObservation {
@@ -252,7 +214,6 @@ pub(super) fn finish_snapshot_tx(
         }
         for related in related {
             if keys.insert(related.clone()) {
-                material.charge_ids(related.id.len() + 128, 1)?;
                 pending.push(related);
             }
         }
@@ -277,15 +238,7 @@ pub(super) fn finish_snapshot_tx(
         is_exhaustive: exhaustive,
     };
     let records: Vec<_> = selected.into_values().collect();
-    let (input_roots, work_roots) = observe_metadata_tx(
-        tx,
-        scope,
-        request,
-        &records,
-        body_bytes,
-        &mut coverage,
-        material,
-    )?;
+    let (input_roots, work_roots) = observe_metadata_tx(tx, scope, &records, &mut coverage)?;
     finish_companions_tx(
         tx,
         proof,
@@ -295,7 +248,6 @@ pub(super) fn finish_snapshot_tx(
         facts,
         input_roots,
         work_roots,
-        material,
         budget,
         inserted,
         result,
@@ -305,11 +257,8 @@ pub(super) fn finish_snapshot_tx(
 fn observe_metadata_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    request: &TaskDomainLoadRequest,
     records: &[Arc<QualifiedTaskFact>],
-    body_bytes: usize,
     coverage: &mut TaskCoverage,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<(BTreeSet<InputEvidenceKey>, BTreeSet<String>)> {
     let mut input_roots = BTreeSet::new();
     let mut work_roots = BTreeSet::new();
@@ -343,7 +292,6 @@ fn observe_metadata_tx(
                         &fence.source,
                         task.work_item_id.as_deref(),
                         Some(task),
-                        |bytes, records| material.charge(bytes, records, 8, false),
                     )?;
                     if let Some(parent) = fence.source.parent_turn_id() {
                         input_roots
@@ -362,10 +310,8 @@ fn observe_metadata_tx(
                     &result.source,
                     result.work_item_id.as_deref(),
                     None,
-                    |bytes, records| material.charge(bytes, records, 8, false),
                 )?;
-                let metadata =
-                    loader::result_metadata(tx, scope, result, request, body_bytes, material)?;
+                let metadata = loader::result_metadata(tx, scope, result)?;
                 coverage
                     .task_result_ids
                     .entry(result.task_id.clone())
@@ -426,47 +372,23 @@ fn finish_companions_tx(
     facts: ContextScopeFacts,
     input_roots: BTreeSet<InputEvidenceKey>,
     work_roots: BTreeSet<String>,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
 ) -> Result<TaskBootstrapSnapshot> {
     let scope = proof.scope();
     let (stop, stop_records) =
-        stop_observation::observe_with_result(tx, scope, &records, material, inserted, result)?;
+        stop_observation::observe_with_result(tx, scope, &records, inserted, result)?;
     coverage.stop = stop;
-    material.charge_ids(
-        records
-            .len()
-            .checked_mul(std::mem::size_of::<&TaskFactLocator>())
-            .context("Task output selector slots overflow")?,
-        records.len(),
-    )?;
     let locators = records
         .iter()
         .filter(|record| record.locator.key.family == TaskFamily::Task)
         .map(|record| &record.locator)
         .collect::<Vec<_>>();
-    coverage.output =
-        query_sources::observe_output_heads_tx(tx, scope, &locators, |bytes, count| {
-            material.charge_ids(bytes, count)
-        })?;
-    coverage.running = running_sources::observe_tx(
-        tx,
-        scope,
-        binding(tx, scope)?.as_deref(),
-        &[],
-        |bytes, count| material.charge_ids(bytes, count),
-    )?;
-    coverage.status = status_observation::observe_with_reused_heads_tx(
-        tx,
-        scope,
-        &records,
-        None,
-        |bytes, count| material.charge_ids(bytes, count),
-    )?;
-    coverage.recovery_sources =
-        recovery_sources::observe_tx(tx, scope, request, &records, material)?;
+    coverage.output = query_sources::observe_output_heads_tx(tx, scope, &locators)?;
+    coverage.running = running_sources::observe_tx(tx, scope, binding(tx, scope)?.as_deref(), &[])?;
+    coverage.status = status_observation::observe_with_reused_heads_tx(tx, scope, &records, None)?;
+    coverage.recovery_sources = recovery_sources::observe_tx(tx, scope, request, &records)?;
     if !request.capture.recovery_source_ids.is_empty() {
         coverage.recovery_at = request.recovery_at;
     }

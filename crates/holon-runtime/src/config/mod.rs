@@ -774,8 +774,6 @@ mod models {
     use super::*;
     use crate::model_catalog::BuiltInModelCatalog;
     use anyhow::Result;
-    mod list_catalog_tests;
-    mod policy_material_tests;
     mod route_cache_tests;
 }
 

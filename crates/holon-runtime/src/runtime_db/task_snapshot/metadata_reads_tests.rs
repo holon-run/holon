@@ -132,7 +132,6 @@ fn task_result_defer_bounds_full_coverage_reads() -> Result<()> {
         reads > 0 && reads <= 3,
         "TaskResult decoded coverage {reads} times"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     db.transaction(|tx| {
         let current = stored_on(
             tx,
@@ -151,7 +150,6 @@ fn task_result_defer_bounds_full_coverage_reads() -> Result<()> {
 #[test]
 fn metadata_node_accounting_preserves_nested_collections_and_releases_ownership() -> Result<()> {
     let (_dir, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
         let mut coverage = current_coverage(tx, &scope())?.unwrap();
         coverage.query.born_task_seqs.insert("task-a".into(), 1);
@@ -175,24 +173,9 @@ fn metadata_node_accounting_preserves_nested_collections_and_releases_ownership(
             TaskAvailability::Absent,
         );
         loader::persist_coverage(tx, &scope(), &coverage)?;
-        let scope = scope();
-        let request = request();
-        let mut material =
-            crate::runtime_db::task_snapshot::read_preparation::TaskReadMaterial::new(
-                &scope,
-                &request,
-                Some(&ledger),
-            );
-        assert_eq!(material.read_current_metadata(tx)?, Some(coverage.clone()));
-        assert_eq!(
-            material.material_estimate().records,
-            (1 + coverage.owned_metadata_record_count()?) * 4
-        );
-        assert!(material.material_estimate().bytes > 0);
-        assert!(ledger.report()?.observed_bytes > 0);
+        assert_eq!(current_coverage(tx, &scope())?, Some(coverage.clone()));
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -204,36 +187,19 @@ fn metadata_count_keeps_duplicate_and_corruption_checks() -> Result<()> {
             &current_coverage(tx, &scope())?.unwrap(),
         )?)
     })?;
-    let duplicate_map = original.replace(
-        "\"task_result_ids\":{}",
-        "\"task_result_ids\":{\"task\":[\"one\"],\"task\":[\"one\"]}",
-    );
-    let duplicate_set = original.replace(
-        "\"reply_result_ids\":{}",
-        "\"reply_result_ids\":{\"reply\":[\"one\",\"one\"]}",
-    );
-    assert_ne!(duplicate_map, original);
-    assert_ne!(duplicate_set, original);
     let mismatch = original.replace("\"revision\":1", "\"revision\":2");
     assert_ne!(mismatch, original);
     for (raw, message) in [
-        (duplicate_map, Some("metadata count differs")),
-        (duplicate_set, Some("metadata count differs")),
         (mismatch, Some("revision projection mismatch")),
         ("{".into(), None),
     ] {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let error = db.transaction(|tx| {
             tx.execute("UPDATE task_domain_current SET coverage_json=?1 WHERE agent_id=?2 AND identity_incarnation=1", params![raw, scope().agent_id])?;
-            let scope = scope();
-            let request = request();
-            let mut material = crate::runtime_db::task_snapshot::read_preparation::TaskReadMaterial::new(&scope, &request, Some(&ledger));
-            material.read_current_metadata(tx)
+            current_coverage(tx, &scope())
         }).unwrap_err();
         if let Some(message) = message {
             assert!(error.to_string().contains(message), "{error:#}");
         }
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -267,15 +233,7 @@ fn task_result_metadata_cost_profile() -> Result<()> {
             let started = Instant::now();
             if mode == "metadata" {
                 db.transaction(|tx| {
-                    let scope = scope();
-                    let request = request();
-                    let mut material =
-                        crate::runtime_db::task_snapshot::read_preparation::TaskReadMaterial::new(
-                            &scope,
-                            &request,
-                            Some(&ledger),
-                        );
-                    let actual = material.read_current_metadata(tx)?.unwrap();
+                    let actual = current_coverage(tx, &scope())?.unwrap();
                     assert_eq!(actual, coverage);
                     Ok(())
                 })?;

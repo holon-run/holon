@@ -3,7 +3,6 @@
 use super::*;
 pub(in crate::runtime_db) struct TaskRecoveryQualification {
     running_frontier: Vec<running_sources::RunningFrontierRow>,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 
 pub(in crate::runtime_db) fn prepare_recovery_task_qualification_tx(
@@ -11,7 +10,7 @@ pub(in crate::runtime_db) fn prepare_recovery_task_qualification_tx(
     scope: &InputEvidenceScope,
     _candidate: &TaskPreparationCandidate,
     request: &TaskDomainLoadRequest,
-    budget: &InputEvidenceBudgetLedger,
+    _budget: &InputEvidenceBudgetLedger,
 ) -> Result<TaskRecoveryQualification> {
     // Receipt install IDs and live queries never assert scheduler recovery
     // sources. Such a request still requires the scheduler's original frozen
@@ -20,12 +19,8 @@ pub(in crate::runtime_db) fn prepare_recovery_task_qualification_tx(
         request.capture.recovery_source_ids.is_empty(),
         "Task receipt recovery reader gate: scheduler recovery sources require frozen Wait/replay qualification"
     );
-    let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(budget));
-    let running_frontier = running_sources::prepare_frontier_tx(tx, scope, &mut material)?;
-    Ok(TaskRecoveryQualification {
-        running_frontier,
-        _guards: material.into_guards(),
-    })
+    let running_frontier = running_sources::prepare_frontier_tx(tx, scope)?;
+    Ok(TaskRecoveryQualification { running_frontier })
 }
 
 /// Heads, finite query relations and the live pending frontier may change
@@ -36,33 +31,21 @@ pub(in crate::runtime_db) fn commit_recovery_task_candidate_tx(
     candidate: TaskPreparationCandidate,
     qualification: TaskRecoveryQualification,
     request: &TaskDomainLoadRequest,
-    budget: &InputEvidenceBudgetLedger,
+    _budget: &InputEvidenceBudgetLedger,
 ) -> Result<TaskCurrentSnapshot> {
-    let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(budget));
     let selected = &candidate.qualification.records;
     let coverage = candidate.snapshot.resident.coverage();
-    material.charge_ids(
-        selected
-            .len()
-            .checked_mul(std::mem::size_of::<&TaskFactLocator>())
-            .context("Task recovery locator slots overflow")?,
-        selected.len(),
-    )?;
     let tasks = selected
         .iter()
         .filter(|record| record.locator.key.family == TaskFamily::Task)
         .map(|record| &record.locator)
         .collect::<Vec<_>>();
-    let output = query_sources::observe_output_heads_tx(tx, scope, &tasks, |bytes, count| {
-        material.charge_ids(bytes, count)
-    })?;
+    let output = query_sources::observe_output_heads_tx(tx, scope, &tasks)?;
     ensure!(
         output == coverage.output,
         TaskPreparationCandidateStale("recovery output heads")
     );
-    let status = status_observation::observe_tx(tx, scope, selected, |bytes, count| {
-        material.charge_ids(bytes, count)
-    })?;
+    let status = status_observation::observe_tx(tx, scope, selected)?;
     ensure!(
         status == coverage.status,
         TaskPreparationCandidateStale("recovery status heads")
@@ -71,12 +54,12 @@ pub(in crate::runtime_db) fn commit_recovery_task_candidate_tx(
         running_sources::frontier_matches_tx(tx, scope, &qualification.running_frontier)?,
         TaskPreparationCandidateStale("recovery legacy Running sources")
     );
-    let query = query_relations::observe_tx(tx, scope, &request.query, &mut material)?;
+    let query = query_relations::observe_tx(tx, scope, &request.query)?;
     ensure!(
         query == coverage.query,
         TaskPreparationCandidateStale("recovery query relations")
     );
-    validate_stops_tx(tx, scope, selected, &coverage.stop, &mut material)?;
+    validate_stops_tx(tx, scope, selected, &coverage.stop)?;
     commit_task_candidate_snapshot_tx(tx, scope, candidate)
 }
 
@@ -90,7 +73,6 @@ fn validate_stops_tx(
     scope: &InputEvidenceScope,
     selected: &[Arc<QualifiedTaskFact>],
     expected: &TaskStopCoverage,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<()> {
     // The partial pending-frontier index excludes completed historical Stops.
     let count: usize = tx.query_row(
@@ -102,12 +84,6 @@ fn validate_stops_tx(
         expected.pending_complete && count == expected.pending_effect_seqs.len(),
         TaskPreparationCandidateStale("recovery pending Stop frontier")
     );
-    material.charge_ids(
-        count
-            .checked_mul(64)
-            .context("Task recovery Stop frontier overflow")?,
-        count,
-    )?;
     let mut statement = tx.prepare_cached(&format!(
         "SELECT effect_seq {PENDING_FRONTIER} ORDER BY effect_seq"
     ))?;

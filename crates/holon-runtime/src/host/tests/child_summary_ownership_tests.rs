@@ -14,87 +14,13 @@ async fn full_cold_summary_wire_preserves_children_without_starting_runtimes() -
         .await
         .map_err(|error| anyhow!("{error}"))?;
     assert_eq!(summary.active_children.len(), 1);
-    let guards = [
-        summary.active_children[0]
-            .observability
-            ._read_material
-            .as_ref(),
-        summary.active_children[0]
-            .observability
-            ._source_material
-            .as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|material| Arc::downgrade(material.guard()))
-    .collect::<Vec<_>>();
-    assert!(!guards.is_empty());
     let expected = serde_json::to_value(&*summary)?;
     let bytes = summary.into_json_bytes()?;
-    let cache = bytes.clone();
-    let slice = bytes.slice(1..bytes.len() - 1);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&bytes)?,
         expected
     );
     drop(bytes);
-    assert!(guards.iter().all(|guard| guard.upgrade().is_some()));
-    drop(cache);
-    assert!(guards.iter().all(|guard| guard.upgrade().is_some()));
-    drop(slice);
-    assert!(guards.iter().all(|guard| guard.upgrade().is_none()));
-    assert!(host.inner.runtimes.read().await.agents.is_empty());
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn child_inventory_admits_only_selected_identities_and_latches_exact_limits() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    use crate::runtime::resident_input_evidence::InputEvidenceScope;
-    let (_home, host) = test_host();
-    let parent = host.config().default_agent_id.clone();
-    let selected = child(&host, "inventory-selected", &parent)?;
-    let scope = InputEvidenceScope {
-        agent_id: selected.agent_id.clone(),
-        identity_incarnation: selected.incarnation,
-    };
-    let ledger = &host.inner.input_evidence_budget;
-    let measure = ResourceReadMaterial::with_test_limits(ledger, &scope, 4 * 1024 * 1024, 8192)?;
-    let reads = measure.read(|| host.inner.registry.child_identity_reads(&parent, ledger))?;
-    assert_eq!(reads.len(), 1);
-    assert_eq!(reads[0].0, selected);
-    let (bytes, records) = measure.finish()?;
-    drop(reads);
-    drop(measure);
-
-    let mut unrelated = child(&host, "inventory-other-parent", "another-parent")?;
-    unrelated.name = Some("unselected inventory 中文".repeat(8192));
-    host.append_agent_identity(&unrelated)?;
-    let mut deleting = child(&host, "inventory-deleting", &parent)?;
-    deleting.status = AgentRegistryStatus::Deleting;
-    deleting.name = Some("deleting inventory 中文".repeat(8192));
-    host.append_agent_identity(&deleting)?;
-
-    let exact = ResourceReadMaterial::with_test_limits(ledger, &scope, bytes, records)?;
-    let reads = exact.read(|| host.inner.registry.child_identity_reads(&parent, ledger))?;
-    assert_eq!(reads.len(), 1);
-    assert_eq!(reads[0].0, selected);
-    assert_eq!(exact.finish()?, (bytes, records));
-    drop(reads);
-    drop(exact);
-    for (byte_limit, record_limit) in [(bytes - 1, records), (bytes, records - 1)] {
-        let phase =
-            ResourceReadMaterial::with_test_limits(ledger, &scope, byte_limit, record_limit)?;
-        let error = phase
-            .read(|| host.inner.registry.child_identity_reads(&parent, ledger))
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("ResourceExhausted"));
-        assert!(phase.finish().is_err());
-        assert!(phase
-            .read(|| host.inner.registry.child_identity_reads(&parent, ledger))
-            .is_err());
-    }
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     host.shutdown().await?;
     Ok(())
@@ -120,23 +46,15 @@ async fn state_wire_omits_children_for_loaded_and_cold_parents_and_children() ->
             if child_loaded {
                 host.get_or_create_agent(&identity.agent_id).await?;
             }
-            let AgentStateReadProjection {
-                agent, material, ..
-            } = host
+            let AgentStateReadProjection { agent, .. } = host
                 .operator_agent_state_projection(&parent, 10, 10)
                 .await
                 .map_err(|error| anyhow!("{error}"))?;
             let dto = crate::http_dto::SlimAgentDto::from(&agent);
             let expected = serde_json::to_vec(&dto)?;
             assert!(serde_json::to_value(&dto)?.get("active_children").is_none());
-            let bytes = material.into_json_bytes(&dto)?;
-            let cached = bytes.clone();
-            let slice = bytes.slice(..);
+            assert!(!expected.is_empty());
             drop(agent);
-            drop(bytes);
-            assert_eq!(slice.as_ref(), expected);
-            drop(cached);
-            drop(slice);
             let summary = host
                 .local_agent_summary(&parent)
                 .await
@@ -207,12 +125,6 @@ async fn borrowed_summaries(host: &RuntimeHost, parent: &str) -> Result<Vec<Chil
             .read_agent()?
             .unwrap_or_else(|| AgentState::new(identity.agent_id.clone()));
         let active_task_count = storage.active_task_count_for_agent(&identity.agent_id)?;
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::current_or_new_for_identity(
-                &host.inner.input_evidence_budget,
-                &identity.agent_id,
-                identity.incarnation,
-            )?;
         children.push(ChildAgentSummary {
             identity: AgentIdentityView::from_record(&identity, &host.config().default_agent_id),
             status: state.status.clone(),
@@ -220,7 +132,7 @@ async fn borrowed_summaries(host: &RuntimeHost, parent: &str) -> Result<Vec<Chil
             pending: state.pending,
             active_task_count,
             observability: host
-                .child_agent_observability_snapshot(&identity.agent_id, &storage, &state, &material)
+                .child_agent_observability_snapshot(&identity.agent_id, &storage, &state)
                 .await?,
         });
     }
@@ -234,124 +146,6 @@ fn assert_summaries(actual: &[ChildAgentSummary], expected: &[ChildAgentSummary]
         serde_json::to_value(actual)?,
         serde_json::to_value(expected)?
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn cold_child_source_acquisition_latches_and_follows_the_returned_snapshot() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    use crate::runtime::resident_input_evidence::InputEvidenceScope;
-    let (_home, host) = test_host();
-    let parent = host.config().default_agent_id.clone();
-    let identity = child(&host, "child-source-holder", &parent)?;
-    let mut state = AgentState::new(&identity.agent_id);
-    state.last_wake_reason = Some("original cold State 中文".repeat(512));
-    host.runtime_db()
-        .agent_states()
-        .initialize_cold_for_fixture(&state, identity.incarnation)?;
-    let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    let summaries = host.child_agent_summaries(&parent).await?;
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    let material = summaries[0].observability._read_material.as_ref().unwrap();
-    let weak = Arc::downgrade(material.guard());
-    let clone = summaries[0].observability.clone();
-    let wire = serde_json::to_value(&clone)?;
-    assert!(wire.get("_read_material").is_none());
-    assert!(wire.get("_source_material").is_none());
-    let debug = format!("{clone:?}");
-    assert!(!debug.contains("_read_material"));
-    assert!(!debug.contains("_source_material"));
-    assert!(!debug.contains("BudgetViewGuard"));
-    assert_eq!(clone, summaries[0].observability);
-    drop(summaries);
-    assert!(weak.upgrade().is_none());
-    assert!(host.inner.input_evidence_budget.report()?.observed_bytes > baseline);
-    drop(clone);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
-    let scope = InputEvidenceScope {
-        agent_id: identity.agent_id.clone(),
-        identity_incarnation: identity.incarnation,
-    };
-    let phase = ResourceReadMaterial::with_test_limits(
-        &host.inner.input_evidence_budget,
-        &scope,
-        (scope.agent_id.len() as u64 + 256) * 8,
-        64,
-    )?;
-    {
-        let _entry = phase.enter();
-        let error = host.child_agent_summaries(&parent).await.unwrap_err();
-        assert!(format!("{error:#}").contains("ResourceExhausted"));
-        assert!(phase.finish().is_err());
-        assert!(host.child_agent_summaries(&parent).await.is_err());
-    }
-    drop(phase);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
-    assert!(host.inner.runtimes.read().await.agents.is_empty());
-    host.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn cold_source_guard_survives_a_loaded_observability_handoff() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    let (_home, host) = test_host();
-    let parent = host.config().default_agent_id.clone();
-    let task = super::test_child_supervision_task(&parent, "source-handoff");
-    let identity = host
-        .create_child_identity(&parent, &task, None, &host.agent_data_dir(&parent))
-        .await?;
-    let storage = host.agent_storage_read_only(&identity.agent_id)?;
-    let material = ResourceReadMaterial::current_or_new_for_identity(
-        &host.inner.input_evidence_budget,
-        &identity.agent_id,
-        identity.incarnation,
-    )?;
-    let state = material.read(|| {
-        Ok(storage
-            .read_agent()?
-            .unwrap_or_else(|| AgentState::new(&identity.agent_id)))
-    })?;
-    let source = material.guard()?;
-    let weak = Arc::downgrade(&source);
-    assert!(host
-        .try_get_loaded_runtime(&identity.agent_id)
-        .await
-        .is_none());
-    let runtime = host.get_or_create_agent(&identity.agent_id).await?;
-    runtime.wait_for_bootstrap().await?;
-    let snapshot = host
-        .child_agent_observability_snapshot(&identity.agent_id, &storage, &state, &material)
-        .await?;
-    assert!(crate::runtime::agent_observation::same_observation_guard(
-        snapshot._source_material.as_ref().unwrap(),
-        &source
-    ));
-    assert!(!crate::runtime::agent_observation::same_observation_guard(
-        snapshot._read_material.as_ref().unwrap(),
-        &source
-    ));
-    let clone = snapshot.clone();
-    assert_eq!(snapshot, clone);
-    assert_eq!(
-        serde_json::to_value(&snapshot)?,
-        serde_json::to_value(&clone)?
-    );
-    let first = Arc::new(snapshot);
-    let last = first.clone();
-    drop((material, source, state, first, clone));
-    assert!(weak.upgrade().is_some());
-    drop(last);
-    assert!(weak.upgrade().is_none());
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    host.shutdown().await?;
     Ok(())
 }
 
@@ -392,7 +186,6 @@ async fn cold_child_summary_moves_preserve_all_fields_filtering_and_order() -> R
         deleted.revision += 1;
         deleted.updated_at += chrono::Duration::nanoseconds(1);
         host.append_agent_identity(&deleted)?;
-        let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
         let expected = borrowed_summaries(&host, &parent).await?;
         let actual = host.child_agent_summaries(&parent).await?;
         assert_summaries(&actual, &expected)?;
@@ -411,10 +204,6 @@ async fn cold_child_summary_moves_preserve_all_fields_filtering_and_order() -> R
         assert!(host.inner.runtimes.read().await.agents.is_empty());
         drop(actual);
         drop(expected);
-        assert_eq!(
-            host.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
         host.shutdown().await?;
     }
     Ok(())
@@ -438,7 +227,6 @@ async fn loaded_and_cold_child_summaries_keep_shared_state_and_observation() -> 
     let read = runtime.child_agent_summary_observation().await?;
     let (shared, count, observability) = (read.state, read.active_task_count, read.observability);
     let original = serde_json::to_value(shared.as_ref())?;
-    let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
     let expected = borrowed_summaries(&host, &parent).await?;
     let actual = host.child_agent_summaries(&parent).await?;
     assert_summaries(&actual, &expected)?;
@@ -454,17 +242,13 @@ async fn loaded_and_cold_child_summaries_keep_shared_state_and_observation() -> 
     assert!(Arc::strong_count(&shared) > 1);
     drop(actual);
     drop(expected);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     drop((refresh, run_loop));
     host.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn child_summary_moves_keep_parent_holder_and_fail_without_partial_return() -> Result<()> {
+async fn child_summary_moves_fail_without_partial_return() -> Result<()> {
     let (_home, host) = test_host();
     let parent = host.config().default_agent_id.clone();
     child(&host, "child-holder", &parent)?;
@@ -474,27 +258,12 @@ async fn child_summary_moves_keep_parent_holder_and_fail_without_partial_return(
         .agent_states()
         .initialize_cold_for_fixture(&state, identity.incarnation)?;
     let expected = borrowed_summaries(&host, &parent).await?;
-    let baseline = host.inner.input_evidence_budget.report()?.observed_bytes;
     let read = host
         .local_agent_summary(&parent)
         .await
         .map_err(|error| anyhow!("{error}"))?;
     assert_summaries(&read.active_children, &expected)?;
-    let held = host.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > baseline);
-    let first = Arc::new(read);
-    let last = first.clone();
-    drop(first);
-    assert_summaries(&last.active_children, &expected)?;
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
-    drop(last);
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
+    drop(read);
 
     host.runtime_db().transaction(|tx| {
         tx.execute(
@@ -521,10 +290,6 @@ async fn child_summary_moves_keep_parent_holder_and_fail_without_partial_return(
             .collect::<Vec<_>>()
     );
     assert!(host.local_agent_summary(&parent).await.is_err());
-    assert_eq!(
-        host.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     assert!(host.inner.runtimes.read().await.agents.is_empty());
     host.shutdown().await?;
     Ok(())

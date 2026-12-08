@@ -1,9 +1,6 @@
 //! Existing assignment is history; a new dispatch needs its original live claim.
 use super::{
     control_cancellation::ControlRunLease,
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-    },
     resident_input_evidence::{
         CapturedInputEvidence, EvidenceLocator, InputEvidenceFamily as Family,
         PreparedInputEvidence,
@@ -45,7 +42,6 @@ pub(crate) struct OriginalDispatchClaim {
     previous_terminal: Option<EvidenceLocator>,
     owner: Option<TurnOwner>,
     claimed_work_revision: Option<u64>,
-    _budget: Arc<BudgetViewGuard>,
 }
 impl std::fmt::Debug for OriginalDispatchClaim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -140,13 +136,6 @@ pub(super) fn retired_operator_dispatch_can_replay(
 }
 
 impl OriginalDispatchClaim {
-    pub(crate) fn proof_material_tx(&self, tx: &Transaction<'_>) -> Result<(usize, usize)> {
-        let bytes: usize = tx.query_row(
-            "SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM messages WHERE evidence_id=?2 AND agent_id=?1),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM execution_protocol_attempts WHERE agent_id=?1 AND attempt_id=?3),0)+COALESCE((SELECT length(CAST(payload_json AS BLOB)) FROM turn_records WHERE turn_id=?4),0)",
-            params![self.source.scope.agent_id,self.source.key.id,self.original.activation_id(),self.previous_terminal.as_ref().map(|turn|turn.key.id.as_str())], |r| r.get(0),
-        )?;
-        Ok((bytes, 5))
-    }
     fn validate_locator_tx(&self, tx: &Transaction<'_>, locator: &EvidenceLocator) -> Result<()> {
         ensure!(
             locator_matches_canonical_tx(tx, locator)?,
@@ -453,23 +442,6 @@ impl RuntimeHandle {
         } else {
             None
         };
-        // Reserve the address/owner copies before cloning any of them.
-        let bytes = serialized_bytes(&(
-            &observed_source.locator,
-            &source.kind,
-            observed_attempt.map(|record| (&record.locator, &record.record)),
-            previous_terminal,
-        ))?
-        .checked_mul(4)
-        .context("dispatch claim metadata overflow")?;
-        let budget = self.inner.input_evidence_budget.register_owned_bytes(
-            &inputs.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let (owner, claimed_work_revision) = if let Some(record) = observed_attempt {
             let PreparedInputEvidence::Attempt(attempt) = &record.record else {
                 anyhow::bail!("original dispatch attempt family differs")
@@ -499,7 +471,6 @@ impl RuntimeHandle {
             previous_terminal: previous_terminal.cloned(),
             owner,
             claimed_work_revision,
-            _budget: budget,
         })
     }
 
@@ -563,34 +534,15 @@ impl RuntimeHandle {
             StartedDispatchConflict("retry differs from its actual current dispatch")
         );
         self.inner.runtime_db.transaction(|tx| {
-            let (bytes, _) = claim.proof_material_tx(tx)?;
-            let turn_bytes: usize = tx.query_row(
-                "SELECT length(CAST(payload_json AS BLOB)) FROM turn_records WHERE turn_id=?1",
-                [&turn.turn_id],
+            let phase: String = tx.query_row(
+                "SELECT state FROM dispatch_memory_checkpoints WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3",
+                params![inputs.scope.agent_id, inputs.scope.identity_incarnation, turn.turn_id],
                 |r| r.get(0),
             )?;
-            let (phase, header_bytes): (String, usize) = tx.query_row(
-                "SELECT state,COALESCE(length(CAST(json_object('key',json_extract(payload_json,'$.start.key'),'invocation',json_extract(payload_json,'$.start.invocation'),'source_sequence',json_extract(payload_json,'$.start.source_sequence'),'source_kind',json_extract(payload_json,'$.start.source_kind'),'digest',json_extract(payload_json,'$.start.digest'),'original_start',json_extract(payload_json,'$.original_start')) AS BLOB)),0)+COALESCE(length(CAST(json_extract(c.payload_json,'$.original_start') AS BLOB)),0)+COALESCE((SELECT length(CAST(family AS BLOB))+8+length(CAST(command_digest AS BLOB))+length(CAST(scope_digest AS BLOB))+length(CAST(scopes_json AS BLOB))+length(CAST(prepared_at AS BLOB))+length(CAST(prepared_json AS BLOB))+length(CAST(outcome_json AS BLOB))+length(CAST(committed_at AS BLOB))+length(CAST(result_digest AS BLOB)) FROM input_mutation_receipts WHERE command_nonce=json_extract(c.payload_json,'$.original_start.command_nonce')),0) FROM dispatch_memory_checkpoints c WHERE agent_id=?1 AND identity_incarnation=?2 AND turn_id=?3",
-                params![inputs.scope.agent_id,inputs.scope.identity_incarnation,turn.turn_id], |r|Ok((r.get(0)?,r.get(1)?)),
-            )?;
-            ensure!(matches!(phase.as_str(), "started" | "pending"),
-                StartedDispatchConflict("retry requires its original unfinished Start"));
-            let material = bytes.checked_add(turn_bytes).and_then(|n|n.checked_add(header_bytes))
-                .context("retry proof material overflow")?;
-            let charged = u64::try_from(material)?.checked_mul(8)
-                .context("retry proof copies overflow")?;
-            let limits = self.inner.input_evidence_budget.limits();
-            let _byte_limit = limits.history_per_agent_bytes.checked_add(limits.pending_per_agent_bytes)
-                .context("retry owner byte limit overflow")?;
-
-            let _budget = self.inner.input_evidence_budget.register_owned_bytes(
-                &inputs.scope,
-                InputMemoryCategory::Candidate,
-                OwnedBytesEstimate {
-                    payload_bytes: charged,
-                    metadata_estimate_bytes: 0,
-                },
-            )?;
+            ensure!(
+                matches!(phase.as_str(), "started" | "pending"),
+                StartedDispatchConflict("retry requires its original unfinished Start")
+            );
             claim.validate_current_tx(tx, &mutation.state)?;
             claim.validate_locator_tx(tx, &record.locator)?;
             validate_original_start_receipt_tx(tx, inputs, turn, source)?;

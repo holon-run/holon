@@ -22,8 +22,7 @@ use crate::provider::{
     PROVIDER_RECOVERY_MAX_FALLBACKS,
 };
 use crate::runtime::provider_turn::{
-    build_continuation_request, build_initial_provider_turn_request_with_material,
-    build_provider_prompt_frame,
+    build_continuation_request, build_initial_provider_turn_request, build_provider_prompt_frame,
 };
 use crate::runtime_db::provider_admission::ProviderRecoveryBudgetKind;
 use crate::runtime_event::RuntimeEventKind;
@@ -2683,7 +2682,6 @@ mod provider_span_tests {
         let result = Ok((
             ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: Vec::new(),
                 stop_reason: Some("end_turn".into()),
                 input_tokens: 13,
@@ -3085,7 +3083,6 @@ mod provider_span_tests {
         let result = Ok((
             ProviderTurnResponse {
                 normalized_token_usage: None,
-                material: Default::default(),
                 blocks: Vec::new(),
                 stop_reason: Some("end_turn".into()),
                 input_tokens: 150,
@@ -3332,7 +3329,6 @@ impl RuntimeHandle {
         >,
     > {
         Box::pin(async move {
-            let material = self.context_resource_material()?;
             let state = self.capture_committed_state().await?;
             let config = self.inner.config_snapshot.load();
             let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
@@ -3345,7 +3341,6 @@ impl RuntimeHandle {
                 &state,
                 Some(model),
                 &scope,
-                &material,
             )
         })
     }
@@ -5631,16 +5626,10 @@ impl<'a> TurnExecution<'a> {
         {
             model.clone()
         } else {
-            // Legacy/caller-supplied prompts still require an explicit owning
-            // acquisition; they cannot borrow a Context publication they lack.
             let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
                 agent_id: agent_id.to_owned(),
                 identity_incarnation: runtime.inner.identity_incarnation,
             };
-            let material = crate::diagnostics::resource_io::ResourceReadMaterial::new(
-                &runtime.inner.input_evidence_budget,
-                &scope,
-            )?;
             let state = runtime.inner.agent.lock().await;
             let config = runtime.inner.config_snapshot.load();
             crate::runtime::prepare_agent_model_state_for_turn(
@@ -5649,7 +5638,6 @@ impl<'a> TurnExecution<'a> {
                 &state.state,
                 model_selection.fallback_model(),
                 &scope,
-                &material,
             )?
         };
         let time_timezone = runtime.current_time_timezone().await?;
@@ -5889,17 +5877,15 @@ impl<'a> TurnExecution<'a> {
                 let context_build_started_at = chrono::Utc::now();
 
                 if round == 1 {
-                    let (_image_material, request, context_management, context_build_ms) =
+                    let (request, context_management, context_build_ms) =
                         boxed_provider_round(|| async {
                             let request_build_started = std::time::Instant::now();
                             let request_build_started_at = chrono::Utc::now();
-                            let image_material = runtime.context_resource_material()?;
-                            let mut request = build_initial_provider_turn_request_with_material(
+                            let mut request = build_initial_provider_turn_request(
                                 provider.as_ref(),
                                 &effective_prompt,
                                 available_tools.clone(),
                                 native_web_search.clone(),
-                                &image_material,
                                 Some(runtime.inner.provider_session_id.clone()),
                             )?;
                             append_inference_time(&mut request.conversation, &inference_time);
@@ -5940,12 +5926,7 @@ impl<'a> TurnExecution<'a> {
                                 round,
                                 context_build_started_at,
                             );
-                            Ok::<_, anyhow::Error>((
-                                image_material,
-                                request,
-                                context_management,
-                                context_build_ms,
-                            ))
+                            Ok::<_, anyhow::Error>((request, context_management, context_build_ms))
                         })
                         .await?;
                     let dispatch_started_at = Utc::now();
@@ -6505,11 +6486,7 @@ impl<'a> TurnExecution<'a> {
                             }
                         }
                         let request_build_started_at = chrono::Utc::now();
-                        let continuation_material =
-                            crate::provider::ProviderRequestMaterial::from_images(
-                                &projection.conversation,
-                            )?;
-                        let mut request = build_continuation_request(
+                        let request = build_continuation_request(
                             crate::provider::ContinuationScopeId::new(agent_id),
                             Some(runtime.inner.provider_session_id.clone()),
                             prompt_frame,
@@ -6517,7 +6494,6 @@ impl<'a> TurnExecution<'a> {
                             request_tools.clone(),
                             native_web_search.clone(),
                         );
-                        request.material = continuation_material;
                         record_turn_local_span(
                             trace_context.as_ref(),
                             "holon.provider.request_build",

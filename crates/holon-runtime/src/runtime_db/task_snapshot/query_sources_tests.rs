@@ -1,9 +1,7 @@
 use super::*;
 use crate::{
     config::StateMemoryLimits,
-    runtime::input_evidence_budget::{
-        InputEvidenceBudgetLedger, InputMemoryCategory, OwnedBytesEstimate,
-    },
+    runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     runtime_db::{
         evidence::{append_message_tx, committed_message_tx, upsert_message_tx},
         input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
@@ -81,7 +79,7 @@ fn message(
     Ok(())
 }
 fn observe(tx: &Transaction<'_>, task: &TaskFactLocator) -> Result<TaskOutputCoverage> {
-    observe_output_heads_tx(tx, &scope(), &[task], |_, _| Ok(()))
+    observe_output_heads_tx(tx, &scope(), &[task])
 }
 
 #[test]
@@ -233,7 +231,6 @@ fn output_window_orders_201_canonical_message_acks_and_ignores_unpublished_tail(
         assert_eq!((published_count, raw_revision), (201, None));
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -254,7 +251,6 @@ fn output_source_explicit_none_requires_exact_task_version() -> Result<()> {
 #[test]
 fn output_source_scalar_budget_precedes_corrupt_locator_decode_and_releases_guard() -> Result<()> {
     let (_dir, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
         let task = task_locator(tx)?;
         message(
@@ -271,37 +267,8 @@ fn output_source_scalar_budget_precedes_corrupt_locator_decode_and_releases_guar
             "UPDATE messages SET content_hash=?1 WHERE evidence_id='head'",
             ["sha256:".to_owned() + &"!".repeat(65536)],
         )?;
-        for limit in [4096, 131_072] {
-            let mut guards = Vec::new();
-            let error = observe_output_heads_tx(tx, &scope(), &[&task], |bytes, _| {
-                ensure!(
-                    bytes < limit,
-                    TaskSnapshotError::ResourceExhausted("Task output source material")
-                );
-                guards.push(ledger.register_owned_bytes(
-                    &scope(),
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: u64::try_from(bytes)?,
-                    },
-                )?);
-                Ok(())
-            })
-            .unwrap_err();
-            if limit == 4096 {
-                assert!(matches!(
-                    error.downcast_ref::<TaskSnapshotError>(),
-                    Some(TaskSnapshotError::ResourceExhausted(
-                        "Task output source material"
-                    ))
-                ));
-            } else {
-                assert!(format!("{error:#}").contains("Message source hash differs"));
-            }
-            drop(guards);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
+        let error = observe_output_heads_tx(tx, &scope(), &[&task]).unwrap_err();
+        assert!(format!("{error:#}").contains("Message source hash differs"));
         Ok(())
     })
 }
@@ -340,7 +307,7 @@ fn prepared_output_heads_metadata_only_source_ack_preserves_task_arc_and_exact_c
         .unwrap()
         .clone();
     drop(selected);
-    let (delta, guards) = db.transaction(|tx| {
+    let delta = db.transaction(|tx| {
         message(
             tx,
             "actual-result-head",
@@ -399,13 +366,12 @@ fn prepared_output_heads_metadata_only_source_ack_preserves_task_arc_and_exact_c
         "unselected head cannot claim a body"
     );
     let weak = Arc::downgrade(&original);
-    drop((original, initial, next, capture, delta, guards));
+    drop((original, initial, next, capture, delta));
     assert!(
         weak.upgrade().is_none(),
         "metadata-only empty capture has no Task/root backref"
     );
     drop(empty);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -540,7 +506,7 @@ fn source_metadata_budget_precedes_corrupt_coverage_decode_and_original_transact
 ) -> Result<()> {
     let (_dir, db) = fresh()?;
     let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let (before, baseline) = db.transaction(|tx| {
+    let before = db.transaction(|tx| {
         task_locator(tx)?;
         let before = super::super::loader::prepare_task_output_snapshot_with_budget_tx(
             tx,
@@ -552,7 +518,7 @@ fn source_metadata_budget_precedes_corrupt_coverage_decode_and_original_transact
         .resident
         .coverage()
         .clone();
-        Ok((before, ledger.report()?.observed_bytes))
+        Ok(before)
     })?;
     let error=db.transaction(|tx| {
         message(tx,"rolled-back-source",MessageKind::TaskResult,MessageOrigin::Task{task_id:"original".into()},Some("output-task"),None)?;
@@ -582,7 +548,6 @@ fn source_metadata_budget_precedes_corrupt_coverage_decode_and_original_transact
         );
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, baseline);
     Ok(())
 }
 
@@ -796,7 +761,6 @@ fn standalone_source_ack_carries_one_metadata_task_delta_and_original_receipt_re
         .as_ref()
         .context("Source ACK omitted observed Task heads")?;
     assert!(delta.records.is_empty() && delta.stop_records.is_empty());
-    assert!(!ack.task_material_budget_views.is_empty());
     assert_eq!(delta.revision, before.coverage().revision + 1);
     let after = before.with_committed(delta)?;
     let captured = after.capture(&request().capture)?;
@@ -841,7 +805,6 @@ fn standalone_source_ack_carries_one_metadata_task_delta_and_original_receipt_re
         revision
     );
     drop((ack, before, after, captured, original, original_capture));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -872,18 +835,13 @@ fn standalone_source_ack_without_current_task_domain_does_not_bootstrap_task_del
     else {
         panic!("actual Source ACK must commit")
     };
-    assert!(ack.task_delta.is_none() && ack.task_material_budget_views.is_empty());
+    assert!(ack.task_delta.is_none());
     assert!(
         db.transaction(|tx| super::super::loader::current_coverage(tx, &scope()))?
             .is_none(),
         "Source-only ACK cannot establish a missing complete Task domain"
     );
-    assert!(
-        ledger.report()?.observed_bytes > 0,
-        "the original Current ACK still owns material"
-    );
     drop(ack);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -933,7 +891,6 @@ fn standalone_source_ack_receipt_failure_rolls_back_message_and_task_heads() -> 
         assert_eq!(counts, (0, 0));
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1010,7 +967,6 @@ fn first_non_task_ack_only_uses_the_canonical_readback_before_or_after_output_pr
             }
             Ok(())
         })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -1118,7 +1074,6 @@ fn current_policy_keeps_task_output_heads_through_original_task_and_source_acks_
         vec!["current-output-source"]
     );
     drop((selected, current, task_ack, after_source, ack, before));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -1185,14 +1140,12 @@ fn published_failed_status_rejects_rewrite_and_only_a_new_ack_changes_output() -
         assert_eq!(canonical_row()?, row_before);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[test]
 fn output_status_scalar_budget_precedes_damaged_enum_decode() -> Result<()> {
     let (_dir, db) = fresh()?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
     db.transaction(|tx| {
         let task = task_locator(tx)?;
         message(
@@ -1215,33 +1168,16 @@ fn output_status_scalar_budget_precedes_damaged_enum_decode() -> Result<()> {
             ],
         )?;
         assert_eq!(changed, 1);
-        let mut guards = Vec::new();
-        let error = observe_output_heads_tx(tx, &scope(), &[&task], |bytes, _| {
-            anyhow::ensure!(
-                bytes <= 64 * 1024,
-                TaskSnapshotError::ResourceExhausted("Source status material")
-            );
-            guards.push(ledger.register_owned_bytes(
-                &scope(),
-                InputMemoryCategory::Candidate,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: u64::try_from(bytes)?,
-                },
-            )?);
-            Ok(())
-        })
-        .err()
-        .context("oversize damaged status accepted")?;
+        let error = observe_output_heads_tx(tx, &scope(), &[&task])
+            .err()
+            .context("oversize damaged status accepted")?;
         assert!(
-            matches!(
+            !matches!(
                 error.downcast_ref::<TaskSnapshotError>(),
                 Some(TaskSnapshotError::ResourceExhausted(_))
             ),
             "{error:#}"
         );
-        drop(guards);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     })
 }
@@ -1286,6 +1222,5 @@ fn repeated_output_preparation_is_stable_without_retired_tables() -> Result<()> 
         assert_eq!(repeated.coverage.output, initial.coverage.output);
         ensure_retired_task_tables_absent(tx)
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

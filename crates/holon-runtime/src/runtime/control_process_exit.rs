@@ -1,11 +1,6 @@
 //! A closed instance's original registered producers, not reconstructed OS IDs.
 use super::super::{
-    command_task::OriginalManagedProcess,
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
-    resident_input_evidence::InputEvidenceScope,
+    command_task::OriginalManagedProcess, resident_input_evidence::InputEvidenceScope,
 };
 use super::*;
 
@@ -15,7 +10,6 @@ pub(crate) struct RetiredProducerExit {
     registry_id: uuid::Uuid,
     registration_revision: u64,
     processes: Vec<Arc<OriginalManagedProcess>>,
-    _material: Arc<BudgetViewGuard>,
 }
 impl RetiredProducerExit {
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
@@ -46,7 +40,6 @@ pub(in crate::runtime) struct RetiringProducerSnapshot {
     leases: Vec<Arc<ControlJoinLease>>,
     runs: Vec<Arc<ControlRunLease>>,
     processes: Vec<Arc<OriginalManagedProcess>>,
-    material: Arc<BudgetViewGuard>,
 }
 impl RetiringProducerSnapshot {
     pub(in crate::runtime) fn finish(
@@ -102,7 +95,6 @@ impl RetiringProducerSnapshot {
             registry_id: self.registry_id,
             registration_revision: self.revision,
             processes: self.processes,
-            _material: self.material,
         }))
     }
 }
@@ -131,7 +123,6 @@ impl ControlCancellationRegistry {
     pub(in crate::runtime) fn retain_managed_process(
         &self,
         process: Arc<OriginalManagedProcess>,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<()> {
         let mut processes = self
             .managed_processes
@@ -140,18 +131,6 @@ impl ControlCancellationRegistry {
         // Release a proven no-start or a successfully waited, empty group.
         // Live groups and cancelled spawn windows remain owned by this registry.
         processes.retain(|_, original| !original.group_is_empty());
-        let _count = processes
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("original process count overflow"))?;
-        let _bytes = processes
-            .values()
-            .try_fold(process.material_bytes(), |sum, p| {
-                sum.checked_add(p.material_bytes())
-                    .ok_or_else(|| anyhow!("original process bytes overflow"))
-            })?;
-        let _limits = ledger.limits();
-
         self.producer_registration_revision
             .fetch_add(1, Ordering::AcqRel);
         ensure!(
@@ -166,7 +145,6 @@ impl ControlCancellationRegistry {
         &self,
         scope: &InputEvidenceScope,
         owner_epoch: u64,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<RetiringProducerSnapshot> {
         ensure!(
             self.retiring.load(Ordering::Acquire),
@@ -185,54 +163,6 @@ impl ControlCancellationRegistry {
             .lock()
             .map_err(|_| anyhow!("original processes poisoned"))?;
         let revision = self.producer_registration_revision.load(Ordering::Acquire);
-        let mut bytes = serialized_bytes(&(scope, owner_epoch, revision))?
-            .checked_add(512)
-            .ok_or_else(|| anyhow!("producer snapshot overflow"))?;
-        for lease in leases.values() {
-            bytes = bytes
-                .checked_add(serialized_bytes(&(
-                    lease.lease_id(),
-                    lease.target_id(),
-                    lease.domain_generation(),
-                ))?)
-                .and_then(|n| n.checked_add(256))
-                .ok_or_else(|| anyhow!("producer snapshot overflow"))?;
-        }
-        for run in runs.values() {
-            bytes = bytes
-                .checked_add(serialized_bytes(&(
-                    run.lease_id.as_str(),
-                    run.run_id.as_str(),
-                ))?)
-                .and_then(|n| n.checked_add(256))
-                .ok_or_else(|| anyhow!("producer snapshot overflow"))?;
-        }
-        for process in processes.values() {
-            bytes = bytes
-                .checked_add(serialized_bytes(&(process.scope(), process.token()))?)
-                .and_then(|n| n.checked_add(256))
-                .ok_or_else(|| anyhow!("producer snapshot overflow"))?;
-        }
-        let bytes = bytes
-            .checked_mul(4)
-            .ok_or_else(|| anyhow!("producer snapshot overflow"))?;
-        let _records = leases
-            .len()
-            .checked_add(runs.len())
-            .and_then(|n| n.checked_add(processes.len()))
-            .and_then(|n| n.checked_add(1))
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| anyhow!("producer snapshot overflow"))?;
-        let _limits = ledger.limits();
-
-        let material = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         Ok(RetiringProducerSnapshot {
             scope: scope.clone(),
             owner_epoch,
@@ -241,7 +171,6 @@ impl ControlCancellationRegistry {
             leases: leases.values().cloned().collect(),
             runs: runs.values().cloned().collect(),
             processes: processes.values().cloned().collect(),
-            material,
         })
     }
 }
@@ -253,7 +182,6 @@ mod instance_id_tests {
     #[test]
     fn distinct_original_registries_do_not_share_an_instance_even_with_same_owner_epoch(
     ) -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
         let scope = InputEvidenceScope {
             agent_id: "registry-instance".into(),
             identity_incarnation: 1,
@@ -263,17 +191,15 @@ mod instance_id_tests {
         a.cancel_local_producers();
         b.cancel_local_producers();
         let a = a
-            .capture_retiring_producers(&scope, 7, &ledger)?
+            .capture_retiring_producers(&scope, 7)?
             .finish(&a)?
             .expect("empty closed original registry");
         let b = b
-            .capture_retiring_producers(&scope, 7, &ledger)?
+            .capture_retiring_producers(&scope, 7)?
             .finish(&b)?
             .expect("empty closed original registry");
         assert_eq!(a.owner_epoch(), b.owner_epoch());
         assert_ne!(a.registry_id(), b.registry_id());
-        drop((a, b));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 }

@@ -1,10 +1,7 @@
 //! Only a held, qualified Command registration can mint this producer capsule.
 use super::super::{
     control_cancellation::ControlJoinLease,
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_task::{CanonicalTaskFact, QualifiedTaskFact},
     state_mutation::RuntimeMutation,
 };
@@ -21,7 +18,6 @@ use std::sync::{Arc, Mutex, Weak};
 
 pub(crate) struct OriginalCommandTaskProducer {
     address: OriginalCommandTaskAddress,
-    _address_material: Arc<BudgetViewGuard>,
     lease: Weak<ControlJoinLease>,
     source: Mutex<Option<OriginalCommandSource>>,
     pub(super) prepared:
@@ -32,12 +28,9 @@ pub(crate) struct OriginalCommandTaskProducer {
 }
 struct OriginalCommandSource {
     fact: Arc<QualifiedTaskFact>,
-    _view: Arc<BudgetViewGuard>,
-    _owned: Arc<BudgetViewGuard>,
 }
 pub(super) struct OriginalCommandNotifications {
     pub(super) receipt: crate::runtime_db::input_mutation_receipts::InputMutationReceipt,
-    _material: Arc<BudgetViewGuard>,
 }
 pub(crate) struct FrozenCommandTaskTerminal {
     pub(crate) nonce: String,
@@ -45,7 +38,6 @@ pub(crate) struct FrozenCommandTaskTerminal {
     pub(crate) task: TaskRecord,
     pub(crate) message: Option<MessageEnvelope>,
     fault: Mutex<Option<crate::runtime_db::transitions::TransitionFaultPoint>>,
-    _material: Arc<BudgetViewGuard>,
 }
 impl OriginalCommandTaskProducer {
     /// Called by the original registration before its handle/monitor is published.
@@ -55,33 +47,13 @@ impl OriginalCommandTaskProducer {
         original: &TaskRecord,
         lease: &Arc<ControlJoinLease>,
         owner_epoch: u64,
-        ledger: &InputEvidenceBudgetLedger,
+        _ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Arc<Self>> {
         let scope = &qualified.locator.scope;
         registration.validate_original_command_source_scope(scope, owner_epoch)?;
         let CanonicalTaskFact::Task(task) = &qualified.fact else {
             anyhow::bail!("Command registration selected another family")
         };
-        let bytes = serialized_bytes(&(
-            qualified.as_ref(),
-            original,
-            lease.lease_id(),
-            lease.domain_generation(),
-            owner_epoch,
-        ))?
-        .checked_add(1024)
-        .and_then(|n| n.checked_mul(8))
-        .context("Command producer source material overflow")?;
-        let _limits = ledger.limits();
-
-        let owned = ledger.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         qualified.validate(scope)?;
         ensure!(
             task.kind == TaskKind::CommandTask
@@ -100,28 +72,6 @@ impl OriginalCommandTaskProducer {
                 && lease.matches_task_generation(task),
             "original Command producer crossed its admitted generation"
         );
-        let address_bytes =
-            serialized_bytes(&(scope, &qualified.locator, owner_epoch, lease.lease_id()))?
-                .checked_add(256)
-                .and_then(|n| n.checked_mul(4))
-                .context("Command address material overflow")?;
-        ensure!(
-            address_bytes <= bytes,
-            "Command address estimate exceeds its source bound"
-        );
-        let address_material = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: address_bytes,
-            },
-        )?;
-        let view = ledger.register_task_view(
-            &scope,
-            InputMemoryCategory::Pins,
-            std::iter::once(qualified),
-        )?;
         let address = OriginalCommandTaskAddress {
             scope: scope.clone(),
             admitted: qualified.locator.clone(),
@@ -139,12 +89,9 @@ impl OriginalCommandTaskProducer {
         address.validate()?;
         Ok(Arc::new(Self {
             address,
-            _address_material: address_material,
             lease: Arc::downgrade(lease),
             source: Mutex::new(Some(OriginalCommandSource {
                 fact: qualified.clone(),
-                _view: view,
-                _owned: owned,
             })),
             prepared: tokio::sync::Mutex::new(None),
             notifications: Mutex::new(None),
@@ -173,7 +120,6 @@ impl OriginalCommandTaskProducer {
         &self,
         task: &TaskRecord,
         message: Option<&MessageEnvelope>,
-        ledger: &InputEvidenceBudgetLedger,
         fault: Option<crate::runtime_db::transitions::TransitionFaultPoint>,
     ) -> Result<Arc<FrozenCommandTaskTerminal>> {
         ensure!(
@@ -204,20 +150,6 @@ impl OriginalCommandTaskProducer {
         let CanonicalTaskFact::Task(before) = &source.fact.fact else {
             unreachable!()
         };
-        let bytes = serialized_bytes(&(task, message, &self.address))?
-            .checked_add(1024)
-            .and_then(|n| n.checked_mul(8))
-            .context("Command terminal frozen material overflow")?;
-        let _limits = ledger.limits();
-
-        let material = ledger.register_owned_bytes(
-            &self.address.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         ensure!(
             task.id == before.id
                 && task.agent_id == before.agent_id
@@ -235,7 +167,6 @@ impl OriginalCommandTaskProducer {
             task: task.clone(),
             message: message.cloned(),
             fault: Mutex::new(fault),
-            _material: material,
         });
         *slot = Some(frozen.clone());
         Ok(frozen)
@@ -400,7 +331,6 @@ impl OriginalCommandTaskProducer {
     pub(crate) fn retain_sparse_notifications(
         &self,
         proof: &crate::runtime_db::command_task_terminal::OriginalCommandTaskSparseRecovery,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<()> {
         use crate::runtime_db::input_mutation_receipts::InputMutationResult;
         let InputMutationResult::CommandTaskTerminal { ack } = &proof.receipt().outcome.result
@@ -422,22 +352,8 @@ impl OriginalCommandTaskProducer {
             );
             return Ok(());
         }
-        let bytes = serialized_bytes(proof.receipt())?
-            .checked_mul(8)
-            .context("Command notification material overflow")?;
-        let _limits = ledger.limits();
-
-        let guard = ledger.register_owned_bytes(
-            &self.address.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         *slot = Some(OriginalCommandNotifications {
             receipt: proof.receipt().clone(),
-            _material: guard,
         });
         Ok(())
     }
@@ -494,18 +410,5 @@ impl FrozenCommandTaskTerminal {
             .lock()
             .map_err(|_| anyhow::anyhow!("Command fault slot poisoned"))?
             .take())
-    }
-}
-impl OriginalCommandTaskProducer {
-    pub(super) fn runner_material(&self) -> Result<Arc<BudgetViewGuard>> {
-        let source = self
-            .source
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Command original source poisoned"))?;
-        Ok(source
-            .as_ref()
-            .context("Command original source released")?
-            ._owned
-            .clone())
     }
 }

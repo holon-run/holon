@@ -67,7 +67,6 @@ pub(crate) fn prepare_input_domains_tx(
         None,
         None,
         None,
-        None,
         true,
     )
 }
@@ -91,7 +90,6 @@ pub(crate) fn prepare_existing_admission_cleanup_domains_tx(
         recent_episode_limit,
         budget,
         true,
-        None,
         None,
         None,
         None,
@@ -125,7 +123,6 @@ pub(crate) fn prepare_original_input_recovery_with_work_tx(
         Some(task_request),
         None,
         None,
-        None,
         true,
     )
 }
@@ -152,7 +149,6 @@ pub(crate) fn prepare_original_input_recovery_with_queries_tx(
         Some(work),
         Some(tasks),
         query,
-        None,
         None,
         true,
     )
@@ -185,7 +181,6 @@ pub(crate) fn prepare_original_input_recovery_with_task_candidate_tx(
         Some(tasks),
         query,
         None,
-        None,
         true,
         Some(candidate),
     )
@@ -213,7 +208,6 @@ pub(crate) fn prepare_control_recovery_with_queries_tx(
         Some(work),
         Some(tasks),
         query,
-        None,
         None,
         true,
     )
@@ -244,7 +238,6 @@ pub(crate) fn prepare_episode_recovery_domains_tx(
         Some(work),
         Some(tasks),
         query,
-        None,
         None,
         true,
     )
@@ -283,7 +276,6 @@ pub(crate) fn prepare_partial_task_stop_input_recovery_tx(
         None,
         None,
         None,
-        None,
         true,
     )
 }
@@ -310,7 +302,6 @@ pub(crate) fn prepare_input_with_scheduling_tx(
         None,
         None,
         None,
-        None,
         Some(scheduling),
         true,
     )
@@ -325,7 +316,6 @@ pub(in crate::runtime_db) fn prepare_child_terminal_input_recovery_tx(
     work: &crate::runtime::resident_work::WorkCaptureRequest,
     tasks: &crate::runtime::resident_task::TaskCaptureRequest,
     query: Option<&crate::runtime::task_queries::TaskQuerySelection>,
-    material: &mut super::task_snapshot::read_preparation::TaskReadMaterial<'_>,
 ) -> Result<PreparedInputRead> {
     let super::input_mutation_receipts::InputMutationResult::ChildTaskTerminal { ack } =
         &view.receipt().outcome.result
@@ -349,7 +339,6 @@ pub(in crate::runtime_db) fn prepare_child_terminal_input_recovery_tx(
         Some(work),
         Some(tasks),
         query,
-        Some(material),
         None,
         true,
     )
@@ -374,7 +363,6 @@ pub(crate) fn load_input_with_scheduling_tx(
         recent_episode_limit,
         budget,
         original_recovery,
-        None,
         None,
         None,
         None,
@@ -473,7 +461,6 @@ fn prepare_input_domains_inner_tx(
     work_request: Option<&crate::runtime::resident_work::WorkCaptureRequest>,
     task_request: Option<&crate::runtime::resident_task::TaskCaptureRequest>,
     query: Option<&crate::runtime::task_queries::TaskQuerySelection>,
-    task_material: Option<&mut super::task_snapshot::read_preparation::TaskReadMaterial<'_>>,
     scheduling_capture: Option<&crate::runtime::resident_scheduling::SchedulingCaptureRequest>,
     prepare: bool,
 ) -> Result<PreparedInputRead> {
@@ -488,7 +475,6 @@ fn prepare_input_domains_inner_tx(
         work_request,
         task_request,
         query,
-        task_material,
         scheduling_capture,
         prepare,
         None,
@@ -506,7 +492,6 @@ fn prepare_input_domains_with_task_candidate_tx(
     work_request: Option<&crate::runtime::resident_work::WorkCaptureRequest>,
     task_request: Option<&crate::runtime::resident_task::TaskCaptureRequest>,
     query: Option<&crate::runtime::task_queries::TaskQuerySelection>,
-    task_material: Option<&mut super::task_snapshot::read_preparation::TaskReadMaterial<'_>>,
     scheduling_capture: Option<&crate::runtime::resident_scheduling::SchedulingCaptureRequest>,
     prepare: bool,
     task_candidate: Option<super::task_recovery::TaskRecoveryCandidate>,
@@ -571,19 +556,6 @@ fn prepare_input_domains_with_task_candidate_tx(
                 budget,
                 query,
                 candidate,
-            )?
-        } else if let Some(material) = task_material {
-            super::task_recovery::prepare_original_task_domains_using_material_tx(
-                tx,
-                scope,
-                published_state,
-                capture,
-                &pending,
-                request.record_limit,
-                request.byte_limit,
-                budget,
-                query,
-                material,
             )?
         } else {
             super::task_recovery::prepare_original_task_domains_with_queries_tx(

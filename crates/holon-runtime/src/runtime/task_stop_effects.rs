@@ -12,10 +12,6 @@ use anyhow::{ensure, Context, Result};
 use super::{
     command_task::ManagedTaskHandle,
     control_cancellation::{ControlJoinLease, SharedControlSignal},
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
     mutation_owner::MutationOwner,
     task_stop_join::TaskStopMonitorJoin,
 };
@@ -46,7 +42,6 @@ pub(super) struct PreparedTaskStopEffects {
     worker_active: AtomicBool,
     sql_finished: AtomicBool,
     pub(super) finished: Arc<AtomicBool>,
-    _material: Arc<BudgetViewGuard>,
 }
 
 impl PreparedTaskStopEffects {
@@ -56,7 +51,6 @@ impl PreparedTaskStopEffects {
         intent: &PreparedTaskStop,
         task: &TaskRecord,
         handle: Option<&ManagedTaskHandle>,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Arc<Self>> {
         intent.validate_original(task)?;
         ensure!(
@@ -68,25 +62,6 @@ impl PreparedTaskStopEffects {
                     .is_none_or(|child| prepared.scopes().contains(&child.scope)),
             "TaskStop local plan differs from original command group"
         );
-        let bytes = serialized_bytes(&(prepared, intent))?
-            .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(1024))
-            .context("TaskStop local material overflow")?;
-        let limits = ledger.limits();
-        let _byte_limit = limits
-            .history_per_agent_bytes
-            .checked_add(limits.pending_per_agent_bytes)
-            .context("TaskStop local limit overflow")?
-            .min(64 * 1024 * 1024);
-
-        let material = ledger.register_owned_bytes(
-            &intent.task.scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?;
         let lease = handle.and_then(ManagedTaskHandle::control_lease);
         if let Some(lease) = &lease {
             ensure!(
@@ -141,7 +116,6 @@ impl PreparedTaskStopEffects {
             worker_active: AtomicBool::new(false),
             sql_finished: AtomicBool::new(false),
             finished: Arc::new(AtomicBool::new(false)),
-            _material: material,
         }))
     }
     pub(super) fn mark_sql_finished(&self) {
@@ -271,7 +245,6 @@ impl TaskStopEffectRegistry {
     pub(super) fn resume_published(
         &self,
         record: &Arc<TaskStopRecord>,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Option<PublishedTaskStopEffects>> {
         let Some(plan) = self.find_original(record)? else {
             return Ok(None);
@@ -288,15 +261,9 @@ impl TaskStopEffectRegistry {
             "TaskStop retained publication differs"
         );
         drop(published);
-        let view = ledger.register_task_stop_view(
-            &record.intent.task.scope,
-            InputMemoryCategory::Pins,
-            std::iter::once(record),
-        )?;
         Ok(Some(PublishedTaskStopEffects {
             plan,
             record: record.clone(),
-            _view: view,
         }))
     }
     /// A current owner may positively publish the original ACK after epoch
@@ -305,7 +272,6 @@ impl TaskStopEffectRegistry {
         &self,
         reservation: &super::mutation_owner::MutationReservation,
         expected: &crate::host::OriginalTaskStopMetadataRead,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<PublishedTaskStopEffects> {
         let record = expected.record();
         let root = reservation
@@ -340,42 +306,18 @@ impl TaskStopEffectRegistry {
             .find_original(record)?
             .context("published original Stop local plan unavailable")?;
         plan.record_publication(record)?;
-        let view = ledger.register_task_stop_view(
-            &record.intent.task.scope,
-            InputMemoryCategory::Pins,
-            std::iter::once(actual),
-        )?;
         Ok(PublishedTaskStopEffects {
             plan,
             record: actual.clone(),
-            _view: view,
         })
     }
 
-    pub(super) fn retained_plans(
-        &self,
-        ledger: &InputEvidenceBudgetLedger,
-        scope: &super::resident_input_evidence::InputEvidenceScope,
-    ) -> Result<(Vec<Arc<PreparedTaskStopEffects>>, Arc<BudgetViewGuard>)> {
+    pub(super) fn retained_plans(&self) -> Result<Vec<Arc<PreparedTaskStopEffects>>> {
         let plans = self
             .prepared
             .lock()
             .map_err(|_| anyhow::anyhow!("TaskStop plans poisoned"))?;
-        let count = plans.len();
-        let bytes = u64::try_from(count)?
-            .checked_mul(64)
-            .context("TaskStop retained selectors overflow")?;
-        let _limits = ledger.limits();
-
-        let guard = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
-        Ok((plans.values().cloned().collect(), guard))
+        Ok(plans.values().cloned().collect())
     }
 
     /// Capture itself rejects unknown/replaced owners. Only a published pending
@@ -384,7 +326,6 @@ impl TaskStopEffectRegistry {
         &self,
         owner: &MutationOwner,
         expected: &TaskStopRecord,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<PublishedTaskStopEffects> {
         let root = owner
             .capture()?
@@ -427,16 +368,10 @@ impl TaskStopEffectRegistry {
             plan.matches(current),
             "TaskStop published ACK differs from retained plan"
         );
-        let view = ledger.register_task_stop_view(
-            &expected.intent.task.scope,
-            InputMemoryCategory::Pins,
-            std::iter::once(current),
-        )?;
         plan.record_publication(current)?;
         Ok(PublishedTaskStopEffects {
             plan,
             record: current.clone(),
-            _view: view,
         })
     }
 
@@ -475,7 +410,6 @@ impl TaskStopEffectRegistry {
 pub(super) struct PublishedTaskStopEffects {
     plan: Arc<PreparedTaskStopEffects>,
     record: Arc<TaskStopRecord>,
-    _view: Arc<BudgetViewGuard>,
 }
 impl PublishedTaskStopEffects {
     #[cfg(test)]
@@ -499,12 +433,9 @@ impl PublishedTaskStopEffects {
         }
     }
     /// Joining a monitor proves neither external-process nor child exit.
-    pub(super) async fn join_original(
-        &self,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<Option<TaskStopMonitorJoin>> {
+    pub(super) async fn join_original(&self) -> Result<Option<TaskStopMonitorJoin>> {
         match &self.plan.lease {
-            Some(lease) => TaskStopMonitorJoin::join_original(&self.record, lease.clone(), ledger)
+            Some(lease) => TaskStopMonitorJoin::join_original(&self.record, lease.clone())
                 .await
                 .map(Some),
             None => Ok(None),
@@ -621,7 +552,6 @@ mod tests {
     fn routing_fixture(
         plan: Arc<PreparedTaskStopEffects>,
         task: &TaskRecord,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<PublishedTaskStopEffects> {
         let mut ack = task.clone();
         ack.status = TaskStatus::Cancelling;
@@ -642,32 +572,21 @@ mod tests {
             result_nonce: None,
             updated_at: task.updated_at,
         });
-        let view = ledger.register_task_stop_view(
-            &plan.intent.task.scope,
-            InputMemoryCategory::Pins,
-            std::iter::once(&record),
-        )?;
-        Ok(PublishedTaskStopEffects {
-            plan,
-            record,
-            _view: view,
-        })
+        Ok(PublishedTaskStopEffects { plan, record })
     }
     #[tokio::test]
     async fn retaining_unknown_stop_does_not_signal_and_unpublished_dto_cannot_confirm(
     ) -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let task = task();
         let (handle, mut cancel, mut force) = handle(&task);
         let (prepared, intent) = intent(&task, &handle, TaskStopSignal::Cancel)?;
-        let plan =
-            PreparedTaskStopEffects::freeze(&prepared, &intent, &task, Some(&handle), &ledger)?;
+        let plan = PreparedTaskStopEffects::freeze(&prepared, &intent, &task, Some(&handle))?;
         let registry = TaskStopEffectRegistry::default();
         registry.retain_before_sql(plan.clone())?;
-        let fixture = routing_fixture(plan.clone(), &task, &ledger)?;
+        let fixture = routing_fixture(plan.clone(), &task)?;
         let owner = MutationOwner::standalone(&task.agent_id, 1);
         assert!(registry
-            .confirm_published(&owner, fixture.record(), &ledger)
+            .confirm_published(&owner, fixture.record())
             .is_err());
         assert!(matches!(
             cancel.try_recv(),
@@ -677,29 +596,20 @@ mod tests {
             force.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert!(ledger.report()?.observed_bytes > 0);
         registry.release_original_absence(&plan)?;
         drop(fixture);
         drop(plan);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
     #[tokio::test]
     async fn cancel_retry_never_escalates_and_force_uses_only_its_original_sender() -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         for selected in [TaskStopSignal::Cancel, TaskStopSignal::Force] {
             let task = task();
             let (original, mut cancel, mut force) = handle(&task);
             let (_successor, mut successor_cancel, mut successor_force) = handle(&task);
             let (prepared, intent) = intent(&task, &original, selected)?;
-            let plan = PreparedTaskStopEffects::freeze(
-                &prepared,
-                &intent,
-                &task,
-                Some(&original),
-                &ledger,
-            )?;
-            let published = routing_fixture(plan, &task, &ledger)?;
+            let plan = PreparedTaskStopEffects::freeze(&prepared, &intent, &task, Some(&original))?;
+            let published = routing_fixture(plan, &task)?;
             published.signal_original();
             published.signal_original();
             match selected {
@@ -728,36 +638,26 @@ mod tests {
                 Err(oneshot::error::TryRecvError::Empty)
             ));
         }
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
     #[tokio::test]
     async fn same_id_successor_lease_cannot_replace_the_frozen_original_plan() -> Result<()> {
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         let task = task();
         let (original, _, _) = handle(&task);
         let (successor, _, _) = handle(&task);
         let (prepared, intent) = intent(&task, &original, TaskStopSignal::Cancel)?;
-        assert!(PreparedTaskStopEffects::freeze(
-            &prepared,
-            &intent,
-            &task,
-            Some(&successor),
-            &ledger
-        )
-        .is_err());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        let first =
-            PreparedTaskStopEffects::freeze(&prepared, &intent, &task, Some(&original), &ledger)?;
+        assert!(
+            PreparedTaskStopEffects::freeze(&prepared, &intent, &task, Some(&successor)).is_err()
+        );
+        let first = PreparedTaskStopEffects::freeze(&prepared, &intent, &task, Some(&original))?;
         let replacement =
-            PreparedTaskStopEffects::freeze(&prepared, &intent, &task, Some(&original), &ledger)?;
+            PreparedTaskStopEffects::freeze(&prepared, &intent, &task, Some(&original))?;
         let registry = TaskStopEffectRegistry::default();
         registry.retain_before_sql(first.clone())?;
         assert!(registry.retain_before_sql(replacement).is_err());
         assert!(registry.release_finished(&first).is_err());
         registry.release_original_absence(&first)?;
         drop(first);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 }

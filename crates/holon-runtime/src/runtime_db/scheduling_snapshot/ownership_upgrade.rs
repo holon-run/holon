@@ -241,7 +241,7 @@ fn backfill_fixed_seeds(tx: &Transaction<'_>, keys: &mut EvidenceByKey) -> Resul
             let verified = (|| {
                 let digests = fixed_digest(tx, &expected, &key)?
                     .context("verified Scheduling member missing")?;
-                let stored = stored::read_stored(tx, &key, &agent, None)?
+                let stored = stored::read_stored(tx, &key, &agent)?
                     .context("historical Scheduling body missing")?;
                 ensure!(
                     (stored.content, stored.projection) == digests,
@@ -399,7 +399,7 @@ pub(in crate::runtime_db) fn capture_fixed_checkpoint_on(
         };
         while let Some(row) = rows.next()? {
             let key = SchedulingKey::new(family, row.get::<_, String>(0)?);
-            let stored = stored::read_stored(connection, &key, agent, None)?
+            let stored = stored::read_stored(connection, &key, agent)?
                 .context("fixed Scheduling row missing")?;
             let chosen = if let Some(original) = original {
                 let received: Option<(String, String)> = connection
@@ -419,13 +419,14 @@ pub(in crate::runtime_db) fn capture_fixed_checkpoint_on(
             } else {
                 (stored.content.clone(), stored.projection.clone())
             };
-            let size = usize::try_from(serialized_bytes(&(
+            let size = serde_json::to_vec(&(
                 &key,
                 &chosen,
                 &stored.status,
                 &stored.sort_at,
                 &stored.created_at,
-            ))?)?;
+            ))?
+            .len();
             metadata = metadata
                 .checked_add(size)
                 .context("fixed Scheduling metadata overflow")?;

@@ -1,5 +1,4 @@
 use super::*;
-use crate::runtime::input_evidence_budget::{InputMemoryCategory, OwnedBytesEstimate};
 use crate::runtime_db::task_result_settlement::{
     select_admit_message_tx, select_admit_reply_message_tx, select_admit_unsettled_tx,
     PreparedTaskResultMutation, TaskResultWriteLimits, TaskResultWriteOutcome,
@@ -24,11 +23,8 @@ fn selected<'tx, 'connection>(
     tx: &'tx Transaction<'connection>,
     kind: &str,
     message: &str,
-    ledger: &InputEvidenceBudgetLedger,
-) -> Result<(
-    PreparedTaskResultMutation<'tx, 'connection>,
-    Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
-)> {
+    _ledger: &InputEvidenceBudgetLedger,
+) -> Result<(PreparedTaskResultMutation<'tx, 'connection>, ())> {
     let limits = TaskResultWriteLimits::default();
     let selection = match kind {
         "reply" => select_admit_reply_message_tx(
@@ -57,16 +53,7 @@ fn selected<'tx, 'connection>(
             limits,
         )?,
     };
-    let estimate = selection.material_estimate();
-    let guard = ledger.register_owned_bytes(
-        &scope(),
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(estimate.payload_bytes)?,
-            metadata_estimate_bytes: u64::try_from(estimate.metadata_estimate_bytes)?,
-        },
-    )?;
-    Ok((selection.materialize(limits)?, guard))
+    Ok((selection.materialize(limits)?, ()))
 }
 
 #[test]
@@ -114,9 +101,7 @@ fn opaque_predicate_keeps_invalid_reply_skip_and_message_unsettled_actual_ids_wi
                     &ledger,
                     None,
                 )?;
-                let retained = ledger.report()?.observed_bytes;
                 let (ack, retention) = prepared.execute_with_original_predicate(proof)?;
-                assert_eq!(ledger.report()?.observed_bytes, retained);
                 if operation == "reply" {
                     assert!(matches!(ack.outcome, TaskResultWriteOutcome::Unit));
                     assert!(ack.actual_result_ids.is_empty());
@@ -161,8 +146,7 @@ fn opaque_predicate_keeps_invalid_reply_skip_and_message_unsettled_actual_ids_wi
                     alias(tx, &scope(), &TaskKey::new(TaskFamily::Task, &expected.id))?.is_none()
                 );
                 drop(retention);
-                drop(selection_guard);
-                assert_eq!(ledger.report()?.observed_bytes, 0);
+                let _ = selection_guard;
                 Ok(())
             })?;
         }
@@ -210,8 +194,7 @@ fn opaque_predicate_admits_qualified_task_but_never_adopts_a_matching_raw_task()
                 assert_eq!(stored_on(tx,"task-agent",&TaskKey::new(TaskFamily::ResultSettlement,&result.result_identity))?.unwrap().fact,
                     CanonicalTaskFact::ResultSettlement(result.clone()));
             }
-            drop(guard);
-            assert_eq!(ledger.report()?.observed_bytes,0);
+            let _ = guard;
             Ok(())
         })?;
     }
@@ -247,7 +230,6 @@ fn opaque_predicate_rejects_original_transaction_drift_and_wrong_selection_witho
         assert!(
             format!("{error:#}").contains("changed") || format!("{error:#}").contains("incomplete")
         );
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         db.transaction(|tx| {
             let stored =
                 stored_on(tx, "task-agent", &TaskKey::new(TaskFamily::Task, &value.id))?.unwrap();
@@ -291,9 +273,6 @@ fn invalid_only_requires_original_predicate_and_does_not_decode_foreign_task() -
         })?;
         let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
         db.transaction(|tx| {
-            let estimate=crate::runtime_db::task_result_settlement::settle_invalid_only_material_estimate_tx(tx,"task-agent",&result.message_id)?;
-            let guard=ledger.register_owned_bytes(&scope(),InputMemoryCategory::Candidate,
-                OwnedBytesEstimate{payload_bytes:u64::try_from(estimate.payload_bytes)?,metadata_estimate_bytes:u64::try_from(estimate.metadata_estimate_bytes)?})?;
             let select=|| crate::runtime_db::task_result_settlement::select_settle_invalid_only_tx(tx,"task-agent",&result.message_id,at()+Duration::seconds(2),TaskResultWriteLimits::default())?.materialize(TaskResultWriteLimits::default());
             let prepared=select()?;
             assert!(prepared.dependency_task_ids().is_empty());
@@ -311,8 +290,7 @@ fn invalid_only_requires_original_predicate_and_does_not_decode_foreign_task() -
                 assert_eq!(current.next_recheck_at,None);
                 assert!(alias(tx,&scope(),&TaskKey::new(TaskFamily::Task,&expected.id))?.is_none());
             }
-            drop(retained);drop(guard);
-            assert_eq!(ledger.report()?.observed_bytes,0);
+            drop(retained);
             Ok(())
         })?;
     }
@@ -338,20 +316,6 @@ fn invalid_only_does_not_mask_qualified_task_corruption() -> Result<()> {
         tx.execute(
             "UPDATE tasks SET summary='changed outside qualified writer' WHERE task_id=?1",
             [&expected.id],
-        )?;
-        let estimate =
-            crate::runtime_db::task_result_settlement::settle_invalid_only_material_estimate_tx(
-                tx,
-                "task-agent",
-                &result.message_id,
-            )?;
-        let guard = ledger.register_owned_bytes(
-            &scope(),
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: u64::try_from(estimate.payload_bytes)?,
-                metadata_estimate_bytes: u64::try_from(estimate.metadata_estimate_bytes)?,
-            },
         )?;
         let prepared = crate::runtime_db::task_result_settlement::select_settle_invalid_only_tx(
             tx,
@@ -381,8 +345,6 @@ fn invalid_only_does_not_mask_qualified_task_corruption() -> Result<()> {
             Some(result.clone())
         );
         drop(prepared);
-        drop(guard);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     })
 }

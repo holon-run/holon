@@ -99,14 +99,7 @@ impl RuntimeHandle {
             .await?;
         ensure!(response.is_err(), "fixture must lose original initial ACK");
         self.join_owned_mutations().await?;
-        let scope = super::super::resident_input_evidence::InputEvidenceScope {
-            agent_id: self.instance_agent_id().into(),
-            identity_incarnation: self.instance_incarnation(),
-        };
-        let (plans, _selectors) = self
-            .inner
-            .task_stop_effects
-            .retained_plans(&self.inner.input_evidence_budget, &scope)?;
+        let plans = self.inner.task_stop_effects.retained_plans()?;
         ensure!(
             plans.len() == 1
                 && plans[0].intent().task.key.id == task_id

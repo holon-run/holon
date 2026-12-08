@@ -152,42 +152,21 @@ fn borrowed_reactivation_presence_matches_signal_and_retains_original_records() 
 }
 
 #[test]
-fn borrowed_baseline_selection_needs_no_owned_material_allowance() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-    };
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let scope = InputEvidenceScope {
-        agent_id: "borrowed-closure-baseline".into(),
-        identity_incarnation: 1,
-    };
-    let header = ResourceReadMaterial::with_test_limits(&ledger, &scope, u64::MAX, usize::MAX)?;
-    let (bytes, records) = header.finish()?;
-    drop(header);
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, bytes, records)?;
+fn borrowed_baseline_selection_preserves_pointer_identity() -> Result<()> {
     for (current, _, choice) in [NO_CURRENT, RUNNABLE_CURRENT] {
         for (authority, generation) in AUTHORITY_CASES {
             let projection = presence_projection(current, 3, authority);
             let expected = expected_reactivation(&projection, choice, generation);
-            let actual =
-                phase.read(|| Ok(projection.work_reactivation_work_item_with_generation()))?;
+            let actual = projection.work_reactivation_work_item_with_generation();
             assert_eq!(
                 actual, expected,
                 "current={current:?}, authority={authority}"
             );
-            assert_eq!(phase.finish()?, (bytes, records));
             if let (Some((actual, _, _)), Some((expected, _, _))) = (actual, expected) {
                 assert!(std::ptr::eq(actual, expected));
             }
         }
     }
-    drop(phase);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -437,23 +416,7 @@ fn retained_queue() -> WorkQueueReadModel {
 
 #[test]
 fn shared_runnable_selection_preserves_values_order_filter_and_last_holder() -> Result<()> {
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-    };
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let phase = ResourceReadMaterial::new(
-        &ledger,
-        &InputEvidenceScope {
-            agent_id: "agent".into(),
-            identity_incarnation: 1,
-        },
-    )?;
-    let source = retained_queue().into_state_queue(&phase)?;
+    let source = retained_queue().into_state_queue()?;
     let mut shared = SchedulerRunnableWork::Shared(
         source
             .queued_runnable
@@ -475,14 +438,10 @@ fn shared_runnable_selection_preserves_values_order_filter_and_last_holder() -> 
     assert_eq!(shared.len(), 2);
     assert_eq!(shared, owned);
     let last = shared.clone();
-    drop((source, phase));
-    let held = ledger.report()?.observed_bytes;
-    assert!(held > 0);
+    drop(source);
     drop(shared);
-    assert_eq!(ledger.report()?.observed_bytes, held);
     assert_eq!(last, owned);
     drop(last);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 

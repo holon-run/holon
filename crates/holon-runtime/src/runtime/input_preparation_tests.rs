@@ -143,114 +143,31 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn preparation_request_sql_clone_rejects_before_sidecar_commit() -> Result<()> {
-    use crate::diagnostics::resource_io::{admit_cloned_value, ResourceReadMaterial};
+async fn preparation_covers_cold_warm_and_pending_queue_inputs() -> Result<()> {
     let fixture = Fixture::new().await?;
     let reservation = fixture.owner.reserve().await?;
     let original = fixture.owner.capture()?.unwrap();
     let request = fixture.request();
-    let measure = ResourceReadMaterial::new(&fixture.budget, &fixture.scope)?;
-    {
-        let _active = measure.enter();
-        admit_cloned_value(&request)?;
-        // The SQL selector stays live beside the subsequent request clone.
-        admit_cloned_value(
-            &crate::runtime::resident_scheduling::SchedulingCaptureRequest::current().required_keys,
-        )?;
-    }
-    let (bytes, records) = measure.finish()?;
-    drop(measure);
-    let phase =
-        ResourceReadMaterial::with_test_limits(&fixture.budget, &fixture.scope, bytes, records)?;
-    {
-        let _active = phase.enter();
-        admit_cloned_value(&request)?;
-        let error = match fixture.prepare(&reservation, &original, &request) {
-            Err(error) => error,
-            Ok(_) => anyhow::bail!("SQL preparation bypassed its request-copy gate"),
-        };
-        assert_eq!(
-            crate::runtime_error::describe_runtime_error(&error).code,
-            "context_resource_exhausted",
-            "{error:#}"
-        );
-    }
-    assert!(phase.finish().is_err());
-    assert_eq!(fixture.owner.capture()?.unwrap().token, original.token);
-    drop(phase);
-    // Successful preparation also owns the loader's two key copies and
-    // resident coverage. Keep the earlier SQL-copy and pending-key pressure.
-    let ample = ResourceReadMaterial::new(&fixture.budget, &fixture.scope)?;
-    {
-        let _active = ample.enter();
-        let InputPreparation::Prepared(prepared) = fixture
-            .prepare(&reservation, &original, &request)
-            .context("cold SQL request-copy preparation")?
-        else {
-            anyhow::bail!("unprepared root requires preparation")
-        };
-        let coverage = prepared.scheduling.coverage();
-        assert!(coverage.active_timers.is_empty());
-        assert!(coverage.pending_wakes.is_empty());
-        assert!(coverage.active_triggers.is_empty());
-        assert!(coverage.required_keys.is_empty());
-        assert!(coverage.observations.is_empty());
-        assert_eq!(coverage.history.len(), 3);
-        assert!(coverage.history.values().all(|history| {
-            history.keys.is_empty() && history.loaded_keys.is_empty() && history.is_exhaustive
-        }));
-    }
-    let cold_total = ample.finish()?;
-    drop(ample);
-    // Existing qualification follows the pooled read path. Measure its own
-    // allocation footprint instead of assuming it repeats cold initialization.
-    let warm = ResourceReadMaterial::new(&fixture.budget, &fixture.scope)?;
-    {
-        let _active = warm.enter();
-        assert!(matches!(
-            fixture.prepare(&reservation, &original, &request)?,
-            InputPreparation::Prepared(_)
-        ));
-    }
-    let total = warm.finish()?;
-    assert!(total.0 < cold_total.0 && total.1 < cold_total.1);
-    drop(warm);
-    assert!(total.0 > bytes && total.1 > records);
-    let exact =
-        ResourceReadMaterial::with_test_limits(&fixture.budget, &fixture.scope, total.0, total.1)?;
-    {
-        let _active = exact.enter();
-        assert!(matches!(
-            fixture
-                .prepare(&reservation, &original, &request)
-                .context("warm exact SQL request-copy preparation")?,
-            InputPreparation::Prepared(_)
-        ));
-    }
-    assert_eq!(exact.finish()?, total);
-    drop(exact);
-    for (byte_limit, record_limit) in [(total.0 - 1, total.1), (total.0, total.1 - 1)] {
-        let short = ResourceReadMaterial::with_test_limits(
-            &fixture.budget,
-            &fixture.scope,
-            byte_limit,
-            record_limit,
-        )?;
-        {
-            let _active = short.enter();
-            let error = fixture
-                .prepare(&reservation, &original, &request)
-                .err()
-                .context("insufficient warm material must reject preparation")?;
-            assert_eq!(
-                crate::runtime_error::describe_runtime_error(&error).code,
-                "context_resource_exhausted",
-                "{error:#}"
-            );
-        }
-        assert!(short.finish().is_err());
-        assert_eq!(fixture.owner.capture()?.unwrap().token, original.token);
-    }
+    let InputPreparation::Prepared(prepared) = fixture
+        .prepare(&reservation, &original, &request)
+        .context("cold SQL preparation")?
+    else {
+        anyhow::bail!("unprepared root requires preparation")
+    };
+    let coverage = prepared.scheduling.coverage();
+    assert!(coverage.active_timers.is_empty());
+    assert!(coverage.pending_wakes.is_empty());
+    assert!(coverage.active_triggers.is_empty());
+    assert!(coverage.required_keys.is_empty());
+    assert!(coverage.observations.is_empty());
+    assert_eq!(coverage.history.len(), 3);
+    assert!(coverage.history.values().all(|history| {
+        history.keys.is_empty() && history.loaded_keys.is_empty() && history.is_exhaustive
+    }));
+    assert!(matches!(
+        fixture.prepare(&reservation, &original, &request)?,
+        InputPreparation::Prepared(_)
+    ));
     drop(reservation);
     // A Message alone is history, not a pending queue input. Seed a fresh
     // owner before its first preparation so qualification covers the queue.
@@ -278,38 +195,16 @@ async fn preparation_request_sql_clone_rejects_before_sidecar_commit() -> Result
     reservation.committed(state.clone(), None)?;
     let original = reservation.publish(state)?;
     assert_eq!(original.state.pending, 1);
-    let key_pressure =
-        ResourceReadMaterial::with_test_limits(&fixture.budget, &fixture.scope, bytes, records)?;
-    {
-        let _active = key_pressure.enter();
-        let error = match fixture.prepare(&reservation, &original, &request) {
-            Err(error) => error,
-            Ok(_) => anyhow::bail!("pending key bypassed its insertion gate"),
-        };
-        assert_eq!(
-            crate::runtime_error::describe_runtime_error(&error).code,
-            "context_resource_exhausted",
-            "{error:#}"
-        );
-    }
-    assert!(key_pressure.finish().is_err());
-    assert_eq!(fixture.owner.capture()?.unwrap().token, original.token);
-    drop(key_pressure);
-    let full = ResourceReadMaterial::new(&fixture.budget, &fixture.scope)?;
-    {
-        let _active = full.enter();
-        let InputPreparation::Prepared(prepared) = fixture
-            .prepare(&reservation, &original, &request)
-            .context("full pending-key SQL preparation")?
-        else {
-            anyhow::bail!("pending input requires preparation")
-        };
-        assert!(prepared
-            .inputs
-            .mandatory_roots()
-            .contains(&Key::new(Family::Message, &message.id)));
-    }
-    assert!(full.finish()?.0 > bytes);
+    let InputPreparation::Prepared(prepared) = fixture
+        .prepare(&reservation, &original, &request)
+        .context("full pending-key SQL preparation")?
+    else {
+        anyhow::bail!("pending input requires preparation")
+    };
+    assert!(prepared
+        .inputs
+        .mandatory_roots()
+        .contains(&Key::new(Family::Message, &message.id)));
     Ok(())
 }
 

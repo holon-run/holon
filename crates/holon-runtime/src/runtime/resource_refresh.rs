@@ -5,7 +5,6 @@ use super::resource_observation::{
 };
 use super::*;
 use crate::{
-    diagnostics::resource_io::{self, ResourceReadMaterial},
     host::context_resources::ContextResources,
     runtime::resident_input_evidence::InputEvidenceScope,
     skills::{SkillVisibility, SkillsRegistry},
@@ -31,8 +30,6 @@ pub(super) struct RuntimeResources {
     closing: Notify,
     retry_owner: AtomicBool,
     last_failure: StdMutex<Option<RefreshFailure>>,
-    #[cfg(test)]
-    test_material: StdMutex<Option<ResourceReadMaterial>>,
     #[cfg(test)]
     checkpoint: StdMutex<Option<Arc<RefreshIoBarrier>>>,
     #[cfg(test)]
@@ -60,20 +57,6 @@ pub(crate) struct ResourcePreparationHold<'a> {
 struct ResourceRefreshSource {
     state: Arc<AgentState>,
     source: ContextResourceSource,
-    material: ResourceReadMaterial,
-    #[cfg(test)]
-    test_material: Option<ResourceReadMaterial>,
-}
-
-#[cfg(test)]
-// Instance-local input for refresh and preview's retry, not an async TLS scope.
-pub(crate) struct ContextResourceTestMaterial<'a>(&'a RuntimeResources);
-
-#[cfg(test)]
-impl Drop for ContextResourceTestMaterial<'_> {
-    fn drop(&mut self) {
-        drop(self.0.test_material.lock().unwrap().take());
-    }
 }
 
 struct PreparedContextResources {
@@ -199,8 +182,6 @@ impl RuntimeResources {
             retry_owner: AtomicBool::new(false),
             last_failure: StdMutex::new(None),
             #[cfg(test)]
-            test_material: StdMutex::new(None),
-            #[cfg(test)]
             checkpoint: StdMutex::new(None),
             #[cfg(test)]
             attempts: AtomicUsize::new(0),
@@ -242,7 +223,6 @@ impl RuntimeResources {
 pub(crate) struct WorkPlanPreparation {
     scope: InputEvidenceScope,
     writer: StdMutex<Option<crate::host::resource_writes::ResourceWrite>>,
-    _material: Arc<input_evidence_budget::BudgetViewGuard>,
     notify: Arc<Notify>,
 }
 impl std::fmt::Debug for WorkPlanPreparation {
@@ -252,11 +232,6 @@ impl std::fmt::Debug for WorkPlanPreparation {
     }
 }
 impl WorkPlanPreparation {
-    #[cfg(test)]
-    pub(super) fn material_for_test(&self) -> Arc<input_evidence_budget::BudgetViewGuard> {
-        self._material.clone()
-    }
-
     pub(super) fn validate_scope(&self, scope: &InputEvidenceScope) -> Result<()> {
         anyhow::ensure!(&self.scope == scope, "plan preparation scope differs");
         Ok(())
@@ -330,47 +305,21 @@ impl RuntimeHandle {
         record: &mut WorkItemRecord,
         initial: Option<&str>,
     ) -> Result<(bool, Arc<WorkPlanPreparation>)> {
-        self.prepare_work_plan_file_with_material(record, initial, None)
-            .await
-    }
-
-    pub(super) async fn prepare_work_plan_file_with_material(
-        &self,
-        record: &mut WorkItemRecord,
-        initial: Option<&str>,
-        material: Option<ResourceReadMaterial>,
-    ) -> Result<(bool, Arc<WorkPlanPreparation>)> {
         let writer =
             self.begin_context_resource_write_for_paths(vec![crate::work_item_plan::plan_path(
                 &self.agent_home(),
                 &record.id,
             )])?;
-        let material = match material {
-            Some(material) => material,
-            None => self.context_resource_material()?,
-        };
-        let (owned_record, initial, home) = {
-            let _io = material.enter();
-            let admission = resource_io::charge_owned_metadata(
-                input_evidence_budget::serialized_bytes(record)?
-                    .saturating_add(initial.map_or(0, |text| text.len()) as u64)
-                    .saturating_add(self.inner.storage.data_dir().as_os_str().len() as u64 + 4096),
-                32,
-            );
-            material.finish()?;
-            admission?;
-            (
-                record.clone(),
-                initial.map(str::to_owned),
-                self.agent_home(),
-            )
-        };
+        let (owned_record, initial, home) = (
+            record.clone(),
+            initial.map(str::to_owned),
+            self.agent_home(),
+        );
         let notify = self.inner.resources.notify.clone();
         let scope = self.inner.resources.scope.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
         self.spawn_owned_mutation(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let _io = material.enter();
                 writer.enter_physical()?;
                 let mut owned_record = owned_record;
                 let artifact = if owned_record.plan_artifact.is_none() {
@@ -387,22 +336,10 @@ impl RuntimeHandle {
                                 .take()
                                 .context("prepared plan metadata missing")
                         })
-                };
-                // Finish the original phase even when its file kernel rejects.
-                let material_guard = match material.guard() {
-                    Ok(guard) => guard,
-                    Err(error) => {
-                        return Err(match artifact {
-                            Err(file_error) => error.context(file_error),
-                            Ok(_) => error,
-                        });
-                    }
-                };
-                let artifact = artifact?;
+                }?;
                 let preparation = Arc::new(WorkPlanPreparation {
                     scope,
                     writer: StdMutex::new(Some(writer)),
-                    _material: material_guard,
                     notify,
                 });
                 Ok::<_, anyhow::Error>((artifact, preparation))
@@ -585,32 +522,6 @@ impl RuntimeHandle {
         self.run_context_resource_refresh(true).await
     }
     #[cfg(test)]
-    pub(crate) async fn refresh_context_resources_with_material_for_test(
-        &self,
-        material: ResourceReadMaterial,
-    ) -> Result<Arc<ResourceObservation>> {
-        let _fault = self.hold_context_resource_material_for_test(material)?;
-        self.refresh_context_resources().await
-    }
-    #[cfg(test)]
-    pub(crate) fn hold_context_resource_material_for_test(
-        &self,
-        material: ResourceReadMaterial,
-    ) -> Result<ContextResourceTestMaterial<'_>> {
-        anyhow::ensure!(
-            material.matches_owner_identity(
-                &self.inner.input_evidence_budget,
-                &self.inner.resources.scope.agent_id,
-                self.inner.resources.scope.identity_incarnation,
-            ),
-            ResourceObservationError::ScopeChanged
-        );
-        let mut slot = self.inner.resources.test_material.lock().unwrap();
-        anyhow::ensure!(slot.is_none(), "resource test material already installed");
-        *slot = Some(material);
-        Ok(ContextResourceTestMaterial(&self.inner.resources))
-    }
-    #[cfg(test)]
     pub(crate) async fn try_refresh_context_resources_for_test(
         &self,
     ) -> Result<Arc<ResourceObservation>> {
@@ -622,10 +533,7 @@ impl RuntimeHandle {
         let captured = {
             let root = self.observer_ready_root(&self.inner.runtime_db)?;
             let config = self.inner.config_snapshot.load_full();
-            let material = self.context_resource_material()?;
-            let captured = self.capture_instruction_resources(&root, &config, &material);
-            material.finish()?;
-            captured
+            self.capture_instruction_resources(&root, &config)
         };
         match captured {
             Ok(_) => Ok(()),
@@ -663,11 +571,7 @@ impl RuntimeHandle {
                     .capture()?
                     .context("resource source has no published root")?;
                 let config = self.inner.config_snapshot.load_full();
-                let material = self.context_resource_material()?;
-                if let Ok(observation) =
-                    self.capture_context_resources(&root.state, &config, &material)
-                {
-                    material.finish()?;
+                if let Ok(observation) = self.capture_context_resources(&root.state, &config) {
                     return Ok(observation);
                 }
             }
@@ -855,7 +759,6 @@ impl RuntimeHandle {
             drop(owner);
             if !explicit {
                 if let Ok(value) = self.inner.resources.registry.capture(&source.source) {
-                    source.material.finish()?;
                     break Ok(value);
                 }
             }
@@ -944,22 +847,6 @@ impl RuntimeHandle {
         root: &super::resident_state::AgentSnapshot,
     ) -> Result<ContextResourceSource> {
         let workspace = state.active_workspace_entry.as_ref();
-        let path_bytes = self.inner.storage.data_dir().as_os_str().len()
-            + config
-                .user_home_dir
-                .as_ref()
-                .map_or(0, |path| path.as_os_str().len())
-            + workspace.map_or(0, |entry| {
-                entry.execution_root.as_os_str().len()
-                    + entry.workspace_anchor.as_os_str().len()
-                    + entry.workspace_id.len()
-                    + entry.execution_root_id.len()
-            });
-        resource_io::charge_owned_metadata(
-            (path_bytes * 8 + state.id.len() * 8 + 8192) as u64
-                + input_evidence_budget::serialized_bytes(&state.active_skills)?,
-            128,
-        )?;
         let selector = Sha256::digest(serde_json::to_vec(&state.active_skills)?);
         let work = root
             .work
@@ -975,13 +862,6 @@ impl RuntimeHandle {
         for value in &captured.records {
             if let super::resident_work::CanonicalWorkRecord::Work(item) = &value.record {
                 let hash = item.plan_artifact.as_ref().map(|artifact| &artifact.hash);
-                resource_io::charge_owned_metadata(
-                    (item.id.len()
-                        + hash.map_or(0, String::len)
-                        + std::mem::size_of::<ContextPlanSource>()
-                        + 512) as u64,
-                    4,
-                )?;
                 plans.push(ContextPlanSource {
                     work_item_id: item.id.clone(),
                     recorded_hash: hash.cloned(),
@@ -1009,14 +889,13 @@ impl RuntimeHandle {
         &self,
         state: &AgentState,
         config: &ConfigSnapshot,
-        material: &ResourceReadMaterial,
     ) -> Result<Arc<ResourceObservation>> {
         let root = self
             .inner
             .mutation_owner
             .capture()?
             .context("plan source has no root")?;
-        self.capture_context_resources_from_root(state, &root, config, material)
+        self.capture_context_resources_from_root(state, &root, config)
     }
 
     pub(super) fn capture_context_resources_from_root(
@@ -1024,9 +903,7 @@ impl RuntimeHandle {
         state: &AgentState,
         root: &super::resident_state::AgentSnapshot,
         config: &ConfigSnapshot,
-        material: &ResourceReadMaterial,
     ) -> Result<Arc<ResourceObservation>> {
-        let _io = material.enter();
         let source = self.context_resource_source_with_root(state, config, root)?;
         let _fence = self
             .inner
@@ -1043,9 +920,7 @@ impl RuntimeHandle {
         &self,
         root: &super::resident_state::AgentSnapshot,
         config: &ConfigSnapshot,
-        material: &ResourceReadMaterial,
     ) -> Result<super::resource_observation::InstructionResourceRead> {
-        let _io = material.enter();
         anyhow::ensure!(
             root.state.id == self.inner.resources.scope.agent_id
                 && root.token.identity_incarnation
@@ -1090,18 +965,7 @@ impl RuntimeHandle {
         let state = root.state.clone();
         drop(root);
         let config = self.inner.config_snapshot.load_full();
-        let source_material = ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            &self.inner.resources.scope,
-        )?;
-        #[cfg(test)]
-        let test_material = self.inner.resources.test_material.lock().unwrap().clone();
-        #[cfg(test)]
-        let source_material = test_material.clone().unwrap_or(source_material);
-        let source = {
-            let _io = source_material.enter();
-            self.context_resource_source(&state, &config)?
-        };
+        let source = self.context_resource_source(&state, &config)?;
         // A queued notification can reach this path after another refresh has
         // already installed the same source. Keep its physical aliases intact.
         if self.inner.resources.registry.capture(&source).is_err() {
@@ -1117,13 +981,7 @@ impl RuntimeHandle {
                 .ready_for(&self.inner.resources.registry)?,
         );
         self.trace_resource_refresh("source_done");
-        Ok(ResourceRefreshSource {
-            state,
-            source,
-            material: source_material,
-            #[cfg(test)]
-            test_material,
-        })
+        Ok(ResourceRefreshSource { state, source })
     }
 
     fn prepare_context_resources_sync(
@@ -1138,13 +996,7 @@ impl RuntimeHandle {
                 super::resource_observation::ResourceFreshness::Closed
             )
         );
-        let ResourceRefreshSource {
-            state,
-            source,
-            material: source_material,
-            #[cfg(test)]
-            test_material,
-        } = captured;
+        let ResourceRefreshSource { state, source } = captured;
         let inventory = match self.inner.host_bridge.as_ref() {
             Some(bridge) => bridge.skills_registry()?,
             None => resources.standalone_skills.clone(),
@@ -1175,47 +1027,28 @@ impl RuntimeHandle {
                 .gate
                 .set_paths(&resources.registry, resources.gate.resolve_paths(paths)?)?;
             drop(resources.gate.ready_for(&resources.registry)?);
-            resource_io::charge_owned_metadata(
-                input_evidence_budget::serialized_bytes(&state.active_skills)? + 16384,
-                256,
-            )?;
             // Parser scratch exits before the independent Host skill inventory is retained.
             self.trace_resource_refresh("templates_start");
             let agent_templates_catalog =
                 discover_agent_templates_catalog(source.user_home.as_deref(), &source.agent_home);
-            resource_io::check_active()?;
             self.trace_resource_refresh("catalogue_start");
-            let host_material = ResourceReadMaterial::host(&self.inner.input_evidence_budget)?;
-            let (mut catalogue, roots) = {
-                let _io = host_material.enter();
-                let mut catalogue = base.clone();
-                resource_io::charge_owned_metadata(16384, 256)?;
-                let roots = effective_skill_root_registrations(
-                    if source.include_user_skills {
-                        SkillVisibility::DefaultAgent
-                    } else {
-                        SkillVisibility::NonDefaultAgent
-                    },
-                    source.user_home.as_deref(),
-                    &source.scope.agent_id,
-                    &source.agent_home,
-                    source.execution_root.as_deref(),
-                );
-                catalogue.sync_effective_roots(roots.clone())?;
-                for root in catalogue.roots() {
-                    if let crate::types::SkillRootScanStatus::Failed { error } = &root.scan_status {
-                        bail!("context skill catalogue read failed: {error}");
-                    }
+            let mut catalogue = base.clone();
+            let roots = effective_skill_root_registrations(
+                if source.include_user_skills {
+                    SkillVisibility::DefaultAgent
+                } else {
+                    SkillVisibility::NonDefaultAgent
+                },
+                source.user_home.as_deref(),
+                &source.scope.agent_id,
+                &source.agent_home,
+                source.execution_root.as_deref(),
+            );
+            catalogue.sync_effective_roots(roots.clone())?;
+            for root in catalogue.roots() {
+                if let crate::types::SkillRootScanStatus::Failed { error } = &root.scan_status {
+                    bail!("context skill catalogue read failed: {error}");
                 }
-                host_material.finish()?;
-                (catalogue, roots)
-            };
-            if base.has_material() && catalogue.same_snapshot(&base) {
-                // Unchanged data keeps its original guard; only this
-                // candidate's header/scan belongs to the new phase.
-                catalogue.retain_shared_material(host_material.guard()?)?;
-            } else {
-                catalogue.retain_material(host_material.guard()?);
             }
             let catalogue = Arc::new(catalogue);
             let mut skills = skills_runtime_view_from_catalog(
@@ -1224,11 +1057,9 @@ impl RuntimeHandle {
                 &state.active_skills,
             )?;
             skills.agent_templates_catalog = agent_templates_catalog;
-            resource_io::check_active()?;
             self.trace_resource_refresh("plans_start");
             let mut plans = std::collections::BTreeMap::new();
             for plan in &source.plans {
-                resource_io::charge_owned_metadata((plan.work_item_id.len() + 512) as u64, 16)?;
                 let observed = crate::work_item_plan::observe_plan_artifact(
                     &source.agent_home,
                     &source.scope.agent_id,
@@ -1260,20 +1091,7 @@ impl RuntimeHandle {
             candidate = Some(catalogue);
             Ok(body)
         };
-        let prior = source_material.finish()?;
-        #[cfg(test)]
-        let prepared = match test_material {
-            Some(material) => resources
-                .registry
-                .prepare_refresh_after_with_material_for_test(&source, prior, &material, read)?,
-            None => resources
-                .registry
-                .prepare_refresh_after(&source, prior, read)?,
-        };
-        #[cfg(not(test))]
-        let prepared = resources
-            .registry
-            .prepare_refresh_after(&source, prior, read)?;
+        let prepared = resources.registry.prepare_refresh(&source, read)?;
         Ok(PreparedContextResources {
             prepared,
             inventory,
@@ -1342,12 +1160,6 @@ impl RuntimeHandle {
         );
         paths.push(self.agent_home());
         self.inner.resources.gate.begin_path_write(paths)
-    }
-    pub(crate) fn context_resource_material(&self) -> Result<ResourceReadMaterial> {
-        ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            &self.inner.resources.scope,
-        )
     }
 }
 
@@ -1435,7 +1247,6 @@ fn append_catalogue_dependency_paths(
             continue;
         };
         if kind.is_dir() || kind.is_symlink() {
-            resource_io::charge_owned_metadata(4096, 16)?;
             let path = entry.path();
             paths.push(path.clone());
             paths.extend(files.iter().map(|name| path.join(name)));
@@ -2324,7 +2135,6 @@ mod tests {
     {
         let home = tempdir()?;
         let runtime = synchronous_runtime("resource-cancelled-publication", home.path())?;
-        let before = runtime.inner.input_evidence_budget.report()?.observed_bytes;
         tokio::runtime::Runtime::new()?.block_on(async {
             let pause = runtime.pause_next_resource_refresh();
             let request = tokio::spawn({
@@ -2344,7 +2154,6 @@ mod tests {
             request.abort();
             assert!(request.await.unwrap_err().is_cancelled());
             assert!(runtime.resource_refresh_pending());
-            assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > before);
             runtime.inner.resources.close();
             tokio::time::timeout(Duration::from_secs(5), async {
                 while runtime.resource_refresh_pending() {
@@ -2354,10 +2163,6 @@ mod tests {
             .await?;
             assert!(!runtime.resource_refresh_pending());
             assert_eq!(runtime.inner.resources.reads.load(Ordering::Acquire), 1);
-            assert_eq!(
-                runtime.inner.input_evidence_budget.report()?.observed_bytes,
-                before
-            );
             // Full shutdown reconciles posture under the owner, unlike candidate exit.
             drop(held);
             tokio::time::timeout(Duration::from_secs(5), runtime.join_owned_mutations()).await??;

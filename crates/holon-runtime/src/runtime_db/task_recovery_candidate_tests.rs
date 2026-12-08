@@ -202,7 +202,6 @@ fn receipt_reader_candidate_rejects_message_head_drift_without_task_revision_cha
         "receipt-new-output"
     );
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -260,7 +259,6 @@ fn receipt_reader_candidate_does_not_adopt_raw_appended_output() -> Result<()> {
         .iter()
         .any(|id| id == "receipt-raw-output"));
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -391,7 +389,6 @@ fn receipt_reader_candidate_closes_pending_result_without_writer_body_reload() -
         "asserted-result-parent-turn",
     )));
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -587,13 +584,13 @@ fn insert_recovery_stop(
         canonical_command_digest(&intent)?,
         at(),
     )?;
-    let proof = prepare_task_stop_tx(tx, &prepared, &intent, &original, &request, budget)?;
+    let proof = prepare_task_stop_tx(tx, &prepared, &intent, &original)?;
     task.status = TaskStatus::Cancelling;
     task.detail.as_mut().unwrap()["cancel_requested"] = serde_json::json!(true);
     repositories::upsert_task_tx(tx, &task)?;
     let (record, inserted) = insert_task_stop_with_observation_ack_tx(&proof, &task)?;
     task_snapshot::register_task_writes_with_stop_observation_tx(
-        tx, &original, &keys, state, &request, budget, None, &inserted,
+        tx, &original, &keys, state, &request, budget, &inserted,
     )?;
     let outcome = InputMutationOutcome {
         result: InputMutationResult::Task {
@@ -670,7 +667,6 @@ fn receipt_reader_candidate_closes_stop_heads_without_writer_stop_json() -> Resu
     );
     drop(captured);
     drop(prepared);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 

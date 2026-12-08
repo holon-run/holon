@@ -112,37 +112,6 @@ pub(crate) struct OriginalTaskResultCleanupProof<'tx, 'connection, 'command> {
     result: TaskResultSettlementRecord,
 }
 
-pub(crate) fn original_task_result_cleanup_material_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    keys: &BTreeSet<TaskKey>,
-    pending: &PreparedTaskResultMutation<'_, '_>,
-) -> Result<TaskMaintenanceMaterial> {
-    let view = pending.upsert_pending_view()?;
-    ensure!(
-        std::ptr::eq(tx, view.transaction()),
-        "pending command belongs to another transaction"
-    );
-    let mut material = task_maintenance_material_tx(tx, scope, keys)?;
-    let added = read_preparation::encoded_metadata_bytes(&(view.task(), view.record()))?
-        .checked_add(view.record().result_identity.len() + 512)
-        .context("Task cleanup material overflow")?;
-    material.bytes = material
-        .bytes
-        .checked_add(
-            added
-                .checked_mul(8)
-                .context("Task cleanup copies overflow")?,
-        )
-        .context("Task cleanup material overflow")?;
-    material.records = material
-        .records
-        .checked_add(16)
-        .context("Task cleanup record overflow")?;
-    observe_material(material.records, material.bytes, None)?;
-    Ok(material)
-}
-
 pub(crate) fn prepare_original_task_result_cleanup_tx<'tx, 'connection, 'command>(
     tx: &'tx Transaction<'connection>,
     maintenance: ExistingTaskMaintenanceProof<'tx, 'connection>,

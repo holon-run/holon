@@ -116,7 +116,6 @@ pub(crate) struct ScopedRuntimeDbRetentionCommit {
     pub task_deltas: Vec<(
         InputEvidenceScope,
         crate::runtime::resident_task::CommittedTaskDelta,
-        Vec<std::sync::Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
     )>,
 }
 

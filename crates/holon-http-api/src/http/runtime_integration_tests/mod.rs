@@ -1,14 +1,11 @@
 use super::*;
 use crate::runtime::http_test_support as fixture;
 use crate::{
-    config::{AppConfig, RuntimeModelCatalog},
-    host::{
-        projection_hydration_references, AgentHydrationReferenceData, AgentStateProjectionSource,
-        ObserverSyncRecordKindData,
-    },
+    config::AppConfig,
+    host::AgentStateProjectionSource,
     types::{
-        AgentIdentityRecord, AgentIdentityView, AgentKind, AgentLifecycleHint, AgentListEntry,
-        AgentStatus, AgentVisibility, ControlAction, PendingWakeHint,
+        AgentIdentityRecord, AgentKind, AgentListEntry, AgentStatus, AgentVisibility,
+        ControlAction, PendingWakeHint,
     },
 };
 use anyhow::Context;
@@ -24,17 +21,6 @@ mod event_read_tests;
 mod event_stream_http_tests;
 mod observer_sync_http_tests;
 mod operator_state_http_tests;
-mod projection_brief_preview_tests;
-mod projection_hydration_tests;
-mod projection_identity_move_tests;
-mod projection_lifecycle_material_tests;
-mod projection_model_catalog_view_tests;
-mod projection_model_material_tests;
-mod projection_model_move_tests;
-mod projection_model_summary_tests;
-mod projection_model_tier_material_tests;
-mod projection_posture_material_tests;
-mod projection_stopped_state_material_tests;
 mod projection_storage_view_tests;
 mod quarantine_tests;
 mod reader_pool_http_tests;

@@ -367,12 +367,8 @@ async fn actual_task_result_dispatch_and_recovery_decisions_do_not_read_body_tab
         record,
         Some(&result.id),
     )?);
-    let closure = RuntimeHandle::closure_decision_from_projection(
-        &read.state,
-        &read.projection,
-        None,
-        &read.acquisition,
-    )?;
+    let closure =
+        RuntimeHandle::closure_decision_from_projection(&read.state, &read.projection, None)?;
     let expected = runtime.build_message_dispatch_plan(&result, closure.clone(), &read.state)?;
     assert!(super::super::tasks::task_from_message(&result, &result.agent_id).is_err());
     let mut recovery = MessageEnvelope::new(
@@ -447,10 +443,6 @@ async fn actual_task_result_dispatch_and_recovery_decisions_do_not_read_body_tab
         &read.work,
         &read.tasks,
     )?;
-    assert!(
-        plan._task_budget.is_some(),
-        "Scheduled Task copy needs its own material guard"
-    );
     assert_eq!(
         plan.task.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?,
         expected
@@ -615,12 +607,8 @@ async fn actual_task_dispatch_rejects_pruned_foreign_and_incomplete_captures_wit
         )
         .await?;
     drop(owner);
-    let closure = RuntimeHandle::closure_decision_from_projection(
-        &read.state,
-        &read.projection,
-        None,
-        &read.acquisition,
-    )?;
+    let closure =
+        RuntimeHandle::closure_decision_from_projection(&read.state, &read.projection, None)?;
     let task = TaskKey::new(TaskFamily::Task, result.task_id.as_ref().unwrap());
     deny_task_bodies(&runtime, true)?;
     read.tasks

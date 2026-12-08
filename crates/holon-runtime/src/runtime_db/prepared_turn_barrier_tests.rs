@@ -45,64 +45,7 @@ fn prepare(f: &Fixture, prior: &TurnRecord) -> Result<PreparedInputEvidence> {
         prior,
         true,
         None,
-        &InputEvidenceBudgetLedger::new(Default::default())?,
     )
-}
-
-#[test]
-fn turn_barrier_command_admits_before_digest_and_retains_original_material() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-
-    let f = Fixture::new()?;
-    let mut prior = start_turn(&f, true)?;
-    prior.tool_execution_ids = vec!["quoted \\\"{}[]:,".repeat(256); 8];
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let phase = ResourceReadMaterial::new(&ledger, &f.scope)?;
-    let before = phase.finish()?;
-    let prepared = phase.read(|| {
-        PreparedInputEvidence::turn_barrier(
-            f.scope.clone(),
-            "admitted-barrier".into(),
-            f.at,
-            &prior,
-            true,
-            None,
-            &ledger,
-        )
-    })?;
-    let after = phase.finish()?;
-    assert!(after.0 > before.0 && after.1 > before.1);
-    let retained = prepared.original_material.as_ref().unwrap().clone();
-    drop(phase);
-    drop(prepared);
-    assert!(ledger.report()?.observed_bytes > 0);
-    drop(retained);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-
-    for limits in [(before.0, 65_536), (64 * 1024 * 1024, before.1)] {
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &f.scope, limits.0, limits.1)?;
-        let error = phase
-            .read(|| {
-                PreparedInputEvidence::turn_barrier(
-                    f.scope.clone(),
-                    "refused-barrier".into(),
-                    f.at,
-                    &prior,
-                    true,
-                    None,
-                    &ledger,
-                )
-            })
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("ResourceExhausted"),
-            "{error:#}"
-        );
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-    }
-    Ok(())
 }
 
 #[test]

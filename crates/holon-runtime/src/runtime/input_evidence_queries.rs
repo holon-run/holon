@@ -99,14 +99,12 @@ impl InputQueryCoverage {
 
     pub(crate) fn for_selection(&self, selection: &InputQuerySelection) -> Result<Self> {
         self.validate_selection(selection)?;
-        crate::diagnostics::resource_io::admit_cloned_value(selection)?;
         let mut born = BTreeMap::new();
         if let Some(after) = selection.birth_after {
             for (seq, key) in self
                 .born
                 .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
             {
-                crate::diagnostics::resource_io::admit_cloned_value(&(seq, key))?;
                 born.insert(*seq, key.clone());
             }
         }
@@ -137,8 +135,6 @@ pub(crate) struct OriginalInputQuerySource {
     base: Arc<InputQueryCoverage>,
     coverage: Arc<InputQueryCoverage>,
     ledger: InputEvidenceBudgetLedger,
-    material: Vec<Arc<BudgetViewGuard>>,
-    acquisition: crate::diagnostics::resource_io::ResourceReadMaterial,
     _roles: Option<super::super::input_query_roles::InputQueryRoles>,
 }
 
@@ -152,13 +148,6 @@ impl OriginalInputQuerySource {
             self.scope == *scope && self.ledger.same_ledger(ledger),
             "Input query source differs from original scope/ledger"
         );
-        ensure!(
-            !self.material.is_empty(),
-            "Input query source has no material"
-        );
-        for guard in &self.material {
-            guard.validate_owned_material_binding(scope, ledger, 0)?;
-        }
         self.coverage.validate()
     }
 
@@ -170,12 +159,8 @@ impl OriginalInputQuerySource {
         &self.base
     }
 
-    pub(crate) fn material(&self) -> &[Arc<BudgetViewGuard>] {
-        &self.material
-    }
-
-    pub(crate) fn acquisition(&self) -> &crate::diagnostics::resource_io::ResourceReadMaterial {
-        &self.acquisition
+    pub(crate) fn ledger(&self) -> &InputEvidenceBudgetLedger {
+        &self.ledger
     }
 }
 
@@ -184,9 +169,8 @@ impl OriginalInputQuerySource {
 pub(crate) struct CapturedBirthInputs {
     pub(crate) query: InputQueryCoverage,
     pub(crate) records: Vec<Arc<QualifiedInputEvidence>>,
-    _material: crate::diagnostics::resource_io::ResourceReadMaterial,
-    _source: crate::diagnostics::resource_io::ResourceReadMaterial,
-    _view: Arc<BudgetViewGuard>,
+    scope: InputEvidenceScope,
+    ledger: InputEvidenceBudgetLedger,
 }
 
 impl CapturedBirthInputs {
@@ -195,23 +179,16 @@ impl CapturedBirthInputs {
         scope: &InputEvidenceScope,
         ledger: &InputEvidenceBudgetLedger,
     ) -> Result<()> {
-        self._view
-            .validate_owned_material_binding(scope, ledger, 0)?;
-        self._material.finish()?;
-        self._source.finish()?;
+        ensure!(
+            self.scope == *scope && self.ledger.same_ledger(ledger),
+            "Input birth capture differs from expected scope/ledger"
+        );
         Ok(())
     }
 }
 
-#[cfg(holon_lib_test_shard = "a")]
-#[cfg(test)]
-#[path = "input_birth_reads_tests.rs"]
-mod birth_read_tests;
-
 impl ResidentInputEvidence {
     /// Product readers select qualified bodies from a complete birth interval.
-    /// A poll owns a fresh bounded acquisition, not another spend from the
-    /// original writer's allowance. A failed source still cannot be reused.
     pub(crate) fn capture_birth_inputs(
         &self,
         selection: &InputQuerySelection,
@@ -223,68 +200,45 @@ impl ResidentInputEvidence {
             selection.birth_after.is_some() && selection.required_keys.is_empty(),
             "Input birth reader requires an exact birth role"
         );
-        for guard in &self.query_material {
-            guard.validate_owned_material_binding(&self.scope, ledger, 0)?;
-        }
         ensure!(
             self.budget
                 .as_ref()
                 .is_some_and(|original| original.same_ledger(ledger)),
             "Input birth reader ledger differs"
         );
-        let source = self
-            .query_acquisition
-            .as_ref()
-            .context("Input birth reader omitted original acquisition")?;
-        source.finish()?;
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::new(ledger, &self.scope)?;
-        let (query, records, view) = material.read(|| {
-            let query = accepted.for_selection(selection)?;
-            let count = query
-                .born
-                .values()
-                .filter(|key| {
-                    matches!(
-                        key.family,
-                        InputEvidenceFamily::Message | InputEvidenceFamily::ToolExecution
-                    )
-                })
-                .count();
-            crate::diagnostics::resource_io::admit_owned_metadata(
-                u64::try_from(
-                    count
-                        .checked_mul(std::mem::size_of::<Arc<QualifiedInputEvidence>>())
-                        .context("Input birth vector size overflow")?,
-                )?,
-                count,
-            )?;
-            let mut records = Vec::with_capacity(count);
-            for key in query.born.values().filter(|key| {
+        let query = accepted.for_selection(selection)?;
+        let count = query
+            .born
+            .values()
+            .filter(|key| {
                 matches!(
                     key.family,
                     InputEvidenceFamily::Message | InputEvidenceFamily::ToolExecution
                 )
-            }) {
-                if let Some(record) = self.records.get(key) {
-                    ensure!(
-                        record.locator.scope == self.scope && record.locator.key == *key,
-                        "Input birth body locator differs"
-                    );
-                    records.push(record.clone());
-                } else if !self.coverage.unavailable.contains(key) {
-                    return Err(InputEvidenceReadError::NeedsPreparation(key.clone()).into());
-                }
+            })
+            .count();
+        let mut records = Vec::with_capacity(count);
+        for key in query.born.values().filter(|key| {
+            matches!(
+                key.family,
+                InputEvidenceFamily::Message | InputEvidenceFamily::ToolExecution
+            )
+        }) {
+            if let Some(record) = self.records.get(key) {
+                ensure!(
+                    record.locator.scope == self.scope && record.locator.key == *key,
+                    "Input birth body locator differs"
+                );
+                records.push(record.clone());
+            } else if !self.coverage.unavailable.contains(key) {
+                return Err(InputEvidenceReadError::NeedsPreparation(key.clone()).into());
             }
-            let view = ledger.register_view(&self.scope, InputMemoryCategory::Pins, &records)?;
-            Ok((query, records, view))
-        })?;
+        }
         Ok(CapturedBirthInputs {
             query,
             records,
-            _material: material,
-            _source: source.clone(),
-            _view: view,
+            scope: self.scope.clone(),
+            ledger: ledger.clone(),
         })
     }
 
@@ -311,16 +265,7 @@ impl ResidentInputEvidence {
             );
             return Ok(None);
         };
-        source.coverage = source.acquisition.read(|| {
-            let coverage = source.base.for_selection(&roles.selection)?;
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(
-                    std::mem::size_of::<InputQueryCoverage>() + 2 * std::mem::size_of::<usize>(),
-                )?,
-                1,
-            )?;
-            Ok(Arc::new(coverage))
-        })?;
+        source.coverage = Arc::new(source.base.for_selection(&roles.selection)?);
         source._roles = Some(roles);
         Ok(Some(source))
     }
@@ -333,39 +278,14 @@ impl ResidentInputEvidence {
             .budget
             .as_ref()
             .context("Input query source has no ledger")?;
-        // A new owner transaction is a new acquisition, not another spend
-        // against the previous cut. Its source must still have succeeded.
-        self.query_acquisition
-            .as_ref()
-            .context("Input query source has no acquisition")?
-            .finish()?;
-        let acquisition =
-            crate::diagnostics::resource_io::ResourceReadMaterial::new(ledger, &self.scope)?;
-        acquisition.read(|| {
-            crate::diagnostics::resource_io::admit_cloned_value(&self.scope)?;
-            let bytes = self
-                .query_material
-                .len()
-                .checked_mul(std::mem::size_of::<Arc<BudgetViewGuard>>())
-                .and_then(|bytes| {
-                    bytes.checked_add(std::mem::size_of::<OriginalInputQuerySource>())
-                })
-                .context("Input query source material overflow")?;
-            crate::diagnostics::resource_io::charge_owned_metadata(
-                u64::try_from(bytes)?,
-                self.query_material.len(),
-            )?;
-            let source = OriginalInputQuerySource {
-                scope: self.scope.clone(),
-                base: coverage.clone(),
-                coverage: coverage.clone(),
-                ledger: ledger.clone(),
-                material: self.query_material.clone(),
-                acquisition: acquisition.clone(),
-                _roles: None,
-            };
-            source.validate_binding(&self.scope, ledger)?;
-            Ok(Some(source))
-        })
+        let source = OriginalInputQuerySource {
+            scope: self.scope.clone(),
+            base: coverage.clone(),
+            coverage: coverage.clone(),
+            ledger: ledger.clone(),
+            _roles: None,
+        };
+        source.validate_binding(&self.scope, ledger)?;
+        Ok(Some(source))
     }
 }

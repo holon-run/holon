@@ -1,9 +1,6 @@
 //! Original local Stop leases survive caller loss and later metadata phases.
+use super::task_stop_effects::PublishedTaskStopEffects;
 use super::*;
-use super::{
-    input_evidence_budget::{BudgetViewGuard, InputMemoryCategory},
-    task_stop_effects::PublishedTaskStopEffects,
-};
 use crate::runtime_db::{
     task_snapshot::TaskDomainLoadRequest,
     task_stop::{
@@ -134,14 +131,7 @@ mod tests {
                     "completed"
                 }
             );
-            let scope = resident_input_evidence::InputEvidenceScope {
-                agent_id: "default".into(),
-                identity_incarnation: 1,
-            };
-            let (plans, _guard) = runtime
-                .inner
-                .task_stop_effects
-                .retained_plans(&runtime.inner.input_evidence_budget, &scope)?;
+            let plans = runtime.inner.task_stop_effects.retained_plans()?;
             assert!(
                 plans.is_empty(),
                 "positive terminal whole ACK must release only its original local plan"
@@ -169,29 +159,25 @@ impl LocalStopPhase {
     fn prepare(
         self,
         record: &TaskStopRecord,
-        request: &TaskDomainLoadRequest,
-        ledger: &input_evidence_budget::InputEvidenceBudgetLedger,
+        _request: &TaskDomainLoadRequest,
+        _ledger: &input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<Option<PreparedInputTransition>> {
         if !self.required(record) {
             return Ok(None);
         }
         Ok(Some(match self {
-            Self::Result => PreparedInputTransition::task_stop_result(record, request, ledger)?,
+            Self::Result => PreparedInputTransition::task_stop_result(record)?,
             Self::Monitor(joined) => PreparedInputTransition::task_stop_monitor_joined(
                 record,
                 crate::ids::audit_event_id(),
                 Utc::now(),
                 joined,
-                request,
-                ledger,
             )?,
             Self::Safe(action) => PreparedInputTransition::task_stop_safe_progress(
                 record,
                 crate::ids::audit_event_id(),
                 Utc::now(),
                 action,
-                request,
-                ledger,
             )?,
         }))
     }
@@ -220,30 +206,6 @@ impl RuntimeHandle {
             "current Stop preparation namespace differs"
         );
         let (mut load, _existing_selectors) = mutation.owner_task_load_request()?;
-        let metadata = input_evidence_budget::serialized_bytes(&requested.capture.required_keys)?
-            .checked_mul(4)
-            .context("Stop publication selectors overflow")?;
-        anyhow::ensure!(
-            metadata <= u64::try_from(load.byte_limit)?
-                && load
-                    .capture
-                    .required_keys
-                    .len()
-                    .checked_add(requested.capture.required_keys.len())
-                    .and_then(|n| n.checked_mul(4))
-                    .is_some_and(|n| n <= load.record_limit),
-            crate::runtime_db::task_snapshot::TaskSnapshotError::ResourceExhausted(
-                "Stop publication selectors"
-            )
-        );
-        let _selectors = self.inner.input_evidence_budget.register_owned_bytes(
-            &original.intent.task.scope,
-            InputMemoryCategory::Candidate,
-            input_evidence_budget::OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: metadata,
-            },
-        )?;
         load.capture
             .required_keys
             .extend(requested.capture.required_keys.iter().cloned());
@@ -294,13 +256,7 @@ impl RuntimeHandle {
             "standalone TaskStop original namespace differs"
         );
         let current = self.inner.runtime_db.transaction(|tx| {
-            load_task_stop_by_sequence_tx(
-                tx,
-                &original.intent.task.scope,
-                original.effect_seq,
-                request.byte_limit,
-                ledger,
-            )
+            load_task_stop_by_sequence_tx(tx, &original.intent.task.scope, original.effect_seq)
         })?;
         let actual = current
             .records
@@ -335,13 +291,7 @@ impl RuntimeHandle {
         } else {
             let _mutation = self.begin_mutation().await?;
             let current = self.inner.runtime_db.transaction(|tx| {
-                load_task_stop_by_sequence_tx(
-                    tx,
-                    &original.intent.task.scope,
-                    original.effect_seq,
-                    request.byte_limit,
-                    &self.inner.input_evidence_budget,
-                )
+                load_task_stop_by_sequence_tx(tx, &original.intent.task.scope, original.effect_seq)
             })?;
             let actual = current
                 .records
@@ -404,10 +354,7 @@ impl RuntimeHandle {
             .await
             .err();
         // Joining holds no mutation/SQLite lock and proves only the old monitor.
-        let physical = match published
-            .join_original(&self.inner.input_evidence_budget)
-            .await
-        {
+        let physical = match published.join_original().await {
             Ok(Some(joined)) => {
                 self.release_completed_task_handle_exact(
                     &original.intent.task.key.id,
@@ -435,18 +382,8 @@ impl RuntimeHandle {
         self.commit_local_task_stop_phase(&original, physical, &request)
             .await?;
         let continuation = if let Some(bridge) = &self.inner.host_bridge {
-            let source = self.inner.input_evidence_budget.register_task_stop_view(
-                &original.intent.task.scope,
-                InputMemoryCategory::Pins,
-                std::iter::once(&original),
-            )?;
-            super::continue_original_task_stop_metadata(
-                bridge,
-                original.clone(),
-                source,
-                request.clone(),
-            )
-            .await
+            super::continue_original_task_stop_metadata(bridge, original.clone(), request.clone())
+                .await
         } else {
             self.commit_local_task_stop_phase(
                 &original,
@@ -478,29 +415,22 @@ impl RuntimeHandle {
     pub(crate) async fn continue_original_task_stop_loaded_owned(
         &self,
         original: Arc<TaskStopRecord>,
-        source: Arc<BudgetViewGuard>,
         request: TaskDomainLoadRequest,
     ) -> Result<()> {
-        let _source = source;
         let Some(_plan) = self.inner.task_stop_effects.find_original(&original)? else {
             let bridge = self
                 .inner
                 .host_bridge
                 .as_ref()
                 .context("original Stop Host unavailable")?;
-            return super::continue_original_task_stop_metadata(bridge, original, _source, request)
-                .await;
+            return super::continue_original_task_stop_metadata(bridge, original, request).await;
         };
         if !original.progress.is_pending() {
             return self
                 .release_observed_task_stop_if_complete(&original, &request)
                 .await;
         }
-        let published = match self
-            .inner
-            .task_stop_effects
-            .resume_published(&original, &self.inner.input_evidence_budget)?
-        {
+        let published = match self.inner.task_stop_effects.resume_published(&original)? {
             Some(published) => published,
             None => {
                 if let Some(bridge) = &self.inner.host_bridge {
@@ -511,7 +441,6 @@ impl RuntimeHandle {
                         let result = super::continue_original_task_stop_metadata(
                             bridge,
                             current.shared_record(),
-                            _source,
                             request.clone(),
                         )
                         .await;
@@ -531,11 +460,7 @@ impl RuntimeHandle {
                             |reservation, current| {
                                 self.inner
                                     .task_stop_effects
-                                    .confirm_original_receipt_publication(
-                                        reservation,
-                                        current,
-                                        &self.inner.input_evidence_budget,
-                                    )
+                                    .confirm_original_receipt_publication(reservation, current)
                             },
                         )
                         .await
@@ -559,7 +484,6 @@ impl RuntimeHandle {
                                             .confirm_original_receipt_publication(
                                                 reservation,
                                                 current,
-                                                &self.inner.input_evidence_budget,
                                             )
                                     },
                                 )
@@ -574,11 +498,9 @@ impl RuntimeHandle {
                     mutation
                         .prepare_owner_task_request(&request.capture)
                         .await?;
-                    self.inner.task_stop_effects.confirm_published(
-                        &self.inner.mutation_owner,
-                        &original,
-                        &self.inner.input_evidence_budget,
-                    )?
+                    self.inner
+                        .task_stop_effects
+                        .confirm_published(&self.inner.mutation_owner, &original)?
                 }
             }
         };
@@ -594,10 +516,7 @@ impl RuntimeHandle {
             identity_incarnation: self.inner.identity_incarnation,
         };
         let ledger = &self.inner.input_evidence_budget;
-        let (plans, _selectors) = self
-            .inner
-            .task_stop_effects
-            .retained_plans(ledger, &scope)?;
+        let plans = self.inner.task_stop_effects.retained_plans()?;
         let mut failed = false;
         for plan in plans {
             if !plan.sql_finished() {
@@ -628,8 +547,7 @@ impl RuntimeHandle {
                     let original=observed.shared_record();
                     anyhow::ensure!(original.prepared==*plan.prepared() && original.intent==*plan.intent(),
                         "retained Host TaskStop immutable source differs");
-                    let source=ledger.register_task_stop_view(&scope,InputMemoryCategory::Pins,std::iter::once(&original))?;
-                    return Box::pin(self.continue_original_task_stop_loaded_owned(original,source,request)).await;
+                    return Box::pin(self.continue_original_task_stop_loaded_owned(original,request)).await;
                 }
                 // reserve_all reconciles the exact original witness/group;
                 // no live SQL attempt can cross this owned reservation.
@@ -643,7 +561,7 @@ impl RuntimeHandle {
                         |r|r.get(0),
                     ).optional()?;
                     if let Some(seq) = seq {
-                        return load_task_stop_by_sequence_tx(tx, &scope, seq, request.byte_limit, ledger).map(Some);
+                        return load_task_stop_by_sequence_tx(tx, &scope, seq).map(Some);
                     }
                     // Every successful initial Stop, including a canonical
                     // Task no-op, writes its effect and whole receipt together.
@@ -664,8 +582,7 @@ impl RuntimeHandle {
                 let original = observed.records.first().context("retained TaskStop exact source missing")?;
                 anyhow::ensure!(original.prepared == *plan.prepared() && original.intent == *plan.intent(),
                     "retained TaskStop exact immutable source differs");
-                let source = ledger.register_task_stop_view(&scope,InputMemoryCategory::Pins,std::iter::once(original))?;
-                Box::pin(self.continue_original_task_stop_loaded_owned(original.clone(),source,request)).await
+                Box::pin(self.continue_original_task_stop_loaded_owned(original.clone(),request)).await
             }.await;
             if let Err(error) = result {
                 tracing::warn!(original_nonce=%plan.prepared().command_nonce(),error=%error,

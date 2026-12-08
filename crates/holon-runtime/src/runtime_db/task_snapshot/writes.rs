@@ -16,37 +16,18 @@ pub(crate) struct TaskWriteBaselineStale {
     /// depending on this runtime type.
     #[source]
     reader_reprepare: holon_storage::ReaderReprepareRequested,
-    _guard: Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>,
 }
 
 impl TaskWriteBaselineStale {
     pub(in crate::runtime_db) fn new(
         scope: &InputEvidenceScope,
         request: &TaskDomainLoadRequest,
-        ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    ) -> Result<Self> {
-        use crate::runtime::input_evidence_budget::{
-            serialized_bytes, InputMemoryCategory, OwnedBytesEstimate,
-        };
-        let guard = ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: serialized_bytes(&(
-                    scope,
-                    &request.query,
-                    &request.capture.required_keys,
-                    &request.capture.recovery_source_ids,
-                ))? + 256,
-            },
-        )?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             scope: scope.clone(),
             request: request.clone(),
             reader_reprepare: holon_storage::ReaderReprepareRequested::new("task"),
-            _guard: guard,
-        })
+        }
     }
 }
 
@@ -137,7 +118,6 @@ impl PreparedTaskDefer {
         keys: &BTreeSet<TaskKey>,
         base: &ResidentTaskDomain,
         request: &TaskDomainLoadRequest,
-        material: &mut read_preparation::TaskReadMaterial<'_>,
     ) -> Result<Option<Self>> {
         if proof.original_recovery
             || base.scope() != &proof.scope
@@ -181,7 +161,7 @@ impl PreparedTaskDefer {
         {
             return Ok(None);
         }
-        let Some(coverage) = material.read_current_metadata(tx)? else {
+        let Some(coverage) = current_coverage(tx, &proof.scope)? else {
             return Ok(None);
         };
         if &coverage != published {
@@ -193,11 +173,9 @@ impl PreparedTaskDefer {
             &proof.scope,
             seed.as_deref(),
             before,
-            request,
-            material,
             false,
         )?;
-        let metadata = loader::result_metadata(tx, &proof.scope, result, request, 0, material)?;
+        let metadata = loader::result_metadata(tx, &proof.scope, result)?;
         if !matches!(
             dependency.relation,
             crate::runtime::resident_task::TaskResultDependencyRelation::QualifiedCurrent { .. }
@@ -209,9 +187,6 @@ impl PreparedTaskDefer {
         {
             return Ok(None);
         }
-        // A previously absent deadline and two decimal revision increases are
-        // the only possible growth. The read already admitted the base JSON.
-        material.charge_ids(128, 0)?;
         Ok(Some(Self {
             coverage,
             key: key.clone(),
@@ -312,7 +287,6 @@ fn prepare(
         "Task write scope retired"
     );
     let seed = binding(tx, scope)?;
-    lengths(tx, keys, None)?;
     let mut before = BTreeMap::new();
     for key in keys {
         ensure!(!key.id.is_empty(), "empty Task write target");
@@ -360,7 +334,7 @@ pub(crate) fn preflight_task_write_snapshot_tx(
     );
     preflight_original(tx, &proof.scope, request, proof.original_recovery)
 }
-/// Budget rejection in the original read-only preflight precedes business SQL.
+/// Preflight in the original read-only view precedes business SQL.
 pub(crate) fn preflight_task_write_snapshot_with_budget_tx(
     tx: &Transaction<'_>,
     proof: &TaskWriteProof,
@@ -377,34 +351,7 @@ pub(crate) fn preflight_task_write_snapshot_with_budget_tx(
         request,
         proof.original_recovery,
         budget,
-        None,
     )
-}
-/// Every selected metadata/body allowance is checked before the loader decodes it.
-pub(crate) fn preflight_task_write_snapshot_with_memory_budget_tx(
-    tx: &Transaction<'_>,
-    proof: &TaskWriteProof,
-    request: &TaskDomainLoadRequest,
-    budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    memory_budget: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
-) -> Result<TaskBootstrapSnapshot> {
-    match memory_budget {
-        Some(memory) => {
-            ensure!(
-                current_revision(tx, &proof.scope)?.unwrap_or(1) == proof.base_revision,
-                "Task proof base changed"
-            );
-            loader::preflight_original_with_budget(
-                tx,
-                &proof.scope,
-                request,
-                proof.original_recovery,
-                budget,
-                Some(memory),
-            )
-        }
-        None => preflight_task_write_snapshot_with_budget_tx(tx, proof, request, budget),
-    }
 }
 
 /// Dynamic short re-verification for a prepared reader baseline. Adoption
@@ -497,11 +444,9 @@ pub(crate) fn register_task_writes_tx(
         None,
         None,
         None,
-        None,
-        None,
     )
 }
-/// Production original writer; guards for proof/selection remain caller-owned.
+/// Production original writer.
 pub(crate) fn register_task_writes_with_budget_tx(
     tx: &Transaction<'_>,
     proof: &TaskWriteProof,
@@ -520,8 +465,6 @@ pub(crate) fn register_task_writes_with_budget_tx(
         None,
         None,
         None,
-        None,
-        None,
     )
 }
 /// Test-only original writer: production stop observation now registers the
@@ -534,7 +477,6 @@ pub(crate) fn register_task_writes_with_stop_observation_tx(
     final_state: &AgentState,
     request: &TaskDomainLoadRequest,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    memory_budget: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
     inserted: &crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>,
 ) -> Result<CommittedTaskFacts> {
     inserted.validate_scope_tx(tx, &proof.scope)?;
@@ -545,9 +487,7 @@ pub(crate) fn register_task_writes_with_stop_observation_tx(
         final_state,
         request,
         Some(budget),
-        memory_budget,
         Some(inserted),
-        None,
         None,
         None,
     )
@@ -562,7 +502,6 @@ pub(crate) fn register_task_writes_with_stop_result_observation_tx(
     final_state: &AgentState,
     request: &TaskDomainLoadRequest,
     budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    memory_budget: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
     result: &crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>,
 ) -> Result<CommittedTaskFacts> {
     result.validate_presence_tx(tx)?;
@@ -577,37 +516,8 @@ pub(crate) fn register_task_writes_with_stop_result_observation_tx(
         final_state,
         request,
         Some(budget),
-        memory_budget,
         None,
         Some(result),
-        None,
-        None,
-    )
-}
-
-/// Child terminal Source and all selected Status companions share one allowance.
-/// The original W1 proof remains the sole Task write authority.
-pub(in crate::runtime_db) fn register_original_task_writes_using_material_tx(
-    tx: &Transaction<'_>,
-    proof: &TaskWriteProof,
-    actual: &BTreeSet<TaskKey>,
-    state: &AgentState,
-    request: &TaskDomainLoadRequest,
-    ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
-) -> Result<CommittedTaskFacts> {
-    material.validate_original_allowance(proof.scope(), request, ledger)?;
-    register_task_writes_inner(
-        tx,
-        proof,
-        actual,
-        state,
-        request,
-        Some(ledger),
-        None,
-        None,
-        None,
-        Some(material),
         None,
     )
 }
@@ -622,10 +532,8 @@ impl TaskWriteProof {
         state: &AgentState,
         request: &TaskDomainLoadRequest,
         ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        material: &mut read_preparation::TaskReadMaterial<'_>,
         inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     ) -> Result<CommittedTaskFacts> {
-        material.validate_original_allowance(self.scope(), request, ledger)?;
         if let Some(inserted) = inserted {
             inserted.validate_scope_tx(tx, self.scope())?;
         }
@@ -636,10 +544,8 @@ impl TaskWriteProof {
             state,
             request,
             Some(ledger),
-            None,
             inserted,
             None,
-            Some(material),
             Some(baseline),
         )
     }
@@ -652,10 +558,8 @@ fn register_task_writes_inner(
     final_state: &AgentState,
     request: &TaskDomainLoadRequest,
     budget: Option<&crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
-    memory_budget: Option<&mut crate::runtime_db::dispatch_memory::DispatchMemoryTransactionBudget>,
     inserted: Option<&crate::runtime_db::task_stop::TaskStopInsertedObservation<'_, '_>>,
     result: Option<&crate::runtime_db::task_stop::TaskStopResultObservation<'_, '_>>,
-    mut material: Option<&mut read_preparation::TaskReadMaterial<'_>>,
     baseline: Option<TaskCurrentSnapshot>,
 ) -> Result<CommittedTaskFacts> {
     let mut finalize_stage = crate::diagnostics::attribution::TASK_WRITE_DELTA_FINALIZE.start();
@@ -677,7 +581,6 @@ fn register_task_writes_inner(
             .all(|k| proof.before.contains_key(k)),
         "Task actual writes exceed pre-SQL proof"
     );
-    lengths(tx, actual_final_keys, Some(request))?;
     let mut changed = false;
     let mut removals = BTreeMap::new();
     let mut replacements = BTreeMap::new();
@@ -688,17 +591,6 @@ fn register_task_writes_inner(
     let seed = binding(tx, &proof.scope)?;
     for key in actual_final_keys {
         let before = proof.before.get(key).expect("proof keys checked");
-        if baseline.is_some() {
-            // Replacements bypass the selected-body loader, so admit their
-            // original completion material before reading canonical bodies.
-            material
-                .as_deref_mut()
-                .context("incremental Task finalizer requires original material")?
-                .charge_record(
-                    key,
-                    checkpoint_material_size_on(tx, key)?.unwrap_or_default(),
-                )?;
-        }
         let after = stored_on(tx, &proof.scope.agent_id, key)?;
         match after {
             Some(after) => {
@@ -759,21 +651,9 @@ fn register_task_writes_inner(
             baseline,
             replacements,
             request,
-            material.context("incremental Task finalizer requires original material")?,
             budget,
             inserted,
             result,
-        )?
-    } else if let Some(material) = material {
-        loader::publish_using_material(
-            tx,
-            &proof.scope,
-            request,
-            proof.original_recovery,
-            budget,
-            inserted,
-            result,
-            material,
         )?
     } else {
         match budget {
@@ -783,7 +663,6 @@ fn register_task_writes_inner(
                 request,
                 proof.original_recovery,
                 Some(budget),
-                memory_budget,
                 inserted,
                 result,
             )?,

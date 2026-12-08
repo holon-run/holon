@@ -228,7 +228,7 @@ async fn cold_recovery_borrows_write_set_and_retains_original_plan_until_last_ho
     let (_, preparation) = runtime
         .prepare_work_plan_file(&mut record, Some("ORIGINAL_RECOVERY_PLAN_BODY"))
         .await?;
-    let material = Arc::downgrade(&preparation.material_for_test());
+    let weak_prep = Arc::downgrade(&preparation);
     let mut mutation = runtime.begin_mutation().await?;
     mutation.attach_plan_preparation(preparation.clone())?;
     let facts = Arc::new(mutation.facts(PostCommitEffects {
@@ -245,8 +245,6 @@ async fn cold_recovery_borrows_write_set_and_retains_original_plan_until_last_ho
         )?],
         ..Default::default()
     }));
-    let ledger = &runtime.inner.input_evidence_budget;
-    let before = ledger.report()?.observed_bytes;
     let first = facts.clone();
     let last = first.clone();
     let effects = last.external_effects();
@@ -285,16 +283,12 @@ async fn cold_recovery_borrows_write_set_and_retains_original_plan_until_last_ho
         effects.audit_events.as_ptr(),
         facts.effects.audit_events.as_ptr()
     );
-    assert_eq!(ledger.report()?.observed_bytes, before);
     drop((facts, preparation, mutation));
-    let held = ledger.report()?.observed_bytes;
-    assert!(material.upgrade().is_some());
+    assert!(weak_prep.upgrade().is_some());
     drop(first);
-    assert!(material.upgrade().is_some());
-    assert_eq!(ledger.report()?.observed_bytes, held);
+    assert!(weak_prep.upgrade().is_some());
     drop(last);
-    assert!(material.upgrade().is_none());
-    assert!(ledger.report()?.observed_bytes < held);
+    assert!(weak_prep.upgrade().is_none());
     runtime.join_owned_mutations().await?;
     Ok(())
 }

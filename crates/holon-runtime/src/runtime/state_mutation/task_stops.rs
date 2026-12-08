@@ -1,7 +1,4 @@
 //! Typed Stop ACKs retain their original result before notification awaits.
-use super::super::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputMemoryCategory, OwnedBytesEstimate,
-};
 use super::*;
 use crate::runtime_db::{
     input_mutation_receipts::{InputMutationFamily, InputMutationResult, TaskStopReceiptBinding},
@@ -11,11 +8,9 @@ use crate::runtime_db::{
 
 pub(in crate::runtime) struct TaskStopInitialRead {
     pub(in crate::runtime) binding: TaskStopReceiptBinding,
-    _material: Arc<BudgetViewGuard>,
 }
 pub(in crate::runtime) struct TaskStopPhaseRead {
     pub(in crate::runtime) ack: Box<TaskStopPhaseAck>,
-    _material: Arc<BudgetViewGuard>,
 }
 impl RuntimeMutation {
     /// The initial command cannot signal, admit its Result, or delete a child.
@@ -31,22 +26,7 @@ impl RuntimeMutation {
                 && original.task.scope == self.input_evidence_scope(),
             "initial TaskStop adapter namespace differs"
         );
-        // The descriptor is held by the original command budget across SQL.
-        let task_id = original.task.key.id.as_str();
-        let bytes = serialized_bytes(&task_id)?;
-        let address = self
-            .runtime
-            .inner
-            .input_evidence_budget
-            .register_owned_bytes(
-                &self.input_evidence_scope(),
-                InputMemoryCategory::Candidate,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: bytes,
-                },
-            )?;
-        let task_id = task_id.to_owned();
+        let task_id = original.task.key.id.clone();
         let (commit, result) = self.commit_prepared_input_with_result(prepared).await?;
         let InputMutationResult::Task {
             task_id: actual,
@@ -60,25 +40,8 @@ impl RuntimeMutation {
             actual == task_id && binding.scope == self.input_evidence_scope(),
             "initial TaskStop ACK differs from the original Task"
         );
-        let guard = self
-            .runtime
-            .inner
-            .input_evidence_budget
-            .register_owned_bytes(
-                &binding.scope,
-                InputMemoryCategory::Pins,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: serialized_bytes(&binding)?,
-                },
-            )?;
-        let result = TaskStopInitialRead {
-            binding,
-            _material: guard,
-        };
-        drop(address);
         self.runtime.apply_transition_commit(commit).await;
-        Ok(result)
+        Ok(TaskStopInitialRead { binding })
     }
 
     /// Sparse or retired phases must use the original owner's metadata actor.
@@ -95,25 +58,8 @@ impl RuntimeMutation {
             ack.install_mode == TaskStopPhaseInstallMode::Current,
             "Ready TaskStop adapter received a sparse ACK"
         );
-        // SQL/replay guards remain in commit until the returned ACK is observed.
-        let guard = self
-            .runtime
-            .inner
-            .input_evidence_budget
-            .register_owned_bytes(
-                &self.input_evidence_scope(),
-                InputMemoryCategory::Pins,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: serialized_bytes(ack.as_ref())?,
-                },
-            )?;
-        let result = TaskStopPhaseRead {
-            ack,
-            _material: guard,
-        };
         self.runtime.apply_transition_commit(commit).await;
-        Ok(result)
+        Ok(TaskStopPhaseRead { ack })
     }
 }
 
@@ -189,7 +135,6 @@ mod tests {
     async fn initial_stop_adapter_publishes_original_ack_before_any_signal_and_phase_replays_once(
     ) -> Result<()> {
         let (_home, runtime, task) = fixture().await?;
-        let ledger = &runtime.inner.input_evidence_budget;
         let (cancel, mut cancel_rx) = oneshot::channel();
         let (force, mut force_rx) = oneshot::channel();
         let cancel = SharedControlSignal::new(cancel);
@@ -219,7 +164,6 @@ mod tests {
             runtime.inner.mutation_owner.owner_epoch(),
             None,
             runtime.now(),
-            ledger,
         )?;
         let prepare = || {
             PreparedInputTransition::task(
@@ -249,7 +193,6 @@ mod tests {
             force_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        let (load, _load_guard) = mutation.owner_task_load_request()?;
         let phase = || {
             PreparedInputTransition::task_stop_safe_progress(
                 record,
@@ -258,8 +201,6 @@ mod tests {
                 crate::runtime_db::task_stop::TaskStopProgressAction::PhysicalAttention {
                     reason: "fixture has no attached monitor".into(),
                 },
-                &load,
-                ledger,
             )
         };
         // Freeze once: retries must not obtain a new clock or intent digest.
@@ -271,8 +212,6 @@ mod tests {
             crate::runtime_db::task_stop::TaskStopProgressAction::PhysicalAttention {
                 reason: "fixture has no attached monitor".into(),
             },
-            &load,
-            ledger,
         )?;
         let first = mutation.commit_current_task_stop_phase(first).await?;
         let revision = mutation.capture_tasks(&request)?.coverage.revision;

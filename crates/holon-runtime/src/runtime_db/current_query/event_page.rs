@@ -34,7 +34,6 @@ pub struct PreparedEventPage {
     pub next_after_seq: Option<u64>,
     #[cfg(any(test, feature = "http-test-support"))]
     pub costs: EventPageCosts,
-    _material: Vec<Arc<BudgetViewGuard>>,
 }
 
 #[cfg(any(test, feature = "http-test-support"))]
@@ -49,26 +48,14 @@ pub fn append_qualified_event_for_fixture(
         input_evidence_snapshot::native_birth::NativeInputWriteProof,
     };
     db.transaction(|tx| {
-        let mut native = NativeInputWriteProof::prepare_tx(
-            tx,
-            scope,
-            ledger,
-            (4 * 1024 * 1024, 4096),
-            None,
-            |_| Ok(()),
-        )?
-        .context("Native Event source")?;
-        let current = native
-            .with_input_phase(tx, ledger, None, |material| {
-                OriginalCurrentWrites::prepare(tx, scope, material, |visit| {
-                    visit(CurrentFamily::Event, &event.id)
-                })
-            })?
-            .context("Current source")?;
+        let native = NativeInputWriteProof::prepare_tx(tx, scope, |_| Ok(()))?
+            .context("Native Event source")?;
+        let current = OriginalCurrentWrites::prepare(tx, scope, ledger, |visit| {
+            visit(CurrentFamily::Event, &event.id)
+        })?
+        .context("Current source")?;
         crate::runtime_db::evidence::append_audit_event_tx(tx, Some(&scope.agent_id), event)?;
-        let current = native.with_input_phase(tx, ledger, None, |material| {
-            current.finish(material, |visit| visit(CurrentFamily::Event, &event.id))
-        })?;
+        let current = current.finish(|visit| visit(CurrentFamily::Event, &event.id))?;
         let mut effects = crate::runtime_db::transitions::PostCommitEffects::default();
         for record in current.records() {
             if let CurrentRecord::Event(event) = record.record() {
@@ -76,7 +63,7 @@ pub fn append_qualified_event_for_fixture(
             }
         }
         effects.current_read_writes = Some(current);
-        native.finish_delta_tx(tx, &mut effects.input_evidence_delta, ledger, None)?;
+        native.finish_delta_tx(tx, &mut effects.input_evidence_delta)?;
         Ok(effects)
     })
 }
@@ -126,21 +113,6 @@ pub(crate) fn prepare_event_page_with_scan(
             i64::try_from(seq).context("audit event upper cursor exceeds SQLite integer range")
         })
         .transpose()?;
-    let limits = ledger.limits();
-    let mut material = InputReadMaterial::new(
-        scope,
-        ledger,
-        (
-            usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("Event query byte limit overflow")?,
-            )?,
-            usize::try_from(limits.record_limit)?,
-        ),
-        None,
-    )?;
     let active = tx.query_row(
         "SELECT status='active' AND json_extract(payload_json,'$.agent_id')=?1 AND CASE WHEN json_type(payload_json,'$.incarnation') IS NULL THEN 1 WHEN json_type(payload_json,'$.incarnation')='integer' THEN json_extract(payload_json,'$.incarnation') END=?2 AND json_extract(payload_json,'$.status')=status FROM agent_identities WHERE agent_id=?1",
         params![scope.agent_id, scope.identity_incarnation], |row| row.get::<_, bool>(0),
@@ -219,13 +191,12 @@ pub(crate) fn prepare_event_page_with_scan(
             costs.scanned += 1;
             costs.payload_bytes += payload.len();
             let body = decode_body(
-                tx,
                 scope,
+                ledger,
                 CurrentFamily::Event,
                 id,
                 payload,
                 None,
-                &mut material,
                 Some(&mut costs),
             )?;
             costs.decoded += 1;
@@ -245,8 +216,6 @@ pub(crate) fn prepare_event_page_with_scan(
                 has_more = true;
                 break;
             }
-            material
-                .observe_native_footprint(std::mem::size_of::<Arc<OwnedCurrentRecord>>() + 64, 1)?;
             events.push(body);
         }
     }
@@ -255,7 +224,6 @@ pub(crate) fn prepare_event_page_with_scan(
     costs.vm_steps = statement.get_status(rusqlite::StatementStatus::VmStep);
     costs.sorts = statement.get_status(rusqlite::StatementStatus::Sort);
     tracing::debug!(?costs, "finite Event page costs");
-    let guards = material.into_guards();
     Ok(PreparedEventPage {
         events,
         cursor_seq,
@@ -270,7 +238,6 @@ pub(crate) fn prepare_event_page_with_scan(
             .flatten(),
         #[cfg(any(test, feature = "http-test-support"))]
         costs,
-        _material: guards,
     })
 }
 

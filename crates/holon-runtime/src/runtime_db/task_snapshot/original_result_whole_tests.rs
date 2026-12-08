@@ -114,13 +114,8 @@ fn original_whole_result_admit_uses_invalid_observation_without_foreign_body_or_
             }
             Ok(())
         })?;
-        assert!(ledger.report()?.observed_bytes > 0);
         drop(value);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        let InputMutationExecution::Replayed {
-            receipt: replayed,
-            _material_budget_views,
-        } = db
+        let InputMutationExecution::Replayed { receipt: replayed } = db
             .transitions_in_scope(&scope())
             .commit_prepared_transition_with_work_request_and_memory_budget(
                 &original,
@@ -137,8 +132,6 @@ fn original_whole_result_admit_uses_invalid_observation_without_foreign_body_or_
         };
         assert_eq!(replayed, receipt);
         drop(replayed);
-        drop(_material_budget_views);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -259,15 +252,9 @@ fn invalid_only_whole_receipt_rechecks_legal_task_completion_and_replays_origina
                 &request(),
             )?,
     );
-    let InputMutationExecution::Replayed {
-        receipt: replayed,
-        _material_budget_views,
-    } = execute()?
-    else {
+    let InputMutationExecution::Replayed { receipt: replayed } = execute()? else {
         panic!("original invalid-only replay")
     };
     assert_eq!(replayed, receipt);
-    drop(_material_budget_views);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

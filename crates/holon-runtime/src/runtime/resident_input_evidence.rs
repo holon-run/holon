@@ -1,9 +1,6 @@
 //! Qualified, bounded input/evidence allocations. No storage capability lives here.
 
-use super::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-    OwnedBytesEstimate,
-};
+use super::input_evidence_budget::InputEvidenceBudgetLedger;
 use crate::{
     domain::execution_protocol::{
         ExecutionAttempt, ExecutionAttemptState, ExecutionOutcomeRecord, WorkItemExecutionRecord,
@@ -588,8 +585,6 @@ impl CommittedInputEvidenceDelta {
 #[derive(Debug, Clone)]
 pub(crate) struct ResidentInputEvidence {
     query: Option<Arc<InputQueryCoverage>>,
-    query_material: Vec<Arc<BudgetViewGuard>>,
-    query_acquisition: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     output_recall_roots: BTreeSet<InputEvidenceKey>,
     output_recall_task: Option<super::resident_task::TaskFactLocator>,
     scope: InputEvidenceScope,
@@ -599,18 +594,15 @@ pub(crate) struct ResidentInputEvidence {
     /// this snapshot; selector/limit (and output) changes fail the equality check.
     window_projection: Option<Arc<Vec<InputWindowCoverage>>>,
     budget: Option<InputEvidenceBudgetLedger>,
-    budget_views: Vec<Arc<BudgetViewGuard>>,
     /// Key set proven by this instance's last full validation. A published
     /// instance is immutable until `with_committed` clones it, so the cache is
     /// exact evidence of prior validation, never a substitute for it.
     validated_keys: Option<Arc<BTreeSet<InputEvidenceKey>>>,
-    validated_metadata_bytes: Option<u64>,
 }
 /// This object retains selected allocations, not the domain map or published root.
 #[derive(Debug)]
 pub(crate) struct CapturedInputEvidence {
     pub query: Option<Arc<InputQueryCoverage>>,
-    pub query_acquisition: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     #[cfg(test)]
     pub selected_completion_brief_ids: BTreeSet<String>,
     #[cfg(test)]
@@ -620,7 +612,6 @@ pub(crate) struct CapturedInputEvidence {
     pub execution: ExecutionInputCoverage,
     pub scope: InputEvidenceScope,
     pub budget: Option<InputEvidenceBudgetLedger>,
-    pub budget_views: Vec<Arc<BudgetViewGuard>>,
     pub windows: Vec<InputWindowCoverage>,
     pub records: Vec<Arc<QualifiedInputEvidence>>,
     pub unavailable: BTreeSet<InputEvidenceKey>,
@@ -638,70 +629,6 @@ pub(crate) enum InputEvidenceReadError {
     WindowNotPrepared,
 }
 impl CapturedInputEvidence {
-    pub(crate) fn selected_material_estimate(&self) -> Result<(u64, usize)> {
-        if let Some(material) = &self.query_acquisition {
-            material.finish()?;
-        }
-        let mut bytes = serialized_bytes(&(
-            &self.scope,
-            &self.windows,
-            &self.unavailable,
-            &self.turn_transcript_keys,
-            &self.message_turn_keys,
-            &self.recovery_source_absences,
-            &self.execution,
-        ))?;
-        if let Some(query) = &self.query {
-            bytes = bytes
-                .checked_add(serialized_bytes(query)?)
-                .context("selected Input query material bytes overflow")?;
-        }
-        let mut count = self
-            .records
-            .len()
-            .checked_add(self.windows.len())
-            .and_then(|n| n.checked_add(self.unavailable.len()))
-            .and_then(|n| n.checked_add(self.turn_transcript_keys.len()))
-            .and_then(|n| n.checked_add(self.message_turn_keys.len()))
-            .and_then(|n| n.checked_add(self.recovery_source_absences.len()))
-            .and_then(|n| n.checked_add(self.execution.metadata_count()))
-            .and_then(|n| {
-                n.checked_add(
-                    self.query
-                        .as_ref()
-                        .map_or(0, |q| q.required_keys.len() + q.born.len()),
-                )
-            })
-            .context("selected Input material count overflow")?;
-        for window in &self.windows {
-            count = count
-                .checked_add(window.keys.len())
-                .context("selected Input window count overflow")?;
-        }
-        for keys in self.turn_transcript_keys.values() {
-            count = count
-                .checked_add(keys.len())
-                .context("selected Input frontier count overflow")?;
-        }
-        for proof in self.recovery_source_absences.values() {
-            count = count
-                .checked_add(proof.absent.len())
-                .context("selected Input absence count overflow")?;
-        }
-        bytes = bytes
-            .checked_add(u64::try_from(
-                count
-                    .checked_mul(256)
-                    .context("selected Input metadata slots overflow")?,
-            )?)
-            .context("selected Input metadata bytes overflow")?;
-        for record in &self.records {
-            bytes = bytes
-                .checked_add(u64::try_from(record.resident_bytes)?)
-                .context("selected Input body material overflow")?;
-        }
-        Ok((bytes, count))
-    }
     /// Authority validation only. Unknown/pruned/unqualified keys never become
     /// None through this proof; ordinary lookup remains strict.
     pub(crate) fn reject_proven_missing_recovery_source(
@@ -750,11 +677,9 @@ impl CapturedInputEvidence {
         family: InputEvidenceFamily,
         id: &str,
     ) -> Result<Option<&Arc<QualifiedInputEvidence>>> {
-        crate::diagnostics::resource_io::check_active()?;
         if let Some(record) = self.find_address(family, id) {
             return Ok(record);
         }
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&(family, id))?;
         Err(InputEvidenceReadError::NeedsPreparation(InputEvidenceKey::new(family, id)).into())
     }
     fn find_address(
@@ -876,15 +801,13 @@ impl ResidentInputEvidence {
         records: Vec<Arc<QualifiedInputEvidence>>,
         coverage: InputEvidenceCoverage,
     ) -> Result<Self> {
-        Self::bootstrap_with_query(scope, records, coverage, None, Vec::new(), None)
+        Self::bootstrap_with_query(scope, records, coverage, None)
     }
     pub(crate) fn bootstrap_with_query(
         scope: InputEvidenceScope,
         records: Vec<Arc<QualifiedInputEvidence>>,
         coverage: InputEvidenceCoverage,
         query: Option<InputQueryCoverage>,
-        query_material: Vec<Arc<BudgetViewGuard>>,
-        query_acquisition: Option<crate::diagnostics::resource_io::ResourceReadMaterial>,
     ) -> Result<Self> {
         ensure!(
             scope.identity_incarnation > 0 && !scope.agent_id.is_empty(),
@@ -907,8 +830,6 @@ impl ResidentInputEvidence {
         }
         let mut result = Self {
             query: query.map(Arc::new),
-            query_material,
-            query_acquisition,
             output_recall_roots: BTreeSet::new(),
             output_recall_task: None,
             scope,
@@ -916,141 +837,14 @@ impl ResidentInputEvidence {
             coverage,
             window_projection: None,
             budget: None,
-            budget_views: Vec::new(),
             validated_keys: None,
-            validated_metadata_bytes: None,
         };
         result.trim_and_validate()?;
         Ok(result)
     }
-    /// Observation guards own no evidence. The real domain/capture owns the
-    /// allocations and the ledger keeps only Weak references to them.
     pub(crate) fn with_budget(mut self, budget: InputEvidenceBudgetLedger) -> Result<Self> {
-        for guard in &self.query_material {
-            guard.validate_owned_material_binding(&self.scope, &budget, 0)?;
-        }
         self.budget = Some(budget);
-        self.refresh_budget_views()?;
         Ok(self)
-    }
-
-    fn record_closure(
-        &self,
-        roots: BTreeSet<InputEvidenceKey>,
-    ) -> Result<BTreeSet<InputEvidenceKey>> {
-        let mut selected = roots;
-        let mut pending = VecDeque::from_iter(selected.iter().cloned());
-        while let Some(key) = pending.pop_front() {
-            if let Some(record) = self.records.get(&key) {
-                for child in self.references(record)? {
-                    if selected.insert(child.clone()) {
-                        pending.push_back(child);
-                    }
-                }
-            }
-        }
-        Ok(selected)
-    }
-
-    fn refresh_budget_views(&mut self) -> Result<()> {
-        let Some(budget) = &self.budget else {
-            return Ok(());
-        };
-        let mut strict_current = self.coverage.mandatory_roots.clone();
-        strict_current.extend(
-            self.coverage
-                .execution
-                .required_body_keys(&self.coverage.mandatory_roots),
-        );
-        let mut current_roots = strict_current.clone();
-        current_roots.extend(
-            self.coverage
-                .selected_completion_brief_ids
-                .iter()
-                .map(|id| InputEvidenceKey::new(InputEvidenceFamily::Brief, id)),
-        );
-        let current = self.completion_closure(
-            current_roots,
-            strict_current,
-            &self.coverage.selected_completion_brief_ids,
-            self.coverage.record_limit,
-        )?;
-        let history = self.record_closure(
-            self.coverage
-                .windows
-                .iter()
-                .flat_map(|window| window.keys.iter().cloned())
-                .chain(self.output_recall_roots.iter().cloned())
-                .collect(),
-        )?;
-        let records = |keys: BTreeSet<InputEvidenceKey>| {
-            keys.into_iter()
-                .filter_map(|key| self.records.get(&key).cloned())
-                .collect::<Vec<_>>()
-        };
-        let views = vec![
-            budget.register_view(&self.scope, InputMemoryCategory::Current, &records(current))?,
-            budget.register_view(&self.scope, InputMemoryCategory::History, &records(history))?,
-            budget.register_owned_bytes(
-                &self.scope,
-                InputMemoryCategory::Current,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: self.metadata_estimate_bytes()?,
-                },
-            )?,
-        ];
-        self.budget_views = views;
-        Ok(())
-    }
-
-    fn metadata_estimate_bytes(&self) -> Result<u64> {
-        if self.validated_keys.is_some() {
-            if let Some(bytes) = self.validated_metadata_bytes {
-                return Ok(bytes);
-            }
-        }
-        self.compute_metadata_estimate_bytes()
-    }
-
-    fn compute_metadata_estimate_bytes(&self) -> Result<u64> {
-        let nodes = self
-            .records
-            .len()
-            .checked_mul(std::mem::size_of::<(
-                InputEvidenceKey,
-                Arc<QualifiedInputEvidence>,
-            )>())
-            .ok_or_else(|| anyhow::anyhow!("input metadata estimate overflow"))?;
-        let recall_task_bytes = serialized_bytes(&self.output_recall_task)?;
-        let validated_key_bytes = self
-            .validated_keys
-            .as_deref()
-            .map(serialized_bytes)
-            .transpose()?
-            .unwrap_or(0);
-        let query_bytes = self
-            .query
-            .as_deref()
-            .map(serialized_bytes)
-            .transpose()?
-            .unwrap_or(0);
-        let window_projection_bytes = self
-            .window_projection
-            .as_deref()
-            .map(serialized_bytes)
-            .transpose()?
-            .unwrap_or(0);
-        Ok(serialized_bytes(&self.coverage)?
-            .checked_add(query_bytes)
-            .context("Input query metadata estimate overflow")?
-            .checked_add(serialized_bytes(&self.output_recall_roots)?)
-            .and_then(|bytes| bytes.checked_add(recall_task_bytes))
-            .and_then(|bytes| bytes.checked_add(validated_key_bytes))
-            .and_then(|bytes| bytes.checked_add(window_projection_bytes))
-            .and_then(|bytes| bytes.checked_add(nodes as u64))
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>() as u64))
-            .ok_or_else(|| anyhow::anyhow!("input metadata estimate overflow"))?)
     }
 
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
@@ -1058,9 +852,6 @@ impl ResidentInputEvidence {
     }
     pub(crate) fn belongs_to(&self, scope: &InputEvidenceScope) -> bool {
         &self.scope == scope
-    }
-    pub(crate) fn budget_records(&self) -> Vec<Arc<QualifiedInputEvidence>> {
-        self.records.values().cloned().collect()
     }
     pub(crate) fn mandatory_roots(&self) -> &BTreeSet<InputEvidenceKey> {
         &self.coverage.mandatory_roots
@@ -1120,59 +911,12 @@ impl ResidentInputEvidence {
             .collect())
     }
     pub(crate) fn capture(&self) -> Result<CapturedInputEvidence> {
-        if let Some(material) = &self.query_acquisition {
-            material.read(|| {
-                crate::diagnostics::resource_io::admit_typed_cloned_value(&(
-                    &self.scope,
-                    &self.coverage,
-                ))?;
-                self.capture_inner()
-            })
-        } else {
-            self.capture_inner()
-        }
-    }
-    pub(crate) fn capture_with_material(
-        &self,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<CapturedInputEvidence> {
-        self.validate_capture_material(material)?;
-        material.read(|| {
-            crate::diagnostics::resource_io::admit_typed_cloned_value(&(
-                &self.scope,
-                &self.coverage,
-            ))?;
-            self.capture_inner()
-        })
-    }
-    fn validate_capture_material(
-        &self,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<()> {
-        ensure!(
-            material.matches_scope(&self.scope)
-                && self
-                    .budget
-                    .as_ref()
-                    .is_none_or(|budget| material.matches_owner_identity(
-                        budget,
-                        &self.scope.agent_id,
-                        self.scope.identity_incarnation,
-                    )),
-            "Input capture material owner differs"
-        );
-        Ok(())
+        self.capture_inner()
     }
     fn capture_inner(&self) -> Result<CapturedInputEvidence> {
         let selected = self.validated_required_keys()?;
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            (std::mem::size_of::<BTreeMap<String, Option<String>>>()
-                + 2 * std::mem::size_of::<usize>()) as u64,
-            1,
-        )?;
-        let mut captured = CapturedInputEvidence {
+        let captured = CapturedInputEvidence {
             query: self.query.clone(),
-            query_acquisition: self.query_acquisition.clone(),
             #[cfg(test)]
             selected_completion_brief_ids: self.coverage.selected_completion_brief_ids.clone(),
             #[cfg(test)]
@@ -1181,7 +925,6 @@ impl ResidentInputEvidence {
             execution: self.coverage.execution.clone(),
             scope: self.scope.clone(),
             budget: self.budget.clone(),
-            budget_views: self.query_material.clone(),
             windows: self.coverage.windows.clone(),
             records: selected
                 .iter()
@@ -1192,21 +935,6 @@ impl ResidentInputEvidence {
             message_turn_keys: Arc::new(self.coverage.message_turn_keys.clone()),
         };
         captured.protocol_state()?;
-        if let Some(budget) = &self.budget {
-            captured.budget_views.push(budget.register_view(
-                &self.scope,
-                InputMemoryCategory::Pins,
-                &captured.records,
-            )?);
-            captured.budget_views.push(budget.register_owned_bytes(
-                &self.scope,
-                InputMemoryCategory::Pins,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: self.metadata_estimate_bytes()?,
-                },
-            )?);
-        }
         Ok(captured)
     }
     /// Request selection already owns a validated temporary domain. Move its
@@ -1217,29 +945,11 @@ impl ResidentInputEvidence {
             self.records.keys().all(|key| selected.contains(key)),
             "input capture contains unselected records"
         );
-        let metadata_estimate_bytes = self.metadata_estimate_bytes()?;
         let count = self.records.len();
-        crate::diagnostics::resource_io::charge_owned_metadata(
-            u64::try_from(
-                count
-                    .checked_mul(std::mem::size_of::<Arc<QualifiedInputEvidence>>())
-                    .and_then(|bytes| {
-                        bytes.checked_add(
-                            std::mem::size_of::<Vec<Arc<QualifiedInputEvidence>>>()
-                                + 2 * std::mem::size_of::<usize>(),
-                        )
-                    })
-                    .context("input capture slots overflow")?,
-            )?,
-            count
-                .checked_add(1)
-                .context("input capture slots overflow")?,
-        )?;
         let mut records = Vec::with_capacity(count);
         records.extend(self.records.into_values());
-        let mut captured = CapturedInputEvidence {
+        let captured = CapturedInputEvidence {
             query: self.query,
-            query_acquisition: self.query_acquisition,
             #[cfg(test)]
             selected_completion_brief_ids: self.coverage.selected_completion_brief_ids,
             #[cfg(test)]
@@ -1248,7 +958,6 @@ impl ResidentInputEvidence {
             execution: self.coverage.execution,
             scope: self.scope,
             budget: self.budget,
-            budget_views: self.query_material,
             windows: self.coverage.windows,
             records,
             unavailable: self.coverage.unavailable,
@@ -1256,21 +965,6 @@ impl ResidentInputEvidence {
             message_turn_keys: Arc::new(self.coverage.message_turn_keys),
         };
         captured.protocol_state()?;
-        if let Some(budget) = &captured.budget {
-            captured.budget_views.push(budget.register_view(
-                &captured.scope,
-                InputMemoryCategory::Pins,
-                &captured.records,
-            )?);
-            captured.budget_views.push(budget.register_owned_bytes(
-                &captured.scope,
-                InputMemoryCategory::Pins,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes,
-                },
-            )?);
-        }
         Ok(captured)
     }
     /// A request owns only its selected closure. Resident mandatory roots also
@@ -1279,31 +973,10 @@ impl ResidentInputEvidence {
         &self,
         request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
     ) -> Result<CapturedInputEvidence> {
-        if request.query.is_some() {
-            let material = self
-                .query_acquisition
-                .as_ref()
-                .context("Input query omitted original acquisition")?;
-            return self.capture_for_request_with_material(request, material);
-        }
-        self.capture_request_inner(request, None, false)?
-            .context("owning Input capture omitted its result")
-    }
-    /// Explicit preparation owns its temporary capture, while the original
-    /// query still supplies qualification and its failure latch.
-    pub(crate) fn capture_for_request_with_material(
-        &self,
-        request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<CapturedInputEvidence> {
-        self.validate_request_material(request, material)?;
-        // A known selector miss is a preparation need, not an owning probe.
+        self.validate_request_query(request)?;
         self.validate_capture_selectors(request)?;
-        material.read(|| {
-            crate::diagnostics::resource_io::admit_typed_cloned_value(request)?;
-            self.capture_request_inner(request, Some(material), false)?
-                .context("owning Input capture omitted its result")
-        })
+        self.capture_request_inner(request, false)?
+            .context("owning Input capture omitted its result")
     }
     /// Check selected availability at preparation without constructing and
     /// discarding an owning capture. Consumers still perform the complete
@@ -1311,14 +984,9 @@ impl ResidentInputEvidence {
     pub(crate) fn validate_prepared_request(
         &self,
         request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<()> {
-        self.validate_request_material(request, material)?;
-        material.read(|| {
-            crate::diagnostics::resource_io::admit_typed_cloned_value(request)?;
-            self.capture_request_inner(request, Some(material), true)
-                .map(|_| ())
-        })
+        self.validate_request_query(request)?;
+        self.capture_request_inner(request, true).map(|_| ())
     }
     fn validate_capture_selectors(
         &self,
@@ -1362,13 +1030,10 @@ impl ResidentInputEvidence {
         }
         Ok(())
     }
-    fn validate_request_material(
+    fn validate_request_query(
         &self,
         request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<()> {
-        self.validate_capture_material(material)?;
-        material.finish()?;
         if let Some(query) = &request.query {
             ensure!(
                 self.budget
@@ -1381,13 +1046,6 @@ impl ResidentInputEvidence {
                 .as_ref()
                 .context(InputQueryError::NeedsPreparation)?;
             accepted.validate_selection(&query.selection)?;
-            for guard in &self.query_material {
-                guard.validate_owned_material_binding(&self.scope, &query.ledger, 0)?;
-            }
-            self.query_acquisition
-                .as_ref()
-                .context("Input query omitted original acquisition")?
-                .finish()?;
         }
         Ok(())
     }
@@ -1396,9 +1054,8 @@ impl ResidentInputEvidence {
     pub(crate) fn preparation_request_is_covered(
         &self,
         request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<bool> {
-        self.validate_request_material(request, material)?;
+        self.validate_request_query(request)?;
 
         if !request
             .mandatory_roots
@@ -1491,11 +1148,10 @@ impl ResidentInputEvidence {
     pub(crate) fn lookup_prepared_request_root(
         &self,
         request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
         family: InputEvidenceFamily,
         id: &str,
     ) -> Result<Option<&Arc<QualifiedInputEvidence>>> {
-        if !self.preparation_request_is_covered(request, material)? {
+        if !self.preparation_request_is_covered(request)? {
             return Ok(None);
         }
         Ok(request
@@ -1507,7 +1163,6 @@ impl ResidentInputEvidence {
     fn capture_request_inner(
         &self,
         request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        material: Option<&crate::diagnostics::resource_io::ResourceReadMaterial>,
         validation_only: bool,
     ) -> Result<Option<CapturedInputEvidence>> {
         use InputEvidenceReadError::WindowNotPrepared;
@@ -1705,7 +1360,6 @@ impl ResidentInputEvidence {
             record_limit: request.record_limit,
             byte_limit: request.byte_limit,
         };
-        let has_query = query.is_some();
         let mut selected_domain = Self::bootstrap_with_query(
             self.scope.clone(),
             selected
@@ -1714,17 +1368,8 @@ impl ResidentInputEvidence {
                 .collect(),
             coverage,
             query,
-            if has_query {
-                self.query_material.clone()
-            } else {
-                Vec::new()
-            },
-            has_query.then(|| self.query_acquisition.clone()).flatten(),
         )?;
         selected_domain.budget = self.budget.clone();
-        if let Some(material) = material {
-            selected_domain.validate_capture_material(material)?;
-        }
         let captured = selected_domain.into_capture()?;
         for source in &request.interrupted_sources {
             captured.execution_interrupted_attempts_for_source(source)?;
@@ -1753,30 +1398,6 @@ impl ResidentInputEvidence {
         if let Some(advance) = &delta.query_advance {
             advance.validate_delta(&self.scope, &delta.records)?;
         }
-        let _candidate_views = self
-            .budget
-            .as_ref()
-            .map(|budget| -> Result<_> {
-                Ok(vec![
-                    budget.register_owned_bytes(
-                        &self.scope,
-                        InputMemoryCategory::Candidate,
-                        OwnedBytesEstimate {
-                            payload_bytes: 0,
-                            metadata_estimate_bytes: self
-                                .metadata_estimate_bytes()?
-                                .checked_add(serialized_bytes(&delta.replay_source_absences)?)
-                                .context("replay absence candidate metadata overflow")?,
-                        },
-                    )?,
-                    budget.register_view(
-                        &self.scope,
-                        InputMemoryCategory::Candidate,
-                        &delta.records,
-                    )?,
-                ])
-            })
-            .transpose()?;
         let query_publication = delta
             .query_advance
             .as_ref()
@@ -1786,10 +1407,9 @@ impl ResidentInputEvidence {
         let mut next = self.clone();
         // The merged candidate is not the validated publication of `self`.
         next.validated_keys = None;
-        next.validated_metadata_bytes = None;
         // Until the original writer supplies its complete query publication,
         // an acknowledged cut must never preserve stale query completeness.
-        // Existing captures retain their original cut and guards.
+        // Existing captures retain their original cut.
         let mut removed_query_roots = false;
         if query_publication.is_none()
             && (delta.query_advance.is_some()
@@ -1798,8 +1418,6 @@ impl ResidentInputEvidence {
                 || delta.output_recall_invalidation.is_some())
         {
             removed_query_roots = next.query.take().is_some();
-            next.query_material.clear();
-            next.query_acquisition = None;
         }
         // A real D3 write invalidates read-only recall. Old captures keep their
         // pinned bytes; the old locator cannot recreate durable qualification.
@@ -1826,7 +1444,6 @@ impl ResidentInputEvidence {
             if removed_query_roots || removed_recall_roots {
                 next.trim_and_validate()?;
                 next.validated_keys = None;
-                next.validated_metadata_bytes = None;
             }
         }
         let changed = delta
@@ -2019,10 +1636,8 @@ impl ResidentInputEvidence {
         next.refresh_window_projection();
         // Keep the old accepted query roots through intermediate recall trim.
         // The new frontier becomes selectable only after every D3 body merges.
-        if let Some((query, guards, acquisition)) = query_publication {
+        if let Some(query) = query_publication {
             next.query = Some(query);
-            next.query_material = guards;
-            next.query_acquisition = Some(acquisition);
         }
         if let Err(error) = next.trim_and_validate() {
             #[cfg(test)]
@@ -2034,7 +1649,6 @@ impl ResidentInputEvidence {
             let _ = error;
             return Ok(None);
         }
-        next.refresh_budget_views()?;
         Ok(Some(next))
     }
 
@@ -2043,7 +1657,6 @@ impl ResidentInputEvidence {
             return;
         }
         self.window_projection = None;
-        self.validated_metadata_bytes = None;
         for window in &mut self.coverage.windows {
             window.project_from_records(self.records.values());
         }
@@ -2311,17 +1924,6 @@ impl ResidentInputEvidence {
             );
         }
 
-        let mut bytes = serde_json::to_vec(&self.coverage.turn_transcript_keys)?
-            .len()
-            .saturating_add(serde_json::to_vec(&self.coverage.message_turn_keys)?.len())
-            .saturating_add(serde_json::to_vec(&self.coverage.recovery_source_absences)?.len())
-            .saturating_add(serde_json::to_vec(&self.coverage.replay_source_absences)?.len())
-            .saturating_add(serde_json::to_vec(&self.coverage.recovery_lineage_messages)?.len())
-            .saturating_add(
-                serde_json::to_vec(&self.coverage.completion_source_observations)?.len(),
-            )
-            .saturating_add(serde_json::to_vec(&self.coverage.selected_completion_brief_ids)?.len())
-            .saturating_add(self.coverage.execution.metadata_bytes()?);
         for key in &selected {
             if let Some(record) = self.records.get(key) {
                 if matches!(record.record, PreparedInputEvidence::Attempt(_)) {
@@ -2336,7 +1938,6 @@ impl ResidentInputEvidence {
                         "selected Message has no canonical assignment observation"
                     );
                 }
-                bytes = bytes.saturating_add(record.resident_bytes)
             } else {
                 ensure!(
                     self.coverage.unavailable.contains(key)
@@ -2379,7 +1980,6 @@ impl ResidentInputEvidence {
     fn trim_and_validate(&mut self) -> Result<()> {
         // Mutable candidates must earn a fresh proof, even after a prior trim.
         self.validated_keys = None;
-        self.validated_metadata_bytes = None;
         let selected = self.validated_required_keys()?;
         let mut removed = false;
         self.records.retain(|key, _| {
@@ -2435,7 +2035,6 @@ impl ResidentInputEvidence {
             .unavailable
             .retain(|key| selected.contains(key));
         self.validated_keys = Some(selected);
-        self.validated_metadata_bytes = Some(self.compute_metadata_estimate_bytes()?);
         Ok(())
     }
 }
@@ -2543,46 +2142,18 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_lookup_needs_no_material_and_preserves_exact_absence_and_family() -> Result<()> {
-        use crate::diagnostics::resource_io::ResourceReadMaterial;
+    fn borrowed_lookup_preserves_exact_absence_and_family() -> Result<()> {
         let mut captured = resident(true).capture()?;
         captured
             .unavailable
             .insert(InputEvidenceKey::new(InputEvidenceFamily::Turn, "gone"));
-        let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), 1_000_000, 64)?;
-        let original = phase.finish()?;
-        {
-            let _active = phase.enter();
-            let record = captured
-                .lookup_borrowed(InputEvidenceFamily::Turn, "a")?
-                .unwrap();
-            assert!(Arc::ptr_eq(record, &captured.records[0]));
-            assert!(captured
-                .lookup_borrowed(InputEvidenceFamily::Turn, "gone")?
-                .is_none());
-        }
-        assert_eq!(phase.finish()?, original);
-        {
-            let _active = phase.enter();
-            assert!(crate::diagnostics::resource_io::charge_owned_metadata(0, 1).is_err());
-            for id in ["a", "gone", "unknown"] {
-                let error = captured
-                    .lookup_borrowed(InputEvidenceFamily::Turn, id)
-                    .unwrap_err();
-                assert_eq!(
-                    error
-                        .downcast_ref::<crate::runtime_error::RuntimeError>()
-                        .unwrap()
-                        .descriptor()
-                        .code,
-                    "context_resource_exhausted"
-                );
-            }
-        }
-        assert!(phase.finish().is_err());
-        drop(phase);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
+        let record = captured
+            .lookup_borrowed(InputEvidenceFamily::Turn, "a")?
+            .unwrap();
+        assert!(Arc::ptr_eq(record, &captured.records[0]));
+        assert!(captured
+            .lookup_borrowed(InputEvidenceFamily::Turn, "gone")?
+            .is_none());
         for (family, id) in [
             (InputEvidenceFamily::Message, "a"),
             (InputEvidenceFamily::Message, "gone"),
@@ -2717,12 +2288,11 @@ mod tests {
 
     #[test]
     fn selection_preflight_preserves_capture_and_owning_ledger() -> Result<()> {
-        use crate::diagnostics::resource_io::ResourceReadMaterial;
         use crate::runtime_db::input_evidence_snapshot::{
             InputEvidenceLoadRequest, InputWindowRequest,
         };
         let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        let original = resident(true).with_budget(ledger.clone())?;
+        let original = resident(true).with_budget(ledger)?;
         let request = InputEvidenceLoadRequest {
             query: None,
             windows: vec![InputWindowRequest {
@@ -2737,12 +2307,9 @@ mod tests {
         };
         let record = original.records.values().next().unwrap();
         let references = Arc::strong_count(record);
-        let selection = ResourceReadMaterial::new(&ledger, &scope())?;
-        original.validate_prepared_request(&request, &selection)?;
+        original.validate_prepared_request(&request)?;
         assert_eq!(Arc::strong_count(record), references);
-        let owning = ResourceReadMaterial::new(&ledger, &scope())?;
-        let captured = original.capture_for_request_with_material(&request, &owning)?;
-        assert!(owning.finish()?.1 > selection.finish()?.1);
+        let captured = original.capture_for_request(&request)?;
         assert!(captured
             .records
             .iter()
@@ -2752,16 +2319,11 @@ mod tests {
         missing
             .mandatory_roots
             .insert(InputEvidenceKey::new(InputEvidenceFamily::Turn, "missing"));
-        assert!(original
-            .validate_prepared_request(&missing, &selection)
-            .is_err());
-        // Availability is not an owning-read budget waiver.
+        assert!(original.validate_prepared_request(&missing).is_err());
         let mut narrow = request;
         narrow.byte_limit = 1;
-        original.validate_prepared_request(&narrow, &selection)?;
-        assert!(original
-            .capture_for_request_with_material(&narrow, &owning)
-            .is_ok());
+        original.validate_prepared_request(&narrow)?;
+        assert!(original.capture_for_request(&narrow).is_ok());
         Ok(())
     }
 
@@ -2781,13 +2343,6 @@ mod tests {
             &cached,
             unchanged.window_projection.as_ref().unwrap()
         ));
-        let cached_bytes = warm.compute_metadata_estimate_bytes()?;
-        let mut uncached = warm.clone();
-        uncached.window_projection = None;
-        assert_eq!(
-            cached_bytes - uncached.compute_metadata_estimate_bytes()?,
-            serialized_bytes(cached.as_ref())?
-        );
 
         warm.coverage.windows[0].keys.reverse();
         warm.refresh_window_projection();
@@ -3062,7 +2617,6 @@ mod tests {
         let (mut owner, request) = prepare_complete_query_for_fixture(&db, &scope(), &ledger)?;
         owner.coverage.windows = resident(true).coverage.windows;
         owner.trim_and_validate()?;
-        owner.refresh_budget_views()?;
         assert!(owner.window_projection.is_none());
         let windows = owner.coverage.windows.clone();
         let query = owner.query_coverage()?.clone();
@@ -3214,18 +2768,6 @@ mod tests {
             owner.window_projection.as_ref().unwrap(),
             installed.window_projection.as_ref().unwrap()
         ));
-        let acquisition = installed.query_acquisition.as_ref().unwrap();
-        assert!(acquisition
-            .read(|| {
-                crate::diagnostics::resource_io::charge_owned_metadata(u64::MAX, usize::MAX)?;
-                Ok(())
-            })
-            .is_err());
-        assert!(
-            acquisition.finish().is_err(),
-            "original failure latch remains set"
-        );
-        assert!(owner.with_committed(&delta, BTreeSet::new()).is_err());
         Ok(())
     }
 
@@ -3272,7 +2814,6 @@ mod tests {
         uncached.validated_keys = None;
         assert!(!uncached.can_retain_after(&empty, uncached.mandatory_roots()));
         assert_eq!(*uncached.validated_required_keys()?, selected);
-        assert!(original.metadata_estimate_bytes()? > uncached.metadata_estimate_bytes()?);
         let extra = turn("unselected", 3);
         let extra_key = extra.locator.key.clone();
         original.records.insert(extra_key.clone(), extra);
@@ -3301,14 +2842,10 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn validated_publication_shares_keys_and_exact_metadata_until_candidate_changes() -> Result<()>
-    {
+    fn validated_publication_shares_keys_until_candidate_changes() -> Result<()> {
         let original = resident(true);
         let selected = original.validated_required_keys()?;
         assert!(Arc::ptr_eq(&selected, &original.validated_required_keys()?));
-        let bytes = original.metadata_estimate_bytes()?;
-        assert_eq!(bytes, original.compute_metadata_estimate_bytes()?);
-        assert_eq!(original.validated_metadata_bytes, Some(bytes));
 
         let next = original
             .with_committed(
@@ -3318,12 +2855,6 @@ mod tests {
             .context("changed mandatory roots must publish a fresh validated candidate")?;
         assert_eq!(*next.validated_required_keys()?, *selected);
         assert!(!Arc::ptr_eq(&selected, &next.validated_required_keys()?));
-        assert_eq!(
-            next.metadata_estimate_bytes()?,
-            next.compute_metadata_estimate_bytes()?
-        );
-        assert!(next.metadata_estimate_bytes()? > bytes);
-        assert_eq!(original.metadata_estimate_bytes()?, bytes);
         assert!(Arc::ptr_eq(&selected, &original.validated_required_keys()?));
 
         let mut invalid = next.clone();
@@ -3332,7 +2863,6 @@ mod tests {
             .remove(&InputEvidenceKey::new(InputEvidenceFamily::Turn, "a"));
         assert!(invalid.trim_and_validate().is_err());
         assert!(invalid.validated_keys.is_none());
-        assert!(invalid.validated_metadata_bytes.is_none());
         Ok(())
     }
     #[test]
@@ -3599,30 +3129,17 @@ mod tests {
         assert_eq!(captured.records.len(), 1);
         assert_eq!(captured.records[0].locator.key.id, "b");
         assert_eq!(captured.turn_transcript_keys.len(), 1);
-        let ledger =
-            InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
-        let material =
-            crate::diagnostics::resource_io::ResourceReadMaterial::new(&ledger, &scope()).unwrap();
-        let prepared = original
-            .capture_for_request_with_material(&request, &material)
-            .unwrap();
-        assert_eq!(prepared.records.len(), 1);
-        assert!(Arc::ptr_eq(&prepared.records[0], &captured.records[0]));
-        assert_eq!(prepared.turn_transcript_keys.len(), 1);
-        material.finish().unwrap();
         drop(original);
         assert!(unselected.upgrade().is_none());
         assert_eq!(captured.records[0].locator.key.id, "b");
     }
 
     #[test]
-    fn request_capture_rejects_missing_roots_before_allocating_selectors() -> Result<()> {
-        use crate::diagnostics::resource_io::ResourceReadMaterial;
+    fn request_capture_rejects_missing_roots() -> Result<()> {
         use crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest;
 
         let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        let original = resident(true).with_budget(ledger.clone())?;
-        let header_bytes = (scope().agent_id.len() as u64 + 256) * 8;
+        let original = resident(true).with_budget(ledger)?;
         for missing in [
             InputEvidenceKey::new(InputEvidenceFamily::WorkExecution, "a"),
             InputEvidenceKey::new(InputEvidenceFamily::Turn, "missing"),
@@ -3639,33 +3156,23 @@ mod tests {
                 record_limit: 8,
                 byte_limit: 4096,
             };
-            let phase =
-                ResourceReadMaterial::with_test_limits(&ledger, &scope(), header_bytes, 64)?;
-            let baseline = phase.finish()?;
-            let error = original
-                .capture_for_request_with_material(&request, &phase)
-                .unwrap_err();
+            let error = original.capture_for_request(&request).unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<InputEvidenceReadError>(),
                 Some(InputEvidenceReadError::NeedsPreparation(key)) if key == &missing
             ));
-            assert_eq!(phase.finish()?, baseline);
         }
         Ok(())
     }
 
     #[test]
-    fn request_capture_checks_completion_and_window_selectors_before_allocating() -> Result<()> {
-        use crate::diagnostics::resource_io::ResourceReadMaterial;
+    fn request_capture_checks_completion_and_window_selectors() -> Result<()> {
         use crate::runtime_db::input_evidence_snapshot::{
             InputEvidenceLoadRequest, InputWindowRequest,
         };
 
         let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        let original = resident(true).with_budget(ledger.clone())?;
-        let header_bytes = (scope().agent_id.len() as u64 + 256) * 8;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), header_bytes, 64)?;
-        let baseline = phase.finish()?;
+        let original = resident(true).with_budget(ledger)?;
         let mut request = InputEvidenceLoadRequest {
             query: None,
             windows: Vec::new(),
@@ -3679,74 +3186,43 @@ mod tests {
             byte_limit: 4096,
         };
         // An existing same-ID Turn does not prepare the completion-head selector.
-        for _ in 0..3 {
-            let error = original
-                .capture_for_request_with_material(&request, &phase)
-                .unwrap_err();
-            assert!(matches!(
-                error.downcast_ref::<InputEvidenceReadError>(),
-                Some(InputEvidenceReadError::NeedsPreparation(key))
-                    if key.family == InputEvidenceFamily::Brief && key.id == "a"
-            ));
-            assert_eq!(phase.finish()?, baseline);
-        }
+        let error = original.capture_for_request(&request).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<InputEvidenceReadError>(),
+            Some(InputEvidenceReadError::NeedsPreparation(key))
+                if key.family == InputEvidenceFamily::Brief && key.id == "a"
+        ));
         request.selected_completion_brief_ids.clear();
         for (selector, limit) in [
             (InputWindowSelector::RecentBriefs, 1),
             (InputWindowSelector::GlobalTurns, 3),
         ] {
             request.windows = vec![InputWindowRequest { selector, limit }];
-            let error = original
-                .capture_for_request_with_material(&request, &phase)
-                .unwrap_err();
+            let error = original.capture_for_request(&request).unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<InputEvidenceReadError>(),
                 Some(InputEvidenceReadError::WindowNotPrepared)
             ));
-            assert_eq!(phase.finish()?, baseline);
         }
         request.windows[0].limit = 1;
         request.windows.push(request.windows[0].clone());
-        let error = original
-            .capture_for_request_with_material(&request, &phase)
-            .unwrap_err();
+        let error = original.capture_for_request(&request).unwrap_err();
         assert!(error
             .to_string()
             .contains("duplicate input request selector"));
-        assert_eq!(phase.finish()?, baseline);
         request.windows.pop();
 
-        // Valid capture still pays the original allowance and latches exhaustion.
-        let fresh = ResourceReadMaterial::new(&ledger, &scope())?;
-        let before = fresh.finish()?;
-        let captured = original.capture_for_request_with_material(&request, &fresh)?;
+        let captured = original.capture_for_request(&request)?;
         assert_eq!(captured.records.len(), 2);
-        assert_ne!(fresh.finish()?, before);
-        assert!(original
-            .capture_for_request_with_material(&request, &phase)
-            .is_err());
-        request
-            .selected_completion_brief_ids
-            .insert("missing".into());
-        let error = original
-            .capture_for_request_with_material(&request, &phase)
-            .unwrap_err();
-        assert!(error
-            .downcast_ref::<crate::runtime_error::RuntimeError>()
-            .is_some());
-        assert!(phase.finish().is_err());
         Ok(())
     }
 
     #[test]
     fn scheduler_frontier_selects_each_family_without_qualifying_missing_bodies() -> Result<()> {
-        use crate::diagnostics::resource_io::ResourceReadMaterial;
         use crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest;
 
         let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        let mut original = resident(true).with_budget(ledger.clone())?;
-        // Deliberately incomplete protocol bodies: a same-ID Turn must not
-        // satisfy either live frontier, nor grant a queue-only Message root.
+        let mut original = resident(true).with_budget(ledger)?;
         original.coverage.execution.initialized = true;
         original
             .coverage
@@ -3774,8 +3250,7 @@ mod tests {
             record_limit: 8,
             byte_limit: 4096,
         };
-        let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-        phase.read(|| request.extend_admitted_roots(|| original.scheduler_execution_roots()))?;
+        request.extend_admitted_roots(|| original.scheduler_execution_roots())?;
         assert_eq!(
             request.mandatory_roots,
             BTreeSet::from([
@@ -3783,9 +3258,7 @@ mod tests {
                 InputEvidenceKey::new(InputEvidenceFamily::WorkExecution, "a"),
             ]),
         );
-        let error = original
-            .capture_for_request_with_material(&request, &phase)
-            .unwrap_err();
+        let error = original.capture_for_request(&request).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<InputEvidenceReadError>(),
             Some(InputEvidenceReadError::NeedsPreparation(key))
@@ -3797,7 +3270,6 @@ mod tests {
 
     #[test]
     fn prepared_request_root_borrows_only_declared_covered_addresses() -> Result<()> {
-        use crate::diagnostics::resource_io::ResourceReadMaterial;
         use crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest;
         use crate::types::{MessageBody, MessageKind, MessageOrigin, Priority};
 
@@ -3831,7 +3303,7 @@ mod tests {
         original.coverage.message_turn_keys.insert("a".into(), None);
         original.coverage.mandatory_roots = BTreeSet::from([message.locator.key.clone(), turn_key]);
         original.trim_and_validate()?;
-        let original = original.with_budget(ledger.clone())?;
+        let original = original.with_budget(ledger)?;
         let mut request = InputEvidenceLoadRequest {
             query: None,
             windows: Vec::new(),
@@ -3841,53 +3313,36 @@ mod tests {
             record_limit: 8,
             byte_limit: 4096,
         };
-        let header_bytes = (scope().agent_id.len() as u64 + 256) * 8;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), header_bytes, 64)?;
-        let baseline = phase.finish()?;
-        for _ in 0..3 {
-            let borrowed = original
-                .lookup_prepared_request_root(&request, &phase, InputEvidenceFamily::Message, "a")?
-                .unwrap();
-            assert!(Arc::ptr_eq(borrowed, &message));
-            let borrowed_turn = original
-                .lookup_prepared_request_root(&request, &phase, InputEvidenceFamily::Turn, "a")?
-                .unwrap();
-            assert!(matches!(
-                borrowed_turn.record,
-                PreparedInputEvidence::Turn(_)
-            ));
-        }
+        let borrowed = original
+            .lookup_prepared_request_root(&request, InputEvidenceFamily::Message, "a")?
+            .unwrap();
+        assert!(Arc::ptr_eq(borrowed, &message));
+        let borrowed_turn = original
+            .lookup_prepared_request_root(&request, InputEvidenceFamily::Turn, "a")?
+            .unwrap();
+        assert!(matches!(
+            borrowed_turn.record,
+            PreparedInputEvidence::Turn(_)
+        ));
         for (family, id) in [
             (InputEvidenceFamily::Brief, "a"),
             (InputEvidenceFamily::Turn, "b"),
             (InputEvidenceFamily::Message, "unavailable"),
         ] {
             assert!(original
-                .lookup_prepared_request_root(&request, &phase, family, id)?
+                .lookup_prepared_request_root(&request, family, id)?
                 .is_none());
         }
         request
             .mandatory_roots
             .insert(InputEvidenceKey::new(InputEvidenceFamily::Brief, "a"));
         assert!(original
-            .lookup_prepared_request_root(&request, &phase, InputEvidenceFamily::Message, "a")?
+            .lookup_prepared_request_root(&request, InputEvidenceFamily::Message, "a")?
             .is_none());
         request
             .mandatory_roots
             .remove(&InputEvidenceKey::new(InputEvidenceFamily::Brief, "a"));
-        request.byte_limit -= 1;
-        assert!(original
-            .lookup_prepared_request_root(&request, &phase, InputEvidenceFamily::Message, "a")?
-            .is_some());
-        request.byte_limit += 1;
-        request.record_limit -= 1;
-        assert!(original
-            .lookup_prepared_request_root(&request, &phase, InputEvidenceFamily::Message, "a")?
-            .is_some());
-        assert_eq!(phase.finish()?, baseline);
-        // Owning capture retains the same originally qualified allocation.
-        let fresh = ResourceReadMaterial::new(&ledger, &scope())?;
-        let captured = original.capture_for_request_with_material(&request, &fresh)?;
+        let captured = original.capture_for_request(&request)?;
         assert!(Arc::ptr_eq(
             captured
                 .lookup_borrowed(InputEvidenceFamily::Message, "a")?
@@ -3896,31 +3351,24 @@ mod tests {
         ));
         request.mandatory_roots.insert(unavailable);
         assert!(original
-            .lookup_prepared_request_root(&request, &phase, InputEvidenceFamily::Message, "a")?
+            .lookup_prepared_request_root(&request, InputEvidenceFamily::Message, "a")?
             .is_none());
-        assert!(original
-            .capture_for_request_with_material(&request, &fresh)
-            .is_err());
+        assert!(original.capture_for_request(&request).is_err());
         Ok(())
     }
 
     #[test]
-    fn preparation_coverage_borrows_at_full_limits_and_keeps_both_failure_latches() -> Result<()> {
-        use crate::diagnostics::resource_io::ResourceReadMaterial;
+    fn preparation_coverage_checks_selectors_and_query_ledger() -> Result<()> {
         use crate::runtime_db::input_evidence_snapshot::{
             InputEvidenceLoadRequest, InputWindowRequest,
         };
         let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
         let mut original = resident(true).with_budget(ledger.clone())?;
-        let header_bytes = (scope().agent_id.len() as u64 + 256) * 8;
-        let source = ResourceReadMaterial::with_test_limits(&ledger, &scope(), header_bytes, 64)?;
         original.query = Some(Arc::new(InputQueryCoverage::from_canonical_scan(
             &Default::default(),
             0,
             Default::default(),
         )?));
-        original.query_material = vec![source.guard()?];
-        original.query_acquisition = Some(source.clone());
         let mut request = InputEvidenceLoadRequest {
             query: Some(InputQueryRead {
                 selection: Default::default(),
@@ -3936,42 +3384,25 @@ mod tests {
             record_limit: 8,
             byte_limit: 4096,
         };
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), header_bytes, 64)?;
-        let guard = phase.guard()?;
-        let last = Arc::downgrade(&guard);
-        drop(guard);
-        let baseline = phase.finish()?;
-        for _ in 0..3 {
-            assert!(original.preparation_request_is_covered(&request, &phase)?);
-        }
-        assert_eq!(phase.finish()?, baseline);
-        assert_eq!(source.finish()?, baseline);
-        request.record_limit -= 1;
-        assert!(original.preparation_request_is_covered(&request, &phase)?);
-        request.record_limit += 1;
-        request.byte_limit -= 1;
-        assert!(original.preparation_request_is_covered(&request, &phase)?);
-        request.byte_limit += 1;
+        assert!(original.preparation_request_is_covered(&request)?);
         request
             .mandatory_roots
             .insert(InputEvidenceKey::new(InputEvidenceFamily::Turn, "missing"));
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
+        assert!(!original.preparation_request_is_covered(&request)?);
         request.mandatory_roots.clear();
         request.windows[0].limit = 3;
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
+        assert!(!original.preparation_request_is_covered(&request)?);
         request.windows[0].limit = 1;
         request.windows.push(request.windows[0].clone());
-        assert!(original
-            .preparation_request_is_covered(&request, &phase)
-            .is_err());
+        assert!(original.preparation_request_is_covered(&request).is_err());
         request.windows.pop();
         request
             .selected_completion_brief_ids
             .insert("unknown".into());
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
+        assert!(!original.preparation_request_is_covered(&request)?);
         request.selected_completion_brief_ids.clear();
         request.interrupted_sources.insert("unobserved".into());
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
+        assert!(!original.preparation_request_is_covered(&request)?);
         original.coverage.execution.sources.insert(
             "unobserved".into(),
             ExecutionSourceCoverage {
@@ -3981,11 +3412,7 @@ mod tests {
                 attempts: BTreeMap::new(),
             },
         );
-        for _ in 0..3 {
-            assert!(original.preparation_request_is_covered(&request, &phase)?);
-        }
-        assert_eq!(phase.finish()?, baseline);
-        assert_eq!(source.finish()?, baseline);
+        assert!(original.preparation_request_is_covered(&request)?);
         let observed = original
             .coverage
             .execution
@@ -4005,78 +3432,22 @@ mod tests {
                 pruned: false,
             },
         );
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
+        assert!(!original.preparation_request_is_covered(&request)?);
         request.interrupted_sources.clear();
-        request.byte_limit = 0;
-        assert!(original.preparation_request_is_covered(&request, &phase)?);
-        request.byte_limit = 4096;
-        let foreign_scope = InputEvidenceScope {
-            agent_id: "foreign".into(),
-            identity_incarnation: 1,
-        };
-        let foreign_scope_phase = ResourceReadMaterial::new(&ledger, &foreign_scope)?;
-        assert!(original
-            .preparation_request_is_covered(&request, &foreign_scope_phase)
-            .is_err());
-        assert!(original
-            .lookup_prepared_request_root(
-                &request,
-                &foreign_scope_phase,
-                InputEvidenceFamily::Turn,
-                "a",
-            )
-            .is_err());
         let foreign = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-        let foreign_phase = ResourceReadMaterial::new(&foreign, &scope())?;
-        assert!(original
-            .preparation_request_is_covered(&request, &foreign_phase)
-            .is_err());
-        assert!(original
-            .lookup_prepared_request_root(&request, &foreign_phase, InputEvidenceFamily::Turn, "a")
-            .is_err());
         request.query.as_mut().unwrap().ledger = foreign;
-        assert!(original
-            .preparation_request_is_covered(&request, &phase)
-            .is_err());
-        request.query.as_mut().unwrap().ledger = ledger.clone();
-        // Real consumption still allocates and must reject at the same full limit.
-        assert!(original
-            .capture_for_request_with_material(&request, &phase)
-            .is_err());
-        assert!(original
-            .preparation_request_is_covered(&request, &phase)
-            .is_err());
-        assert!(original
-            .lookup_prepared_request_root(&request, &phase, InputEvidenceFamily::Turn, "a")
-            .is_err());
-        assert!(last.upgrade().is_some());
-        drop(phase);
-        assert!(last.upgrade().is_none());
-        let fresh = ResourceReadMaterial::new(&ledger, &scope())?;
-        assert!(source
-            .read(|| {
-                crate::diagnostics::resource_io::charge_owned_metadata(0, 1)?;
-                Ok(())
-            })
-            .is_err());
-        assert!(original
-            .preparation_request_is_covered(&request, &fresh)
-            .is_err());
-        assert!(original
-            .lookup_prepared_request_root(&request, &fresh, InputEvidenceFamily::Turn, "a")
-            .is_err());
+        assert!(original.preparation_request_is_covered(&request).is_err());
         Ok(())
     }
 
     #[test]
     fn preparation_coverage_drops_only_independently_strict_completion_heads() -> Result<()> {
-        use crate::diagnostics::resource_io::ResourceReadMaterial;
         use crate::runtime_db::input_evidence_snapshot::{
             InputEvidenceLoadRequest, InputWindowRequest,
         };
         let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
         let head = completion_head();
-        let mut original = resident(true).with_budget(ledger.clone())?;
+        let mut original = resident(true).with_budget(ledger)?;
         original
             .records
             .insert(head.locator.key.clone(), head.clone());
@@ -4109,14 +3480,7 @@ mod tests {
             record_limit: 8,
             byte_limit: 4096,
         };
-        // Only the original header fits: the proof must not copy any metadata.
-        let header_bytes = (scope().agent_id.len() as u64 + 256) * 8;
-        let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), header_bytes, 64)?;
-        let baseline = phase.finish()?;
-        for _ in 0..5 {
-            assert!(original.preparation_request_is_covered(&request, &phase)?);
-        }
-        assert_eq!(phase.finish()?, baseline);
+        assert!(original.preparation_request_is_covered(&request)?);
         let captured = original.capture_for_request(&request)?;
         assert!(captured
             .records
@@ -4125,7 +3489,7 @@ mod tests {
         request
             .selected_completion_brief_ids
             .insert("unknown".into());
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
+        assert!(!original.preparation_request_is_covered(&request)?);
         request.selected_completion_brief_ids.clear();
 
         // The other independent strict-root family is equally sufficient.
@@ -4137,7 +3501,7 @@ mod tests {
         request.windows.pop();
         request.mandatory_roots.insert(head.locator.key.clone());
         original.trim_and_validate()?;
-        assert!(original.preparation_request_is_covered(&request, &phase)?);
+        assert!(original.preparation_request_is_covered(&request)?);
 
         // An equal ID in another evidence family is not a Brief owning path.
         original.coverage.mandatory_roots.clear();
@@ -4155,17 +3519,7 @@ mod tests {
             .turn_transcript_keys
             .insert(head.locator.key.id.clone(), Default::default());
         original.trim_and_validate()?;
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
-        assert_eq!(phase.finish()?, baseline);
-        assert!(phase
-            .read(|| {
-                crate::diagnostics::resource_io::charge_owned_metadata(0, 1)?;
-                Ok(())
-            })
-            .is_err());
-        assert!(original
-            .preparation_request_is_covered(&request, &phase)
-            .is_err());
+        assert!(!original.preparation_request_is_covered(&request)?);
         Ok(())
     }
 
@@ -4186,7 +3540,7 @@ mod tests {
             relation: crate::types::BriefContentSourceRelation::Finalizes,
         };
         let head = Arc::new(head);
-        let mut original = resident(true).with_budget(ledger.clone())?;
+        let mut original = resident(true).with_budget(ledger)?;
         original
             .records
             .insert(head.locator.key.clone(), head.clone());
@@ -4213,17 +3567,14 @@ mod tests {
             record_limit: 8,
             byte_limit: 4096,
         };
-        let phase = crate::diagnostics::resource_io::ResourceReadMaterial::new(&ledger, &scope())?;
-        let baseline = phase.finish()?;
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
+        assert!(!original.preparation_request_is_covered(&request)?);
         request.mandatory_roots.insert(head.locator.key.clone());
-        assert!(!original.preparation_request_is_covered(&request, &phase)?);
+        assert!(!original.preparation_request_is_covered(&request)?);
         let error = original.capture_for_request(&request).unwrap_err();
         assert_eq!(
             error.downcast_ref::<InputEvidenceReadError>(),
             Some(&InputEvidenceReadError::NeedsPreparation(missing))
         );
-        assert_eq!(phase.finish()?, baseline);
         Ok(())
     }
 
@@ -4507,80 +3858,32 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn committed_history_growth_is_observed_above_legacy_agent_and_host_hints() {
-        fn delta() -> CommittedInputEvidenceDelta {
-            CommittedInputEvidenceDelta {
-                query_advance: None,
-                output_recall_invalidation: None,
-                execution: ExecutionInputDelta::default(),
-                records: vec![turn("c", 3)],
-                removals: Vec::new(),
-                replay_source_absences: BTreeMap::new(),
-                turn_transcript_keys: BTreeMap::from([("c".into(), BTreeSet::new())]),
-                message_turn_keys: BTreeMap::new(),
-            }
-        }
-        let mut limits = crate::config::StateMemoryLimits::default();
-        limits.history_per_agent_bytes = 300;
-        let budget = InputEvidenceBudgetLedger::new(limits).unwrap();
-        let original = resident(true).with_budget(budget.clone()).unwrap();
-        let next = original
-            .with_committed(&delta(), BTreeSet::new())
-            .unwrap()
-            .unwrap();
-        assert!(next
-            .records
-            .contains_key(&InputEvidenceKey::new(InputEvidenceFamily::Turn, "c")));
-        assert_eq!(original.capture().unwrap().windows[0].keys[0].id, "b");
-        drop((original, next));
-        assert_eq!(budget.report().unwrap().observed_bytes, 0);
-
-        let mut limits = crate::config::StateMemoryLimits::default();
-        limits.history_per_agent_bytes = 400;
-        limits.history_host_bytes = 600;
-        let budget = InputEvidenceBudgetLedger::new(limits).unwrap();
-        let original = resident(true).with_budget(budget.clone()).unwrap();
-        let mut other = resident(true);
-        other.scope.agent_id = "agent-b".into();
-        other.records = other
-            .records
-            .into_iter()
-            .map(|(key, record)| {
-                let mut record = record.as_ref().clone();
-                record.locator.scope.agent_id = "agent-b".into();
-                let PreparedInputEvidence::Turn(turn) = &mut record.record else {
-                    unreachable!()
-                };
-                turn.agent_id = "agent-b".into();
-                turn.owner = Some(TurnOwner::AgentLifecycle {
-                    agent_id: "agent-b".into(),
-                });
-                record.owner = turn.owner.clone();
-                (key, Arc::new(record))
-            })
-            .collect();
-        let other = other.with_budget(budget.clone()).unwrap();
-        let next = original
-            .with_committed(&delta(), BTreeSet::new())
-            .unwrap()
-            .unwrap();
-        assert!(next
-            .records
-            .contains_key(&InputEvidenceKey::new(InputEvidenceFamily::Turn, "c")));
-        assert_eq!(budget.report().unwrap().physical_records.allocations, 5);
-        drop((original, other, next));
-        assert_eq!(budget.report().unwrap().observed_bytes, 0);
-    }
-
-    #[test]
-    fn budget_observes_selected_capture_and_releases_unselected_allocations() {
+    fn committed_history_growth_preserves_prior_capture_and_selected_capture_releases_unselected() {
+        let delta = CommittedInputEvidenceDelta {
+            query_advance: None,
+            output_recall_invalidation: None,
+            execution: ExecutionInputDelta::default(),
+            records: vec![turn("c", 3)],
+            removals: Vec::new(),
+            replay_source_absences: BTreeMap::new(),
+            turn_transcript_keys: BTreeMap::from([("c".into(), BTreeSet::new())]),
+            message_turn_keys: BTreeMap::new(),
+        };
         let budget =
             InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
         let mut original = resident(true);
         let key = InputEvidenceKey::new(InputEvidenceFamily::Turn, "a");
         original.coverage.mandatory_roots.insert(key.clone());
         let weak = Arc::downgrade(original.records.get(&key).unwrap());
-        let original = original.with_budget(budget.clone()).unwrap();
+        let original = original.with_budget(budget).unwrap();
+        let next = original
+            .with_committed(&delta, BTreeSet::new())
+            .unwrap()
+            .unwrap();
+        assert!(next
+            .records
+            .contains_key(&InputEvidenceKey::new(InputEvidenceFamily::Turn, "c")));
+        assert_eq!(original.capture().unwrap().windows[0].keys[0].id, "b");
         let captured = original
             .capture_for_request(
                 &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
@@ -4599,27 +3902,12 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(budget.report().unwrap().physical_records.allocations, 2);
-        drop(original);
+        drop((original, next));
         assert!(
             weak.upgrade().is_none(),
-            "the ledger and capture must not retain unrelated input"
+            "the capture must not retain unrelated input"
         );
-        let report = budget.report().unwrap();
-        assert_eq!(report.physical_records.allocations, 1);
-        assert_eq!(
-            report.categories[&InputMemoryCategory::Pins].allocations,
-            2,
-            "one selected record plus its separately estimated metadata allocation"
-        );
-        assert!(report.owned.metadata_estimate_bytes > 0);
-        assert!(!report
-            .categories
-            .contains_key(&InputMemoryCategory::History));
         drop(captured);
-        let report = budget.report().unwrap();
-        assert_eq!(report.physical_records.allocations, 0);
-        assert_eq!(report.observed_bytes, 0);
     }
 }
 

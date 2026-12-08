@@ -118,7 +118,7 @@ fn legacy_empty_invalidation_requires_same_scope_acknowledged_version() -> Resul
         upsert_agent_identity_tx(&tx, &identity())?;
         upsert_agent_state_tx(&tx, &AgentState::new(&scope.agent_id))?;
         repositories::upsert_timer_tx(&tx, &timer("old-ack", TimerStatus::Active))?;
-        let row = stored::read_stored(&tx, &key, &scope.agent_id, None)?.unwrap();
+        let row = stored::read_stored(&tx, &key, &scope.agent_id)?.unwrap();
         let mut coverage = SchedulingCoverage::empty(2);
         coverage.active_timers_complete = false;
         coverage.pending_wakes_complete = false;
@@ -245,9 +245,7 @@ fn bootstrap_first_wake_uses_real_fixed_timer_and_queued_message_and_one_sparse_
         )?,
         0
     );
-    assert!(budget.report()?.observed_bytes > 0);
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -271,7 +269,6 @@ fn bootstrap_reactivation_preserves_original_fire_count_source_and_actual_exit()
     assert_eq!(db.timers().pending_wake("repeat")?.unwrap().fire_count, 2);
     assert_eq!(db.connection()?.query_row("SELECT incorporated_at IS NULL AND cancelled_at IS NULL FROM timer_wakes WHERE timer_id='repeat'",[],|r|r.get::<_,bool>(0))?,true);
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -325,7 +322,6 @@ fn bootstrap_pending_merge_keeps_independent_old_wake_and_drops_duplicate_withou
         0
     );
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -377,7 +373,6 @@ fn bootstrap_orphan_pending_cancellation_keeps_actual_qualified_write_without_me
     );
     assert!(db.timers().pending_wake("orphan")?.is_none());
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -400,7 +395,6 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
         .normalize_wakes_for_recovery_in_scope(&scope(), &budget, at())
         .is_err());
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     db.connection()?.execute_batch(
         "DROP TRIGGER fail_bootstrap_wake_alias_insert; DROP TRIGGER fail_bootstrap_wake_alias_update;",
     )?;
@@ -434,7 +428,6 @@ fn bootstrap_pruned_wake_restore_and_qualifier_fault_roll_back_all_original_busi
         0
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 #[test]
@@ -468,7 +461,6 @@ fn bootstrap_corrupt_message_is_budgeted_before_native_origin_decode() -> Result
         "{error:#}"
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -494,7 +486,6 @@ fn bootstrap_fixed_queued_source_cannot_adopt_a_late_raw_timer_as_new_wake_autho
         "{error:#}"
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -542,7 +533,6 @@ fn bootstrap_explicit_absence_can_receive_first_actual_wake_but_never_pruned_mem
     );
     assert!(ack.scheduling_ack.invalidation.is_some());
     drop(ack);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -579,6 +569,5 @@ fn bootstrap_state_native_nodes_precede_pending_metadata_typed_state_read() -> R
         "{error:#}"
     );
     assert_eq!(fingerprint(&db)?, before);
-    assert_eq!(budget.report()?.observed_bytes, 0);
     Ok(())
 }

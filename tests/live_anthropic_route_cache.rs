@@ -87,7 +87,6 @@ async fn live_token_plan_coding_review_uses_builtin_cache_policy() -> Result<()>
             provider.complete_turn(ProviderTurnRequest {
                 dispatch_guard: None,
                 provider_session_id: None,
-                material: Default::default(),
                 continuation_scope_id: None,
                 prompt_frame: frame.clone(),
                 conversation: conversation.clone(),
@@ -238,7 +237,6 @@ async fn live_exact_route_cache_control_and_diagnostics() -> Result<()> {
                     provider.complete_turn(ProviderTurnRequest {
                         dispatch_guard: None,
                         provider_session_id: None,
-                        material: Default::default(),
                         continuation_scope_id: None,
                         prompt_frame: frame.clone(),
                         conversation: conversation.clone(),

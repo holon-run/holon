@@ -297,7 +297,6 @@ fn scoped_timer_projection_rejects_oversize_before_decode_and_business_writes() 
         ),
         "{error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     assert_eq!(
         f.db.timers().latest(&command.expected.id)?,
         Some(command.expected.clone())
@@ -321,9 +320,6 @@ fn scoped_timer_projection_rejects_oversize_before_decode_and_business_writes() 
                 &f.scope,
                 &command.message,
                 &command.queue_entry,
-                &work_request(),
-                &ledger,
-                None,
             )
         })
         .unwrap_err();
@@ -333,7 +329,6 @@ fn scoped_timer_projection_rejects_oversize_before_decode_and_business_writes() 
             .any(|cause| cause.is::<serde_json::Error>()),
         "{decode_error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     f.db.transaction(|tx| {
         tx.execute_batch("DROP TRIGGER reject_timer_before_projection_budget")?;
         tx.execute(
@@ -356,38 +351,27 @@ fn scoped_timer_projection_rejects_oversize_before_decode_and_business_writes() 
         )?,
         WaitConditionStatus::Triggered
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
-fn trigger_wait_projection_budget_follows_original_work_proof() -> Result<()> {
-    use crate::runtime::input_evidence_budget::InputMemoryCategory;
+fn trigger_wait_projection_selects_wait_and_prepares_work_proof() -> Result<()> {
     let f = Fixture::new()?;
     let mut command = timer_fire_fixture(&f, "projection-proof-lifetime")?;
     let (wait, _) = timer_wait_fixture(&f, &mut command, true)?;
-    let ledger = budget_ledger()?;
     f.db.transaction(|tx| {
-        let (predicted, guard) = crate::runtime_db::transitions::predicted_trigger_wait_tx(
+        let predicted = crate::runtime_db::transitions::predicted_trigger_wait_tx(
             tx,
             &f.scope,
             &command.message,
             &command.queue_entry,
-            &work_request(),
-            &ledger,
-            None,
         )?;
         let predicted = predicted.unwrap();
         assert_eq!(predicted.id, wait.id);
         let keys = crate::runtime_db::work_snapshot::work_wait_write_keys_tx(tx, &[predicted])?;
-        let mut proof = prepare_work_write_tx(tx, &f.scope, &keys)?;
-        proof.retain_preparation_budget(guard.into_iter().collect());
-        let observed = ledger.report()?;
-        assert!(observed.owned.payload_bytes > 0);
-        assert!(observed.categories[&InputMemoryCategory::Candidate].bytes > 0);
+        let proof = prepare_work_write_tx(tx, &f.scope, &keys)?;
         drop(proof);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     })?;
     Ok(())
@@ -500,6 +484,5 @@ fn scoped_timer_fire_refreshes_observed_global_task_output_window_in_its_origina
     )?;
     assert!(!replay.record.advanced && replay.task_delta.is_none());
     drop((before, initial, next, observed, original, ack, replay));
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

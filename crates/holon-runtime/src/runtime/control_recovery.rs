@@ -154,15 +154,6 @@ fn resolve_control_recovery_with_run(
             obligations,
         } => {
             validate_obligation_receipt(key, receipt.as_ref(), &obligations)?;
-            if receipt.is_some() {
-                budget.install_actual_pending(
-                    &super::resident_input_evidence::InputEvidenceScope {
-                        agent_id: key.agent_id.clone(),
-                        identity_incarnation: key.identity_incarnation,
-                    },
-                    &[],
-                )?;
-            }
             receipt.map(|_| {
                 KnownCommit::Metadata(Arc::new(IdentityMutationFacts {
                     identity: current_identity.map(Arc::new),

@@ -1,12 +1,6 @@
 //! Original focused Stop phases, distinct from Task business and physical work.
 use super::*;
-use crate::runtime::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
-    resident_task::TaskKey,
-};
+use crate::runtime::{input_evidence_budget::InputEvidenceBudgetLedger, resident_task::TaskKey};
 use crate::runtime_db::{task_snapshot as tasks, task_stop as stops};
 use std::sync::Arc;
 
@@ -16,7 +10,6 @@ pub(super) struct PreparedTaskStopProgressCommand {
     action: stops::TaskStopProgressAction,
     at: chrono::DateTime<Utc>,
     authorization: stops::TaskStopProgressAuthorization,
-    _metadata: Arc<BudgetViewGuard>,
     ready_runtime_only: bool,
 }
 impl serde::Serialize for PreparedTaskStopProgressCommand {
@@ -55,28 +48,22 @@ impl PreparedInputTransition {
     /// replay an already committed receipt; it cannot perform a new phase write.
     pub(crate) fn task_stop_worktree_cleanup_request(
         original: &stops::TaskStopRecord,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
-        Self::prepare_worktree_cleanup(original, None, request, ledger)
+        Self::prepare_worktree_cleanup(original, None)
     }
     pub(crate) fn task_stop_worktree_cleanup_observed(
         original: &stops::TaskStopRecord,
         observed: Arc<crate::host::TaskStopWorktreeCleanupObserved>,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         anyhow::ensure!(
             observed.matches(original),
             "worktree cleanup proof address differs"
         );
-        Self::prepare_worktree_cleanup(original, Some(observed), request, ledger)
+        Self::prepare_worktree_cleanup(original, Some(observed))
     }
     fn prepare_worktree_cleanup(
         original: &stops::TaskStopRecord,
         observation: Option<Arc<crate::host::TaskStopWorktreeCleanupObserved>>,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         let nonce = format!(
             "stop-worktree-{}",
@@ -92,8 +79,6 @@ impl PreparedInputTransition {
             original.prepared.prepared_at(),
             stops::TaskStopProgressAction::WorktreeCleanupObserved,
             stops::TaskStopProgressAuthorization::WorktreeCleanup(observation),
-            request,
-            ledger,
         )
     }
     /// Narrow local routing policy only, outside the original business digest.
@@ -110,8 +95,6 @@ impl PreparedInputTransition {
         nonce: String,
         at: chrono::DateTime<Utc>,
         joined: Arc<crate::runtime::task_stop_join::TaskStopMonitorJoin>,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         Self::prepare_stop_progress(
             expected,
@@ -119,8 +102,6 @@ impl PreparedInputTransition {
             at,
             stops::TaskStopProgressAction::MonitorJoined,
             stops::TaskStopProgressAuthorization::MonitorJoined(joined),
-            request,
-            ledger,
         )
     }
     pub(crate) fn task_stop_child_retired(
@@ -128,8 +109,6 @@ impl PreparedInputTransition {
         nonce: String,
         at: chrono::DateTime<Utc>,
         retired: Arc<crate::host::TaskStopChildRetirement>,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         Self::prepare_stop_progress(
             expected,
@@ -137,8 +116,6 @@ impl PreparedInputTransition {
             at,
             stops::TaskStopProgressAction::ChildRetired,
             stops::TaskStopProgressAuthorization::ChildRetired(retired),
-            request,
-            ledger,
         )
     }
     /// These finite observations grant neither a physical exit nor deletion.
@@ -147,8 +124,6 @@ impl PreparedInputTransition {
         nonce: String,
         at: chrono::DateTime<Utc>,
         action: stops::TaskStopProgressAction,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         anyhow::ensure!(
             matches!(
@@ -165,8 +140,6 @@ impl PreparedInputTransition {
             at,
             action,
             stops::TaskStopProgressAuthorization::SafeObservation,
-            request,
-            ledger,
         )
     }
     fn prepare_stop_progress(
@@ -175,34 +148,17 @@ impl PreparedInputTransition {
         at: chrono::DateTime<Utc>,
         action: stops::TaskStopProgressAction,
         authorization: stops::TaskStopProgressAuthorization,
-        request: &tasks::TaskDomainLoadRequest,
-        ledger: &InputEvidenceBudgetLedger,
     ) -> Result<Self> {
         action.validate()?;
         anyhow::ensure!(
             nonce != expected.prepared.command_nonce(),
             "Stop phase nonce collides with initial ACK"
         );
-        // Counting writer precedes descriptor/progress/address clones. The source
-        // record itself remains under the caller's original selected-body guard.
-        let bytes = usize::try_from(serialized_bytes(&(
-            &expected.prepared,
-            expected.effect_seq,
-            &expected.intent_digest,
-            &expected.generation_digest,
-            &expected.ack_task_digest,
-            &expected.progress,
-            &action,
-            &nonce,
-            at,
-        ))?)?;
-        let metadata = charge(ledger, &expected.intent.task.scope, request, bytes, 8, 8)?;
         let command = PreparedTaskStopProgressCommand {
             address: stops::TaskStopPhaseAddress::from_record(expected)?,
             action,
             at,
             authorization,
-            _metadata: metadata,
             ready_runtime_only: false,
         };
         Self::prepare(
@@ -212,31 +168,6 @@ impl PreparedInputTransition {
             InputTransitionCommand::TaskStopProgress(command),
         )
     }
-}
-
-pub(super) fn charge(
-    ledger: &InputEvidenceBudgetLedger,
-    scope: &InputEvidenceScope,
-    _request: &tasks::TaskDomainLoadRequest,
-    bytes: usize,
-    records: usize,
-    copies: usize,
-) -> Result<Arc<BudgetViewGuard>> {
-    let bytes = bytes
-        .checked_mul(copies)
-        .context("Stop phase material overflow")?;
-    let _records = records
-        .checked_mul(copies)
-        .context("Stop phase records overflow")?;
-
-    Ok(ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: u64::try_from(bytes)?,
-            metadata_estimate_bytes: 0,
-        },
-    )?)
 }
 
 pub(super) fn commit_progress_tx(
@@ -256,29 +187,11 @@ pub(super) fn commit_progress_tx(
             && prepared.auto_base_descriptor.is_none(),
         "Stop phase can only write its original parent scope"
     );
-    // Reuse the full original receipt length/checksum protocol. It is legal to
-    // replay after retirement or later progress without repeating a capability.
-    let receipt_guard = super::super::prepared_task_result::receipt_budget_tx(
-        tx,
-        &prepared.descriptor,
-        scope,
-        request,
-        ledger,
-    )?;
     if let Some(receipt) = lookup_input_mutation_receipt_tx(tx, &prepared.descriptor)? {
         let InputMutationResult::TaskStopPhase { ack } = &receipt.outcome.result else {
             anyhow::bail!("Stop phase receipt has another result family");
         };
-        let mut guards = vec![receipt_guard];
         if command.ready_runtime_only {
-            guards.push(charge(
-                ledger,
-                scope,
-                request,
-                stops::task_stop_phase_identity_material_tx(tx, scope)?,
-                1,
-                8,
-            )?);
             anyhow::ensure!(
                 ack.install_mode == stops::TaskStopPhaseInstallMode::Current
                     && stops::observe_task_stop_phase_mode_tx(tx, scope)?
@@ -286,46 +199,17 @@ pub(super) fn commit_progress_tx(
                 stops::TaskStopPhaseError::RequiresMetadataActor
             );
         }
-        return Ok(InputMutationExecution::Replayed {
-            receipt,
-            _material_budget_views: guards,
-        });
+        return Ok(InputMutationExecution::Replayed { receipt });
     }
-    let identity_guard = charge(
-        ledger,
-        scope,
-        request,
-        stops::task_stop_phase_identity_material_tx(tx, scope)?,
-        1,
-        8,
-    )?;
     let mode = stops::observe_task_stop_phase_mode_tx(tx, scope)?;
     anyhow::ensure!(
         !command.ready_runtime_only || mode == stops::TaskStopPhaseInstallMode::Current,
         stops::TaskStopPhaseError::RequiresMetadataActor
     );
-    let selected = stops::prepare_task_stop_phase_tx(tx, &command.address, |bytes, records| {
-        charge(ledger, scope, request, bytes, records, 8)
-    })?;
-    let mut guards = vec![receipt_guard, identity_guard];
+    let selected = stops::prepare_task_stop_phase_tx(tx, &command.address)?;
     let ready = mode == stops::TaskStopPhaseInstallMode::Current;
     // Only this original current Ready incarnation may read State/Task bodies.
     let proof = if ready {
-        let material = tasks::task_maintenance_material_tx(tx, scope, &BTreeSet::new())?;
-        guards.push(charge(
-            ledger,
-            scope,
-            request,
-            material.bytes,
-            material.records,
-            1,
-        )?);
-        let state_bytes: usize = tx.query_row(
-            "SELECT length(CAST(payload_json AS BLOB)) FROM agent_states WHERE agent_id=?1",
-            [&scope.agent_id],
-            |r| r.get(0),
-        )?;
-        guards.push(charge(ledger, scope, request, state_bytes, 1, 8)?);
         let proof = tasks::prepare_original_task_cleanup_tx(tx, scope, &BTreeSet::new())?;
         tasks::preflight_task_write_snapshot_with_budget_tx(tx, &proof, request, ledger)?
             .require_current()?;
@@ -344,7 +228,6 @@ pub(super) fn commit_progress_tx(
         &command.authorization,
         at,
     )?;
-    guards.push(actual.budget_view());
     let mut effects = PostCommitEffects::default();
     let invalidation = if let Some(proof) = proof {
         let state =
@@ -358,24 +241,6 @@ pub(super) fn commit_progress_tx(
             request,
             ledger,
         )?;
-        guards.push(ledger.register_task_view(
-            scope,
-            InputMemoryCategory::Candidate,
-            facts.delta.records.iter(),
-        )?);
-        guards.push(ledger.register_task_stop_view(
-            scope,
-            InputMemoryCategory::Candidate,
-            facts.delta.stop_records.iter(),
-        )?);
-        guards.push(ledger.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: serialized_bytes(&facts.delta.coverage)?,
-            },
-        )?);
         effects.task_delta = Some(facts.delta);
         effects.task_delta_requires_prepared_domain = true;
         None
@@ -392,13 +257,9 @@ pub(super) fn commit_progress_tx(
                 )?;
                 effects.audit_events.push(event);
             }
-            effects
-                .task_material_budget_views
-                .extend(observation.budget_views());
         }
     }
     effects.notify_scheduler = !effects.audit_events.is_empty();
-    effects.task_material_budget_views.extend(guards);
     let ack = actual.ack(invalidation, mode);
     let outcome = InputMutationOutcome {
         result: InputMutationResult::TaskStopPhase { ack: Box::new(ack) },
@@ -428,8 +289,6 @@ pub(super) fn commit_progress_tx(
 pub(crate) fn worktree_receipt_exists_tx(
     tx: &Transaction<'_>,
     prepared: &PreparedInputTransition,
-    request: &tasks::TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
 ) -> Result<bool> {
     let InputTransitionCommand::TaskStopProgress(command) = prepared.command.as_ref() else {
         anyhow::bail!("worktree receipt observation requires the closed phase");
@@ -441,13 +300,6 @@ pub(crate) fn worktree_receipt_exists_tx(
         ),
         "worktree receipt observation requires the closed phase"
     );
-    let _guard = super::super::prepared_task_result::receipt_budget_tx(
-        tx,
-        prepared.descriptor(),
-        command.scope(),
-        request,
-        ledger,
-    )?;
     let receipt = lookup_input_mutation_receipt_tx(tx, prepared.descriptor())?;
     if let Some(receipt) = receipt {
         anyhow::ensure!(

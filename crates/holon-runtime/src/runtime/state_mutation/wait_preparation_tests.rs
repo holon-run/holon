@@ -130,7 +130,6 @@ async fn external_wait_default_and_revoked_empty_use_one_root_without_trigger_bo
         };
         owner.prepare_owner_scheduling_request(&request).await?;
         let token = owner.capture_published_root()?.token;
-        let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
         deny_body_tables(&runtime, true)?;
         let result = owner
             .prepare_wait_for_outcome_with_id(
@@ -152,12 +151,7 @@ async fn external_wait_default_and_revoked_empty_use_one_root_without_trigger_bo
             if external_trigger_id.as_deref()==active.then_some(trigger.external_trigger_id.as_str()))
         );
         assert_eq!(owner.capture_published_root()?.token, token);
-        assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
         drop(plan);
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
         drop(owner);
     }
     Ok(())
@@ -177,26 +171,12 @@ async fn external_wait_selected_material_ignores_size_hints_and_releases_on_drop
     };
     owner.prepare_owner_scheduling_request(&request).await?;
     let read = owner.capture_scheduling_read(&request)?;
-    let (_, selected_count) = read.scheduling.selected_material_estimate()?;
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
-    let material = external_wait_read(
-        &read.scheduling,
-        &runtime.inner.input_evidence_budget,
-        selected_count,
-        64 * 1024 * 1024,
-    )?;
+    let material = external_wait_read(&read.scheduling)?;
     assert_eq!(
         material.trigger_id.as_deref(),
         Some(trigger.external_trigger_id.as_str())
     );
-    let weak = Arc::downgrade(&material.material);
-    assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
     drop(material);
-    assert!(weak.upgrade().is_none());
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     Ok(())
 }
 

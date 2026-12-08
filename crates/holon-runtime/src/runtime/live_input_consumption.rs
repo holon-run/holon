@@ -1,7 +1,6 @@
 //! Bounded safe-point input selection; discovery never grants source authority.
 
 use super::*;
-use crate::diagnostics::resource_io::{self, ResourceReadMaterial};
 use crate::domain::execution_protocol::ExecutionAttemptState;
 use crate::runtime::input_consumption::InputScope;
 use crate::types::{LiveInputBatchRecord, LiveInputSafePoint};
@@ -18,11 +17,7 @@ impl RuntimeHandle {
     ) -> Result<Vec<String>> {
         let budget = available.into();
         let mut mutation = self.begin_mutation().await?;
-        let material = ResourceReadMaterial::new(
-            &self.inner.input_evidence_budget,
-            &mutation.input_evidence_scope(),
-        )?;
-        let (expected_state, snapshot, cancelled) = mutation.idle_selection_snapshot(&material)?;
+        let (expected_state, snapshot, cancelled) = mutation.idle_selection_snapshot()?;
         if mutation
             .queue
             .peek_next_matching(scheduler::is_operator_interjection_message)
@@ -30,7 +25,7 @@ impl RuntimeHandle {
         {
             return Ok(Vec::new());
         }
-        let plan = self.with_idle_read(Some(&expected_state), &material, |read| {
+        let plan = self.with_idle_read(Some(&expected_state), |read| {
         let Some(binding) = expected_state.current_execution_binding.as_ref() else {
             return Ok(None);
         };
@@ -174,7 +169,6 @@ impl RuntimeHandle {
             if !valid {
                 continue;
             }
-            resource_io::admit_cloned_value(&record.result_identity)?;
             batch.result_identities.push(record.result_identity.clone());
             queues.extend(source_queues);
             for (message, item) in additions {
@@ -254,20 +248,13 @@ impl RuntimeHandle {
                     .is_some()
             })
             .count();
-        resource_io::admit_cloned_value(&*expected_state)?;
         let mut committed_state = (*expected_state).clone();
         committed_state.pending = mutation.queue.len().saturating_sub(removed_from_memory);
         let text = batch.rendered_text();
         if !budget.fits("current_live_input_batches", &text) {
             return Ok(None);
         }
-        resource_io::admit_cloned_value(&*attempt)?;
-        resource_io::admit_cloned_value(&*turn)?;
-        resource_io::admit_cloned_value(&*expected_state)?;
-        let messages = messages.iter().map(|message| {
-            resource_io::admit_cloned_value(&**message)?;
-            Ok((**message).clone())
-        }).collect::<Result<Vec<_>>>()?;
+        let messages = messages.iter().map(|message| (**message).clone()).collect();
         Ok(Some((crate::runtime_db::transitions::LiveInputAttachmentCommand {
             expected_attempt: attempt.clone(), expected_turn: (*turn).clone(), batch, messages,
             queues, agent_state: crate::runtime_db::transitions::AgentStateMutation {

@@ -1089,14 +1089,13 @@ impl AppStorage {
         &self,
         state: &AgentState,
         triggers: I,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
     ) -> Result<crate::runtime::resident_work::StateWorkQueue>
     where
         I: IntoIterator<Item = &'a ExternalTriggerRecord>,
         I::IntoIter: Clone,
     {
         self.read_models()
-            .active_state_work_queue_with_observed_scheduling(state, triggers, material)
+            .active_state_work_queue_with_observed_scheduling(state, triggers)
     }
 
     pub fn agent_posture_projection(&self, agent: &AgentState) -> Result<AgentPostureProjection> {
@@ -1287,16 +1286,6 @@ impl AppStorage {
     ) -> Result<Vec<WaitConditionRecord>> {
         let runtime_db = self.runtime_db.clone();
         return runtime_db.wait_conditions().latest_for_agent(agent_id);
-    }
-
-    pub(crate) fn latest_wait_conditions_for_agent_with_material(
-        &self,
-        agent_id: &str,
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<Vec<WaitConditionRecord>> {
-        self.runtime_db
-            .wait_conditions()
-            .latest_for_agent_with_material(agent_id, material)
     }
 
     pub fn latest_external_triggers(&self) -> Result<Vec<ExternalTriggerRecord>> {

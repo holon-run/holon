@@ -1,7 +1,7 @@
 use holon_agent_templates::{DirectoryEntries, PackageIo};
 use std::{io, path::Path};
 
-use crate::diagnostics::{io_probe, resource_io};
+use crate::diagnostics::io_probe;
 
 pub(crate) struct RuntimePackageIo;
 
@@ -20,20 +20,6 @@ impl PackageIo for RuntimePackageIo {
         visit: &mut dyn FnMut(&mut DirectoryEntries<'_>),
     ) -> io::Result<()> {
         visit(&mut io_probe::read_dir(path)?);
-        Ok(())
-    }
-
-    fn charge_owned_metadata(&self, bytes: u64, records: usize) -> io::Result<()> {
-        resource_io::charge_owned_metadata(bytes, records)
-    }
-
-    fn check_active_budget(&self) -> anyhow::Result<()> {
-        resource_io::check_active_budget()
-    }
-
-    fn with_template_parse_budget(&self, text: &str, parse: &mut dyn FnMut()) -> io::Result<()> {
-        let _budget = resource_io::template_parse(text)?;
-        parse();
         Ok(())
     }
 }

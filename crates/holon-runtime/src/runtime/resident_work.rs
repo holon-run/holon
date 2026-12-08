@@ -16,10 +16,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::input_evidence_budget::{
-    serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-    OwnedBytesEstimate,
-};
+use super::input_evidence_budget::InputEvidenceBudgetLedger;
 use super::resident_input_evidence::InputEvidenceScope;
 #[cfg(test)]
 use super::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey};
@@ -160,13 +157,6 @@ impl QualifiedWorkRecord {
                     .bytes()
                     .all(|x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)),
             "qualified Work record revision/digest invalid"
-        );
-        ensure!(
-            self.resident_bytes
-                >= usize::try_from(super::input_evidence_budget::serialized_bytes(
-                    &self.record
-                )?)?,
-            "qualified Work body estimate is incomplete"
         );
         Ok(())
     }
@@ -330,7 +320,6 @@ pub(crate) struct WorkCompletionDeliveries {
     pub generation: u64,
     // A present key with no text is an observed absence.
     pub summaries: BTreeMap<String, Option<String>>,
-    pub _budget: Arc<BudgetViewGuard>,
 }
 
 #[derive(Debug, Clone)]
@@ -341,7 +330,6 @@ pub(crate) struct ResidentWorkDomain {
     record_limit: usize,
     byte_limit: usize,
     budget: Option<InputEvidenceBudgetLedger>,
-    budget_views: Vec<Arc<BudgetViewGuard>>,
     pub completion_deliveries: Option<Arc<WorkCompletionDeliveries>>,
 }
 
@@ -363,7 +351,6 @@ pub(crate) struct CapturedWork {
     pub observations: BTreeMap<WorkKey, WorkAvailability>,
     pub records: Vec<Arc<QualifiedWorkRecord>>,
     pub budget: Option<InputEvidenceBudgetLedger>,
-    pub budget_views: Vec<Arc<BudgetViewGuard>>,
 }
 
 impl ResidentWorkDomain {
@@ -385,7 +372,6 @@ impl ResidentWorkDomain {
             record_limit,
             byte_limit,
             budget: None,
-            budget_views: Vec::new(),
             completion_deliveries: None,
         };
         for record in records {
@@ -396,102 +382,7 @@ impl ResidentWorkDomain {
     }
     pub(crate) fn with_budget(mut self, budget: InputEvidenceBudgetLedger) -> Result<Self> {
         self.budget = Some(budget);
-        self.refresh_budget_views()?;
         Ok(self)
-    }
-    fn metadata_bytes(
-        scope: &InputEvidenceScope,
-        coverage: &WorkCoverage,
-        record_count: usize,
-    ) -> Result<u64> {
-        let nodes = record_count
-            .checked_mul(std::mem::size_of::<(WorkKey, Arc<QualifiedWorkRecord>)>())
-            .ok_or_else(|| anyhow::anyhow!("Work metadata estimate overflow"))?;
-        serialized_bytes(&(scope, coverage))?
-            .checked_add(nodes as u64)
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>() as u64))
-            .ok_or_else(|| anyhow::anyhow!("Work metadata estimate overflow"))
-    }
-    fn refresh_budget_views(&mut self) -> Result<()> {
-        let Some(budget) = &self.budget else {
-            return Ok(());
-        };
-        let mut roots = BTreeSet::new();
-        roots.extend(self.coverage.mandatory_roots.iter().cloned());
-        roots.extend(
-            self.coverage
-                .live_work_ids
-                .iter()
-                .map(|id| WorkKey::new(WorkFamily::Work, id)),
-        );
-        roots.extend(
-            self.coverage
-                .unresolved_wait_ids
-                .iter()
-                .map(|id| WorkKey::new(WorkFamily::Wait, id)),
-        );
-        roots.extend(
-            self.coverage
-                .active_frame_ids
-                .iter()
-                .map(|id| WorkKey::new(WorkFamily::Frame, id)),
-        );
-        roots.extend(
-            self.coverage
-                .turn_wait_keys
-                .values()
-                .chain(self.coverage.task_wait_keys.values())
-                .chain(self.coverage.trigger_wait_keys.values())
-                .flatten()
-                .map(|id| WorkKey::new(WorkFamily::Wait, id)),
-        );
-        let current = self.closure(roots)?;
-        let history = self.closure(self.coverage.nonopen.keys.iter().cloned().collect())?;
-        let views = vec![
-            budget.register_work_view(
-                &self.scope,
-                InputMemoryCategory::Current,
-                self.records
-                    .iter()
-                    .filter(|(key, _)| current.contains(*key))
-                    .map(|(_, record)| record),
-            )?,
-            budget.register_work_view(
-                &self.scope,
-                InputMemoryCategory::History,
-                self.records
-                    .iter()
-                    .filter(|(key, _)| history.contains(*key))
-                    .map(|(_, record)| record),
-            )?,
-            budget.register_owned_bytes(
-                &self.scope,
-                InputMemoryCategory::Current,
-                OwnedBytesEstimate {
-                    payload_bytes: 0,
-                    metadata_estimate_bytes: Self::metadata_bytes(
-                        &self.scope,
-                        &self.coverage,
-                        self.records.len(),
-                    )?,
-                },
-            )?,
-        ];
-        self.budget_views = views;
-        Ok(())
-    }
-    pub(crate) fn candidate_budget_view(&self) -> Result<Option<Arc<BudgetViewGuard>>> {
-        self.budget
-            .as_ref()
-            .map(|budget| {
-                budget.register_work_view(
-                    &self.scope,
-                    InputMemoryCategory::Candidate,
-                    self.records.values(),
-                )
-            })
-            .transpose()
-            .map_err(Into::into)
     }
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
         &self.scope
@@ -503,11 +394,8 @@ impl ResidentWorkDomain {
         &self,
         deliveries: Arc<WorkCompletionDeliveries>,
     ) -> Result<Self> {
-        let bytes = Self::metadata_bytes(&self.scope, &self.coverage, self.records.len())?;
-        crate::diagnostics::resource_io::charge_owned_metadata(bytes, 1)?;
         let mut next = self.clone();
         next.completion_deliveries = Some(deliveries);
-        next.refresh_budget_views()?;
         Ok(next)
     }
 
@@ -535,38 +423,6 @@ impl ResidentWorkDomain {
                 "Work no-op delta changed facts"
             );
         }
-        // Observe the new map/coverage allocation before cloning it. These
-        // temporary guards never own the bodies and transfer to final views.
-        let _candidate_views = self
-            .budget
-            .as_ref()
-            .map(|budget| -> Result<_> {
-                let count = self
-                    .records
-                    .len()
-                    .checked_add(delta.records.len())
-                    .ok_or_else(|| anyhow::anyhow!("Work candidate metadata overflow"))?;
-                Ok(vec![
-                    budget.register_work_view(
-                        &self.scope,
-                        InputMemoryCategory::Candidate,
-                        self.records.values().chain(delta.records.iter()),
-                    )?,
-                    budget.register_owned_bytes(
-                        &self.scope,
-                        InputMemoryCategory::Candidate,
-                        OwnedBytesEstimate {
-                            payload_bytes: 0,
-                            metadata_estimate_bytes: Self::metadata_bytes(
-                                &self.scope,
-                                &delta.coverage,
-                                count,
-                            )?,
-                        },
-                    )?,
-                ])
-            })
-            .transpose()?;
         let mut next = Self {
             scope: self.scope.clone(),
             coverage: self.coverage.clone(),
@@ -574,7 +430,6 @@ impl ResidentWorkDomain {
             record_limit: self.record_limit,
             byte_limit: self.byte_limit,
             budget: self.budget.clone(),
-            budget_views: Vec::new(),
             completion_deliveries: self.completion_deliveries.clone(),
         };
         for (key, availability) in &delta.removals {
@@ -594,7 +449,6 @@ impl ResidentWorkDomain {
         }
         next.coverage = delta.coverage.clone();
         next.trim_and_validate()?;
-        next.refresh_budget_views()?;
         Ok(next)
     }
     pub(crate) fn capture(&self, request: &WorkCaptureRequest) -> Result<CapturedWork> {
@@ -712,7 +566,7 @@ impl ResidentWorkDomain {
                     })
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let mut captured = CapturedWork {
+        Ok(CapturedWork {
             scope: self.scope.clone(),
             revision: self.coverage.revision,
             live_complete: request.include_live && self.coverage.live_complete,
@@ -757,26 +611,7 @@ impl ResidentWorkDomain {
                 .filter_map(|key| self.records.get(key).cloned())
                 .collect(),
             budget: self.budget.clone(),
-            budget_views: Vec::new(),
-        };
-        if let Some(budget) = &captured.budget {
-            captured.budget_views = vec![
-                budget.register_work_view(
-                    &self.scope,
-                    InputMemoryCategory::Pins,
-                    &captured.records,
-                )?,
-                budget.register_owned_bytes(
-                    &self.scope,
-                    InputMemoryCategory::Pins,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: captured.selected_metadata_estimate_bytes()?,
-                    },
-                )?,
-            ];
-        }
-        Ok(captured)
+        })
     }
     fn insert(&mut self, record: Arc<QualifiedWorkRecord>) -> Result<()> {
         record.validate(&self.scope)?;
@@ -1075,45 +910,12 @@ impl ResidentWorkDomain {
                 .keys()
                 .all(|id| self.coverage.latest_results.contains_key(id))
         });
-        let _bytes = self.records.values().try_fold(
-            serde_json::to_vec(&self.coverage)?.len(),
-            |total, x| {
-                total
-                    .checked_add(x.resident_bytes)
-                    .ok_or_else(|| anyhow::anyhow!("Work byte estimate overflow"))
-            },
-        )?;
 
         Ok(())
     }
 }
 
 impl CapturedWork {
-    pub(crate) fn selected_metadata_estimate_bytes(&self) -> Result<u64> {
-        let metadata = serialized_bytes(&(
-            &self.scope,
-            self.revision,
-            self.live_complete,
-            &self.live_work_ids,
-            &self.unresolved_wait_ids,
-            &self.active_frame_ids,
-            &self.turn_wait_keys,
-            &self.task_wait_keys,
-            &self.trigger_wait_keys,
-            &self.nonopen,
-            &self.latest_results,
-            self.observations.iter().collect::<Vec<_>>(),
-        ))?;
-        let nodes = self
-            .records
-            .len()
-            .checked_mul(std::mem::size_of::<Arc<QualifiedWorkRecord>>())
-            .ok_or_else(|| anyhow::anyhow!("captured Work metadata estimate overflow"))?;
-        metadata
-            .checked_add(nodes as u64)
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>() as u64))
-            .ok_or_else(|| anyhow::anyhow!("captured Work metadata estimate overflow"))
-    }
     pub(crate) fn lookup(&self, key: &WorkKey) -> Result<Option<&Arc<QualifiedWorkRecord>>> {
         self.lookup_parts(key.family, &key.id)
     }
@@ -1197,23 +999,10 @@ impl CapturedWork {
         if let Some(head) = self.latest_results.get(work_item_id) {
             return Ok(head.as_ref());
         }
-        crate::diagnostics::resource_io::admit_cloned_value(&work_item_id)?;
         Err(WorkReadError::NeedsPreparation(WorkKey::new(WorkFamily::Work, work_item_id)).into())
     }
     /// The trigger delivery observation remains an explicit D6 adapter; no SQL
     /// or Task/Timer/Trigger authority is hidden inside this pure projection.
-    #[cfg(test)]
-    pub(crate) fn work_queue_with_material(
-        &self,
-        state: &AgentState,
-        triggers: &[ExternalTriggerRecord],
-        material: &crate::diagnostics::resource_io::ResourceReadMaterial,
-    ) -> Result<crate::work_item_scheduling::WorkQueueReadModel> {
-        let _entry = material.enter();
-        let triggers = clone_context_queue_triggers(triggers)?;
-        self.work_queue(state, triggers)
-    }
-
     pub(crate) fn work_queue(
         &self,
         state: &AgentState,
@@ -1280,22 +1069,6 @@ impl CapturedWork {
     }
 }
 
-#[cfg(test)]
-fn clone_context_queue_triggers(
-    triggers: &[ExternalTriggerRecord],
-) -> Result<Vec<ExternalTriggerRecord>> {
-    let mut records = Vec::new();
-    if !triggers.is_empty() {
-        crate::diagnostics::resource_io::admit_typed_cloned_value(&triggers)
-            .context("context queue trigger clone material")?;
-        records
-            .try_reserve_exact(triggers.len())
-            .context("reserve context queue trigger records")?;
-        records.extend_from_slice(triggers);
-    }
-    Ok(records)
-}
-
 fn queue_displayed_work_ids(captured: &CapturedWork) -> Result<Vec<&str>> {
     let candidates = captured
         .records
@@ -1310,14 +1083,6 @@ fn queue_displayed_work_ids(captured: &CapturedWork) -> Result<Vec<&str>> {
     let count = candidates.clone().count();
     let mut ids = Vec::new();
     if count > 0 {
-        let bytes = count
-            .checked_mul(std::mem::size_of::<&str>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| {
-                std::io::Error::other("ResourceExhausted: resident displayed-ID slots")
-            })?;
-        crate::diagnostics::resource_io::charge_owned_metadata(bytes, count)
-            .context("resident displayed-ID slots admission")?;
         ids.try_reserve_exact(count).map_err(|_| {
             std::io::Error::other("ResourceExhausted: resident displayed-ID allocation")
         })?;
@@ -1329,30 +1094,16 @@ fn queue_displayed_work_ids(captured: &CapturedWork) -> Result<Vec<&str>> {
 }
 
 fn clone_queue_work_record(work: &WorkItemRecord) -> Result<WorkItemRecord> {
-    crate::diagnostics::resource_io::admit_typed_cloned_value(work)
-        .context("resident queue WorkItem clone admission")?;
     Ok(work.clone())
 }
 
 fn push_queue_record_clone<T: Serialize + Clone>(records: &mut Vec<T>, record: &T) -> Result<()> {
     if records.len() == records.capacity() {
-        let capacity = records.capacity();
-        let additional = capacity.max(4);
-        let bytes = capacity
-            .checked_add(additional)
-            .and_then(|_| additional.checked_mul(std::mem::size_of::<T>()))
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| {
-                std::io::Error::other("ResourceExhausted: resident queue record slots")
-            })?;
-        crate::diagnostics::resource_io::charge_owned_metadata(bytes, additional)
-            .context("resident queue record slots admission")?;
+        let additional = records.capacity().max(4);
         records.try_reserve_exact(additional).map_err(|_| {
             std::io::Error::other("ResourceExhausted: resident queue record allocation")
         })?;
     }
-    crate::diagnostics::resource_io::admit_typed_cloned_value(record)
-        .context("resident queue record clone admission")?;
     records.push(record.clone());
     Ok(())
 }
@@ -1402,9 +1153,6 @@ mod tests {
     use super::*;
 
     mod context_queue_tests;
-    mod queue_displayed_id_material_tests;
-    mod queue_record_material_tests;
-    mod queue_work_material_tests;
 
     fn scope() -> InputEvidenceScope {
         InputEvidenceScope {
@@ -1428,23 +1176,8 @@ mod tests {
         })
     }
     #[test]
-    fn encoded_body_floor_preserves_escaped_exact_and_one_byte_short_boundaries() -> Result<()> {
-        let mut record = Arc::try_unwrap(qualified("escaped-floor", WorkItemState::Open, 1))
-            .expect("test fact has one holder");
-        let CanonicalWorkRecord::Work(work) = &mut record.record else {
-            unreachable!()
-        };
-        work.objective = "line\n\t\"\u{0000}中😀\\".repeat(32);
-        let original_encoded = serde_json::to_vec(&record.record)?.len();
-        record.resident_bytes = original_encoded;
-        record.validate(&scope())?;
-        record.resident_bytes = original_encoded - 1;
-        assert!(record
-            .validate(&scope())
-            .unwrap_err()
-            .to_string()
-            .contains("body estimate is incomplete"));
-        record.resident_bytes = original_encoded + 1;
+    fn qualified_work_record_rejects_foreign_scope() -> Result<()> {
+        let record = qualified("scope-check", WorkItemState::Open, 1);
         record.validate(&scope())?;
         let mut foreign = scope();
         foreign.identity_incarnation += 1;
@@ -1519,71 +1252,6 @@ mod tests {
         coverage: WorkCoverage,
     ) -> ResidentWorkDomain {
         ResidentWorkDomain::bootstrap(scope(), coverage, records, 1_000, 4 * 1024 * 1024).unwrap()
-    }
-
-    #[test]
-    fn queue_latest_key_admission_preserves_resident_scope_result_and_phase() -> Result<()> {
-        use crate::{config::StateMemoryLimits, diagnostics::resource_io::ResourceReadMaterial};
-        let id = "resident-key-中🦀".repeat(31);
-        let records = vec![qualified(&id, WorkItemState::Open, 1)];
-        let captured = domain(records.clone(), coverage(&records, 1))
-            .capture(&WorkCaptureRequest::current())?;
-        let state = AgentState::new(&scope().agent_id);
-        let expected = captured.work_queue(&state, vec![])?;
-        let header = ((scope().agent_id.len() as u64 + 256) * 8, 64);
-        let displayed = (std::mem::size_of::<&str>() as u64 * 8, 8);
-        let prefix = (header.0 + displayed.0, header.1 + displayed.1);
-        let key = ((id.len() + std::mem::size_of::<String>()) as u64 * 8, 8);
-        for bytes in [true, false] {
-            let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-            let phase = ResourceReadMaterial::with_test_limits(
-                &ledger,
-                &scope(),
-                prefix.0 + key.0 - u64::from(bytes),
-                prefix.1 + key.1 - usize::from(!bytes),
-            )?;
-            let holder = phase.guard()?;
-            {
-                let _entry = phase.enter();
-                assert!(Arc::ptr_eq(
-                    &holder,
-                    &ResourceReadMaterial::active_guard()?.unwrap()
-                ));
-                for attempt in 0..2 {
-                    let error = captured.work_queue(&state, vec![]).unwrap_err();
-                    assert_eq!(
-                        error.to_string(),
-                        if attempt == 0 {
-                            "queue latest key admission"
-                        } else {
-                            "resident displayed-ID slots admission"
-                        }
-                    );
-                    assert!(error.downcast_ref::<std::io::Error>().is_some());
-                    assert_eq!(ledger.report()?.observed_bytes, prefix.0);
-                    assert!(phase.finish().is_err());
-                    assert!(ResourceReadMaterial::active_guard().is_err());
-                }
-            }
-            drop(phase);
-            assert_eq!(ledger.report()?.observed_bytes, prefix.0);
-            drop(holder);
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let phase = ResourceReadMaterial::new(&ledger, &scope())?;
-        let holder = phase.guard()?;
-        let queue = {
-            let _entry = phase.enter();
-            captured.work_queue(&state, vec![])?
-        };
-        assert_eq!(queue.items, expected.items);
-        let total = phase.finish()?;
-        drop((queue, phase));
-        assert_eq!(ledger.report()?.observed_bytes, total.0);
-        drop(holder);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
     }
 
     #[test]
@@ -1890,43 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_current_candidate_and_selected_pin_charge_one_weak_allocation() {
-        let budget =
-            InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
-        let record = qualified("work", WorkItemState::Open, 1);
-        let weak = Arc::downgrade(&record);
-        let resident = domain(vec![record.clone()], coverage(&[record], 1))
-            .with_budget(budget.clone())
-            .unwrap();
-        let captured = resident.capture(&WorkCaptureRequest::current()).unwrap();
-        let candidate = budget
-            .register_work_view(&scope(), InputMemoryCategory::Candidate, &captured.records)
-            .unwrap();
-        let report = budget.report().unwrap();
-        assert_eq!(report.physical_records.allocations, 1);
-        assert_eq!(
-            report.categories[&InputMemoryCategory::Candidate].allocations,
-            1
-        );
-        assert_eq!(report.categories[&InputMemoryCategory::Pins].allocations, 2);
-        assert!(report.owned.metadata_estimate_bytes > 0);
-        drop(resident);
-        assert!(weak.upgrade().is_some());
-        assert_eq!(budget.report().unwrap().physical_records.allocations, 1);
-        drop(captured);
-        assert!(
-            weak.upgrade().is_none(),
-            "an observation guard must not retain Work body"
-        );
-        assert_eq!(budget.report().unwrap().observed_bytes, 0);
-        drop(candidate);
-        assert_eq!(budget.report().unwrap().observed_bytes, 0);
-    }
-
-    #[test]
     fn bounded_history_is_separate_from_current_and_selected_metadata() {
-        let budget =
-            InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
         let records = (0..129)
             .map(|index| qualified(&format!("closed-{index:03}"), WorkItemState::Completed, 1))
             .collect::<Vec<_>>();
@@ -1934,9 +1566,7 @@ mod tests {
         let mut prepared = coverage(&records, 1);
         prepared.nonopen.keys.truncate(WORK_NONOPEN_WINDOW);
         prepared.nonopen.is_exhaustive = false;
-        let resident = domain(records, prepared)
-            .with_budget(budget.clone())
-            .unwrap();
+        let resident = domain(records, prepared);
         assert!(outside.upgrade().is_none());
         let captured = resident
             .capture(&WorkCaptureRequest {
@@ -1953,22 +1583,6 @@ mod tests {
         assert_eq!(captured.observations.len(), 1);
         assert_eq!(captured.latest_results.len(), 1);
         assert!(!captured.nonopen.is_exhaustive);
-        let report = budget.report().unwrap();
-        assert_eq!(report.physical_records.allocations, 128);
-        assert_eq!(
-            report.categories[&InputMemoryCategory::History].allocations,
-            128
-        );
-        assert_eq!(report.reclaimable_history.allocations, 127);
-        drop(resident);
-        let report = budget.report().unwrap();
-        assert_eq!(report.physical_records.allocations, 1);
-        assert!(!report
-            .categories
-            .contains_key(&InputMemoryCategory::History));
-        assert_eq!(report.categories[&InputMemoryCategory::Pins].allocations, 2);
-        drop(captured);
-        assert_eq!(budget.report().unwrap().observed_bytes, 0);
     }
 }
 

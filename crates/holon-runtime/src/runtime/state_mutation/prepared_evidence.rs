@@ -99,21 +99,6 @@ impl RuntimeMutation {
             )
             .collect();
         let prepared = prepared.with_scope_group(scopes)?;
-        let _owned = match prepared.original_material(&self.runtime.inner.input_evidence_budget)? {
-            Some(material) => material,
-            None => self
-                .runtime
-                .inner
-                .input_evidence_budget
-                .register_owned_bytes(
-                    prepared.primary_scope(),
-                    super::super::input_evidence_budget::InputMemoryCategory::Candidate,
-                    super::super::input_evidence_budget::OwnedBytesEstimate {
-                        payload_bytes: prepared.owned_payload_bytes()?,
-                        metadata_estimate_bytes: 0,
-                    },
-                )?,
-        };
         let mut retried = false;
         loop {
             let result = self.commit_prepared_evidence_once(&prepared, fault).await;
@@ -163,7 +148,6 @@ impl RuntimeMutation {
         let witness = super::super::mutation_witness::MutationWitness::input_mutation(
             operation.clone(),
             OriginalInputMutationAttempt::new(prepared.descriptor().clone()),
-            Vec::new(),
         )?
         .with_input_runtime(saved)?;
         let work_request = self.owner_work_load_request()?;
@@ -184,12 +168,9 @@ impl RuntimeMutation {
                     input_query_source.as_ref(),
                     current_query_source.as_ref(),
                 )? {
-                    InputMutationExecution::Replayed {
-                        receipt,
-                        _material_budget_views,
-                    } => {
+                    InputMutationExecution::Replayed { receipt } => {
                         replay_observation.mark_input_storage_replayed()?;
-                        Err(PreparedInputReplay(receipt, _material_budget_views).into())
+                        Err(PreparedInputReplay(receipt).into())
                     }
                     InputMutationExecution::Committed {
                         value: ack,
@@ -213,7 +194,6 @@ impl RuntimeMutation {
                             work_delta_requires_prepared_domain: true,
                             task_delta: ack.task_delta,
                             task_delta_requires_prepared_domain: true,
-                            task_material_budget_views: ack.task_material_budget_views,
                             notify_memory_index: !prepared.is_external_command_registration(),
                             notify_scheduler: !prepared.is_external_command_registration(),
                             fault,
@@ -255,7 +235,7 @@ impl RuntimeMutation {
                 let replay = error
                     .downcast::<PreparedInputReplay>()
                     .expect("checked replay");
-                let PreparedInputReplay(receipt, _replay_material) = replay;
+                let PreparedInputReplay(receipt) = replay;
                 self.runtime
                     .reconcile_reserved_mutations(&mut self.reservations)
                     .await?;

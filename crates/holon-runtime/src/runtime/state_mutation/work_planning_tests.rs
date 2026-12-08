@@ -282,7 +282,6 @@ async fn scheduler_error_metadata_preserves_window_agent_and_timestamp_order() -
 
 #[tokio::test]
 async fn scheduler_error_metadata_never_reads_or_materializes_event_bodies() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
     let (_home, runtime) = fixture();
     let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
         agent_id: "scheduler-resident".into(),
@@ -298,43 +297,22 @@ async fn scheduler_error_metadata_never_reads_or_materializes_event_bodies() -> 
         .audit_events()
         .append(Some(&scope.agent_id), &event)?;
     let connection = runtime.runtime_db().connection()?;
-    let ordinary = ResourceReadMaterial::new(&runtime.inner.input_evidence_budget, &scope)?;
-    let events = ordinary.read(|| {
+    let events = {
         let mut query =
             connection.prepare("SELECT data_json FROM audit_events WHERE agent_id=?1")?;
-        crate::runtime_db::repositories::audit_event_records(&mut query, [&scope.agent_id])
-    })?;
+        crate::runtime_db::repositories::audit_event_records(&mut query, [&scope.agent_id])?
+    };
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].data, event.data);
-    ordinary.finish()?;
-    let body_phase = ResourceReadMaterial::with_test_limits(
-        &runtime.inner.input_evidence_budget,
-        &scope,
-        64 * 1024 * 1024,
-        65_536,
-    )?;
-    let error = body_phase
-        .read(|| {
-            let mut query =
-                connection.prepare("SELECT data_json FROM audit_events WHERE agent_id=?1")?;
-            crate::runtime_db::repositories::audit_event_records(&mut query, [&scope.agent_id])
-        })
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("ResourceExhausted"));
-    assert!(body_phase.finish().is_err());
     connection.execute_batch(
         "ALTER TABLE audit_events RENAME TO scheduler_event_bodies_forbidden;
          CREATE VIEW audit_events AS
          SELECT agent_id,kind,created_at,event_seq FROM scheduler_event_bodies_forbidden;",
     )?;
-    let phase = ResourceReadMaterial::new(&runtime.inner.input_evidence_budget, &scope)?;
-    let baseline = phase.finish()?;
     assert_eq!(
-        phase.read(|| scheduler_latest_runtime_error_on(&connection, &scope.agent_id))?,
+        scheduler_latest_runtime_error_on(&connection, &scope.agent_id)?,
         Some(event.created_at)
     );
-    assert_eq!(phase.finish()?, baseline);
-    assert!(body_phase.finish().is_err());
     // Type errors in metadata are still errors, even for a non-error event.
     connection.execute(
         "UPDATE scheduler_event_bodies_forbidden SET kind='other',created_at=x'00'",
@@ -346,7 +324,6 @@ async fn scheduler_error_metadata_never_reads_or_materializes_event_bodies() -> 
 
 #[tokio::test]
 async fn ordinary_work_history_keeps_array_wire_and_last_acquisition_holder() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
     let (_home, runtime) = fixture();
     let record = WorkItemRecord::new(
         "scheduler-resident",
@@ -354,22 +331,16 @@ async fn ordinary_work_history_keeps_array_wire_and_last_acquisition_holder() ->
         WorkItemState::Open,
     );
     assert!(runtime.inner.runtime_db.work_items().insert_new(&record)?);
-    let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     let all = runtime.latest_work_items().await?;
     let selected = runtime
         .latest_work_items_for_agent("scheduler-resident", 1)
         .await?;
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     for read in [&all, &selected] {
         assert_eq!(read.len(), 1);
         assert_eq!(read[0], record);
         assert_eq!(serde_json::to_value(read)?, serde_json::json!([record]));
-        assert!(!format!("{read:?}").contains("BudgetViewGuard"));
     }
     drop(selected);
-    let held = runtime.inner.input_evidence_budget.report()?.observed_bytes;
-    assert!(held > baseline);
     let first = Arc::new(all);
     let last = first.clone();
     drop(first);
@@ -377,36 +348,7 @@ async fn ordinary_work_history_keeps_array_wire_and_last_acquisition_holder() ->
         serde_json::to_value(last.as_ref())?,
         serde_json::json!([record])
     );
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        held
-    );
     drop(last);
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
-    let scope = runtime.begin_mutation().await?.input_evidence_scope();
-    let phase = ResourceReadMaterial::with_test_limits(
-        &runtime.inner.input_evidence_budget,
-        &scope,
-        (scope.agent_id.len() as u64 + 256) * 8,
-        64,
-    )?;
-    {
-        let _entry = phase.enter();
-        assert!(runtime.latest_work_items().await.is_err());
-        assert!(phase.finish().is_err());
-        assert!(runtime
-            .latest_work_items_for_agent("absent", 0)
-            .await
-            .is_err());
-    }
-    drop(phase);
-    assert_eq!(
-        runtime.inner.input_evidence_budget.report()?.observed_bytes,
-        baseline
-    );
     Ok(())
 }
 
@@ -492,181 +434,6 @@ async fn idle_scheduler_prepares_its_window_and_replans_new_queue_input() -> Res
     let after = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(before.token, after.token);
     assert_eq!(after.state.pending, 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn scheduler_acquisition_enters_without_tls_and_keeps_its_last_holder() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    let (_home, runtime) = fixture();
-    let mut mutation = runtime.begin_mutation().await?;
-    let now = runtime.now();
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    let read = mutation
-        .prepare_scheduler_read(None, Default::default(), Default::default(), now)
-        .await?;
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    let last = read.acquisition.guard()?;
-    let weak = Arc::downgrade(&last);
-    let expected = SchedulerProjection::from_state_with_queue_len_at(
-        runtime.storage(),
-        &read.state,
-        mutation.queue.len(),
-        now,
-    )?;
-    assert_eq!(read.projection, expected);
-    drop(read);
-    assert!(weak.upgrade().is_some());
-    drop(last);
-    assert!(weak.upgrade().is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn scheduler_acquisition_reuses_and_latches_original_phase() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    let (_home, runtime) = fixture();
-    let mut mutation = runtime.begin_mutation().await?;
-    drop(
-        mutation
-            .prepare_scheduler_read(None, Default::default(), Default::default(), runtime.now())
-            .await?,
-    );
-    let scope = mutation.input_evidence_scope();
-    let header = (scope.agent_id.len() as u64 + 256) * 8;
-    let phase = ResourceReadMaterial::with_test_limits(
-        &runtime.inner.input_evidence_budget,
-        &scope,
-        header,
-        64,
-    )?;
-    {
-        let _entry = phase.enter();
-        assert!(mutation
-            .capture_scheduler_read(&WorkCaptureRequest::current(), runtime.now())
-            .is_err());
-        assert!(phase.finish().is_err());
-        assert!(mutation
-            .capture_scheduler_read(&WorkCaptureRequest::current(), runtime.now())
-            .is_err());
-    }
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn scheduler_capture_does_not_spend_retained_input_query_acquisition() -> Result<()> {
-    use crate::diagnostics::resource_io::ResourceReadMaterial;
-    use crate::runtime::scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor};
-    let (_home, runtime) = fixture();
-    let (_state, _session) = runtime.begin_task_birth_session().await?;
-    runtime
-        .enqueue(MessageEnvelope::new(
-            "scheduler-resident",
-            MessageKind::OperatorPrompt,
-            MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
-            },
-            AuthorityClass::OperatorInstruction,
-            Priority::Normal,
-            MessageBody::Text {
-                text: "retain the actual scheduler binding".into(),
-            },
-        ))
-        .await?;
-    let RunLoopPoll::Message(scheduled) = SchedulerDecisionExecutor::new(&runtime).poll().await?
-    else {
-        anyhow::bail!("source was not claimed");
-    };
-    runtime
-        .begin_interactive_turn(Some(&scheduled.message), None, None)
-        .await?;
-    let mut mutation = runtime.begin_mutation().await?;
-    assert!(mutation.state.current_execution_binding.is_some());
-    drop(
-        mutation
-            .prepare_scheduler_read(None, Default::default(), Default::default(), runtime.now())
-            .await?,
-    );
-    let source = mutation
-        .input_evidence
-        .as_ref()
-        .context("Input domain missing")?
-        .capture()?;
-    let original = source
-        .query_acquisition
-        .as_ref()
-        .context("Input query acquisition missing")?;
-    let (_, used) = original.finish()?;
-    let limit = usize::try_from(
-        runtime
-            .inner
-            .input_evidence_budget
-            .limits()
-            .record_limit
-            .min(65_536),
-    )?;
-    let remaining = limit
-        .checked_sub(used)
-        .context("query already exceeds limit")?;
-    anyhow::ensure!(remaining % 8 == 0, "query record allowance is not aligned");
-    original.read(|| {
-        crate::diagnostics::resource_io::charge_owned_metadata(0, remaining / 8)?;
-        Ok(())
-    })?;
-    let baseline = original.finish()?;
-    assert_eq!(baseline.1, limit);
-    // The former cap is an observation, not a rejected next acquisition.
-    original.read(|| {
-        crate::diagnostics::resource_io::charge_owned_metadata(0, 1)?;
-        Ok(())
-    })?;
-    let baseline = original.finish()?;
-    assert_eq!(baseline.1, limit + 8);
-    for _ in 0..3 {
-        let prepared = mutation
-            .prepare_scheduler_read(None, Default::default(), Default::default(), runtime.now())
-            .await?;
-        let captured = crate::runtime::provider_recovery::captured_message(
-            &prepared.inputs,
-            &scheduled.message.id,
-        )?
-        .context("prepared scheduler input missing")?;
-        assert_eq!(captured, scheduled.message);
-        assert_eq!(prepared.inputs.scope, prepared.work.scope);
-        assert_eq!(original.finish()?, baseline);
-        let guard = prepared.acquisition.guard()?;
-        let last = Arc::downgrade(&guard);
-        drop(guard);
-        assert!(last.upgrade().is_some());
-        drop(prepared);
-        assert!(last.upgrade().is_none());
-        let phase = ResourceReadMaterial::new(
-            &runtime.inner.input_evidence_budget,
-            &mutation.input_evidence_scope(),
-        )?;
-        let header = phase.finish()?;
-        let read = phase.read(|| {
-            mutation.capture_scheduler_read(&WorkCaptureRequest::current(), runtime.now())
-        })?;
-        assert!(phase.finish()?.1 > header.1);
-        assert_eq!(original.finish()?, baseline);
-        drop(read);
-    }
-    // A real arithmetic failure still poisons the retained source.
-    assert!(original
-        .read(|| {
-            crate::diagnostics::resource_io::charge_owned_metadata(u64::MAX, 0)?;
-            Ok(())
-        })
-        .is_err());
-    assert!(original.read(|| Ok(())).is_err());
-    assert!(source.selected_material_estimate().is_err());
-    assert!(mutation
-        .prepare_scheduler_read(None, Default::default(), Default::default(), runtime.now())
-        .await
-        .is_err());
     Ok(())
 }
 
@@ -786,16 +553,12 @@ async fn loaded_borrowed_queue_keeps_rich_work_advisories_and_last_owned_holder(
         &read.projection.waiting_work_item,
         &read.projection.waiting_work_item_scheduling_state,
     ))?;
-    let owned = Arc::downgrade(&read._owned_budget);
-    let last_holder = Arc::clone(&read._owned_budget);
     let PreparedSchedulerRead {
         projection,
         active_waits,
-        _owned_budget,
         ..
     } = read;
-    drop((mutation, _owned_budget));
-    assert!(owned.upgrade().is_some());
+    drop(mutation);
     assert_eq!(
         serde_json::to_value((
             &projection.current_work_item,
@@ -808,9 +571,6 @@ async fn loaded_borrowed_queue_keeps_rich_work_advisories_and_last_owned_holder(
     );
     assert_eq!(active_waits, original_waits);
     drop((projection, active_waits));
-    assert!(owned.upgrade().is_some());
-    drop(last_holder);
-    assert!(owned.upgrade().is_none());
     Ok(())
 }
 
@@ -895,49 +655,8 @@ async fn child_observability_keeps_exact_active_tasks_and_brief_window_without_b
         .prepare_scheduler_read(None, Default::default(), Default::default(), runtime.now())
         .await?;
     assert_eq!(read.observability_briefs.len(), 16);
-    // Cold and resident reads share narrow scheduler metadata; both still
-    // retain the original public Brief window and material bounds.
-    let loaded_usage = read.acquisition.finish()?;
-    let cold_material = crate::diagnostics::resource_io::ResourceReadMaterial::new(
-        &runtime.inner.input_evidence_budget,
-        &read.tasks.scope,
-    )?;
-    let cold_actual = RuntimeHandle::child_agent_observability_from_storage(
-        runtime.storage(),
-        &read.state,
-        &cold_material,
-    )?;
-    let cold_usage = cold_material.finish()?;
-    assert!(cold_usage.0 > 0 && cold_usage.1 > 0);
-    for (bytes, records) in [
-        cold_usage,
-        (cold_usage.0 - 1, cold_usage.1),
-        (cold_usage.0, cold_usage.1 - 1),
-    ] {
-        let bounded = crate::diagnostics::resource_io::ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &read.tasks.scope,
-            bytes,
-            records,
-        )?;
-        let actual = RuntimeHandle::child_agent_observability_from_storage(
-            runtime.storage(),
-            &read.state,
-            &bounded,
-        );
-        if (bytes, records) == cold_usage {
-            assert_eq!(
-                serde_json::to_value(actual?)?,
-                serde_json::to_value(&cold_actual)?
-            );
-            assert_eq!(bounded.finish()?, cold_usage);
-        } else {
-            assert!(format!("{:#}", actual.unwrap_err()).contains("ResourceExhausted"));
-            assert!(bounded.finish().is_err());
-            assert!(bounded.read(|| Ok(())).is_err());
-        }
-    }
-    assert_eq!(read.acquisition.finish()?, loaded_usage);
+    let cold_actual =
+        RuntimeHandle::child_agent_observability_from_storage(runtime.storage(), &read.state)?;
     // Use fixture facts, not another acquisition or the implementation under
     // test, as the oracle for every public field and the original 16 window.
     let expected = ChildAgentObservabilitySnapshot {
@@ -948,8 +667,6 @@ async fn child_observability_keeps_exact_active_tasks_and_brief_window_without_b
         work_summary: None,
         last_progress_brief: None,
         last_result_brief: Some("original-child-brief-19".into()),
-        _read_material: None,
-        _source_material: None,
     };
     assert_eq!(
         serde_json::to_value(cold_actual)?,
@@ -1171,12 +888,8 @@ async fn scheduler_triggered_wait_capture_and_dispatch_survive_storage_removal()
     assert_eq!(read.scheduling_posture, expected_posture);
     assert_eq!(read.advisories, expected_advisories);
     assert!(read.active_waits.is_empty());
-    let closure = RuntimeHandle::closure_decision_from_projection(
-        &read.state,
-        &read.projection,
-        None,
-        &read.acquisition,
-    )?;
+    let closure =
+        RuntimeHandle::closure_decision_from_projection(&read.state, &read.projection, None)?;
     let dispatch = runtime.build_message_dispatch_plan_from_work(
         &message,
         closure,
@@ -1217,12 +930,8 @@ async fn scheduler_dispatch_requires_explicit_trigger_relation_preparation() -> 
             text: "not admitted/captured".into(),
         },
     );
-    let closure = RuntimeHandle::closure_decision_from_projection(
-        &read.state,
-        &read.projection,
-        None,
-        &read.acquisition,
-    )?;
+    let closure =
+        RuntimeHandle::closure_decision_from_projection(&read.state, &read.projection, None)?;
     let error = match runtime.build_message_dispatch_plan_from_work(
         &message,
         closure,

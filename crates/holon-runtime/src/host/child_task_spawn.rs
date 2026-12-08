@@ -8,7 +8,6 @@ impl RuntimeHostBridge {
         source: Arc<OriginalChildTaskProducer>,
     ) -> Result<()> {
         let host = self.host()?;
-        source.validate_material_ledger(&host.inner.input_evidence_budget)?;
         anyhow::ensure!(
             runtime.instance_incarnation() == source.address().scope.identity_incarnation
                 && runtime.instance_agent_id() == source.address().scope.agent_id
@@ -65,7 +64,6 @@ impl RuntimeHostBridge {
         model: AgentModelResolution,
     ) -> Result<ChildTaskSpawn> {
         let host = self.host()?;
-        source.validate_material_ledger(&host.inner.input_evidence_budget)?;
         anyhow::ensure!(
             source.original_child_spawn_registered(),
             "original spawn has no registered Host worker"
@@ -91,48 +89,23 @@ impl RuntimeHostBridge {
         &self,
         source: &Arc<OriginalChildTaskProducer>,
         token: &crate::runtime::OriginalChildSpawnNoStart,
-        request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
+        _request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
     ) -> Result<bool> {
         use crate::runtime_db::task_snapshot::TaskDomainLoadRequest;
         let host = self.host()?;
-        let ledger = &host.inner.input_evidence_budget;
-        source.validate_material_ledger(ledger)?;
         anyhow::ensure!(
             token.matches_original(source),
             "unstarted Host handoff crossed source"
         );
-        let (record_limit, byte_limit) = TaskDomainLoadRequest::bounded_material_limits(
-            request.record_limit,
-            request.byte_limit,
-        );
-        let bounded = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-            record_limit,
-            byte_limit,
-        };
         let scope = &source.address().scope;
-        let bytes = usize::try_from(crate::runtime::input_evidence_budget::serialized_bytes(
-            source.address(),
-        )?)?
-        .checked_add(512)
-        .and_then(|n| n.checked_mul(8))
-        .context("unstarted owner slots overflow")?;
-        let _slots = crate::runtime_db::command_task_terminal::charge_material(
-            scope, bytes, 8, &bounded, ledger,
-        )?;
-        let remaining = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: crate::runtime::resident_task::TaskCaptureRequest::current(),
-            record_limit,
-            byte_limit,
-        };
         let held = host
             .reserve_mutation_scopes(&[(scope.agent_id.clone(), scope.identity_incarnation)])
             .await?;
-        let proof=host.runtime_db().transaction(|tx|crate::runtime_db::child_task_terminal::observe_original_child_spawn_no_start_handoff_tx(tx,source,token,&remaining,ledger))?;
+        let proof = host.runtime_db().transaction(|tx| {
+            crate::runtime_db::child_task_terminal::observe_original_child_spawn_no_start_handoff_tx(
+                tx, source, token,
+            )
+        })?;
         let Some(proof) = proof else { return Ok(false) };
         source.acknowledge_unstarted_child_handoff(token, &proof)?;
         drop(held);

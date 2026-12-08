@@ -1,13 +1,9 @@
-//! One operator State cut; selected/owned material follows the wire's last holder.
-use super::input_evidence_budget::BudgetViewGuard;
+//! One operator State cut; scheduling retention follows the wire's last holder.
 use super::*;
-use crate::diagnostics::resource_io::{self, ResourceReadMaterial};
 use tokio_util::bytes::Bytes;
 
+#[derive(Default)]
 pub struct StateProjectionMaterial {
-    pub acquisition: ResourceReadMaterial,
-    pub(crate) _work: Option<Arc<BudgetViewGuard>>,
-    pub(crate) _tasks: Option<Arc<BudgetViewGuard>>,
     pub(crate) _scheduling: Option<SchedulingReadMaterial>,
 }
 
@@ -29,23 +25,7 @@ impl AsRef<[u8]> for StateWire {
 
 impl StateProjectionMaterial {
     pub fn into_json_bytes(self, value: &impl serde::Serialize) -> Result<Bytes> {
-        let bytes = self.acquisition.read(|| {
-            let size = usize::try_from(super::input_evidence_budget::serialized_bytes(value)?)?;
-            resource_io::charge_owned_payload(u64::try_from(size)?)?;
-            resource_io::charge_owned_metadata(
-                u64::try_from(std::mem::size_of::<StateWire>() + 128)?,
-                1,
-            )?;
-            // Fixed-size writer cannot grow beyond the allocation admitted above.
-            let mut bytes = vec![0; size];
-            let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
-            serde_json::to_writer(&mut writer, value)?;
-            anyhow::ensure!(
-                usize::try_from(writer.position())? == size,
-                "State JSON size changed"
-            );
-            Ok(bytes)
-        })?;
+        let bytes = serde_json::to_vec(value)?;
         Ok(Bytes::from_owner(StateWire {
             bytes,
             _material: self,
@@ -160,72 +140,56 @@ impl RuntimeHandle {
                     error
                 }
             })?;
-        let acquisition = read.acquisition.clone();
-        acquisition.read(|| {
-            resource_io::admit_cloned_value(&(identity, read.state.as_ref()))?;
-            let identity = AgentIdentityView::from_record(identity, &self.inner.default_agent_id);
-            let state = read.state.as_ref().clone();
-            let (work_queue, work_budget, active_work_item_count) =
-                read.active_state_work_queue(&self.inner.input_evidence_budget)?;
-            let closure = Self::closure_decision_from_projection(
-                &state,
-                &read.projection,
-                None,
-                &acquisition,
-            )?;
-            let active_task_count = read.projection.active_tasks.len();
-            let mut tasks = std::mem::take(&mut read.projection.active_tasks);
-            tasks.truncate(task_limit);
-            let waits = read.work.unresolved_wait_conditions()?;
-            let waits = &waits[..waits.len().min(50)];
-            resource_io::admit_cloned_value(&waits)?;
-            let waits = waits.iter().map(|wait| (*wait).clone()).collect();
-            let scheduling = self.state_scheduling_records_from_capture(
-                super::scheduling_reads::SchedulingReadSnapshot {
-                    token: root.token,
-                    state: root.state.clone(),
-                    scheduling: read.scheduling,
-                },
-                timer_limit,
-            )?;
-            anyhow::ensure!(
-                scheduling.token == root.token && scheduling.state.as_ref() == &state,
-                "State/Scheduling cut differs"
-            );
-            let model = self.try_model_state_for(&state)?;
-            let lifecycle =
-                crate::types::AgentLifecycleHint::from_status(&state.id, state.status.clone());
-            let (timers, external_triggers, scheduling_material) = scheduling.into_parts();
-            let active_timer_count = scheduling_material.active_timer_count()?;
-            let agent = LightweightAgentStateProjection {
-                identity,
-                agent: state,
-                scheduling_posture: read.scheduling_posture,
-                active_task_count,
-                lifecycle,
-                model,
-                closure,
-                work_queue,
-                _scheduling_material: None,
-            };
-            let material = StateProjectionMaterial {
-                acquisition: acquisition.clone(),
-                _work: Some(work_budget),
-                _tasks: Some(read._task_owned_budget),
-                _scheduling: Some(scheduling_material),
-            };
-            Ok(crate::host::AgentStateReadProjection {
-                observation,
-                source: crate::host::AgentStateProjectionSource::Loaded,
-                agent,
-                tasks,
-                waits,
-                timers,
-                active_work_item_count,
-                active_timer_count,
-                external_triggers,
-                material,
-            })
+        let identity = AgentIdentityView::from_record(identity, &self.inner.default_agent_id);
+        let state = read.state.as_ref().clone();
+        let (work_queue, active_work_item_count) = read.active_state_work_queue()?;
+        let closure = Self::closure_decision_from_projection(&state, &read.projection, None)?;
+        let active_task_count = read.projection.active_tasks.len();
+        let mut tasks = std::mem::take(&mut read.projection.active_tasks);
+        tasks.truncate(task_limit);
+        let waits = read.work.unresolved_wait_conditions()?;
+        let waits = waits.iter().take(50).map(|wait| (*wait).clone()).collect();
+        let scheduling = self.state_scheduling_records_from_capture(
+            super::scheduling_reads::SchedulingReadSnapshot {
+                token: root.token,
+                state: root.state.clone(),
+                scheduling: read.scheduling,
+            },
+            timer_limit,
+        )?;
+        anyhow::ensure!(
+            scheduling.token == root.token && scheduling.state.as_ref() == &state,
+            "State/Scheduling cut differs"
+        );
+        let model = self.try_model_state_for(&state)?;
+        let lifecycle =
+            crate::types::AgentLifecycleHint::from_status(&state.id, state.status.clone());
+        let (timers, external_triggers, scheduling_material) = scheduling.into_parts();
+        let active_timer_count = scheduling_material.active_timer_count()?;
+        let agent = LightweightAgentStateProjection {
+            identity,
+            agent: state,
+            scheduling_posture: read.scheduling_posture,
+            active_task_count,
+            lifecycle,
+            model,
+            closure,
+            work_queue,
+        };
+        let material = StateProjectionMaterial {
+            _scheduling: Some(scheduling_material),
+        };
+        Ok(crate::host::AgentStateReadProjection {
+            observation,
+            source: crate::host::AgentStateProjectionSource::Loaded,
+            agent,
+            tasks,
+            waits,
+            timers,
+            active_work_item_count,
+            active_timer_count,
+            external_triggers,
+            material,
         })
     }
 }

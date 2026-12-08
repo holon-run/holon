@@ -12,7 +12,7 @@ use super::{
 use crate::{
     queue::QueuePostureFacts,
     runtime::{
-        input_evidence_budget::{InputEvidenceBudgetLedger, PendingBodyCharge},
+        input_evidence_budget::InputEvidenceBudgetLedger,
         resident_input_evidence::InputEvidenceScope,
     },
     types::{MessageEnvelope, QueueEntryStatus},
@@ -113,20 +113,16 @@ fn pending_metadata_inner_tx(
 pub(crate) fn prepare_pending_queue_read_tx<'tx, 'conn>(
     tx: &'tx Transaction<'conn>,
     scope: &'tx InputEvidenceScope,
-    budget: &InputEvidenceBudgetLedger,
+    _budget: &InputEvidenceBudgetLedger,
 ) -> Result<PendingQueueRead<'tx, 'conn>> {
-    let (count, payload_bytes, missing, has_queued, has_interrupted): (i64, i64, i64, bool, bool) = tx.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(length(CAST(q.payload_json AS BLOB)) + COALESCE(length(CAST(m.payload_json AS BLOB)),0)),0),
+    let (count, missing, has_queued, has_interrupted): (i64, i64, bool, bool) = tx.query_row(
+        "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN m.message_id IS NULL OR m.agent_id != q.agent_id THEN 1 ELSE 0 END),0),
                 COALESCE(MAX(q.status='queued'),0), COALESCE(MAX(q.status='interrupted'),0)
          FROM queue_entries q LEFT JOIN messages m ON m.message_id=q.message_id
          WHERE q.agent_id=?1 AND q.status IN ('queued','interrupted')",
-        [&scope.agent_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        [&scope.agent_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let count = u64::try_from(count)?;
-
-    // Observe envelope/queue bytes without a cumulative admission quota;
-    // only exact typed MessageBody bytes below become logical Accepted charges.
-    budget.preflight_actual_pending(scope, count, u64::try_from(payload_bytes)?)?;
     ensure!(
         missing == 0,
         "canonical pending queue has no same-agent Message"
@@ -239,19 +235,7 @@ pub(crate) fn pending_queue_inputs_and_charges_tx(
     scope: &InputEvidenceScope,
     budget: &InputEvidenceBudgetLedger,
 ) -> Result<PreparedPendingQueue> {
-    let pending = pending_queue_inputs_tx(tx, scope, budget)?;
-    let charges = pending
-        .messages
-        .iter()
-        .map(|message| {
-            Ok(PendingBodyCharge {
-                message_id: message.id.clone(),
-                body_bytes: crate::runtime::input_evidence_budget::serialized_bytes(&message.body)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    budget.install_actual_pending(scope, &charges)?;
-    Ok(pending)
+    pending_queue_inputs_tx(tx, scope, budget)
 }
 
 #[cfg(holon_lib_test_shard = "b")]
@@ -400,10 +384,6 @@ mod tests {
             db.transaction(|tx| pending_queue_inputs_and_charges_tx(tx, &scope, &budget))?;
         assert_eq!(inputs.messages, vec![message.clone()]);
         assert_eq!(inputs.metadata.count, 1);
-        assert_eq!(
-            budget.report()?.pending.body_bytes,
-            u64::try_from(serde_json::to_vec(&message.body)?.len())?
-        );
         Ok(())
     }
     #[test]
@@ -457,7 +437,6 @@ mod tests {
                 "{error:#}"
             );
         }
-        assert_eq!(budget.report()?.pending.count, 0);
         let status: String = db.connection()?.query_row(
             "SELECT status FROM queue_entries WHERE message_id=?1",
             [message.id],

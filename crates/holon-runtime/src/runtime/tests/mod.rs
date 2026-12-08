@@ -6,8 +6,6 @@ mod contracts;
 mod current_run_abort_replay;
 #[cfg(holon_lib_test_shard = "a")]
 mod input_consumption_baseline;
-#[cfg(holon_lib_test_shard = "a")]
-mod input_consumption_budget;
 mod input_consumption_p1;
 #[cfg(holon_lib_test_shard = "a")]
 mod input_consumption_p2;

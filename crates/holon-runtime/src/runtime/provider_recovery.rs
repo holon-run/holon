@@ -879,7 +879,6 @@ mod context_assignment_tests {
         use crate::runtime::resident_input_evidence::{CapturedInputEvidence, InputEvidenceScope};
         let inputs = CapturedInputEvidence {
             query: None,
-            query_acquisition: None,
             selected_completion_brief_ids: Default::default(),
             completion_source_observations: Default::default(),
             recovery_source_absences: Default::default(),
@@ -889,7 +888,6 @@ mod context_assignment_tests {
                 identity_incarnation: 1,
             },
             budget: None,
-            budget_views: Vec::new(),
             windows: Vec::new(),
             records: Vec::new(),
             unavailable: Default::default(),

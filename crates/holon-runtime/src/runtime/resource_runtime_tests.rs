@@ -937,10 +937,7 @@ async fn actual_owner_busy_keeps_ready_then_dirty_until_explicit_retry() -> Resu
     let error = registry
         .refresh(
             &source,
-            || {
-                crate::diagnostics::resource_io::charge_owned_metadata(4096, 64)?;
-                Ok(Default::default())
-            },
+            || Ok(Default::default()),
             || Ok(runtime.inner.mutation_owner.try_reserve()?),
             |_, _| Ok(()),
         )
@@ -1103,50 +1100,6 @@ async fn actual_work_plan_quota_rejects_before_file_work_or_receipt_side_effects
     }
     assert_eq!(counts()?.0, original.0 + 2);
     assert!(counts()?.1 > original.1);
-    let before = counts()?;
-    let directory = runtime.agent_home().join("work-items");
-    let existed = directory.exists();
-    let children = || -> Result<Vec<_>> {
-        if !directory.exists() {
-            return Ok(Vec::new());
-        }
-        let mut paths = std::fs::read_dir(&directory)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        paths.sort();
-        Ok(paths)
-    };
-    let previous = children()?;
-    let header = runtime.context_resource_material()?.finish()?;
-    let identity = runtime.agent_identity_view().await?;
-    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
-        agent_id: identity.agent_id,
-        identity_incarnation: identity.incarnation,
-    };
-    for repeats in [8 * 1024, 32 * 1024] {
-        let material = crate::diagnostics::resource_io::ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &scope,
-            header.0,
-            header.1,
-        )?;
-        let failure = material.clone();
-        let error = runtime
-            .create_work_item_with_plan_material(
-                "first file quota".into(),
-                "budget plan\n".repeat(repeats),
-                material,
-            )
-            .await
-            .unwrap_err();
-        let descriptor = crate::runtime_error::describe_runtime_error(&error);
-        assert_eq!(descriptor.code, "context_resource_exhausted");
-        assert!(descriptor.retryable);
-        assert!(failure.finish().is_err());
-        assert_eq!(counts()?, before);
-        assert_eq!(directory.exists(), existed);
-        assert_eq!(children()?, previous);
-    }
     let retry = runtime
         .create_work_item(
             "small retry".into(),
@@ -1212,7 +1165,6 @@ async fn actual_registry_close_and_final_prompt_clone_release_scoped_and_host_ma
         .await?;
     runtime.pick_work_item(work.id).await?;
     runtime.refresh_context_resources().await?;
-    let ledger = runtime.inner.input_evidence_budget.clone();
     let prompt = runtime
         .preview_prompt("pin original".into(), AuthorityClass::OperatorInstruction)
         .await?;
@@ -1221,35 +1173,12 @@ async fn actual_registry_close_and_final_prompt_clone_release_scoped_and_host_ma
     assert!(clone
         .rendered_context_attachment
         .contains("FINAL_HOLDER_PLAN"));
-    let first_allocation = Arc::downgrade(
-        prompt
-            ._resource_read_material
-            .as_ref()
-            .unwrap()
-            .allocation
-            .as_ref()
-            .unwrap(),
-    );
-    let second_allocation = Arc::downgrade(
-        clone
-            ._resource_read_material
-            .as_ref()
-            .unwrap()
-            .allocation
-            .as_ref()
-            .unwrap(),
-    );
     host.shutdown().await?;
     drop((runtime, host));
     assert!(weak.upgrade().is_some());
-    let before = ledger.report()?.observed_bytes;
     drop(prompt);
-    assert!(first_allocation.upgrade().is_none());
-    assert!(second_allocation.upgrade().is_some());
     assert!(weak.upgrade().is_some());
-    assert!(ledger.report()?.observed_bytes < before);
     drop(clone);
-    assert!(second_allocation.upgrade().is_none());
     assert!(weak.upgrade().is_none());
     Ok(())
 }

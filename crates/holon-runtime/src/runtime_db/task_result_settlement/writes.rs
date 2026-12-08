@@ -1189,9 +1189,7 @@ impl<'tx, 'connection> TaskResultSelection<'tx, 'connection> {
         limits: TaskResultWriteLimits,
     ) -> Result<Self> {
         if let Some(projections) = &projections {
-            let bytes = usize::try_from(crate::runtime::input_evidence_budget::serialized_bytes(
-                projections,
-            )?)?;
+            let bytes = serde_json::to_vec(projections)?.len();
             self.material.metadata_estimate_bytes = self
                 .material
                 .metadata_estimate_bytes
@@ -1711,9 +1709,7 @@ pub(crate) fn upsert_pending_material_estimate_tx(
     record: &TaskResultSettlementRecord,
 ) -> Result<TaskResultMaterialEstimate> {
     let mut estimate = ensure_pending_material_estimate_tx(tx, &task.id, &record.message_id)?;
-    let owned = usize::try_from(crate::runtime::input_evidence_budget::serialized_bytes(&(
-        task, record,
-    ))?)?;
+    let owned = serde_json::to_vec(&(task, record))?.len();
     estimate.source_material_bytes = estimate
         .source_material_bytes
         .checked_add(owned)

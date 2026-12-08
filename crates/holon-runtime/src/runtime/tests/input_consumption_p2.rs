@@ -86,7 +86,6 @@ fn tool(id: impl Into<String>, name: &str, input: serde_json::Value) -> ModelBlo
 #[async_trait]
 impl AgentProvider for LiveProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        let material = request.material.clone();
         let round = {
             let mut requests = self.requests.lock().await;
             requests.push(request);
@@ -292,7 +291,6 @@ impl AgentProvider for LiveProvider {
         }
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material,
             blocks,
             stop_reason: None,
             input_tokens: 10,

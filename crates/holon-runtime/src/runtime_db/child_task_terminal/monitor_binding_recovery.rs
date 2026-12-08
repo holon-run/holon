@@ -1,15 +1,14 @@
 //! Same finished binding attempt, exact whole Task receipt, one fresh owner view.
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
-    resident_task::ResidentTaskDomain,
+    input_evidence_budget::InputEvidenceBudgetLedger, resident_task::ResidentTaskDomain,
     OriginalChildTaskProducer,
 };
 use crate::runtime_db::{
     command_task_terminal as owner,
     input_mutation_receipts::{
-        with_fresh_input_mutation_preparation_and_preflight, InputMutationReceipt,
-        InputMutationResolution, InputMutationResult, OriginalInputMutationAttempt,
+        with_fresh_input_mutation_preparation, InputMutationReceipt, InputMutationResolution,
+        InputMutationResult, OriginalInputMutationAttempt,
     },
     task_snapshot::{self as tasks, TaskDomainLoadRequest},
     transitions::PreparedInputTransition,
@@ -23,7 +22,6 @@ pub(crate) struct OriginalChildMonitorBindingSparseRecovery {
     receipt: InputMutationReceipt,
     _identity: Option<crate::types::AgentIdentityRecord>,
     _mode: owner::CommandTaskTerminalInstallMode,
-    _guards: Vec<Arc<BudgetViewGuard>>,
 }
 impl OriginalChildMonitorBindingSparseRecovery {
     pub(crate) fn matches_original(&self, attempt: &OriginalInputMutationAttempt) -> bool {
@@ -33,16 +31,15 @@ impl OriginalChildMonitorBindingSparseRecovery {
         &self.receipt
     }
 }
-pub(crate) struct OriginalChildMonitorBindingReadView<'a, 'conn, 'material> {
+pub(crate) struct OriginalChildMonitorBindingReadView<'a, 'conn> {
     tx: &'a Transaction<'conn>,
     scope: &'a InputEvidenceScope,
     mode: owner::CommandTaskTerminalInstallMode,
     identity: Option<&'a crate::types::AgentIdentityRecord>,
-    request: &'material TaskDomainLoadRequest,
-    ledger: &'material InputEvidenceBudgetLedger,
-    material: &'a mut tasks::read_preparation::TaskReadMaterial<'material>,
+    request: &'a TaskDomainLoadRequest,
+    ledger: &'a InputEvidenceBudgetLedger,
 }
-impl OriginalChildMonitorBindingReadView<'_, '_, '_> {
+impl OriginalChildMonitorBindingReadView<'_, '_> {
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
         self.scope
     }
@@ -62,26 +59,6 @@ impl OriginalChildMonitorBindingReadView<'_, '_, '_> {
                 && self.mode == owner::CommandTaskTerminalInstallMode::Current,
             "binding Task read has no actual Current owner view"
         );
-        let bytes:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(agent_id AS BLOB))+COALESCE(length(CAST(current_run_id AS BLOB)),0) FROM agent_states WHERE agent_id=?1),0)",[&self.scope.agent_id],|row|row.get(0))?;
-        self.material.charge_ids(
-            bytes
-                .checked_mul(2)
-                .context("binding recovery State copies overflow")?,
-            2,
-        )?;
-        let nodes: usize = tx.query_row(
-            "SELECT COUNT(*) FROM agent_states s,json_tree(s.payload_json) WHERE s.agent_id=?1",
-            [&self.scope.agent_id],
-            |row| row.get(0),
-        )?;
-        self.material.charge_ids(
-            nodes
-                .checked_mul(2 * 256)
-                .context("binding recovery State nodes overflow")?,
-            nodes
-                .checked_mul(2)
-                .context("binding recovery State count overflow")?,
-        )?;
         let facts =
             crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &self.scope.agent_id)
                 .scope_facts()?;
@@ -101,17 +78,11 @@ impl OriginalChildMonitorBindingReadView<'_, '_, '_> {
                 && self.mode == owner::CommandTaskTerminalInstallMode::Current,
             "binding Task read has no actual Current owner view"
         );
-        let current = tasks::publish_using_material(
+        let current = tasks::prepare_original_task_recovery_snapshot_with_budget_tx(
             tx,
             self.scope,
             self.request,
-            // A positive original receipt permits named preparation for the
-            // current live selector view. It does not revive old query roles.
-            true,
-            Some(self.ledger),
-            None,
-            None,
-            self.material,
+            self.ledger,
         )?
         .require_current()?;
         ensure!(
@@ -129,14 +100,12 @@ impl crate::runtime_db::RuntimeDb {
         source: &OriginalChildTaskProducer,
         prepared: &PreparedInputTransition,
         request: &TaskDomainLoadRequest,
-        retained_queue: tasks::TaskMaintenanceMaterial,
         ledger: &InputEvidenceBudgetLedger,
         read: impl FnOnce(
             &Transaction<'_>,
-            &mut OriginalChildMonitorBindingReadView<'_, '_, '_>,
+            &mut OriginalChildMonitorBindingReadView<'_, '_>,
         ) -> Result<T>,
     ) -> Result<Option<(OriginalChildMonitorBindingSparseRecovery, T)>> {
-        source.validate_material_ledger(ledger)?;
         let intent = prepared
             .original_child_monitor_binding()
             .context("binding recovery lacks original facet")?;
@@ -147,78 +116,37 @@ impl crate::runtime_db::RuntimeDb {
             "binding recovery changed its exact original attempt"
         );
         let scope = &source.address().scope;
-        let phase = std::cell::RefCell::new(
-            crate::runtime_db::task_status_metadata::PhaseMaterial::new(request),
-        );
-        // The finished witness owns this queue container guard. Include its
-        // integers before any receipt/State/Task acquisition, without a new guard.
-        phase
-            .borrow_mut()
-            .include(retained_queue.bytes, retained_queue.records)?;
-        let usage = intent.material_estimate();
-        phase.borrow_mut().include(usage.bytes, usage.records)?;
-        let guards = std::cell::RefCell::new(Vec::new());
-        with_fresh_input_mutation_preparation_and_preflight(
-            self,
-            attempt,
-            |tx| {
-                let (held, bytes, records) = super::child_receipt_material_tx(
-                    tx,
-                    attempt.prepared(),
-                    scope,
-                    &phase.borrow().remaining()?,
-                    ledger,
-                )?;
-                phase.borrow_mut().include(bytes, records)?;
-                let guard = held
-                    .first()
-                    .context("binding receipt raw guard absent")?
-                    .clone();
-                guards.borrow_mut().extend(held);
-                Ok(guard)
-            },
-            |tx, resolution| {
-                let InputMutationResolution::Present(receipt) = resolution else {
-                    return Ok(None);
-                };
-                ensure!(
-                    matches!(&receipt.outcome.result,InputMutationResult::Task{task_id,deletion:None,stop:None}
+        with_fresh_input_mutation_preparation(self, attempt, |tx, resolution| {
+            let InputMutationResolution::Present(receipt) = resolution else {
+                return Ok(None);
+            };
+            ensure!(
+                matches!(&receipt.outcome.result,InputMutationResult::Task{task_id,deletion:None,stop:None}
                 if task_id==&source.address().admitted.key.id),
-                    "binding exact receipt has another Task result"
-                );
-                let observation = phase.borrow_mut().owner_tx(tx, scope, ledger)?;
-                let mode = observation.mode;
-                let observed = phase.borrow().material_estimate();
-                let mut material =
-                    tasks::read_preparation::TaskReadMaterial::new(scope, request, Some(ledger))
-                        .with_admitted_material(observed)?;
-                let value = read(
+                "binding exact receipt has another Task result"
+            );
+            let observation = owner::observe_original_owner_tx(tx, scope)?;
+            let mode = observation.mode;
+            let value = read(
+                tx,
+                &mut OriginalChildMonitorBindingReadView {
                     tx,
-                    &mut OriginalChildMonitorBindingReadView {
-                        tx,
-                        scope,
-                        mode,
-                        identity: observation.identity.as_ref(),
-                        request,
-                        ledger,
-                        material: &mut material,
-                    },
-                )?;
-                let identity = observation.identity.clone();
-                let mut held = guards.borrow_mut().drain(..).collect::<Vec<_>>();
-                held.extend(observation.into_material());
-                held.extend(material.into_guards());
-                Ok(Some((
-                    OriginalChildMonitorBindingSparseRecovery {
-                        attempt: attempt.clone(),
-                        receipt,
-                        _identity: identity,
-                        _mode: mode,
-                        _guards: held,
-                    },
-                    value,
-                )))
-            },
-        )
+                    scope,
+                    mode,
+                    identity: observation.identity.as_ref(),
+                    request,
+                    ledger,
+                },
+            )?;
+            Ok(Some((
+                OriginalChildMonitorBindingSparseRecovery {
+                    attempt: attempt.clone(),
+                    receipt,
+                    _identity: observation.identity,
+                    _mode: mode,
+                },
+                value,
+            )))
+        })
     }
 }

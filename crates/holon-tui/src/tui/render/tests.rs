@@ -133,8 +133,6 @@ fn sample_agent_summary() -> AgentSummary {
             pending: 0,
             active_task_count: 1,
             observability: ChildAgentObservabilitySnapshot {
-                _read_material: None,
-                _source_material: None,
                 phase: ChildAgentPhase::Running,
                 blocked_reason: None,
                 waiting_reason: None,

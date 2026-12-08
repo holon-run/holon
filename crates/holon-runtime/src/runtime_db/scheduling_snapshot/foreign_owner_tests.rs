@@ -41,7 +41,6 @@ fn exact_foreign_owner_precedes_oversize_corrupt_body_without_granting_raw_tail(
                 Some(SchedulingSnapshotError::NeedsPreparation(actual)) if !is_foreign && actual == &key),
             "{error:#}"
         );
-        assert_eq!(budget.report()?.observed_bytes, 0);
         assert_eq!(
             counts()?,
             before,

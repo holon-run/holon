@@ -15,7 +15,6 @@ pub(crate) struct WorkWriteProof {
     before: BTreeMap<WorkKey, Option<StoredRecord>>,
     original_recovery: bool,
     decoded_state: Option<super::super::context_inputs::ContextStateDecode>,
-    preparation_guards: Vec<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
 }
 
 fn validate_coverage_revision_tx(tx: &Transaction<'_>, proof: &WorkWriteProof) -> Result<()> {
@@ -36,13 +35,6 @@ fn validate_coverage_revision_tx(tx: &Transaction<'_>, proof: &WorkWriteProof) -
 }
 
 impl WorkWriteProof {
-    /// Transaction-local preparation ownership, never admission authority.
-    pub(crate) fn retain_preparation_budget(
-        &mut self,
-        guards: Vec<Arc<crate::runtime::input_evidence_budget::BudgetViewGuard>>,
-    ) {
-        self.preparation_guards.extend(guards);
-    }
     pub(crate) fn scope(&self) -> &InputEvidenceScope {
         &self.scope
     }
@@ -188,7 +180,6 @@ fn prepare(
         before,
         original_recovery,
         decoded_state: scope_read.decoded_state(),
-        preparation_guards: Vec::new(),
     })
 }
 
@@ -724,10 +715,6 @@ pub(crate) fn register_work_pruned_tx(
 #[cfg(holon_lib_test_shard = "b")]
 #[test]
 fn original_work_proof_reuses_canonical_state_and_rejects_changed_final_state() -> Result<()> {
-    use crate::{
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-    };
     let (_home, db) = super::tests::fresh()?;
     let scope = InputEvidenceScope {
         agent_id: "agent-a".into(),
@@ -738,10 +725,7 @@ fn original_work_proof_reuses_canonical_state_and_rejects_changed_final_state() 
         record_limit: 1024,
         byte_limit: 1024 * 1024,
     };
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let phase = ResourceReadMaterial::new(&ledger, &scope)?;
     let decoded = db.transaction(|tx| {
-        let _entry = phase.enter();
         let keys = BTreeSet::new();
         let proof = prepare_work_write_tx(tx, &scope, &keys)?;
         let read = ContextDurableRead::new(tx, &scope.agent_id)
@@ -762,14 +746,7 @@ fn original_work_proof_reuses_canonical_state_and_rejects_changed_final_state() 
         assert!(error.to_string().contains("exact final canonical State"), "{error:#}");
         Ok(proof.decoded_state.clone().unwrap())
     })?;
-    phase.finish()?;
-    drop(phase);
-    assert!(
-        ledger.report()?.observed_bytes > 0,
-        "original decode retains its phase"
-    );
     drop(decoded);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 

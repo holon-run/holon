@@ -12,9 +12,7 @@ mod closure_read;
 mod command_receipts;
 mod read;
 
-pub use closure_read::{
-    closure_protocol_material_tx, read_closure_rows_tx, ValidatedClosureProtocol,
-};
+pub use closure_read::{read_closure_rows_tx, ValidatedClosureProtocol};
 pub use command_receipts::{
     insert_repair_command_receipt_tx, persist_command_batch_tx, stored_command_hash_tx,
     ExecutionCommandReceipt,
@@ -22,7 +20,7 @@ pub use command_receipts::{
 pub use read::{
     load_committed_attempt_tx, load_committed_outcome_tx, load_committed_work_item_tx,
     load_live_work_items_on, load_retired_scheduler_state_tx, load_state_on,
-    load_state_unchecked_on, partition_exists_on, ExecutionReadMaterial,
+    load_state_unchecked_on, partition_exists_on,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

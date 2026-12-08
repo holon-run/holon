@@ -78,7 +78,6 @@ impl WaitTaskResultWitness {
             return Err(conflict().into());
         }
         let mut ids = BTreeSet::new();
-        let mut material_bytes = 0usize;
         let mut waits = Vec::with_capacity(self.live_waits.len() + self.exact_waits.len());
         for (live, records) in [(true, &self.live_waits), (false, &self.exact_waits)] {
             for wait in records {
@@ -92,22 +91,19 @@ impl WaitTaskResultWitness {
                 {
                     return Err(conflict().into());
                 }
-                let bytes: Option<usize> = tx
-                    .query_row(
-                        &format!(
-                            "SELECT length(CAST(c.payload_json AS BLOB))
-                             FROM wait_conditions c
-                             WHERE c.agent_id=?1 AND c.wait_condition_id=?3
-                               AND {QUALIFIED_WAIT}"
-                        ),
-                        params![agent_id, self.scope.identity_incarnation, wait.id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let Some(bytes) = bytes else {
+                let exists: bool = tx.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1
+                         FROM wait_conditions c
+                         WHERE c.agent_id=?1 AND c.wait_condition_id=?3
+                           AND {QUALIFIED_WAIT})"
+                    ),
+                    params![agent_id, self.scope.identity_incarnation, wait.id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
                     return Err(conflict().into());
-                };
-                material_bytes = material_bytes.checked_add(bytes).ok_or_else(conflict)?;
+                }
                 if canonical_wait_record_tx(tx, agent_id, &wait.id)?.as_ref() != Some(wait) {
                     return Err(conflict().into());
                 }

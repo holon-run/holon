@@ -354,13 +354,8 @@ fn write_validated_episode_memory_tx(
     command: &EpisodeMemoryTransitionCommand,
     candidate: &AgentState,
     persist_state: bool,
-    material: Option<&super::dispatch_memory::AdmittedFinalWork<'_, '_>>,
+    _material: Option<&super::dispatch_memory::AdmittedFinalWork<'_, '_>>,
 ) -> Result<EpisodeMemoryCommit> {
-    let audit_material = material
-        .map(|material| {
-            material.audit_material(tx, &command.key.agent_id, command.key.identity_incarnation)
-        })
-        .transpose()?;
     if let Some(episode) = command.plan.finalized_episode.as_ref() {
         insert_immutable_episode(tx, episode)?;
     }
@@ -393,14 +388,7 @@ fn write_validated_episode_memory_tx(
             event_log_epoch: event.event_log_epoch.clone(),
         });
         if inserted {
-            let ack = match &audit_material {
-                Some(material) => super::transitions::AuditEventAck::with_dispatch_material(
-                    event,
-                    material.clone(),
-                )?,
-                None => super::transitions::AuditEventAck::new(event)?,
-            };
-            audit_events.push(ack);
+            audit_events.push(super::transitions::AuditEventAck::new(event)?);
         }
     }
     #[cfg(test)]

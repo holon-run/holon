@@ -1216,18 +1216,6 @@ mod tests {
             agent_id: f.key.agent_id.clone(),
             identity_incarnation: f.key.identity_incarnation,
         };
-        let completion = Arc::new(
-            ledger
-                .reserve_owned_completion(
-                    &scope,
-                    super::super::input_evidence_budget::InputMemoryCategory::Candidate,
-                    super::super::input_evidence_budget::OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: 1024,
-                    },
-                )
-                .unwrap(),
-        );
         let mut capsule =
             super::super::task_status_metadata::OriginalControlMetadataCapsule::completed(
                 scope,
@@ -1235,7 +1223,6 @@ mod tests {
                 &target,
                 json!({"cleanup":"retained","detail":detail}),
                 f.time,
-                completion,
             );
         f.runtime
             .commit_control_worktree_metadata(&mut capsule, &request)

@@ -293,7 +293,6 @@ fn deleting_original_task_result_commits_message_queue_wait_and_three_domains_on
     ));
     assert_eq!(rows(&f)?, before);
     drop(value);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -362,7 +361,6 @@ fn derived_task_input_cannot_create_run_binding_extra_message_or_change_generati
         };
         assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
         assert_eq!(rows(&f)?, before, "{case}");
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -430,7 +428,6 @@ fn derived_task_input_rejects_pruned_and_foreign_existing_message_ids() -> Resul
         );
         assert_eq!(rows(&f)?, before);
         drop(p);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -463,7 +460,6 @@ fn derived_task_message_field_tamper_and_ownership_fault_roll_back_whole_busines
             "{error:#}"
         );
         assert_eq!(rows(&f)?, before);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -484,6 +480,5 @@ fn task_input_bridge_keeps_parent_cleanup_business_fence() -> Result<()> {
         "{error:#}"
     );
     assert_eq!(rows(&f)?, before);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }

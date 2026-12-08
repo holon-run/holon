@@ -3,14 +3,13 @@
 use anyhow::Result;
 use serde::ser::SerializeMap;
 use sha2::{Digest, Sha256};
-use std::{borrow::Cow, fmt, mem::size_of};
+use std::{borrow::Cow, fmt};
 
 use crate::types::{
     AuthorityClass, IdleInputBatchItem, MessageBody, MessageEnvelope, MessageKind, MessageOrigin,
 };
 
 use super::{BATCH_HEADER, INPUT_BATCH_BYTES};
-use crate::diagnostics::resource_io;
 use crate::runtime::RuntimeHandle;
 #[cfg(test)]
 use crate::{context::estimate_text_tokens, storage::AppStorage};
@@ -110,8 +109,6 @@ fn owned_text(parts: &[&str]) -> Result<String> {
     let bytes = parts.iter().try_fold(0usize, |bytes, part| {
         bytes.checked_add(part.len()).ok_or_else(material_overflow)
     })?;
-    resource_io::charge_owned_buffer(u64::try_from(bytes)?)?;
-    resource_io::charge_owned_metadata(size_of::<String>() as u64, 1)?;
     let mut text = String::with_capacity(bytes);
     for part in parts {
         text.push_str(part);
@@ -120,24 +117,7 @@ fn owned_text(parts: &[&str]) -> Result<String> {
 }
 
 fn serialized_text(value: &impl serde::Serialize) -> Result<String> {
-    let bytes = crate::runtime::input_evidence_budget::serialized_bytes(value)?;
-    resource_io::charge_owned_buffer(bytes)?;
-    resource_io::charge_owned_metadata(size_of::<String>() as u64, 1)?;
-    let mut text = Vec::with_capacity(usize::try_from(bytes)?);
-    serde_json::to_writer(&mut text, value)?;
-    Ok(String::from_utf8(text)?)
-}
-
-fn admit_slots<T>(count: usize) -> Result<()> {
-    let bytes = count
-        .checked_mul(size_of::<T>())
-        .and_then(|bytes| bytes.checked_add(size_of::<Vec<T>>()))
-        .ok_or_else(material_overflow)?;
-    resource_io::charge_owned_metadata(
-        u64::try_from(bytes)?,
-        count.checked_add(1).ok_or_else(material_overflow)?,
-    )?;
-    Ok(())
+    Ok(serde_json::to_string(value)?)
 }
 
 struct DigestWriter(Sha256);
@@ -204,7 +184,6 @@ struct PreparedProjection<'a> {
 
 impl<'a> PreparedProjection<'a> {
     fn new(message: &'a MessageEnvelope) -> Result<Self> {
-        resource_io::check_active()?;
         let source_ref = owned_text(&["message:", &message.id])?;
         let mut digest = DigestWriter(Sha256::new());
         serde_json::to_writer(&mut digest, &message.body)?;
@@ -215,11 +194,7 @@ impl<'a> PreparedProjection<'a> {
             content_version[7 + index * 2] = b"0123456789abcdef"[usize::from(*byte >> 4)];
             content_version[8 + index * 2] = b"0123456789abcdef"[usize::from(*byte & 15)];
         }
-        resource_io::admit_cloned_value(&message.origin)?;
         let origin = serde_json::to_value(&message.origin)?;
-        if message.routing_context.is_some() {
-            resource_io::admit_cloned_value(&message.routing_context)?;
-        }
         let routing = serde_json::to_value(&message.routing_context)?;
         let provenance = serialized_text(&ProjectionProvenance {
             message,
@@ -228,25 +203,6 @@ impl<'a> PreparedProjection<'a> {
             origin: &origin,
             routing: &routing,
         })?;
-        // The existing reply formatter owns three sanitized labels and its
-        // final String. Bound those fields only, never the source body.
-        if let Some(expectation) = message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("agent_message_reply_expectation"))
-        {
-            let labels = ["sender_agent_id", "waiting_task_id", "request_delivery_id"]
-                .iter()
-                .filter_map(|key| expectation.get(*key).and_then(serde_json::Value::as_str))
-                .try_fold(0usize, |bytes, label| {
-                    bytes.checked_add(label.len()).ok_or_else(material_overflow)
-                })?;
-            let bytes = labels
-                .checked_mul(2)
-                .and_then(|bytes| bytes.checked_add(1024 + 4 * size_of::<String>()))
-                .ok_or_else(material_overflow)?;
-            resource_io::charge_owned_metadata(u64::try_from(bytes)?, 4)?;
-        }
         let reply = crate::context::render_message_reply_expectation_context(message);
         let prefix = owned_text(&[
             "- reply_context_id: ",
@@ -319,7 +275,6 @@ impl<'a> PreparedProjection<'a> {
 }
 
 fn materialize(view: ProjectionView<'_>) -> Result<IdleInputBatchItem> {
-    resource_io::check_active()?;
     Ok(IdleInputBatchItem {
         message_id: owned_text(&[view.message_id])?,
         source_ref: owned_text(&[view.source_ref])?,
@@ -570,7 +525,6 @@ pub(in crate::runtime) fn persisted_group(
     messages: &[MessageEnvelope],
     fits: impl FnMut(&[ProjectionView<'_>]) -> Result<bool>,
 ) -> Result<Option<Vec<IdleInputBatchItem>>> {
-    admit_slots::<PreparedProjection<'_>>(messages.len())?;
     let mut sources = Vec::with_capacity(messages.len());
     for message in messages {
         let Some(original) = storage.read_message_by_id(&message.id)? else {
@@ -589,7 +543,6 @@ pub(in crate::runtime) fn qualified_group(
     messages: &[super::read::QualifiedMessageRead],
     fits: impl FnMut(&[ProjectionView<'_>]) -> Result<bool>,
 ) -> Result<Option<Vec<IdleInputBatchItem>>> {
-    admit_slots::<PreparedProjection<'_>>(messages.len())?;
     let mut sources = Vec::with_capacity(messages.len());
     for message in messages {
         if read.with_message(&message.id, |original| Ok(same_source(original, message)))?
@@ -606,32 +559,25 @@ fn fit_group(
     sources: &[PreparedProjection<'_>],
     mut fits: impl FnMut(&[ProjectionView<'_>]) -> Result<bool>,
 ) -> Result<Option<Vec<IdleInputBatchItem>>> {
-    resource_io::check_active()?;
-    let mut checked_fits = |items: &[ProjectionView<'_>]| -> Result<bool> {
-        let accepted = fits(items)?;
-        resource_io::check_active()?;
-        Ok(accepted)
-    };
-    admit_slots::<ProjectionView<'_>>(sources.len())?;
     let mut items = Vec::with_capacity(sources.len());
     items.extend(sources.iter().map(PreparedProjection::full));
-    if !checked_fits(&items)? {
+    if !fits(&items)? {
         for (item, source) in items.iter_mut().zip(sources) {
             *item = source.limited(0);
         }
-        if !checked_fits(&items)? {
+        if !fits(&items)? {
             return Ok(None);
         }
         for (index, source) in sources.iter().enumerate() {
             items[index] = source.full();
-            if checked_fits(&items)? {
+            if fits(&items)? {
                 continue;
             }
             let (mut low, mut high) = (0, source.body_chars);
             while low < high {
                 let mid = low + (high - low).div_ceil(2);
                 items[index] = source.limited(mid);
-                if checked_fits(&items)? {
+                if fits(&items)? {
                     low = mid;
                 } else {
                     high = mid - 1;
@@ -640,10 +586,6 @@ fn fit_group(
             items[index] = source.limited(low);
         }
     }
-    // A failed callback must never be converted into a partial successful
-    // selection, even if its caller catches the material error.
-    resource_io::check_active()?;
-    admit_slots::<IdleInputBatchItem>(items.len())?;
     let mut selected = Vec::with_capacity(items.len());
     for item in items {
         selected.push(materialize(item)?);
@@ -655,28 +597,7 @@ fn fit_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::StateMemoryLimits,
-        diagnostics::resource_io::ResourceReadMaterial,
-        runtime::{
-            input_evidence_budget::InputEvidenceBudgetLedger,
-            resident_input_evidence::InputEvidenceScope,
-        },
-        types::Priority,
-    };
-
-    fn assert_typed_resource_exhausted(error: &anyhow::Error) {
-        assert!(
-            error.chain().any(|source| source
-                .downcast_ref::<crate::runtime_error::RuntimeError>()
-                .is_some()),
-            "material rejection must keep its typed RuntimeError source"
-        );
-        assert_eq!(
-            crate::runtime_error::describe_runtime_error(error).code,
-            "context_resource_exhausted"
-        );
-    }
+    use crate::types::Priority;
 
     fn evidence(body: &str) -> MessageEnvelope {
         MessageEnvelope::new(
@@ -778,16 +699,6 @@ mod tests {
         })
     }
 
-    fn material_fixture() -> Result<(InputEvidenceBudgetLedger, InputEvidenceScope)> {
-        Ok((
-            InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?,
-            InputEvidenceScope {
-                agent_id: "default".into(),
-                identity_incarnation: 1,
-            },
-        ))
-    }
-
     fn rendered_bytes(items: &[ProjectionView<'_>]) -> Result<usize> {
         items.iter().try_fold(0usize, |bytes, item| {
             bytes
@@ -885,160 +796,31 @@ mod tests {
     }
 
     #[test]
-    fn group_trials_borrow_bodies_and_only_admit_selected_strings() -> Result<()> {
+    fn group_trials_borrow_bodies() -> Result<()> {
         let first = evidence(&"更正🙂\n".repeat(4096));
         let reply = required_reply("complete instruction");
         let body = match &first.body {
             MessageBody::Text { text } => text.as_ptr(),
             _ => unreachable!(),
         };
-        let (ledger, scope) = material_fixture()?;
-        let phase =
-            ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
         let mut checks = 0;
-        let (items, before, after) = {
-            let _active = phase.enter();
-            let sources = [
-                PreparedProjection::new(&first)?,
-                PreparedProjection::new(&reply)?,
-            ];
-            assert!(matches!(&sources[0].body, Cow::Borrowed(_)));
-            let limit = sources[0].preview(0).rendered.measure()?.0
-                + sources[1].full().rendered.measure()?.0
-                + 37;
-            let before = phase.finish()?;
-            let items = fit_group(&sources, |items| {
-                checks += 1;
-                assert_eq!(items[0].rendered.0[2].as_ptr(), body);
-                let before = phase.finish()?;
-                let fits = rendered_bytes(items)? <= limit;
-                assert_eq!(
-                    phase.finish()?,
-                    before,
-                    "trial measurement owns no material"
-                );
-                Ok(fits)
-            })?
-            .expect("complete reply and a bounded first source fit");
-            (items, before, phase.finish()?)
-        };
+        let sources = [
+            PreparedProjection::new(&first)?,
+            PreparedProjection::new(&reply)?,
+        ];
+        assert!(matches!(&sources[0].body, Cow::Borrowed(_)));
+        let limit = sources[0].preview(0).rendered.measure()?.0
+            + sources[1].full().rendered.measure()?.0
+            + 37;
+        let items = fit_group(&sources, |items| {
+            checks += 1;
+            assert_eq!(items[0].rendered.0[2].as_ptr(), body);
+            Ok(rendered_bytes(items)? <= limit)
+        })?
+        .expect("complete reply and a bounded first source fit");
         assert!(checks > 4);
         assert!(items[0].rendered.contains("bounded_preview"));
         assert_eq!(items[1], original_item(&reply, None)?);
-        let count = items.len();
-        let records = 2 * (count + 1) + 3 * count;
-        let metadata = size_of::<Vec<ProjectionView<'_>>>()
-            + count * size_of::<ProjectionView<'_>>()
-            + size_of::<Vec<IdleInputBatchItem>>()
-            + count * size_of::<IdleInputBatchItem>()
-            + 3 * count * size_of::<String>();
-        let text: usize = items
-            .iter()
-            .map(|item| item.message_id.len() + item.source_ref.len() + item.rendered.len())
-            .sum();
-        assert_eq!(after.1 - before.1, records * 8);
-        assert_eq!(after.0 - before.0, u64::try_from(metadata * 8 + text)?);
-        Ok(())
-    }
-
-    #[test]
-    fn projection_material_exact_limits_and_one_unit_short_are_latched() -> Result<()> {
-        let message = evidence(&"界🙂\n".repeat(4096));
-        let (ledger, scope) = material_fixture()?;
-        let phase =
-            ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
-        let expected = {
-            let _active = phase.enter();
-            project_item(&message, 400, 1600)?.expect("bounded preview fits")
-        };
-        let (bytes, records) = phase.finish()?;
-        drop(phase);
-        for (byte_limit, record_limit, accepted) in [
-            (bytes, records, true),
-            (bytes - 1, records, false),
-            (bytes, records - 1, false),
-        ] {
-            let phase =
-                ResourceReadMaterial::with_test_limits(&ledger, &scope, byte_limit, record_limit)?;
-            let result = {
-                let _active = phase.enter();
-                project_item(&message, 400, 1600)
-            };
-            if accepted {
-                assert_eq!(result?, Some(expected.clone()));
-                assert_eq!(phase.finish()?, (bytes, records));
-            } else {
-                assert_typed_resource_exhausted(&result.unwrap_err());
-                assert!(phase.finish().is_err());
-                let _active = phase.enter();
-                assert!(materialize((&expected).into()).is_err());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn group_material_exact_limits_and_one_unit_short_are_latched() -> Result<()> {
-        let first = evidence(&"更正🙂".repeat(1024));
-        let reply = required_reply("complete instruction");
-        let run = || -> Result<Option<Vec<IdleInputBatchItem>>> {
-            let sources = [
-                PreparedProjection::new(&first)?,
-                PreparedProjection::new(&reply)?,
-            ];
-            let limit = sources[0].preview(0).rendered.measure()?.0
-                + sources[1].full().rendered.measure()?.0
-                + 17;
-            fit_group(&sources, |items| Ok(rendered_bytes(items)? <= limit))
-        };
-        let (ledger, scope) = material_fixture()?;
-        let phase =
-            ResourceReadMaterial::with_test_limits(&ledger, &scope, 16 * 1024 * 1024, 4096)?;
-        let expected = {
-            let _active = phase.enter();
-            run()?.expect("linked sources fit")
-        };
-        let (bytes, records) = phase.finish()?;
-        drop(phase);
-        for (byte_limit, record_limit, accepted) in [
-            (bytes, records, true),
-            (bytes - 1, records, false),
-            (bytes, records - 1, false),
-        ] {
-            let phase =
-                ResourceReadMaterial::with_test_limits(&ledger, &scope, byte_limit, record_limit)?;
-            let result = {
-                let _active = phase.enter();
-                run()
-            };
-            if accepted {
-                assert_eq!(result?, Some(expected.clone()));
-                assert_eq!(phase.finish()?, (bytes, records));
-            } else {
-                assert_typed_resource_exhausted(&result.unwrap_err());
-                assert!(phase.finish().is_err());
-                let _active = phase.enter();
-                assert!(resource_io::charge_owned_buffer(0).is_err());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn group_callback_cannot_hide_latched_material_failure() -> Result<()> {
-        let message = evidence("source");
-        let (ledger, scope) = material_fixture()?;
-        for accepted in [true, false] {
-            let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope, 1024 * 1024, 4096)?;
-            let _active = phase.enter();
-            let sources = [PreparedProjection::new(&message)?];
-            let result = fit_group(&sources, |_| {
-                assert!(resource_io::charge_owned_buffer(u64::MAX).is_err());
-                Ok(accepted)
-            });
-            assert_typed_resource_exhausted(&result.unwrap_err());
-            assert!(phase.finish().is_err());
-        }
         Ok(())
     }
 
@@ -1105,19 +887,13 @@ mod tests {
         let _refresh = runtime.hold_resource_refresh_for_test().await?;
         let message = evidence("qualified source 更正🙂");
         runtime.enqueue(message.clone()).await?;
-        let scope = InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: runtime.inner.identity_incarnation,
-        };
-        let first = ResourceReadMaterial::new(&runtime.inner.input_evidence_budget, &scope)?;
-        let loan = runtime.with_idle_read(None, &first, |read| {
+        let loan = runtime.with_idle_read(None, |read| {
             Ok(read
                 .shared_message(&message.id)?
                 .expect("qualified Message"))
         })?;
-        let second = ResourceReadMaterial::new(&runtime.inner.input_evidence_budget, &scope)?;
         let selected = runtime
-            .with_idle_read(None, &second, |read| {
+            .with_idle_read(None, |read| {
                 let mut changed = (*loan).clone();
                 changed.body = MessageBody::Text {
                     text: "changed body".into(),
@@ -1129,8 +905,6 @@ mod tests {
             })?
             .expect("unchanged source is freshly qualified in the second allowance");
         assert_eq!(selected, vec![original_item(&loan, None)?]);
-        first.finish()?;
-        second.finish()?;
         Ok(())
     }
 

@@ -82,32 +82,9 @@ pub(crate) fn derive_borrowed_queue_work_item_scheduling<'a, W: Borrow<WorkItemR
     active_wait_conditions: impl Iterator<Item = &'a WaitConditionRecord> + Clone,
     trigger_delivery: &impl Fn(&str) -> Option<DateTime<Utc>>,
 ) -> anyhow::Result<WorkItemSchedulingProjection<W>> {
-    use anyhow::Context;
-
     let record = work_item.borrow();
-    if let Some(todo) = current_todo_ref(record) {
-        crate::diagnostics::resource_io::admit_typed_cloned_value(todo)
-            .context("queue current todo clone admission")?;
-    }
     let active_wait_conditions = active_wait_conditions
         .filter(|wait| wait.work_item_id.as_deref() == Some(record.id.as_str()));
-    let mut wait_states = WorkItemWaitFacts::default();
-    for wait in active_wait_conditions.clone() {
-        wait_states.record_kind(&wait.kind);
-    }
-    let messages = wait_states.diagnostic_messages(record, is_current, is_yielded);
-    let count = messages.iter().flatten().count();
-    if count != 0 {
-        // At most four static messages: one String slot and text allocation each.
-        let bytes = count * std::mem::size_of::<String>()
-            + messages
-                .iter()
-                .flatten()
-                .map(|message| message.len())
-                .sum::<usize>();
-        crate::diagnostics::resource_io::charge_owned_metadata(bytes as u64, count * 2)
-            .context("queue diagnostics admission")?;
-    }
     let (wait_states, summaries) = queue_wait_summaries(active_wait_conditions, trigger_delivery)?;
     Ok(project_work_item_with_wait_summaries(
         work_item,
@@ -122,8 +99,6 @@ fn queue_wait_summaries<'a>(
     conditions: impl Iterator<Item = &'a WaitConditionRecord> + Clone,
     trigger_delivery: &impl Fn(&str) -> Option<DateTime<Utc>>,
 ) -> anyhow::Result<(WorkItemWaitFacts, Vec<WaitConditionSummary>)> {
-    use anyhow::Context;
-
     let count = conditions.clone().count();
     let mut ordered = Vec::new();
     let mut summaries = Vec::new();
@@ -143,19 +118,6 @@ fn queue_wait_summaries<'a>(
     reserve_queue_wait_slots(&mut summaries, count, "queue wait summary slots admission")?;
     let mut states = WorkItemWaitFacts::default();
     for (_, wait) in ordered {
-        // Only the owning fields retained by the summary are cloned. Scalars
-        // and dropped record-only fields need no material allocation.
-        crate::diagnostics::resource_io::admit_cloned_value(&(
-            &wait.id,
-            &wait.work_item_id,
-            &wait.source,
-            &wait.subject_ref,
-            &wait.waiting_for,
-            &wait.wake_sources,
-            wait.no_fallback_reason_ref(),
-            &wait.continuation,
-        ))
-        .context("queue wait summary clone admission")?;
         states.record(wait, trigger_delivery);
         summaries.push(WaitConditionSummary::from(wait));
     }
@@ -169,11 +131,6 @@ fn reserve_queue_wait_slots<T>(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
 
-    let bytes = count
-        .checked_mul(std::mem::size_of::<T>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| std::io::Error::other("ResourceExhausted: queue wait slots"))?;
-    crate::diagnostics::resource_io::charge_owned_metadata(bytes, count).context(context)?;
     rows.try_reserve_exact(count)
         .map_err(|_| std::io::Error::other("ResourceExhausted: queue wait allocation"))
         .context(context)

@@ -6399,7 +6399,6 @@ impl AgentProvider for HeldChildTurnProvider {
         let _permit = self.release.acquire().await.expect("held child permit");
         Ok(ProviderTurnResponse {
             normalized_token_usage: None,
-            material: Default::default(),
             blocks: vec![ModelBlock::Text {
                 text: "held child result".into(),
             }],

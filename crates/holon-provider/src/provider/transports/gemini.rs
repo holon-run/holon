@@ -268,7 +268,7 @@ impl GeminiProvider {
                 response_json_schema: None,
             },
         };
-        let request_payload = request.material.json_value(&body)?;
+        let request_payload = serde_json::to_value(&body)?;
         let headers = self.request_headers.compose(
             vec![
                 ("content-type", "application/json".to_string()),
@@ -292,7 +292,7 @@ impl GeminiProvider {
                 &request_payload,
             )
         });
-        let body_bytes = request.material.json_bytes(&request_payload)?;
+        let body_bytes = serde_json::to_vec(&request_payload)?;
         let mut request_builder = self.client.post(&url).body(body_bytes);
         for (name, value) in &headers {
             request_builder = request_builder.header(*name, value);
@@ -315,12 +315,7 @@ impl GeminiProvider {
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
-            let body = super::read_error_response_body(
-                response,
-                request_trace.as_ref(),
-                &request.material,
-            )
-            .await?;
+            let body = super::read_error_response_body(response, request_trace.as_ref()).await?;
             return Err(classify_status_error_with_trace(
                 "Gemini request failed",
                 "response_status",
@@ -393,10 +388,7 @@ impl AgentProvider for GeminiProvider {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         self.request_headers
             .require_session(request.provider_session_id.as_ref())?;
-        let material = request.material.clone();
-        material.validate_images(&request.conversation)?;
-        material
-            .complete_turn(async {
+        async {
                 let model_ref = self.model_ref.clone();
                 let url = format!(
                     "{}/models/{}:generateContent",
@@ -438,7 +430,7 @@ impl AgentProvider for GeminiProvider {
                         response_json_schema,
                     },
                 };
-                let mut request_payload = material.json_value(&request_body)?;
+                let mut request_payload = serde_json::to_value(&request_body)?;
                 let output_fields = &["generationConfig.maxOutputTokens"];
                 let effective_output = effective_output_tokens(
                     self.context_window_tokens,
@@ -487,7 +479,7 @@ impl AgentProvider for GeminiProvider {
                 let mut request_builder = self
                     .client
                     .post(&url)
-                    .body(material.json_bytes(&request_payload)?);
+                    .body(serde_json::to_vec(&request_payload)?);
                 for (name, value) in &headers {
                     request_builder = request_builder.header(*name, value);
                 }
@@ -510,7 +502,7 @@ impl AgentProvider for GeminiProvider {
                 if !response.status().is_success() {
                     let status = response.status();
                     let retry_after = parse_retry_after(response.headers());
-                    let body = super::read_error_response_body(response, request_trace.as_ref(), &material).await?;
+                    let body = super::read_error_response_body(response, request_trace.as_ref()).await?;
                     return Err(classify_status_error_with_trace(
                         "Gemini request failed",
                         "response_status",
@@ -597,8 +589,8 @@ impl AgentProvider for GeminiProvider {
                     streaming: false,
                 });
                 Ok(response)
-            })
-            .await
+        }
+        .await
     }
 
     #[cfg(any(test, feature = "runtime-tests"))]
@@ -1054,7 +1046,6 @@ fn gemini_response_to_provider_turn_response(
         ));
     }
     Ok(ProviderTurnResponse {
-        material: Default::default(),
         blocks,
         stop_reason,
         input_tokens: usage.input_tokens,

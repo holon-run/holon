@@ -3,8 +3,8 @@ use std::sync::Arc;
 use anyhow::{ensure, Result};
 use serde::{Serialize, Serializer};
 
-use super::{turns::HistoryTurnMaterial, PreparedInputEvidence, QualifiedInputEvidence};
-use crate::{diagnostics::resource_io, types::MessageBody};
+use super::{PreparedInputEvidence, QualifiedInputEvidence};
+use crate::types::MessageBody;
 
 /// A single text field retains its qualified source instead of copying its body.
 #[derive(Debug, Clone)]
@@ -14,7 +14,6 @@ pub(crate) struct ContextHistoryBriefText(HistoryBriefText);
 enum HistoryBriefText {
     Qualified {
         evidence: Arc<QualifiedInputEvidence>,
-        _material: Arc<HistoryTurnMaterial>,
     },
     Owned(String),
 }
@@ -38,11 +37,7 @@ pub(super) fn borrowed_text(record: &PreparedInputEvidence) -> Option<&str> {
 }
 
 impl ContextHistoryBriefText {
-    pub(super) fn qualified(
-        evidence: Arc<QualifiedInputEvidence>,
-        material: Arc<HistoryTurnMaterial>,
-    ) -> Result<Self> {
-        resource_io::check_active()?;
+    pub(super) fn qualified(evidence: Arc<QualifiedInputEvidence>) -> Result<Self> {
         ensure!(
             matches!(
                 evidence.record,
@@ -56,11 +51,7 @@ impl ContextHistoryBriefText {
             borrowed_text(&evidence.record).is_some(),
             "resident history source requires owning text resolution"
         );
-        resource_io::charge_owned_metadata(std::mem::size_of::<Self>() as u64, 1)?;
-        Ok(Self(HistoryBriefText::Qualified {
-            evidence,
-            _material: material,
-        }))
+        Ok(Self(HistoryBriefText::Qualified { evidence }))
     }
 
     /// The owning resolver has already admitted this string.

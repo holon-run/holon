@@ -2,10 +2,7 @@
 use super::*;
 #[cfg(test)]
 use crate::runtime::resident_input_evidence::InputEvidenceScope;
-use crate::{
-    runtime::input_evidence_budget::{serialized_bytes, InputMemoryCategory, OwnedBytesEstimate},
-    runtime_db::task_snapshot::DeletionTaskAck,
-};
+use crate::runtime_db::task_snapshot::DeletionTaskAck;
 impl RuntimeHost {
     pub(super) async fn terminalize_deletion_tasks(
         &self,
@@ -18,7 +15,7 @@ impl RuntimeHost {
             "deletion Task cleanup requires the original unloaded Quiesce boundary"
         );
         let ledger = self.bridge().input_evidence_budget()?;
-        let (scope, _scope_guard) = self
+        let scope = self
             .runtime_db()
             .deletion_task_scope_with_budget(agent_id, &ledger)?;
         let mut changed = 0usize;
@@ -30,21 +27,6 @@ impl RuntimeHost {
                 break;
             }
             for id in &batch.ids {
-                // Register new owned selector/job copies before cloning them
-                // into the original external-mutation worker across await.
-                let bytes = serialized_bytes(job)?
-                    .checked_add(serialized_bytes(&scope)?)
-                    .and_then(|n| n.checked_add(id.len() as u64 + 256))
-                    .and_then(|n| n.checked_mul(8))
-                    .context("deletion Task frozen metadata overflow")?;
-                let guard = ledger.register_owned_bytes(
-                    &scope,
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: bytes,
-                    },
-                )?;
                 let frozen_job = job.clone();
                 let frozen_scope = scope.clone();
                 let task_id = id.clone();
@@ -56,15 +38,13 @@ impl RuntimeHost {
                         vec![],
                         true,
                         move |host| {
-                            let (mut ack, identity) = host.runtime_db().cancel_task_for_deletion(
+                            host.runtime_db().cancel_task_for_deletion(
                                 &frozen_scope,
                                 &frozen_job,
                                 &task_id,
                                 now,
                                 &budget,
-                            )?;
-                            ack.guards.push(guard);
-                            Ok((ack, identity))
+                            )
                         },
                     )
                     .await?;
@@ -298,8 +278,6 @@ mod scope_budget_tests {
                 [&identity.agent_id],
                 |r| r.get(0),
             )?;
-            let ledger = host.bridge().input_evidence_budget()?;
-            let before = ledger.report()?.observed_bytes;
             host.runtime_db().connection()?.execute(&format!("UPDATE {table} SET payload_json='{{'||hex(zeroblob(5*1024*1024)) WHERE agent_id=?1"),[&identity.agent_id])?;
             let result = host
                 .terminalize_deletion_tasks(&identity.agent_id, &job, Utc::now())
@@ -313,7 +291,6 @@ mod scope_budget_tests {
                     "metadata-only empty Task inventory grants no State authority"
                 );
             }
-            assert_eq!(ledger.report()?.observed_bytes, before);
             let owner = host
                 .bridge()
                 .mutation_owner_for(&identity.agent_id, identity.incarnation)?;

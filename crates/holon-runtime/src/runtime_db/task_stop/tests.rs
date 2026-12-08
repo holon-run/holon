@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     config::StateMemoryLimits,
-    runtime::resident_task::{TaskCaptureRequest, TaskKey},
+    runtime::{
+        input_evidence_budget::InputEvidenceBudgetLedger,
+        resident_task::{TaskCaptureRequest, TaskKey},
+    },
     runtime_db::{
         evidence::{upsert_agent_identity_tx, upsert_agent_state_tx},
         input_mutation_receipts::{
@@ -136,7 +139,7 @@ fn stop(
         canonical_command_digest(&intent)?,
         at(),
     )?;
-    let proof = prepare_task_stop_tx(tx, &prepared, &intent, &original, &request, ledger)?;
+    let proof = prepare_task_stop_tx(tx, &prepared, &intent, &original)?;
     let mut expected = original.task_before("original-task")?.clone();
     expected.status = TaskStatus::Cancelling;
     expected.detail.as_mut().unwrap()["cancel_requested"] = serde_json::json!(true);
@@ -152,7 +155,6 @@ fn stop(
         &AgentState::new("stop-agent"),
         &request,
         ledger,
-        None,
         &inserted,
     )?;
     if write_receipt {
@@ -188,13 +190,12 @@ fn same_clock_force_follows_cancel_by_allocated_sequence_and_original_receipt() 
     db.transaction(|tx| {
         let head:String=tx.query_row("SELECT command_nonce FROM task_stop_effects WHERE generation_digest=?1 ORDER BY effect_seq DESC LIMIT 1",[&force.generation_digest],|r|r.get(0))?;
         assert_eq!(head,"a-force");
-        let _receipt=validate_original_task_stop_receipt_tx(tx,&cancel,4*1024*1024,&ledger)?;
-        let pending=load_pending_task_stops_tx(tx,&scope(),100,4*1024*1024,&ledger)?;
+        let _receipt=validate_original_task_stop_receipt_tx(tx,&cancel)?;
+        let pending=load_pending_task_stops_tx(tx,&scope())?;
         assert_eq!(pending.records.len(),2);
         assert_eq!(pending.records[0].effect_seq,cancel.effect_seq);
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -221,7 +222,6 @@ fn original_receipt_is_required_in_the_same_transaction() -> Result<()> {
         );
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -231,7 +231,7 @@ fn pending_normalized_material_is_budgeted_before_corrupt_body_decode() -> Resul
     db.transaction(|tx| stop(tx, &ledger, "oversized", TaskStopSignal::Cancel, true))?;
     let error=db.transaction(|tx| {
         tx.execute("UPDATE task_stop_effects SET task_id=?1,intent_json='invalid-json' WHERE command_nonce='oversized'",["x".repeat(65536)])?;
-        load_pending_task_stops_tx(tx,&scope(),100,4096,&ledger)
+        load_pending_task_stops_tx(tx,&scope())
     }).unwrap_err();
     assert!(
         !error
@@ -239,7 +239,6 @@ fn pending_normalized_material_is_budgeted_before_corrupt_body_decode() -> Resul
             .contains("ResourceExhausted before decode"),
         "{error:#}"
     );
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -253,11 +252,10 @@ fn normalized_pending_responsibility_cannot_be_hidden_by_payload_absence() -> Re
     record.progress.physical = TaskStopPhysicalState::NeedsAttention;
     db.transaction(|tx| {
         tx.execute("UPDATE task_stop_effects SET physical_state='needs_attention',result_state='pending',progress_json=?1 WHERE command_nonce='attention'",[serde_json::to_string(&record.progress)?])?;
-        let error=load_pending_task_stops_tx(tx,&scope(),100,4*1024*1024,&ledger).unwrap_err();
+        let error=load_pending_task_stops_tx(tx,&scope()).unwrap_err();
         assert!(error.to_string().contains("projection differs"),"{error:#}");
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -266,42 +264,15 @@ fn pending_receipt_material_is_reserved_before_corrupt_outcome_decode() -> Resul
     let (_dir, db, ledger) = fixture()?;
     db.transaction(|tx| stop(tx, &ledger, "receipt-bytes", TaskStopSignal::Cancel, true))?;
     db.transaction(|tx| {
-        let baseline = load_pending_task_stops_tx(tx, &scope(), 100, 65_536, &ledger)?;
+        let baseline = load_pending_task_stops_tx(tx, &scope())?;
         assert_eq!(baseline.records.len(), 1);
         drop(baseline);
         tx.execute("UPDATE input_mutation_receipts SET outcome_json=?1 WHERE command_nonce='receipt-bytes'",
             ["invalid-json".repeat(10_000)])?;
-        let error = load_pending_task_stops_tx(tx, &scope(), 100, 65_536, &ledger).unwrap_err();
+        let error = load_pending_task_stops_tx(tx, &scope()).unwrap_err();
         assert!(!error.to_string().contains("ResourceExhausted before decode"), "{error:#}");
         Ok(())
     })?;
-    assert_eq!(ledger.report()?.observed_bytes, 0);
-    Ok(())
-}
-
-#[test]
-fn selected_stop_pins_share_allocations_without_retaining_the_inventory() -> Result<()> {
-    let (_dir, db, ledger) = fixture()?;
-    db.transaction(|tx| stop(tx, &ledger, "first", TaskStopSignal::Cancel, true))?;
-    db.transaction(|tx| stop(tx, &ledger, "second", TaskStopSignal::Force, true))?;
-    let inventory = db.transaction(|tx| {
-        load_pending_task_stops_tx(tx, &scope(), 100, 4 * 1024 * 1024, &ledger)
-    })?;
-    let current = ledger.register_task_stop_view(
-        &scope(),
-        InputMemoryCategory::Current,
-        &inventory.records,
-    )?;
-    let selected = inventory.records[0].clone();
-    let pins = ledger.register_task_stop_view(&scope(), InputMemoryCategory::Pins, [&selected])?;
-    assert_eq!(ledger.report()?.physical_records.allocations, 2);
-    drop(current);
-    drop(inventory);
-    assert_eq!(ledger.report()?.physical_records.allocations, 1);
-    assert_eq!(ledger.report()?.owned.payload_bytes, 0);
-    drop(selected);
-    drop(pins);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -329,7 +300,7 @@ fn original_stop_generation_requires_a_published_task_in_its_incarnation() -> Re
 #[test]
 fn stale_owned_proof_cannot_authorize_deleted_successor_or_new_deleting_scope() -> Result<()> {
     for (status, incarnation) in [("deleted", 1), ("active", 2), ("deleting", 1)] {
-        let (_dir, db, ledger) = fixture()?;
+        let (_dir, db, _ledger) = fixture()?;
         let scope = scope();
         let request = request();
         let key = TaskKey::new(TaskFamily::Task, "original-task");
@@ -377,7 +348,7 @@ fn stale_owned_proof_cannot_authorize_deleted_successor_or_new_deleting_scope() 
             at(),
         )?;
         db.transaction(|tx| {
-            let error=prepare_task_stop_tx(tx,&prepared,&intent,&original,&request,&ledger).err().context("stale proof unexpectedly authorized Stop")?;
+            let error=prepare_task_stop_tx(tx,&prepared,&intent,&original).err().context("stale proof unexpectedly authorized Stop")?;
             let expected = match (status, incarnation) {
                 ("deleted", _) => "Task maintenance scope retired",
                 ("active", 2) => "Task maintenance identity projection/incarnation mismatch",
@@ -389,7 +360,6 @@ fn stale_owned_proof_cannot_authorize_deleted_successor_or_new_deleting_scope() 
             assert_eq!(tx.query_row("SELECT COUNT(*) FROM tasks WHERE task_id='original-task' AND identity_incarnation=?1 AND task_publication_revision>0",[scope.identity_incarnation],|row|row.get::<_,usize>(0))?,1);
             Ok(())
         })?;
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -399,12 +369,12 @@ async fn original_monitor_join_updates_only_focused_progress_and_replays_exactly
     let (_dir, db, ledger) = fixture()?;
     let original =
         db.transaction(|tx| stop(tx, &ledger, "joined", TaskStopSignal::Cancel, true))?;
-    let wrong = crate::runtime::task_stop_join::join_fixture(&original, true, &ledger).await;
+    let wrong = crate::runtime::task_stop_join::join_fixture(&original, true).await;
     assert!(
         format!("{:#}", wrong.err().context("foreign lease was accepted")?)
             .contains("frozen original lease")
     );
-    let joined = crate::runtime::task_stop_join::join_fixture(&original, false, &ledger).await?;
+    let joined = crate::runtime::task_stop_join::join_fixture(&original, false).await?;
     let join_at = at() + chrono::Duration::nanoseconds(456789);
     let canonical = db.transaction(|tx| {
         tx.query_row(
@@ -415,8 +385,7 @@ async fn original_monitor_join_updates_only_focused_progress_and_replays_exactly
         .map_err(Into::into)
     })?;
     db.transaction(|tx| {
-        let changed =
-            mark_task_stop_monitor_joined_tx(tx, &original, &joined, join_at, MAX_BYTES, &ledger)?;
+        let changed = mark_task_stop_monitor_joined_tx(tx, &original, &joined, join_at)?;
         assert!(changed.changed);
         assert_eq!(changed.record.updated_at, at());
         assert_eq!(changed.record.revision, original.revision + 1);
@@ -428,17 +397,12 @@ async fn original_monitor_join_updates_only_focused_progress_and_replays_exactly
             changed.record.progress.result,
             TaskStopResultState::NotRequired
         );
-        let replay =
-            mark_task_stop_monitor_joined_tx(tx, &original, &joined, join_at, MAX_BYTES, &ledger)?;
+        let replay = mark_task_stop_monitor_joined_tx(tx, &original, &joined, join_at)?;
         assert!(!replay.changed);
         assert_eq!(replay.record, changed.record);
-        assert!(
-            load_pending_task_stops_tx(tx, &scope(), MAX_RECORDS, MAX_BYTES, &ledger)?
-                .records
-                .is_empty()
-        );
+        assert!(load_pending_task_stops_tx(tx, &scope())?.records.is_empty());
         assert_eq!(
-            load_task_stop_by_sequence_tx(tx, &scope(), original.effect_seq, MAX_BYTES, &ledger)?
+            load_task_stop_by_sequence_tx(tx, &scope(), original.effect_seq)?
                 .records
                 .len(),
             1
@@ -454,7 +418,6 @@ async fn original_monitor_join_updates_only_focused_progress_and_replays_exactly
         Ok(())
     })?;
     drop(joined);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -465,8 +428,7 @@ async fn original_monitor_join_rejects_changed_progress_and_corrupt_original_rec
         let (_dir, db, ledger) = fixture()?;
         let original = db
             .transaction(|tx| stop(tx, &ledger, "joined-conflict", TaskStopSignal::Cancel, true))?;
-        let joined =
-            crate::runtime::task_stop_join::join_fixture(&original, false, &ledger).await?;
+        let joined = crate::runtime::task_stop_join::join_fixture(&original, false).await?;
         db.transaction(|tx| {
             if corrupt_receipt {
                 tx.execute("UPDATE input_mutation_receipts SET result_digest=printf('%064d',0) WHERE command_nonce='joined-conflict'", [])?;
@@ -477,8 +439,7 @@ async fn original_monitor_join_rejects_changed_progress_and_corrupt_original_rec
         })?;
         let error = db
             .transaction(|tx| {
-                mark_task_stop_monitor_joined_tx(tx, &original, &joined, at(), MAX_BYTES, &ledger)
-                    .map(|_| ())
+                mark_task_stop_monitor_joined_tx(tx, &original, &joined, at()).map(|_| ())
             })
             .unwrap_err();
         let text = format!("{error:#}");
@@ -491,16 +452,12 @@ async fn original_monitor_join_rejects_changed_progress_and_corrupt_original_rec
             "{text}"
         );
         drop(joined);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
 
 #[path = "resident_tests.rs"]
 mod resident_tests;
-
-#[path = "result_receipt_budget_tests.rs"]
-mod result_receipt_budget_tests;
 
 #[path = "scope_inventory_tests.rs"]
 mod scope_inventory_tests;

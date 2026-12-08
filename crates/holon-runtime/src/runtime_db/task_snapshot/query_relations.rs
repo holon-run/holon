@@ -40,7 +40,6 @@ pub(super) fn observe_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     query: &TaskQuerySelection,
-    material: &mut read_preparation::TaskReadMaterial<'_>,
 ) -> Result<TaskQueryCoverage> {
     let cursor: u64 = tx
         .query_row(
@@ -59,12 +58,6 @@ pub(super) fn observe_tx(
             after <= cursor,
             "Task query birth cursor exceeds accepted high water"
         );
-        let (count, bytes): (usize, usize) = tx.query_row(
-            &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(t.task_id AS BLOB))+256),0) {OWNED_TASKS} AND t.task_birth_seq>?3"),
-            params![scope.agent_id, scope.identity_incarnation, after],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        material.charge_ids(bytes, count)?;
         let mut statement = tx.prepare(&format!(
             "SELECT t.task_id,t.task_birth_seq {OWNED_TASKS} AND t.task_birth_seq>?3
              ORDER BY t.task_birth_seq,t.task_id"
@@ -83,10 +76,6 @@ pub(super) fn observe_tx(
                 "Task query birth is duplicate"
             );
         }
-        ensure!(
-            result.born_task_seqs.len() == count,
-            "Task query birth set changed within original view"
-        );
         result.birth_after = Some(after);
     }
     for reply in &query.reply_message_ids {
@@ -98,17 +87,6 @@ pub(super) fn observe_tx(
              WHERE agent_id=?1 AND identity_incarnation=?2
                AND family='task' AND reply_message_id=?3"
         );
-        let (count, bytes): (usize, usize) = tx.query_row(
-            &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(task_id AS BLOB))+256),0) FROM ({members})"),
-            params![scope.agent_id, scope.identity_incarnation, reply],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        material.charge_ids(
-            bytes
-                .checked_add(reply.len() + 256)
-                .context("Task reply selector bytes overflow")?,
-            count.checked_add(1).context("Task reply count overflow")?,
-        )?;
         let mut statement = tx.prepare(&members)?;
         let ids = statement
             .query_map(
@@ -117,13 +95,13 @@ pub(super) fn observe_tx(
             )?
             .collect::<rusqlite::Result<BTreeSet<_>>>()?;
         ensure!(
-            ids.len() == count && ids.iter().all(|id| !id.is_empty()),
+            ids.iter().all(|id| !id.is_empty()),
             "Task reply relation changed within original view"
         );
         result.reply_task_ids.insert(reply.clone(), ids);
     }
     for turn in &query.parent_turn_ids {
-        super::monitor_relations::observe_parent_turn_tx(tx, scope, turn, material, &mut result)?;
+        super::monitor_relations::observe_parent_turn_tx(tx, scope, turn, &mut result)?;
     }
     Ok(result)
 }

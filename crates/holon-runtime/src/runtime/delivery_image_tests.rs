@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    diagnostics::resource_io::ResourceReadMaterial,
     runtime::{
         scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor},
         tests::support::{context_config, isolate_test_user_home, tempdir, StubProvider},
@@ -346,33 +345,6 @@ async fn image_read_initializes_a_missing_empty_query_cursor() -> Result<()> {
         runtime.inner.mutation_owner.capture()?.unwrap().token,
         token
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn image_attachment_decode_enters_original_material_before_allocating() -> Result<()> {
-    let (runtime, _home, turn) = fixture().await?;
-    runtime
-        .persist_tool_execution_evidence(&tool(&turn, 1))
-        .await?;
-    let mut read = runtime.read_generated_image_inputs(&turn).await?;
-    let scope = &read._source.scope;
-    let header = ((scope.agent_id.len() + 256) * 8) as u64;
-    read.material = ResourceReadMaterial::with_test_limits(
-        &runtime.inner.input_evidence_budget,
-        scope,
-        header,
-        64,
-    )?;
-    let mut output = brief(&turn);
-    output.attachments = Some(Vec::new());
-    let original = output.clone();
-    let error = read
-        .attach_to(&mut output)
-        .expect_err("decode must require admission");
-    assert!(format!("{error:#}").contains("ResourceExhausted"));
-    assert_eq!(output, original);
-    assert!(read.material.finish().is_err());
     Ok(())
 }
 

@@ -1,8 +1,4 @@
 use super::*;
-use crate::{
-    diagnostics::resource_io::ResourceReadMaterial,
-    runtime::input_evidence_budget::{InputEvidenceBudgetLedger, InputMemoryCategory},
-};
 
 fn legacy_filter(observation: &CapturedWork) -> Result<Vec<&WaitConditionRecord>> {
     let mut selected = Vec::new();
@@ -226,17 +222,11 @@ fn active_wait_filter_preserves_complete_validation_and_first_owner_error() -> R
 }
 
 #[test]
-fn active_wait_filter_keeps_original_phase_and_selected_record_holder() -> Result<()> {
-    let ledger = InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default())?;
-    let mut observation = captured(vec![
+fn active_wait_filter_keeps_selected_record_holder() -> Result<()> {
+    let observation = captured(vec![
         CanonicalWorkRecord::Work(work("owner", WorkItemState::Open)),
         CanonicalWorkRecord::Wait(wait("selected", Some("owner"), 1000)),
     ]);
-    let view =
-        ledger.register_work_view(&scope(), InputMemoryCategory::Pins, &observation.records)?;
-    let selected_holder = Arc::downgrade(&view);
-    observation.budget_views.push(view);
-    observation.budget = Some(ledger.clone());
     let record = Arc::downgrade(
         observation
             .records
@@ -244,44 +234,19 @@ fn active_wait_filter_keeps_original_phase_and_selected_record_holder() -> Resul
             .find(|row| row.key.family == WorkFamily::Wait)
             .unwrap(),
     );
-    let header = ((scope().agent_id.len() as u64 + 256) * 8, 64);
-    let phase = ResourceReadMaterial::with_test_limits(&ledger, &scope(), header.0, header.1)?;
-    let guard = phase.guard()?;
-    let material = Arc::downgrade(&guard);
-    let bytes = ledger.report()?.observed_bytes;
-    {
-        let _entry = phase.enter();
-        let active = ResourceReadMaterial::active_guard()?.unwrap();
-        assert!(Arc::ptr_eq(&active, &guard));
-        let selected = observation.context_active_wait_conditions()?;
-        assert_eq!(selected.len(), 1);
-        assert!(std::ptr::eq(
-            selected[0],
-            observation.wait_condition("selected")?.unwrap()
-        ));
-        assert_eq!(phase.finish()?, header);
-        assert_eq!(ledger.report()?.observed_bytes, bytes);
-        // A refusal remains latched; pure reference filtering must not reset it.
-        assert!(crate::diagnostics::resource_io::admit_owned_metadata(1, 0).is_err());
-        assert!(phase.finish().is_err());
-        assert_eq!(observation.context_active_wait_conditions()?.len(), 1);
-        assert!(ResourceReadMaterial::active_guard().is_err());
-        assert_eq!(ledger.report()?.observed_bytes, bytes);
-    }
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
-    drop((phase, guard));
-    assert!(material.upgrade().is_none());
+    let selected = observation.context_active_wait_conditions()?;
+    assert_eq!(selected.len(), 1);
+    assert!(std::ptr::eq(
+        selected[0],
+        observation.wait_condition("selected")?.unwrap()
+    ));
     assert!(record.upgrade().is_some());
-    assert!(selected_holder.upgrade().is_some());
     let last = Arc::new(observation);
     let first = last.clone();
     drop(first);
-    assert!(selected_holder.upgrade().is_some());
     assert_eq!(last.context_active_wait_conditions()?.len(), 1);
     drop(last);
     assert!(record.upgrade().is_none());
-    assert!(selected_holder.upgrade().is_none());
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 
@@ -353,16 +318,12 @@ async fn scheduler_caller_keeps_active_wait_value_and_original_last_holder() -> 
             .await?,
         trigger.map(|_| read.active_waits[0].id.clone())
     );
-    let holder = Arc::downgrade(&read._owned_budget);
     let expected = serde_json::to_value(&read.active_waits)?;
     let first = Arc::new(read);
     let last = first.clone();
     drop(first);
-    assert!(holder.upgrade().is_some());
     assert_eq!(serde_json::to_value(&last.active_waits)?, expected);
     assert_eq!(last.work.context_active_wait_conditions()?.len(), 1);
-    assert!(ResourceReadMaterial::active_guard()?.is_none());
     drop(last);
-    assert!(holder.upgrade().is_none());
     Ok(())
 }

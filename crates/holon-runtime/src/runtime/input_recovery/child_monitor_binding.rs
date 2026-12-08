@@ -27,7 +27,7 @@ impl ChildMonitorBindingKnown {
 }
 pub(super) fn prepare_known_tx(
     tx: &rusqlite::Transaction<'_>,
-    view: &mut OriginalChildMonitorBindingReadView<'_, '_, '_>,
+    view: &mut OriginalChildMonitorBindingReadView<'_, '_>,
     witness: &super::super::mutation_witness::MutationWitness,
 ) -> Result<KnownCommit> {
     if view.mode() != CommandTaskTerminalInstallMode::Current {

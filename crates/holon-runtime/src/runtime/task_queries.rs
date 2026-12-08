@@ -1,9 +1,5 @@
 //! Live query selectors belong to their caller, never to durable coverage.
 use super::{
-    input_evidence_budget::{
-        serialized_bytes, BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory,
-        OwnedBytesEstimate,
-    },
     resident_input_evidence::InputEvidenceScope,
     resident_task::{TaskFamily, TaskKey, TaskReadError},
 };
@@ -50,9 +46,6 @@ mod tests {
             identity_incarnation: 1,
         }
     }
-    fn ledger() -> Result<InputEvidenceBudgetLedger> {
-        Ok(InputEvidenceBudgetLedger::new(Default::default())?)
-    }
     fn output<'a>(id: &'a [&'a str]) -> TaskQuerySpec<'a> {
         TaskQuerySpec {
             output_task_ids: id,
@@ -63,95 +56,48 @@ mod tests {
     #[test]
     fn lease_id_exhaustion_never_wraps_or_leaks_budget() -> Result<()> {
         let registry = TaskQueryRegistry::default();
-        let ledger = ledger()?;
         registry.0.next.store(u64::MAX - 1, Ordering::Relaxed);
-        let last = registry.register(&scope(), 7, output(&["last"]), &ledger, 4096, 1024 * 1024)?;
+        let last = registry.register(&scope(), 7, output(&["last"]))?;
         assert_eq!(last.0.id, u64::MAX - 1);
-        let retained = ledger.report()?.observed_bytes;
         for _ in 0..2 {
             let error = registry
-                .register(
-                    &scope(),
-                    7,
-                    output(&["overflow"]),
-                    &ledger,
-                    4096,
-                    1024 * 1024,
-                )
+                .register(&scope(), 7, output(&["overflow"]))
                 .err()
                 .context("exhausted lease ID must be rejected")?;
             assert!(error.to_string().contains("Task query lease ID exhausted"));
             assert_eq!(registry.0.next.load(Ordering::Relaxed), u64::MAX);
             assert_eq!(registry.0.slots.lock().unwrap().len(), 1);
-            assert_eq!(ledger.report()?.observed_bytes, retained);
         }
         drop(last);
         assert!(registry.0.slots.lock().unwrap().is_empty());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
     #[test]
     fn snapshot_keeps_only_exact_live_owner_roles_until_original_use_finishes() -> Result<()> {
         let registry = TaskQueryRegistry::default();
-        let ledger = ledger()?;
-        let first =
-            registry.register(&scope(), 7, output(&["first"]), &ledger, 4096, 1024 * 1024)?;
-        let old = registry.register(
-            &scope(),
-            6,
-            output(&["old-epoch"]),
-            &ledger,
-            4096,
-            1024 * 1024,
-        )?;
+        let first = registry.register(&scope(), 7, output(&["first"]))?;
+        let old = registry.register(&scope(), 6, output(&["old-epoch"]))?;
         let foreign = InputEvidenceScope {
             identity_incarnation: 2,
             ..scope()
         };
-        let successor = registry.register(
-            &foreign,
-            7,
-            output(&["new-inc"]),
-            &ledger,
-            4096,
-            1024 * 1024,
-        )?;
-        let frozen = registry.snapshot(&scope(), 7, &ledger, 4096, 1024 * 1024)?;
+        let successor = registry.register(&foreign, 7, output(&["new-inc"]))?;
+        let frozen = registry.snapshot(&scope(), 7)?;
         assert_eq!(frozen.selection, first.selection().clone());
         assert_eq!(
             frozen.selection.required_keys,
             BTreeSet::from([TaskKey::new(TaskFamily::Task, "first")])
         );
         drop(first);
-        assert!(ledger.report()?.owned.metadata_estimate_bytes > 0);
         drop(frozen);
-        let next = registry.snapshot(&scope(), 7, &ledger, 4096, 1024 * 1024)?;
+        let next = registry.snapshot(&scope(), 7)?;
         assert_eq!(
             next.selection,
             TaskQuerySelection::default(),
             "durable coverage cannot inherit a dropped query role"
         );
         drop((next, old, successor));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn borrowed_selector_budget_rejects_before_any_lease_or_slot_allocation() -> Result<()> {
-        let registry = TaskQueryRegistry::default();
-        let ledger = ledger()?;
-        let id = "\u{1}".repeat(4096);
-        let error = match registry.register(&scope(), 1, output(&[&id]), &ledger, 4096, 4096) {
-            Ok(_) => anyhow::bail!("oversize query accepted"),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error.downcast_ref::<TaskReadError>(),
-            Some(TaskReadError::ResourceExhausted(_))
-        ));
-        assert!(registry.0.slots.lock().unwrap().is_empty());
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
@@ -159,9 +105,7 @@ mod tests {
     fn weak_registry_never_keeps_runtime_or_query_owner_alive() -> Result<()> {
         let registry = TaskQueryRegistry::default();
         let weak = Arc::downgrade(&registry.0);
-        let ledger = ledger()?;
-        let lease =
-            registry.register(&scope(), 1, output(&["held"]), &ledger, 4096, 1024 * 1024)?;
+        let lease = registry.register(&scope(), 1, output(&["held"]))?;
         drop(registry);
         assert!(
             weak.upgrade().is_none(),
@@ -172,7 +116,6 @@ mod tests {
             BTreeSet::from(["held".into()])
         );
         drop(lease);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
@@ -180,7 +123,6 @@ mod tests {
     fn simultaneous_run_once_sessions_keep_earliest_live_birth_cursor_and_all_roles() -> Result<()>
     {
         let registry = TaskQueryRegistry::default();
-        let ledger = ledger()?;
         let required = [TaskKey::new(
             TaskFamily::ResultSettlement,
             "required-result",
@@ -195,9 +137,6 @@ mod tests {
                 parent_turn_ids: &["parent-turn"],
                 birth_after: Some(17),
             },
-            &ledger,
-            4096,
-            1024 * 1024,
         )?;
         let second = registry.register(
             &scope(),
@@ -206,11 +145,8 @@ mod tests {
                 birth_after: Some(31),
                 ..Default::default()
             },
-            &ledger,
-            4096,
-            1024 * 1024,
         )?;
-        let both = registry.snapshot(&scope(), 1, &ledger, 4096, 1024 * 1024)?;
+        let both = registry.snapshot(&scope(), 1)?;
         assert_eq!(both.selection.birth_after, Some(17));
         assert_eq!(
             both.selection.reply_message_ids,
@@ -219,60 +155,32 @@ mod tests {
         assert!(both.selection.required_keys.contains(&required[0]));
         assert!(both.selection.parent_turn_ids.contains("parent-turn"));
         drop((both, first));
-        let remaining = registry.snapshot(&scope(), 1, &ledger, 4096, 1024 * 1024)?;
+        let remaining = registry.snapshot(&scope(), 1)?;
         assert_eq!(remaining.selection.birth_after, Some(31));
         assert!(remaining.selection.required_keys.is_empty());
         assert!(remaining.selection.parent_turn_ids.is_empty());
         drop((remaining, second));
-        assert_eq!(ledger.report()?.observed_bytes, 0);
         Ok(())
     }
 
     #[test]
-    fn contended_last_drop_and_failed_admission_reclaim_dead_slots_before_retry() -> Result<()> {
+    fn contended_last_drop_reclaims_dead_slots_before_retry() -> Result<()> {
         let registry = TaskQueryRegistry::default();
-        let ledger = ledger()?;
-        for use_snapshot in [true, false] {
-            let lease = registry.register(
-                &scope(),
-                1,
-                output(&["released"]),
-                &ledger,
-                4096,
-                1024 * 1024,
-            )?;
-            let slots = registry.0.slots.lock().unwrap();
-            drop(lease);
-            assert_eq!(slots.len(), 1, "contended last drop leaves a Weak slot");
-            assert!(
-                ledger.report()?.owned.metadata_estimate_bytes > 0,
-                "slot still owns its budget"
-            );
-            drop(slots);
-            let failed = if use_snapshot {
-                registry.snapshot(&scope(), 1, &ledger, 1, 1).map(|_| ())
-            } else {
-                registry
-                    .register(&scope(), 1, output(&["reject"]), &ledger, 1, 1)
-                    .map(|_| ())
-            };
-            assert!(failed.is_err());
-            assert!(registry.0.slots.lock().unwrap().is_empty());
-            assert_eq!(
-                ledger.report()?.observed_bytes,
-                0,
-                "failed admission must not retain dead lease budget"
-            );
-            let retry =
-                registry.register(&scope(), 1, output(&["retry"]), &ledger, 4096, 1024 * 1024)?;
-            let read = registry.snapshot(&scope(), 1, &ledger, 4096, 1024 * 1024)?;
-            assert_eq!(
-                read.selection.output_task_ids,
-                BTreeSet::from(["retry".into()])
-            );
-            drop((read, retry));
-            assert_eq!(ledger.report()?.observed_bytes, 0);
-        }
+        let lease = registry.register(&scope(), 1, output(&["released"]))?;
+        let slots = registry.0.slots.lock().unwrap();
+        drop(lease);
+        assert_eq!(slots.len(), 1, "contended last drop leaves a Weak slot");
+        drop(slots);
+        let empty = registry.snapshot(&scope(), 1)?;
+        assert_eq!(empty.selection, TaskQuerySelection::default());
+        assert!(registry.0.slots.lock().unwrap().is_empty());
+        let retry = registry.register(&scope(), 1, output(&["retry"]))?;
+        let read = registry.snapshot(&scope(), 1)?;
+        assert_eq!(
+            read.selection.output_task_ids,
+            BTreeSet::from(["retry".into()])
+        );
+        drop((read, retry));
         Ok(())
     }
 }
@@ -295,7 +203,6 @@ struct QueryRegistryInner {
 
 struct QuerySlot {
     lease: Weak<QueryLeaseInner>,
-    _budget: Arc<BudgetViewGuard>,
 }
 
 #[derive(Clone, Default)]
@@ -306,9 +213,7 @@ struct QueryLeaseInner {
     scope: InputEvidenceScope,
     owner_epoch: u64,
     selection: TaskQuerySelection,
-    material: (u64, usize),
     registry: Weak<QueryRegistryInner>,
-    _budget: Arc<BudgetViewGuard>,
 }
 impl Drop for QueryLeaseInner {
     fn drop(&mut self) {
@@ -327,16 +232,12 @@ impl TaskQueryLease {
     pub fn selection(&self) -> &TaskQuerySelection {
         &self.0.selection
     }
-    pub(crate) fn material_estimate(&self) -> (u64, usize) {
-        self.0.material
-    }
 }
 
 /// Frozen selectors and their original live allocations survive one actor TX.
 pub(in crate::runtime) struct TaskQuerySnapshot {
     pub selection: TaskQuerySelection,
     _leases: Vec<Arc<QueryLeaseInner>>,
-    _budget: Arc<BudgetViewGuard>,
 }
 
 /// Live roles from one actual Runtime instance under its held owner. No root,
@@ -383,43 +284,8 @@ impl TaskRecoveryQueries {
     }
 }
 
-fn account(
-    ledger: &InputEvidenceBudgetLedger,
-    scope: &InputEvidenceScope,
-    bytes: u64,
-    count: usize,
-    record_limit: usize,
-    byte_limit: usize,
-) -> Result<Arc<BudgetViewGuard>> {
-    let bytes = bytes
-        .checked_mul(8)
-        .context("Task query byte copies overflow")?;
-    let count = count
-        .checked_mul(8)
-        .context("Task query record copies overflow")?;
-    anyhow::ensure!(
-        bytes <= u64::try_from(byte_limit)? && count <= record_limit,
-        TaskReadError::ResourceExhausted("live Task query selectors")
-    );
-    Ok(ledger.register_owned_bytes(
-        scope,
-        InputMemoryCategory::Candidate,
-        OwnedBytesEstimate {
-            payload_bytes: 0,
-            metadata_estimate_bytes: bytes,
-        },
-    )?)
-}
-
-fn add_id(bytes: &mut u64, count: &mut usize, id: &str) -> Result<()> {
+fn validate_id(id: &str) -> Result<()> {
     anyhow::ensure!(!id.is_empty(), "Task query selector ID is empty");
-    *bytes = bytes
-        .checked_add(serialized_bytes(&id)?)
-        .and_then(|n| n.checked_add(256))
-        .context("Task query selector bytes overflow")?;
-    *count = count
-        .checked_add(1)
-        .context("Task query selector count overflow")?;
     Ok(())
 }
 
@@ -444,31 +310,23 @@ impl TaskQueryRegistry {
         scope: &InputEvidenceScope,
         owner_epoch: u64,
         spec: TaskQuerySpec<'_>,
-        ledger: &InputEvidenceBudgetLedger,
-        record_limit: usize,
-        byte_limit: usize,
     ) -> Result<TaskQueryLease> {
         anyhow::ensure!(
             scope.identity_incarnation > 0 && owner_epoch > 0,
             "Task query requires an exact published owner"
         );
-        let mut bytes = serialized_bytes(scope)?
-            .checked_add(1024)
-            .context("Task query scope bytes overflow")?;
-        let mut count = 1usize;
-        add_id(&mut bytes, &mut count, &scope.agent_id)?;
+        validate_id(&scope.agent_id)?;
         for key in spec.required_keys {
-            add_id(&mut bytes, &mut count, &key.id)?;
+            validate_id(&key.id)?;
         }
         for id in spec.output_task_ids {
-            add_id(&mut bytes, &mut count, id)?;
-            add_id(&mut bytes, &mut count, id)?; // output role plus its Task root
+            validate_id(id)?;
         }
         for id in spec.reply_message_ids {
-            add_id(&mut bytes, &mut count, id)?;
+            validate_id(id)?;
         }
         for id in spec.parent_turn_ids {
-            add_id(&mut bytes, &mut count, id)?;
+            validate_id(id)?;
         }
         let mut slots = self
             .0
@@ -476,7 +334,6 @@ impl TaskQueryRegistry {
             .lock()
             .map_err(|_| anyhow::anyhow!("Task query registry poisoned"))?;
         slots.retain(|_, value| value.lease.strong_count() > 0);
-        let budget = account(ledger, scope, bytes, count, record_limit, byte_limit)?;
         let mut id = self.0.next.load(Ordering::Relaxed);
         loop {
             let next = id.checked_add(1).context("Task query lease ID exhausted")?;
@@ -519,22 +376,12 @@ impl TaskQueryRegistry {
             scope: scope.clone(),
             owner_epoch,
             selection,
-            material: (
-                bytes
-                    .checked_mul(8)
-                    .context("query material bytes overflow")?,
-                count
-                    .checked_mul(8)
-                    .context("query material count overflow")?,
-            ),
             registry: Arc::downgrade(&self.0),
-            _budget: budget,
         });
         slots.insert(
             id,
             QuerySlot {
                 lease: Arc::downgrade(&lease),
-                _budget: lease._budget.clone(),
             },
         );
         Ok(TaskQueryLease(lease))
@@ -545,9 +392,6 @@ impl TaskQueryRegistry {
         agent: &str,
         incarnation: u64,
         epoch: u64,
-        ledger: &InputEvidenceBudgetLedger,
-        record_limit: usize,
-        byte_limit: usize,
     ) -> Result<Option<TaskRecoveryQueries>> {
         let first = {
             let mut slots = self
@@ -568,7 +412,7 @@ impl TaskQueryRegistry {
             first
         };
         let Some(first) = first else { return Ok(None) };
-        let snapshot = self.snapshot(&first.scope, epoch, ledger, record_limit, byte_limit)?;
+        let snapshot = self.snapshot(&first.scope, epoch)?;
         Ok(Some(TaskRecoveryQueries {
             owner_epoch: epoch,
             snapshot,
@@ -581,9 +425,6 @@ impl TaskQueryRegistry {
         &self,
         scope: &InputEvidenceScope,
         owner_epoch: u64,
-        ledger: &InputEvidenceBudgetLedger,
-        record_limit: usize,
-        byte_limit: usize,
     ) -> Result<TaskQuerySnapshot> {
         let mut slots = self
             .0
@@ -591,47 +432,6 @@ impl TaskQueryRegistry {
             .lock()
             .map_err(|_| anyhow::anyhow!("Task query registry poisoned"))?;
         slots.retain(|_, value| value.lease.strong_count() > 0);
-        let mut bytes = serialized_bytes(scope)?
-            .checked_add(1024)
-            .context("Task query snapshot scope bytes overflow")?;
-        let mut count = 1usize;
-        // Count borrowed IDs before allocating the merged sets or Arc slots.
-        for weak in slots.values() {
-            let Some(lease) = weak.lease.upgrade() else {
-                continue;
-            };
-            if lease.scope != *scope || lease.owner_epoch != owner_epoch {
-                continue;
-            }
-            bytes = bytes
-                .checked_add(std::mem::size_of::<Arc<QueryLeaseInner>>() as u64)
-                .context("Task query snapshot slots overflow")?;
-            count = count
-                .checked_add(1)
-                .context("Task query snapshot count overflow")?;
-            for key in &lease.selection.required_keys {
-                add_id(&mut bytes, &mut count, &key.id)?;
-            }
-            for id in &lease.selection.output_task_ids {
-                add_id(&mut bytes, &mut count, id)?;
-            }
-            for id in &lease.selection.reply_message_ids {
-                add_id(&mut bytes, &mut count, id)?;
-            }
-            for id in &lease.selection.parent_turn_ids {
-                add_id(&mut bytes, &mut count, id)?;
-            }
-        }
-        // Borrowed upgrades may have held the last Arc while its caller
-        // finished. Reclaim those slots before admission and on its error path.
-        slots.retain(|_, value| value.lease.strong_count() > 0);
-        let budget = match account(ledger, scope, bytes, count, record_limit, byte_limit) {
-            Ok(budget) => budget,
-            Err(error) => {
-                slots.retain(|_, value| value.lease.strong_count() > 0);
-                return Err(error);
-            }
-        };
         let mut selection = TaskQuerySelection::default();
         let mut leases = Vec::new();
         for weak in slots.values() {
@@ -663,7 +463,6 @@ impl TaskQueryRegistry {
         Ok(TaskQuerySnapshot {
             selection,
             _leases: leases,
-            _budget: budget,
         })
     }
 }
@@ -672,17 +471,14 @@ impl super::RuntimeHandle {
     pub(crate) fn task_recovery_queries(
         &self,
         reservation: &super::mutation_owner::MutationReservation,
-        record_limit: usize,
-        byte_limit: usize,
+        _record_limit: usize,
+        _byte_limit: usize,
     ) -> Result<Option<TaskRecoveryQueries>> {
         reservation.validate_owner(&self.inner.mutation_owner)?;
         let mut roles = self.inner.task_queries.recovery_snapshot(
             reservation.agent_id(),
             reservation.identity_incarnation(),
             reservation.owner_epoch(),
-            &self.inner.input_evidence_budget,
-            record_limit,
-            byte_limit,
         )?;
         if let Some(roles) = &mut roles {
             let scope = InputEvidenceScope {
@@ -693,7 +489,6 @@ impl super::RuntimeHandle {
                 &scope,
                 reservation.owner_epoch(),
                 &self.inner.input_evidence_budget,
-                (record_limit, byte_limit),
             )?);
             roles.current = Some(self.inner.current_queries.snapshot(
                 &scope,
@@ -717,40 +512,13 @@ impl super::RuntimeHandle {
                 && root.token.identity_incarnation == self.inner.identity_incarnation,
             "Task query root scope differs"
         );
-        let limits = self.inner.input_evidence_budget.limits();
-        let byte_limit = limits
-            .history_per_agent_bytes
-            .checked_add(limits.pending_per_agent_bytes)
-            .context("Task query request limit overflow")?;
-        let scope_bytes = serialized_bytes(&root.state.id)?
-            .checked_add(256)
-            .and_then(|bytes| bytes.checked_mul(4))
-            .context("Task query scope bytes overflow")?;
-        anyhow::ensure!(
-            scope_bytes <= byte_limit,
-            TaskReadError::ResourceExhausted("Task query scope")
-        );
-        // Account the temporary owned scope before its String clone. The
-        // registry's scoped guard then owns the actual retained lease copies.
-        let _scope_material = self.inner.input_evidence_budget.register_host_owned_bytes(
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: scope_bytes,
-            },
-        )?;
         let scope = InputEvidenceScope {
             agent_id: self.inner.mutation_owner.agent_id().to_owned(),
             identity_incarnation: self.inner.identity_incarnation,
         };
-        self.inner.task_queries.register(
-            &scope,
-            root.token.owner_epoch,
-            spec,
-            &self.inner.input_evidence_budget,
-            usize::try_from(limits.record_limit)?,
-            usize::try_from(byte_limit)?,
-        )
+        self.inner
+            .task_queries
+            .register(&scope, root.token.owner_epoch, spec)
     }
 }
 
@@ -840,11 +608,6 @@ impl super::RuntimeHandle {
             .as_ref()
             .context("Input birth session root is unpublished")?
             .query_coverage()?;
-        let limits = self.inner.input_evidence_budget.limits();
-        let byte_limit = limits
-            .history_per_agent_bytes
-            .checked_add(limits.pending_per_agent_bytes)
-            .context("Task birth session limits overflow")?;
         let input_lease = self.inner.input_queries.register(
             tasks.scope(),
             root.token.owner_epoch,
@@ -853,10 +616,6 @@ impl super::RuntimeHandle {
                 ..Default::default()
             },
             &self.inner.input_evidence_budget,
-            (
-                usize::try_from(limits.record_limit)?,
-                usize::try_from(byte_limit)?,
-            ),
         )?;
         let current = root
             .current
@@ -879,9 +638,6 @@ impl super::RuntimeHandle {
                 birth_after: Some(cursor),
                 ..Default::default()
             },
-            &self.inner.input_evidence_budget,
-            usize::try_from(limits.record_limit)?,
-            usize::try_from(byte_limit)?,
         )?;
         Ok((
             root.state.clone(),
@@ -930,62 +686,6 @@ impl super::RuntimeHandle {
             .query_coverage()?;
         source.validate_selection(session.input_lease.selection())?;
         Ok(())
-    }
-    pub(crate) fn task_session_id_budget<'a>(
-        &self,
-        session: &TaskBirthSession,
-        ids: impl Iterator<Item = &'a str>,
-    ) -> Result<Arc<BudgetViewGuard>> {
-        let mut bytes = 128u64;
-        let mut count = 0usize;
-        for id in ids {
-            bytes = bytes
-                .checked_add(serialized_bytes(&id)?)
-                .and_then(|n| n.checked_add(128))
-                .context("RunOnce extra Task ID bytes overflow")?;
-            count = count
-                .checked_add(1)
-                .context("RunOnce extra Task ID count overflow")?;
-        }
-        self.task_birth_owned_budget(&session.lease.0.scope, bytes, count)
-    }
-    pub(crate) fn task_session_wire_budget<T: serde::Serialize>(
-        &self,
-        session: &TaskBirthSession,
-        value: &T,
-    ) -> Result<Arc<BudgetViewGuard>> {
-        self.task_birth_owned_budget(&session.lease.0.scope, serialized_bytes(value)?, 1)
-    }
-    fn task_birth_owned_budget(
-        &self,
-        scope: &InputEvidenceScope,
-        bytes: u64,
-        count: usize,
-    ) -> Result<Arc<BudgetViewGuard>> {
-        let bytes = bytes
-            .checked_mul(4)
-            .context("RunOnce Task copy budget overflow")?;
-        let records = count
-            .checked_mul(4)
-            .context("RunOnce Task copy count overflow")?;
-        let limits = self.inner.input_evidence_budget.limits();
-        anyhow::ensure!(
-            bytes
-                <= limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("RunOnce Task limits overflow")?
-                && u64::try_from(records)? <= limits.record_limit,
-            TaskReadError::ResourceExhausted("RunOnce owned Task projection")
-        );
-        Ok(self.inner.input_evidence_budget.register_owned_bytes(
-            scope,
-            InputMemoryCategory::Pins,
-            OwnedBytesEstimate {
-                payload_bytes: bytes,
-                metadata_estimate_bytes: 0,
-            },
-        )?)
     }
 }
 
@@ -1039,7 +739,6 @@ mod birth_session_tests {
         runtime
             .persist_task_transition(&task("later-session-task"), "task_queued")
             .await?;
-        let baseline = runtime.inner.input_evidence_budget.report()?.observed_bytes;
         runtime.runtime_db().transaction(|tx| {
             tx.execute_batch(
                 "ALTER TABLE tasks RENAME TO tasks_run_once_forbidden;
@@ -1074,7 +773,6 @@ mod birth_session_tests {
         let (records, _, records_hold) =
             runtime.run_once_records(runtime.capture_run_once(&first)?)?;
         assert_eq!(records.len(), 2);
-        assert!(runtime.inner.input_evidence_budget.report()?.observed_bytes > baseline);
         drop((
             records,
             records_hold,
@@ -1084,10 +782,6 @@ mod birth_session_tests {
             later_hold,
             empty,
         ));
-        assert_eq!(
-            runtime.inner.input_evidence_budget.report()?.observed_bytes,
-            baseline
-        );
         Ok(())
     }
     #[tokio::test]
@@ -1202,11 +896,10 @@ mod birth_session_tests {
         owner.prepare_owner_task_query(&role).await?;
         let request = owner.reply_work_owner_request(&role, "reply-evidence")?;
         owner.prepare_owner_work_request(&request).await?;
-        let (actual, _actual_budget) = owner.capture_reply_work_owner(&role, "reply-evidence")?;
+        let actual = owner.capture_reply_work_owner(&role, "reply-evidence")?;
         assert_eq!(actual, expected);
         assert!(owner
             .capture_reply_work_owner(&role, "empty-reply")?
-            .0
             .is_none());
         assert!(owner
             .capture_reply_work_owner(&role, "unobserved-reply")
@@ -1221,7 +914,7 @@ mod birth_session_tests {
             Ok(())
         })?;
         assert_eq!(
-            owner.capture_reply_work_owner(&role, "reply-evidence")?.0,
+            owner.capture_reply_work_owner(&role, "reply-evidence")?,
             expected
         );
         Ok(())

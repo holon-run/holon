@@ -1,9 +1,6 @@
 //! Cold original deletion metadata ACKs; Scheduling remains explicitly unready.
 use super::*;
-use crate::{
-    runtime::input_evidence_budget::{serialized_bytes, InputMemoryCategory, OwnedBytesEstimate},
-    runtime_db::scheduling_snapshot::{DeletionSchedulingAck, DeletionSchedulingSelection},
-};
+use crate::runtime_db::scheduling_snapshot::{DeletionSchedulingAck, DeletionSchedulingSelection};
 enum Operation {
     Timer(String),
     ParentTimers,
@@ -49,7 +46,7 @@ impl RuntimeHost {
         let ledger = self.bridge().input_evidence_budget()?;
         // This existing bounded identity/State header is metadata discovery,
         // not Task membership, business authority or an invented incarnation.
-        let (scope, _scope_guard) = self
+        let scope = self
             .runtime_db()
             .deletion_task_scope_with_budget(agent, &ledger)?;
         let mut count = 0usize;
@@ -61,20 +58,6 @@ impl RuntimeHost {
                 break;
             }
             for id in &batch.ids {
-                // Register before the new owned ID clone across the actor await.
-                let id_guard = ledger.register_owned_bytes(
-                    &scope,
-                    InputMemoryCategory::Candidate,
-                    OwnedBytesEstimate {
-                        payload_bytes: 0,
-                        metadata_estimate_bytes: u64::try_from(
-                            id.len()
-                                .checked_add(256)
-                                .and_then(|n| n.checked_mul(8))
-                                .context("deletion Scheduling ID bytes overflow")?,
-                        )?,
-                    },
-                )?;
                 let operation = match selection {
                     DeletionSchedulingSelection::Timers => Operation::Timer(id.clone()),
                     DeletionSchedulingSelection::ExternalTriggers => Operation::Trigger(id.clone()),
@@ -85,7 +68,6 @@ impl RuntimeHost {
                             .await?,
                     )
                     .context("deletion Scheduling count overflow")?;
-                drop(id_guard);
             }
         }
         Ok(count)
@@ -99,22 +81,9 @@ impl RuntimeHost {
     ) -> Result<usize> {
         ensure_unloaded(self, agent).await?;
         let ledger = self.bridge().input_evidence_budget()?;
-        let (scope, _scope_guard) = self
+        let scope = self
             .runtime_db()
             .deletion_task_scope_with_budget(agent, &ledger)?;
-        let bytes = serialized_bytes(&(job, &scope))?
-            .checked_add(512)
-            .and_then(|n| n.checked_mul(8))
-            .context("deletion Scheduling frozen material overflow")?;
-
-        let guard = ledger.register_owned_bytes(
-            &scope,
-            InputMemoryCategory::Candidate,
-            OwnedBytesEstimate {
-                payload_bytes: 0,
-                metadata_estimate_bytes: bytes,
-            },
-        )?;
         let original_job = job.clone();
         let original_scope = scope.clone();
         let budget = ledger.clone();
@@ -124,30 +93,26 @@ impl RuntimeHost {
                 Some(scope.identity_incarnation),
                 vec![],
                 true,
-                move |host| {
-                    let (mut ack, identity) = match operation {
-                        Operation::Timer(id) => host.runtime_db().cancel_timer_for_deletion(
-                            &original_scope,
-                            &original_job,
-                            &id,
-                            &budget,
-                        )?,
-                        Operation::ParentTimers => host.runtime_db().cancel_parent_cleanup_timers(
-                            &original_scope,
-                            &original_job,
-                            now,
-                            &budget,
-                        )?,
-                        Operation::Trigger(id) => host.runtime_db().revoke_trigger_for_deletion(
-                            &original_scope,
-                            &original_job,
-                            &id,
-                            now,
-                            &budget,
-                        )?,
-                    };
-                    ack.guards.push(guard);
-                    Ok((ack, identity))
+                move |host| match operation {
+                    Operation::Timer(id) => host.runtime_db().cancel_timer_for_deletion(
+                        &original_scope,
+                        &original_job,
+                        &id,
+                        &budget,
+                    ),
+                    Operation::ParentTimers => host.runtime_db().cancel_parent_cleanup_timers(
+                        &original_scope,
+                        &original_job,
+                        now,
+                        &budget,
+                    ),
+                    Operation::Trigger(id) => host.runtime_db().revoke_trigger_for_deletion(
+                        &original_scope,
+                        &original_job,
+                        &id,
+                        now,
+                        &budget,
+                    ),
                 },
             )
             .await?;

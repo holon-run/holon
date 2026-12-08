@@ -2,7 +2,7 @@
 use super::super::input_evidence_snapshot::canonical_input;
 use super::*;
 use crate::runtime::{
-    input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger},
+    input_evidence_budget::InputEvidenceBudgetLedger,
     resident_input_evidence::{CommittedInputEvidenceDelta, PreparedInputEvidence},
 };
 
@@ -12,10 +12,10 @@ pub(crate) fn register_task_source_metadata_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
     input: &CommittedInputEvidenceDelta,
-    request: &TaskDomainLoadRequest,
-    ledger: &InputEvidenceBudgetLedger,
-    memory: Option<&mut super::super::dispatch_memory::DispatchMemoryTransactionBudget>,
-) -> Result<Option<(CommittedTaskDelta, Vec<Arc<BudgetViewGuard>>)>> {
+    _request: &TaskDomainLoadRequest,
+    _ledger: &InputEvidenceBudgetLedger,
+    _memory: Option<&mut super::super::dispatch_memory::DispatchMemoryTransactionBudget>,
+) -> Result<Option<CommittedTaskDelta>> {
     if !input
         .records
         .iter()
@@ -34,21 +34,12 @@ pub(crate) fn register_task_source_metadata_tx(
             "focused Output prune crossed scope"
         );
     }
-    let mut material = read_preparation::TaskReadMaterial::new(scope, request, Some(ledger))
-        .with_memory_budget(memory);
-    let Some(mut coverage) = material.read_current_metadata(tx)? else {
+    let Some(mut coverage) = loader::current_coverage(tx, scope)? else {
         return Ok(None);
     };
     if coverage.output.window.is_none() {
         return Ok(None);
     }
-    let identity_size:usize=tx.query_row("SELECT COALESCE((SELECT length(CAST(payload_json AS BLOB))+length(CAST(status AS BLOB))+length(CAST(agent_id AS BLOB)) FROM agent_identities WHERE agent_id=?1),0)",[&scope.agent_id],|row|row.get(0))?;
-    material.charge_ids(
-        identity_size
-            .checked_add(scope.agent_id.len() + 256)
-            .context("Task source scope bytes overflow")?,
-        1,
-    )?;
     maintenance::require_existing_maintenance_scope_tx(tx, scope)?;
     let has_state: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_states WHERE agent_id=?1)",
@@ -88,15 +79,6 @@ pub(crate) fn register_task_source_metadata_tx(
         }
     }
     let base_revision = coverage.revision;
-    material.charge_ids(
-        coverage
-            .output
-            .heads
-            .len()
-            .checked_mul(std::mem::size_of::<&TaskFactLocator>())
-            .context("Task source selector slots overflow")?,
-        coverage.output.heads.len(),
-    )?;
     let tasks = coverage
         .output
         .heads
@@ -117,9 +99,7 @@ pub(crate) fn register_task_source_metadata_tx(
             "Task source head has a changed canonical Task publication"
         );
     }
-    let output = query_sources::observe_output_heads_tx(tx, scope, &tasks, |bytes, count| {
-        material.charge_ids(bytes, count)
-    })?;
+    let output = query_sources::observe_output_heads_tx(tx, scope, &tasks)?;
     if output == coverage.output && input.output_recall_invalidation.is_none() {
         return Ok(None);
     }
@@ -127,19 +107,15 @@ pub(crate) fn register_task_source_metadata_tx(
     coverage.revision = base_revision
         .checked_add(1)
         .context("Task source revision overflow")?;
-    material.charge_reused_current_metadata(&coverage)?;
     loader::persist_coverage(tx, scope, &coverage)?;
-    Ok(Some((
-        CommittedTaskDelta {
-            scope: scope.clone(),
-            base_revision,
-            prepared_base: None,
-            revision: coverage.revision,
-            coverage,
-            records: Vec::new(),
-            stop_records: Vec::new(),
-            removals: BTreeMap::new(),
-        },
-        material.into_guards(),
-    )))
+    Ok(Some(CommittedTaskDelta {
+        scope: scope.clone(),
+        base_revision,
+        prepared_base: None,
+        revision: coverage.revision,
+        coverage,
+        records: Vec::new(),
+        stop_records: Vec::new(),
+        removals: BTreeMap::new(),
+    }))
 }

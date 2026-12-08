@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     config::StateMemoryLimits,
     runtime::{
-        input_evidence_budget::{BudgetViewGuard, InputEvidenceBudgetLedger, InputMemoryCategory},
+        input_evidence_budget::InputEvidenceBudgetLedger,
         resident_task::{TaskFamily, TaskKey},
     },
     runtime_db::{task_snapshot as tasks, task_stop as stops},
@@ -53,22 +53,12 @@ fn task_command(f: &Fixture, task: TaskRecord) -> TaskTransitionCommand {
 }
 struct Source {
     record: Arc<stops::TaskStopRecord>,
-    _view: Arc<BudgetViewGuard>,
 }
-fn load(f: &Fixture, seq: u64, l: &InputEvidenceBudgetLedger) -> Result<Source> {
+fn load(f: &Fixture, seq: u64, _l: &InputEvidenceBudgetLedger) -> Result<Source> {
     f.db.transaction(|tx| {
-        let source =
-            stops::load_task_stop_by_sequence_tx(tx, &f.scope, seq, request().byte_limit, l)?;
+        let source = stops::load_task_stop_by_sequence_tx(tx, &f.scope, seq)?;
         let record = source.records[0].clone();
-        let view = l.register_task_stop_view(
-            &f.scope,
-            InputMemoryCategory::Candidate,
-            std::iter::once(&record),
-        )?;
-        Ok(Source {
-            record,
-            _view: view,
-        })
+        Ok(Source { record })
     })
 }
 fn source(
@@ -614,7 +604,7 @@ impl RuntimeDb {
         scope: &InputEvidenceScope,
         l: &InputEvidenceBudgetLedger,
         with_work: bool,
-    ) -> Result<(Arc<stops::TaskStopRecord>, Arc<BudgetViewGuard>)> {
+    ) -> Result<(Arc<stops::TaskStopRecord>, ())> {
         let f = Fixture {
             _directory: tempfile::tempdir()?,
             db: self.clone(),
@@ -622,7 +612,7 @@ impl RuntimeDb {
             at: Utc::now() - chrono::Duration::seconds(10),
         };
         let source = source(&f, l, false, with_work)?;
-        Ok((source.record, source._view))
+        Ok((source.record, ()))
     }
 }
 
@@ -631,7 +621,7 @@ impl RuntimeDb {
         &self,
         scope: &InputEvidenceScope,
         l: &InputEvidenceBudgetLedger,
-    ) -> Result<(Arc<stops::TaskStopRecord>, Arc<BudgetViewGuard>)> {
+    ) -> Result<(Arc<stops::TaskStopRecord>, ())> {
         let f = Fixture {
             _directory: tempfile::tempdir()?,
             db: self.clone(),
@@ -639,6 +629,6 @@ impl RuntimeDb {
             at: Utc::now() - chrono::Duration::seconds(10),
         };
         let source = source_with_signal(&f, l, false, false, stops::TaskStopSignal::Abort)?;
-        Ok((source.record, source._view))
+        Ok((source.record, ()))
     }
 }

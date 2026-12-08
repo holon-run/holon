@@ -80,24 +80,7 @@ async fn frozen_cleanup_preserves_clean_dirty_branch_and_missing_policies() -> R
             )?,
             _ => {}
         }
-        let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-        let request = TaskDomainLoadRequest {
-            recovery_at: None,
-            query: Default::default(),
-            capture: TaskCaptureRequest::current(),
-            record_limit: 4096,
-            byte_limit: 4 * 1024 * 1024,
-        };
-        let frozen = FrozenWorktreeCleanup::new(
-            repo.execution()?,
-            repo.root.clone(),
-            InputEvidenceScope {
-                agent_id: "original-parent".into(),
-                identity_incarnation: 1,
-            },
-            ledger.clone(),
-            &request,
-        )?;
+        let frozen = FrozenWorktreeCleanup::new(repo.execution()?, repo.root.clone())?;
         let mut metadata =
             serde_json::json!({"worktree_path":repo.path,"worktree_branch":"original-stop"});
         let result =
@@ -112,7 +95,6 @@ async fn frozen_cleanup_preserves_clean_dirty_branch_and_missing_policies() -> R
         );
         assert_eq!(repo.path.exists(), matches!(mode, "dirty" | "branch"));
         assert!(!result.audits.is_empty());
-        assert!(ledger.report()?.observed_bytes > 0);
         if mode == "dirty" {
             assert_eq!(metadata["cleanup_reason"], "changed_files");
         }
@@ -123,7 +105,6 @@ async fn frozen_cleanup_preserves_clean_dirty_branch_and_missing_policies() -> R
             assert_eq!(metadata["branch_cleanup_status"], "deleted");
         }
         drop(result);
-        assert_eq!(ledger.report()?.observed_bytes, 0);
     }
     Ok(())
 }
@@ -136,24 +117,7 @@ async fn frozen_cleanup_keeps_a_registered_worktree_when_git_remove_fails() -> R
         &repo.root,
         &["worktree", "lock", repo.path.to_str().unwrap()],
     )?;
-    let ledger = InputEvidenceBudgetLedger::new(StateMemoryLimits::default())?;
-    let request = TaskDomainLoadRequest {
-        recovery_at: None,
-        query: Default::default(),
-        capture: TaskCaptureRequest::current(),
-        record_limit: 4096,
-        byte_limit: 4 * 1024 * 1024,
-    };
-    let frozen = FrozenWorktreeCleanup::new(
-        repo.execution()?,
-        repo.root.clone(),
-        InputEvidenceScope {
-            agent_id: "original-parent".into(),
-            identity_incarnation: 1,
-        },
-        ledger.clone(),
-        &request,
-    )?;
+    let frozen = FrozenWorktreeCleanup::new(repo.execution()?, repo.root.clone())?;
     let mut metadata =
         serde_json::json!({"worktree_path":repo.path,"worktree_branch":"original-stop"});
     let result =
@@ -165,7 +129,6 @@ async fn frozen_cleanup_keeps_a_registered_worktree_when_git_remove_fails() -> R
         .iter()
         .any(|event| event.kind == "worktree_auto_cleanup_failed"));
     drop(result);
-    assert_eq!(ledger.report()?.observed_bytes, 0);
     Ok(())
 }
 

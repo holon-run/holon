@@ -87,7 +87,6 @@ async fn bounded_page_preserves_owner_barrier_and_cancelled_read_releases_it() -
             "Event-page owner barrier cancel={cancel} observed_wait={:?}",
             started.elapsed()
         );
-        assert_eq!(host.inner.input_evidence_budget.report()?.observed_bytes, 0);
         // The cancelled reader and owner reservation must both be reusable.
         let page = host
             .operator_event_page("default", None, None, 1, EventLogPageOrder::Asc, |_| {

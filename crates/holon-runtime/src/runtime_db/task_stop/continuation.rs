@@ -90,9 +90,6 @@ impl SelectedTaskStopResult<'_, '_> {
     pub(crate) fn record(&self) -> &TaskStopRecord {
         &self.source.records[0]
     }
-    pub(crate) fn budget_view(&self) -> Arc<BudgetViewGuard> {
-        self.source._budget.clone()
-    }
     /// The only constructor borrows this same original transaction's verified
     /// initial whole receipt and frozen non-Command Result template.
     pub(crate) fn original_cleanup_view<'a>(
@@ -177,14 +174,12 @@ pub(crate) fn prepare_task_stop_result_tx<'tx, 'connection>(
     tx: &'tx Transaction<'connection>,
     address: &TaskStopResultAddress,
     plan: &TaskStopResultPlan,
-    charge: impl FnMut(usize, usize) -> Result<Arc<BudgetViewGuard>>,
 ) -> Result<SelectedTaskStopResult<'tx, 'connection>> {
     let source = observe_task_stops_tx(
         tx,
         address.scope(),
         Some(address.binding.effect_seq),
         false,
-        charge,
         None,
     )?;
     ensure!(
@@ -276,11 +271,7 @@ pub(crate) fn acknowledge_task_stop_result_tx<'tx, 'connection>(
             super::super::migrations::timestamp(next.updated_at),next.effect_seq,next.intent.task.scope.agent_id,next.intent.task.scope.identity_incarnation,
             next.intent_digest,next.generation_digest,next.ack_task_digest,current.revision,serde_json::to_string(&current.progress)?])?;
     ensure!(changed == 1, "Stop Result original progress conflict");
-    let actual = super::phase::actual_result_progress_tx(
-        selected.tx,
-        Arc::new(next),
-        selected.source._budget,
-    )?;
+    let actual = super::phase::actual_result_progress_tx(selected.tx, Arc::new(next))?;
     let observation = TaskStopResultObservation { actual, ack };
     observation.validate_presence_tx(selected.tx)?;
     Ok(observation)

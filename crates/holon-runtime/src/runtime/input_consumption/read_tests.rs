@@ -6,14 +6,11 @@ impl RuntimeHandle {
     // Some fence fixtures deliberately mutate rows within the observed snapshot.
     fn with_idle_fixture_write<T>(
         &self,
-        material: &ResourceReadMaterial,
         fixture: impl FnOnce(&IdleRead<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        material.read(|| {
-            self.inner
-                .runtime_db
-                .transaction_once(|tx| fixture(&IdleRead::new(self, tx, None)?))
-        })
+        self.inner
+            .runtime_db
+            .transaction_once(|tx| fixture(&IdleRead::new(self, tx, None)?))
     }
 }
 
@@ -64,14 +61,12 @@ async fn idle_read_does_not_wait_for_shared_writer() -> Result<()> {
         });
         held_rx.recv_timeout(Duration::from_secs(5))?;
         scope.spawn(move || {
-            let result = material(runtime).and_then(|material| {
-                runtime.with_idle_read(Some(&state), &material, |read| {
-                    let entry = read
-                        .queue(&message.id)?
-                        .context("qualified Queue missing")?;
-                    anyhow::ensure!(entry.status == QueueEntryStatus::Queued);
-                    Ok(())
-                })
+            let result = runtime.with_idle_read(Some(&state), |read| {
+                let entry = read
+                    .queue(&message.id)?
+                    .context("qualified Queue missing")?;
+                anyhow::ensure!(entry.status == QueueEntryStatus::Queued);
+                Ok(())
             });
             let _ = done_tx.send(result);
         });
@@ -95,23 +90,12 @@ async fn idle_selection_snapshot_shares_original_bodies_and_only_admits_slots() 
     }
     let mutation = runtime.begin_mutation().await?;
     let root = mutation.capture_published_root()?;
-    let material = material(runtime)?;
-    let before = material.finish()?;
-    let (state, messages, _) = mutation.idle_selection_snapshot(&material)?;
+    let (state, messages, _) = mutation.idle_selection_snapshot()?;
     assert!(Arc::ptr_eq(&state, &root.state));
     assert_eq!(messages.len(), 8);
     for (selected, original) in messages.iter().zip(mutation.queue.shared_messages()) {
         assert!(Arc::ptr_eq(selected, original));
     }
-    let after = material.finish()?;
-    assert_eq!(after.1 - before.1, 8 * (messages.len() + 1));
-    assert_eq!(
-        after.0 - before.0,
-        u64::try_from(
-            8 * (std::mem::size_of::<Vec<Arc<MessageEnvelope>>>()
-                + messages.len() * std::mem::size_of::<Arc<MessageEnvelope>>())
-        )?
-    );
     Ok(())
 }
 
@@ -123,28 +107,12 @@ async fn idle_queue_scope_reuse_preserves_original_qualification_and_scope_fence
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let message = message();
     runtime.enqueue(message.clone()).await?;
-    let material = material(runtime)?;
     runtime
-        .with_idle_fixture_write(&material, |read| {
-            let before = material.finish()?;
+        .with_idle_fixture_write(|read| {
             let selected = read
                 .queue(&message.id)?
                 .context("qualified Queue missing")?;
             assert_eq!(selected.status, QueueEntryStatus::Queued);
-            let shared = material.finish()?;
-            let selection = crate::runtime_db::current_query::CurrentSelection {
-                queue_ids: BTreeSet::from([message.id.clone()]),
-                events_after: None,
-            };
-            let _independent = crate::runtime_db::current_query::prepare(
-                read.tx,
-                &read.scope,
-                Some(&selection),
-                &runtime.inner.input_evidence_budget,
-                (read.byte_limit, read.record_limit),
-            )?;
-            let independent = material.finish()?;
-            assert!(shared.1 - before.1 < independent.1 - shared.1);
             read.tx.execute(
                 "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
                 [&read.scope.agent_id],
@@ -171,16 +139,14 @@ async fn idle_message_predicates_reuse_body_and_keep_owning_admission_and_scope(
         text: "large qualified predicate body".repeat(4096),
     };
     runtime.enqueue(source.clone()).await?;
-    let material = material(runtime)?;
     runtime
-        .with_idle_fixture_write(&material, |read| {
+        .with_idle_fixture_write(|read| {
             let original = read
                 .with_message(&source.id, |message| {
                     assert_eq!(message.body, source.body);
                     Ok(message as *const MessageEnvelope as usize)
                 })?
                 .context("qualified Message missing")?;
-            let prepared = material.finish()?;
             for _ in 0..8 {
                 assert_eq!(
                     read.with_message(&source.id, |message| {
@@ -189,35 +155,6 @@ async fn idle_message_predicates_reuse_body_and_keep_owning_admission_and_scope(
                     Some(original)
                 );
             }
-            assert_eq!(material.finish()?, prepared);
-            let phase = ResourceReadMaterial::with_test_limits(
-                &runtime.inner.input_evidence_budget,
-                &read.scope,
-                1_000_000,
-                64,
-            )?;
-            let header = phase.finish()?;
-            {
-                let _active = phase.enter();
-                assert_eq!(
-                    read.with_message(&source.id, |message| Ok(message.id == source.id))?,
-                    Some(true)
-                );
-                assert_eq!(phase.finish()?, header);
-                assert!(read.message(&source.id).is_err());
-                for id in [source.id.as_str(), "unprepared"] {
-                    let error = read.with_message(id, |_| Ok(())).unwrap_err();
-                    assert_eq!(
-                        error
-                            .downcast_ref::<crate::runtime_error::RuntimeError>()
-                            .unwrap()
-                            .descriptor()
-                            .code,
-                        "context_resource_exhausted"
-                    );
-                }
-            }
-            assert!(phase.finish().is_err());
             read.tx.execute(
                 "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
                 [&read.scope.agent_id],
@@ -244,37 +181,21 @@ async fn idle_shared_message_keeps_original_body_and_capture_until_last_holder()
         value: serde_json::json!({"items": vec![false; 2048]}),
     };
     runtime.enqueue(source.clone()).await?;
-    let material = material(runtime)?;
-    let selected = runtime.with_idle_fixture_write(&material, |read| {
+    let selected = runtime.with_idle_fixture_write(|read| {
         let original = read
             .with_message(&source.id, |message| Ok(message as *const MessageEnvelope))?
             .context("qualified Message missing")?;
-        let phase = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &read.scope,
-            1_000_000,
-            64,
-        )?;
-        let header = phase.finish()?;
-        let selected = phase.read(|| {
-            let selected = read
+        let selected = read
+            .shared_message(&source.id)?
+            .context("Message missing")?;
+        assert_eq!(&*selected as *const MessageEnvelope, original);
+        for _ in 0..8 {
+            let again = read
                 .shared_message(&source.id)?
                 .context("Message missing")?;
-            assert_eq!(&*selected as *const MessageEnvelope, original);
-            for _ in 0..8 {
-                let again = read
-                    .shared_message(&source.id)?
-                    .context("Message missing")?;
-                assert!(Arc::ptr_eq(&selected.fact, &again.fact));
-                assert!(Arc::ptr_eq(&selected._capture, &again._capture));
-            }
-            Ok(selected)
-        })?;
-        assert_eq!(phase.finish()?, header);
-        phase
-            .read(|| read.message(&source.id))
-            .expect_err("an owning copy must still be admitted");
-        assert!(phase.read(|| read.shared_message(&source.id)).is_err());
+            assert!(Arc::ptr_eq(&selected.fact, &again.fact));
+            assert!(Arc::ptr_eq(&selected._capture, &again._capture));
+        }
         read.tx.execute(
             "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
             [&read.scope.agent_id],
@@ -287,8 +208,6 @@ async fn idle_shared_message_keeps_original_body_and_capture_until_last_holder()
     })?;
     let weak = Arc::downgrade(&selected._capture);
     let last = selected.clone();
-    material.finish()?;
-    drop(material);
     drop(selected);
     assert_eq!(last.body, source.body);
     assert!(weak.upgrade().is_some());
@@ -318,8 +237,7 @@ async fn idle_shared_turn_retains_original_capture_and_owning_and_scope_fences()
         .runtime_db()
         .evidence()
         .commit_prepared_input_evidence(&prepared)?;
-    let material = material(runtime)?;
-    let selected = runtime.with_idle_fixture_write(&material, |read| {
+    let selected = runtime.with_idle_fixture_write(|read| {
         let selected = read.shared_turn(&turn.turn_id)?.context("Turn missing")?;
         let Fact::Turn(original) = &selected.fact.record else {
             bail!("Turn has another family");
@@ -328,26 +246,11 @@ async fn idle_shared_turn_retains_original_capture_and_owning_and_scope_fences()
             &*selected as *const TurnRecord,
             original as *const TurnRecord
         );
-        let phase = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &read.scope,
-            1_000_000,
-            64,
-        )?;
-        let header = phase.finish()?;
-        phase.read(|| {
-            for _ in 0..8 {
-                let again = read.shared_turn(&turn.turn_id)?.context("Turn missing")?;
-                assert!(Arc::ptr_eq(&selected.fact, &again.fact));
-                assert!(Arc::ptr_eq(&selected._capture, &again._capture));
-            }
-            Ok(())
-        })?;
-        assert_eq!(phase.finish()?, header);
-        phase
-            .read(|| read.turn(&turn.turn_id))
-            .expect_err("owning Turn copies must still be admitted");
-        assert!(phase.read(|| read.shared_turn(&turn.turn_id)).is_err());
+        for _ in 0..8 {
+            let again = read.shared_turn(&turn.turn_id)?.context("Turn missing")?;
+            assert!(Arc::ptr_eq(&selected.fact, &again.fact));
+            assert!(Arc::ptr_eq(&selected._capture, &again._capture));
+        }
         read.tx.execute(
             "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
             [&read.scope.agent_id],
@@ -360,8 +263,7 @@ async fn idle_shared_turn_retains_original_capture_and_owning_and_scope_fences()
     })?;
     let weak = Arc::downgrade(&selected._capture);
     let last = selected.clone();
-    material.finish()?;
-    drop((selected, material));
+    drop(selected);
     assert_eq!(*last, turn);
     assert!(weak.upgrade().is_some());
     drop(last);
@@ -545,9 +447,8 @@ async fn idle_result_candidates_only_prepare_requested_originals() -> Result<()>
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (_, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
     runtime
-        .with_idle_fixture_write(&material, |read| {
+        .with_idle_fixture_write(|read| {
             assert!(read.task_reads.borrow().is_empty());
             let selected = read.qualify_result(&pending[0].record)?;
             assert_eq!(&*selected, &pending[0].record);
@@ -604,23 +505,14 @@ async fn live_result_discovery_only_materializes_consumed_originals() -> Result<
         .task_result_settlements()
         .same_turn_candidates("default", "idle-read-parent", cutoff, 32)?;
     assert_eq!(expected.len(), 32);
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
-        let before = material.finish()?;
+    runtime.with_idle_read(None, |read| {
         let ids = read.same_turn_candidate_ids("idle-read-parent", cutoff)?;
-        let after = material.finish()?;
         assert_eq!(
             ids,
             expected
                 .iter()
                 .map(|record| record.result_identity.clone())
                 .collect::<Vec<_>>()
-        );
-        // ResourceReadMaterial charges the conservative eightfold expansion.
-        assert_eq!(after.1 - before.1, 32 * 8);
-        assert_eq!(
-            after.0 - before.0,
-            ids.iter().map(|id| id.len() as u64 + 128).sum::<u64>() * 8
         );
         assert!(read.task_reads.borrow().is_empty());
         for (id, original) in ids.iter().zip(&expected).take(8) {
@@ -679,18 +571,15 @@ async fn idle_result_source_keys_admit_one_bounded_set_before_allocation() -> Re
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (_, pending) = pending_fixture_count(&harness, 9).await?;
     let selected = &pending[..8];
-    let grouped_material = material(runtime)?;
-    let grouped = runtime.with_idle_read(None, &grouped_material, |read| {
+    runtime.with_idle_read(None, |read| {
         let changes: u64 = read
             .tx
             .query_row("SELECT total_changes()", [], |row| row.get(0))?;
-        let before = grouped_material.finish()?;
         read.prepare_result_sources(
             selected
                 .iter()
                 .map(|entry| entry.record.result_identity.as_str()),
         )?;
-        let after = grouped_material.finish()?;
         let first = read
             .record(&selected[0].record.result_identity)?
             .context("first selected Result missing")?;
@@ -710,41 +599,14 @@ async fn idle_result_source_keys_admit_one_bounded_set_before_allocation() -> Re
                     .iter()
                     .map(|entry| entry.record.result_identity.as_str()),
             )?;
-            assert_eq!(grouped_material.finish()?, after);
         }
-        let phase = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &read.scope,
-            1_000_000,
-            64,
-        )?;
-        assert!(phase
-            .read(|| read.prepare_result_sources(std::iter::once(
-                pending[8].record.result_identity.as_str(),
-            )))
-            .is_err());
-        assert!(!read.task_reads.borrow().contains_key(&TaskKey::new(
-            TaskFamily::ResultSettlement,
-            &pending[8].record.result_identity,
-        )));
         assert_eq!(
             read.tx
                 .query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))?,
             changes
         );
-        Ok((after.0 - before.0, after.1 - before.1))
+        Ok(())
     })?;
-    let separate_material = material(runtime)?;
-    let separate = runtime.with_idle_read(None, &separate_material, |read| {
-        let before = separate_material.finish()?;
-        for entry in selected {
-            read.prepare_result_sources(std::iter::once(entry.record.result_identity.as_str()))?;
-        }
-        let after = separate_material.finish()?;
-        Ok((after.0 - before.0, after.1 - before.1))
-    })?;
-    assert!(grouped.0 < separate.0, "{grouped:?} vs {separate:?}");
-    assert!(grouped.1 < separate.1, "{grouped:?} vs {separate:?}");
     Ok(())
 }
 
@@ -755,9 +617,8 @@ async fn idle_recovery_predicates_share_work_and_one_task_capture() -> Result<()
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
     runtime
-        .with_idle_fixture_write(&material, |read| {
+        .with_idle_fixture_write(|read| {
             let changes: i64 = read
                 .tx
                 .query_row("SELECT total_changes()", [], |row| row.get(0))?;
@@ -778,7 +639,6 @@ async fn idle_recovery_predicates_share_work_and_one_task_capture() -> Result<()
                 .with_work(&owner, |value| Ok(value as *const WorkItemRecord as usize))?
                 .context("Work missing")?;
             read.validate_task_observation(tasks.revision)?;
-            let usage = material.finish()?;
             for _ in 0..INPUT_BATCH_SCAN {
                 read.prepare_result_sources(
                     pending
@@ -797,33 +657,11 @@ async fn idle_recovery_predicates_share_work_and_one_task_capture() -> Result<()
                     );
                 }
             }
-            assert_eq!(material.finish()?, usage);
             assert_eq!(
                 read.tx
                     .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?,
                 changes
             );
-            let phase = ResourceReadMaterial::with_test_limits(
-                &runtime.inner.input_evidence_budget,
-                &read.scope,
-                1_000_000,
-                64,
-            )?;
-            let header = phase.finish()?;
-            {
-                let _active = phase.enter();
-                assert_eq!(read.with_work(&owner, |_| Ok(()))?, Some(()));
-                read.validate_task_observation(tasks.revision)?;
-                assert_eq!(phase.finish()?, header);
-                assert!(read
-                    .with_work(&owner, |value| {
-                        resource_io::admit_cloned_value(value)?;
-                        Ok(value.clone())
-                    })
-                    .is_err());
-                assert!(read.with_work(&owner, |_| Ok(())).is_err());
-            }
-            assert!(phase.finish().is_err());
             read.tx.execute(
                 "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
                 [&read.scope.agent_id],
@@ -854,8 +692,7 @@ async fn idle_work_and_task_reads_do_not_write_published_coverage() -> Result<()
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         let before: i64 = read
             .tx
             .query_row("SELECT total_changes()", [], |row| row.get(0))?;
@@ -893,17 +730,10 @@ async fn idle_pending_capacity_trials_reuse_borrowed_projection() -> Result<()> 
     let expected = crate::context::render_pending_task_results_from_snapshot(&pending, &anchor)
         .context("pending render missing")?
         .len();
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         assert_eq!(read.pending_bytes(&anchor, &records)?, expected);
-        let usage = material.finish()?;
         for _ in 0..INPUT_BATCH_SCAN {
             assert_eq!(read.pending_bytes(&anchor, &records)?, expected);
-            assert_eq!(
-                material.finish()?,
-                usage,
-                "trial must not copy or re-render source bodies"
-            );
         }
         for record in &records {
             let original = read
@@ -1035,8 +865,7 @@ async fn idle_pending_canonical_comparison_rejects_every_field_change() -> Resul
     presentation.reply_projection = presentation.source_projection.clone();
     assert!(same_pending_result(original, &presentation));
     let anchor = message();
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         for (field, mutate) in changes {
             let mut changed = original.clone();
             mutate(&mut changed);
@@ -1084,8 +913,7 @@ async fn idle_projection_trials_borrow_candidates_without_retaining_trial_projec
         rendered: String::new(),
     };
     let anchor = message();
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         read.pending_measure(&anchor, &records)?;
         // Warm only the canonical carrier/facts, never a candidate preview.
         read.pending_measure_with_projected_candidate(
@@ -1109,7 +937,6 @@ async fn idle_projection_trials_borrow_candidates_without_retaining_trial_projec
                 let text =
                     crate::context::render_pending_task_result_previews(expected.iter(), &anchor)
                         .context("trial render missing")?;
-                let before = material.finish()?;
                 let measured = read.pending_measure_with_projected_candidate(
                     &anchor,
                     &records,
@@ -1126,74 +953,22 @@ async fn idle_projection_trials_borrow_candidates_without_retaining_trial_projec
                         )),
                     )
                 );
-                let after = material.finish()?;
-                assert_eq!(
-                    after, before,
-                    "projection trials borrow all fragments without allocating a preview",
-                );
-                let text_bytes = crate::runtime::input_evidence_budget::serialized_bytes(&(
-                    candidate,
-                    Some(&source),
-                    trial_reply,
-                    None::<&MessageEnvelope>,
-                    None::<&MessageEnvelope>,
-                ))? * 4;
-                let cells = crate::context::PENDING_TASK_RESULT_PREVIEW_LINES + 16;
-                let metadata_bytes = u64::try_from(
-                    std::mem::size_of::<crate::context::PendingTaskResultPreview>()
-                        + cells * std::mem::size_of::<String>(),
-                )?;
-                let preview_bytes = 8 * (text_bytes + metadata_bytes);
-                let preview_records = 8 * (cells + 1);
                 if rendered.is_empty() && trial_reply.is_none() {
-                    let phase = ResourceReadMaterial::with_test_limits(
-                        &runtime.inner.input_evidence_budget,
-                        &read.scope,
-                        1_000_000,
-                        64,
+                    let trial = read.pending_preview_with_projections(
+                        candidate,
+                        Some(&source),
+                        trial_reply,
                     )?;
-                    let header = phase.finish()?;
-                    drop(phase);
-                    for short in [0, 1] {
-                        let phase = ResourceReadMaterial::with_test_limits(
-                            &runtime.inner.input_evidence_budget,
-                            &read.scope,
-                            header.0 + preview_bytes - short,
-                            header.1 + preview_records,
-                        )?;
-                        let _active = phase.enter();
-                        let trial = read.pending_preview_with_projections(
-                            candidate,
-                            Some(&source),
-                            trial_reply,
-                        );
-                        if short == 0 {
-                            let trial = trial?;
-                            assert_eq!(
-                                crate::context::render_pending_task_result_previews(
-                                    std::iter::once(&trial),
-                                    &anchor,
-                                ),
-                                crate::context::render_pending_task_result_previews(
-                                    std::iter::once(
-                                        expected.last().context("expected candidate missing")?,
-                                    ),
-                                    &anchor,
-                                ),
-                            );
-                            assert_eq!(phase.finish()?.0, header.0 + preview_bytes);
-                        } else {
-                            assert!(trial.is_err(), "one byte short must reject the preview");
-                            assert!(phase.finish().is_err(), "rejection must remain latched");
-                            assert!(read
-                                .pending_preview_with_projections(
-                                    candidate,
-                                    Some(&source),
-                                    trial_reply,
-                                )
-                                .is_err());
-                        }
-                    }
+                    assert_eq!(
+                        crate::context::render_pending_task_result_previews(
+                            std::iter::once(&trial),
+                            &anchor,
+                        ),
+                        crate::context::render_pending_task_result_previews(
+                            std::iter::once(expected.last().context("expected candidate missing")?),
+                            &anchor,
+                        ),
+                    );
                 }
                 assert!(!read
                     .pending_previews
@@ -1259,8 +1034,7 @@ async fn idle_pending_text_reuses_previews_and_requalifies_changed_projections()
         .map(|entry| entry.record.clone())
         .collect::<Vec<_>>();
     let anchor = message();
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         let expected = read.pending_text(&anchor, &records)?;
         let expected_tokens = expected.as_ref().map_or(0, |text| {
             crate::context::estimate_text_tokens(&format!("[pending_task_results]\n{text}"))
@@ -1281,30 +1055,8 @@ async fn idle_pending_text_reuses_previews_and_requalifies_changed_projections()
             );
         }
         for _ in 0..INPUT_BATCH_SCAN {
-            let before = material.finish()?;
             assert_eq!(read.pending_measure(&anchor, &records)?, expected_measure);
-            assert_eq!(
-                material.finish()?,
-                before,
-                "byte/token trials allocate neither aggregate text nor dedup containers"
-            );
             assert_eq!(read.pending_text(&anchor, &records)?, expected);
-            let after = material.finish()?;
-            assert_eq!(
-                after.1 - before.1,
-                8 * 7 * records.len(),
-                "only aggregate references and formatter dedup slots are new"
-            );
-            assert_eq!(
-                after.0 - before.0,
-                8 * u64::try_from(
-                    records.len()
-                        * (std::mem::size_of::<&crate::context::PendingTaskResultPreview>()
-                            + 6 * 64)
-                        + expected.as_ref().map_or(0, String::len),
-                )?,
-                "only aggregate text, references and formatter dedup slots are new"
-            );
         }
         let mut changed = records.clone();
         let source = pending[0]
@@ -1322,14 +1074,11 @@ async fn idle_pending_text_reuses_previews_and_requalifies_changed_projections()
             .unwrap()
             .rendered
             .push_str("changed projection");
-        let before = material.finish()?;
         let revised = read.pending_text(&anchor, &changed)?;
         assert_ne!(
             revised, projected,
             "a changed projection must invalidate the preview"
         );
-        let after = material.finish()?;
-        assert!(after.1 - before.1 > 8 * 7 * records.len());
         assert!(revised.unwrap().contains("changed projection"));
         changed[0].task_status = "unqualified-status".into();
         assert_eq!(
@@ -1350,17 +1099,14 @@ async fn idle_named_input_read_reuses_scope_and_body_without_recharging() -> Res
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let message = message();
     runtime.enqueue(message.clone()).await?;
-    let material = material(runtime)?;
     runtime
-        .with_idle_fixture_write(&material, |read| {
+        .with_idle_fixture_write(|read| {
             let mut request = read.input_request();
             request.insert_admitted_root(Family::Message, &message.id)?;
             let first = read.inputs(&request)?;
-            let usage = material.finish()?;
             for _ in 0..INPUT_BATCH_SCAN {
                 let next = read.inputs(&request)?;
                 assert!(Arc::ptr_eq(&first, &next));
-                assert_eq!(material.finish()?, usage);
             }
             assert!(first
                 .lookup(&Key::new(Family::Message, &message.id))?
@@ -1389,9 +1135,8 @@ async fn queue_head_starvation_uses_qualified_queue_age_and_rate_limit() -> Resu
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let message = message();
     runtime.enqueue(message.clone()).await?;
-    let material = material(runtime)?;
     let entry = runtime
-        .with_idle_read(None, &material, |read| read.queue(&message.id))?
+        .with_idle_read(None, |read| read.queue(&message.id))?
         .context("qualified Queue missing")?;
     let advisory = AuditEvent::legacy(
         "scheduling_advisory",
@@ -1402,14 +1147,12 @@ async fn queue_head_starvation_uses_qualified_queue_age_and_rate_limit() -> Resu
         }),
     );
     runtime.inner.storage.append_event(&advisory)?;
-    let full_history = self::material(runtime)?;
-    let events = full_history.read(|| runtime.inner.storage.read_recent_events(64))?;
+    let events = runtime.inner.storage.read_recent_events(64)?;
     let actual = events
         .iter()
         .find(|event| event.data["kind"] == "unrelated_advisory")
         .context("full advisory body missing")?;
     assert_eq!(actual.data, advisory.data);
-    full_history.finish()?;
     let executor = crate::runtime::scheduler_executor::SchedulerDecisionExecutor::new(runtime);
     let bus = crate::storage::EventBus::new(8);
     runtime.storage().enable_event_bus(bus.clone())?;
@@ -1426,8 +1169,7 @@ async fn queue_head_starvation_uses_qualified_queue_age_and_rate_limit() -> Resu
             .count())
     };
     let append_if_due = || async {
-        let event =
-            material.read(|| executor.pending_queue_head_starved_advisory_if_due(&entry, 1))?;
+        let event = executor.pending_queue_head_starved_advisory_if_due(&entry, 1)?;
         if let Some(event) = event {
             runtime.append_original_audit_event(event).await?;
         }
@@ -1457,16 +1199,6 @@ async fn queue_head_starvation_uses_qualified_queue_age_and_rate_limit() -> Resu
     Ok(())
 }
 
-fn material(runtime: &RuntimeHandle) -> Result<ResourceReadMaterial> {
-    ResourceReadMaterial::new(
-        &runtime.inner.input_evidence_budget,
-        &crate::runtime::resident_input_evidence::InputEvidenceScope {
-            agent_id: "default".into(),
-            identity_incarnation: runtime.inner.identity_incarnation,
-        },
-    )
-}
-
 #[tokio::test]
 async fn idle_result_addresses_share_one_qualified_capture() -> Result<()> {
     let harness = LifecycleHarness::new();
@@ -1474,8 +1206,7 @@ async fn idle_result_addresses_share_one_qualified_capture() -> Result<()> {
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         let changes: u64 = read
             .tx
             .query_row("SELECT total_changes()", [], |row| row.get(0))?;
@@ -1486,7 +1217,6 @@ async fn idle_result_addresses_share_one_qualified_capture() -> Result<()> {
             .map(|entry| TaskKey::new(TaskFamily::ResultSettlement, &entry.record.result_identity))
             .collect::<Vec<_>>();
         let first = read.tasks(keys[0].clone())?;
-        let usage = material.finish()?;
         for _ in 0..INPUT_BATCH_SCAN {
             for key in &keys {
                 let captured = read.tasks(key.clone())?;
@@ -1498,7 +1228,6 @@ async fn idle_result_addresses_share_one_qualified_capture() -> Result<()> {
                 ));
                 assert!(Arc::ptr_eq(&first, &selected._capture));
             }
-            assert_eq!(material.finish()?, usage);
         }
         let after: u64 = read
             .tx
@@ -1509,80 +1238,13 @@ async fn idle_result_addresses_share_one_qualified_capture() -> Result<()> {
 }
 
 #[tokio::test]
-async fn idle_source_task_loan_reuses_original_capture_at_exact_material_limits() -> Result<()> {
-    let harness = LifecycleHarness::new();
-    let runtime = harness.runtime();
-    runtime.await_initial_resources().await;
-    let _refresh = runtime.hold_resource_refresh_for_test().await?;
-    let (owner, _) = pending_fixture(&harness).await?;
-    let measure = |material: &ResourceReadMaterial| -> Result<_> {
-        runtime.with_idle_read(None, material, |read| {
-            let records = read.unsettled(Some(&owner))?;
-            let record = &records[0];
-            read.shared_message(&record.message_id)?
-                .context("Message missing")?;
-            let before = material.finish()?;
-            for _ in 0..8 {
-                read.with_source_resolver(|resolver| {
-                    let source = read.source_read.with_resolver(resolver)?;
-                    // The Task is checked before this non-reply Message rejects the reply gate.
-                    assert!(!source.reply_source_consumed(record)?);
-                    Ok(())
-                })?;
-                assert_eq!(material.finish()?, before, "no second owning Task decode");
-            }
-            Ok(())
-        })?;
-        material.finish()
-    };
-    let measured = measure(&material(runtime)?)?;
-    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
-        agent_id: "default".into(),
-        identity_incarnation: runtime.inner.identity_incarnation,
-    };
-    assert_eq!(
-        measure(&ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &scope,
-            measured.0,
-            measured.1,
-        )?)?,
-        measured,
-    );
-    for short in [
-        ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &scope,
-            measured.0 - 1,
-            measured.1,
-        )?,
-        ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &scope,
-            measured.0,
-            measured.1 - 1,
-        )?,
-    ] {
-        let error = measure(&short).unwrap_err();
-        assert_eq!(
-            crate::runtime_error::describe_runtime_error(&error).code,
-            "context_resource_exhausted",
-        );
-        assert!(short.finish().is_err());
-        assert!(measure(&short).is_err(), "resource failure remains latched");
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn idle_source_task_loan_checks_raw_sql_cut_and_actual_phase() -> Result<()> {
     let harness = LifecycleHarness::new();
     let runtime = harness.runtime();
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, _) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
-    runtime.with_idle_fixture_write(&material, |read| {
+    runtime.with_idle_fixture_write(|read| {
         let records = read.unsettled(Some(&owner))?;
         let record = &records[0];
         read.shared_message(&record.message_id)?.context("Message missing")?;
@@ -1598,20 +1260,14 @@ async fn idle_source_task_loan_checks_raw_sql_cut_and_actual_phase() -> Result<(
             let other_cut = connection.transaction()?;
             let resolve = |_family, _id: &str| Ok(None);
             let resolve_task = |_id: &str| Ok(Some(results::TaskResultTaskLoan::new(
-                &other_cut, fact.clone(), capture.clone(), material.clone(),
+                &other_cut, fact.clone(), capture.clone(),
             )));
             let resolver = results::TaskResultSourceResolver::with_scope_read(
-                read.tx, &read.scope, &runtime.inner.input_evidence_budget,
-                &read.scope_read, &resolve,
+                read.tx, &read.scope, &read.scope_read, &resolve,
             )?.with_task_source(&resolve_task);
             assert!(read.source_read.with_resolver(&resolver)?
                 .reply_source_consumed(record).is_err());
         }
-        let other_phase = ResourceReadMaterial::new(&runtime.inner.input_evidence_budget, &read.scope)?;
-        let error = other_phase.read(|| read.with_source_resolver(|resolver| {
-            read.source_read.with_resolver(resolver)?.reply_source_consumed(record)
-        })).unwrap_err();
-        assert!(error.to_string().contains("resource phase"));
         assert!(matches()?);
         // SQL-only fields are part of the complete qualification witness too.
         let correlation: Option<String> = read.tx.query_row(
@@ -1641,8 +1297,7 @@ async fn idle_source_reader_preserves_canonical_task_and_scope_checks() -> Resul
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
-    runtime.with_idle_fixture_write(&material, |read| {
+    runtime.with_idle_fixture_write(|read| {
         let records = read.unsettled(Some(&owner))?;
         assert_eq!(records.len(), pending.len());
         read.prepare_result_sources(records.iter().map(|record| record.result_identity.as_str()))?;
@@ -1655,19 +1310,6 @@ async fn idle_source_reader_preserves_canonical_task_and_scope_checks() -> Resul
             read.source_matches(&forged, false).unwrap_err().to_string(),
             "task result source reader belongs to another read cut"
         );
-        let phase = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &read.scope,
-            1_000_000,
-            64,
-        )?;
-        phase
-            .read(|| {
-                resource_io::charge_owned_metadata(0, 65)?;
-                Ok(())
-            })
-            .expect_err("test phase must latch the original resource failure");
-        assert!(phase.read(|| read.source_matches(record, false)).is_err());
         // A qualified Result is not a cached verdict about its durable Task.
         assert_eq!(
             read.tx.execute(
@@ -1697,17 +1339,14 @@ async fn idle_reply_messages_share_one_capture_without_expanding_selection() -> 
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, _) = pending_fixture_count(&harness, 9).await?;
-    let grouped_material = material(runtime)?;
-    let grouped = runtime.with_idle_read(None, &grouped_material, |read| {
+    runtime.with_idle_read(None, |read| {
         let records = read.unsettled(Some(&owner))?;
         assert_eq!(records.len(), 9);
         let selected = &records[..8];
         let changes: u64 = read
             .tx
             .query_row("SELECT total_changes()", [], |row| row.get(0))?;
-        let before = grouped_material.finish()?;
         read.prepare_reply_source_work(selected)?;
-        let after = grouped_material.finish()?;
         assert_eq!(read.input_reads.borrow().len(), 1);
         let first = read
             .shared_message(&selected[0].message_id)?
@@ -1725,51 +1364,19 @@ async fn idle_reply_messages_share_one_capture_without_expanding_selection() -> 
         for _ in 0..8 {
             read.prepare_reply_source_work(selected)?;
             read.prepare_reply_source_work_records(selected.iter().map(|record| &**record))?;
-            assert_eq!(grouped_material.finish()?, after);
         }
         assert_eq!(
             read.tx
                 .query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))?,
             changes
         );
-        Ok((after.0 - before.0, after.1 - before.1))
+        Ok(())
     })?;
-    let separate_material = material(runtime)?;
-    let separate = runtime.with_idle_read(None, &separate_material, |read| {
-        let records = read.unsettled(Some(&owner))?;
-        assert_eq!(records.len(), 9);
-        let before = separate_material.finish()?;
-        for record in &records[..8] {
-            read.shared_message(&record.message_id)?
-                .context("separately selected Message missing")?;
-        }
-        let after = separate_material.finish()?;
-        Ok((after.0 - before.0, after.1 - before.1))
-    })?;
-    assert!(grouped.0 < separate.0, "{grouped:?} vs {separate:?}");
-    assert!(grouped.1 < separate.1, "{grouped:?} vs {separate:?}");
     runtime
-        .with_idle_fixture_write(&material(runtime)?, |read| {
+        .with_idle_fixture_write(|read| {
             let records = read.unsettled(Some(&owner))?;
             let selected = &records[..8];
             read.prepare_reply_source_work(selected)?;
-            let failed = ResourceReadMaterial::with_test_limits(
-                &runtime.inner.input_evidence_budget,
-                &read.scope,
-                1_000_000,
-                64,
-            )?;
-            failed
-                .read(|| {
-                    resource_io::charge_owned_metadata(0, 65)?;
-                    Ok(())
-                })
-                .expect_err("test phase must exhaust its record budget");
-            assert!(failed
-                .read(|| {
-                    read.prepare_reply_source_work_records(selected.iter().map(|record| &**record))
-                })
-                .is_err());
             read.tx.execute(
                 "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
                 [&read.scope.agent_id],
@@ -1792,8 +1399,7 @@ async fn idle_reply_work_batch_preserves_exact_relations_and_scope() -> Result<(
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
-    runtime.with_idle_fixture_write(&material, |read| {
+    runtime.with_idle_fixture_write(|read| {
         let records = read.unsettled(Some(&owner))?;
         let reply = &pending[0].record.message_id;
         let capture = |tasks: BTreeSet<String>| {
@@ -1811,23 +1417,17 @@ async fn idle_reply_work_batch_preserves_exact_relations_and_scope() -> Result<(
         let changes: u64 = read
             .tx
             .query_row("SELECT total_changes()", [], |row| row.get(0))?;
-        let before = material.finish()?;
         read.prepare_reply_work(capture(tasks.clone()))?;
-        let grouped = material.finish()?;
         for _ in 0..INPUT_BATCH_SCAN {
             for task in &tasks {
                 assert!(read.reply_work_covers(task, reply)?);
             }
             assert!(!read.reply_work_covers("unselected-task", reply)?);
             assert!(!read.reply_work_covers(tasks.first().unwrap(), "unselected-reply")?);
-            assert_eq!(material.finish()?, grouped);
         }
         for task in &tasks {
             read.prepare_reply_work(capture(BTreeSet::from([task.clone()])))?;
         }
-        let separate = material.finish()?;
-        assert!(grouped.1 - before.1 < separate.1 - grouped.1);
-        assert!(grouped.0 - before.0 < separate.0 - grouped.0);
         assert_eq!(
             read.tx
                 .query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))?,
@@ -1835,21 +1435,6 @@ async fn idle_reply_work_batch_preserves_exact_relations_and_scope() -> Result<(
         );
         assert!(!read.reply_work_covers(tasks.first().unwrap(), reply)?);
         assert!(read.reply_work_covers(tasks.last().unwrap(), reply)?);
-        let failed = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &read.scope,
-            1_000_000,
-            64,
-        )?;
-        failed
-            .read(|| {
-                resource_io::charge_owned_metadata(0, 65)?;
-                Ok(())
-            })
-            .expect_err("test phase must exhaust its record budget");
-        assert!(failed
-            .read(|| read.reply_work_covers(tasks.last().unwrap(), reply))
-            .is_err());
         read.tx.execute(
             "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
             [&read.scope.agent_id],
@@ -1871,8 +1456,7 @@ async fn idle_recovery_filter_reuses_qualified_results_and_charges_only_slots() 
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         let records = read.unsettled(Some(&owner))?;
         assert_eq!(records.len(), pending.len());
         read.prepare_result_sources(records.iter().map(|record| record.result_identity.as_str()))?;
@@ -1881,7 +1465,6 @@ async fn idle_recovery_filter_reuses_qualified_results_and_charges_only_slots() 
             .query_row("SELECT total_changes()", [], |row| row.get(0))?;
         let snapshot = read.recovery_snapshot("normal-idle-input")?;
         for _ in 0..INPUT_BATCH_SCAN {
-            let before = material.finish()?;
             let selected = read.filter_recovery_candidates(&snapshot, &records, harness.now())?;
             assert_eq!(selected.len(), records.len());
             for (selected, original) in selected.iter().zip(&records) {
@@ -1889,16 +1472,6 @@ async fn idle_recovery_filter_reuses_qualified_results_and_charges_only_slots() 
                 assert!(Arc::ptr_eq(&selected.fact, &original.fact));
                 assert!(Arc::ptr_eq(&selected._capture, &original._capture));
             }
-            let after = material.finish()?;
-            assert_eq!(after.1 - before.1, 8 * records.len() * 2);
-            assert_eq!(
-                after.0 - before.0,
-                u64::try_from(
-                    8 * records.len()
-                        * (std::mem::size_of::<std::borrow::Cow<'_, TaskResultSettlementRecord>>()
-                            + std::mem::size_of::<QualifiedResultRead>())
-                )?
-            );
         }
         assert_eq!(
             read.tx
@@ -1908,24 +1481,6 @@ async fn idle_recovery_filter_reuses_qualified_results_and_charges_only_slots() 
         let mut changed = (*records[0]).clone();
         changed.task_status = "forged".into();
         assert!(read.qualify_result(&changed).is_err());
-        let phase = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &read.scope,
-            1_000_000,
-            64 + 8 * records.len() * 2,
-        )?;
-        assert_eq!(phase.finish()?.1, 64, "original phase header");
-        {
-            let _active = phase.enter();
-            let selected = read.filter_recovery_candidates(&snapshot, &records, harness.now())?;
-            assert_eq!(selected.len(), records.len());
-            assert_eq!(phase.finish()?.1, 64 + 8 * records.len() * 2);
-            assert!(resource_io::admit_cloned_value(&*records[0]).is_err());
-        }
-        assert!(
-            phase.finish().is_err(),
-            "owned copies must still exhaust the original limit"
-        );
         Ok(())
     })
 }
@@ -1971,8 +1526,7 @@ async fn idle_pending_selected_views_borrow_canonical_results_and_projection_sid
         record.reply_projection = projections.get(&reply_id).cloned();
         owning.push(record);
     }
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         let records = read.unsettled(Some(&owner))?;
         assert_eq!(records.len(), 2);
         let expected = read.pending_measure_views(
@@ -1985,7 +1539,6 @@ async fn idle_pending_selected_views_borrow_canonical_results_and_projection_sid
                     .into()
             }),
         )?;
-        let before = material.finish()?;
         for _ in 0..INPUT_BATCH_SCAN {
             let views = records.iter().map(|record| {
                 let view = selected_pending_result(record, &selected, &projections, &reply_sources);
@@ -2001,11 +1554,6 @@ async fn idle_pending_selected_views_borrow_canonical_results_and_projection_sid
                 view
             });
             assert_eq!(read.pending_measure_views(&anchor, views)?, expected);
-            assert_eq!(
-                material.finish()?,
-                before,
-                "selected sidecars must not clone canonical Results or projection bodies",
-            );
         }
         for record in &records {
             assert!(record.source_projection.is_none());
@@ -2032,31 +1580,6 @@ async fn idle_pending_selected_views_borrow_canonical_results_and_projection_sid
                 legacy.source_projection.as_ref().unwrap(),
             ));
         }
-        let phase = ResourceReadMaterial::with_test_limits(
-            &runtime.inner.input_evidence_budget,
-            &read.scope,
-            1_000_000,
-            64,
-        )?;
-        let _active = phase.enter();
-        assert!(resource_io::charge_owned_metadata(0, usize::MAX).is_err());
-        assert!(
-            read.pending_measure_views(&anchor, std::iter::empty())
-                .is_err(),
-            "empty borrowed trials must preserve the failure latch"
-        );
-        assert!(
-            read.pending_measure_with_projected_candidate(
-                &anchor,
-                &[] as &[TaskResultSettlementRecord],
-                &records[0],
-                &projections[&records[0].message_id],
-                projections.get(&reply_id),
-            )
-            .is_err(),
-            "allocation-free projected trials must preserve the failure latch"
-        );
-        assert!(phase.finish().is_err());
         Ok(())
     })
 }
@@ -2069,12 +1592,10 @@ async fn idle_pending_capacity_borrows_admitted_and_one_candidate() -> Result<()
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (owner, _) = pending_fixture(&harness).await?;
     let anchor = message();
-    let material = material(runtime)?;
-    runtime.with_idle_read(None, &material, |read| {
+    runtime.with_idle_read(None, |read| {
         let records = read.unsettled(Some(&owner))?;
         assert_eq!(records.len(), 2);
         let expected = read.pending_measure(&anchor, &records)?;
-        let usage = material.finish()?;
         for _ in 0..INPUT_BATCH_SCAN {
             assert_eq!(
                 read.pending_measure_with_candidate(&anchor, &records[..1], Some(&records[1]))?,
@@ -2085,13 +1606,7 @@ async fn idle_pending_capacity_borrows_admitted_and_one_candidate() -> Result<()
                 expected,
                 "a repeated candidate must retain original deduplication"
             );
-            assert_eq!(
-                material.finish()?,
-                usage,
-                "capacity trials must not copy admitted Results or allocate a trial list"
-            );
         }
-        resource_io::admit_cloned_value(&*records[1])?;
         let mut changed = (*records[1]).clone();
         changed.task_status.push('!');
         assert_eq!(
@@ -2111,14 +1626,13 @@ async fn idle_result_holder_retains_its_original_capture_after_read_cut() -> Res
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (_, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
-    let selected = runtime.with_idle_read(None, &material, |read| {
+    let selected = runtime.with_idle_read(None, |read| {
         read.record(&pending[0].record.result_identity)?
             .context("Result missing")
     })?;
     let capture = Arc::downgrade(&selected._capture);
     let holder = selected.clone();
-    drop((selected, material));
+    drop(selected);
     assert!(capture.upgrade().is_some());
     assert_eq!(holder.result_identity, pending[0].record.result_identity);
     drop(holder);
@@ -2133,9 +1647,8 @@ async fn idle_overlapping_input_and_task_reads_reuse_the_same_cut() -> Result<()
     runtime.await_initial_resources().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let (_, pending) = pending_fixture(&harness).await?;
-    let material = material(runtime)?;
     runtime
-        .with_idle_fixture_write(&material, |read| {
+        .with_idle_fixture_write(|read| {
             let mut request = read.input_request();
             for entry in &pending {
                 request.insert_admitted_root(Family::Message, &entry.record.message_id)?;
@@ -2146,7 +1659,6 @@ async fn idle_overlapping_input_and_task_reads_reuse_the_same_cut() -> Result<()
                 &pending[0].record.result_identity,
             );
             let tasks = read.tasks(key.clone())?;
-            let usage = material.finish()?;
             for _ in 0..INPUT_BATCH_SCAN {
                 let row = read
                     .fact(Family::Message, &pending[0].record.message_id)?
@@ -2158,7 +1670,6 @@ async fn idle_overlapping_input_and_task_reads_reuse_the_same_cut() -> Result<()
                         .context("selected Message missing")?,
                 ));
                 assert!(Arc::ptr_eq(&tasks, &read.tasks(key.clone())?));
-                assert_eq!(material.finish()?, usage);
             }
             read.tx.execute(
                 "UPDATE agent_states SET control_revision=control_revision+1 WHERE agent_id=?1",
@@ -2186,17 +1697,14 @@ async fn idle_queue_read_keeps_original_body_material_until_last_holder() -> Res
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let message = message();
     runtime.enqueue(message.clone()).await?;
-    let material = material(runtime)?;
     let record = runtime
-        .with_idle_read(None, &material, |read| read.queue(&message.id))?
+        .with_idle_read(None, |read| read.queue(&message.id))?
         .context("qualified Queue missing")?;
     assert_eq!(record.message_id, message.id);
     assert_eq!(record.status, QueueEntryStatus::Queued);
-    let weak = record.0.weak_material();
+    let weak = Arc::downgrade(&record.0);
     let last = record.clone();
     assert!(Arc::ptr_eq(&record.0, &last.0));
-    material.finish()?;
-    drop(material);
     drop(record);
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch("ALTER TABLE queue_entries RENAME TO idle_queue_body_forbidden")?;
@@ -2217,9 +1725,8 @@ async fn idle_queue_read_returns_absence_but_rejects_unowned_and_foreign_rows() 
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     let message = message();
     runtime.enqueue(message.clone()).await?;
-    let material = material(runtime)?;
     assert!(runtime
-        .with_idle_read(None, &material, |read| read.queue("no-such-address"))?
+        .with_idle_read(None, |read| read.queue("no-such-address"))?
         .is_none());
     runtime.runtime_db().transaction(|tx| {
         assert_eq!(
@@ -2232,9 +1739,8 @@ async fn idle_queue_read_returns_absence_but_rejects_unowned_and_foreign_rows() 
         );
         Ok(())
     })?;
-    let material = self::material(runtime)?;
     let error = runtime
-        .with_idle_read(None, &material, |read| read.queue(&message.id))
+        .with_idle_read(None, |read| read.queue(&message.id))
         .err()
         .context("foreign Queue generation was accepted")?;
     assert_eq!(error.to_string(), "Current body generation differs");
@@ -2245,9 +1751,8 @@ async fn idle_queue_read_returns_absence_but_rejects_unowned_and_foreign_rows() 
         )?;
         Ok(())
     })?;
-    let material = self::material(runtime)?;
     let error = runtime
-        .with_idle_read(None, &material, |read| read.queue(&message.id))
+        .with_idle_read(None, |read| read.queue(&message.id))
         .err()
         .context("unowned Queue row was accepted")?;
     assert_eq!(
@@ -2276,9 +1781,8 @@ async fn idle_queue_read_preserves_proven_absence_and_rejects_incarnation_drift(
         )?;
         Ok(())
     })?;
-    let material = material(runtime)?;
     assert!(runtime
-        .with_idle_read(None, &material, |read| read.queue("proven-absent"))?
+        .with_idle_read(None, |read| read.queue("proven-absent"))?
         .is_none());
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
@@ -2287,9 +1791,8 @@ async fn idle_queue_read_preserves_proven_absence_and_rejects_incarnation_drift(
         )?;
         Ok(())
     })?;
-    let material = self::material(runtime)?;
     assert!(runtime
-        .with_idle_read(None, &material, |read| read.queue("proven-absent"))
+        .with_idle_read(None, |read| read.queue("proven-absent"))
         .is_err());
     Ok(())
 }
