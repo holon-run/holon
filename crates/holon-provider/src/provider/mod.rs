@@ -117,6 +117,19 @@ impl ProviderTurnRequest {
     }
 }
 
+/// Local estimates for a candidate context-overflow retry on the same route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextRetryPreview {
+    pub previous_input_tokens: usize,
+    pub candidate_input_tokens: usize,
+    pub requested_output_tokens: u32,
+    pub effective_output_tokens: u32,
+    /// Estimated candidate input, effective output and route safety headroom fit.
+    pub fits: bool,
+    /// The candidate has a strictly lower wire input estimate.
+    pub smaller: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderTurnResponse {
     pub blocks: Vec<ModelBlock>,
@@ -742,6 +755,17 @@ impl ToolResultBlock {
 pub trait AgentProvider: Send + Sync {
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse>;
 
+    /// Compare the lowered wire inputs using this route's configured budget.
+    /// Must not perform I/O or change state. Unknown budgets and routes whose
+    /// wire inputs cannot be determined locally return `None`.
+    fn preview_context_retry(
+        &self,
+        _previous: &ProviderTurnRequest,
+        _candidate: &ProviderTurnRequest,
+    ) -> Option<ContextRetryPreview> {
+        None
+    }
+
     /// Wire transport this provider speaks, when it has one. Recorded on
     /// attempts so a failed attempt is still attributable without a response.
     fn transport_id(&self) -> Option<&'static str> {
@@ -1244,7 +1268,12 @@ pub fn provider_error_normalized_token_usage(error: &anyhow::Error) -> Option<&A
 }
 
 pub fn provider_error_is_context_length_exceeded(error: &anyhow::Error) -> bool {
-    provider_error_code(error) == Some("context_length_exceeded")
+    error
+        .chain()
+        .find_map(|source| source.downcast_ref::<retry::ProviderTransportError>())
+        .is_some_and(|error| {
+            error.status == Some(400) && error.code.as_deref() == Some("context_length_exceeded")
+        })
 }
 
 pub fn provider_turn_error(

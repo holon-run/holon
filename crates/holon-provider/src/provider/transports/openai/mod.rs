@@ -31,20 +31,21 @@ use crate::{
     provider::{
         builtin_web_search_probe_turn_request, emitted_tool_json_schema,
         http_trace::{ProviderHttpTrace, ProviderHttpTraceRequest},
-        AgentProvider, ContinuationScopeId, ConversationMessage, ModelBlock, ModelToolCallKind,
-        ProviderBuiltinWebSearchCapability, ProviderCacheUsage, ProviderDispatchGuard,
-        ProviderGenerateImageRequest, ProviderGenerateImageResponse, ProviderGeneratedImage,
-        ProviderIncrementalContinuationDiagnostics, ProviderNativeWebSearchDiagnostics,
-        ProviderNativeWebSearchKind, ProviderNativeWebSearchRequest,
-        ProviderOpenAiRemoteCompactionDiagnostics, ProviderOpenAiRequestControlsDiagnostics,
-        ProviderPromptFrame, ProviderQuotaIdentity, ProviderRequestDiagnostics,
-        ProviderResponseFormatDiagnostics, ProviderResponseFormatRequest,
-        ProviderStablePrefixDiagnostics, ProviderTransportDiagnostics, ProviderTransportTimeline,
-        ProviderTurnRequest, ProviderTurnResponse, ToolSchemaContract,
+        AgentProvider, ContextRetryPreview, ContinuationScopeId, ConversationMessage, ModelBlock,
+        ModelToolCallKind, ProviderBuiltinWebSearchCapability, ProviderCacheUsage,
+        ProviderDispatchGuard, ProviderGenerateImageRequest, ProviderGenerateImageResponse,
+        ProviderGeneratedImage, ProviderIncrementalContinuationDiagnostics,
+        ProviderNativeWebSearchDiagnostics, ProviderNativeWebSearchKind,
+        ProviderNativeWebSearchRequest, ProviderOpenAiRemoteCompactionDiagnostics,
+        ProviderOpenAiRequestControlsDiagnostics, ProviderPromptFrame, ProviderQuotaIdentity,
+        ProviderRequestDiagnostics, ProviderResponseFormatDiagnostics,
+        ProviderResponseFormatRequest, ProviderStablePrefixDiagnostics,
+        ProviderTransportDiagnostics, ProviderTransportTimeline, ProviderTurnRequest,
+        ProviderTurnResponse, ToolSchemaContract,
     },
 };
 
-use super::super::budget::effective_output_tokens;
+use super::super::budget::{effective_output_tokens, estimate_context_budget};
 use super::{
     build_http_client, build_oauth_http_client, read_error_response_body, response_body_timeout,
     send_provider_request as send_openai_request, stream_idle_timeout, RequestDeadline,
@@ -462,6 +463,21 @@ impl OpenAiProvider {
 }
 
 impl OpenAiChatCompletionsProvider {
+    fn full_wire_body(&self, request: &ProviderTurnRequest) -> Result<Value> {
+        self.request_headers
+            .require_session(request.provider_session_id.as_ref())?;
+        let (messages, tools) = build_chat_completion_parts(request, ToolSchemaContract::Relaxed)?;
+        Ok(self.transport.request_body(
+            messages,
+            tools,
+            request
+                .prompt_frame
+                .cache
+                .as_ref()
+                .map(|cache| cache.prompt_cache_key.as_str()),
+        ))
+    }
+
     pub fn from_resolved_runtime_config_with_context_window(
         provider_config: &ProviderRuntimeConfig,
         model: &str,
@@ -595,6 +611,38 @@ impl OpenAiChatCompletionsProvider {
     }
 }
 
+impl OpenAiProvider {
+    fn plan_request(&self, request: &ProviderTurnRequest) -> Result<OpenAiRequestPlan> {
+        let mut body = build_openai_responses_request(
+            &self.model,
+            self.max_output_tokens,
+            request,
+            self.endpoint_contract.transport,
+            ToolSchemaContract::Relaxed,
+            self.reasoning_effort.as_deref(),
+            None,
+        )?;
+        apply_service_tier(&mut body, self.service_tier, false);
+        let effective_output = effective_output_tokens(
+            self.context_window_tokens,
+            self.max_output_tokens,
+            &body,
+            &["max_output_tokens"],
+        );
+        if body.get("max_output_tokens").is_some() {
+            body["max_output_tokens"] = Value::from(effective_output);
+        }
+        plan_openai_responses_request(
+            body,
+            request,
+            &self.continuation,
+            self.endpoint_contract.continuation
+                != OpenAiResponsesContinuationContract::FullHistoryOnly,
+            self.endpoint_contract.continuation,
+        )
+    }
+}
+
 #[async_trait]
 impl AgentProvider for OpenAiProvider {
     fn transport_id(&self) -> Option<&'static str> {
@@ -605,37 +653,55 @@ impl AgentProvider for OpenAiProvider {
         self.quota_identity.clone()
     }
 
+    fn preview_context_retry(
+        &self,
+        previous: &ProviderTurnRequest,
+        candidate: &ProviderTurnRequest,
+    ) -> Option<ContextRetryPreview> {
+        if self.context_window_tokens.is_none()
+            || self.endpoint_contract.transport != OpenAiResponsesTransportContract::StandardJson
+        {
+            return None;
+        }
+        let full_body = |request| {
+            let plan = self.plan_request(request).ok()?;
+            // A small delta cannot establish how much server-side context fits.
+            if plan.body.get("previous_response_id").is_some() || plan.replay_loss_reason.is_some()
+            {
+                return None;
+            }
+            Some(plan.body)
+        };
+        let previous = estimate_context_budget(
+            self.context_window_tokens,
+            self.max_output_tokens,
+            &full_body(previous)?,
+            &["max_output_tokens"],
+        )?;
+        let body = full_body(candidate)?;
+        let effective_output_tokens =
+            u32::try_from(body.get("max_output_tokens")?.as_u64()?).ok()?;
+        let candidate = estimate_context_budget(
+            self.context_window_tokens,
+            effective_output_tokens,
+            &body,
+            &["max_output_tokens"],
+        )?;
+        Some(ContextRetryPreview {
+            previous_input_tokens: previous.estimated_input_tokens,
+            candidate_input_tokens: candidate.estimated_input_tokens,
+            requested_output_tokens: self.max_output_tokens,
+            effective_output_tokens,
+            fits: effective_output_tokens > 0 && candidate.overflow_tokens() == 0,
+            smaller: candidate.estimated_input_tokens < previous.estimated_input_tokens,
+        })
+    }
+
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
         self.request_headers
             .require_session(request.provider_session_id.as_ref())?;
         async {
-            let mut body = build_openai_responses_request(
-                &self.model,
-                self.max_output_tokens,
-                &request,
-                self.endpoint_contract.transport,
-                ToolSchemaContract::Relaxed,
-                self.reasoning_effort.as_deref(),
-                None,
-            )?;
-            apply_service_tier(&mut body, self.service_tier, false);
-            let effective_output = effective_output_tokens(
-                self.context_window_tokens,
-                self.max_output_tokens,
-                &body,
-                &["max_output_tokens"],
-            );
-            if body.get("max_output_tokens").is_some() {
-                body["max_output_tokens"] = Value::from(effective_output);
-            }
-            let mut plan = plan_openai_responses_request(
-                body,
-                &request,
-                &self.continuation,
-                self.endpoint_contract.continuation
-                    != OpenAiResponsesContinuationContract::FullHistoryOnly,
-                self.endpoint_contract.continuation,
-            )?;
+            let mut plan = self.plan_request(&request)?;
             let mut sent_diagnostics = plan.diagnostics.clone();
             let model_ref = format!(
                 "{}@{}/{}",
@@ -1536,19 +1602,21 @@ impl AgentProvider for OpenAiChatCompletionsProvider {
         self.quota_identity.clone()
     }
 
+    fn preview_context_retry(
+        &self,
+        previous: &ProviderTurnRequest,
+        candidate: &ProviderTurnRequest,
+    ) -> Option<ContextRetryPreview> {
+        // Chat Completions always sends the full request; continuation
+        // planning records diagnostics but does not change the body.
+        self.transport.preview_context_retry(
+            &self.full_wire_body(previous).ok()?,
+            &self.full_wire_body(candidate).ok()?,
+        )
+    }
+
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {
-        self.request_headers
-            .require_session(request.provider_session_id.as_ref())?;
-        let (messages, tools) = build_chat_completion_parts(&request, ToolSchemaContract::Relaxed)?;
-        let full_body = self.transport.request_body(
-            messages,
-            tools,
-            request
-                .prompt_frame
-                .cache
-                .as_ref()
-                .map(|cache| cache.prompt_cache_key.as_str()),
-        );
+        let full_body = self.full_wire_body(&request)?;
         let (mut body, plan) =
             plan_chat_completion_request(full_body, &request, &self.continuation)?;
         self.transport.apply_output_budget(&mut body);

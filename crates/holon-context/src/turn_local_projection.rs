@@ -18,12 +18,14 @@ use tracing::debug;
 use crate::{checkpoint_prompts::CHECKPOINT_RESUME_PROMPT, PromptStability};
 
 mod checkpoint;
+mod input_budget;
 mod tool_summary;
 
 use checkpoint::build_turn_local_checkpoint_request;
 pub use checkpoint::{
     TurnLocalCheckpointAnchor, TurnLocalCheckpointMode, TurnLocalCheckpointSnapshot,
 };
+pub use input_budget::{ProjectionInputEstimate, TurnInputCalibration};
 use tool_summary::build_compacted_round_recap;
 
 const RECAP_TEXT_PREVIEW_LIMIT: usize = 160;
@@ -994,6 +996,37 @@ pub fn build_turn_local_projection_with_time(
     runtime_reminder: Option<&str>,
     current_time: Option<&str>,
 ) -> TurnLocalProjectionOutcome {
+    build_turn_local_projection_with_budget(
+        prompt_frame,
+        rounds,
+        available_tools,
+        Some(checkpoint_state),
+        checkpoint_request_id,
+        request_prompt_budget,
+        compaction_trigger_budget,
+        keep_recent_budget,
+        tool_output_budget,
+        runtime_reminder,
+        current_time,
+        |estimate, _| estimate.original_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_turn_local_projection_with_budget(
+    prompt_frame: &ProviderPromptFrame,
+    rounds: &[TurnRoundRecord],
+    available_tools: &[ToolSpec],
+    checkpoint_state: Option<&TurnLocalCheckpointAnchor<'_>>,
+    checkpoint_request_id: Option<String>,
+    request_prompt_budget: usize,
+    compaction_trigger_budget: usize,
+    keep_recent_budget: usize,
+    tool_output_budget: usize,
+    runtime_reminder: Option<&str>,
+    current_time: Option<&str>,
+    estimate_input: impl Fn(ProjectionInputEstimate, bool) -> usize,
+) -> TurnLocalProjectionOutcome {
     let tool_overhead_estimated_tokens = estimate_tool_specs_tokens(available_tools);
     let system_prompt_estimated_tokens = estimate_prompt_frame_tokens(prompt_frame);
     let context_attachment_estimated_tokens =
@@ -1065,7 +1098,12 @@ pub fn build_turn_local_projection_with_time(
         push_inference_time_message(&mut tool_bounded_conversation, current_time);
         let tool_bounded_estimated_tokens =
             estimate_projection_tokens(prompt_frame, &tool_bounded_conversation);
-        if tool_bounded_estimated_tokens <= trigger_effective_budget_estimated_tokens {
+        let soft_input_estimate = estimate_input(
+            ProjectionInputEstimate::new(prompt_frame, &tool_bounded_conversation, available_tools),
+            tool_bounded_stats.compacted_tool_results > 0,
+        )
+        .saturating_sub(tool_overhead_estimated_tokens);
+        if soft_input_estimate <= trigger_effective_budget_estimated_tokens {
             let compaction = (tool_bounded_stats.compacted_tool_results > 0).then_some(
                 TurnLocalCompactionStats {
                     trigger_reason: "tool_output_budget_exceeded",
@@ -1323,17 +1361,12 @@ pub fn build_turn_local_projection_with_time(
                 }
             })
             .sum::<usize>();
-        let include_checkpoint = exact_tail
+        let can_include_checkpoint = exact_tail
             .iter()
             .all(|round| round.follow_up_user_texts.is_empty());
-        let checkpoint_request = if include_checkpoint {
-            Some(build_turn_local_checkpoint_request(
-                checkpoint_state,
-                checkpoint_request_id.clone(),
-            ))
-        } else {
-            None
-        };
+        let checkpoint_request = checkpoint_state
+            .filter(|_| can_include_checkpoint)
+            .map(|state| build_turn_local_checkpoint_request(state, checkpoint_request_id.clone()));
         let checkpoint_estimated_tokens = if let Some(checkpoint) = checkpoint_request.as_ref() {
             estimate_text_tokens(&checkpoint.prompt)
         } else {

@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn actual_input_can_cross_the_unchanged_soft_trigger() {
+    let frame = fixture_prompt_frame();
+    let rounds = [
+        fixture_round(1, &"中文消息及回传文本".repeat(4_000)),
+        fixture_round(2, &r#"{"type":"result","status":"ready"}"#.repeat(900)),
+        fixture_round(3, &"最近的必要信息".repeat(120)),
+    ];
+    let anchor = TurnLocalCheckpointAnchor::default();
+    let mut previous = vec![ConversationMessage::UserBlocks(
+        frame.context_blocks.clone(),
+    )];
+    previous.extend(exact_round_messages(&rounds[0]));
+    previous.extend(exact_round_messages(&rounds[1]));
+    let previous = ProjectionInputEstimate::new(&frame, &previous, &[]);
+    let project = |sample: Option<TurnInputCalibration>| {
+        let result = build_turn_local_projection_with_budget(
+            &frame,
+            &rounds,
+            &[],
+            Some(&anchor),
+            Some("req-calibration".into()),
+            131_072,
+            100_000,
+            10_000,
+            2_500,
+            None,
+            None,
+            |estimate, compacted| estimate.estimate(sample.filter(|_| !compacted)).0,
+        );
+        let TurnLocalProjectionOutcome::Projection(projection) = result else {
+            panic!("minimum projection should fit");
+        };
+        projection
+    };
+
+    let below = project(Some(TurnInputCalibration::new(previous, 80_000)));
+    assert!(below.compaction.is_none());
+    let above = project(Some(TurnInputCalibration::new(previous, 110_000)));
+    let stats = above
+        .compaction
+        .as_ref()
+        .expect("actual input crosses trigger");
+    assert_eq!(stats.trigger_reason, "estimated_tokens_exceeded_trigger");
+    assert_eq!(stats.compaction_trigger_estimated_tokens, 100_000);
+    assert!(
+        estimate_projection_tokens(&frame, &above.conversation)
+            < estimate_projection_tokens(&frame, &below.conversation)
+    );
+    assert!(above.conversation.iter().any(|message| matches!(
+        message,
+        ConversationMessage::AssistantBlocks(blocks)
+            if blocks.iter().any(|block| matches!(
+                block,
+                ModelBlock::Text { text } if text.contains("最近的必要信息")
+            ))
+    )));
+}
+
+#[test]
 fn inference_time_cannot_be_silently_dropped_to_fit_budget() {
     let frame = fixture_prompt_frame();
     let baseline = vec![ConversationMessage::UserBlocks(

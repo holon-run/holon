@@ -10,8 +10,9 @@ use crate::{
     config::{ModelRouteCapability, ModelRouteRef},
     domain::execution_protocol::{ExecutionAttempt, ExecutionProtocolState},
     provider::{
-        build_candidate, classify_provider_error, provider_transport_diagnostics,
-        ProviderDispatchGuard, ProviderFailureKind, ProviderThrottleKind, ProviderTurnResponse,
+        build_candidate, classify_provider_error, provider_error_is_context_length_exceeded,
+        provider_transport_diagnostics, ProviderDispatchGuard, ProviderFailureKind,
+        ProviderThrottleKind, ProviderTurnResponse,
     },
     runtime_db::provider_admission::{
         quota_scope, ProviderAdmissionLease, ProviderAdmissionScope, ProviderCooldownCause,
@@ -32,6 +33,24 @@ use super::{resident_input_evidence::CapturedInputEvidence, RuntimeHandle, Runti
 // A lease permits controlled takeover after a crashed owner, not exactly-once
 // external IO and not a new wall-clock timeout for a streaming model request.
 const PROBE_LEASE: Duration = Duration::minutes(10);
+
+fn is_pre_output_context_rejection(error: &anyhow::Error) -> bool {
+    use holon_provider::provider::{
+        provider_error_normalized_token_usage, provider_error_token_usage,
+    };
+
+    provider_error_is_context_length_exceeded(error)
+        && classify_provider_error(error).kind == ProviderFailureKind::ContractError
+        && provider_transport_diagnostics(error).is_some_and(|diagnostics| {
+            diagnostics.stage == "response_status"
+                && diagnostics.status == Some(400)
+                && diagnostics.streaming == Some(false)
+        })
+        && provider_error_token_usage(error).is_none_or(|usage| usage.output_tokens == 0)
+        && provider_error_normalized_token_usage(error).is_none_or(|usage| {
+            usage.output_tokens == 0 && usage.reasoning_tokens.unwrap_or(0) == 0
+        })
+}
 
 mod local_failure;
 pub(super) use local_failure::local_dispatch_failure_settlement;
@@ -736,13 +755,13 @@ impl ProviderDispatchGuard for ProviderTurnAdmission {
             .lease
             .take()
             .context("dispatched provider lease missing")?;
-        let empty_length_dispatch = (state.main_dispatch
+        let main_dispatch = std::mem::take(&mut state.main_dispatch);
+        let empty_length_dispatch = (main_dispatch
             && !lease.is_probe()
             && matches!(result, Ok(Some(response))
                 if response.stop_reason.as_deref() == Some("length")
                     && is_empty_output_truncation(response)))
         .then(|| dispatch.budget_kind());
-        state.main_dispatch = false;
         let outcome = match result {
             Ok(Some(response))
                 if response.blocks.iter().any(|block| match block {
@@ -759,6 +778,13 @@ impl ProviderDispatchGuard for ProviderTurnAdmission {
             Ok(None) => {
                 self.db.release_provider_admission(&lease)?;
                 ProviderRecoveryRequestOutcome::NonRecoveryResponse
+            }
+            Err(error) if main_dispatch && is_pre_output_context_rejection(error) => {
+                // This lease witnessed a rejected HTTP request, not a broken
+                // route. Settlement precedes the provider attempt timeline;
+                // the turn loop still requires that timeline before retrying.
+                self.db.release_provider_admission(&lease)?;
+                ProviderRecoveryRequestOutcome::ContextLengthRejected
             }
             Err(error) => {
                 let kind = classify_provider_error(error).kind;

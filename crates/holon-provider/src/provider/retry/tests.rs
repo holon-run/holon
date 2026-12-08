@@ -2,9 +2,9 @@ use reqwest::StatusCode;
 use std::time::Duration;
 
 use super::{
-    classify_status_error_with_trace, provider_fallback_disposition, provider_retry_delay,
-    set_provider_transport_quota_identity, ProviderFailureKind, ProviderRetryDelay,
-    ProviderRetryDelaySource, ProviderTransportError,
+    classify_provider_error, classify_status_error_with_trace, provider_fallback_disposition,
+    provider_retry_delay, set_provider_transport_quota_identity, ProviderFailureKind,
+    ProviderRetryDelay, ProviderRetryDelaySource, ProviderTransportError,
 };
 use crate::provider::{ProviderFallbackDisposition, ProviderQuotaIdentity};
 
@@ -801,6 +801,70 @@ fn rate_limit_status_wins_over_deterministic_marker() {
         super::RetryDisposition::Retryable
     );
     assert_eq!(transport.retry_after, Some(Duration::from_secs(5)));
+}
+
+#[test]
+fn http_400_context_overflow_normalizes_in_shared_status_classifier() {
+    use crate::provider::{provider_error_code, provider_error_is_context_length_exceeded};
+
+    for (body, expected_code) in [
+        (
+            r#"{"error":{"code":"context_length_exceeded","message":"request rejected"}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"error":{"type":"context_length_exceeded","message":"request rejected"}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"error":{"type":"exceed_context_size_error","code":400,"message":"request rejected"}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"code":"exceed_context_size_error","message":"request rejected"}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"error":{"code":"invalid_request_error","message":"The request exceeds the available context size."}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            "Context window exceeded by the requested tokens.",
+            Some("context_length_exceeded"),
+        ),
+        (
+            r#"{"error":{"code":"invalid_parameter","message":"Invalid value for available context size."}}"#,
+            Some("invalid_parameter"),
+        ),
+        (
+            r#"{"echoed_input":"The request exceeds the available context size."}"#,
+            None,
+        ),
+    ] {
+        let error = classify_status_error_with_trace(
+            "request failed",
+            "response_status",
+            None,
+            None,
+            None,
+            StatusCode::BAD_REQUEST,
+            body.into(),
+            None,
+            None,
+        );
+        assert_eq!(provider_error_code(&error), expected_code, "{body}");
+        assert_eq!(
+            provider_error_is_context_length_exceeded(&error),
+            expected_code == Some("context_length_exceeded"),
+            "{body}"
+        );
+        let classification = classify_provider_error(&error);
+        assert_eq!(classification.kind, ProviderFailureKind::ContractError);
+        assert_eq!(
+            classification.disposition,
+            super::RetryDisposition::FailFast
+        );
+    }
 }
 
 #[test]

@@ -17,10 +17,11 @@ use super::{
         PROVIDER_RATE_LIMIT_MAX_RETRIES,
     },
     transports::is_dispatch_guard_rejected,
-    AgentProvider, ConversationMessage, PromptContentBlock, ProviderAttemptOutcome,
-    ProviderAttemptRecord, ProviderAttemptTimeline, ProviderBuiltinWebSearchCapability,
-    ProviderContextManagementPolicy, ProviderGenerateImageRequest, ProviderGenerateImageResponse,
-    ProviderNativeWebSearchRequest, ProviderTurnRequest, ProviderTurnResponse,
+    AgentProvider, ContextRetryPreview, ConversationMessage, PromptContentBlock,
+    ProviderAttemptOutcome, ProviderAttemptRecord, ProviderAttemptTimeline,
+    ProviderBuiltinWebSearchCapability, ProviderContextManagementPolicy,
+    ProviderGenerateImageRequest, ProviderGenerateImageResponse, ProviderNativeWebSearchRequest,
+    ProviderTurnRequest, ProviderTurnResponse,
 };
 use crate::config::ModelRouteRef;
 use holon_domain::PromptStability;
@@ -58,6 +59,25 @@ mod tests;
 impl AgentProvider for FallbackProvider {
     fn transport_id(&self) -> Option<&'static str> {
         self.candidates.first().and_then(|c| c.transport_id)
+    }
+
+    fn preview_context_retry(
+        &self,
+        previous: &ProviderTurnRequest,
+        candidate: &ProviderTurnRequest,
+    ) -> Option<ContextRetryPreview> {
+        let route = self.candidates.first()?;
+        let lower = |request| {
+            let request = lower_request_for_candidate(request, route).ok()?;
+            Some(request_for_model_attempt(
+                &request,
+                &route.model_ref,
+                &route.model_ref,
+            ))
+        };
+        route
+            .provider
+            .preview_context_retry(&lower(previous)?, &lower(candidate)?)
     }
 
     async fn complete_turn(&self, request: ProviderTurnRequest) -> Result<ProviderTurnResponse> {

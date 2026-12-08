@@ -983,6 +983,97 @@ fn chat_completion_provider_classifies_context_length_errors() {
 
     assert_eq!(classification.kind, ProviderFailureKind::ContractError);
     assert_eq!(classification.disposition, RetryDisposition::FailFast);
+    assert!(crate::provider::provider_error_is_context_length_exceeded(
+        &error
+    ));
+}
+
+#[tokio::test]
+async fn chat_http_400_normalizes_context_overflow_without_relabeling_other_errors() {
+    use crate::provider::provider_error_is_context_length_exceeded;
+    use crate::provider::transports::openai::chat::send_chat_completion_request;
+    use axum::{http::StatusCode, routing::post, Router};
+
+    for (status, body, overflow) in [
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"context_length_exceeded","message":"request rejected"}}"#,
+            true,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"exceed_context_size_error","code":400,"message":"request rejected"}}"#,
+            true,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","code":"exceed_context_size_error","message":"request rejected"}}"#,
+            true,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"The request exceeds the available context size, try increasing it."}}"#,
+            true,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            "The request exceeds the available context size.",
+            true,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Invalid tool schema."}}"#,
+            false,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"Invalid setting: available context size."}}"#,
+            false,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"type":"rate_limit_error","message":"Context length exceeded while checking rate limits."}}"#,
+            false,
+        ),
+    ] {
+        let base_url = spawn_test_server(Router::new().route(
+            "/chat/completions",
+            post(move || async move { (status, body) }),
+        ))
+        .await;
+        let error = send_chat_completion_request(
+            &reqwest::Client::new(),
+            format!("{base_url}/chat/completions"),
+            json!({"model": "test", "messages": [{"role": "user", "content": "test"}]}),
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            provider_error_is_context_length_exceeded(&error),
+            overflow,
+            "{body}"
+        );
+        let classification = classify_provider_error(&error);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(classification.kind, ProviderFailureKind::ContractError);
+            assert_eq!(classification.disposition, RetryDisposition::FailFast);
+        } else {
+            assert_eq!(classification.kind, ProviderFailureKind::RateLimited);
+            assert_eq!(classification.disposition, RetryDisposition::Retryable);
+        }
+        assert_eq!(
+            provider_transport_diagnostics(&error).and_then(|diag| diag.status),
+            Some(status.as_u16())
+        );
+        assert_eq!(
+            provider_transport_diagnostics(&error).and_then(|diag| diag.streaming),
+            Some(false)
+        );
+    }
 }
 
 #[test]

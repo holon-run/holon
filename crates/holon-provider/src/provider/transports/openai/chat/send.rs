@@ -210,16 +210,19 @@ fn classify_chat_completion_status_error(
     }
 
     // Fallback to generic status error classification
-    classify_status_error_with_trace(
-        context,
-        "response_status",
-        Some("openai"),
-        model_ref,
-        url,
-        status,
-        body,
-        trace,
-        retry_after,
+    crate::provider::retry::set_provider_transport_streaming(
+        classify_status_error_with_trace(
+            context,
+            "response_status",
+            Some("openai"),
+            model_ref,
+            url,
+            status,
+            body,
+            trace,
+            retry_after,
+        ),
+        streaming,
     )
 }
 
@@ -265,10 +268,16 @@ fn classify_openai_chat_completion_error_with_streaming(
         .and_then(|detail| detail.message.as_deref())
         .unwrap_or("unknown error");
     let error_code = detail.as_ref().and_then(|detail| detail.code.as_deref());
+    let canonical_code = crate::provider::retry::canonical_context_length_status_code(
+        status,
+        detail.as_ref(),
+        error.as_str(),
+    );
     let deterministic_error =
         is_known_deterministic_provider_error(detail.as_ref(), error.as_str());
 
-    let classification = match classify_error(error_code, error_type, deterministic_error) {
+    let code = canonical_code.or(error_code);
+    let classification = match classify_error(code, error_type, deterministic_error) {
         ChatFailureKind::RateLimited => ProviderFailureClassification {
             kind: ProviderFailureKind::RateLimited,
             disposition: RetryDisposition::Retryable,
@@ -299,7 +308,7 @@ fn classify_openai_chat_completion_error_with_streaming(
         .then(|| crate::provider::retry::provider_throttle_metadata(retry_after));
     crate::provider::retry::provider_transport_error_with_code_and_retry_after(
         classification,
-        error_code,
+        code,
         Some(status.as_u16()),
         Some(crate::provider::ProviderTransportDiagnostics {
             stage: "response_status".into(),

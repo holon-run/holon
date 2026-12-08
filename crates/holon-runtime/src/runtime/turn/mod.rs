@@ -8,6 +8,7 @@ mod checkpoint;
 mod completion;
 mod context_management;
 mod execution;
+mod input_budget;
 pub(super) mod inputs;
 mod provider_attempt;
 mod round_admission;
