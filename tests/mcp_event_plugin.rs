@@ -548,7 +548,7 @@ async fn operator_revoke_fences_already_running_poll_and_stream() -> Result<()> 
                 "data": {"repo": "example/example"},
                 "_meta": {"io.holon.inbox": {"summary": "must not arrive"}}
             }],
-            "cursor": null, "hasMore": false, "nextPollMs": 100
+            "cursor": "poll-after-revoke", "hasMore": false, "nextPollMs": 100
         }),
     ]);
     let (mock_base, mock_server) = spawn_mock_mcp(upstream.clone()).await?;
